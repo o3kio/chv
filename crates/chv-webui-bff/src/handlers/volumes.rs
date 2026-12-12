@@ -9,6 +9,11 @@ use crate::BffError;
 /// `NFS_EXPORT_UNMOUNTED: …`) to the documented 503 carrier, preserving
 /// the greppable code. Never a 400: the request was valid; the node's
 /// storage facts are what make it unsatisfiable (ADR-031 §1.1).
+///
+/// `NFS_UID_MISMATCH` is the exception: the export and node are healthy but
+/// the host's numeric service identity differs from the cluster identity, so
+/// the storage-profile contract classifies it as an access refusal (403),
+/// not "unavailable".
 pub(crate) fn nfs_placement_error(reason: String) -> BffError {
     let code = reason
         .split(':')
@@ -16,8 +21,9 @@ pub(crate) fn nfs_placement_error(reason: String) -> BffError {
         .unwrap_or("NFS_FACTS_STALE")
         .trim()
         .to_string();
+    let status = if code == "NFS_UID_MISMATCH" { 403 } else { 503 };
     BffError::ClusterApi {
-        status: 503,
+        status,
         code,
         message: reason,
     }
@@ -1579,4 +1585,29 @@ struct RecentTaskRow {
     // #502: the terminal-failure cause the fast-fail work journals.
     error_code: Option<String>,
     error_message: Option<String>,
+}
+
+#[cfg(test)]
+mod placement_error_tests {
+    use super::*;
+
+    #[test]
+    fn uid_mismatch_is_403_while_other_nfs_gates_stay_503() {
+        match nfs_placement_error(
+            "NFS_UID_MISMATCH: node a reports export owner 9001:9002".to_string(),
+        ) {
+            BffError::ClusterApi { status, code, .. } => {
+                assert_eq!(status, 403, "UID divergence is an access refusal");
+                assert_eq!(code, "NFS_UID_MISMATCH");
+            }
+            other => panic!("unexpected error for UID mismatch: {other:?}"),
+        }
+        match nfs_placement_error("NFS_FACTS_STALE: no report".to_string()) {
+            BffError::ClusterApi { status, code, .. } => {
+                assert_eq!(status, 503, "missing facts still degrade to unavailable");
+                assert_eq!(code, "NFS_FACTS_STALE");
+            }
+            other => panic!("unexpected error for stale facts: {other:?}"),
+        }
+    }
 }

@@ -239,6 +239,7 @@ mod tests {
                 image_type: None,
                 migratable: None,
                 direct: None,
+                locator: None,
             }],
             networks,
             requested_power_state: RequestedPowerState::Running,

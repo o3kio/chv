@@ -15,6 +15,37 @@ const CACHE_VERSION: u32 = 1;
 const CACHE_FILE_MODE: u32 = 0o600;
 type SaveHook = Arc<dyn Fn() -> io::Result<()> + Send + Sync>;
 
+/// Why the applied-disk spec for a VM could not be read when a
+/// shared-storage migration asked whether every migratable disk is
+/// O_DIRECT.
+///
+/// This is deliberately an error, not an empty list: "unknown" must never
+/// be projected as "clean" (see [`NodeCache::buffered_nfs_volumes`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BufferedNfsSpecError {
+    /// The projection has no VM fragment for the requested VM.
+    FragmentMissing,
+    /// The fragment's `spec_json` is not valid UTF-8.
+    NotUtf8,
+    /// The fragment is UTF-8 but not a parseable VM spec.
+    Malformed(String),
+}
+
+impl std::fmt::Display for BufferedNfsSpecError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::FragmentMissing => write!(f, "no applied VM disk fragment"),
+            Self::NotUtf8 => write!(f, "applied VM disk fragment is not valid UTF-8"),
+            Self::Malformed(error) => {
+                write!(
+                    f,
+                    "applied VM disk fragment is not a parseable spec: {error}"
+                )
+            }
+        }
+    }
+}
+
 /// Whether `incoming` is a strictly older generation than `current`.
 ///
 /// Generations are decimal strings on the wire. A pair that does not parse
@@ -1071,6 +1102,82 @@ impl NodeCache {
         self.vm_attachments.get(vm_id)
     }
 
+    /// Re-project one successful dynamic attach into the VM's cached desired
+    /// spec and attachment axis (E07).
+    ///
+    /// The fragment's `spec_json` is the legacy `VmSpec` shape. The disk is
+    /// encoded exactly as `project_vm_with_generation` encodes it, so the
+    /// re-attach loop, migration importer, and buffered-I/O check all see the
+    /// new disk. Returns false (no save) when the VM has no fragment or the
+    /// disk is already present.
+    pub fn project_attach_disk(
+        &mut self,
+        vm_id: &str,
+        storage: &cellhv_core_types::StorageAttachmentRef,
+    ) -> bool {
+        let disk_json = storage_disk_json(storage);
+        let volume_id = storage.storage_ref.clone();
+        let Some(fragment) = self.vm_fragments.get(vm_id) else {
+            return false;
+        };
+        let Ok(raw) = std::str::from_utf8(&fragment.spec_json) else {
+            return false;
+        };
+        let Ok(mut spec) = serde_json::from_str::<serde_json::Value>(raw) else {
+            return false;
+        };
+        let Some(disks) = spec.get_mut("disks").and_then(|value| value.as_array_mut()) else {
+            return false;
+        };
+        if disks.iter().any(|disk| {
+            disk.get("volume_id").and_then(|value| value.as_str()) == Some(volume_id.as_str())
+        }) {
+            return false;
+        }
+        disks.push(disk_json);
+        let mut fragment = fragment.clone();
+        if let Ok(encoded) = serde_json::to_vec(&spec) {
+            fragment.spec_json = encoded;
+        }
+        self.vm_fragments.insert(vm_id.to_string(), fragment);
+        self.observe_vm_attachment(vm_id, std::slice::from_ref(&volume_id), &[]);
+        true
+    }
+
+    /// Re-project one successful dynamic detach into the VM's cached desired
+    /// spec and attachment axis (E07). Returns false when the VM has no
+    /// fragment or did not carry the volume.
+    pub fn project_detach_disk(&mut self, vm_id: &str, volume_id: &str) -> bool {
+        let Some(fragment) = self.vm_fragments.get(vm_id) else {
+            return false;
+        };
+        let Ok(raw) = std::str::from_utf8(&fragment.spec_json) else {
+            return false;
+        };
+        let Ok(mut spec) = serde_json::from_str::<serde_json::Value>(raw) else {
+            return false;
+        };
+        let Some(disks) = spec.get_mut("disks").and_then(|value| value.as_array_mut()) else {
+            return false;
+        };
+        let before = disks.len();
+        disks.retain(|disk| {
+            disk.get("volume_id").and_then(|value| value.as_str()) != Some(volume_id)
+        });
+        if disks.len() == before {
+            return false;
+        }
+        let mut fragment = fragment.clone();
+        if let Ok(encoded) = serde_json::to_vec(&spec) {
+            fragment.spec_json = encoded;
+        }
+        self.vm_fragments.insert(vm_id.to_string(), fragment);
+        if let Some(state) = self.vm_attachments.get_mut(vm_id) {
+            state.volume_ids.retain(|id| id != volume_id);
+        }
+        true
+    }
+
     /// E09 (contract §4 rule 8): the first attached `nfs` volume whose lease
     /// hint is a destination's prepared `handoff_prepare` ticket. A prepared
     /// hint grants no write authority, so a VM holding one is a standby
@@ -1351,24 +1458,39 @@ impl NodeCache {
     /// volume row, but the agent must refuse on what it actually applied —
     /// a VM created before that invariant (or reconciled from an older
     /// fragment) must not be handed off as if it were direct.
-    pub fn buffered_nfs_volumes(&self, vm_id: &str) -> Vec<String> {
-        let Some(frag) = self.vm_fragments.get(vm_id) else {
-            return Vec::new();
-        };
-        let Ok(raw) = std::str::from_utf8(&frag.spec_json) else {
-            return Vec::new();
-        };
-        let Ok(spec) = crate::spec::VmSpec::from_json(raw) else {
-            return Vec::new();
-        };
+    /// #869: this query is **fail-closed**. A missing VM fragment, a
+    /// non-UTF-8 `spec_json`, or an unparseable spec returns
+    /// [`BufferedNfsSpecError`] instead of an empty (clean) list. An empty
+    /// list would let a shared-storage migration proceed without ever
+    /// proving that the disks the source applied are O_DIRECT; the caller
+    /// must refuse with a typed unresolved-spec code rather than treat
+    /// "unknown" as "clean".
+    pub fn buffered_nfs_volumes(&self, vm_id: &str) -> Result<Vec<String>, BufferedNfsSpecError> {
+        let frag = self
+            .vm_fragments
+            .get(vm_id)
+            .ok_or(BufferedNfsSpecError::FragmentMissing)?;
+        let raw =
+            std::str::from_utf8(&frag.spec_json).map_err(|_| BufferedNfsSpecError::NotUtf8)?;
+        let spec = crate::spec::VmSpec::from_json(raw)
+            .map_err(|error| BufferedNfsSpecError::Malformed(error.to_string()))?;
         let mut buffered: Vec<String> = spec
             .disks
             .into_iter()
-            .filter(|disk| disk.nfs.is_some() && disk.direct != Some(true))
+            .filter(|disk| {
+                // m2: the create carrier may mark a class-`nfs` disk without
+                // embedding the `nfs` block (a reconcile fragment from an
+                // older projection, or a hand-built definition). The class
+                // alone is enough to know the disk lives on a shared export,
+                // so an absent block must not smuggle a buffered disk past
+                // the O_DIRECT preflight.
+                (disk.nfs.is_some() || disk.backend_class.as_deref() == Some("nfs"))
+                    && disk.direct != Some(true)
+            })
             .map(|disk| disk.volume_id)
             .collect();
         buffered.sort();
-        buffered
+        Ok(buffered)
     }
 
     /// Project a single Core `VmDefinition` into the legacy compatibility VM
@@ -1432,23 +1554,7 @@ impl NodeCache {
             "kernel_path": def.boot.kernel.clone(),
             "firmware_path": def.boot.firmware.clone(),
             "disk_seed_path": def.boot.initial_disk.clone(),
-            "disks": def.storage.iter().map(|storage| {
-                let mut disk = serde_json::json!({
-                    "volume_id": storage.storage_ref.clone(),
-                    "read_only": storage.read_only,
-                    "size_bytes": storage.size_bytes,
-                });
-                // #379 PR 2 (A7): the per-disk backend class projects back
-                // onto the legacy axis — keyed only when present, the same
-                // absent-means-local shape the CP's AgentDiskSpec emits —
-                // so a core-managed node's re-attach loop (A2's class
-                // source) and the migration importer keep seeing the class
-                // after a rebuild.
-                if let Some(backend_class) = &storage.backend_class {
-                    disk["backend_class"] = serde_json::Value::String(backend_class.clone());
-                }
-                disk
-            }).collect::<Vec<_>>(),
+            "disks": def.storage.iter().map(storage_disk_json).collect::<Vec<_>>(),
             "nics": def.networks.iter().map(|network| {
                 let addressing = network.addressing.as_ref();
                 serde_json::json!({
@@ -1587,6 +1693,52 @@ impl NodeCache {
             .cloned()
             .collect()
     }
+}
+
+/// Encode one Core `StorageAttachmentRef` as the legacy `DiskSpec` JSON shape
+/// the projected `VmSpec` carries.
+///
+/// Shared by the full-VM projection and the incremental attach projection so
+/// both produce byte-identical disks (the re-attach loop, migration importer,
+/// and buffered-I/O check all parse this shape). Absent fields stay absent —
+/// the same shape the CP's `AgentDiskSpec` emits.
+fn storage_disk_json(storage: &cellhv_core_types::StorageAttachmentRef) -> serde_json::Value {
+    let mut disk = serde_json::json!({
+        "volume_id": storage.storage_ref.clone(),
+        "read_only": storage.read_only,
+        "size_bytes": storage.size_bytes,
+    });
+    // #379 PR 2 (A7): the per-disk backend class projects back onto the
+    // legacy axis — keyed only when present, the same absent-means-local
+    // shape the CP's AgentDiskSpec emits — so a core-managed node's
+    // re-attach loop (A2's class source) and the migration importer keep
+    // seeing the class after a rebuild.
+    if let Some(backend_class) = &storage.backend_class {
+        disk["backend_class"] = serde_json::Value::String(backend_class.clone());
+    }
+    // E07: the export identity and O_DIRECT intent must survive a
+    // projection/rebuild. Dropping them would make a later buffered-I/O
+    // migration check see a clean spec for a disk that is actually
+    // shared+buffered (fail-OPEN), and the re-attach loop would reopen an nfs
+    // disk without its validated export. Keyed only when present, matching
+    // the legacy `DiskSpec` absent shape.
+    if let (Some(mount_path), Some(fsid), Some(image_type), Some(migratable)) = (
+        storage.nfs_mount_path.as_ref(),
+        storage.nfs_fsid.as_ref(),
+        storage.image_type.as_ref(),
+        storage.migratable,
+    ) {
+        disk["nfs"] = serde_json::json!({
+            "mount_path": mount_path.clone(),
+            "fsid": fsid.clone(),
+            "image_type": image_type.clone(),
+            "migratable": migratable,
+        });
+    }
+    if let Some(direct) = storage.direct {
+        disk["direct"] = serde_json::Value::Bool(direct);
+    }
+    disk
 }
 
 /// Deterministic locally-administered unicast MAC derived from a VM + network
@@ -1827,6 +1979,7 @@ mod tests {
                 image_type: None,
                 migratable: None,
                 direct: None,
+                locator: None,
             }],
             networks: vec![NetworkAttachmentRef {
                 attachment_id: "nic-0".to_string(),
@@ -1955,6 +2108,7 @@ mod tests {
             image_type: None,
             migratable: None,
             direct: None,
+            locator: None,
         }];
         def.networks = vec![cellhv_core_types::NetworkAttachmentRef {
             attachment_id: "vm-a-net-0".to_string(),
@@ -2931,17 +3085,70 @@ mod tests {
             id: "vm-1".to_string(),
             kind: "vm".to_string(),
             generation: "1".to_string(),
-            spec_json: br#"{"name":"vm-1","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[{"volume_id":"vol-buffered","nfs":{"mount_path":"/mnt/chv-shared","fsid":"fs-1","image_type":"raw","migratable":true}},{"volume_id":"vol-direct","nfs":{"mount_path":"/mnt/chv-shared","fsid":"fs-1","image_type":"raw","migratable":true},"direct":true},{"volume_id":"vol-local","direct":false}],"nics":[]}"#.to_vec(),
+            spec_json: br#"{"name":"vm-1","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[{"volume_id":"vol-buffered","nfs":{"mount_path":"/mnt/chv-shared","fsid":"fs-1","image_type":"raw","migratable":true}},{"volume_id":"vol-direct","nfs":{"mount_path":"/mnt/chv-shared","fsid":"fs-1","image_type":"raw","migratable":true},"direct":true},{"volume_id":"vol-class-only","backend_class":"nfs"},{"volume_id":"vol-local","direct":false}],"nics":[]}"#.to_vec(),
             policy_json: vec![],
             updated_at: "2024-01-01T00:00:00Z".to_string(),
             updated_by: "cp".to_string(),
         });
         assert_eq!(
             cache.buffered_nfs_volumes("vm-1"),
-            vec!["vol-buffered".to_string()],
-            "only an nfs disk without direct=true is a buffered shared disk"
+            Ok(vec![
+                "vol-buffered".to_string(),
+                // m2: the class alone identifies a shared-export disk. An
+                // older/reconcile fragment may lack the embedded `nfs`
+                // block, but it must not smuggle a buffered disk past the
+                // O_DIRECT preflight.
+                "vol-class-only".to_string(),
+            ]),
+            "an nfs disk without direct=true is buffered, with or without the nfs block"
         );
-        assert!(cache.buffered_nfs_volumes("vm-absent").is_empty());
+        assert_eq!(
+            cache.buffered_nfs_volumes("vm-absent"),
+            Err(BufferedNfsSpecError::FragmentMissing),
+            "an absent fragment is unresolved, never an empty (clean) list"
+        );
+    }
+
+    /// #869 fail-closed: a fragment that cannot be decoded or parsed is an
+    /// unresolved spec, not a clean one. Admitting the migration on an
+    /// unreadable spec would skip the O_DIRECT proof entirely.
+    #[test]
+    fn buffered_nfs_volumes_refuses_an_unparseable_fragment() {
+        let mut cache = NodeCache::new("node-1");
+        cache.store_fragment(
+            "vm",
+            "vm-malformed",
+            DesiredStateFragment {
+                id: "vm-malformed".to_string(),
+                kind: "vm".to_string(),
+                generation: "1".to_string(),
+                spec_json: b"{not-json".to_vec(),
+                policy_json: vec![],
+                updated_at: "2024-01-01T00:00:00Z".to_string(),
+                updated_by: "cp".to_string(),
+            },
+        );
+        assert!(matches!(
+            cache.buffered_nfs_volumes("vm-malformed"),
+            Err(BufferedNfsSpecError::Malformed(_))
+        ));
+        cache.store_fragment(
+            "vm",
+            "vm-not-utf8",
+            DesiredStateFragment {
+                id: "vm-not-utf8".to_string(),
+                kind: "vm".to_string(),
+                generation: "1".to_string(),
+                spec_json: vec![0xff, 0xfe],
+                policy_json: vec![],
+                updated_at: "2024-01-01T00:00:00Z".to_string(),
+                updated_by: "cp".to_string(),
+            },
+        );
+        assert_eq!(
+            cache.buffered_nfs_volumes("vm-not-utf8"),
+            Err(BufferedNfsSpecError::NotUtf8)
+        );
     }
 
     /// Review B1: the deterministic/operation-scoped clearing helpers never

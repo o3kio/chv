@@ -545,6 +545,60 @@ impl OperationRepository {
         Ok(result.rows_affected() > 0)
     }
 
+    /// Atomically write a terminal operation status and, when it applied,
+    /// revert the optimistic volume desired topology.
+    ///
+    /// The status write and the revert commit together so a failed status
+    /// write can never leave a redispatched row behind an already-reverted
+    /// topology (review major 4). `guarded` selects the active-only transition
+    /// (a terminal row is never overwritten); the revert itself is
+    /// generation-CAS'd, so a newer intent is never clobbered.
+    pub async fn complete_volume_topology_failure(
+        &self,
+        input: &OperationStatusUpdateInput,
+        revert: Option<&VolumeTopologyRevert<'_>>,
+        guarded: bool,
+    ) -> Result<bool, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let sql = if guarded {
+            COMPLETE_OPERATION_IF_ACTIVE_SQL
+        } else {
+            UPDATE_OPERATION_STATUS_SQL
+        };
+        let applied = sqlx::query(sql)
+            .bind(input.operation_id.as_str())
+            .bind(input.status.as_str())
+            .bind(&input.error_code)
+            .bind(&input.error_message)
+            .bind(
+                input
+                    .observed_generation
+                    .map(generation_to_i64)
+                    .transpose()?,
+            )
+            .bind(&input.updated_by)
+            .bind(input.updated_unix_ms)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+            > 0;
+        if applied {
+            if let Some(revert) = revert {
+                sqlx::query(
+                    "UPDATE volume_desired_state SET attached_vm_id = ?1 \
+                     WHERE volume_id = ?2 AND desired_generation = ?3",
+                )
+                .bind(revert.attached_vm_id)
+                .bind(revert.volume_id)
+                .bind(revert.desired_generation)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(applied)
+    }
+
     /// Terminal-complete a cleanup operation that removal may have failed
     /// with `NODE_REMOVED`. See [`COMPLETE_CLEANUP_SUCCEEDED_SQL`].
     pub async fn complete_cleanup_succeeded(
@@ -848,6 +902,49 @@ pub struct OperationStatusUpdateInput {
     pub observed_generation: Option<Generation>,
     pub updated_by: Option<String>,
     pub updated_unix_ms: i64,
+}
+
+/// The desired-topology revert paired with a terminal Attach/Detach failure.
+/// `attached_vm_id` is the value to restore (the attachment before the
+/// optimistic accept write), not necessarily `NULL`.
+#[derive(Debug, Clone, Copy)]
+pub struct VolumeTopologyRevert<'a> {
+    pub volume_id: &'a str,
+    pub desired_generation: i64,
+    pub attached_vm_id: Option<&'a str>,
+}
+
+/// Parse the attachment an Attach/Detach operation's correlation id says to
+/// restore after a terminal failure.
+///
+/// Returns `None` when the operation kind is not a volume topology mutation or
+/// the row carries no correlation. The inner `Option` is the `attached_vm_id`
+/// to restore: `Some(None)` restores "detached" (a failed attach with no prior
+/// attachment), `Some(Some(vm))` restores that VM (a failed attach-to-B over A
+/// or a failed detach of an attachment the runtime still holds).
+///
+/// One parser serves both the orchestrator's terminal transitions and the
+/// node-removal transaction, so the two cannot drift.
+pub fn volume_topology_revert_target<'a>(
+    operation_type: &str,
+    correlation_id: Option<&'a str>,
+) -> Option<Option<&'a str>> {
+    let correlation = correlation_id?;
+    match operation_type {
+        "AttachVolume" => Some(
+            correlation
+                .split(':')
+                .find_map(|segment| segment.strip_prefix("prev="))
+                .filter(|previous| !previous.is_empty()),
+        ),
+        "DetachVolume" => Some(
+            correlation
+                .strip_prefix("vm=")
+                .and_then(|rest| rest.split(':').next())
+                .filter(|vm_id| !vm_id.is_empty()),
+        ),
+        _ => None,
+    }
 }
 
 #[derive(Clone)]

@@ -43,7 +43,7 @@ pub enum VmCommands {
         /// Hard anti-affinity group: no two members share a node
         #[arg(long)]
         anti_affinity_group: Option<String>,
-        /// Boot volume storage class (local, iscsi, ceph, lvm) — validated
+        /// Boot volume storage class (local, iscsi, ceph, lvm, nfs) — validated
         /// against the same shared vocabulary the BFF checks (#372 DP9)
         #[arg(long)]
         storage_class: Option<String>,

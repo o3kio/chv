@@ -1553,8 +1553,8 @@ mod tests {
     }
 
     /// E07/E09: an `nfs` attach carries exactly the create carrier's `nfs`
-    /// block (`mount_path`, `fsid`, `image_type`, `migratable`) and nothing
-    /// else changes.
+    /// block (`mount_path`, `fsid`, `image_type`, `migratable`) plus the
+    /// create path's O_DIRECT intent for a migratable volume (B2).
     #[test]
     fn volume_attach_spec_json_carries_the_nfs_block() {
         let nfs = crate::node_client::NfsSpec {
@@ -1565,8 +1565,21 @@ mod tests {
         };
         assert_eq!(
             volume_attach_spec_json("vol-nfs", Some("nfs"), None, Some(&nfs)),
-            br#"{"backend_class":"nfs","nfs":{"fsid":"00000000000000ab","image_type":"raw","migratable":true,"mount_path":"/mnt/chv-shared"}}"#.to_vec(),
-            "an nfs attach carries the export identity and its format"
+            br#"{"backend_class":"nfs","direct":true,"nfs":{"fsid":"00000000000000ab","image_type":"raw","migratable":true,"mount_path":"/mnt/chv-shared"}}"#.to_vec(),
+            "a migratable nfs attach carries the export identity plus direct=true"
+        );
+
+        // A non-migratable volume keeps the pre-fix bytes: no `direct` key,
+        // so the agent's buffered default applies and the payload is
+        // byte-identical to the release that shipped the nfs block.
+        let buffered = crate::node_client::NfsSpec {
+            migratable: false,
+            ..nfs
+        };
+        assert_eq!(
+            volume_attach_spec_json("vol-nfs", Some("nfs"), None, Some(&buffered)),
+            br#"{"backend_class":"nfs","nfs":{"fsid":"00000000000000ab","image_type":"raw","migratable":false,"mount_path":"/mnt/chv-shared"}}"#.to_vec(),
+            "a non-migratable nfs attach must not materialize a direct key"
         );
     }
 

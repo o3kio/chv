@@ -147,6 +147,10 @@ degrades to `unknown`.
 1. `volumes.storage_class = 'nfs'`; `volumes.storage_owner = 'legacy-stord'`.
    Owner is never inferred from class.
 2. New volume fields: `migratable`, `image_type`, `export_ref`, `lease_epoch`.
+   `export_ref` is the portable export identity; it is **not yet implemented**
+   (no registry/resolver — tracked as the remaining #893 blocker). Until then a
+   volume records the per-node resolved mount path + `fsid`; do not treat the
+   field as present in the store.
 3. A volume has at most one live **write** lease. The CP database is the only
    exclusion arbiter: the grant is a `volume_lease` row committed before it is
    returned, unique on `volume_id` among non-terminal rows. A migration
@@ -178,8 +182,16 @@ degrades to `unknown`.
    A `suspect` row keeps its owner, epoch, and expiry and records the durable
    `violation_reason` (`"<kind>: <reason>"`, for example
    `write_unfenced: pause and stop both unconfirmed`). It is evidence, never a
-   grant. v1 has **no operator reconciliation tool** for a `suspect` or
-   `fenced` row; refusing every transition is the safe direction.
+   grant. Reconciliation is admin-only and fail-closed:
+   `POST /admin/volumes/:id/lease/force-release` clears only a
+   `suspect`/`fenced` row, requires the observed holder + epoch, a second
+   confirmation re-typing the holder (and, for `suspect`, echoing its
+   recorded `violation_reason`), and a non-empty reason, records
+   `operator-force-release: <admin>: <reason>` in `release_reason`, and emits
+   an admin audit row. It is an operator attestation, not a liveness proof: a
+   partitioned holder may keep writing until its renewal ladder self-pauses. A
+   healthy `held`/handoff row is refused (`NFS_FORCE_RELEASE_REFUSED`); there
+   is no automatic or bulk reconciliation.
 6. `epoch` is allocated by the CP and persisted in the CP store. An agent MUST
    NOT invent, increment, or reuse an epoch. A lease grant carries the epoch
    the agent is authorized to claim. A witness epoch higher than the grant is
@@ -257,7 +269,7 @@ degrades to `unknown`.
 |---|---|---|---|---|
 | `NFS_EXPORT_UNMOUNTED` | Path is not a mountpoint, or the export is gone | `BackendUnavailable` | `UNAVAILABLE` | Bounded; class disabled |
 | `NFS_EXPORT_IDENTITY_MISMATCH` | `mount_source` or `fsid` differs from the cluster's recorded export | `Conflict` | `ALREADY_EXISTS` | No |
-| `NFS_PATH_MISMATCH` | The local mount path differs from the CP record after normalization | `FailedPrecondition` | `FAILED_PRECONDITION` | No |
+| `NFS_PATH_MISMATCH` | The local mount path differs from the CP record after normalization (reported on the migration surface as `MIGRATION_DEST_PATH_MISMATCH`) | `FailedPrecondition` | `FAILED_PRECONDITION` | No |
 | `NFS_LEASE_HELD` | Another node holds a live lease with a current epoch | `Conflict` | `ALREADY_EXISTS` | No |
 | `NFS_LEASE_STALE` | Lease exists but its epoch is behind the CP grant | `StaleGeneration` | `FAILED_PRECONDITION` | No; re-request grant |
 | `NFS_LEASE_FENCED` | A caller presents an epoch older than the current holder, or the claim is fenced | `StaleGeneration` | `FAILED_PRECONDITION` | No |
@@ -269,7 +281,7 @@ degrades to `unknown`.
 | `NFS_LEASE_NOT_DESTINATION` | CP-internal handoff activation was requested by a node that does not hold the ticket | `FailedPrecondition` | n/a — CP-internal; no agent-facing RPC | No |
 | `NFS_LEASE_SOURCE_RUNNING` | CP-internal handoff activation was requested without the orchestrator's positive verification that the source stopped | `FailedPrecondition` | n/a — CP-internal; no agent-facing RPC | No; retry only after source-stop verification |
 | `NFS_WRONG_IMAGE_TYPE` | qcow2 requested for `migratable=true`, or raw required by policy | `InvalidArgument` | `INVALID_ARGUMENT` | No |
-| `NFS_BUFFERED_IO_NOT_MIGRATABLE` | A migratable disk is not opened with `direct=true` | `InvalidArgument` | `INVALID_ARGUMENT` | No |
+| `NFS_BUFFERED_IO_NOT_MIGRATABLE` | A migratable disk is not opened with `direct=true` (reported on the migration surface as `MIGRATION_DISK_BUFFERED_IO`; an unreadable applied spec is `MIGRATION_DISK_SPEC_UNRESOLVED`) | `InvalidArgument` | `INVALID_ARGUMENT` | No |
 | `NFS_CAPACITY_EXHAUSTED` | Fresh `free_bytes` below requested size, or create fails `ENOSPC` | `ResourceExhausted` | `RESOURCE_EXHAUSTED` | No |
 | `NFS_UID_MISMATCH` | Probe file ownership/UID/GID differs from the cluster `chv` identity | `AccessDenied` | `PERMISSION_DENIED` | No |
 | `NFS_LEASE_UNAVAILABLE` | The witness record cannot be read or written on the export | `BackendUnavailable` | `UNAVAILABLE` | Bounded; blocks start |

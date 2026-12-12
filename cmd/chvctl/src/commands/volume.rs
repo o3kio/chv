@@ -25,7 +25,7 @@ pub enum VolumeCommands {
         /// DP9).
         #[arg(long)]
         size: String,
-        /// Storage class (local, iscsi, ceph, lvm) — validated
+        /// Storage class (local, iscsi, ceph, lvm, nfs) — validated
         /// client-side against the same shared vocabulary the BFF
         /// checks (#372 DP9 / #513 DP5)
         #[arg(long)]
@@ -51,6 +51,34 @@ pub enum VolumeCommands {
     Delete {
         /// Volume identifier
         volume_id: String,
+    },
+    /// Clear a `suspect` or `fenced` NFS volume lease after operator
+    /// inspection (D-CL1). The only way to clear those states; a healthy
+    /// `held` lease is refused. The holder and epoch you observed are
+    /// required, the holder must be re-typed as a second confirmation, and
+    /// the reason is recorded as durable evidence. This is an operator
+    /// attestation, not proof the old holder is dead.
+    ForceReleaseLease {
+        /// Volume identifier
+        volume_id: String,
+        /// Holder node id observed in the lease status
+        #[arg(long)]
+        holder: String,
+        /// Lease epoch observed in the lease status
+        #[arg(long)]
+        epoch: u64,
+        /// Second confirmation: re-type the observed holder node id
+        #[arg(long)]
+        confirm_holder: String,
+        /// For a `suspect` lease, echo the reported `violation_reason`
+        #[arg(long)]
+        confirm_violation_reason: Option<String>,
+        /// Why this row is being cleared (recorded with the admin identity)
+        #[arg(long)]
+        reason: String,
+        /// Destructive-action confirmation; must be exactly "force-release"
+        #[arg(long)]
+        confirm: String,
     },
 }
 
@@ -193,6 +221,53 @@ pub async fn execute(
             // DeleteVolume dispatch fails.
             let resp = client.post("/v1/volumes/delete", &body).await?;
             println!("Volume {volume_id} deleted.");
+            output::print_value(&resp, format);
+        }
+        VolumeCommands::ForceReleaseLease {
+            volume_id,
+            holder,
+            epoch,
+            confirm_holder,
+            confirm_violation_reason,
+            reason,
+            confirm,
+        } => {
+            // Admin-only reconciliation surface (D-CL1). Fail closed
+            // client-side on the same explicit confirmation markers the
+            // server requires: an accidental invocation must not clear a
+            // lease.
+            if confirm != "force-release" {
+                return Err(CliError::Usage(
+                    "--confirm must be exactly \"force-release\"".to_string(),
+                ));
+            }
+            if reason.trim().is_empty() {
+                return Err(CliError::Usage(
+                    "--reason is required and is recorded as evidence".to_string(),
+                ));
+            }
+            if confirm_holder != holder {
+                return Err(CliError::Usage(
+                    "--confirm-holder must repeat --holder exactly".to_string(),
+                ));
+            }
+            let mut body = json!({
+                "holder_node_id": holder,
+                "epoch": epoch,
+                "confirm_holder_node_id": confirm_holder,
+                "reason": reason,
+                "confirm": confirm,
+            });
+            if let Some(violation_reason) = confirm_violation_reason {
+                body["confirm_violation_reason"] = json!(violation_reason);
+            }
+            let resp = client
+                .post(
+                    &format!("/admin/volumes/{volume_id}/lease/force-release"),
+                    &body,
+                )
+                .await?;
+            println!("Volume {volume_id} lease cleared by operator reconciliation.");
             output::print_value(&resp, format);
         }
     }
