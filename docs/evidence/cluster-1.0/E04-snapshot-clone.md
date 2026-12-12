@@ -7,12 +7,14 @@ operation row did not report the execution outcome (F1 / #938); the 2026-12-12
 re-run at `1d9f56a5` (§7) re-checked that live and the CP now reports
 `Failed/SNAPSHOT_IN_USE` for a refusal and `Succeeded` only for a terminal
 success on this family (`SnapshotVolume`/`CloneVolume`; `SnapshotVm` is the
-running-VM snapshot); the in-flight marker and the ENOSPC → `RESOURCE_EXHAUSTED`
-mapping were also observed live. Running-VM snapshot, agent restart mid-copy,
-and the 5-node lane were not run; the 3-node lane (snapshot+clone on node1 and
-on node3; node3 artifacts were absent on node1, cross-node attach/denial not
-exercised) was run in §7. A copy that crosses the fixed 30 s stord deadline
-fails and leaves a full-size `.part` orphan (#955, #956).
+running-VM snapshot); the in-flight marker was polled through `RetryPending` on
+a failing copy (successful copies were checked only post-completion), and the
+ENOSPC → `RESOURCE_EXHAUSTED` mapping was observed live. Running-VM snapshot,
+agent restart mid-copy, and the 5-node lane were not run; the 3-node lane
+(snapshot+clone on node1 and on node3; node3 artifacts were absent on node1,
+cross-node attach/denial not exercised) was run in §7. A copy that crossed the
+fixed 30 s stord deadline failed (`RUNTIME_UNAVAILABLE`) and, in the one
+observed case, left a full-size `.part` orphan (#955, #956).
 
 Lab only: nested VMs under one lab hypervisor host, `192.168.122.0/24`
 management network. This is not bare metal and not qualification.
@@ -413,7 +415,7 @@ change what an operator can rely on for larger volumes / E11.
 | The in-flight `snapshot_op` marker is retained through `RetryPending` and cleared on the terminal row — polled on the failing `e04snap4b` copy; successful copies checked only post-completion | **lab-observed** |
 | ENOSPC on a snapshot copy maps to `RESOURCE_EXHAUSTED` and leaves no partial | **lab-observed (#939)** |
 | A snapshot/clone whose copy exceeds 30 s completes | **no — #955** |
-| A cancelled copy cleans up its temporaries | **no — full-size `.part` orphan, #956** |
+| A deadline-cancelled copy cleans up its temporaries | **no — the observed `e04snap4b` cancellation left a full-size `.part`, #956** |
 | Running-VM snapshot with the pause window | **not run** |
 | Agent restart mid-copy (`InspectRequired` recovery) | **not run** |
 | Concurrent attach/migration second-writer protection, `ESTALE` | **not run** |
