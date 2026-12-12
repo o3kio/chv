@@ -367,6 +367,52 @@ fn statfs_export(mount: &Path) -> std::io::Result<(i64, u64)> {
     Ok((stat.f_type as i64, fsid))
 }
 
+/// Owns an unpublished copy temporary and removes it on `Drop` unless it is
+/// explicitly disarmed after the atomic rename.
+///
+/// #955/#956: a gRPC caller cancellation drops the server-side copy future at
+/// an await point, so no error branch runs and an error-only cleanup is not
+/// enough. This guard covers cancellation, early return, and panic unwind, and
+/// is cheap by construction: `Drop` does a best-effort synchronous
+/// `remove_file` and never fsyncs or spawns a task.
+struct CopyTempGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl CopyTempGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    /// Stop owning the path: the artifact has been published under its final
+    /// name, so there is no temporary left to remove.
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CopyTempGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        match std::fs::remove_file(&self.path) {
+            Ok(()) => {}
+            // The copy may have been cancelled before it created the temp.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            // Best-effort: never panic or fail the operation from `Drop`.
+            Err(error) => {
+                warn!(
+                    path = %self.path.display(),
+                    error = %error,
+                    "failed to remove copy temporary"
+                );
+            }
+        }
+    }
+}
+
 pub struct LocalFileBackend {
     runtime_dir: PathBuf,
     dirty_trackers: Arc<RwLock<HashMap<String, DirtyTracker>>>,
@@ -621,6 +667,10 @@ impl LocalFileBackend {
             .runtime_dir
             .join(format!(".{}.{}.part", dest_file, std::process::id()));
         let copy_result: Result<(), ChvError> = async {
+            // #955/#956: tonic drops this future when the client cancels at its
+            // 30 s per-request deadline, so the temp must be owned by a guard
+            // that cleans up on drop rather than only in the error branch.
+            let mut temp = CopyTempGuard::new(part.clone());
             tokio::fs::copy(&path, &part)
                 .await
                 .map_err(|e| Self::copy_error(op_label, "failed to copy file", &e))?;
@@ -636,6 +686,9 @@ impl LocalFileBackend {
             tokio::fs::rename(&part, &dest)
                 .await
                 .map_err(|e| Self::copy_error(op_label, "failed to publish artifact", &e))?;
+            // The rename is the publish point; from here the final name owns
+            // the artifact and the temporary path must not be removed.
+            temp.disarm();
             // Best-effort directory fsync so the rename survives a crash.
             if let Ok(dir) = tokio::fs::File::open(&self.runtime_dir).await {
                 let _ = dir.sync_all().await;
@@ -643,10 +696,6 @@ impl LocalFileBackend {
             Ok(())
         }
         .await;
-        if copy_result.is_err() {
-            // Never leave a stray temp file behind on a failed copy/publish.
-            let _ = tokio::fs::remove_file(&part).await;
-        }
         copy_result?;
 
         info!(
@@ -2317,6 +2366,80 @@ mod tests {
         assert!(
             !part.exists(),
             "the failed copy must remove its .part entry"
+        );
+    }
+
+    /// #956: an unarmed guard removes the temporary on drop, covering the
+    /// cancellation/early-return/panic paths that never reach an error branch.
+    #[test]
+    fn copy_temp_guard_removes_unpublished_temp_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let temp = dir.path().join(".vol-1-snap1.img.4242.part");
+        std::fs::write(&temp, b"partial").unwrap();
+
+        drop(CopyTempGuard::new(temp.clone()));
+
+        assert!(!temp.exists(), "an armed guard must remove its temp");
+    }
+
+    /// #956: after the rename publishes the artifact, disarming the guard
+    /// leaves the path alone.
+    #[test]
+    fn copy_temp_guard_does_not_remove_after_disarm() {
+        let dir = tempfile::tempdir().unwrap();
+        let temp = dir.path().join(".vol-1-snap1.img.4242.part");
+        std::fs::write(&temp, b"partial").unwrap();
+
+        let mut guard = CopyTempGuard::new(temp.clone());
+        guard.disarm();
+        drop(guard);
+
+        assert!(
+            temp.exists(),
+            "a disarmed guard must not remove a published artifact"
+        );
+    }
+
+    /// #956: cancellation is a drop of the still-pending copy future, not an
+    /// `Err`. Poll the future once so it owns the guard while suspended at an
+    /// await point (as `tokio::fs::copy` would be), then drop it and assert
+    /// the temp disappears without a final artifact appearing.
+    ///
+    /// This drives the guard rather than a real `prepare_snapshot` future:
+    /// `copy_volume` resolves the source through `spawn_blocking` and capacity
+    /// probes before creating the guard, so a deterministic poll-once cannot
+    /// reach the copy await without scheduling races. The guard is the exact
+    /// mechanism the real future owns at that point.
+    #[test]
+    fn copy_temp_guard_removes_temp_when_cancelled_future_is_dropped() {
+        use std::future::Future;
+        use std::task::{Context, Waker};
+
+        let dir = tempfile::tempdir().unwrap();
+        let temp = dir.path().join(".vol-1-snap1.img.4242.part");
+        let final_artifact = dir.path().join("vol-1-snap1.img");
+        std::fs::write(&temp, b"partial").unwrap();
+
+        let mut future = Box::pin(async {
+            let _guard = CopyTempGuard::new(temp.clone());
+            std::future::pending::<()>().await;
+        });
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(
+            future.as_mut().poll(&mut context).is_pending(),
+            "the future must suspend while it owns the temp"
+        );
+
+        // Dropping the boxed future is what tonic does on request cancellation.
+        drop(future);
+
+        assert!(
+            !temp.exists(),
+            "a cancelled copy must remove its .part temp"
+        );
+        assert!(
+            !final_artifact.exists(),
+            "a cancelled copy must not publish a final artifact"
         );
     }
 
