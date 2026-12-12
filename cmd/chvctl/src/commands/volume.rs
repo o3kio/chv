@@ -55,7 +55,9 @@ pub enum VolumeCommands {
     /// Clear a `suspect` or `fenced` NFS volume lease after operator
     /// inspection (D-CL1). The only way to clear those states; a healthy
     /// `held` lease is refused. The holder and epoch you observed are
-    /// required, and the reason is recorded as durable evidence.
+    /// required, the holder must be re-typed as a second confirmation, and
+    /// the reason is recorded as durable evidence. This is an operator
+    /// attestation, not proof the old holder is dead.
     ForceReleaseLease {
         /// Volume identifier
         volume_id: String,
@@ -65,6 +67,12 @@ pub enum VolumeCommands {
         /// Lease epoch observed in the lease status
         #[arg(long)]
         epoch: u64,
+        /// Second confirmation: re-type the observed holder node id
+        #[arg(long)]
+        confirm_holder: String,
+        /// For a `suspect` lease, echo the reported `violation_reason`
+        #[arg(long)]
+        confirm_violation_reason: Option<String>,
         /// Why this row is being cleared (recorded with the admin identity)
         #[arg(long)]
         reason: String,
@@ -219,11 +227,13 @@ pub async fn execute(
             volume_id,
             holder,
             epoch,
+            confirm_holder,
+            confirm_violation_reason,
             reason,
             confirm,
         } => {
             // Admin-only reconciliation surface (D-CL1). Fail closed
-            // client-side on the same explicit confirmation marker the
+            // client-side on the same explicit confirmation markers the
             // server requires: an accidental invocation must not clear a
             // lease.
             if confirm != "force-release" {
@@ -236,12 +246,21 @@ pub async fn execute(
                     "--reason is required and is recorded as evidence".to_string(),
                 ));
             }
-            let body = json!({
+            if confirm_holder != holder {
+                return Err(CliError::Usage(
+                    "--confirm-holder must repeat --holder exactly".to_string(),
+                ));
+            }
+            let mut body = json!({
                 "holder_node_id": holder,
                 "epoch": epoch,
+                "confirm_holder_node_id": confirm_holder,
                 "reason": reason,
                 "confirm": confirm,
             });
+            if let Some(violation_reason) = confirm_violation_reason {
+                body["confirm_violation_reason"] = json!(violation_reason);
+            }
             let resp = client
                 .post(
                     &format!("/admin/volumes/{volume_id}/lease/force-release"),

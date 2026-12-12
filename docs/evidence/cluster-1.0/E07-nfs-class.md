@@ -27,9 +27,13 @@ on a hung VMM call. `ReportVolumeLeaseViolation` durably closes an
 owned volume as `suspect` and refuses all new grants/renewals/releases/
 activation (`NFS_LEASE_SUSPECT`) until operator reconciliation. An operator
 can now force-release a `suspect`/`fenced` row through an admin-only route
-that requires the inspected holder + epoch and a non-empty reason (recorded as
-durable evidence); a healthy `held` row is refused. There is no shared
-read-only `nfs` mode. Core-managed attach/detach is wired end to end through
+that requires the inspected holder + epoch, a second confirmation re-typing
+the holder (and, for `suspect`, echoing the row's durable
+`violation_reason`), and a non-empty reason (recorded as durable evidence); a
+healthy `held` row is refused. This is an operator attestation, not a
+mechanical proof of death: a partitioned holder can keep writing until its
+renewal ladder self-pauses, and the epoch fence bounds the window. There is no
+shared read-only `nfs` mode. Core-managed attach/detach is wired end to end through
 the durable journal — the CP carrier supplies the validated `nfs` block, the
 authority appends/removes the attachment, and the runtime opens under the
 lease before hot-plugging `add_disk` / removing the device and releasing on

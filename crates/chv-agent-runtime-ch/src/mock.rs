@@ -379,11 +379,25 @@ pub struct MockCloudHypervisorAdapter {
     pub pause_calls: Arc<Mutex<Vec<String>>>,
     /// E07: hot-plugged disks in call order: `(vm_id, path, read_only)`.
     pub added_disks: Arc<Mutex<Vec<(String, std::path::PathBuf, bool)>>>,
+    /// m4: the full hot-plug params in call order, so a test can assert the
+    /// O_DIRECT intent (`AddDiskParams.direct`) survived to the adapter seam
+    /// rather than only the path/read-only projection in `added_disks`.
+    pub added_disk_params: Arc<Mutex<Vec<AddDiskParams>>>,
+    /// When true, the next `add_disk` fails deterministically (generic
+    /// `Internal`) without recording the disk, so the attach unwind path can
+    /// be exercised. Consumed on use; per-instance state.
+    pub fail_add_disk: Arc<Mutex<bool>>,
     /// E07: hot-removed device ids in call order: `(vm_id, device_id)`.
     pub removed_devices: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 impl MockCloudHypervisorAdapter {
+    /// Arm a one-shot `add_disk` failure (generic `Internal`). Consumed by the
+    /// next hot-plug so the attach error-unwind path can be pinned.
+    pub fn fail_next_add_disk(&self) {
+        *self.fail_add_disk.lock().unwrap() = true;
+    }
+
     /// Seed a VM with an explicit `vm_info` state. Used by lease-enforcement
     /// tests to distinguish a running guest from an already paused/stopped
     /// one without driving a full create.
@@ -560,11 +574,17 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
         params: &AddDiskParams,
         _operation_id: Option<&str>,
     ) -> Result<String, ChvError> {
+        if std::mem::take(&mut *self.fail_add_disk.lock().unwrap()) {
+            return Err(ChvError::Internal {
+                reason: "forced add_disk failure (fail_add_disk knob)".to_string(),
+            });
+        }
         self.added_disks.lock().unwrap().push((
             vm_id.to_string(),
             params.path.clone(),
             params.read_only,
         ));
+        self.added_disk_params.lock().unwrap().push(params.clone());
         Ok("mock-disk-id".to_string())
     }
 
@@ -704,9 +724,18 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
     }
 
     async fn get_vm_state(&self, vm_id: &str) -> Result<String, ChvError> {
-        let map = self.vms.lock().unwrap();
-        if map.contains_key(vm_id) {
-            Ok("Running".to_string())
+        let present = self.vms.lock().unwrap().contains_key(vm_id);
+        if present {
+            // Report the recorded power state (a stopped/paused mock VM is
+            // not "Running"), so callers that branch on liveness — e.g. the
+            // E07 stopped-VM attach path — are exercised faithfully.
+            Ok(self
+                .vm_states
+                .lock()
+                .unwrap()
+                .get(vm_id)
+                .cloned()
+                .unwrap_or_else(|| "Running".to_string()))
         } else {
             Err(ChvError::NotFound {
                 resource: "vm".to_string(),

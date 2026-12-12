@@ -2345,8 +2345,10 @@ fn now_unix_ms() -> i64 {
 /// **E07/E09 (`nfs` attach carrier):** an `nfs`-class volume carries the
 /// same `nfs` object the create carrier sends (`mount_path`, `fsid`,
 /// `image_type`, `migratable`), resolved by the caller from the same
-/// fresh NFS-facts resolver the create/delete arms use. Non-`nfs` calls
-/// pass `None` and stay byte-identical to the pre-E07 payload.
+/// fresh NFS-facts resolver the create/delete arms use, plus the create
+/// path's O_DIRECT intent (`direct: true` for a migratable volume).
+/// Non-`nfs` calls pass `None` and stay byte-identical to the pre-E07
+/// payload.
 pub(crate) fn volume_attach_spec_json(
     volume_id: &str,
     storage_class: Option<&str>,
@@ -2369,6 +2371,17 @@ pub(crate) fn volume_attach_spec_json(
         // only drop the block, which the agent then refuses (fail closed).
         if let Ok(value) = serde_json::to_value(nfs) {
             payload.insert("nfs".to_string(), value);
+        }
+        // B2: mirror the create carrier's O_DIRECT intent. A migratable
+        // `nfs` volume is created with `direct=true`; without the same key
+        // on the attach carrier the Core definition would carry
+        // `direct: None` and the runtime would reopen it buffered, so the
+        // attach-then-migrate flow would be refused by the buffered-I/O
+        // preflight. Emitted only for the `nfs` class and only when true:
+        // a non-migratable volume stays byte-identical to the pre-fix
+        // payload.
+        if storage_class == Some("nfs") && nfs.migratable {
+            payload.insert("direct".to_string(), serde_json::json!(true));
         }
     }
     // Infallible for these string-valued keys; an empty fallback would

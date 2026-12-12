@@ -48,7 +48,7 @@ use chv_hypervisor_api::{bridge_name_for_network, AddDiskParams, AlwaysInUse};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 /// D-CL1 rule 3, executor half: the durable lease fence consulted before an
 /// explicit `StartVm`/`RebootVm`.
@@ -706,20 +706,21 @@ impl CloudHypervisorCoreRuntime {
             Ok((_export_kind, export_path)) => Ok((handle, export_path)),
             Err(error) => {
                 // The open succeeded (and took the lease) but the attach
-                // failed. Close the session best-effort so the handle/lease
-                // cannot leak; the close's own release failure is logged and
-                // never masks the attach failure.
+                // failed. Close the session so the handle/lease cannot leak;
+                // a failed close is escalated to error because it means the
+                // session may still hold the export (the returned attach
+                // failure is the operator-visible outcome either way).
                 if let Err(close_error) = self
                     .resources
                     .close_volume(volume_id, &handle, Some(op_id))
                     .await
                 {
-                    warn!(
+                    error!(
                         vm_id,
                         volume_id,
                         operation_id = op_id,
                         error = %close_error,
-                        "attach failed and the follow-up volume close also failed; the session may leak"
+                        "attach failed and the follow-up volume close also failed; the session may leak its lease"
                     );
                 }
                 Err(error)
@@ -767,37 +768,70 @@ impl CloudHypervisorCoreRuntime {
             id: Some(attachment.attachment_id.clone()),
             direct: attachment.direct.unwrap_or(false),
         };
-        if let Err(error) = self.adapter.add_disk(vm_id, &params, Some(op_id)).await {
-            // The guest never received the disk: detach and close so the
-            // volume is not left attached/leased to a VM that does not use
-            // it. Both steps are best-effort; the original error wins.
-            if let Err(detach_error) = self
-                .resources
-                .detach_volume_from_vm(&attachment.storage_ref, vm_id, false, Some(op_id))
-                .await
-            {
-                warn!(
+        // M1: a stopped VM must still end up with the disk, either attached to
+        // a live-but-powered-off VMM (Cloud Hypervisor keeps the device
+        // manager alive under `--no-shutdown`, and a later `/vm.boot` boots
+        // that same device set) or staged in the persisted `vm.create`
+        // payload when the VMM process is gone (the next start respawns and
+        // replays it). Always going through `add_disk` for a reachable VMM is
+        // what makes the in-place reboot path carry the disk: persisting only
+        // the payload would be a lie for a graceful stop. A `NotFound` probe
+        // means there is no VMM to attach to, so the payload is the next
+        // boot's source. Any other probe error fails closed — never guess
+        // "stopped" and silently defer a disk.
+        match self.adapter.get_vm_state(vm_id).await {
+            Ok(state) => {
+                info!(
+                    vm_id,
+                    state = %state,
+                    volume_id = %attachment.storage_ref,
+                    operation_id = op_id,
+                    "attaching volume to a reachable VMM (hot-plug or next in-place boot)"
+                );
+                if let Err(error) = self.adapter.add_disk(vm_id, &params, Some(op_id)).await {
+                    // The guest never received the disk: detach and close so
+                    // the volume is not left attached/leased to a VM that does
+                    // not use it. A cleanup failure is escalated to a retryable
+                    // failure (the lease may still be held); otherwise the
+                    // original error is the cause.
+                    let clean = self
+                        .unwind_dynamic_attach(vm_id, &attachment.storage_ref, &handle, op_id)
+                        .await;
+                    return Err(if clean {
+                        Self::map_err(error)
+                    } else {
+                        RuntimeFailure::RuntimeUnavailable
+                    });
+                }
+            }
+            Err(ChvError::NotFound { .. }) => {
+                if let Err(error) = crate::process::persist_disk_for_next_boot(&vm_dir, &params) {
+                    let clean = self
+                        .unwind_dynamic_attach(vm_id, &attachment.storage_ref, &handle, op_id)
+                        .await;
+                    return Err(if clean {
+                        Self::map_err(error)
+                    } else {
+                        RuntimeFailure::RuntimeUnavailable
+                    });
+                }
+                info!(
                     vm_id,
                     volume_id = %attachment.storage_ref,
                     operation_id = op_id,
-                    error = %detach_error,
-                    "hot-plug failed and the follow-up detach also failed"
+                    "attached volume staged in vm-config.json for the next VMM respawn; no VMM is running"
                 );
             }
-            if let Err(close_error) = self
-                .resources
-                .close_volume(&attachment.storage_ref, &handle, Some(op_id))
-                .await
-            {
-                warn!(
-                    vm_id,
-                    volume_id = %attachment.storage_ref,
-                    operation_id = op_id,
-                    error = %close_error,
-                    "hot-plug failed and the follow-up close also failed; the session may leak"
-                );
+            Err(error) => {
+                let clean = self
+                    .unwind_dynamic_attach(vm_id, &attachment.storage_ref, &handle, op_id)
+                    .await;
+                return Err(if clean {
+                    Self::map_err(error)
+                } else {
+                    RuntimeFailure::RuntimeUnavailable
+                });
             }
-            return Err(Self::map_err(error));
         }
         // Track the new handle on an existing in-memory entry only. Creating
         // one here would suppress the durable observed-attachment fallback
@@ -812,6 +846,50 @@ impl CloudHypervisorCoreRuntime {
             }
         }
         Ok(None)
+    }
+
+    /// Undo the stord side of a dynamic attach that will not be used by the
+    /// guest. Returns `true` when both the detach and the close succeeded;
+    /// a failed step is escalated to `error!` and the caller reports a
+    /// retryable `RuntimeUnavailable` so the leaked lease is not silent
+    /// (M2: never warn-only when release fails).
+    async fn unwind_dynamic_attach(
+        &self,
+        vm_id: &str,
+        storage_ref: &str,
+        handle: &str,
+        op_id: &str,
+    ) -> bool {
+        let mut clean = true;
+        if let Err(detach_error) = self
+            .resources
+            .detach_volume_from_vm(storage_ref, vm_id, false, Some(op_id))
+            .await
+        {
+            clean = false;
+            error!(
+                vm_id,
+                volume_id = storage_ref,
+                operation_id = op_id,
+                error = %detach_error,
+                "attach failed and the follow-up detach also failed; the session may stay bound to the VM"
+            );
+        }
+        if let Err(close_error) = self
+            .resources
+            .close_volume(storage_ref, handle, Some(op_id))
+            .await
+        {
+            clean = false;
+            error!(
+                vm_id,
+                volume_id = storage_ref,
+                operation_id = op_id,
+                error = %close_error,
+                "attach failed and the follow-up close also failed; the session may leak its lease"
+            );
+        }
+        clean
     }
 
     /// E07: dynamically detach one storage volume from a running VM.
@@ -841,6 +919,7 @@ impl CloudHypervisorCoreRuntime {
         {
             return Err(RuntimeFailure::InvalidRequest);
         }
+        let vm_dir = vm_runtime_dir(&self.runtime_dir, vm_id);
         match self
             .adapter
             .remove_device(vm_id, attachment_id.as_str(), Some(op_id))
@@ -848,6 +927,11 @@ impl CloudHypervisorCoreRuntime {
         {
             Ok(()) => {}
             Err(ChvError::NotFound { .. }) => {
+                // A stopped VM has no live VMM device to remove, but the
+                // attachment may have been staged into `vm-config.json` by
+                // M1's stopped-attach path. Drop it there too so the next
+                // boot does not resurrect a volume the desired state removed.
+                crate::process::persist_hot_removed_device(&vm_dir, attachment_id.as_str());
                 warn!(
                     vm_id,
                     device_id = %attachment_id,

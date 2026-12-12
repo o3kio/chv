@@ -2294,31 +2294,56 @@ async fn live_vm_has_disk(api_socket: &Path, params: &AddDiskParams) -> Result<b
 /// an already-applied hotplug (the guest has the disk either way; only the
 /// respawn fidelity degrades, which the warning names).
 fn persist_hot_added_disk(vm_dir: &Path, params: &AddDiskParams) {
+    if let Err(error) = persist_disk_for_next_boot(vm_dir, params) {
+        warn!(
+            vm_dir = %vm_dir.display(),
+            error = %error,
+            "hot-added disk not persisted; the VMM respawn would drop it"
+        );
+    }
+}
+
+/// Fallible form of [`persist_hot_added_disk`] for the case where persistence
+/// is the *only* effect — a stopped VM cannot hot-plug, so the journaled
+/// attachment must reach the persisted `vm.create` payload that the next VMM
+/// respawn replays (M1). A failure here is the attach's failure: reporting
+/// success would promise the guest a disk that no future boot will carry.
+pub(crate) fn persist_disk_for_next_boot(
+    vm_dir: &Path,
+    params: &AddDiskParams,
+) -> Result<(), ChvError> {
     let path = vm_config_file(vm_dir);
-    let body = match std::fs::read_to_string(&path) {
-        Ok(body) => body,
-        Err(error) => {
-            warn!(vm_dir = %vm_dir.display(), error = %error, "hot-added disk not persisted: vm-config.json unreadable");
-            return;
-        }
-    };
-    let mut payload: serde_json::Value = match serde_json::from_str(&body) {
-        Ok(payload) => payload,
-        Err(error) => {
-            warn!(vm_dir = %vm_dir.display(), error = %error, "hot-added disk not persisted: vm-config.json unparseable");
-            return;
-        }
-    };
+    let body = std::fs::read_to_string(&path).map_err(|error| ChvError::Internal {
+        reason: format!(
+            "cannot persist disk for the next boot: {} is unreadable: {error}",
+            path.display()
+        ),
+    })?;
+    let mut payload: serde_json::Value =
+        serde_json::from_str(&body).map_err(|error| ChvError::Internal {
+            reason: format!(
+                "cannot persist disk for the next boot: {} is unparseable: {error}",
+                path.display()
+            ),
+        })?;
     let Some(object) = payload.as_object_mut() else {
-        warn!(vm_dir = %vm_dir.display(), "hot-added disk not persisted: vm-config.json is not an object");
-        return;
+        return Err(ChvError::Internal {
+            reason: format!(
+                "cannot persist disk for the next boot: {} is not an object",
+                path.display()
+            ),
+        });
     };
     let disks = object
         .entry("disks")
         .or_insert_with(|| serde_json::Value::Array(Vec::new()));
     let Some(disks) = disks.as_array_mut() else {
-        warn!(vm_dir = %vm_dir.display(), "hot-added disk not persisted: vm-config.json disks is not an array");
-        return;
+        return Err(ChvError::Internal {
+            reason: format!(
+                "cannot persist disk for the next boot: {} disks is not an array",
+                path.display()
+            ),
+        });
     };
     let path_text = params.path.to_string_lossy().to_string();
     if disks.iter().any(|disk| {
@@ -2328,7 +2353,7 @@ fn persist_hot_added_disk(vm_dir: &Path, params: &AddDiskParams) {
             .is_some_and(|id| disk.get("id").and_then(|v| v.as_str()) == Some(id))
             || disk.get("path").and_then(|v| v.as_str()) == Some(path_text.as_str())
     }) {
-        return;
+        return Ok(());
     }
     let mut disk_obj = serde_json::Map::new();
     disk_obj.insert("path".into(), serde_json::Value::from(path_text));
@@ -2353,14 +2378,17 @@ fn persist_hot_added_disk(vm_dir: &Path, params: &AddDiskParams) {
         disk_obj.insert("direct".into(), serde_json::Value::from(true));
     }
     disks.push(serde_json::Value::Object(disk_obj));
-    if let Err(error) = std::fs::write(&path, payload.to_string()) {
-        warn!(vm_dir = %vm_dir.display(), error = %error, "hot-added disk not persisted: vm-config.json write failed");
-    }
+    std::fs::write(&path, payload.to_string()).map_err(|error| ChvError::Internal {
+        reason: format!(
+            "cannot persist disk for the next boot: writing {} failed: {error}",
+            path.display()
+        ),
+    })
 }
 
 /// Remove a hot-removed device from the persisted `vm.create` payload.
 /// Best effort, same rationale as [`persist_hot_added_disk`].
-fn persist_hot_removed_device(vm_dir: &Path, device_id: &str) {
+pub(crate) fn persist_hot_removed_device(vm_dir: &Path, device_id: &str) {
     let path = vm_config_file(vm_dir);
     let Ok(body) = std::fs::read_to_string(&path) else {
         return;

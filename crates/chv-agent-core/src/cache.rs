@@ -1477,7 +1477,16 @@ impl NodeCache {
         let mut buffered: Vec<String> = spec
             .disks
             .into_iter()
-            .filter(|disk| disk.nfs.is_some() && disk.direct != Some(true))
+            .filter(|disk| {
+                // m2: the create carrier may mark a class-`nfs` disk without
+                // embedding the `nfs` block (a reconcile fragment from an
+                // older projection, or a hand-built definition). The class
+                // alone is enough to know the disk lives on a shared export,
+                // so an absent block must not smuggle a buffered disk past
+                // the O_DIRECT preflight.
+                (disk.nfs.is_some() || disk.backend_class.as_deref() == Some("nfs"))
+                    && disk.direct != Some(true)
+            })
             .map(|disk| disk.volume_id)
             .collect();
         buffered.sort();
@@ -3076,15 +3085,22 @@ mod tests {
             id: "vm-1".to_string(),
             kind: "vm".to_string(),
             generation: "1".to_string(),
-            spec_json: br#"{"name":"vm-1","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[{"volume_id":"vol-buffered","nfs":{"mount_path":"/mnt/chv-shared","fsid":"fs-1","image_type":"raw","migratable":true}},{"volume_id":"vol-direct","nfs":{"mount_path":"/mnt/chv-shared","fsid":"fs-1","image_type":"raw","migratable":true},"direct":true},{"volume_id":"vol-local","direct":false}],"nics":[]}"#.to_vec(),
+            spec_json: br#"{"name":"vm-1","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[{"volume_id":"vol-buffered","nfs":{"mount_path":"/mnt/chv-shared","fsid":"fs-1","image_type":"raw","migratable":true}},{"volume_id":"vol-direct","nfs":{"mount_path":"/mnt/chv-shared","fsid":"fs-1","image_type":"raw","migratable":true},"direct":true},{"volume_id":"vol-class-only","backend_class":"nfs"},{"volume_id":"vol-local","direct":false}],"nics":[]}"#.to_vec(),
             policy_json: vec![],
             updated_at: "2024-01-01T00:00:00Z".to_string(),
             updated_by: "cp".to_string(),
         });
         assert_eq!(
             cache.buffered_nfs_volumes("vm-1"),
-            Ok(vec!["vol-buffered".to_string()]),
-            "only an nfs disk without direct=true is a buffered shared disk"
+            Ok(vec![
+                "vol-buffered".to_string(),
+                // m2: the class alone identifies a shared-export disk. An
+                // older/reconcile fragment may lack the embedded `nfs`
+                // block, but it must not smuggle a buffered disk past the
+                // O_DIRECT preflight.
+                "vol-class-only".to_string(),
+            ]),
+            "an nfs disk without direct=true is buffered, with or without the nfs block"
         );
         assert_eq!(
             cache.buffered_nfs_volumes("vm-absent"),

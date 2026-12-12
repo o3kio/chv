@@ -180,7 +180,10 @@ impl NfsMountRecord {
 /// ownership the probe could not read) are not compared: there is no value
 /// to disagree with, and treating absence as divergence would strand every
 /// mixed-version fleet. A target that reports an identity is compared with
-/// every other fresh eligible row that also reports one.
+/// every other fresh eligible row that also reports one **for the same
+/// export** (m3): two nodes mounting different exports may legitimately run
+/// different service identities, and comparing them would refuse valid
+/// placement.
 pub fn nfs_uid_mismatch(
     target: &NfsMountRecord,
     rows: &[NfsMountRecord],
@@ -190,8 +193,15 @@ pub fn nfs_uid_mismatch(
     let (Some(target_uid), Some(target_gid)) = (target.uid, target.gid) else {
         return None;
     };
+    // Compare only the same export: the fsid is the wire identity, and the
+    // normalized mount path (trailing separators ignored) is the local
+    // spelling of it. A node reporting a different share is not evidence
+    // about this export's owner.
+    let target_mount = target.mount_path.trim_end_matches('/');
     for other in rows {
         if other.node_id == target.node_id
+            || other.fsid != target.fsid
+            || other.mount_path.trim_end_matches('/') != target_mount
             || !other.is_fresh(now_ms, max_age_ms)
             || !other.is_eligible()
         {
@@ -899,6 +909,45 @@ mod tests {
                 .await
                 .expect("gate"),
             None
+        );
+    }
+
+    /// m3: the UID/GID identity is a property of an export, not of the
+    /// cluster. Two nodes mounting different exports may legitimately run
+    /// different service identities, so a divergent numeric owner on a
+    /// different fsid/mount path must not refuse placement.
+    #[tokio::test]
+    async fn placement_gate_ignores_uid_divergence_on_a_different_export() {
+        let db = TestDb::new().await;
+        let repo = NodeRepository::new(db.pool.clone());
+        let mounts = NfsMountRepository::new(db.pool.clone());
+
+        let alpha = node_with_classes(&db.pool, "uid-other-export-alpha", Some(&["nfs"])).await;
+        let beta = node_with_classes(&db.pool, "uid-other-export-beta", Some(&["nfs"])).await;
+
+        // Alpha mounts a *different* export with a different owner.
+        let mut alpha_fact = fresh_fact(alpha);
+        alpha_fact.uid = Some(9_001);
+        alpha_fact.gid = Some(9_002);
+        alpha_fact.fsid = "00000000000000ff".into();
+        alpha_fact.mount_path = "/mnt/other-export".into();
+        alpha_fact.export_source = "10.0.0.9:/export/other".into();
+        mounts
+            .upsert(&alpha_fact)
+            .await
+            .expect("upsert alpha facts");
+
+        let mut beta_fact = fresh_fact(beta.clone());
+        beta_fact.uid = Some(9_101);
+        beta_fact.gid = Some(9_102);
+        mounts.upsert(&beta_fact).await.expect("upsert beta facts");
+
+        assert_eq!(
+            repo.node_nfs_placement_rejection(&beta, "test")
+                .await
+                .expect("gate"),
+            None,
+            "a different export's owner is not evidence about this export"
         );
     }
 }

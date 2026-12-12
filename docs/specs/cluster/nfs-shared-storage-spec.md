@@ -500,7 +500,10 @@ the operator retries after inspecting which host holds the lease. A volume
 destroy is also refused while the lease is live: `NFS_LEASE_HELD` at accept and
 again at dispatch, so the holder must release (or the lease must expire) first.
 `fenced`/`suspect` rows refuse regardless of expiry and require operator
-reconciliation. A filesystem race cannot produce two winners because the
+reconciliation. The operator route requires the inspected holder + epoch, a
+second confirmation re-typing the holder (and, for `suspect`, echoing the
+durable `violation_reason`), and a recorded reason; it is an attestation, not a
+liveness probe. A filesystem race cannot produce two winners because the
 filesystem is not the arbiter (D-CL1).
 
 ### 9.4 Split-brain (two writers)
@@ -508,8 +511,13 @@ filesystem is not the arbiter (D-CL1).
 Possible only if the lease is bypassed (manual open) or export identity differs.
 The recorded `holder_node_id` refuses an attach by another live node. Resolution:
 stop the losing VM and use an audited, operator-only `force-release` after
-confirming the old holder dead — never automatic. A write canary/checksum is not
-a substitute for the lease.
+confirming the old holder dead — never automatic. The force-release is an
+operator **attestation**, not a mechanical proof: the API records who asserted
+what, but it cannot observe the holder's liveness. A partitioned holder can keep
+writing until its own renewal ladder self-pauses (the CP-unavailable rule in
+§5.6), so the dual-write window is bounded by that self-pause plus the epoch
+fence, not by the force-release call. A write canary/checksum is not a
+substitute for the lease.
 
 ### 9.5 ENOSPC
 
