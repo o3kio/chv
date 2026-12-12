@@ -368,8 +368,8 @@ e04snap4b` (raw extract `marker-retention.txt`):
 | Time | `snapshot_op` | CP row |
 |---|---|---|
 | `21:12:08` | `create` | `Accepted` |
-| `21:12:08`–`21:12:41` | `create` | `RetryPending` (CP observation loop) |
-| after the terminal outcome | NULL | `Failed` |
+| `21:12:08`–`21:12:39` | `create` | `RetryPending` (CP observation loop) |
+| `21:12:40` onward | NULL | `Failed` |
 
 That is the #938 marker rule live: the in-flight marker is retained while the
 execution is non-terminal (including `RetryPending`) and cleared only by the
