@@ -854,11 +854,21 @@ assert_contains "node enrolled and visible via BFF" "$NODE_LIST" "${NODE_ID}" ||
 assert_contains "node state TenantReady" "$NODE_LIST" "TenantReady" || true
 assert_contains "node health healthy" "$NODE_LIST" '"health": "healthy"' || true
 
-# NOTE: `chvctl health check|cluster|report` all target /v1/health* routes
-# that the BFF-backed control-plane HTTP surface does not implement (501/
-# 404 NOT_IMPLEMENTED) — a chvctl/BFF surface gap recorded in the M4.1
-# evidence and tracked in an issue, not a deployment failure. The node-list
-# checks above (state TenantReady + health healthy) are the readiness gate.
+# Management-plane health surface. `chvctl health check|report|cluster` map to
+# /v1/health, /v1/nodes/{id}/health and /v1/cluster/health, which the BFF does
+# implement (#320/#330); the old note here claimed they were 501/404 and was
+# stale. Assert the liveness aggregate and the per-node freshness rather than
+# trusting the node-list projection alone — a node whose inventory went stale
+# still lists TenantReady, which is exactly how the m4.7 F3 regression slipped
+# past this gate.
+HEALTH_CHECK="$(qual_chvctl --output json health check 2>/dev/null || true)"
+qual_info "health check: ${HEALTH_CHECK}"
+assert_contains "control-plane health check status ok" "$HEALTH_CHECK" '"status": "ok"'
+assert_contains "control-plane health check database reachable" "$HEALTH_CHECK" '"database": "reachable"'
+NODE_HEALTH="$(qual_chvctl --output json health report "$NODE_ID" 2>/dev/null || true)"
+qual_info "node health report: ${NODE_HEALTH}"
+assert_contains "node health report not stale" "$NODE_HEALTH" '"stale": false'
+assert_contains "node health report carries capacity evidence" "$NODE_HEALTH" '"health_raw"'
 
 # ---------------------------------------------------------------------------
 # 5. Deployment map (for scenario scripts) + summary
