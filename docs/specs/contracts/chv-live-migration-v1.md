@@ -186,6 +186,7 @@ isolation (D-CL7); and the absence of another in-flight migration for the VM.
 | `MIGRATION_UNSUPPORTED_QCOW2` | Any migratable volume is qcow2 (Cloud Hypervisor image locking). |
 | `MIGRATION_VOLUME_READ_ONLY` | A migratable volume is `read_only`; v1 has no shared read-only `nfs` mode. |
 | `MIGRATION_DISK_BUFFERED_IO` | A migratable disk is not opened with `direct=true` (O_DIRECT); shared-export page caches would be incoherent. |
+| `MIGRATION_DISK_SPEC_UNRESOLVED` | The source cannot read/parse the applied disk fragment, so it cannot prove `direct=true`; fail closed instead of assuming all disks are direct. |
 | `MIGRATION_UNSUPPORTED_NETWORK` | Any NIC is NAT, overlay/VXLAN, SR-IOV, passthrough, or otherwise not access-mode/bridged. |
 | `MIGRATION_UNSUPPORTED_NAT` | Explicit NAT refusal, kept distinct for operator clarity. |
 | `MIGRATION_CPU_INCOMPATIBLE` | Destination lacks a required CPU model/feature. |

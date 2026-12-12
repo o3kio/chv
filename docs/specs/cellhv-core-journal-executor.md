@@ -56,9 +56,10 @@ executor's single full-side-effect effector: for an acquired `CreateVm` it is
 responsible for the entire VM bring-up that the legacy reconcile path
 (`prepare_vm_resources`) used to do — stord volume open/attach, nwd
 topology/NIC setup, the VM runtime directory, and the Cloud Hypervisor
-create. Start/stop/reboot/delete go straight to the adapter; `UpdateVm` and
-the attach/detach operations are `Unsupported` (fail-closed, out of the
-RC-lifecycle until the M2.2b/M3 projection work).
+create. Start/stop/reboot/delete go straight to the adapter; `UpdateVm` stays
+`Unsupported` (fail-closed). Attach/detach are supported (M3): the runtime
+opens under the lease, hot-plugs/removes the device, and persists the disk for
+the next respawn.
 
 - **Request envelope.** The journaled `operation.request` is the canonical
   envelope `{"command": {...}, "expected_vm_version": N}`. The effector

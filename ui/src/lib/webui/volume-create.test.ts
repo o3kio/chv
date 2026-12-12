@@ -69,9 +69,12 @@ describe('volume-create form helpers (#513 DP10)', () => {
 		});
 
 		it('rejects aliases and case variants, mirroring the server', () => {
-			expect(validateStorageClass('LOCAL')).toMatch(/local, iscsi, ceph, lvm/);
-			expect(validateStorageClass('localdisk')).toMatch(/local, iscsi, ceph, lvm/);
-			expect(validateStorageClass('nfs')).toMatch(/local, iscsi, ceph, lvm/);
+			expect(validateStorageClass('LOCAL')).toMatch(/local, iscsi, ceph, lvm, nfs/);
+			expect(validateStorageClass('localdisk')).toMatch(/local, iscsi, ceph, lvm, nfs/);
+		});
+
+		it('accepts nfs (the E07 shared storage class)', () => {
+			expect(validateStorageClass('nfs')).toBeNull();
 		});
 	});
 

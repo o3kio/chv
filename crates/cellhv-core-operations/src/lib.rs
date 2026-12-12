@@ -81,7 +81,12 @@ pub enum MutationCommand {
     },
     DetachVolume {
         vm_id: VmId,
+        /// The attachment being removed (the CH disk / device id).
         attachment_id: String,
+        /// The backing volume id (stord session identity). Carried so the
+        /// effector can detach+close without deriving it from the attachment
+        /// id, whose equality is only a legacy convention.
+        storage_ref: String,
     },
     AttachNetwork {
         vm_id: VmId,
@@ -872,19 +877,80 @@ impl OperationService {
                 RequestedPowerState::Stopped,
             )?)),
             MutationCommand::AttachVolume { vm_id, attachment } => {
-                let _ = (vm_id, attachment);
-                Err(OperationServiceError::Invalid(
-                    "dynamic attach/detach is unsupported for Core M1".to_string(),
-                ))
+                // E07: dynamic attach is a dedicated attachment operation.
+                // The command carries the validated storage attachment; the
+                // authority builds the next VM definition by appending it so
+                // the durable desired topology changes through the journal,
+                // never through an inline side effect.
+                attachment
+                    .validate()
+                    .map_err(|error| OperationServiceError::Invalid(error.to_string()))?;
+                let mut current = self.store.get_vm(vm_id)?;
+                if let Some(existing) = current
+                    .storage
+                    .iter()
+                    .find(|item| item.attachment_id == attachment.attachment_id)
+                {
+                    if existing == attachment {
+                        // Idempotent convergence (review major 3): a prior
+                        // attempt may have advanced the accepted desired
+                        // topology and then failed in the executor. A fresh
+                        // retry (new operation id) must converge, not be
+                        // refused as "already attached": advance the version
+                        // and re-execute — the runtime hot-plug is itself
+                        // idempotent. A genuinely different attachment under
+                        // the same id still conflicts below.
+                        current.resource_version = expected_next(expected)?;
+                        return Ok(Some(current));
+                    }
+                    return Err(OperationServiceError::Invalid(format!(
+                        "attachment {} is already attached to vm {}",
+                        attachment.attachment_id, vm_id
+                    )));
+                }
+                // One volume is one writable backing: a second attachment
+                // row for the same `storage_ref` would open the same file
+                // twice. Refuse at the authority so it never reaches stord.
+                if current
+                    .storage
+                    .iter()
+                    .any(|item| item.storage_ref == attachment.storage_ref)
+                {
+                    return Err(OperationServiceError::Invalid(format!(
+                        "volume {} is already attached to vm {}",
+                        attachment.storage_ref, vm_id
+                    )));
+                }
+                current.storage.push(attachment.clone());
+                current.resource_version = expected_next(expected)?;
+                current
+                    .validate()
+                    .map_err(|error| OperationServiceError::Invalid(error.to_string()))?;
+                Ok(Some(current))
             }
             MutationCommand::DetachVolume {
                 vm_id,
                 attachment_id,
+                ..
             } => {
-                let _ = (vm_id, attachment_id);
-                Err(OperationServiceError::Invalid(
-                    "dynamic attach/detach is unsupported for Core M1".to_string(),
-                ))
+                // E07: a detach is the dedicated removal operation. A missing
+                // attachment converges idempotently (review major 3): a prior
+                // attempt may have advanced the accepted desired topology and
+                // then failed in the executor, so a fresh retry must not be
+                // refused as "not attached". Advancing the version and
+                // re-executing lets the runtime's own NotFound arm finish the
+                // removal/close.
+                let mut current = self.store.get_vm(vm_id)?;
+                let before = current.storage.len();
+                current
+                    .storage
+                    .retain(|item| item.attachment_id != *attachment_id);
+                if current.storage.len() == before {
+                    current.resource_version = expected_next(expected)?;
+                    return Ok(Some(current));
+                }
+                current.resource_version = expected_next(expected)?;
+                Ok(Some(current))
             }
             MutationCommand::AttachNetwork { vm_id, attachment } => {
                 let _ = (vm_id, attachment);
@@ -1692,6 +1758,260 @@ mod tests {
             .submit(submission(detach_cmd, "op-3", "detach", 1))
             .unwrap_err();
         assert!(err.to_string().contains("unsupported for Core M1"));
+    }
+
+    #[test]
+    fn volume_attach_detach_build_the_next_topology_through_the_journal() {
+        let (_dir, _path, mut service) = service();
+        let vm_id = VmId::new("a").unwrap();
+        service
+            .submit(submission(
+                MutationCommand::CreateVm {
+                    definition: vm("a"),
+                },
+                "op-1",
+                "create",
+                1,
+            ))
+            .unwrap();
+
+        let attachment = cellhv_core_types::StorageAttachmentRef {
+            attachment_id: "disk-1".to_owned(),
+            storage_ref: "vol-1".to_owned(),
+            read_only: false,
+            size_bytes: None,
+            seed_from: None,
+            backend_class: None,
+            nfs_mount_path: None,
+            nfs_fsid: None,
+            image_type: None,
+            migratable: None,
+            direct: None,
+            locator: None,
+        };
+        service
+            .submit(submission(
+                MutationCommand::AttachVolume {
+                    vm_id: vm_id.clone(),
+                    attachment: attachment.clone(),
+                },
+                "op-2",
+                "attach",
+                1,
+            ))
+            .unwrap();
+        let after_attach = service.vm(&vm_id).unwrap();
+        assert_eq!(after_attach.storage, vec![attachment.clone()]);
+        assert_eq!(after_attach.resource_version.get(), 2);
+
+        // Review major 3: a fresh retry after a prior accepted attempt
+        // advanced the topology must converge, not be refused as "already
+        // attached". The same attachment is accepted and the version moves.
+        service
+            .submit(submission(
+                MutationCommand::AttachVolume {
+                    vm_id: vm_id.clone(),
+                    attachment: attachment.clone(),
+                },
+                "op-3",
+                "attach-again",
+                2,
+            ))
+            .unwrap();
+        let after_retry = service.vm(&vm_id).unwrap();
+        assert_eq!(after_retry.storage, vec![attachment.clone()]);
+        assert_eq!(after_retry.resource_version.get(), 3);
+
+        // A *different* attachment under the same device id is still refused.
+        let err = service
+            .submit(submission(
+                MutationCommand::AttachVolume {
+                    vm_id: vm_id.clone(),
+                    attachment: cellhv_core_types::StorageAttachmentRef {
+                        read_only: true,
+                        ..attachment.clone()
+                    },
+                },
+                "op-3b",
+                "attach-conflicting-spec",
+                3,
+            ))
+            .unwrap_err();
+        assert!(err.to_string().contains("is already attached"), "{err}");
+
+        // The same backing volume under a different device id is the same
+        // writable file; it is refused too.
+        let err = service
+            .submit(submission(
+                MutationCommand::AttachVolume {
+                    vm_id: vm_id.clone(),
+                    attachment: cellhv_core_types::StorageAttachmentRef {
+                        attachment_id: "disk-2".to_owned(),
+                        ..attachment.clone()
+                    },
+                },
+                "op-3c",
+                "attach-second-id",
+                3,
+            ))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("volume vol-1 is already attached"),
+            "{err}"
+        );
+
+        // A fresh detach of an attachment the VM no longer carries converges
+        // (a prior attempt may have removed it from the journal and then
+        // failed in the executor). The runtime's own NotFound arm finishes.
+        service
+            .submit(submission(
+                MutationCommand::DetachVolume {
+                    vm_id: vm_id.clone(),
+                    attachment_id: "disk-missing".to_owned(),
+                    storage_ref: "vol-missing".to_owned(),
+                },
+                "op-4",
+                "detach-missing",
+                3,
+            ))
+            .unwrap();
+        let after_noop_detach = service.vm(&vm_id).unwrap();
+        assert_eq!(after_noop_detach.storage, vec![attachment.clone()]);
+        assert_eq!(after_noop_detach.resource_version.get(), 4);
+
+        service
+            .submit(submission(
+                MutationCommand::DetachVolume {
+                    vm_id: vm_id.clone(),
+                    attachment_id: "disk-1".to_owned(),
+                    storage_ref: "vol-1".to_owned(),
+                },
+                "op-5",
+                "detach",
+                4,
+            ))
+            .unwrap();
+        assert!(service.vm(&vm_id).unwrap().storage.is_empty());
+    }
+
+    /// Review major 3: the accept path advances the durable desired topology
+    /// before the executor runs. A terminal executor failure leaves that
+    /// topology advanced, so a fresh retry (new operation id/key) must
+    /// converge instead of being refused as "already attached" / "not
+    /// attached".
+    #[test]
+    fn terminal_attach_or_detach_failure_then_retry_converges() {
+        let (_dir, _path, mut service) = service();
+        let vm_id = VmId::new("a").unwrap();
+        service
+            .submit(submission(
+                MutationCommand::CreateVm {
+                    definition: vm("a"),
+                },
+                "op-create",
+                "create",
+                1,
+            ))
+            .unwrap();
+
+        let attachment = cellhv_core_types::StorageAttachmentRef {
+            attachment_id: "disk-1".to_owned(),
+            storage_ref: "vol-1".to_owned(),
+            read_only: false,
+            size_bytes: None,
+            seed_from: None,
+            backend_class: None,
+            nfs_mount_path: None,
+            nfs_fsid: None,
+            image_type: None,
+            migratable: None,
+            direct: None,
+            locator: None,
+        };
+
+        // Accept the attach, then terminally fail it in the executor.
+        service
+            .submit(submission(
+                MutationCommand::AttachVolume {
+                    vm_id: vm_id.clone(),
+                    attachment: attachment.clone(),
+                },
+                "op-attach-fail",
+                "attach-fail",
+                1,
+            ))
+            .unwrap();
+        let attach_id = OperationId::new("op-attach-fail").unwrap();
+        let token = AttemptToken::new("attempt-attach").unwrap();
+        service.claim_attempt(&attach_id, &token).unwrap();
+        service
+            .finish(
+                &attach_id,
+                &token,
+                TerminalOutcome::Failed(serde_json::json!({"code": "RUNTIME_UNAVAILABLE"})),
+            )
+            .unwrap();
+        assert_eq!(service.vm(&vm_id).unwrap().storage.len(), 1);
+        assert_eq!(service.vm(&vm_id).unwrap().resource_version.get(), 2);
+
+        // Fresh retry: same attachment, new operation id/key, live version.
+        service
+            .submit(submission(
+                MutationCommand::AttachVolume {
+                    vm_id: vm_id.clone(),
+                    attachment: attachment.clone(),
+                },
+                "op-attach-retry",
+                "attach-retry",
+                2,
+            ))
+            .expect("a retry after a terminal attach failure must converge, not conflict");
+        assert_eq!(
+            service.vm(&vm_id).unwrap().storage,
+            vec![attachment.clone()]
+        );
+        assert_eq!(service.vm(&vm_id).unwrap().resource_version.get(), 3);
+
+        // Same shape for detach: accept, terminally fail, then retry.
+        service
+            .submit(submission(
+                MutationCommand::DetachVolume {
+                    vm_id: vm_id.clone(),
+                    attachment_id: attachment.attachment_id.clone(),
+                    storage_ref: attachment.storage_ref.clone(),
+                },
+                "op-detach-fail",
+                "detach-fail",
+                3,
+            ))
+            .unwrap();
+        let detach_id = OperationId::new("op-detach-fail").unwrap();
+        let token = AttemptToken::new("attempt-detach").unwrap();
+        service.claim_attempt(&detach_id, &token).unwrap();
+        service
+            .finish(
+                &detach_id,
+                &token,
+                TerminalOutcome::Failed(serde_json::json!({"code": "RUNTIME_UNAVAILABLE"})),
+            )
+            .unwrap();
+        assert!(service.vm(&vm_id).unwrap().storage.is_empty());
+        assert_eq!(service.vm(&vm_id).unwrap().resource_version.get(), 4);
+
+        service
+            .submit(submission(
+                MutationCommand::DetachVolume {
+                    vm_id: vm_id.clone(),
+                    attachment_id: attachment.attachment_id.clone(),
+                    storage_ref: attachment.storage_ref.clone(),
+                },
+                "op-detach-retry",
+                "detach-retry",
+                4,
+            ))
+            .expect("a retry after a terminal detach failure must converge, not conflict");
+        assert!(service.vm(&vm_id).unwrap().storage.is_empty());
+        assert_eq!(service.vm(&vm_id).unwrap().resource_version.get(), 5);
     }
 
     #[test]

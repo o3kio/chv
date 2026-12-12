@@ -281,6 +281,12 @@ pub(crate) async fn resolve_nfs_mount_record(
             reason: format!("failed to check nfs facts for node {node_id} on {surface}: {e}"),
         })?
     {
+        if reason.trim_start().starts_with("NFS_UID_MISMATCH:") {
+            return Err(ChvError::AccessDenied {
+                resource: format!("nfs export for node {node_id}"),
+                reason,
+            });
+        }
         return Err(ChvError::InvalidArgument {
             field: "nfs".to_string(),
             reason,
@@ -851,27 +857,44 @@ impl Orchestrator {
                         );
                     }
                 } else {
-                    // Permanently failed after exhausting retries
-                    if let Err(update_err) = self
-                        .operation_repo
-                        .update_status(&OperationStatusUpdateInput {
-                            operation_id: OperationId::new(row.operation_id.clone()).map_err(
-                                |e| ChvError::Internal {
-                                    reason: format!("invalid operation_id: {e}"),
-                                },
-                            )?,
-                            status: OperationStatus::Failed,
-                            error_code: Some("DISPATCH_FAILED".into()),
-                            error_message: Some(format!(
-                                "permanently failed after {} retries: {}",
-                                MAX_DISPATCH_RETRIES, e
-                            )),
-                            observed_generation: None,
-                            updated_by: Some("orchestrator".into()),
-                            updated_unix_ms: now_unix_ms(),
-                        })
-                        .await
-                    {
+                    // Permanently failed after exhausting retries. A terminal
+                    // Attach/Detach failure must also revert the optimistic
+                    // desired topology (review major 4), atomically with the
+                    // status write.
+                    let status_update = OperationStatusUpdateInput {
+                        operation_id: OperationId::new(row.operation_id.clone()).map_err(|e| {
+                            ChvError::Internal {
+                                reason: format!("invalid operation_id: {e}"),
+                            }
+                        })?,
+                        status: OperationStatus::Failed,
+                        error_code: Some("DISPATCH_FAILED".into()),
+                        error_message: Some(format!(
+                            "permanently failed after {} retries: {}",
+                            MAX_DISPATCH_RETRIES, e
+                        )),
+                        observed_generation: None,
+                        updated_by: Some("orchestrator".into()),
+                        updated_unix_ms: now_unix_ms(),
+                    };
+                    let outcome = if matches!(
+                        row.operation_type.as_str(),
+                        "AttachVolume" | "DetachVolume"
+                    ) {
+                        self.complete_volume_topology_failure(row, &status_update, false)
+                            .await
+                            .map(|_| ())
+                    } else {
+                        self.operation_repo
+                            .update_status(&status_update)
+                            .await
+                            .map_err(|error| ChvError::Internal {
+                                reason: format!(
+                                    "failed to update operation status after exhausting retries: {error}"
+                                ),
+                            })
+                    };
+                    if let Err(update_err) = outcome {
                         error!(
                             operation_id = %row.operation_id,
                             error = %update_err,
@@ -1427,24 +1450,33 @@ impl Orchestrator {
         // removed host; terminalize the operation the same way the removal
         // transaction would have.
         if self.node_is_removed(node_id).await? {
-            self.operation_repo
-                .complete_if_active(&OperationStatusUpdateInput {
-                    operation_id: OperationId::new(row.operation_id.clone()).map_err(|e| {
-                        ChvError::Internal {
-                            reason: format!("invalid operation_id: {e}"),
-                        }
-                    })?,
-                    status: OperationStatus::Failed,
-                    error_code: Some("NODE_REMOVED".into()),
-                    error_message: Some(format!("node {node_id} was removed")),
-                    observed_generation: None,
-                    updated_by: Some("orchestrator".into()),
-                    updated_unix_ms: now_unix_ms(),
-                })
-                .await
-                .map_err(|e| ChvError::Internal {
-                    reason: format!("failed to terminalize operation for a removed node: {e}"),
-                })?;
+            let status_update = OperationStatusUpdateInput {
+                operation_id: OperationId::new(row.operation_id.clone()).map_err(|e| {
+                    ChvError::Internal {
+                        reason: format!("invalid operation_id: {e}"),
+                    }
+                })?,
+                status: OperationStatus::Failed,
+                error_code: Some("NODE_REMOVED".into()),
+                error_message: Some(format!("node {node_id} was removed")),
+                observed_generation: None,
+                updated_by: Some("orchestrator".into()),
+                updated_unix_ms: now_unix_ms(),
+            };
+            if matches!(row.operation_type.as_str(), "AttachVolume" | "DetachVolume") {
+                // Review major 4: a removed node never ran the attach/detach,
+                // so the optimistic desired topology must be reverted here
+                // too, atomically with the terminal NODE_REMOVED status.
+                self.complete_volume_topology_failure(row, &status_update, true)
+                    .await?;
+            } else {
+                self.operation_repo
+                    .complete_if_active(&status_update)
+                    .await
+                    .map_err(|e| ChvError::Internal {
+                        reason: format!("failed to terminalize operation for a removed node: {e}"),
+                    })?;
+            }
             warn!(
                 operation_id = %row.operation_id,
                 operation_type = %row.operation_type,
@@ -1602,7 +1634,10 @@ impl Orchestrator {
             }
             "AttachVolume" => {
                 let corr = row.correlation_id.as_deref().unwrap_or("");
-                let vm_id = corr.strip_prefix("vm=").unwrap_or(corr);
+                let vm_id = corr
+                    .strip_prefix("vm=")
+                    .and_then(|s| s.split(':').next())
+                    .unwrap_or(corr);
                 // E07/E09: an `nfs` attach carries the same fresh export
                 // identity the create carrier does, so the agent's open and
                 // lease hint cannot disagree with the dispatch that minted
@@ -2234,22 +2269,24 @@ impl Orchestrator {
 
         match ack {
             Ok(result) => {
-                let status = result
-                    .result
-                    .as_ref()
-                    .map(|r| r.status.as_str())
-                    .unwrap_or("OK");
+                // B1: the agent reports `"ok"` only after the executor
+                // reached a terminal success. A terminal Core failure carries
+                // its typed code in `error_code`; carry it through to the
+                // operation row instead of discarding it, so the operator
+                // surface keeps the machine-readable cause.
+                let (status, agent_error_code, human_summary) = match result.result {
+                    Some(meta) => (meta.status, meta.error_code, meta.human_summary),
+                    None => ("OK".to_string(), String::new(), String::new()),
+                };
                 let accepted = status.eq_ignore_ascii_case("ok");
                 let final_status = if accepted {
                     OperationStatus::Succeeded
                 } else {
                     OperationStatus::Failed
                 };
-                let error_message = if accepted {
-                    None
-                } else {
-                    result.result.map(|r| r.human_summary)
-                };
+                let error_code =
+                    (!accepted && !agent_error_code.is_empty()).then_some(agent_error_code);
+                let error_message = if accepted { None } else { Some(human_summary) };
                 let status_update = OperationStatusUpdateInput {
                     operation_id: OperationId::new(row.operation_id.clone()).map_err(|e| {
                         ChvError::Internal {
@@ -2257,7 +2294,7 @@ impl Orchestrator {
                         }
                     })?,
                     status: final_status,
-                    error_code: None,
+                    error_code,
                     error_message,
                     observed_generation: None,
                     updated_by: Some("orchestrator".into()),
@@ -2358,6 +2395,31 @@ impl Orchestrator {
                             "DeleteVm completion detached no volume attachments by this completion"
                         );
                     }
+                } else if !accepted
+                    && matches!(row.operation_type.as_str(), "AttachVolume" | "DetachVolume")
+                {
+                    // M2 + review major 4: a terminal Attach/Detach failure
+                    // means the agent never reached the accept-time desired
+                    // topology. Revert the optimistic `attached_vm_id` (to the
+                    // prior attachment for a failed attach, or the still-live
+                    // one for a failed detach) in the SAME transaction as the
+                    // terminal status write, so a failed status write can
+                    // never leave a redispatched row behind an already
+                    // reverted topology. The revert is generation-CAS'd, so a
+                    // newer intent is never clobbered. The failed operation
+                    // row (with the agent's typed code) remains the
+                    // operator-visible repair signal.
+                    let applied = self
+                        .complete_volume_topology_failure(row, &status_update, false)
+                        .await?;
+                    if !applied {
+                        debug!(
+                            operation_id = %row.operation_id,
+                            volume_id = %row.resource_id,
+                            operation_type = %row.operation_type,
+                            "volume mutation failure did not win the terminal transition"
+                        );
+                    }
                 } else {
                     self.operation_repo
                         .update_status(&status_update)
@@ -2444,31 +2506,135 @@ impl Orchestrator {
                 } else {
                     "AGENT_REJECTED"
                 };
-                self.operation_repo
-                    .update_status(&OperationStatusUpdateInput {
-                        operation_id: OperationId::new(row.operation_id.clone()).map_err(|e| {
-                            ChvError::Internal {
-                                reason: format!("invalid operation_id: {e}"),
-                            }
-                        })?,
-                        status: OperationStatus::Failed,
-                        error_code: Some(error_code.into()),
-                        error_message: Some(e.to_string()),
-                        observed_generation: None,
-                        updated_by: Some("orchestrator".into()),
-                        updated_unix_ms: now_unix_ms(),
-                    })
-                    .await
-                    // #378 §7 fast-fail: if this terminal write itself
-                    // fails, the Unimplemented identity is deliberately
-                    // flattened to Internal (not preserved) — the row
-                    // stays retryable and a re-dispatch re-derives it.
-                    .map_err(|e2| ChvError::Internal {
-                        reason: format!("agent rejected operation and status update failed: {e2}"),
-                    })?;
+                let status_update = OperationStatusUpdateInput {
+                    operation_id: OperationId::new(row.operation_id.clone()).map_err(|e| {
+                        ChvError::Internal {
+                            reason: format!("invalid operation_id: {e}"),
+                        }
+                    })?,
+                    status: OperationStatus::Failed,
+                    error_code: Some(error_code.into()),
+                    error_message: Some(e.to_string()),
+                    observed_generation: None,
+                    updated_by: Some("orchestrator".into()),
+                    updated_unix_ms: now_unix_ms(),
+                };
+                // Review major 4: an `Unimplemented` dispatch is terminal on
+                // the FIRST attempt (the tick fast-fails it without retry), so
+                // an Attach/Detach that hits it must revert its optimistic
+                // desired topology here, atomically with the status write. The
+                // other error classes are only marked Failed and then
+                // resurrected for retry by the tick, so their revert belongs
+                // at the eventual exhaustion/ack terminal transition — never
+                // here, where it would race a still-live retry.
+                let outcome = if matches!(e, ChvError::Unimplemented { .. })
+                    && matches!(row.operation_type.as_str(), "AttachVolume" | "DetachVolume")
+                {
+                    self.complete_volume_topology_failure(row, &status_update, false)
+                        .await
+                        .map(|_| ())
+                } else {
+                    self.operation_repo
+                        .update_status(&status_update)
+                        .await
+                        // #378 §7 fast-fail: if this terminal write itself
+                        // fails, the Unimplemented identity is deliberately
+                        // flattened to Internal (not preserved) — the row
+                        // stays retryable and a re-dispatch re-derives it.
+                        .map_err(|e2| ChvError::Internal {
+                            reason: format!(
+                                "agent rejected operation and status update failed: {e2}"
+                            ),
+                        })
+                };
+                outcome?;
                 Err(e)
             }
         }
+    }
+
+    /// M2: revert the accept-time volume topology after a terminal
+    /// Attach/Detach failure.
+    ///
+    /// The BFF/lifecycle accept path writes `attached_vm_id` optimistically;
+    /// the agent's observed projection (and thus the CP's ability to see the
+    /// truth) only advances on a `Succeeded` operation. A terminal failure
+    /// therefore leaves desired and observed disagreeing:
+    ///
+    /// * `AttachVolume` failed → restore the attachment recorded in the
+    ///   operation's `prev=` correlation segment (the attachment A that
+    ///   attach-to-B would otherwise clear), or `NULL` when there was none;
+    /// * `DetachVolume` failed → the runtime still holds the attachment (the
+    ///   agent removes/close only on success): restore the attached VM named
+    ///   by the operation's correlation id.
+    ///
+    /// The write is generation-CAS'd so it is a no-op when a newer intent has
+    /// already advanced the row. The failed operation row (carrying the
+    /// agent's typed `error_code`) remains the operator-visible repair task;
+    /// an outright SQL failure is logged at error rather than masking the
+    /// already-recorded terminal row.
+    ///
+    /// This direct form is kept for the unit tests and as a standalone repair;
+    /// the production terminal transitions use
+    /// [`Self::complete_volume_topology_failure`], which commits the status
+    /// write and this revert in one transaction.
+    #[cfg(test)]
+    async fn revert_volume_topology_after_failed_dispatch(&self, row: &AcceptedOperationRow) {
+        let Some(revert) = volume_topology_revert(row) else {
+            return;
+        };
+        let result = sqlx::query(
+            "UPDATE volume_desired_state SET attached_vm_id = ?1 \
+             WHERE volume_id = ?2 AND desired_generation = ?3",
+        )
+        .bind(revert.attached_vm_id)
+        .bind(revert.volume_id)
+        .bind(revert.desired_generation)
+        .execute(&self.pool)
+        .await
+        .map(|done| done.rows_affected());
+        match result {
+            Ok(0) => tracing::debug!(
+                operation_id = %row.operation_id,
+                volume_id = %row.resource_id,
+                operation_type = %row.operation_type,
+                "volume topology revert skipped: a newer generation owns the desired row"
+            ),
+            Ok(_) => tracing::warn!(
+                operation_id = %row.operation_id,
+                volume_id = %row.resource_id,
+                operation_type = %row.operation_type,
+                "terminal volume mutation failure; reverted the optimistic desired topology"
+            ),
+            Err(error) => tracing::error!(
+                operation_id = %row.operation_id,
+                volume_id = %row.resource_id,
+                operation_type = %row.operation_type,
+                error = %error,
+                "terminal volume mutation failure and the desired-topology revert also failed; the row keeps the optimistic attachment until an operator repairs it"
+            ),
+        }
+    }
+
+    /// Write a terminal Attach/Detach failure status and revert its optimistic
+    /// topology in one transaction (review major 4). Returns whether the
+    /// status transition applied.
+    async fn complete_volume_topology_failure(
+        &self,
+        row: &AcceptedOperationRow,
+        status_update: &chv_controlplane_store::OperationStatusUpdateInput,
+        guarded: bool,
+    ) -> Result<bool, ChvError> {
+        let revert = volume_topology_revert(row);
+        self.operation_repo
+            .complete_volume_topology_failure(status_update, revert.as_ref(), guarded)
+            .await
+            .map_err(|error| ChvError::Internal {
+                reason: format!(
+                    "failed to terminalize {} {} and revert its desired topology: {error}",
+                    row.operation_type, row.operation_id
+                ),
+            })
     }
 
     /// E04 m11: clear the durable volume-snapshot intent when the operation
@@ -3229,6 +3395,12 @@ impl Orchestrator {
                     reason: format!("failed to check nfs facts for node {node_id}: {e}"),
                 })?
             {
+                if reason.trim_start().starts_with("NFS_UID_MISMATCH:") {
+                    return Err(ChvError::AccessDenied {
+                        resource: format!("nfs export for node {node_id}"),
+                        reason,
+                    });
+                }
                 return Err(ChvError::InvalidArgument {
                     field: "nfs".to_string(),
                     reason,
@@ -3658,6 +3830,33 @@ struct AcceptedOperationRow {
     /// locator as the #513 create carrier's — the same
     /// single-round-trip discipline as the class and capacity.
     volume_kind: Option<String>,
+}
+
+/// Derive the desired-topology revert for a terminal Attach/Detach failure
+/// (review major 4).
+///
+/// * `AttachVolume` → restore the `prev=` segment captured at accept: the
+///   attachment A that attaching B optimistically cleared (or no attachment
+///   when A was unattached). Rows accepted before `prev=` existed fall back to
+///   `NULL`, matching the pre-fix behavior.
+/// * `DetachVolume` → restore the `vm=` segment: the runtime still holds the
+///   attachment because the agent removes/closes it only on success.
+///
+/// Returns `None` for other operation kinds or when the row carries no usable
+/// desired generation or correlation.
+fn volume_topology_revert(
+    row: &AcceptedOperationRow,
+) -> Option<chv_controlplane_store::VolumeTopologyRevert<'_>> {
+    let desired_generation = row.desired_generation?;
+    let attached_vm_id = chv_controlplane_store::volume_topology_revert_target(
+        &row.operation_type,
+        row.correlation_id.as_deref(),
+    )?;
+    Some(chv_controlplane_store::VolumeTopologyRevert {
+        volume_id: row.resource_id.as_str(),
+        desired_generation,
+        attached_vm_id,
+    })
 }
 
 /// #368 P2 selection: one VM whose desired state still demands it, whose
@@ -4393,6 +4592,365 @@ mod tests {
         assert!(
             kept.is_empty(),
             "a newer start supersedes an older undelivered delete"
+        );
+    }
+
+    /// M2: a terminal AttachVolume failure (the agent returned a non-`ok`
+    /// ack after its executor failed) must not leave the optimistic
+    /// `attached_vm_id` in the desired row. The agent's observed projection
+    /// only advances on success, so clearing it re-converges desired with
+    /// observed and the failed operation row carries the typed cause.
+    #[tokio::test]
+    async fn terminal_attach_failure_reverts_the_optimistic_attachment() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-m2").await;
+        seed_vm(&pool, "vm-target", "node-m2").await;
+        seed_volume(&pool, "vol-m2-attach", "node-m2").await;
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id) \
+             VALUES ('vol-m2-attach', 7, 'Attached', 'vm-target')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed volume desired state");
+        let orchestrator = test_orchestrator(&pool, "/tmp/m2-{node_id}.sock");
+        let row = AcceptedOperationRow {
+            operation_id: "op-m2-attach".into(),
+            operation_type: "AttachVolume".into(),
+            resource_kind: "Volume".into(),
+            resource_id: "vol-m2-attach".into(),
+            desired_generation: Some(7),
+            expected_generation: None,
+            node_id: Some("node-m2".into()),
+            correlation_id: Some("vm=vm-target".into()),
+            volume_storage_class: None,
+            volume_capacity_bytes: None,
+            volume_image_type: None,
+            volume_migratable: None,
+            volume_kind: None,
+        };
+        orchestrator
+            .revert_volume_topology_after_failed_dispatch(&row)
+            .await;
+        let attached: Option<String> = sqlx::query_scalar(
+            "SELECT attached_vm_id FROM volume_desired_state WHERE volume_id = 'vol-m2-attach'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            attached, None,
+            "a failed attach must not leave the volume claimed by a VM"
+        );
+    }
+
+    /// M2: a terminal DetachVolume failure means the runtime still holds the
+    /// attachment (detach/close only run on success). Restore the attachment
+    /// pointer named by the operation's `vm=<id>` correlation id.
+    #[tokio::test]
+    async fn terminal_detach_failure_restores_the_runtime_attachment() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-m2").await;
+        seed_vm(&pool, "vm-still-attached", "node-m2").await;
+        seed_volume(&pool, "vol-m2-detach", "node-m2").await;
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id) \
+             VALUES ('vol-m2-detach', 8, 'Detached', NULL)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed volume desired state");
+        let orchestrator = test_orchestrator(&pool, "/tmp/m2-{node_id}.sock");
+        let row = AcceptedOperationRow {
+            operation_id: "op-m2-detach".into(),
+            operation_type: "DetachVolume".into(),
+            resource_kind: "Volume".into(),
+            resource_id: "vol-m2-detach".into(),
+            desired_generation: Some(8),
+            expected_generation: None,
+            node_id: Some("node-m2".into()),
+            correlation_id: Some("vm=vm-still-attached:force=false".into()),
+            volume_storage_class: None,
+            volume_capacity_bytes: None,
+            volume_image_type: None,
+            volume_migratable: None,
+            volume_kind: None,
+        };
+        orchestrator
+            .revert_volume_topology_after_failed_dispatch(&row)
+            .await;
+        let attached: Option<String> = sqlx::query_scalar(
+            "SELECT attached_vm_id FROM volume_desired_state WHERE volume_id = 'vol-m2-detach'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            attached.as_deref(),
+            Some("vm-still-attached"),
+            "a failed detach must keep the runtime's attachment in the desired row"
+        );
+    }
+
+    /// M2: the revert is generation-CAS'd; a newer intent is never clobbered
+    /// by an older operation's terminal failure.
+    #[tokio::test]
+    async fn stale_terminal_failure_does_not_revert_a_newer_attachment() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-m2").await;
+        seed_vm(&pool, "vm-newer", "node-m2").await;
+        seed_vm(&pool, "vm-old", "node-m2").await;
+        seed_volume(&pool, "vol-m2-newer", "node-m2").await;
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id) \
+             VALUES ('vol-m2-newer', 9, 'Attached', 'vm-newer')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed volume desired state");
+        let orchestrator = test_orchestrator(&pool, "/tmp/m2-{node_id}.sock");
+        let row = AcceptedOperationRow {
+            operation_id: "op-m2-stale".into(),
+            operation_type: "AttachVolume".into(),
+            resource_kind: "Volume".into(),
+            resource_id: "vol-m2-newer".into(),
+            desired_generation: Some(7),
+            expected_generation: None,
+            node_id: Some("node-m2".into()),
+            correlation_id: Some("vm=vm-old".into()),
+            volume_storage_class: None,
+            volume_capacity_bytes: None,
+            volume_image_type: None,
+            volume_migratable: None,
+            volume_kind: None,
+        };
+        orchestrator
+            .revert_volume_topology_after_failed_dispatch(&row)
+            .await;
+        let attached: Option<String> = sqlx::query_scalar(
+            "SELECT attached_vm_id FROM volume_desired_state WHERE volume_id = 'vol-m2-newer'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            attached.as_deref(),
+            Some("vm-newer"),
+            "the older failure must not clear a newer generation's attachment"
+        );
+    }
+
+    /// Review major 4: attach-to-B over an existing attachment A must restore
+    /// A on a terminal failure (NULL would lose the still-valid attachment),
+    /// and the status write + revert must commit together.
+    #[tokio::test]
+    async fn terminal_attach_failure_restores_the_prior_attachment_atomically() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-m4").await;
+        seed_vm(&pool, "vm-a", "node-m4").await;
+        seed_vm(&pool, "vm-b", "node-m4").await;
+        seed_volume(&pool, "vol-m4-prev", "node-m4").await;
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id) \
+             VALUES ('vol-m4-prev', 1, 'Attached', 'vm-b')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed volume desired state");
+        seed_accepted_op(
+            &pool,
+            "op-m4-prev",
+            "Volume",
+            "vol-m4-prev",
+            "AttachVolume",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        let orchestrator = test_orchestrator(&pool, "/tmp/m4-{node_id}.sock");
+        let row = AcceptedOperationRow {
+            operation_id: "op-m4-prev".into(),
+            operation_type: "AttachVolume".into(),
+            resource_kind: "Volume".into(),
+            resource_id: "vol-m4-prev".into(),
+            desired_generation: Some(1),
+            expected_generation: None,
+            node_id: Some("node-m4".into()),
+            correlation_id: Some("vm=vm-b:prev=vm-a".into()),
+            volume_storage_class: None,
+            volume_capacity_bytes: None,
+            volume_image_type: None,
+            volume_migratable: None,
+            volume_kind: None,
+        };
+        let applied = orchestrator
+            .complete_volume_topology_failure(
+                &row,
+                &chv_controlplane_store::OperationStatusUpdateInput {
+                    operation_id: OperationId::new("op-m4-prev").unwrap(),
+                    status: OperationStatus::Failed,
+                    error_code: Some("DISPATCH_FAILED".into()),
+                    error_message: Some("terminal".into()),
+                    observed_generation: None,
+                    updated_by: Some("orchestrator".into()),
+                    updated_unix_ms: now_unix_ms(),
+                },
+                false,
+            )
+            .await
+            .expect("atomic terminalize + revert");
+        assert!(applied, "the accepted row must transition");
+        let (status, error_code, _, _, _, _) = op_row(&pool, "op-m4-prev").await;
+        assert_eq!(status, "Failed");
+        assert_eq!(error_code.as_deref(), Some("DISPATCH_FAILED"));
+        let attached: Option<String> = sqlx::query_scalar(
+            "SELECT attached_vm_id FROM volume_desired_state WHERE volume_id = 'vol-m4-prev'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            attached.as_deref(),
+            Some("vm-a"),
+            "a failed attach-to-B must restore the prior attachment A, not clear it"
+        );
+    }
+
+    /// Review major 4: a node tombstoned between claim and dispatch terminalizes
+    /// `NODE_REMOVED` AND reverts the accepted attach topology.
+    #[tokio::test]
+    async fn node_removed_before_dispatch_reverts_the_attach_topology() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-m4-rm").await;
+        seed_vm(&pool, "vm-a", "node-m4-rm").await;
+        seed_vm(&pool, "vm-b", "node-m4-rm").await;
+        seed_volume(&pool, "vol-m4-rm", "node-m4-rm").await;
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id) \
+             VALUES ('vol-m4-rm', 1, 'Attached', 'vm-b')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed volume desired state");
+        seed_accepted_op(
+            &pool,
+            "op-m4-rm",
+            "Volume",
+            "vol-m4-rm",
+            "AttachVolume",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        sqlx::query(
+            "UPDATE nodes SET removed_at = '2026-01-01T00:00:00Z' WHERE node_id = 'node-m4-rm'",
+        )
+        .execute(&pool)
+        .await
+        .expect("tombstone node");
+        let orchestrator = test_orchestrator(&pool, "/tmp/m4-rm-{node_id}.sock");
+        let row = AcceptedOperationRow {
+            operation_id: "op-m4-rm".into(),
+            operation_type: "AttachVolume".into(),
+            resource_kind: "Volume".into(),
+            resource_id: "vol-m4-rm".into(),
+            desired_generation: Some(1),
+            expected_generation: None,
+            node_id: Some("node-m4-rm".into()),
+            correlation_id: Some("vm=vm-b:prev=vm-a".into()),
+            volume_storage_class: None,
+            volume_capacity_bytes: None,
+            volume_image_type: None,
+            volume_migratable: None,
+            volume_kind: None,
+        };
+        orchestrator
+            .dispatch_operation(&row)
+            .await
+            .expect("a removed node terminalizes instead of erroring");
+        let (status, error_code, _, _, _, _) = op_row(&pool, "op-m4-rm").await;
+        assert_eq!(status, "Failed");
+        assert_eq!(error_code.as_deref(), Some("NODE_REMOVED"));
+        let attached: Option<String> = sqlx::query_scalar(
+            "SELECT attached_vm_id FROM volume_desired_state WHERE volume_id = 'vol-m4-rm'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            attached.as_deref(),
+            Some("vm-a"),
+            "a removed node never ran the attach, so the prior attachment must be restored"
+        );
+    }
+
+    /// Review major 4: the retry-exhaustion terminal path (`DISPATCH_FAILED`)
+    /// must revert the accepted topology too — not only the agent-ack arm.
+    #[tokio::test]
+    async fn dispatch_failed_after_retries_reverts_the_attach_topology() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-m4-df").await;
+        seed_vm(&pool, "vm-a", "node-m4-df").await;
+        seed_vm(&pool, "vm-b", "node-m4-df").await;
+        seed_volume(&pool, "vol-m4-df", "node-m4-df").await;
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id) \
+             VALUES ('vol-m4-df', 1, 'Attached', 'vm-b')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed volume desired state");
+        seed_accepted_op(
+            &pool,
+            "op-m4-df",
+            "Volume",
+            "vol-m4-df",
+            "AttachVolume",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        sqlx::query("UPDATE operations SET correlation_id = 'vm=vm-b:prev=vm-a' WHERE operation_id = 'op-m4-df'")
+            .execute(&pool)
+            .await
+            .expect("seed correlation");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("unbound-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let orchestrator = test_orchestrator(&pool, &pattern);
+
+        // Initial attempt + MAX_DISPATCH_RETRIES retries all fail to connect;
+        // the last one terminalizes DISPATCH_FAILED.
+        for attempt in 0..=super::MAX_DISPATCH_RETRIES {
+            if attempt > 0 {
+                sqlx::query("UPDATE operations SET next_retry_at = '2026-01-01T00:00:00Z' WHERE operation_id = 'op-m4-df'")
+                    .execute(&pool)
+                    .await
+                    .expect("backdate retry anchor");
+            }
+            orchestrator.tick().await.expect("tick");
+        }
+        let (status, error_code, _, _, _, _) = op_row(&pool, "op-m4-df").await;
+        assert_eq!(status, "Failed");
+        assert_eq!(error_code.as_deref(), Some("DISPATCH_FAILED"));
+        let attached: Option<String> = sqlx::query_scalar(
+            "SELECT attached_vm_id FROM volume_desired_state WHERE volume_id = 'vol-m4-df'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            attached.as_deref(),
+            Some("vm-a"),
+            "retry exhaustion must revert the accepted attach topology"
         );
     }
 

@@ -6184,6 +6184,101 @@ async fn tombstone_node_reconciles_volume_and_network_operations() {
     }
 }
 
+/// Review major 4: node removal fails every queued operation in the tombstone
+/// transaction. A queued AttachVolume must also revert its accept-time
+/// optimistic attachment (to the prior A encoded as `prev=`) in that same
+/// transaction.
+#[tokio::test]
+async fn tombstone_node_reverts_a_queued_attach_topology() {
+    use chv_controlplane_types::domain::{OperationId, OperationStatus, ResourceKind};
+
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    sqlx::query(
+        "INSERT INTO nodes (node_id, hostname, display_name) VALUES ('node-m4-rm', 'host', 'host')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    for vm_id in ["vm-a", "vm-b"] {
+        sqlx::query("INSERT INTO vms (vm_id, display_name) VALUES (?1, ?1)")
+            .bind(vm_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO volumes (volume_id, node_id, display_name, capacity_bytes) \
+         VALUES ('vol-m4-rm', 'node-m4-rm', 'vol', 1024)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO volume_desired_state \
+         (volume_id, desired_generation, desired_status, attached_vm_id) \
+         VALUES ('vol-m4-rm', 5, 'Attached', 'vm-b')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let op_repo = OperationRepository::new(pool.clone());
+    op_repo
+        .create_or_get(&OperationCreateInput {
+            operation_id: OperationId::new("op-m4-rm").unwrap(),
+            idempotency_key: "AttachVolume:vol-m4-rm".into(),
+            resource_kind: ResourceKind::Volume,
+            resource_id: Some(ResourceId::new("vol-m4-rm").unwrap()),
+            operation_type: "AttachVolume".into(),
+            status: OperationStatus::Accepted,
+            requested_by: Some("admin".into()),
+            updated_by: Some("admin".into()),
+            desired_generation: Some(Generation::new(5)),
+            observed_generation: None,
+            // The accept-time correlation: attaching B over prior A.
+            correlation_id: Some("vm=vm-b:prev=vm-a".into()),
+            requested_unix_ms: 1000,
+        })
+        .await
+        .unwrap();
+
+    let repo = NodeRepository::new(pool.clone());
+    let outcome = repo
+        .tombstone_node(
+            &NodeRemovalInput {
+                node_id: NodeId::new("node-m4-rm").unwrap(),
+                operation_id: "op-remove-m4".into(),
+                reason: "retire".into(),
+                removed_by: None,
+                removed_unix_ms: 2000,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!outcome.already_removed);
+
+    let (status, code): (String, Option<String>) =
+        sqlx::query_as("SELECT status, error_code FROM operations WHERE operation_id = 'op-m4-rm'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "Failed");
+    assert_eq!(code.as_deref(), Some("NODE_REMOVED"));
+    let attached: Option<String> = sqlx::query_scalar(
+        "SELECT attached_vm_id FROM volume_desired_state WHERE volume_id = 'vol-m4-rm'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        attached.as_deref(),
+        Some("vm-a"),
+        "removal must restore the prior attachment in the same transaction"
+    );
+}
+
 #[tokio::test]
 async fn operation_admission_and_acceptance_are_tombstone_safe() {
     use chv_controlplane_types::domain::{OperationId, OperationStatus, ResourceKind};

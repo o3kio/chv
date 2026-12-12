@@ -243,6 +243,7 @@ fn convert_vm(
             // image; existing (already-provisioned) volumes skip seeding
             // in stord either way.
             seed_from: if index == 0 { seed_path.clone() } else { None },
+            locator: None,
         });
     }
     let mut networks = Vec::new();

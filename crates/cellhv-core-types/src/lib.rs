@@ -413,6 +413,16 @@ pub struct StorageAttachmentRef {
     /// open. The executor never infers it from the class.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direct: Option<bool>,
+    /// Explicit stord locator carried by an attach request (#533, E07).
+    ///
+    /// The legacy attach carrier sends a standalone data volume's relative
+    /// `{volume_id}.img` locator so the open targets the exact file the
+    /// create carrier minted under stord's data dir, rather than the VM-dir
+    /// default (which would mint a second, orphaned file). Absent — every
+    /// create definition and every embedded attachment — keeps the
+    /// historical class/VM-dir locator derivation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locator: Option<String>,
 }
 
 impl StorageAttachmentRef {
@@ -463,6 +473,9 @@ impl StorageAttachmentRef {
         if let Some(image_type) = &self.image_type {
             require_non_empty("storage.image_type", image_type)?;
         }
+        if let Some(locator) = &self.locator {
+            require_non_empty("storage.locator", locator)?;
+        }
         Ok(())
     }
 }
@@ -496,6 +509,8 @@ struct RawStorageAttachmentRef {
     migratable: Option<bool>,
     #[serde(default)]
     direct: Option<bool>,
+    #[serde(default)]
+    locator: Option<String>,
 }
 
 impl TryFrom<RawStorageAttachmentRef> for StorageAttachmentRef {
@@ -514,6 +529,7 @@ impl TryFrom<RawStorageAttachmentRef> for StorageAttachmentRef {
             image_type: raw.image_type,
             migratable: raw.migratable,
             direct: raw.direct,
+            locator: raw.locator,
         };
         value.validate()?;
         Ok(value)
@@ -1580,6 +1596,7 @@ mod tests {
                 image_type: None,
                 migratable: None,
                 direct: None,
+                locator: None,
             }],
             networks: vec![],
             requested_power_state: RequestedPowerState::Stopped,
@@ -1643,6 +1660,7 @@ mod tests {
             image_type: None,
             migratable: None,
             direct: None,
+            locator: None,
         };
         let encoded = serde_json::to_string(&none_class).unwrap();
         assert!(
@@ -1721,6 +1739,7 @@ mod tests {
             image_type: None,
             migratable: None,
             direct: None,
+            locator: None,
         };
         let encoded = serde_json::to_string(&none).unwrap();
         for key in [
@@ -1784,6 +1803,7 @@ mod tests {
                 image_type: None,
                 migratable: None,
                 direct: None,
+                locator: None,
             }],
             networks: vec![NetworkAttachmentRef {
                 attachment_id: "nic-0".to_string(),

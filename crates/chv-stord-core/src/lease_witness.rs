@@ -174,6 +174,23 @@ impl LeaseWitness {
             .await
             .map_err(|error| unavailable(format!("witness standby task failed: {error}")))?
     }
+
+    /// Read the current witness record without modifying it (destroy guard).
+    /// `None` means no record was ever written for the volume.
+    pub async fn inspect(&self, volume_id: &str) -> Result<Option<LeaseRecord>, ChvError> {
+        let location = self.location.clone();
+        let volume_id = volume_id.to_string();
+        tokio::task::spawn_blocking(move || inspect_blocking(&location, &volume_id))
+            .await
+            .map_err(|error| unavailable(format!("witness inspect task failed: {error}")))?
+    }
+}
+
+fn inspect_blocking(
+    location: &NfsLeaseLocation,
+    volume_id: &str,
+) -> Result<Option<LeaseRecord>, ChvError> {
+    WitnessPaths::prepare(location)?.read_record(volume_id)
 }
 
 fn verify_standby_blocking(

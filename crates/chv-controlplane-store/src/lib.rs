@@ -120,7 +120,8 @@ pub use observed_state::{
     VmObservedStateInput, VolumeObservedStateInput,
 };
 pub use operations::{
-    AdoptedAcceptance, OperationCreateInput, OperationRepository, OperationStatusUpdateInput,
+    volume_topology_revert_target, AdoptedAcceptance, OperationCreateInput, OperationRepository,
+    OperationStatusUpdateInput, VolumeTopologyRevert,
 };
 pub use placement::{
     PlacementCandidate, PlacementDecision, PlacementError, PlacementPolicy, PlacementRefusal,
