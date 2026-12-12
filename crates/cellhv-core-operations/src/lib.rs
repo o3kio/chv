@@ -644,11 +644,13 @@ impl OperationService {
         for record in self.store.list_incomplete_execution_operations()? {
             let operation_id = record.entry.operation.id.clone();
             let recovery_assessment = self.store.latest_recovery_assessment(&operation_id)?;
-            // E04 PR1 defines the subject/kind-aware restart policy. No
-            // snapshot or clone executes yet, so there is no durable paused
-            // marker producer; running operations remain in-doubt and are
-            // never retried blindly. A future executor passes the paused
-            // marker here to select the best-effort resume-then-inspect arm.
+            // E04 defines the subject/kind-aware restart policy. Volume
+            // snapshot/clone execute in the runtime, but there is still no
+            // durable "paused for snapshot" marker producer; a running
+            // operation after a crash remains in-doubt and is never retried
+            // blindly. A future executor passes the paused marker here to
+            // select the best-effort resume-then-inspect arm (deferred with
+            // the E04 M4 tracking item).
             let disposition = match record
                 .entry
                 .operation
@@ -2375,6 +2377,44 @@ mod tests {
             ),
             "expected idempotency conflict, got {error:?}"
         );
+    }
+
+    #[test]
+    fn volume_submission_below_journaled_generation_is_refused() {
+        let (_dir, _path, mut service) = service();
+        let volume = VolumeId::new("vol-fenced").unwrap();
+        let command = MutationCommand::SnapshotVolume {
+            volume_id: volume.clone(),
+            snapshot_name: "snap-1".to_owned(),
+            source_generation: version(5),
+        };
+
+        let mut newer = volume_submission(command.clone(), "snap-new", "snap-key-new");
+        newer.metadata.legacy_generation = Some(5);
+        service
+            .submit(newer)
+            .expect("the first volume snapshot generation is accepted");
+
+        // m7: a delayed older volume RPC must not be journaled after a
+        // newer accepted generation for the same volume. Volume-subject
+        // operations carry no vm_id, so this fence is separate from #801.
+        let mut stale = volume_submission(command, "snap-old", "snap-key-old");
+        stale.metadata.legacy_generation = Some(4);
+        let error = service.submit(stale).expect_err("stale volume generation");
+        match error {
+            OperationServiceError::Store(StoreError::StaleGeneration {
+                kind,
+                id,
+                offered,
+                journaled,
+            }) => {
+                assert_eq!(kind, "volume");
+                assert_eq!(id, volume.as_str());
+                assert_eq!(offered, 4);
+                assert_eq!(journaled, 5);
+            }
+            other => panic!("expected StaleGeneration for the volume, got {other:?}"),
+        }
     }
 
     #[test]

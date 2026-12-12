@@ -133,6 +133,27 @@ struct Harness {
     runtime: Arc<CloudHypervisorCoreRuntime>,
 }
 
+/// E04 M2: the runtime's real default is fail-closed. Tests that exercise
+/// volume snapshot/clone wire this no-attachment oracle unless they are
+/// pinning the attached-running refusal.
+struct NoVolumeInUse;
+
+#[async_trait::async_trait]
+impl chv_agent_runtime_ch::core_runtime::VolumeInUseOracle for NoVolumeInUse {
+    async fn running_attachment(&self, _volume_id: &str) -> Option<String> {
+        None
+    }
+}
+
+struct StaticVolumeInUse(String);
+
+#[async_trait::async_trait]
+impl chv_agent_runtime_ch::core_runtime::VolumeInUseOracle for StaticVolumeInUse {
+    async fn running_attachment(&self, _volume_id: &str) -> Option<String> {
+        Some(self.0.clone())
+    }
+}
+
 fn harness(fail_on: Option<&str>) -> Harness {
     let dir = tempfile::tempdir().expect("tempdir");
     let runtime_dir = dir.path().join("runtime");
@@ -141,11 +162,10 @@ fn harness(fail_on: Option<&str>) -> Harness {
         Some(step) => MockHostResourceController::new_with_fail(step),
         None => MockHostResourceController::new(),
     });
-    let runtime = Arc::new(CloudHypervisorCoreRuntime::new(
-        adapter.clone(),
-        controller.clone(),
-        runtime_dir.clone(),
-    ));
+    let runtime = Arc::new(
+        CloudHypervisorCoreRuntime::new(adapter.clone(), controller.clone(), runtime_dir.clone())
+            .with_volume_in_use(Arc::new(NoVolumeInUse)),
+    );
     Harness {
         _dir: dir,
         runtime_dir,
@@ -178,11 +198,10 @@ fn harness_with(
     let runtime_dir = dir.path().join("runtime");
     let adapter = Arc::new(MockCloudHypervisorAdapter::default());
     let controller = Arc::new(MockHostResourceController::new());
-    let runtime = Arc::new(configure(CloudHypervisorCoreRuntime::new(
-        adapter.clone(),
-        controller.clone(),
-        runtime_dir.clone(),
-    )));
+    let runtime = Arc::new(configure(
+        CloudHypervisorCoreRuntime::new(adapter.clone(), controller.clone(), runtime_dir.clone())
+            .with_volume_in_use(Arc::new(NoVolumeInUse)),
+    ));
     Harness {
         _dir: dir,
         runtime_dir,
@@ -194,6 +213,16 @@ fn harness_with(
 
 fn calls(controller: &MockHostResourceController) -> Vec<String> {
     controller.calls.lock().expect("calls lock").clone()
+}
+
+fn snapshot_destination(h: &Harness, vm_id: &str, artifact: &str) -> String {
+    h.runtime_dir
+        .join("vms")
+        .join(vm_id)
+        .join("snapshots")
+        .join(artifact)
+        .to_string_lossy()
+        .into_owned()
 }
 
 fn is_subsequence(haystack: &[String], needle: &[&str]) -> bool {
@@ -2092,6 +2121,152 @@ async fn clone_executes_through_the_resource_controller() {
     );
 }
 
+/// E04 M2: a volume snapshot whose source is attached to a running VM is
+/// refused with the typed SNAPSHOT_IN_USE outcome and never reaches stord.
+#[tokio::test]
+async fn snapshot_volume_refuses_a_source_attached_to_a_running_vm() {
+    let h = harness_with(|rt| {
+        rt.with_volume_in_use(Arc::new(StaticVolumeInUse("vm-live".to_string())))
+    });
+    let volume_id = VolumeId::new("vol-live").expect("volume id");
+    let command = MutationCommand::SnapshotVolume {
+        volume_id: volume_id.clone(),
+        snapshot_name: "snap-live".to_string(),
+        source_generation: ResourceVersion::new(3).expect("version"),
+    };
+    let result = h
+        .runtime
+        .execute(volume_entry(
+            OperationKind::SnapshotVolume,
+            volume_id.as_str(),
+            "op-snap-live",
+            envelope(command),
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::SnapshotInUse)),
+        "a live-disk snapshot must fail as SnapshotInUse, got {result:?}"
+    );
+    assert!(
+        h.controller.snapshot_calls.lock().unwrap().is_empty(),
+        "the refused snapshot must not reach the storage seam"
+    );
+}
+
+/// E04 M2: a clone reads the source; a source attached to a running VM is
+/// refused before the target artifact is touched.
+#[tokio::test]
+async fn clone_refuses_a_source_attached_to_a_running_vm() {
+    let h = harness_with(|rt| {
+        rt.with_volume_in_use(Arc::new(StaticVolumeInUse("vm-live".to_string())))
+    });
+    let source = VolumeId::new("vol-live-src").expect("volume id");
+    let target = VolumeId::new("vol-live-dst").expect("volume id");
+    let command = MutationCommand::CloneVolume {
+        source_volume_id: source.clone(),
+        target_volume_id: target.clone(),
+        snapshot_name: target.as_str().to_string(),
+        source_generation: ResourceVersion::new(3).expect("version"),
+    };
+    let result = h
+        .runtime
+        .execute(volume_entry(
+            OperationKind::CloneVolume,
+            target.as_str(),
+            "op-clone-live",
+            envelope(command),
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::SnapshotInUse)),
+        "a live-source clone must fail as SnapshotInUse, got {result:?}"
+    );
+    assert!(
+        h.controller.clone_calls.lock().unwrap().is_empty(),
+        "the refused clone must not reach the storage seam"
+    );
+}
+
+/// E04 M9: the VM snapshot artifact is an id confined to the VM's snapshot
+/// root; traversal/absolute values are refused before the hypervisor sees
+/// them.
+#[tokio::test]
+async fn snapshot_vm_refuses_a_traversal_destination() {
+    let h = harness(None);
+    h.adapter.seed_vm("vm-e04-escape", "Stopped");
+    for destination in ["../escape", "/tmp/escape", "a/b", ".."] {
+        let command = MutationCommand::SnapshotVm {
+            vm_id: VmId::new("vm-e04-escape").expect("vm id"),
+            snapshot_name: destination.to_string(),
+        };
+        let result = h
+            .runtime
+            .execute(entry(
+                OperationKind::SnapshotVm,
+                "vm-e04-escape",
+                "op-vm-snap-escape",
+                envelope(command),
+            ))
+            .await;
+        assert!(
+            matches!(result, Err(RuntimeFailure::InvalidRequest)),
+            "{destination:?} must be refused as InvalidRequest, got {result:?}"
+        );
+    }
+    assert!(
+        h.adapter.snapshot_calls.lock().unwrap().is_empty(),
+        "no unsafe destination may reach the hypervisor"
+    );
+}
+
+/// E04 M9: the BFF sends an absolute destination under the agent runtime
+/// dir. That path shape remains valid as long as its canonical parent is the
+/// VM's snapshot root; the hypervisor receives the confined path.
+#[tokio::test]
+async fn snapshot_vm_accepts_an_absolute_destination_inside_the_snapshot_root() {
+    let h = harness(None);
+    h.adapter.seed_vm("vm-e04-abs", "Stopped");
+    let requested = h
+        .runtime_dir
+        .join("vms")
+        .join("vm-e04-abs")
+        .join("snapshots")
+        .join("snap-abs");
+    let command = MutationCommand::SnapshotVm {
+        vm_id: VmId::new("vm-e04-abs").expect("vm id"),
+        snapshot_name: requested.to_string_lossy().into_owned(),
+    };
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::SnapshotVm,
+            "vm-e04-abs",
+            "op-vm-snap-abs",
+            envelope(command),
+        ))
+        .await;
+    assert!(
+        result.is_ok(),
+        "an absolute destination inside the root must be accepted: {result:?}"
+    );
+    let canonical_root = std::fs::canonicalize(
+        h.runtime_dir
+            .join("vms")
+            .join("vm-e04-abs")
+            .join("snapshots"),
+    )
+    .expect("canonical snapshot root");
+    let expected = canonical_root.join("snap-abs");
+    assert_eq!(
+        h.adapter.lifecycle_calls.lock().unwrap().clone(),
+        vec![format!(
+            "snapshot:vm-e04-abs:{}",
+            expected.to_string_lossy()
+        )],
+        "the hypervisor sees the confined canonical path"
+    );
+}
+
 #[tokio::test]
 async fn unparseable_clone_envelope_has_no_side_effects() {
     // E04: the executor's lock-set fallback only has the journal subject
@@ -2139,8 +2314,9 @@ async fn snapshot_vm_pauses_snapshots_and_resumes_a_running_guest() {
     h.adapter.seed_vm("vm-e04-snap", "Running");
     let command = MutationCommand::SnapshotVm {
         vm_id: VmId::new("vm-e04-snap").expect("vm id"),
-        snapshot_name: "/tmp/vm-e04-snap".to_string(),
+        snapshot_name: "vm-e04-snap".to_string(),
     };
+    let dest = snapshot_destination(&h, "vm-e04-snap", "vm-e04-snap");
     let result = h
         .runtime
         .execute(entry(
@@ -2158,7 +2334,7 @@ async fn snapshot_vm_pauses_snapshots_and_resumes_a_running_guest() {
         h.adapter.lifecycle_calls.lock().unwrap().clone(),
         vec![
             "pause:vm-e04-snap".to_string(),
-            "snapshot:vm-e04-snap:/tmp/vm-e04-snap".to_string(),
+            format!("snapshot:vm-e04-snap:{dest}"),
             "resume:vm-e04-snap".to_string(),
         ],
         "the pause window must wrap exactly the snapshot"
@@ -2181,8 +2357,9 @@ async fn snapshot_vm_of_a_stopped_guest_skips_the_pause_window() {
     h.adapter.seed_vm("vm-e04-stopped", "Stopped");
     let command = MutationCommand::SnapshotVm {
         vm_id: VmId::new("vm-e04-stopped").expect("vm id"),
-        snapshot_name: "/tmp/vm-e04-stopped".to_string(),
+        snapshot_name: "vm-e04-stopped".to_string(),
     };
+    let dest = snapshot_destination(&h, "vm-e04-stopped", "vm-e04-stopped");
     let result = h
         .runtime
         .execute(entry(
@@ -2198,7 +2375,7 @@ async fn snapshot_vm_of_a_stopped_guest_skips_the_pause_window() {
     );
     assert_eq!(
         h.adapter.lifecycle_calls.lock().unwrap().clone(),
-        vec!["snapshot:vm-e04-stopped:/tmp/vm-e04-stopped".to_string()],
+        vec![format!("snapshot:vm-e04-stopped:{dest}")],
         "a stopped guest is not paused or resumed"
     );
     assert!(h.adapter.pause_calls.lock().unwrap().is_empty());
@@ -2212,7 +2389,7 @@ async fn failed_running_vm_snapshot_still_resumes_the_guest() {
     *h.adapter.fail_snapshot.lock().unwrap() = true;
     let command = MutationCommand::SnapshotVm {
         vm_id: VmId::new("vm-e04-fail").expect("vm id"),
-        snapshot_name: "/tmp/vm-e04-fail".to_string(),
+        snapshot_name: "vm-e04-fail".to_string(),
     };
     let result = h
         .runtime
@@ -2251,7 +2428,7 @@ async fn snapshot_vm_of_an_unknown_guest_fails_closed() {
     let h = harness(None);
     let command = MutationCommand::SnapshotVm {
         vm_id: VmId::new("vm-e04-missing").expect("vm id"),
-        snapshot_name: "/tmp/vm-e04-missing".to_string(),
+        snapshot_name: "vm-e04-missing".to_string(),
     };
     let result = h
         .runtime

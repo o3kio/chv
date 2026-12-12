@@ -23,6 +23,9 @@ pub enum RuntimeFailure {
     Unsupported,
     NotFound,
     Conflict,
+    /// E04 snapshot refusal: the source volume is attached to a running VM,
+    /// so a crash-consistent copy is not safe without pausing it.
+    SnapshotInUse,
     /// E04 clone capacity refusal: the destination lacks space for the copy.
     ResourceExhausted,
     RuntimeUnavailable,
@@ -35,6 +38,7 @@ impl RuntimeFailure {
             Self::Unsupported => "UNSUPPORTED",
             Self::NotFound => "NOT_FOUND",
             Self::Conflict => "CONFLICT",
+            Self::SnapshotInUse => "SNAPSHOT_IN_USE",
             Self::ResourceExhausted => "RESOURCE_EXHAUSTED",
             Self::RuntimeUnavailable => "RUNTIME_UNAVAILABLE",
             Self::Internal => "INTERNAL",

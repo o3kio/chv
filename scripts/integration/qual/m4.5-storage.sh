@@ -15,11 +15,12 @@
 #                 on the next boot), a stord SIGKILL proves the running
 #                 VM survives the daemon's death and the supervisor's
 #                 replacement serves NEW provisioning, snapshot/clone
-#                 assert the post-#495 #378 truth (REJECTED at accept
-#                 time on core-managed nodes — InvalidArgument → HTTP
-#                 400 BEFORE any journaling; the agent's fail-closed
-#                 dispatch remains the enforcement backstop), and VM
-#                 delete closes the stord session.
+#                 assert the E04 truth (ACCEPTED on core-managed nodes:
+#                 the CP journals SnapshotVolume/CloneVolume, the agent
+#                 translates them to Core operations, the executor runs
+#                 the stord prepare call, and the artifact materializes;
+#                 restore/delete-snapshot remain refused pre-journal),
+#                 and VM delete closes the stord session.
 #
 #   LVM         — TWO legs since #379:
 #                 (stord layer, Leg F) the LVMBackend's real contract
@@ -88,6 +89,7 @@ done
 VMS_DIR="${QUAL_AGENT_DIR}/vms"
 STORD_DIR="${QUAL_TEST_DIR}/stord"          # deploy's stord runtime_dir
 STORD_DB="${STORD_DIR}/stord.db"
+CORE_DB="${QUAL_AGENT_DIR}/core.db"         # Core authority journal (E04)
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 DEFAULT_NET="default"                       # network REFERENCE for vm create
 GUEST_IMAGE_PATH="${QUAL_GUEST_IMAGE_PATH:-/var/lib/chv/qual/images/noble-qual-patched.img}"
@@ -97,6 +99,8 @@ LOGIND_TIMEOUT=180      # logind lines after the banner
 STOP_TIMEOUT=240        # graceful stop
 STORD_RESTART_TIMEOUT=90  # agent supervisor restart of a killed stord
 DISPATCH_TIMEOUT=60     # journaled intent → observable host effect
+E04_ARTIFACT_TIMEOUT=600 # snapshot/clone copy → artifact on disk (full raw
+                         # boot-volume copy; lab-lane convergence bound)
 LVM_VG="chvqual-m45"    # disposable VG for the LVM leg (FIXED name: single-
                         # run assumption — two concurrent scenarios on one
                         # host would collide on vgcreate/lvcreate and a
@@ -647,153 +651,204 @@ wait_for "stord session for ${VOL2_ID} closed on delete" "$DISPATCH_TIMEOUT" \
 save_evidence "leg-c recovered"
 
 # ---------------------------------------------------------------------------
-# Leg D — snapshot + clone of the (stopped) boot volume: the advertised
-# operator surface. TRUTH on core-managed nodes since #495 (#378): all
-# four volume-op surfaces are REJECTED AT ACCEPT TIME — the CP lifecycle
-# handler returns InvalidArgument (→ HTTP 400 through the BFF's map_ack;
-# chvctl prints the message) BEFORE create_operation_and_emit, so a
-# rejected request leaves no operations row, no volume_desired_state
-# intent and (clone) no target volume row. The node's mode comes from
-# the agent's inventory (authority_mode carrier, #495); the check fails
-# OPEN on an unknown mode, and the agent's fail-closed dispatch
-# (Unimplemented — M2.2b single-writer enforcement) remains the
-# enforcement backstop, now unreachable through this surface. This leg
-# asserts the new boundary: immediate 400 with the agreed message + no
-# journaled state + no dispatch + NO side effect on the host.
+# Leg D — snapshot + clone of the (stopped) boot volume: the E04 contract.
+#
+# On a core-managed node snapshot-create and clone are ACCEPTED:
+#   chvctl → BFF → CP lifecycle journals SnapshotVolume / CloneVolume and
+#   returns an accept ack → orchestrator dispatches the legacy RPC → the
+#   agent translates it into a Core operation and acks → the Core executor
+#   runs stord's prepare_snapshot / prepare_clone, which copies the raw
+#   boot backing into the live stord runtime_dir.
+#
+# This leg asserts the merged E04 boundary:
+#   - snapshot/clone are accepted (no accept-time refusal);
+#   - the CP operation row reaches terminal success;
+#   - the agent's Core operation reaches terminal success;
+#   - the artifact exists in the live stord runtime_dir after convergence;
+#   - no "… is unsupported in core-managed mode" dispatch-refusal line;
+#   - restore and delete-snapshot are still refused PRE-JOURNAL (E04 did
+#     not move them), leaving no operation row and no intent flip.
+#
+# The CP operation flips Succeeded on the agent's journal-only ack (the
+# same semantics as core-managed CreateVm/StartVm); the Core journal row
+# is the truthful execution record. Both are asserted below. These are
+# lab-lane assertions: they need the live agent + Core executor, so this
+# script qual_die's if the deployment's core.db is absent rather than
+# silently skipping the execution half.
 # ---------------------------------------------------------------------------
-qual_info "--- Leg D: snapshot + clone — rejected at accept time on core-managed nodes (#378, fixed by #495)"
+qual_info "--- Leg D: snapshot + clone accepted and executed on core-managed nodes (E04)"
 
-# The would-be snapshot/clone destination is the LIVE stord's runtime_dir
-# (after Leg C's restart: the deploy's stord dir, #385 pass-through) —
-# used for the NO-side-effect assertions below.
+# The snapshot/clone destination is the LIVE stord's runtime_dir (after
+# Leg C's restart: the deploy's stord dir, #385 pass-through).
 STORD_LIVE_DIR="$(stord_runtime_dir)"
 qual_info "live stord runtime_dir: ${STORD_LIVE_DIR}"
+
+# E04 execution is agent-side; without the Core journal there is no
+# executor to materialize the artifact. Fail loudly (never skip) so a
+# legacy-mode or half-deployed lab cannot produce a false pass.
+[ -f "$CORE_DB" ] \
+    || qual_die "Leg D requires a core-managed agent+executor (missing ${CORE_DB})"
+
+# --- Leg-D-only journal helpers -------------------------------------------
+# CP operations: resource_kind='volume', resource_id = snapshot volume /
+# clone target, CamelCase status. The Core journal is volume-subject:
+# volume_id (source for snapshot, target for clone), snake_case status.
+cp_volume_op_status() {
+    sqlite_query "$QUAL_DB" \
+        "SELECT status FROM operations WHERE resource_kind='volume' AND resource_id='$1' AND operation_type='$2' ORDER BY requested_at DESC LIMIT 1" 2>/dev/null | head -1
+}
+cp_volume_op_succeeded() {
+    [ "$(cp_volume_op_status "$1" "$2")" = "Succeeded" ]
+}
+core_volume_op_row() {
+    sqlite_query "$CORE_DB" \
+        "SELECT kind || ':' || status FROM operations WHERE volume_id='$1' ORDER BY accepted_at DESC LIMIT 1" 2>/dev/null | head -1
+}
+core_volume_op_succeeded() {
+    [ "$(core_volume_op_row "$1")" = "$2:succeeded" ]
+}
+cp_log_has() { grep -aq "$1" "${QUAL_LOGS_DIR}/controlplane.log"; }
+# --------------------------------------------------------------------------
 
 qual_chvctl vm stop "$VM1_ID" >/dev/null || qual_error "vm stop failed for ${VM1_ID}"
 wait_vm_guest_stopped "$VM1_ID" || qual_die "vm did not stop (Leg D)"
 
-# Snapshot: rejected at accept time — chvctl exits non-zero with the
-# CP's InvalidArgument message surfaced by the BFF's map_ack (the #495
-# contract text; the m4.4 DEL_OUT/RC pattern for asserted CLI failures).
+# Snapshot: ACCEPTED, journaled, executed. chvctl prints "Snapshot created."
+# and exits 0 (the E04 contract); a non-zero exit with a core-managed
+# refusal is the merged-away pre-E04 shape and fails the leg.
 SNAP_NAME="m45snap"
 SNAP_OUT="$(qual_chvctl volume snapshot "$VOL1_ID" --name "$SNAP_NAME" 2>&1)" && RC=0 || RC=$?
-if [ "$RC" -ne 0 ] && printf '%s' "$SNAP_OUT" | grep -q "volume snapshot is not supported on core-managed nodes"; then
-    qual_pass "chvctl volume snapshot rejected at accept time (${VOL1_ID} → ${SNAP_NAME}): ${SNAP_OUT}"
-elif [ "$RC" -ne 0 ]; then
-    qual_error "chvctl volume snapshot failed with the WRONG error (expected the #495 core-managed rejection): ${SNAP_OUT}"
+if [ "$RC" -eq 0 ]; then
+    qual_pass "chvctl volume snapshot ACCEPTED on a core-managed node (${VOL1_ID} → ${SNAP_NAME}): ${SNAP_OUT}"
 else
-    qual_error "chvctl volume snapshot ACCEPTED on a core-managed node — the pre-#495 accept-then-fail-closed shape is back (architecture violation!)"
+    qual_error "chvctl volume snapshot REFUSED on a core-managed node — E04 must accept it: ${SNAP_OUT}"
 fi
 
-# The rejection must be PRE-JOURNAL: no operations row and no
-# volume_desired_state snapshot intent for the attempt. The settle gives
-# a journal-then-reject regression time to show up before the absence
-# assertions run (an immediate check could false-pass against one).
-sleep 5
-SNAP_OPS="$(sqlite_query "$QUAL_DB" \
-    "SELECT COUNT(*) FROM operations WHERE resource_id='${VOL1_ID}' AND operation_type IN ('SnapshotVolume','DeleteVolumeSnapshot')" 2>/dev/null | head -1)"
-[ "${SNAP_OPS:-}" = "0" ] \
-    && qual_pass "no operations row for the rejected snapshot (SnapshotVolume/DeleteVolumeSnapshot count=0)" \
-    || qual_error "operations row(s) journaled for the rejected snapshot (count='${SNAP_OPS}') — the rejection was NOT pre-journal (#495 regression)"
+wait_for "CP SnapshotVolume operation reaches Succeeded" "$E04_ARTIFACT_TIMEOUT" \
+    cp_volume_op_succeeded "$VOL1_ID" "SnapshotVolume" \
+    || qual_error "CP SnapshotVolume did not reach Succeeded (status='$(cp_volume_op_status "$VOL1_ID" SnapshotVolume)')"
+
+wait_for "Core snapshot_volume operation reaches succeeded" "$E04_ARTIFACT_TIMEOUT" \
+    core_volume_op_succeeded "$VOL1_ID" "snapshot_volume" \
+    || qual_error "Core snapshot_volume did not reach succeeded (row='$(core_volume_op_row "$VOL1_ID")')"
+
+# The snapshot journal intent is real, not just an op row (the opposite of
+# the pre-E04 absence assertion).
 SNAP_OP_NOW="$(sqlite_query "$QUAL_DB" \
     "SELECT snapshot_op FROM volume_desired_state WHERE volume_id='${VOL1_ID}'" 2>/dev/null | head -1)"
-if [ -z "${SNAP_OP_NOW}" ]; then
-    qual_pass "no snapshot intent journaled (volume_desired_state.snapshot_op stays empty for ${VOL1_ID})"
-else
-    qual_error "snapshot intent journaled despite the rejection (snapshot_op='${SNAP_OP_NOW}') — the rejection was NOT pre-journal (#495 regression)"
-fi
+[ "${SNAP_OP_NOW}" = "create" ] \
+    && qual_pass "snapshot create intent journaled (volume_desired_state.snapshot_op=create for ${VOL1_ID})" \
+    || qual_error "snapshot create intent NOT journaled (snapshot_op='${SNAP_OP_NOW}') — E04 must accept+journal"
 
-# No dispatch ever happens: the agent's fail-closed refusal line must
-# NOT appear in the CP log — nothing was journaled for the orchestrator
-# to claim and dispatch.
-cp_log_has() { grep -aq "$1" "${QUAL_LOGS_DIR}/controlplane.log"; }
-if cp_log_has "snapshot_volume is unsupported in core-managed mode"; then
-    qual_error "dispatch-refusal line in the CP log — a snapshot WAS dispatched to the agent (the pre-#495 accept-then-fail shape is back)"
-else
-    qual_pass "no snapshot dispatch-refusal in the CP log (nothing was dispatched)"
-fi
-
+# The executor must actually materialize the artifact (stord's local
+# snapshot name is `{volume_id}-{snapshot_name}.img`).
 SNAP_FILE="${STORD_LIVE_DIR}/${VOL1_ID}-${SNAP_NAME}.img"
-sleep 10
-[ ! -e "$SNAP_FILE" ] \
-    && qual_pass "no snapshot file materialized (rejected pre-dispatch: no side effect on the host)" \
-    || qual_error "snapshot file MATERIALIZED on a core-managed node: ${SNAP_FILE} (architecture violation!)"
+wait_for "snapshot artifact materialized on the host" "$E04_ARTIFACT_TIMEOUT" \
+    test -f "$SNAP_FILE" \
+    || qual_error "snapshot artifact MISSING after convergence: ${SNAP_FILE}"
 
-# Clone: the target is a NEW volume id (the #372 contract), rejected at
-# accept time against the SOURCE's placement node (#495: clone checks
-# the node the target would materialize on and the orchestrator would
-# dispatch to). NOTE: the CP's ResourceId caps ids at 16 BYTES
-# (lifecycle.rs parse_volume_id) — run-6 finding: keep the id short so
-# the ONLY rejection reason can be the core-managed mode check.
+# Clone: the target is a NEW volume id (the #372 contract) materialized on
+# the SOURCE's placement node. NOTE: the CP's ResourceId caps ids at 16
+# BYTES (lifecycle.rs parse_volume_id) — keep the id short.
 CLONE_ID="clone$$"
 CLONE_OUT="$(qual_chvctl volume clone "$VOL1_ID" --name "$CLONE_ID" 2>&1)" && RC=0 || RC=$?
-if [ "$RC" -ne 0 ] && printf '%s' "$CLONE_OUT" | grep -q "volume clone is not supported on core-managed nodes"; then
-    qual_pass "chvctl volume clone rejected at accept time (${VOL1_ID} → ${CLONE_ID}): ${CLONE_OUT}"
-elif [ "$RC" -ne 0 ]; then
-    qual_error "chvctl volume clone failed with the WRONG error (expected the #495 core-managed rejection): ${CLONE_OUT}"
+if [ "$RC" -eq 0 ]; then
+    qual_pass "chvctl volume clone ACCEPTED on a core-managed node (${VOL1_ID} → ${CLONE_ID}): ${CLONE_OUT}"
 else
-    qual_error "chvctl volume clone ACCEPTED on a core-managed node — the pre-#495 accept-then-fail-closed shape is back (architecture violation!)"
+    qual_error "chvctl volume clone REFUSED on a core-managed node — E04 must accept it: ${CLONE_OUT}"
 fi
 
-# No residue for the rejected clone: no CloneVolume operation row (its
-# resource_id is the TARGET), no target volumes row, no
-# volume_desired_state intent for the target. (#387's owner-inheritance
-# contract is unreachable on a core-managed node — no target row is
-# ever created; that assertion belongs to a legacy-mode clone leg.)
-sleep 5
-CLONE_OPS="$(sqlite_query "$QUAL_DB" \
-    "SELECT COUNT(*) FROM operations WHERE resource_id='${CLONE_ID}' AND operation_type='CloneVolume'" 2>/dev/null | head -1)"
-[ "${CLONE_OPS:-}" = "0" ] \
-    && qual_pass "no CloneVolume operations row for the rejected clone" \
-    || qual_error "CloneVolume operations row journaled despite the rejection (count='${CLONE_OPS}') — the rejection was NOT pre-journal (#495 regression)"
+wait_for "CP CloneVolume operation reaches Succeeded" "$E04_ARTIFACT_TIMEOUT" \
+    cp_volume_op_succeeded "$CLONE_ID" "CloneVolume" \
+    || qual_error "CP CloneVolume did not reach Succeeded (status='$(cp_volume_op_status "$CLONE_ID" CloneVolume)')"
+
+wait_for "Core clone_volume operation reaches succeeded" "$E04_ARTIFACT_TIMEOUT" \
+    core_volume_op_succeeded "$CLONE_ID" "clone_volume" \
+    || qual_error "Core clone_volume did not reach succeeded (row='$(core_volume_op_row "$CLONE_ID")')"
+
+# The clone target volume row + desired-state row now exist (the CP
+# materializes them; the pre-E04 leg asserted their absence).
 CLONE_VOL_ROW="$(sqlite_query "$QUAL_DB" \
     "SELECT COUNT(*) FROM volumes WHERE volume_id='${CLONE_ID}'" 2>/dev/null | head -1)"
 CLONE_DS_ROW="$(sqlite_query "$QUAL_DB" \
     "SELECT COUNT(*) FROM volume_desired_state WHERE volume_id='${CLONE_ID}'" 2>/dev/null | head -1)"
-if [ "${CLONE_VOL_ROW:-x}" = "0" ] && [ "${CLONE_DS_ROW:-x}" = "0" ]; then
-    qual_pass "no target volume row / desired-state row for the rejected clone (${CLONE_ID} never existed)"
+if [ "${CLONE_VOL_ROW:-0}" -ge 1 ] && [ "${CLONE_DS_ROW:-0}" -ge 1 ]; then
+    qual_pass "clone target materialized in the CP (volumes='${CLONE_VOL_ROW}', volume_desired_state='${CLONE_DS_ROW}')"
 else
-    qual_error "clone target rows journaled despite the rejection (volumes='${CLONE_VOL_ROW}', volume_desired_state='${CLONE_DS_ROW}') — the rejection was NOT pre-journal (#495 regression)"
+    qual_error "clone target rows missing after an accepted clone (volumes='${CLONE_VOL_ROW}', volume_desired_state='${CLONE_DS_ROW}')"
 fi
-sleep 10
-CLONE_FILE="$(find "$STORD_LIVE_DIR" -maxdepth 1 -name "*${CLONE_ID}*.img" -type f 2>/dev/null | head -1)"
-[ -z "$CLONE_FILE" ] \
-    && qual_pass "no clone file materialized (rejected pre-dispatch: no side effect on the host)" \
-    || qual_error "clone file MATERIALIZED on a core-managed node: ${CLONE_FILE} (architecture violation!)"
 
-# Delete the snapshot through the BFF (chvctl has no delete-snapshot
-# command — recorded; the route exists). Same truth: rejected at accept
-# time — HTTP 400 with the CP's message (#495 closed the old accepted-
-# then-~70s-dispatch-retry UX gap; the response body carries the
-# message, saved by bff_post_json).
+# The executor must actually materialize the clone (stord's local clone
+# name is `{target_id}.img`).
+CLONE_FILE="${STORD_LIVE_DIR}/${CLONE_ID}.img"
+wait_for "clone artifact materialized on the host" "$E04_ARTIFACT_TIMEOUT" \
+    test -f "$CLONE_FILE" \
+    || qual_error "clone artifact MISSING after convergence: ${CLONE_FILE}"
+
+# The agent must never have answered the E04 surfaces with its old
+# fail-closed Unimplemented line: that would mean the request reached the
+# agent but was refused instead of journaled.
+if cp_log_has "snapshot_volume is unsupported in core-managed mode" \
+    || cp_log_has "clone_volume is unsupported in core-managed mode"; then
+    qual_error "dispatch-refusal line in the CP log — the agent refused an E04 snapshot/clone instead of journaling it"
+else
+    qual_pass "no core-managed dispatch-refusal line for snapshot/clone in the CP log"
+fi
+
+# Restore and delete-snapshot did NOT move to the Core path in E04: both
+# still refuse PRE-JOURNAL on a core-managed node (HTTP 400 with the CP
+# message, no operations row, no intent flip). chvctl has no verb for
+# either; drive the BFF routes directly (the response body is saved by
+# bff_post_json as bff-<basename>.json).
+RESTORE_BODY="$(mktemp "${QUAL_TEST_DIR}/m45-restore-snap.XXXXXX")"
+echo "{\"volume_id\":\"${VOL1_ID}\",\"snapshot_name\":\"${SNAP_NAME}\"}" > "$RESTORE_BODY"
+RESTORE_CODE="$(bff_post_json "/v1/volumes/restore-snapshot" "$RESTORE_BODY")"
+rm -f "$RESTORE_BODY"
+if [ "$RESTORE_CODE" = "400" ] && grep -q "volume restore is not supported on core-managed nodes" \
+        "${EVIDENCE_DIR}/bff-restore-snapshot.json" 2>/dev/null; then
+    qual_pass "BFF restore-snapshot still refused pre-journal on a core-managed node (HTTP ${RESTORE_CODE})"
+else
+    qual_error "BFF restore-snapshot not refused as contracted (HTTP ${RESTORE_CODE}): $(cat "${EVIDENCE_DIR}/bff-restore-snapshot.json" 2>/dev/null)"
+fi
+
 DELETE_BODY="$(mktemp "${QUAL_TEST_DIR}/m45-del-snap.XXXXXX")"
 echo "{\"volume_id\":\"${VOL1_ID}\",\"snapshot_name\":\"${SNAP_NAME}\"}" > "$DELETE_BODY"
 HTTP_CODE="$(bff_post_json "/v1/volumes/delete-snapshot" "$DELETE_BODY")"
 rm -f "$DELETE_BODY"
 if [ "$HTTP_CODE" = "400" ] && grep -q "volume snapshot deletion is not supported on core-managed nodes" \
         "${EVIDENCE_DIR}/bff-delete-snapshot.json" 2>/dev/null; then
-    qual_pass "BFF delete-snapshot rejected at accept time (HTTP ${HTTP_CODE} + the #495 message)"
+    qual_pass "BFF delete-snapshot still refused pre-journal on a core-managed node (HTTP ${HTTP_CODE})"
 else
-    qual_error "BFF delete-snapshot not rejected as contracted (HTTP ${HTTP_CODE}): $(cat "${EVIDENCE_DIR}/bff-delete-snapshot.json" 2>/dev/null)"
+    qual_error "BFF delete-snapshot not refused as contracted (HTTP ${HTTP_CODE}): $(cat "${EVIDENCE_DIR}/bff-delete-snapshot.json" 2>/dev/null)"
 fi
-# Comprehensive-review follow-up (carried): assert the DB trail, not
-# just the HTTP code — the rejected delete must leave snapshot_op EMPTY
-# (the pre-#495 leg asserted the create → delete flip; post-#495 BOTH
-# intents stay unjournaled). Absence of the file is trivially true
-# (nothing was ever created), so the DB row is the load-bearing check.
+
+# DB trail, not just the HTTP code: the refused restore/delete must leave
+# NO operation row and must not flip the snapshot create intent. The
+# snapshot create above set snapshot_op='create'; the pre-E04 leg could
+# assert EMPTY because nothing was ever created — post-E04 the stable
+# post-refusal value is 'create' (a 'restore'/'delete' flip would mean
+# the refusal happened after journaling).
 sleep 5
+RESTORE_OPS="$(sqlite_query "$QUAL_DB" \
+    "SELECT COUNT(*) FROM operations WHERE resource_id='${VOL1_ID}' AND operation_type='RestoreVolume'" 2>/dev/null | head -1)"
+DELETE_OPS="$(sqlite_query "$QUAL_DB" \
+    "SELECT COUNT(*) FROM operations WHERE resource_id='${VOL1_ID}' AND operation_type='DeleteVolumeSnapshot'" 2>/dev/null | head -1)"
+if [ "${RESTORE_OPS:-x}" = "0" ] && [ "${DELETE_OPS:-x}" = "0" ]; then
+    qual_pass "no operation row for the refused restore/delete-snapshot (the refusals are pre-journal)"
+else
+    qual_error "refused restore/delete-snapshot journaled an operation row (RestoreVolume='${RESTORE_OPS}', DeleteVolumeSnapshot='${DELETE_OPS}') — the rejection was NOT pre-journal"
+fi
 SNAP_OP_AFTER_DEL="$(sqlite_query "$QUAL_DB" \
     "SELECT snapshot_op FROM volume_desired_state WHERE volume_id='${VOL1_ID}'" 2>/dev/null | head -1)"
-if [ -z "${SNAP_OP_AFTER_DEL}" ]; then
-    qual_pass "delete intent NOT journaled (snapshot_op stays empty for ${VOL1_ID})"
+if [ "${SNAP_OP_AFTER_DEL}" = "create" ]; then
+    qual_pass "refused restore/delete did not flip the snapshot intent (snapshot_op stays 'create' for ${VOL1_ID})"
 else
-    qual_error "snapshot_op='${SNAP_OP_AFTER_DEL}' after the rejected delete-snapshot — the rejection was NOT pre-journal (#495 regression)"
+    qual_error "snapshot_op='${SNAP_OP_AFTER_DEL}' after the refused restore/delete-snapshot — the rejection was NOT pre-journal"
 fi
-sleep 5
-[ ! -e "${SNAP_FILE}" ] \
-    && qual_pass "still no snapshot file after delete-snapshot (no side effect)" \
-    || qual_error "snapshot file MATERIALIZED after delete-snapshot: ${SNAP_FILE}"
-save_evidence "leg-d volume-ops rejected"
+[ -e "${SNAP_FILE}" ] \
+    && qual_pass "snapshot artifact still present after the refused delete (no side effect)" \
+    || qual_error "snapshot artifact vanished after delete-snapshot: ${SNAP_FILE}"
+save_evidence "leg-d snapshot+clone executed; restore+delete refused"
 
 # ---------------------------------------------------------------------------
 # Leg E — cleanup: VM delete → stord session closed → residue assertions

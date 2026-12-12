@@ -26,6 +26,7 @@ use crate::cache::NodeCache;
 use crate::daemon_clients::{NwdClient, StordClient};
 use crate::volume_lease_client::{VolumeLeaseManager, REASON_VM_DELETE};
 use async_trait::async_trait;
+use chv_agent_runtime_ch::core_runtime::VolumeInUseOracle;
 use chv_errors::ChvError;
 use chv_hypervisor_api::resources::HostResourceController;
 use chv_hypervisor_api::resources::NetworkL2Spec;
@@ -483,6 +484,61 @@ impl ObservedAttachmentSource for NodeCacheAttachmentSource {
     }
 }
 
+/// E04 M2: production [`VolumeInUseOracle`] over the NodeCache projection.
+///
+/// The cache's VM axis is re-seeded from the Core store before the executor
+/// starts and updated by the Succeeded-outcome projection, so "attached to a
+/// running VM" is a durable answer rather than in-memory executor state. A VM
+/// counts as running when its desired-state fragment says `Running` (a
+/// stopped/stopping VM is safe to copy). An attachment recorded either in the
+/// observed attachment axis or in the projected disk spec counts, so a lagging
+/// projection cannot make a live disk look detached.
+pub struct NodeCacheVolumeInUse {
+    cache: Arc<tokio::sync::Mutex<NodeCache>>,
+}
+
+impl NodeCacheVolumeInUse {
+    pub fn new(cache: Arc<tokio::sync::Mutex<NodeCache>>) -> Self {
+        Self { cache }
+    }
+}
+
+#[async_trait]
+impl VolumeInUseOracle for NodeCacheVolumeInUse {
+    async fn running_attachment(&self, volume_id: &str) -> Option<String> {
+        let cache = self.cache.lock().await;
+        for (vm_id, fragment) in &cache.vm_fragments {
+            let Some(spec) = std::str::from_utf8(&fragment.spec_json)
+                .ok()
+                .and_then(|raw| crate::spec::VmSpec::from_json(raw).ok())
+            else {
+                // A fragment we cannot parse is not proof the disk is idle;
+                // fail closed for the volume rather than copying it.
+                if cache
+                    .vm_attachment_state(vm_id)
+                    .map(|state| state.volume_ids.iter().any(|id| id == volume_id))
+                    .unwrap_or(false)
+                {
+                    return Some(vm_id.clone());
+                }
+                continue;
+            };
+            if !spec.desired_state.eq_ignore_ascii_case("running") {
+                continue;
+            }
+            let observed = cache
+                .vm_attachment_state(vm_id)
+                .map(|state| state.volume_ids.iter().any(|id| id == volume_id))
+                .unwrap_or(false);
+            let projected = spec.disks.iter().any(|disk| disk.volume_id == volume_id);
+            if observed || projected {
+                return Some(vm_id.clone());
+            }
+        }
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -600,6 +656,79 @@ mod tests {
             .observed_attachments("vm-unknown")
             .await;
         assert!(attachments.is_empty());
+    }
+
+    // ---- E04 M2: live-disk copy gate --------------------------------------
+
+    #[tokio::test]
+    async fn volume_in_use_oracle_treats_running_attachments_as_live() {
+        let mut cache = NodeCache::new("node-1");
+        cache.observe_vm_attachment("vm-live", &["vol-live".to_string()], &[]);
+        cache.store_fragment(
+            "vm",
+            "vm-live",
+            fragment(
+                "vm-live",
+                r#"{"name":"vm-live","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null",
+                    "disks":[],"nics":[],"desired_state":"Running"}"#,
+            ),
+        );
+        let oracle = NodeCacheVolumeInUse::new(Arc::new(tokio::sync::Mutex::new(cache)));
+        assert_eq!(
+            oracle.running_attachment("vol-live").await.as_deref(),
+            Some("vm-live")
+        );
+        assert_eq!(oracle.running_attachment("vol-idle").await, None);
+    }
+
+    #[tokio::test]
+    async fn volume_in_use_oracle_reads_the_projected_spec_disks() {
+        let mut cache = NodeCache::new("node-1");
+        cache.store_fragment(
+            "vm",
+            "vm-projected",
+            fragment(
+                "vm-projected",
+                r#"{"name":"vm-projected","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null",
+                    "disks":[{"volume_id":"vol-projected"}],"nics":[],"desired_state":"Running"}"#,
+            ),
+        );
+        let oracle = NodeCacheVolumeInUse::new(Arc::new(tokio::sync::Mutex::new(cache)));
+        assert_eq!(
+            oracle.running_attachment("vol-projected").await.as_deref(),
+            Some("vm-projected")
+        );
+    }
+
+    #[tokio::test]
+    async fn volume_in_use_oracle_ignores_stopped_vms_and_fails_closed_on_bad_specs() {
+        let mut cache = NodeCache::new("node-1");
+        cache.observe_vm_attachment("vm-stopped", &["vol-stopped".to_string()], &[]);
+        cache.store_fragment(
+            "vm",
+            "vm-stopped",
+            fragment(
+                "vm-stopped",
+                r#"{"name":"vm-stopped","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null",
+                    "disks":[],"nics":[],"desired_state":"Stopped"}"#,
+            ),
+        );
+        // An unparseable fragment is not proof the disk is idle. If the
+        // observed axis still names the volume, refuse rather than copy.
+        cache.observe_vm_attachment("vm-bad", &["vol-bad".to_string()], &[]);
+        cache.store_fragment("vm", "vm-bad", fragment("vm-bad", "{not json"));
+
+        let oracle = NodeCacheVolumeInUse::new(Arc::new(tokio::sync::Mutex::new(cache)));
+        assert_eq!(
+            oracle.running_attachment("vol-stopped").await,
+            None,
+            "a stopped VM is safe to copy"
+        );
+        assert_eq!(
+            oracle.running_attachment("vol-bad").await.as_deref(),
+            Some("vm-bad"),
+            "an unparseable spec with an observed attachment fails closed"
+        );
     }
 
     // ---- E07.3 class-`nfs` lease seam ------------------------------------

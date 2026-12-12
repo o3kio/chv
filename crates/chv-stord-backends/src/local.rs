@@ -536,6 +536,7 @@ impl LocalFileBackend {
         dest_file: &str,
         op_label: &str,
         qcow2_reason: &str,
+        require_capacity: bool,
     ) -> Result<(), ChvError> {
         Self::require_safe_name(dest_file, "dest_file")?;
         let prefix = format!("local-{}-", volume_id);
@@ -579,19 +580,86 @@ impl LocalFileBackend {
         }
 
         if kind == "qcow2" {
-            return Err(ChvError::InvalidArgument {
-                field: "format".to_string(),
+            // E04 contract code, not an `InvalidArgument`: the backend
+            // durably refuses the operation (HTTP 501/UNIMPLEMENTED through
+            // the checked prepare seam), so the CP and the Core journal name
+            // the capability gap instead of a malformed request.
+            return Err(ChvError::SnapshotUnsupportedBackend {
+                volume_id: volume_id.to_string(),
+                backend: "local".to_string(),
                 reason: qcow2_reason_owned,
             });
         }
 
+        if require_capacity {
+            let needed = tokio::fs::metadata(&path)
+                .await
+                .map_err(|e| ChvError::BackendUnavailable {
+                    backend: "local".to_string(),
+                    reason: format!("failed to stat source for {}: {}", op_label, e),
+                })?
+                .len();
+            let available = Self::available_bytes(&self.runtime_dir)?;
+            if available < needed {
+                return Err(ChvError::CloneCapacity {
+                    volume_id: volume_id.to_string(),
+                    reason: format!(
+                        "destination has {available} bytes available but the {} requires {needed}",
+                        op_label
+                    ),
+                });
+            }
+        }
+
+        // M5: never expose a final-named artifact until the copy is complete.
+        // Write a sibling `.part` file in the SAME directory (so the rename is
+        // atomic), fsync the data, then rename. A failure/crash leaves only a
+        // `.part` file that no open/restore path navigates, never a truncated
+        // final artifact.
         let dest = self.runtime_dir.join(dest_file);
-        tokio::fs::copy(&path, &dest)
-            .await
-            .map_err(|e| ChvError::BackendUnavailable {
-                backend: "local".to_string(),
-                reason: format!("failed to copy file for {}: {}", op_label, e),
-            })?;
+        let part = self
+            .runtime_dir
+            .join(format!(".{}.{}.part", dest_file, std::process::id()));
+        let copy_result: Result<(), ChvError> = async {
+            tokio::fs::copy(&path, &part)
+                .await
+                .map_err(|e| ChvError::BackendUnavailable {
+                    backend: "local".to_string(),
+                    reason: format!("failed to copy file for {}: {}", op_label, e),
+                })?;
+            let file = tokio::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&part)
+                .await
+                .map_err(|e| ChvError::BackendUnavailable {
+                    backend: "local".to_string(),
+                    reason: format!("failed to reopen {} copy for fsync: {}", op_label, e),
+                })?;
+            file.sync_all()
+                .await
+                .map_err(|e| ChvError::BackendUnavailable {
+                    backend: "local".to_string(),
+                    reason: format!("failed to fsync {} copy: {}", op_label, e),
+                })?;
+            tokio::fs::rename(&part, &dest)
+                .await
+                .map_err(|e| ChvError::BackendUnavailable {
+                    backend: "local".to_string(),
+                    reason: format!("failed to publish {} artifact: {}", op_label, e),
+                })?;
+            // Best-effort directory fsync so the rename survives a crash.
+            if let Ok(dir) = tokio::fs::File::open(&self.runtime_dir).await {
+                let _ = dir.sync_all().await;
+            }
+            Ok(())
+        }
+        .await;
+        if copy_result.is_err() {
+            // Never leave a stray temp file behind on a failed copy/publish.
+            let _ = tokio::fs::remove_file(&part).await;
+        }
+        copy_result?;
 
         info!(
             volume_id,
@@ -601,6 +669,33 @@ impl LocalFileBackend {
             "prepared local {}", op_label
         );
         Ok(())
+    }
+
+    /// Available bytes on the filesystem that holds `dir` (the destination's
+    /// capacity check for a clone). A `statfs` failure fails closed: we cannot
+    /// prove the copy fits, so the operation is refused rather than starting a
+    /// write that may exhaust the disk.
+    fn available_bytes(dir: &std::path::Path) -> Result<u64, ChvError> {
+        let c_path =
+            CString::new(dir.as_os_str().as_bytes()).map_err(|_| ChvError::BackendUnavailable {
+                backend: "local".to_string(),
+                reason: "destination path contains a NUL byte".to_string(),
+            })?;
+        // SAFETY: `statfs` writes into the zeroed value only on success; the
+        // path is a valid NUL-terminated C string for the call's duration.
+        let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statfs(c_path.as_ptr(), &mut stat) } != 0 {
+            return Err(ChvError::BackendUnavailable {
+                backend: "local".to_string(),
+                reason: format!(
+                    "destination capacity probe failed: {}",
+                    std::io::Error::last_os_error()
+                ),
+            });
+        }
+        let block_size = stat.f_bsize.max(0) as u64;
+        let available_blocks = stat.f_bavail as u64;
+        Ok(block_size.saturating_mul(available_blocks))
     }
 
     /// The `nfs` destroy option contract. Every field the create carrier
@@ -1173,6 +1268,7 @@ impl StorageBackend for LocalFileBackend {
             &format!("{}-{}.img", volume_id, snapshot_name),
             "snapshot",
             "qcow2 snapshot not supported",
+            false,
         )
         .await
     }
@@ -1199,6 +1295,7 @@ impl StorageBackend for LocalFileBackend {
             &format!("{}.img", clone_name),
             "clone",
             "qcow2 clone not supported",
+            true,
         )
         .await
     }
@@ -2002,6 +2099,140 @@ mod tests {
         let dest = dir.path().join("vol-1-snap1.img");
         assert!(dest.exists());
         assert_eq!(std::fs::metadata(&dest).unwrap().len(), 512);
+        // M5: the atomic publish leaves no `.part` sibling behind.
+        let parts: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".part"))
+            .collect();
+        assert!(parts.is_empty(), "no .part residue after a successful copy");
+    }
+
+    /// M3: a qcow2 source is a capability refusal with the E04 contract code,
+    /// never `InvalidArgument{field:"format"}`.
+    #[tokio::test]
+    async fn local_backend_prepare_snapshot_qcow2_is_typed_unsupported() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vol.img");
+        {
+            let mut f = std::fs::File::create(&path).unwrap();
+            f.write_all(b"QFI\xfb").unwrap();
+            f.write_all(&[0u8; 512]).unwrap();
+        }
+
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        let ownership = chv_common::AttachmentOwnership {
+            vm_id: "vm-1".to_string(),
+            operation_id: None,
+            requester: None,
+        };
+        let error = backend
+            .prepare_snapshot("vol-1", "local-vol-1-vol.img", ownership, "snap1")
+            .await
+            .expect_err("qcow2 snapshot must fail closed");
+        assert!(matches!(error, ChvError::SnapshotUnsupportedBackend { .. }));
+        assert_eq!(
+            error.error_code(),
+            chv_errors::ErrorCode::SNAPSHOT_UNSUPPORTED_BACKEND
+        );
+    }
+
+    #[tokio::test]
+    async fn local_backend_prepare_clone_qcow2_is_typed_unsupported() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vol.img");
+        {
+            let mut f = std::fs::File::create(&path).unwrap();
+            f.write_all(b"QFI\xfb").unwrap();
+            f.write_all(&[0u8; 512]).unwrap();
+        }
+
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        let ownership = chv_common::AttachmentOwnership {
+            vm_id: "vm-1".to_string(),
+            operation_id: None,
+            requester: None,
+        };
+        let error = backend
+            .prepare_clone("vol-1", "local-vol-1-vol.img", ownership, "clone1")
+            .await
+            .expect_err("qcow2 clone must fail closed");
+        assert!(matches!(error, ChvError::SnapshotUnsupportedBackend { .. }));
+    }
+
+    /// M3: the clone capacity producer refuses before copying when the source
+    /// is larger than the destination filesystem's free space. A sparse source
+    /// makes the logical size deterministic without writing the bytes.
+    #[tokio::test]
+    async fn local_backend_prepare_clone_refuses_when_destination_cannot_fit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vol.img");
+        let available = LocalFileBackend::available_bytes(dir.path()).expect("probe capacity");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(available + 1).unwrap();
+        drop(file);
+
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        let ownership = chv_common::AttachmentOwnership {
+            vm_id: "vm-1".to_string(),
+            operation_id: None,
+            requester: None,
+        };
+        let error = backend
+            .prepare_clone("vol-1", "local-vol-1-vol.img", ownership, "clone1")
+            .await
+            .expect_err("an oversized clone must fail closed");
+        assert!(matches!(error, ChvError::CloneCapacity { .. }));
+        assert!(
+            !dir.path().join("clone1.img").exists(),
+            "the refused clone must not publish an artifact"
+        );
+        let parts: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".part"))
+            .collect();
+        assert!(parts.is_empty(), "the refused clone must not leave a .part");
+    }
+
+    /// M5: when the final publish fails (here the final name is occupied by a
+    /// directory), the temp copy is removed and no truncated final artifact is
+    /// exposed.
+    #[tokio::test]
+    async fn local_backend_failed_publish_leaves_no_final_artifact() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vol.img");
+        {
+            let mut f = std::fs::File::create(&path).unwrap();
+            f.write_all(&[0u8; 512]).unwrap();
+        }
+        // Occupy the final name with a non-empty directory so the atomic
+        // rename cannot succeed.
+        let dest = dir.path().join("vol-1-snap1.img");
+        std::fs::create_dir(&dest).unwrap();
+        std::fs::write(dest.join("keep"), b"x").unwrap();
+
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        let ownership = chv_common::AttachmentOwnership {
+            vm_id: "vm-1".to_string(),
+            operation_id: None,
+            requester: None,
+        };
+        let error = backend
+            .prepare_snapshot("vol-1", "local-vol-1-vol.img", ownership, "snap1")
+            .await
+            .expect_err("a failed publish must fail closed");
+        assert!(matches!(error, ChvError::BackendUnavailable { .. }));
+        assert!(dest.is_dir(), "the pre-existing final name is untouched");
+        let parts: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".part"))
+            .collect();
+        assert!(
+            parts.is_empty(),
+            "the failed copy must clean up its .part file"
+        );
     }
 
     /// #540: a clone's backing file lands at the TARGET's carrier
@@ -2108,7 +2339,10 @@ mod tests {
         let res = backend
             .prepare_clone("vol-1", "local-vol-1-vol.qcow2", ownership, "clone1")
             .await;
-        assert!(matches!(res, Err(ChvError::InvalidArgument { .. })));
+        assert!(matches!(
+            res,
+            Err(ChvError::SnapshotUnsupportedBackend { .. })
+        ));
     }
 
     #[tokio::test]

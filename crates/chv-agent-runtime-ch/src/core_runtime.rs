@@ -46,7 +46,7 @@ use chv_hypervisor_api::resources::{
 };
 use chv_hypervisor_api::{bridge_name_for_network, AlwaysInUse};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tracing::{info, warn};
 
@@ -71,6 +71,36 @@ pub trait LeaseFenceOracle: Send + Sync {
     /// implementation clears the fence only when this operation owns the
     /// recorded authorization.
     async fn start_admitted(&self, vm_id: &str, operation_id: &str);
+}
+
+/// E04 M2 safety gate: is the source volume attached to a VM that is
+/// running (and therefore writing the backing file)?
+///
+/// A volume snapshot/clone copies the backing file byte-for-byte. Copying a
+/// live disk produces an inconsistent artifact, so the executor refuses
+/// unless the volume is detached or attached only to a stopped VM. The
+/// answer must come from the durable Core projection (production:
+/// `NodeCache`, re-seeded from the Core store before the executor starts).
+///
+/// The runtime's default is fail-closed ([`AssumeVolumeInUse`]): a runtime
+/// constructed without a real oracle refuses every volume snapshot/clone
+/// rather than copying a disk it cannot prove is idle.
+#[async_trait::async_trait]
+pub trait VolumeInUseOracle: Send + Sync {
+    /// `Some(vm_id)` means `volume_id` is attached to a running VM. `None`
+    /// means the volume is detached or attached only to stopped VMs.
+    async fn running_attachment(&self, volume_id: &str) -> Option<String>;
+}
+
+/// Fail-closed [`VolumeInUseOracle`] default: every volume is treated as
+/// attached to a running VM until composition wires a real authority.
+pub struct AssumeVolumeInUse;
+
+#[async_trait::async_trait]
+impl VolumeInUseOracle for AssumeVolumeInUse {
+    async fn running_attachment(&self, _volume_id: &str) -> Option<String> {
+        Some("<unknown>".to_string())
+    }
 }
 
 /// Runtime-side mirror of the `cellhv-core-types` path-safety rule.
@@ -119,6 +149,64 @@ pub(crate) fn is_safe_resource_id(value: &str) -> bool {
         && !value.contains('\0')
         && value != "."
         && value != ".."
+}
+
+/// Resolve a Core `SnapshotVm` artifact id to a path confined to this VM's
+/// snapshot root.
+///
+/// The legacy RPC calls the value a "destination", and the BFF sends an
+/// absolute path built from the agent runtime dir. Core execution still must
+/// never let a pre-journaled value escape the node's own snapshot area, so:
+///
+/// - a bare name must be one safe component and lands directly in the root;
+/// - an absolute path is accepted only when its parent canonicalizes to the
+///   root (which admits the BFF's `{runtime_dir}/vms/{vm}/snapshots/{id}`);
+/// - `..`, path prefixes, empty names, and parents outside the root are
+///   refused before the hypervisor sees the value.
+async fn resolve_snapshot_destination(
+    runtime_dir: &Path,
+    vm_id: &str,
+    requested: &str,
+) -> Result<PathBuf, RuntimeFailure> {
+    let root = vm_runtime_dir(runtime_dir, vm_id).join("snapshots");
+    tokio::fs::create_dir_all(&root)
+        .await
+        .map_err(|_| RuntimeFailure::Internal)?;
+    let root = tokio::fs::canonicalize(&root)
+        .await
+        .map_err(|_| RuntimeFailure::Internal)?;
+
+    let requested_path = Path::new(requested);
+    if requested_path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir | Component::Prefix(_)))
+    {
+        return Err(RuntimeFailure::InvalidRequest);
+    }
+    let Some(file_name) = requested_path.file_name().and_then(|name| name.to_str()) else {
+        return Err(RuntimeFailure::InvalidRequest);
+    };
+    if !is_safe_resource_id(file_name) {
+        return Err(RuntimeFailure::InvalidRequest);
+    }
+
+    if requested_path.is_absolute() {
+        let parent = requested_path
+            .parent()
+            .ok_or(RuntimeFailure::InvalidRequest)?;
+        let parent = tokio::fs::canonicalize(parent)
+            .await
+            .map_err(|_| RuntimeFailure::InvalidRequest)?;
+        if parent != root {
+            return Err(RuntimeFailure::InvalidRequest);
+        }
+    } else if requested_path.components().count() != 1 {
+        // A relative value must be one bare artifact name, never a
+        // multi-component path.
+        return Err(RuntimeFailure::InvalidRequest);
+    }
+
+    Ok(root.join(file_name))
 }
 
 /// The validated `nfs` export identity carried by a Core storage
@@ -244,6 +332,9 @@ pub struct CloudHypervisorCoreRuntime {
     /// constructed without a composition's cache byte-identical to the
     /// pre-round-4 behavior (tests and non-agent embedders).
     lease_fence: Option<Arc<dyn LeaseFenceOracle>>,
+    /// E04 M2: live-disk copy gate. Fail-closed by default; production wires
+    /// the NodeCache-backed oracle.
+    volume_in_use: Arc<dyn VolumeInUseOracle>,
 }
 
 impl CloudHypervisorCoreRuntime {
@@ -262,7 +353,16 @@ impl CloudHypervisorCoreRuntime {
             default_backend_class: chv_hypervisor_api::resources::DEFAULT_BACKEND_CLASS.to_string(),
             lvm_volume_group: chv_hypervisor_api::resources::DEFAULT_LVM_VOLUME_GROUP.to_string(),
             lease_fence: None,
+            volume_in_use: Arc::new(AssumeVolumeInUse),
         }
+    }
+
+    /// Wire the durable "attached to a running VM" authority for the E04
+    /// volume snapshot/clone safety gate. Without it the fail-closed default
+    /// refuses every volume copy.
+    pub fn with_volume_in_use(mut self, oracle: Arc<dyn VolumeInUseOracle>) -> Self {
+        self.volume_in_use = oracle;
+        self
     }
 
     /// Wire the durable network-usage authority for last-detach teardown
@@ -340,7 +440,7 @@ impl CloudHypervisorCoreRuntime {
             // silent success. `Unsupported` is the executor's typed
             // terminal outcome (same family as the old fail-closed arm).
             ChvError::SnapshotUnsupportedBackend { .. } => RuntimeFailure::Unsupported,
-            ChvError::SnapshotInUse { .. } => RuntimeFailure::Conflict,
+            ChvError::SnapshotInUse { .. } => RuntimeFailure::SnapshotInUse,
             ChvError::CloneCapacity { .. } => RuntimeFailure::ResourceExhausted,
             ChvError::BackendUnavailable { .. } | ChvError::NetworkUnavailable { .. } => {
                 RuntimeFailure::RuntimeUnavailable
@@ -1317,6 +1417,23 @@ impl CloudHypervisorCoreRuntime {
         if !is_safe_resource_id(volume_id.as_str()) || !is_safe_resource_id(&snapshot_name) {
             return Err(RuntimeFailure::InvalidRequest);
         }
+        // M2: never copy a live disk. A volume attached to a running VM is
+        // writing the backing file; pause/freeze is not attempted here, so
+        // the operation is refused with the typed SNAPSHOT_IN_USE code.
+        // Detached volumes and volumes attached only to stopped VMs proceed.
+        if let Some(vm_id) = self
+            .volume_in_use
+            .running_attachment(volume_id.as_str())
+            .await
+        {
+            warn!(
+                volume_id = volume_id.as_str(),
+                vm_id,
+                operation_id = op_id,
+                "refusing volume snapshot: source is attached to a running VM"
+            );
+            return Err(RuntimeFailure::SnapshotInUse);
+        }
         self.resources
             .prepare_volume_snapshot(volume_id.as_str(), &snapshot_name, Some(op_id))
             .await
@@ -1350,6 +1467,23 @@ impl CloudHypervisorCoreRuntime {
         {
             return Err(RuntimeFailure::InvalidRequest);
         }
+        // M2: the clone reads the source backing file; a source attached to a
+        // running VM is being written and must not be copied. The target is
+        // new and has no live writer.
+        if let Some(vm_id) = self
+            .volume_in_use
+            .running_attachment(source_volume_id.as_str())
+            .await
+        {
+            warn!(
+                source_volume_id = source_volume_id.as_str(),
+                target_volume_id = target_volume_id.as_str(),
+                vm_id,
+                operation_id = op_id,
+                "refusing volume clone: source is attached to a running VM"
+            );
+            return Err(RuntimeFailure::SnapshotInUse);
+        }
         self.resources
             .prepare_volume_clone(source_volume_id.as_str(), &snapshot_name, Some(op_id))
             .await
@@ -1379,6 +1513,17 @@ impl CloudHypervisorCoreRuntime {
         if !is_safe_resource_id(vm_id.as_str()) {
             return Err(RuntimeFailure::InvalidRequest);
         }
+        // M9: the legacy RPC calls this a "destination" and historically
+        // accepted a path straight into `file://{destination}`. Confine it to
+        // this VM's snapshot root before any hypervisor effect: a bare name
+        // resolves under the root, and an absolute path is admitted only when
+        // its canonical parent is the root (the BFF's path shape).
+        let destination =
+            resolve_snapshot_destination(&self.runtime_dir, vm_id.as_str(), &snapshot_name).await?;
+        let destination = destination
+            .to_str()
+            .ok_or(RuntimeFailure::InvalidRequest)?
+            .to_string();
         let state = self
             .adapter
             .vm_info(vm_id.as_str())
@@ -1393,7 +1538,7 @@ impl CloudHypervisorCoreRuntime {
         }
         let snapshot_result = self
             .adapter
-            .snapshot_vm(vm_id.as_str(), &snapshot_name, Some(op_id))
+            .snapshot_vm(vm_id.as_str(), &destination, Some(op_id))
             .await;
         let resume_result = if was_running {
             Some(self.adapter.resume_vm(vm_id.as_str(), Some(op_id)).await)
@@ -1532,7 +1677,7 @@ mod tests {
                 volume_id: "vol-1".to_string(),
                 reason: "attached to a running VM".to_string(),
             }),
-            RuntimeFailure::Conflict
+            RuntimeFailure::SnapshotInUse
         ));
         assert!(matches!(
             CloudHypervisorCoreRuntime::map_err(ChvError::CloneCapacity {

@@ -1424,18 +1424,20 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
                     .submit(intent.submission)
                     .await
                     .map_err(map_authority_error)?;
+                let (status, error_code, human_summary) =
+                    core_accept_ack_result(authority, &accepted).await;
                 return Ok(Response::new(proto::AckResponse {
                     result: Some(proto::ResultMeta {
                         operation_id: meta.operation_id.clone(),
-                        status: "ok".to_string(),
+                        status,
                         node_observed_generation: self
                             .cache
                             .lock()
                             .await
                             .observed_generation
                             .clone(),
-                        error_code: "".to_string(),
-                        human_summary: format!("{:?}", accepted.disposition),
+                        error_code,
+                        human_summary,
                         receiver_url: String::new(),
                     }),
                 }));
@@ -1525,13 +1527,15 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
                 .submit(intent.submission)
                 .await
                 .map_err(map_authority_error)?;
+            let (status, error_code, human_summary) =
+                core_accept_ack_result(authority, &accepted).await;
             return Ok(Response::new(proto::AckResponse {
                 result: Some(proto::ResultMeta {
                     operation_id: meta.operation_id.clone(),
-                    status: "ok".to_string(),
+                    status,
                     node_observed_generation: self.cache.lock().await.observed_generation.clone(),
-                    error_code: "".to_string(),
-                    human_summary: format!("{:?}", accepted.disposition),
+                    error_code,
+                    human_summary,
                     receiver_url: String::new(),
                 }),
             }));
@@ -2077,13 +2081,14 @@ async fn dispatch_create_redrive(
         .requeue_failed_create(redrive)
         .await
         .map_err(map_authority_error)?;
+    let (status, error_code, human_summary) = core_accept_ack_result(authority, &accepted).await;
     Ok(proto::AckResponse {
         result: Some(proto::ResultMeta {
             operation_id: legacy_meta.operation_id.clone(),
-            status: "ok".to_string(),
+            status,
             node_observed_generation: server.cache.lock().await.observed_generation.clone(),
-            error_code: "".to_string(),
-            human_summary: format!("{:?}", accepted.disposition),
+            error_code,
+            human_summary,
             receiver_url: String::new(),
         }),
     })
@@ -2146,6 +2151,65 @@ fn build_source_disk_config(
         // a local-pre-copy concept; shared mode is never pause-first.
         pause_first: !shared_storage && config.is_some_and(|config| config.pause_first),
     }
+}
+
+/// M6a: translate a Core acceptance into the legacy AckResponse fields.
+///
+/// The three E04 handlers journal and then ack immediately. A first submit
+/// is `Accepted`/`Running` (or already `Succeeded`), so `"ok"` is truthful.
+/// An idempotent REPLAY can, however, return an operation that is already
+/// terminally `Failed`/`Unsupported`; acking `"ok"` there would report a
+/// success the Core journal does not claim. Such a replay returns a non-ok
+/// status plus the journaled error code and message so the CP records the
+/// terminal failure instead of a false success.
+async fn core_accept_ack_result(
+    authority: &cellhv_core_operations::AuthorityHandle,
+    accepted: &cellhv_core_operations::AcceptedOperation,
+) -> (String, String, String) {
+    use cellhv_core_types::OperationStatus;
+    let terminal_failure = matches!(
+        accepted.operation.status,
+        OperationStatus::Failed | OperationStatus::Unsupported
+    );
+    if !terminal_failure {
+        return (
+            "ok".to_string(),
+            String::new(),
+            format!("{:?}", accepted.disposition),
+        );
+    }
+
+    let (code, reason) = match authority.operation(accepted.operation.id.clone()).await {
+        Ok(entry) => {
+            let code = entry
+                .error
+                .as_ref()
+                .and_then(|error| error.get("code"))
+                .and_then(|value| value.as_str())
+                .unwrap_or("CORE_OPERATION_FAILED")
+                .to_string();
+            let reason = entry
+                .error
+                .as_ref()
+                .and_then(|error| error.get("reason"))
+                .and_then(|value| value.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| "core operation is terminal".to_string());
+            (code, reason)
+        }
+        Err(_) => (
+            "CORE_OPERATION_FAILED".to_string(),
+            "core operation is terminal".to_string(),
+        ),
+    };
+    (
+        "failed".to_string(),
+        code,
+        format!(
+            "core operation {} is terminally {:?}: {}",
+            accepted.operation.id, accepted.operation.status, reason
+        ),
+    )
 }
 
 fn map_authority_error(e: cellhv_core_operations::AuthorityActorError) -> Status {
@@ -2290,13 +2354,15 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 .submit(intent.submission)
                 .await
                 .map_err(map_authority_error)?;
+            let (status, error_code, human_summary) =
+                core_accept_ack_result(authority, &accepted).await;
             return Ok(Response::new(proto::AckResponse {
                 result: Some(proto::ResultMeta {
                     operation_id: meta.operation_id.clone(),
-                    status: "ok".to_string(),
+                    status,
                     node_observed_generation: self.cache.lock().await.observed_generation.clone(),
-                    error_code: "".to_string(),
-                    human_summary: format!("{:?}", accepted.disposition),
+                    error_code,
+                    human_summary,
                     receiver_url: String::new(),
                 }),
             }));
@@ -3659,13 +3725,15 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     return Err(map_authority_error(error));
                 }
             };
+            let (status, error_code, human_summary) =
+                core_accept_ack_result(authority, &accepted).await;
             return Ok(Response::new(proto::AckResponse {
                 result: Some(proto::ResultMeta {
                     operation_id: meta.operation_id.clone(),
-                    status: "ok".to_string(),
+                    status,
                     node_observed_generation: self.cache.lock().await.observed_generation.clone(),
-                    error_code: "".to_string(),
-                    human_summary: format!("{:?}", accepted.disposition),
+                    error_code,
+                    human_summary,
                     receiver_url: String::new(),
                 }),
             }));
@@ -3752,13 +3820,15 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 .submit(intent.submission)
                 .await
                 .map_err(map_authority_error)?;
+            let (status, error_code, human_summary) =
+                core_accept_ack_result(authority, &accepted).await;
             return Ok(Response::new(proto::AckResponse {
                 result: Some(proto::ResultMeta {
                     operation_id: meta.operation_id.clone(),
-                    status: "ok".to_string(),
+                    status,
                     node_observed_generation: self.cache.lock().await.observed_generation.clone(),
-                    error_code: "".to_string(),
-                    human_summary: format!("{:?}", accepted.disposition),
+                    error_code,
+                    human_summary,
                     receiver_url: String::new(),
                 }),
             }));
@@ -3846,13 +3916,15 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     return Err(map_authority_error(error));
                 }
             };
+            let (status, error_code, human_summary) =
+                core_accept_ack_result(authority, &accepted).await;
             return Ok(Response::new(proto::AckResponse {
                 result: Some(proto::ResultMeta {
                     operation_id: meta.operation_id.clone(),
-                    status: "ok".to_string(),
+                    status,
                     node_observed_generation: self.cache.lock().await.observed_generation.clone(),
-                    error_code: "".to_string(),
-                    human_summary: format!("{:?}", accepted.disposition),
+                    error_code,
+                    human_summary,
                     receiver_url: String::new(),
                 }),
             }));
@@ -3921,13 +3993,15 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 .submit(intent.submission)
                 .await
                 .map_err(map_authority_error)?;
+            let (status, error_code, human_summary) =
+                core_accept_ack_result(authority, &accepted).await;
             return Ok(Response::new(proto::AckResponse {
                 result: Some(proto::ResultMeta {
                     operation_id: meta.operation_id.clone(),
-                    status: "ok".to_string(),
+                    status,
                     node_observed_generation: self.cache.lock().await.observed_generation.clone(),
-                    error_code: "".to_string(),
-                    human_summary: format!("{:?}", accepted.disposition),
+                    error_code,
+                    human_summary,
                     receiver_url: String::new(),
                 }),
             }));
@@ -4302,13 +4376,15 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 .submit(intent.submission)
                 .await
                 .map_err(map_authority_error)?;
+            let (status, error_code, human_summary) =
+                core_accept_ack_result(authority, &accepted).await;
             return Ok(Response::new(proto::AckResponse {
                 result: Some(proto::ResultMeta {
                     operation_id: meta.operation_id.clone(),
-                    status: "ok".to_string(),
+                    status,
                     node_observed_generation: self.cache.lock().await.observed_generation.clone(),
-                    error_code: "".to_string(),
-                    human_summary: format!("{:?}", accepted.disposition),
+                    error_code,
+                    human_summary,
                     receiver_url: String::new(),
                 }),
             }));
@@ -4502,13 +4578,15 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 .submit(intent.submission)
                 .await
                 .map_err(map_authority_error)?;
+            let (status, error_code, human_summary) =
+                core_accept_ack_result(authority, &accepted).await;
             return Ok(Response::new(proto::AckResponse {
                 result: Some(proto::ResultMeta {
                     operation_id: meta.operation_id.clone(),
-                    status: "ok".to_string(),
+                    status,
                     node_observed_generation: self.cache.lock().await.observed_generation.clone(),
-                    error_code: "".to_string(),
-                    human_summary: format!("{:?}", accepted.disposition),
+                    error_code,
+                    human_summary,
                     receiver_url: String::new(),
                 }),
             }));
@@ -5086,13 +5164,15 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 .submit(intent.submission)
                 .await
                 .map_err(map_authority_error)?;
+            let (status, error_code, human_summary) =
+                core_accept_ack_result(authority, &accepted).await;
             return Ok(Response::new(proto::AckResponse {
                 result: Some(proto::ResultMeta {
                     operation_id: meta.operation_id.clone(),
-                    status: "ok".to_string(),
+                    status,
                     node_observed_generation: self.cache.lock().await.observed_generation.clone(),
-                    error_code: "".to_string(),
-                    human_summary: format!("{:?}", accepted.disposition),
+                    error_code,
+                    human_summary,
                     receiver_url: String::new(),
                 }),
             }));
@@ -14013,6 +14093,75 @@ mod tests {
         assert_eq!(
             vm_entry.operation.subject,
             cellhv_core_types::OperationSubject::Vm(vm_id.clone())
+        );
+
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
+    /// M6a: an idempotent replay of a snapshot operation whose Core journal
+    /// entry is terminally FAILED must not be acked `"ok"`. The first
+    /// submission is an accept (`"ok"`); after the executor terminalizes the
+    /// Core operation, re-dispatching the same operation id returns the
+    /// existing journal row, and the handler must surface that failure (with
+    /// its journaled code) so the CP does not record a false success.
+    #[tokio::test]
+    async fn core_routed_snapshot_replay_of_terminal_failure_is_not_acked_ok() {
+        let (server, authority, _dir, join) = shim_server().await;
+        let request = || proto::SnapshotVolumeRequest {
+            meta: Some(lifecycle_meta("op-e04-replay", "3")),
+            node_id: "node-1".to_string(),
+            volume_id: "vol-e04-replay".to_string(),
+            snapshot_name: "snap-replay".to_string(),
+        };
+
+        let first = proto::lifecycle_service_server::LifecycleService::snapshot_volume(
+            &server,
+            Request::new(request()),
+        )
+        .await
+        .expect("first core-managed snapshot must be accepted");
+        assert_eq!(first.into_inner().result.unwrap().status, "ok");
+
+        let entry = authority
+            .operations()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.operation.kind == cellhv_core_types::OperationKind::SnapshotVolume)
+            .expect("snapshot operation must be journaled");
+        let operation_id = entry.operation.id.clone();
+        let execution = authority.execution_handle();
+        let token = cellhv_core_operations::AttemptToken::new("terminal-replay-attempt").unwrap();
+        execution
+            .claim_attempt(operation_id.clone(), token.clone())
+            .await
+            .expect("claim the accepted snapshot");
+        execution
+            .finish(
+                operation_id,
+                token,
+                cellhv_core_operations::TerminalOutcome::Failed(serde_json::json!({
+                    "code": "SNAPSHOT_IN_USE",
+                    "reason": "source attached to vm-live",
+                })),
+            )
+            .await
+            .expect("terminalize the snapshot as failed");
+
+        let replay = proto::lifecycle_service_server::LifecycleService::snapshot_volume(
+            &server,
+            Request::new(request()),
+        )
+        .await
+        .expect("replay must return an ack, not an RPC error");
+        let ack = replay.into_inner().result.expect("ack result");
+        assert_ne!(ack.status, "ok", "a terminal Core failure is not an ok ack");
+        assert_eq!(ack.error_code, "SNAPSHOT_IN_USE");
+        assert!(
+            ack.human_summary.contains("terminally"),
+            "the ack must name the journaled terminal state: {}",
+            ack.human_summary
         );
 
         authority.shutdown().await.unwrap();

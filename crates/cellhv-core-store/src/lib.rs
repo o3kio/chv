@@ -951,22 +951,40 @@ impl CoreStore {
         // restore below the journal's high-water), new mutations for that VM
         // surface as `StaleGeneration` instead of silently reordering.
         if let Some(offered) = request.metadata.legacy_generation {
-            if let Some(vm_id) = operation.vm_id() {
-                let journaled: Option<i64> = tx.query_row(
-                    "SELECT max(legacy_generation) FROM operations WHERE vm_id=?1",
-                    [vm_id.as_str()],
-                    |row| row.get(0),
-                )?;
+            let subject = match (operation.vm_id(), operation.volume_id()) {
+                (Some(vm_id), _) => Some(("vm", vm_id.as_str())),
+                // E04 m7: volume-subject snapshot/clone intents ride the same
+                // monotonic per-node generation, so they need the same
+                // ordering fence. Without it a delayed older volume RPC could
+                // be accepted after a newer one and copy/snapshot the wrong
+                // generation of the volume.
+                (None, Some(volume_id)) => Some(("volume", volume_id.as_str())),
+                (None, None) => None,
+            };
+            if let Some((kind, id)) = subject {
+                let journaled: Option<i64> = if kind == "vm" {
+                    tx.query_row(
+                        "SELECT max(legacy_generation) FROM operations WHERE vm_id=?1",
+                        [id],
+                        |row| row.get(0),
+                    )?
+                } else {
+                    tx.query_row(
+                        "SELECT max(legacy_generation) FROM operations WHERE volume_id=?1",
+                        [id],
+                        |row| row.get(0),
+                    )?
+                };
                 if let Some(journaled) = journaled {
                     let journaled = u64::try_from(journaled).map_err(|_| {
                         StoreError::Integrity(format!(
-                            "negative journaled generation {journaled} for {vm_id}"
+                            "negative journaled generation {journaled} for {kind} {id}"
                         ))
                     })?;
                     if offered < journaled {
                         return Err(StoreError::StaleGeneration {
-                            kind: "vm",
-                            id: vm_id.to_string(),
+                            kind,
+                            id: id.to_string(),
                             offered,
                             journaled,
                         });
