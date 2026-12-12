@@ -429,6 +429,10 @@ pub struct MockCloudHypervisorAdapter {
     /// `Internal`) without recording the disk, so the attach unwind path can
     /// be exercised. Consumed on use; per-instance state.
     pub fail_add_disk: Arc<Mutex<bool>>,
+    /// A typed one-shot `add_disk` failure. Lets a test pin the Core cleanup
+    /// classification for an already-live (buffered/unresolved) or
+    /// indeterminate add-disk failure versus a proven-not-applied one.
+    pub next_add_disk_error: Arc<Mutex<Option<ChvError>>>,
     /// E07: hot-removed device ids in call order: `(vm_id, device_id)`.
     pub removed_devices: Arc<Mutex<Vec<(String, String)>>>,
     /// When true, the next `get_vm_state` fails with a non-`NotFound`
@@ -450,6 +454,12 @@ impl MockCloudHypervisorAdapter {
     /// next hot-plug so the attach error-unwind path can be pinned.
     pub fn fail_next_add_disk(&self) {
         *self.fail_add_disk.lock().unwrap() = true;
+    }
+
+    /// Arm a one-shot typed `add_disk` failure, preserving the live-state
+    /// classification the real adapter produces.
+    pub fn fail_next_add_disk_with(&self, error: ChvError) {
+        *self.next_add_disk_error.lock().unwrap() = Some(error);
     }
 
     /// Arm a one-shot `get_vm_state` failure that is *not* `NotFound`, so the
@@ -643,6 +653,9 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
         params: &AddDiskParams,
         _operation_id: Option<&str>,
     ) -> Result<String, ChvError> {
+        if let Some(error) = self.next_add_disk_error.lock().unwrap().take() {
+            return Err(error);
+        }
         if std::mem::take(&mut *self.fail_add_disk.lock().unwrap()) {
             return Err(ChvError::Internal {
                 reason: "forced add_disk failure (fail_add_disk knob)".to_string(),

@@ -14818,7 +14818,7 @@ mod tests {
                     operation.operation.kind,
                     cellhv_core_types::OperationKind::AttachVolume
                 );
-                Err(cellhv_core_executor::RuntimeFailure::RuntimeUnavailable)
+                Err(cellhv_core_executor::RuntimeFailure::AttachDiskBufferedIo)
             }
         }
 
@@ -14932,11 +14932,11 @@ mod tests {
             "the terminal journal state decides the ack status"
         );
         assert_eq!(
-            result.error_code, "RUNTIME_UNAVAILABLE",
-            "the typed journaled cause must survive into the ack"
+            result.error_code, "ATTACH_DISK_BUFFERED_IO",
+            "the typed journaled attach-disk cause must survive into the ack"
         );
         assert!(
-            result.human_summary.contains("RUNTIME_UNAVAILABLE"),
+            result.human_summary.contains("ATTACH_DISK_BUFFERED_IO"),
             "the summary names the cause: {:?}",
             result.human_summary
         );

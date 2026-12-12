@@ -29,6 +29,19 @@ pub enum RuntimeFailure {
     /// E04/#939 snapshot or clone copy capacity exhaustion: the destination
     /// lacks space for the copy (pre-check or a copy-time `ENOSPC`/`EDQUOT`).
     ResourceExhausted,
+    /// E09 (#936): the live disk exists but was opened buffered while the
+    /// request demands O_DIRECT. A deterministic refusal, not a transient
+    /// runtime outage.
+    AttachDiskBufferedIo,
+    /// E09 (#936): the live disk's identity/open mode could not be established.
+    AttachDiskLiveSpecUnresolved,
+    /// E09 (#936): an add-disk may have reached the VMM but its effect could
+    /// not be verified. The device may be live; never unwind the session.
+    AttachDiskLiveStateUnknown,
+    /// E09 (#936): the add-disk was proven not to have reached the VMM, so
+    /// the stord session was safely unwound. Distinct from a generic internal
+    /// failure to make the cleanup evidence explicit.
+    AttachDiskNotApplied,
     RuntimeUnavailable,
     Internal,
 }
@@ -41,6 +54,10 @@ impl RuntimeFailure {
             Self::Conflict => "CONFLICT",
             Self::SnapshotInUse => "SNAPSHOT_IN_USE",
             Self::ResourceExhausted => "RESOURCE_EXHAUSTED",
+            Self::AttachDiskBufferedIo => "ATTACH_DISK_BUFFERED_IO",
+            Self::AttachDiskLiveSpecUnresolved => "ATTACH_DISK_LIVE_SPEC_UNRESOLVED",
+            Self::AttachDiskLiveStateUnknown => "ATTACH_DISK_LIVE_STATE_UNKNOWN",
+            Self::AttachDiskNotApplied => "ATTACH_DISK_NOT_APPLIED",
             Self::RuntimeUnavailable => "RUNTIME_UNAVAILABLE",
             Self::Internal => "INTERNAL",
         };
