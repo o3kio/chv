@@ -389,6 +389,49 @@ async fn consumed_bootstrap_token_is_classified_by_consuming_identity() {
     );
 }
 
+/// E01 §8: a one-time token consumed before migration 0090 has a NULL
+/// recorded consumer. It cannot prove a different presenter, so any identity
+/// presenting it gets INVALID, never a REUSED attribution.
+#[tokio::test]
+async fn pre_migration_consumed_token_is_invalid_not_reused() {
+    use proto::enrollment_service_server::EnrollmentService as _;
+
+    let (server, repo) = build_enrollment_server().await;
+    // sha256("123"), consumed under 0089: used_at set, consumer NULL.
+    sqlx::query(
+        "INSERT INTO bootstrap_tokens (token_hash, one_time_use, used_at) \
+         VALUES (?, true, strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+    )
+    .bind("a665a45920422f9d417e4867efdc4fb8a04a1f3fff1fa07e998e86f7f7a27ae3")
+    .execute(repo.pool())
+    .await
+    .unwrap();
+
+    let stored: (Option<String>,) =
+        sqlx::query_as("SELECT consumed_by_node_id FROM bootstrap_tokens")
+            .fetch_one(repo.pool())
+            .await
+            .unwrap();
+    assert_eq!(stored.0, None, "pre-0090 shape has no consumer");
+
+    for node in ["node-a", "node-b"] {
+        let status = server
+            .enroll_node(request_with_peer_serial(
+                enroll_payload("123", node),
+                node,
+                None,
+            ))
+            .await
+            .expect_err("a consumed token must not enroll");
+        assert_eq!(status.code(), Code::PermissionDenied);
+        assert!(
+            status.message().starts_with("ENROLLMENT_TOKEN_INVALID:"),
+            "a NULL consumer must not be classified as reuse; got: {}",
+            status.message()
+        );
+    }
+}
+
 /// E01 §8: an expired one-time token is INVALID, like an unknown one.
 #[tokio::test]
 async fn expired_bootstrap_token_is_invalid() {
