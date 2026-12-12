@@ -601,7 +601,7 @@ remains a P3 re-pin dependency, not a P0 blocker. No P1 code is started.
 | WP | Work | Files |
 |---|---|---|
 | P2.1 | **Resolved (2026-12-11):** node-only packaging landed as a flat split — `chv-node` no longer depends on `chv-controlplane`; `dnsmasq`/`qemu-img` are hard runtime deps. A `chv-node-common` meta-package split is not planned unless multi-host changes the shape. | `packaging/nfpm/*` |
-| P2.2 | `install.sh --role` and remote enrollment (token, CP address, no local CA) | `scripts/install.sh` |
+| P2.2 | **Partially delivered:** remote enrollment (token, control-plane address, no local CA) shipped with E01 and is documented in [`docs/runbooks/multi-host-pki.md`](../runbooks/multi-host-pki.md); `install.sh --role` automation is still pending under E01 (#863). | `scripts/install.sh` |
 | P2.3 | Console routing to remote nodes via `agent_ws_address`; per-node TLS/token | BFF handlers, nginx examples, `config.rs` |
 | P2.4 | CP-signed console tokens (`aud=node:<id>`) replacing the shared `jwt_secret` for cross-host | `chv-config`, agent console auth |
 | P2.5 | Explicit placement; remove newest-node default for multi-node; required `node_id` | BFF `vms.rs`, `templates.rs`, CP placement module |

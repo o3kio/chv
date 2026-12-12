@@ -342,12 +342,15 @@ chv-in-kvm-group
 chv-can-read-kvm
 ```
 
-**Multi-host enrollment is not claimed.** `scripts/install.sh` deliberately
-refuses `--role node|control-plane` until E01/E02 productize role-aware install
-and remote enrollment, and the packaged agent/control-plane configs are
-single-host-shaped. The E01 lane owns the multi-host PKI/enrollment path
-(`scripts/gen-multi-host-pki.sh`, `scripts/gen-node-bootstrap-cert.sh`). Node2
-and node3 have the node package installed and `stord`/`nwd` active, but their
+**Multi-host enrollment is not claimed.** `scripts/install.sh` refuses
+`--role node|control-plane`: it only writes the single-host all-in-one
+configuration (one CA for everything, a loopback control-plane address), which
+a multi-host control plane rejects by design. The transport, enrollment,
+rotation, and revocation path does exist (E01,
+[`docs/runbooks/multi-host-pki.md`](../../runbooks/multi-host-pki.md),
+`scripts/gen-multi-host-pki.sh`, `scripts/gen-node-bootstrap-cert.sh`), but
+enrolling a node still means applying that configuration by hand. Node2 and
+node3 have the node package installed and `stord`/`nwd` active, but their
 agents are not enrolled and no cluster state is claimed.
 
 ## 6. Blockers and deviations found
@@ -358,7 +361,7 @@ agents are not enrolled and no cluster state is claimed.
 | Prepared base root partition was full (2.4 GiB) | `qemu-img resize node*.qcow2 12G`; cloud-init `growpart`/`resize2fs` expanded `/dev/vda1` to ~11 GiB |
 | Packaged control-plane config lacks `[tls]` | Fail-closed is expected; lab config adds a local CA/server/client set |
 | Bootstrap cert `CN` mismatch | Reissue bootstrap client cert with `CN=<node_id>`; enrollment then succeeds |
-| `install.sh --role node/control-plane` | Refused by design until E01/E02; single-host all-in-one install path only |
+| `install.sh --role node/control-plane` | Refused: the installer only emits the single-host all-in-one set (one CA, loopback control-plane address), which a multi-host control plane rejects. Manual multi-host PKI/config path exists (E01 runbook); automation pending |
 | `chv` user and `/dev/kvm` | Package postinstall adds `chv` to `kvm`; unit has `SupplementaryGroups=kvm` |
 | Tenant VM boot delayed by `systemd-networkd-wait-online` | nwd `chv-policy-out` drops non-DHCP egress for a statically addressed seed; the guest still reaches multi-user/login after the ~120 s timeout. No data-plane claim. |
 | Volume attach/detach on a core-managed node | BFF accepts and journals the mutation; agent dispatch fails terminally with `UNSUPPORTED_BY_AGENT` (“unsupported in core-managed mode”). Matches the #378 §7 terminal fast-fail and the M2.2b core-managed execution gate; no hotplug or resize claim. |
@@ -376,7 +379,8 @@ agents are not enrolled and no cluster state is claimed.
   managed tenant VM (static tenant address) that boots to a login prompt while
   its data plane is dropped by nwd's default policy. No tenant connectivity,
   DHCP/DNS lease, or exposure exercise is claimed.
-- Node2/node3 agents were not enrolled; multi-host enrollment is E01/E02.
+- Node2/node3 agents were not enrolled; multi-host enrollment needs the manual
+  E01 PKI/config path (no installer role install).
 - Volume attach/detach/resize are refused by the core-managed agent
   (`UNSUPPORTED_BY_AGENT`); no hotplug was performed.
 - No snapshot, clone, restore, or delete-snapshot execution is implemented on

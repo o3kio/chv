@@ -379,10 +379,12 @@ This run used `node_id = "node1"`. `chv-agent` logged
 `state transition from=Bootstrapping to=HostReady`.
 
 Multi-host enrollment is **not** part of this run: `scripts/install.sh`
-deliberately refuses `--role node|control-plane` until E01/E02 productize
-enrollment, and the packaged configs are single-host-shaped. The E01 lane owns
-that path (`scripts/gen-multi-host-pki.sh`,
-`scripts/gen-node-bootstrap-cert.sh`).
+refuses `--role node|control-plane` because it only writes the single-host
+all-in-one shape (one CA, loopback control-plane address), which a multi-host
+control plane rejects. The transport and enrollment path exists (E01) and is
+documented in [`docs/runbooks/multi-host-pki.md`](../runbooks/multi-host-pki.md)
+(`scripts/gen-multi-host-pki.sh`, `scripts/gen-node-bootstrap-cert.sh`), but
+applying it to a node is still manual.
 
 ## 9. Teardown
 
@@ -414,5 +416,5 @@ Keep the disk images if you want to preserve node state; delete
 - `chv-agent` runs as `chv` and cannot read `/dev/kvm` unless the `chv` user is
   in `kvm` and the unit's `SupplementaryGroups=kvm` applies. The package
   postinstall handles this; verify `sudo -u chv test -r /dev/kvm` after install.
-- Multi-host enrollment and role-based install are E01/E02 work, not covered
-  here.
+- Multi-host enrollment needs the manual E01 PKI/config path; automated
+  role-based install is not implemented. Neither is covered here.

@@ -92,19 +92,25 @@ while [ "$#" -gt 0 ]; do
 done
 
 # ADR-029 P2.1 / cluster-1.0 E00: the packaging split makes a node-only host
-# possible, but a node without an authenticated transport has nothing to enroll
-# with, and a control plane without node listeners can manage no node. Both
-# roles therefore fail closed here until E01 (mTLS transport) and E02 (enroll +
-# role-aware install) land. Refusing is deliberate: silently installing the
-# all-in-one shape under a different name is the bug this flag exists to
-# prevent.
+# possible. The transport, enrollment, rotation and revocation that a role
+# install needs are implemented (E01) and documented in
+# docs/runbooks/multi-host-pki.md, but this installer still writes only the
+# single-host all-in-one configuration: it mints one CA for everything and a
+# loopback control-plane address. A `--role` install therefore has no safe
+# automated shape yet — it needs the three-CA PKI, a per-node bootstrap
+# credential, and an operator-supplied node/endpoint address. Refusing is
+# deliberate: silently installing the all-in-one shape under a different name
+# is the bug this flag exists to prevent. Track the automation in E01 (#863).
 case "$INSTALL_CHV_ROLE" in
     all-in-one) ;;
     control-plane|controlplane|node)
-        echo "install.sh: --role=${INSTALL_CHV_ROLE} is not available yet." >&2
-        echo "  Node/control-plane role installs require the authenticated transport" >&2
-        echo "  (cluster-1.0 E01) and remote enrollment (E02). Until then every" >&2
-        echo "  install is the single-host all-in-one shape." >&2
+        echo "install.sh: --role=${INSTALL_CHV_ROLE} is not automated yet." >&2
+        echo "  Multi-host transport and enrollment are implemented (cluster-1.0" >&2
+        echo "  E01). This installer only generates the single-host all-in-one" >&2
+        echo "  shape (one CA, loopback control-plane address), which a" >&2
+        echo "  multi-host control plane refuses by design." >&2
+        echo "  Configure a node or control plane manually as described in" >&2
+        echo "  docs/runbooks/multi-host-pki.md, then start the units." >&2
         exit 2
         ;;
     *)
