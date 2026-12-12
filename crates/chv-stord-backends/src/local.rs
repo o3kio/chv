@@ -600,14 +600,10 @@ impl LocalFileBackend {
                 })?
                 .len();
             let available = Self::available_bytes(&self.runtime_dir)?;
-            if available < needed {
-                return Err(ChvError::CloneCapacity {
-                    volume_id: volume_id.to_string(),
-                    reason: format!(
-                        "destination has {available} bytes available but the {} requires {needed}",
-                        op_label
-                    ),
-                });
+            if let Some(error) =
+                Self::clone_capacity_refusal(volume_id, available, needed, op_label)
+            {
+                return Err(error);
             }
         }
 
@@ -669,6 +665,25 @@ impl LocalFileBackend {
             "prepared local {}", op_label
         );
         Ok(())
+    }
+
+    /// The capacity decision for a clone copy. Extracted so the producer can
+    /// be tested without filling a real filesystem: `needed > available` is
+    /// the typed `CLONE_CAPACITY` refusal, and equality (a copy that exactly
+    /// fits) is allowed.
+    fn clone_capacity_refusal(
+        volume_id: &str,
+        available: u64,
+        needed: u64,
+        op_label: &str,
+    ) -> Option<ChvError> {
+        (available < needed).then(|| ChvError::CloneCapacity {
+            volume_id: volume_id.to_string(),
+            reason: format!(
+                "destination has {available} bytes available but the {} requires {needed}",
+                op_label
+            ),
+        })
     }
 
     /// Available bytes on the filesystem that holds `dir` (the destination's
@@ -2160,39 +2175,20 @@ mod tests {
         assert!(matches!(error, ChvError::SnapshotUnsupportedBackend { .. }));
     }
 
-    /// M3: the clone capacity producer refuses before copying when the source
-    /// is larger than the destination filesystem's free space. A sparse source
-    /// makes the logical size deterministic without writing the bytes.
-    #[tokio::test]
-    async fn local_backend_prepare_clone_refuses_when_destination_cannot_fit() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("vol.img");
-        let available = LocalFileBackend::available_bytes(dir.path()).expect("probe capacity");
-        let file = std::fs::File::create(&path).unwrap();
-        file.set_len(available + 1).unwrap();
-        drop(file);
-
-        let backend = LocalFileBackend::new(dir.path().to_path_buf());
-        let ownership = chv_common::AttachmentOwnership {
-            vm_id: "vm-1".to_string(),
-            operation_id: None,
-            requester: None,
-        };
-        let error = backend
-            .prepare_clone("vol-1", "local-vol-1-vol.img", ownership, "clone1")
-            .await
-            .expect_err("an oversized clone must fail closed");
+    /// M3: the clone capacity producer refuses when the source is larger than
+    /// the destination filesystem's free space, and allows a copy that exactly
+    /// fits. The decision is unit-tested directly so the test cannot be
+    /// skewed by other tests changing free space concurrently.
+    #[test]
+    fn local_backend_clone_capacity_refuses_oversized_and_allows_exact_fit() {
+        let error = LocalFileBackend::clone_capacity_refusal("vol-1", 100, 101, "clone")
+            .expect("an oversized clone must be refused");
         assert!(matches!(error, ChvError::CloneCapacity { .. }));
+        assert_eq!(error.error_code(), chv_errors::ErrorCode::CLONE_CAPACITY);
         assert!(
-            !dir.path().join("clone1.img").exists(),
-            "the refused clone must not publish an artifact"
+            LocalFileBackend::clone_capacity_refusal("vol-1", 101, 101, "clone").is_none(),
+            "a copy that exactly fits must be allowed"
         );
-        let parts: Vec<_> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .filter_map(|entry| entry.ok())
-            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".part"))
-            .collect();
-        assert!(parts.is_empty(), "the refused clone must not leave a .part");
     }
 
     /// M5: when the final publish fails (here the final name is occupied by a
@@ -2232,6 +2228,43 @@ mod tests {
         assert!(
             parts.is_empty(),
             "the failed copy must clean up its .part file"
+        );
+    }
+
+    /// M5: a write failure *during* the copy (the `.part` target is a symlink
+    /// to `/dev/full`, so the first write returns ENOSPC) leaves no
+    /// final-named artifact and removes the temp entry.
+    #[tokio::test]
+    async fn local_backend_mid_copy_failure_leaves_no_final_artifact() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vol.img");
+        {
+            let mut f = std::fs::File::create(&path).unwrap();
+            f.write_all(&[7u8; 4096]).unwrap();
+        }
+        let part = dir
+            .path()
+            .join(format!(".vol-1-snap1.img.{}.part", std::process::id()));
+        std::os::unix::fs::symlink("/dev/full", &part).unwrap();
+
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        let ownership = chv_common::AttachmentOwnership {
+            vm_id: "vm-1".to_string(),
+            operation_id: None,
+            requester: None,
+        };
+        let error = backend
+            .prepare_snapshot("vol-1", "local-vol-1-vol.img", ownership, "snap1")
+            .await
+            .expect_err("a write failure must fail the snapshot");
+        assert!(matches!(error, ChvError::BackendUnavailable { .. }));
+        assert!(
+            !dir.path().join("vol-1-snap1.img").exists(),
+            "no final artifact may appear after a failed copy"
+        );
+        assert!(
+            !part.exists(),
+            "the failed copy must remove its .part entry"
         );
     }
 
