@@ -662,9 +662,9 @@ impl LocalFileBackend {
     /// Map a failure from one step of the copy/publish pipeline. A full
     /// destination (`ENOSPC`) or an exhausted quota (`EDQUOT`) is a
     /// resource-exhaustion refusal (#939), never `BackendUnavailable`: the
-    /// copy cannot succeed on retry, so flattening it to
-    /// `RUNTIME_UNAVAILABLE` misclassifies the cause. Every other I/O error
-    /// keeps the existing backend-unavailable mapping.
+    /// copy cannot succeed until capacity is freed (retry after remediation),
+    /// so flattening it to `RUNTIME_UNAVAILABLE` misclassifies the cause.
+    /// Every other I/O error keeps the existing backend-unavailable mapping.
     fn copy_error(op_label: &str, action: &str, error: &std::io::Error) -> ChvError {
         let context = format!("{action} for {op_label}");
         capacity_exhausted_error("", &context, error).unwrap_or_else(|| {

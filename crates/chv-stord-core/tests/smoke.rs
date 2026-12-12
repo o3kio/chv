@@ -650,6 +650,195 @@ async fn prepare_clone_smoke() {
         .into_inner();
 }
 
+/// #939: plant the copy pipeline's `.part` path as a symlink to `/dev/full`,
+/// so the real backend hits an `ENOSPC` on its first write without needing
+/// root or a quota-limited filesystem.
+fn plant_enospc_part(dir: &std::path::Path, dest_file: &str) {
+    let part = dir.join(format!(".{dest_file}.{}.part", std::process::id()));
+    let _ = std::fs::remove_file(&part);
+    std::os::unix::fs::symlink("/dev/full", &part).unwrap();
+}
+
+fn assert_copy_failure_left_no_artifact(dir: &std::path::Path, dest_file: &str) {
+    assert!(
+        !dir.join(dest_file).exists(),
+        "no final-named artifact may appear after an ENOSPC copy failure"
+    );
+    let part = dir.join(format!(".{dest_file}.{}.part", std::process::id()));
+    assert!(
+        !part.exists(),
+        "the failed copy must remove its .part entry"
+    );
+}
+
+/// #939: a real `/dev/full`-backed snapshot copy failure is an in-band
+/// `RESOURCE_EXHAUSTED` result at the stord API, not `BACKEND_UNAVAILABLE`;
+/// the same response then survives the agent's checked prepare seam as a
+/// typed `ChvError::ResourceExhausted` (the class the Core runtime journals).
+#[tokio::test]
+async fn prepare_snapshot_enospc_is_resource_exhausted_through_agent_checked_seam() {
+    let (dir, socket, mut client) = setup_server().await;
+
+    let volume_id = "vol-snap-enospc";
+    let locator = format!("{volume_id}.img");
+    let path = dir.path().join(&locator);
+    {
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(&[7u8; 4096]).unwrap();
+    }
+
+    let open_resp = client
+        .open_volume(OpenVolumeRequest {
+            meta: None,
+            volume_id: volume_id.to_string(),
+            backend: Some(BackendLocator {
+                backend_class: "local".to_string(),
+                locator,
+                options: Default::default(),
+            }),
+            policy: None,
+            lease: None,
+            standby: false,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let handle = open_resp.attachment_handle;
+
+    let snapshot_name = "snap-enospc";
+    let dest_file = format!("{volume_id}-{snapshot_name}.img");
+    plant_enospc_part(dir.path(), &dest_file);
+
+    let resp = client
+        .prepare_snapshot(PrepareSnapshotRequest {
+            meta: None,
+            volume_id: volume_id.to_string(),
+            snapshot_name: snapshot_name.to_string(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(resp.status, "error");
+    assert_eq!(resp.error_code, "RESOURCE_EXHAUSTED");
+    assert!(
+        resp.human_summary.contains("CAPACITY_EXHAUSTED:"),
+        "the backend reason must name the capacity condition: {}",
+        resp.human_summary
+    );
+    assert_copy_failure_left_no_artifact(dir.path(), &dest_file);
+
+    // Same real response through the agent seam the Core executor uses.
+    plant_enospc_part(dir.path(), &dest_file);
+    let mut stord = chv_agent_core::StordClient::connect(&socket).await.unwrap();
+    let error = stord
+        .prepare_snapshot_checked(volume_id, snapshot_name, Some("op-939"))
+        .await
+        .expect_err("the checked seam must fail on the in-band capacity refusal");
+    assert!(
+        matches!(error, chv_errors::ChvError::ResourceExhausted { .. }),
+        "expected ResourceExhausted through the agent seam, got {error:?}"
+    );
+    assert_eq!(
+        error.error_code(),
+        chv_errors::ErrorCode::RESOURCE_EXHAUSTED
+    );
+    assert_copy_failure_left_no_artifact(dir.path(), &dest_file);
+
+    client
+        .close_volume(CloseVolumeRequest {
+            meta: None,
+            volume_id: volume_id.to_string(),
+            attachment_handle: handle,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+}
+
+/// #939: the clone analogue of the snapshot `/dev/full` smoke test. The
+/// pre-copy capacity probe passes (the destination has room), then the real
+/// copy hits `ENOSPC`, so this pins the copy-time classification rather than
+/// the `CLONE_CAPACITY` pre-check.
+#[tokio::test]
+async fn prepare_clone_enospc_is_resource_exhausted_through_agent_checked_seam() {
+    let (dir, socket, mut client) = setup_server().await;
+
+    let volume_id = "vol-clone-enospc";
+    let locator = format!("{volume_id}.img");
+    let path = dir.path().join(&locator);
+    {
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(&[7u8; 4096]).unwrap();
+    }
+
+    let open_resp = client
+        .open_volume(OpenVolumeRequest {
+            meta: None,
+            volume_id: volume_id.to_string(),
+            backend: Some(BackendLocator {
+                backend_class: "local".to_string(),
+                locator,
+                options: Default::default(),
+            }),
+            policy: None,
+            lease: None,
+            standby: false,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let handle = open_resp.attachment_handle;
+
+    let clone_name = "clone-enospc";
+    let dest_file = format!("{clone_name}.img");
+    plant_enospc_part(dir.path(), &dest_file);
+
+    let resp = client
+        .prepare_clone(PrepareCloneRequest {
+            meta: None,
+            volume_id: volume_id.to_string(),
+            clone_name: clone_name.to_string(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(resp.status, "error");
+    assert_eq!(resp.error_code, "RESOURCE_EXHAUSTED");
+    assert!(
+        resp.human_summary.contains("CAPACITY_EXHAUSTED:"),
+        "the backend reason must name the capacity condition: {}",
+        resp.human_summary
+    );
+    assert_copy_failure_left_no_artifact(dir.path(), &dest_file);
+
+    // Same real response through the agent seam the Core executor uses.
+    plant_enospc_part(dir.path(), &dest_file);
+    let mut stord = chv_agent_core::StordClient::connect(&socket).await.unwrap();
+    let error = stord
+        .prepare_clone_checked(volume_id, clone_name, Some("op-939"))
+        .await
+        .expect_err("the checked seam must fail on the in-band capacity refusal");
+    assert!(
+        matches!(error, chv_errors::ChvError::ResourceExhausted { .. }),
+        "expected ResourceExhausted through the agent seam, got {error:?}"
+    );
+    assert_eq!(
+        error.error_code(),
+        chv_errors::ErrorCode::RESOURCE_EXHAUSTED
+    );
+    assert_copy_failure_left_no_artifact(dir.path(), &dest_file);
+
+    client
+        .close_volume(CloseVolumeRequest {
+            meta: None,
+            volume_id: volume_id.to_string(),
+            attachment_handle: handle,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+}
+
 #[tokio::test]
 async fn prepare_snapshot_missing_session_returns_not_found() {
     let (_dir, _socket, mut client) = setup_server().await;
