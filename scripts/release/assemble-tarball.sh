@@ -96,6 +96,15 @@ cp docs/examples/stord.toml        "${RELEASE_DIR}/stord.toml.example"
 cp docs/examples/nwd.toml          "${RELEASE_DIR}/nwd.toml.example"
 cp docs/examples/compat.toml       "${RELEASE_DIR}/compat.toml"
 cp scripts/install.sh              "${RELEASE_DIR}/install.sh"
+# Multi-host role tooling (cluster-1.0 E01). install.sh locates the PKI
+# generator at <tarball>/scripts/; mint-node-bootstrap.sh resolves its sibling
+# generator from its own directory. Ship all three 0755 so a released tarball
+# can run the documented --role=control-plane / mint-node-bootstrap flow
+# without a repository checkout.
+mkdir -p "${RELEASE_DIR}/scripts"
+install -m 0755 scripts/gen-multi-host-pki.sh    "${RELEASE_DIR}/scripts/"
+install -m 0755 scripts/gen-node-bootstrap-cert.sh "${RELEASE_DIR}/scripts/"
+install -m 0755 scripts/mint-node-bootstrap.sh   "${RELEASE_DIR}/scripts/"
 
 tar -czf "${TARBALL}" -C dist "${RELEASE_NAME}"
 

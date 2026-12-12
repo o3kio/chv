@@ -11,6 +11,7 @@
 | Current stable | **v0.3.0**, served by [`releases/latest`](https://github.com/o3kio/chv/releases/latest). |
 | Latest published candidate | **v0.4.0-rc.18**, published 2026-12-12. It is the candidate to install today. |
 | Candidate qualified? | **No.** rc.18's Stage C window opened on 2026-12-12 with a clean install; day 1 includes the #857 delete/drift re-verification, and the exact-tag real-KVM lane passed. The window has not completed and no qualification is claimed. |
+| Current support matrix | **[v0.4.0-rc.18](v0.4.0-rc.18-support-matrix.md)** (2026-12-12). It describes the rc.18 artifact only; the [rc.8 matrix](v0.4.0-rc.8-support-matrix.md) remains the historical record for rc.8. Neither is a qualification. |
 | Stage C window | rc.12: opened 2026-12-03T12:16:44Z; **closed 2026-12-04 without qualification**. rc.13: published 2026-12-05T23:57:27Z; **superseded 2026-12-06 before any clean install or field day**. rc.14: published 2026-12-06T10:10:04Z; **superseded 2026-12-06 before any clean install or field day**. rc.15: published 2026-12-06T17:14:12Z; **superseded 2026-12-07 before any clean install or field day**. rc.16: published 2026-12-07T12:47:33Z; **superseded 2026-12-08 before any clean install or field day**. rc.17: opened 2026-12-08 with its clean install; **superseded 2026-12-12 without a completed window**. rc.18: opened 2026-12-12 with the clean install; **day 1 (delete/drift verification); not completed**. |
 | Stable `v0.4.0` | **Not tagged.** It requires a completed rc.18 (or later) window and the stable promotion gate. |
 
@@ -175,9 +176,12 @@ qualify multi-host operation or any cluster-1.0 capability.
   not completed; no stable promotion is claimed.
 - **A stable `v0.4.0` tag and the second-custodian key recovery.** Both remain
   release gates in the field plan.
-- **rc.9–rc.18 release notes and support matrices.** The last published
-  support matrix is [rc.8](v0.4.0-rc.8-support-matrix.md); it describes the
-  rc.8 artifact only and does **not** cover rc.9 through rc.18.
+- **rc.9–rc.18 release notes.** The rc.18 [support
+  matrix](v0.4.0-rc.18-support-matrix.md) is published and is the current
+  matrix; it covers the rc.18 artifact only. The remaining documentation gap is
+  that rc.9 through rc.18 have no dedicated release notes, and the [rc.8
+  matrix](v0.4.0-rc.8-support-matrix.md) remains the historical matrix for
+  rc.8.
 - **Bare-metal evidence.** No rc.18 lane has run on bare metal; the exact-tag
   lane is the CI `chv-kvm` runner and the clean install is a KVM virtual
   machine. Neither is a bare-metal claim.
@@ -193,7 +197,7 @@ qualify multi-host operation or any cluster-1.0 capability.
 | rc.5 | Container lane passed; failed the §6.4 agent-restart drill; superseded. |
 | rc.6 | **Disqualified** by its clean install (B1–B5, B7). |
 | rc.7 | **Disqualified** by B8/B9 (dnsmasq UDP/67 bind; nwd topology loss). |
-| rc.8 | Fixed B8/B9; last published support matrix; superseded as the stable base when `main` advanced. |
+| rc.8 | Fixed B8/B9; historical support matrix for the rc.8 artifact; superseded as the stable base when `main` advanced. Current matrix: [rc.18](v0.4.0-rc.18-support-matrix.md). |
 | rc.9 | **Disqualified** by its own clean-install drill. |
 | rc.10 | Superseded; Stage C window terminated on day 2 by [#798](https://github.com/o3kio/chv/issues/798). |
 | rc.11 | Superseded before window completion by the yanked `pin-project-lite 0.2.18` ([#803](https://github.com/o3kio/chv/issues/803)). |
@@ -231,7 +235,8 @@ that the current candidate has completed qualification.
 - [Installer reference](../install/installer-reference.md)
 - [Release process](release-process.md)
 - [Verify release artifacts](verify-release-artifacts.md)
-- [rc.8 support matrix](v0.4.0-rc.8-support-matrix.md)
+- [rc.18 support matrix](v0.4.0-rc.18-support-matrix.md) — current matrix (rc.18 artifact only)
+- [rc.8 support matrix](v0.4.0-rc.8-support-matrix.md) — historical
 - [v0.4.0 field qualification plan](../plans/2026-11-05-v0.4.0-field-qualification.md)
 - [CHANGELOG](../../CHANGELOG.md)
 - [Versioning policy](versioning-policy.md)

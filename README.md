@@ -105,7 +105,8 @@ environment variable is in the [installer reference](docs/install/installer-refe
 | Deployment | One Linux host. Ubuntu 24.04 x86_64/amd64 is qualified; Ubuntu 22.04 amd64 is build-supported. arm64 is not supported. |
 | Hypervisor | Cloud Hypervisor v53.0, with KVM and `/dev/kvm`. |
 | Networking | One seeded network on `10.200.0.0/24` by default. Network observed state is not reported yet (#794). |
-| Not implemented | Multi-host, HA, live/concurrent-write migration, and tenant-data backup/restore. Pause-first stop-the-world maintenance migration is the only operator-facing mode; backup/restore is hard-fenced with `501 NOT_IMPLEMENTED`. |
+| Unsupported / not claimed | Multi-host is implemented and lab-exercised on a three-node nested-KVM lab, but it is **not qualified or supported**; HA, live/concurrent-write migration, and tenant-data backup/restore are not implemented. Pause-first stop-the-world maintenance migration is the only operator-facing mode; backup/restore is hard-fenced with `501 NOT_IMPLEMENTED`. |
+| Support matrix | [v0.4.0-rc.18 support matrix](docs/release/v0.4.0-rc.18-support-matrix.md) — per-row claims and evidence for the current pre-release (not a qualification). |
 
 The supported envelope and its exclusions are defined in
 [`docs/DEPLOYMENT-ARCHITECTURE.md` §7](docs/DEPLOYMENT-ARCHITECTURE.md#7-supported-envelope).

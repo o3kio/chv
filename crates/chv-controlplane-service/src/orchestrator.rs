@@ -723,6 +723,13 @@ impl Orchestrator {
                         operation_type = %row.operation_type,
                         "dispatch refused with Unimplemented: operation failed terminally without retry"
                     );
+                    self.clear_volume_snapshot_intent(
+                        &row.operation_type,
+                        &row.resource_id,
+                        row.desired_generation,
+                        &row.operation_id,
+                    )
+                    .await;
                     continue;
                 }
 
@@ -767,6 +774,13 @@ impl Orchestrator {
                             "failed to mark a fenced operation Stale after a dispatch failure"
                         );
                     }
+                    self.clear_volume_snapshot_intent(
+                        &row.operation_type,
+                        &row.resource_id,
+                        row.desired_generation,
+                        &row.operation_id,
+                    )
+                    .await;
                     continue;
                 }
 
@@ -886,6 +900,16 @@ impl Orchestrator {
                             error = %update_err,
                             "failed to update operation status after exhausting retries"
                         );
+                    } else {
+                        // m11: retry exhaustion is terminal, so the
+                        // snapshot in-flight marker must not outlive it.
+                        self.clear_volume_snapshot_intent(
+                            &row.operation_type,
+                            &row.resource_id,
+                            row.desired_generation,
+                            &row.operation_id,
+                        )
+                        .await;
                     }
                 }
             }
@@ -2405,6 +2429,19 @@ impl Orchestrator {
                         })?;
                 }
 
+                // E04 m11: `snapshot_op='create'` is the durable "snapshot in
+                // flight" marker that migration preflight refuses on. Terminal
+                // success or failure must clear it, or the volume stays
+                // permanently un-migratable. The generation guard keeps an
+                // older operation's completion from clearing a newer intent.
+                self.clear_volume_snapshot_intent(
+                    &row.operation_type,
+                    &row.resource_id,
+                    row.desired_generation,
+                    &row.operation_id,
+                )
+                .await;
+
                 // For successful resize, apply the new size to volumes.capacity_bytes
                 if accepted && row.operation_type == "ResizeVolume" {
                     if let Some(new_size) = row
@@ -2598,6 +2635,52 @@ impl Orchestrator {
                     row.operation_type, row.operation_id
                 ),
             })
+    }
+
+    /// E04 m11: clear the durable volume-snapshot intent when the operation
+    /// reaches a terminal status. `snapshot_op` is an in-flight marker;
+    /// leaving it set makes migration preflight refuse the volume forever.
+    /// Only a `SnapshotVolume` intent is cleared, only while it is still
+    /// `'create'`, and only at the operation's own generation so a late
+    /// completion cannot erase a newer accepted snapshot.
+    async fn clear_volume_snapshot_intent(
+        &self,
+        operation_type: &str,
+        volume_id: &str,
+        desired_generation: Option<i64>,
+        operation_id: &str,
+    ) {
+        if operation_type != "SnapshotVolume" {
+            return;
+        }
+        let Some(generation) = desired_generation.filter(|generation| *generation > 0) else {
+            // No stable generation to fence the clear against. Leaving the
+            // marker is the fail-closed choice: a stale clear could erase a
+            // newer intent.
+            tracing::warn!(
+                operation_id,
+                volume_id,
+                "terminal snapshot operation has no generation; leaving snapshot_op in place"
+            );
+            return;
+        };
+        if let Err(e) = sqlx::query(
+            "UPDATE volume_desired_state SET snapshot_op = NULL, snapshot_name = NULL \
+             WHERE volume_id = ? AND snapshot_op = 'create' AND desired_generation = ?",
+        )
+        .bind(volume_id)
+        .bind(generation)
+        .execute(&self.pool)
+        .await
+        {
+            tracing::error!(
+                operation_id,
+                volume_id,
+                generation,
+                error = %e,
+                "failed to clear volume snapshot intent after terminal operation"
+            );
+        }
     }
 
     /// Dispatch an `UpdateOverlay` operation (ADR-021): compile per-node
@@ -3585,26 +3668,39 @@ impl Orchestrator {
         }
 
         // Validate disk seed image path exists before dispatching to agent.
-        // NOTE: This validation only works in all-in-one deployments where controlplane
-        // and agent share a filesystem. In multi-node setups, the agent-side reconciler
-        // handles missing images via backoff retry.
+        //
+        // That stat is only meaningful when the control plane shares a
+        // filesystem with the target agent (all-in-one). Under
+        // `deployment.topology = multi-host` the image may exist only on the
+        // target node, so a local `stat` would reject a valid placement. The
+        // agent-side reconciler already checks the seed and retries with
+        // backoff; do not pre-empt it with a control-plane filesystem probe.
         let disk_seed_path = self.resolve_disk_seed_path(vm_row.image_ref.as_deref());
         let disk_seed_path = match disk_seed_path {
             Some(Err(error)) => return Err(error),
             Some(Ok(path)) => Some(path),
             None => None,
         };
-        if let Some(ref seed_path) = disk_seed_path {
-            let path = std::path::Path::new(seed_path);
-            if !path.exists() {
-                return Err(ChvError::InvalidArgument {
-                    field: "image_ref".to_string(),
-                    reason: format!(
-                        "image file not found at resolved path: {}. Import the image first.",
-                        seed_path
-                    ),
-                });
+        if !self.agent_transport.require_tcp {
+            if let Some(ref seed_path) = disk_seed_path {
+                let path = std::path::Path::new(seed_path);
+                if !path.exists() {
+                    return Err(ChvError::InvalidArgument {
+                        field: "image_ref".to_string(),
+                        reason: format!(
+                            "image file not found at resolved path: {}. Import the image first.",
+                            seed_path
+                        ),
+                    });
+                }
             }
+        } else if let Some(ref seed_path) = disk_seed_path {
+            debug!(
+                image_ref = ?vm_row.image_ref,
+                resolved_path = %seed_path,
+                "multi-host dispatch: skipping local disk-seed existence check; the agent \
+                 validates and retries the seed on its own filesystem"
+            );
         }
 
         let spec = AgentVmSpec {
@@ -5826,6 +5922,81 @@ mod tests {
         assert!(
             by_volume("vol-cls-null").get("backend_class").is_none(),
             "a NULL class must OMIT the key (never materialize 'local'): {spec}"
+        );
+    }
+
+    /// Multi-host dispatch must not reject a seed image that exists only on the
+    /// target node. The control plane cannot see that filesystem; the agent's
+    /// reconciler owns the existence check and backoff.
+    #[tokio::test]
+    async fn build_agent_vm_spec_does_not_stat_a_seed_image_on_multi_host() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+        seed_vm(&pool, "vm-multihost-seed", "node-a").await;
+        let missing = format!("/tmp/chv-e01-missing-seed-{}.img", std::process::id());
+        sqlx::query("UPDATE vm_desired_state SET image_ref = ? WHERE vm_id = ?")
+            .bind(&missing)
+            .bind("vm-multihost-seed")
+            .execute(&pool)
+            .await
+            .expect("set image_ref");
+
+        let orchestrator = Orchestrator::new(
+            pool.clone(),
+            OperationRepository::new(pool.clone()),
+            AgentTransportConfig {
+                require_tcp: true,
+                ..Default::default()
+            },
+            "/kernel".to_string(),
+            String::new(),
+            NodeClientPool::new(),
+            crate::convergence_metrics::new_shared(),
+        );
+        let spec_json = orchestrator
+            .build_agent_vm_spec("vm-multihost-seed")
+            .await
+            .expect("multi-host must not fail on a local seed-image stat");
+        let spec: serde_json::Value = serde_json::from_str(&spec_json).expect("spec json");
+        assert_eq!(
+            spec["disk_seed_path"].as_str(),
+            Some(missing.as_str()),
+            "the resolved seed still rides the spec for the agent: {spec}"
+        );
+    }
+
+    /// The all-in-one path keeps its early, local refusal: it shares a
+    /// filesystem with the agent, so a missing seed is a permanent request
+    /// error, not something to retry.
+    #[tokio::test]
+    async fn build_agent_vm_spec_refuses_a_missing_seed_image_on_single_host() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+        seed_vm(&pool, "vm-singlehost-seed", "node-a").await;
+        let missing = format!("/tmp/chv-e01-missing-seed-{}.img", std::process::id());
+        sqlx::query("UPDATE vm_desired_state SET image_ref = ? WHERE vm_id = ?")
+            .bind(&missing)
+            .bind("vm-singlehost-seed")
+            .execute(&pool)
+            .await
+            .expect("set image_ref");
+
+        let orchestrator = Orchestrator::new(
+            pool.clone(),
+            OperationRepository::new(pool.clone()),
+            String::new(),
+            "/kernel".to_string(),
+            String::new(),
+            NodeClientPool::new(),
+            crate::convergence_metrics::new_shared(),
+        );
+        let err = orchestrator
+            .build_agent_vm_spec("vm-singlehost-seed")
+            .await
+            .expect_err("single-host must refuse a missing seed image");
+        assert!(
+            err.to_string().contains("image file not found"),
+            "expected the local seed refusal, got: {err}"
         );
     }
 
@@ -9256,11 +9427,26 @@ mod tests {
             &self,
             request: tonic::Request<proto::SnapshotVolumeRequest>,
         ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
-            self.snapshot_calls
-                .lock()
-                .unwrap()
-                .push(request.into_inner());
-            Err(self.snapshot_status.clone())
+            let inner = request.into_inner();
+            let op_id = inner
+                .meta
+                .as_ref()
+                .map(|m| m.operation_id.clone())
+                .unwrap_or_default();
+            self.snapshot_calls.lock().unwrap().push(inner);
+            if self.snapshot_status.code() != tonic::Code::Ok {
+                return Err(self.snapshot_status.clone());
+            }
+            Ok(tonic::Response::new(proto::AckResponse {
+                result: Some(proto::ResultMeta {
+                    operation_id: op_id,
+                    status: "ok".to_string(),
+                    node_observed_generation: "1".to_string(),
+                    error_code: "".to_string(),
+                    human_summary: "snapshot accepted".to_string(),
+                    receiver_url: String::new(),
+                }),
+            }))
         }
 
         async fn create_vm(
@@ -9765,8 +9951,9 @@ mod tests {
     }
 
     /// §7 fast-fail, the pinned behavior: an agent answering gRPC
-    /// `Unimplemented` (here: a core-managed node's fail-closed
-    /// `snapshot_volume` gate) sends the operation terminal on the
+    /// `Unimplemented` (here modeling a pre-E04 agent, which still
+    /// refused `snapshot_volume` on a core-managed node) sends the
+    /// operation terminal on the
     /// FIRST dispatch — `Failed` with the cause-naming
     /// `UNSUPPORTED_BY_AGENT` code carrying the agent's refusal text —
     /// with zero retries and no `mark_for_retry` resurrection of the
@@ -9861,9 +10048,9 @@ mod tests {
     }
 
     /// §7 fast-fail pinned on a second, NON-volume surface: `SnapshotVm`
-    /// — another simple fail-closed core-managed gate in the agent
-    /// (`snapshot_vm is unsupported in core-managed mode`, same
-    /// core-authority check as the volume surfaces) dispatched through
+    /// — modeled here as an agent that still answers `Unimplemented`
+    /// (`snapshot_vm is unsupported in core-managed mode`, the pre-E04
+    /// gate shape) dispatched through
     /// the identical single-node error arm. Pinning the same properties
     /// on a VM-surface operation proves the fast-fail is a property of
     /// the shared dispatch path, not of the volume surfaces: terminal
@@ -10048,6 +10235,134 @@ mod tests {
             agent.snapshot_calls.lock().unwrap().len(),
             4,
             "initial attempt plus 3 retries — the retry curve is unchanged"
+        );
+    }
+
+    /// E04 m11: a terminal snapshot operation clears the durable
+    /// `snapshot_op='create'` intent that acceptance wrote. Migration
+    /// preflight refuses a volume while that marker is set, so a leaked
+    /// marker would make the volume permanently un-migratable.
+    #[tokio::test]
+    async fn terminal_snapshot_operation_clears_snapshot_intent() {
+        let pool = create_test_pool().await;
+        seed_snapshot_op(&pool, "node-m11", "vol-m11", "op-m11-1").await;
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, snapshot_op, snapshot_name) \
+             VALUES ('vol-m11', 1, 'Available', 'create', 'snap-m11')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed snapshot intent");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            snapshot_status: tonic::Status::ok(""),
+            snapshot_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            snapshot_vm_status: tonic::Status::ok(""),
+            overlay_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            overlay_status_by_node: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            network_policy_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            network_policy_status: tonic::Status::ok(""),
+            stop_status: tonic::Status::unimplemented(""),
+            supersede_on_stop: None,
+            create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            delete_status: tonic::Status::ok(""),
+            create_status: tonic::Status::ok(""),
+        };
+        spawn_mock_lifecycle_agent(&pattern, "node-m11", agent);
+
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("tick dispatches the snapshot");
+
+        let intent: Option<String> = sqlx::query_scalar(
+            "SELECT snapshot_op FROM volume_desired_state WHERE volume_id = 'vol-m11'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read snapshot intent");
+        assert_eq!(
+            intent, None,
+            "a terminal snapshot operation must clear snapshot_op"
+        );
+        let (status, _, _, _, _, _) = op_row(&pool, "op-m11-1").await;
+        assert_eq!(status, "Succeeded");
+    }
+
+    /// E04 m11 control: a retryable dispatch failure is not terminal, so it
+    /// must NOT clear the in-flight snapshot marker. Clearing early would let
+    /// migration preflight race a snapshot that is still scheduled to run.
+    #[tokio::test]
+    async fn retryable_snapshot_dispatch_keeps_snapshot_intent() {
+        let pool = create_test_pool().await;
+        seed_snapshot_op(&pool, "node-m11-r", "vol-m11-r", "op-m11-r").await;
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, snapshot_op, snapshot_name) \
+             VALUES ('vol-m11-r', 1, 'Available', 'create', 'snap-m11-r')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed snapshot intent");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            snapshot_status: tonic::Status::unavailable("agent restarting"),
+            snapshot_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            snapshot_vm_status: tonic::Status::unimplemented(""),
+            overlay_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            overlay_status_by_node: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            network_policy_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            network_policy_status: tonic::Status::ok(""),
+            stop_status: tonic::Status::unimplemented(""),
+            supersede_on_stop: None,
+            create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            delete_status: tonic::Status::ok(""),
+            create_status: tonic::Status::ok(""),
+        };
+        spawn_mock_lifecycle_agent(&pattern, "node-m11-r", agent);
+
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("tick schedules the retry");
+
+        let (status, _, _, _, _, _) = op_row(&pool, "op-m11-r").await;
+        assert_eq!(status, "RetryPending");
+        let intent: Option<String> = sqlx::query_scalar(
+            "SELECT snapshot_op FROM volume_desired_state WHERE volume_id = 'vol-m11-r'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read snapshot intent");
+        assert_eq!(
+            intent.as_deref(),
+            Some("create"),
+            "a retry keeps the in-flight snapshot marker"
         );
     }
 

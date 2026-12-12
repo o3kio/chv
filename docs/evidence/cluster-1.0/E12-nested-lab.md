@@ -379,8 +379,10 @@ agents are not enrolled and no cluster state is claimed.
   managed tenant VM (static tenant address) that boots to a login prompt while
   its data plane is dropped by nwd's default policy. No tenant connectivity,
   DHCP/DNS lease, or exposure exercise is claimed.
-- Node2/node3 agents were not enrolled; multi-host enrollment needs the manual
-  E01 PKI/config path (no installer role install).
+- At the time of the original capture, node2/node3 agents were not enrolled and
+  multi-host enrollment needed the manual E01 PKI/config path. §8 records the
+  rc.18 refresh where node1/node3 are enrolled against a control plane on
+  node2; `install.sh --role` is still the missing automation (W1).
 - Volume attach/detach/resize are refused by the core-managed agent
   (`UNSUPPORTED_BY_AGENT`); no hotplug was performed.
 - No snapshot, clone, restore, or delete-snapshot execution is implemented on
@@ -395,3 +397,96 @@ prompt (tenant data plane still gated by nwd's default-drop policy). The
 current CHV `0.4.0` packages (including a single-host control plane/agent
 enrollment on node1) were exercised. Nothing in this file qualifies the
 product for production.
+
+## 8. rc.18 package refresh and multi-host 3-node topology (2026-12-12)
+
+This section supersedes the single-host-only and "node2/node3 not enrolled"
+statements above for the current lab. It is still **nested KVM lab evidence**,
+not a qualification lane.
+
+### 8.1 Builds and topology
+
+| Field | Value |
+|---|---|
+| Packages | `chv-node`, `chv-controlplane`, `chvctl` `0.4.0`, installed with `dpkg -i` from the `v0.4.0-rc.18` release assets |
+| Agent build | `chv-agent 0.4.0 (commit 77017121, build 2026-12-12, channel stable)` on node1, node2, node3 |
+| Hypervisor | `cloud-hypervisor v55.0` on all three nodes |
+| Control plane | node2 `192.168.122.12:8443` (mTLS gRPC), BFF `192.168.122.12:8080`, metrics `127.0.0.1:9103` |
+| Agents | node1 `192.168.122.11:9443`, node3 `192.168.122.13:9443` |
+| node2 role | control plane only; `chv-agent`, `chv-stord`, `chv-nwd` disabled after package install |
+| PKI | `scripts/gen-multi-host-pki.sh /etc/chv/pki 192.168.122.12`; three distinct CAs; one bootstrap pair per node from `scripts/gen-node-bootstrap-cert.sh` |
+| Config | manual multi-host `controlplane.toml`/`agent.toml` following `docs/runbooks/multi-host-pki.md`; `install.sh --role` is still unimplemented (W1) |
+
+The three nodes were upgraded in place from the previous lab build with
+`dpkg --force-confold -i`; node1's old single-host VM state, control-plane
+database, cache, and storage were archived under `/root/old-state-*` before
+re-enrollment, so no stale identity or VM row was reused.
+
+### 8.2 Enrollment and inventory
+
+Fresh control-plane SQLite database on node2, one-time token per node hashed
+into `bootstrap_tokens`, bootstrap pair installed on each node, then:
+
+```
+NODE_ID  NAME   STATE        HEALTH   SCHEDULABLE  CPU  MEMORY
+-------  -----  -----------  -------  -----------  ---  -------
+node1    node1  TenantReady  healthy  true         6    7.8 GiB
+node3    node3  TenantReady  healthy  true         6    7.8 GiB
+```
+
+Both agents logged `enrollment complete node_id=node1|node3`; the bootstrap
+pair and `/etc/chv/bootstrap.token` were removed after enrollment. The agent
+listener accepted only the control-plane client identity:
+
+```
+# openssl s_client -connect 192.168.122.11:9443 \
+#   -cert cp-client.crt -key cp-client.key -CAfile node-ca.crt \
+#   -servername node1 -verify_hostname node1
+subject=CN = node1
+issuer=O = CHV, CN = chv-node-ca
+Verify return code: 0 (ok)
+
+# node3
+subject=CN = node3
+Verify return code: 0 (ok)
+```
+
+### 8.3 Lifecycle through the control plane
+
+An image row was registered for a raw Ubuntu base
+(`/var/lib/chv/images/noble-lab.raw`) and a VM was created with explicit
+placement on node1:
+
+```
+chvctl --server http://192.168.122.12:8080 vm create w0-smoke2 \
+  --image noble-lab --cpu 2 --memory 1G --node node1
+```
+
+Observed:
+
+- `CreateVm` task `a06322c1…` reached `Succeeded` with `node_id=node1`.
+- `StartVm` task `c15584fd…` reached `Succeeded`.
+- The Cloud Hypervisor API socket reported `state=Running`; the VMM process
+  ran as `chv` with a 10 GiB raw disk and a cloud-init seed ISO.
+- The guest consumed 522 host CPU ticks in a 5 s sample, so it was executing.
+  **No OS login or data-plane claim is made** for this VM; the raw lab base is
+  prepared for the external-kernel path in §4, and the serial socket produced
+  no login prompt in this lane.
+
+### 8.4 Defects surfaced by this refresh
+
+| Finding | Detail | Disposition |
+|---|---|---|
+| Multi-host `CreateVm` stats the image on the **control-plane** host | `orchestrator.rs` rejects `image_ref` with `image file not found at resolved path` when the image exists only on the target node; the code comment already says the check only works all-in-one | Fix in W1: skip the local `stat` under `deployment.topology = multi-host` and rely on the agent-side check. The lane was completed by staging the same path on node2, which is a workaround, not a fix |
+| `vm list` projects desired power state | After `CreateVm` the list showed `Running`, while the Cloud Hypervisor API still reported `state=Created` until an explicit `StartVm` | Recorded for the BFF projection review; create and start are separate lifecycle operations in this build. No product claim from the earlier display value |
+| Deleting a VM whose create failed retries against a resource the agent never had | `DeleteVm` for the failed first attempt retried and then failed with `resource vm … was not found` | Cosmetic for the lab, but the retry budget should be reviewed with the lifecycle-error work |
+
+### 8.5 Not run in this refresh
+
+- Certificate rotation, revocation, partition, and node reboot in the refreshed
+  topology; those remain the E01 lane's required rows and are not claimed here.
+- NFS/shared storage, volume attach, volume migration, live migration, VLAN,
+  MTU, DHCP/DNS, and tenant reachability.
+- Guest login, workload execution, or any tenant data-plane result.
+- A package-installed lane driven entirely by `install.sh --role`; this refresh
+  used packages plus the documented manual PKI/config procedure.

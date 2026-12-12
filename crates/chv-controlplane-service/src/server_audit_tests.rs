@@ -2665,10 +2665,12 @@ async fn server_audit_volume_snapshot_tombstone_writes_one_direct_row_and_no_out
 }
 
 #[tokio::test]
-async fn server_audit_snapshot_capability_denial_writes_one_direct_row_and_no_outbox() {
+async fn server_audit_snapshot_restore_capability_denial_writes_one_direct_row_and_no_outbox() {
     let db = TestDb::new().await;
-    // One RPC is enough: all three snapshot-family RPCs share the same
-    // pre-journaling pre-check (`ensure_volume_snapshot_family_supported`).
+    // E04 moved snapshot-create and clone onto the Core journal path, so
+    // the remaining pre-journaling core-managed refusals are restore and
+    // delete-snapshot (`ensure_volume_snapshot_family_supported`). Restore
+    // is representative of that shared pre-check.
     seed_core_managed_node(&db, "node-a").await;
     seed_snapshot_volume(
         &db.pool,
@@ -2682,9 +2684,9 @@ async fn server_audit_snapshot_capability_denial_writes_one_direct_row_and_no_ou
     .await;
     let server = adopted_lifecycle_server(&db);
 
-    let status = call_snapshot_rpc(&server, SnapshotRpc::Snapshot, "op-capability-denied")
+    let status = call_snapshot_rpc(&server, SnapshotRpc::Restore, "op-capability-denied")
         .await
-        .expect_err("a core-managed node must refuse the snapshot before journaling");
+        .expect_err("a core-managed node must refuse the restore before journaling");
     assert_eq!(
         status.code(),
         Code::InvalidArgument,
@@ -2701,7 +2703,7 @@ async fn server_audit_snapshot_capability_denial_writes_one_direct_row_and_no_ou
     // enqueue, so there is no ticket and no outbox row.
     let rows = audit_rows(&db.pool).await;
     assert_eq!(rows.len(), 1, "exactly one direct failed row");
-    assert_eq!(rows[0].action, "SnapshotVolume");
+    assert_eq!(rows[0].action, "RestoreVolume");
     assert_eq!(rows[0].outcome, "failed");
     assert_eq!(rows[0].status_code, 400);
     assert_eq!(rows[0].resource_kind.as_deref(), Some("volume"));

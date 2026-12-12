@@ -1,4 +1,4 @@
-use chv_errors::ChvError;
+use chv_errors::{ChvError, ErrorCode};
 use chv_nwd_api::chv_nwd_api::{
     network_service_client::NetworkServiceClient, AttachVmNicRequest, DeleteNetworkTopologyRequest,
     DetachVmNicRequest, DhcpScope, DnsScope, EnsureDhcpScopeRequest, EnsureDnsScopeRequest,
@@ -42,6 +42,56 @@ fn check_stord_result(
         }
     }
     Ok(())
+}
+
+/// Map an in-band stord `Result` for a snapshot/clone prepare call to the
+/// matching typed error. The executor journals only a public-safe code, but
+/// the runtime's `Unsupported`/`Conflict` mapping depends on the typed
+/// variant, so preserving the contract code here keeps an unsupported
+/// backend a fail-closed refusal (never a silent success).
+fn map_prepare_result(
+    result: &chv_stord_api::chv_stord_api::Result,
+    operation: &str,
+    volume_id: &str,
+) -> Result<(), ChvError> {
+    if result.status.eq_ignore_ascii_case("ok")
+        || result.status.eq_ignore_ascii_case("0")
+        || result.status.is_empty()
+    {
+        return Ok(());
+    }
+    let backend = "stord".to_string();
+    let reason = format!(
+        "stord {operation} failed (code {}): {}",
+        result.error_code, result.human_summary
+    );
+    match result.error_code.as_str() {
+        ErrorCode::SNAPSHOT_UNSUPPORTED_BACKEND => Err(ChvError::SnapshotUnsupportedBackend {
+            volume_id: volume_id.to_string(),
+            backend,
+            reason,
+        }),
+        ErrorCode::SNAPSHOT_IN_USE => Err(ChvError::SnapshotInUse {
+            volume_id: volume_id.to_string(),
+            reason,
+        }),
+        ErrorCode::CLONE_CAPACITY => Err(ChvError::CloneCapacity {
+            volume_id: volume_id.to_string(),
+            reason,
+        }),
+        ErrorCode::NOT_FOUND => Err(ChvError::NotFound {
+            resource: "volume".to_string(),
+            id: volume_id.to_string(),
+        }),
+        // stord validates the artifact name (single safe path component)
+        // before any backend effect; surface that as a caller error rather
+        // than a transport/backend outage.
+        ErrorCode::INVALID_ARGUMENT => Err(ChvError::InvalidArgument {
+            field: format!("stord {operation}"),
+            reason,
+        }),
+        _ => Err(ChvError::BackendUnavailable { backend, reason }),
+    }
 }
 
 fn with_operation_id<T>(req: T, operation_id: Option<&str>) -> tonic::Request<T> {
@@ -588,12 +638,42 @@ impl StordClient {
         Ok(resp)
     }
 
+    /// Prepare a snapshot (legacy path). The in-band result is not inspected
+    /// here: the legacy handler has always treated transport success as the
+    /// outcome. The Core executor path uses
+    /// [`Self::prepare_snapshot_checked`], which fails closed on a non-OK
+    /// in-band result.
     pub async fn prepare_snapshot(
         &mut self,
         volume_id: &str,
         snapshot_name: &str,
         operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
+        self.prepare_snapshot_response(volume_id, snapshot_name, operation_id)
+            .await?;
+        Ok(())
+    }
+
+    /// Prepare a snapshot for the Core executor: a non-OK in-band stord
+    /// result becomes the typed refusal instead of a silent success (E04).
+    pub async fn prepare_snapshot_checked(
+        &mut self,
+        volume_id: &str,
+        snapshot_name: &str,
+        operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
+        let result = self
+            .prepare_snapshot_response(volume_id, snapshot_name, operation_id)
+            .await?;
+        map_prepare_result(&result, "prepare_snapshot", volume_id)
+    }
+
+    async fn prepare_snapshot_response(
+        &mut self,
+        volume_id: &str,
+        snapshot_name: &str,
+        operation_id: Option<&str>,
+    ) -> Result<chv_stord_api::chv_stord_api::Result, ChvError> {
         let req = PrepareSnapshotRequest {
             meta: Some(chv_stord_api::chv_stord_api::Meta {
                 operation_id: operation_id.unwrap_or("").to_string(),
@@ -613,19 +693,46 @@ impl StordClient {
             .prepare_snapshot(with_operation_id(req, operation_id))
             .instrument(span)
             .await
+            .map(tonic::Response::into_inner)
             .map_err(|e| ChvError::BackendUnavailable {
                 backend: "stord".to_string(),
                 reason: e.to_string(),
-            })?;
-        Ok(())
+            })
     }
 
+    /// Prepare a clone (legacy path). See [`Self::prepare_snapshot`] for why
+    /// the in-band result is not inspected here.
     pub async fn prepare_clone(
         &mut self,
         volume_id: &str,
         clone_name: &str,
         operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
+        self.prepare_clone_response(volume_id, clone_name, operation_id)
+            .await?;
+        Ok(())
+    }
+
+    /// Prepare a clone for the Core executor: a non-OK in-band stord result
+    /// becomes the typed refusal instead of a silent success (E04).
+    pub async fn prepare_clone_checked(
+        &mut self,
+        volume_id: &str,
+        clone_name: &str,
+        operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
+        let result = self
+            .prepare_clone_response(volume_id, clone_name, operation_id)
+            .await?;
+        map_prepare_result(&result, "prepare_clone", volume_id)
+    }
+
+    async fn prepare_clone_response(
+        &mut self,
+        volume_id: &str,
+        clone_name: &str,
+        operation_id: Option<&str>,
+    ) -> Result<chv_stord_api::chv_stord_api::Result, ChvError> {
         let req = PrepareCloneRequest {
             meta: Some(chv_stord_api::chv_stord_api::Meta {
                 operation_id: operation_id.unwrap_or("").to_string(),
@@ -642,11 +749,11 @@ impl StordClient {
             .prepare_clone(with_operation_id(req, operation_id))
             .instrument(span)
             .await
+            .map(tonic::Response::into_inner)
             .map_err(|e| ChvError::BackendUnavailable {
                 backend: "stord".to_string(),
                 reason: e.to_string(),
-            })?;
-        Ok(())
+            })
     }
 
     pub async fn restore_snapshot(
@@ -1780,6 +1887,69 @@ mod tests {
     use chv_nwd_api::chv_nwd_api::network_service_server::NetworkService;
     use chv_stord_api::chv_stord_api::storage_service_server::StorageService;
     use tonic::{Request, Response, Status};
+
+    #[test]
+    fn map_prepare_result_preserves_snapshot_contract_codes() {
+        // E04: the Core executor's `Unsupported` / `Conflict` / capacity
+        // mapping depends on the typed variant, so the in-band stord contract
+        // code must survive the client seam. A non-OK code we do not know is
+        // still a failure (never a silent success).
+        let result = |status: &str, code: &str| chv_stord_api::chv_stord_api::Result {
+            status: status.to_string(),
+            error_code: code.to_string(),
+            human_summary: "backend said no".to_string(),
+        };
+        for ok in ["ok", "OK", "0", ""] {
+            assert!(
+                map_prepare_result(&result(ok, ""), "prepare_snapshot", "vol-a").is_ok(),
+                "status {ok:?} must be a success"
+            );
+        }
+        assert!(matches!(
+            map_prepare_result(
+                &result("error", ErrorCode::SNAPSHOT_UNSUPPORTED_BACKEND),
+                "prepare_snapshot",
+                "vol-a"
+            ),
+            Err(ChvError::SnapshotUnsupportedBackend { .. })
+        ));
+        assert!(matches!(
+            map_prepare_result(
+                &result("error", ErrorCode::SNAPSHOT_IN_USE),
+                "prepare_snapshot",
+                "vol-a"
+            ),
+            Err(ChvError::SnapshotInUse { .. })
+        ));
+        assert!(matches!(
+            map_prepare_result(
+                &result("error", ErrorCode::CLONE_CAPACITY),
+                "prepare_clone",
+                "vol-a"
+            ),
+            Err(ChvError::CloneCapacity { .. })
+        ));
+        assert!(matches!(
+            map_prepare_result(
+                &result("error", ErrorCode::NOT_FOUND),
+                "prepare_clone",
+                "vol-a"
+            ),
+            Err(ChvError::NotFound { .. })
+        ));
+        assert!(matches!(
+            map_prepare_result(
+                &result("error", ErrorCode::INVALID_ARGUMENT),
+                "prepare_clone",
+                "vol-a"
+            ),
+            Err(ChvError::InvalidArgument { .. })
+        ));
+        assert!(matches!(
+            map_prepare_result(&result("error", "SOMETHING_NEW"), "prepare_clone", "vol-a"),
+            Err(ChvError::BackendUnavailable { .. })
+        ));
+    }
 
     #[derive(Default)]
     struct MockStord {

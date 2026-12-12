@@ -777,6 +777,50 @@ captured before the change, and no lab or qualification lane has exercised the
 refusal paths. A later lane enrolling through the valid path does not exercise
 them.
 
+## 8. Role-installer `--wipe` re-enrollment on the nested lab (2026-12-12)
+
+This lane exercises the E01/W1 role installer shipped in the release tarball
+on the existing three-node lab (CP on node2, agents on node1/node3). It is
+nested-KVM lab evidence for the installer and enrollment path only: it is not
+a package-installed lane, not a fresh-host lane, and not qualification.
+
+**Defect found and fixed.** The first run of the documented
+`install.sh --role=node ... --wipe` on hosts that were already enrolled failed.
+`--wipe` removed the Core authority state but left
+`/var/lib/chv/agent/identity` (the managed generation) and `agent/vms`. The new
+agent recovered the retired generation and its old `chv-node-ca`, enrollment
+failed closed with `DecryptError`, and the leftover VM directory produced
+`ArchiveMismatch`. Recovery required manually moving both aside. PR
+[#931](https://github.com/o3kio/chv/pull/931) removes `agent/identity` with the
+identity-bound authority state and `agent/vms` plus legacy `agent/*.img` with
+the workload state that `--wipe` already destroys.
+
+**Re-run after the fix.** Artifact built from `d59828e4` (tarball SHA-256
+`7d9c1b05…`, `install.sh` `85cbe648…`); the control plane was left at its
+previous install. Fresh one-time tokens were minted and offline-inserted for
+node1 and node3, then the exact documented node-role command with `--wipe` ran
+on both hosts with **no manual state deletion**:
+
+- node1 identity `g1797077684706-1ace57f96c96` →
+  `g1797078406804-8f026696a05e`; its `e01-dispatch` VMM (PID 44480) was
+  terminated and `agent/vms` emptied.
+- node3 identity `g1797077811026-eb492eee10d7` →
+  `g1797078442742-eef99ae86545`.
+- Both agents logged `enrollment complete`; no `DecryptError` or
+  `ArchiveMismatch`; both tokens were consumed (12:26:46Z and 12:27:22Z).
+- Final `chvctl node list`: node1 and node3 `TenantReady`, healthy,
+  schedulable, `0.4.0`. node2 stayed control-plane-only.
+
+The same artifact still printed `Version: 0.3.0` because the release keeps
+`chv-controlplane` under `bin/` while the renamed-directory probe looked only
+at the root. The probe now reads the shipped `bin/chv-controlplane` first; on
+the rebuilt artifact (`a5c4feb8`, SHA-256 `9d5c21cd…`) it returns `0.4.0`. The
+full install banner was not re-run after that final commit.
+
+Raw run log and transcripts were captured under
+`/tmp/opencode/e01-role-lane/wipe-rerun.md` and are not committed. This lane
+does not prove a fresh-host install, guest boot, or data-plane behaviour.
+
 ## Not run
 
 | Item | Owner |

@@ -1173,6 +1173,7 @@ dependencies = [
  "cellhv-core-executor",
  "cellhv-core-operations",
  "cellhv-core-runtime-ownership",
+ "cellhv-core-store",
  "cellhv-core-types",
  "chv-common",
  "chv-errors",

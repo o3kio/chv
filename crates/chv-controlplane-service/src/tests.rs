@@ -8895,27 +8895,34 @@ async fn assert_nothing_journaled(pool: &StorePool, volume_id: &str) {
 }
 
 #[tokio::test]
-async fn snapshot_volume_rejects_core_managed_node() {
+async fn snapshot_volume_accepts_core_managed_node() {
+    // E04: snapshot-create is a Core execution operation now, so the
+    // accept-time mode refusal is gone. The agent journals the command and
+    // the Core executor enforces the source volume's single-writer lock; the
+    // accept path must journal exactly like a legacy node.
     let (service, pool) = snapshot_family_test_service().await;
     seed_node_with_authority_mode(&pool, "node-cm", Some("core-managed")).await;
-    // #495: the check resolves the volume's node, so the volume must
-    // live on the core-managed node (the BFF-equality shape: request
-    // node == volume node).
     seed_volume_on_node(&pool, "vol-cm-1", "node-cm").await;
 
-    let result = service
+    let ack = service
         .snapshot_volume(snapshot_request("node-cm", "vol-cm-1"), None)
-        .await;
-    match result {
-        Err(ControlPlaneServiceError::InvalidArgument(msg)) => {
-            assert_eq!(
-                msg, "volume snapshot is not supported on core-managed nodes",
-                "got: {msg}"
-            );
-        }
-        other => panic!("expected invalid-argument, got {other:?}"),
-    }
-    assert_nothing_journaled(&pool, "vol-cm-1").await;
+        .await
+        .expect("core-managed snapshot must be accepted for Core execution");
+    assert_eq!(ack.result.expect("ack result").status, "OK");
+
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM operations WHERE operation_type = 'SnapshotVolume'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "Accepted");
+    let intent: Option<String> = sqlx::query_scalar(
+        "SELECT snapshot_op FROM volume_desired_state WHERE volume_id = 'vol-cm-1'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(intent.as_deref(), Some("create"));
 }
 
 #[tokio::test]
@@ -8961,37 +8968,36 @@ async fn delete_volume_snapshot_rejects_core_managed_node() {
 }
 
 #[tokio::test]
-async fn clone_volume_rejects_core_managed_placement_node() {
+async fn clone_volume_accepts_core_managed_placement_node() {
+    // E04: clone is a Core execution operation on the placement node (the
+    // source's node). The accept path journals the target-volume operation
+    // and materializes the target row exactly as on a legacy node; the
+    // executor holds BOTH source and target volume locks for the copy window.
     let (service, pool) = snapshot_family_test_service().await;
-    // The source lives on the core-managed node; the REQUEST names a
-    // legacy node. The check must follow the placement node (the source's
-    // node — the one the operation journals and dispatches to), not the
-    // raw request node_id (#381 placement rule).
     seed_node_with_authority_mode(&pool, "node-cm", Some("core-managed")).await;
     seed_node_with_authority_mode(&pool, "node-leg", Some("legacy")).await;
     seed_volume_on_node(&pool, "vol-src-cm", "node-cm").await;
 
-    let result = service
+    let ack = service
         .clone_volume(clone_request("node-leg", "vol-src-cm", "vol-dst-cm"), None)
-        .await;
-    match result {
-        Err(ControlPlaneServiceError::InvalidArgument(msg)) => {
-            assert_eq!(
-                msg, "volume clone is not supported on core-managed nodes",
-                "got: {msg}"
-            );
-        }
-        other => panic!("expected invalid-argument, got {other:?}"),
-    }
-    assert_nothing_journaled(&pool, "vol-dst-cm").await;
+        .await
+        .expect("core-managed clone must be accepted for Core execution");
+    assert_eq!(ack.result.expect("ack result").status, "OK");
+
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM operations WHERE operation_type = 'CloneVolume'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "Accepted");
     let target: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM volumes WHERE volume_id = 'vol-dst-cm'")
             .fetch_one(&pool)
             .await
             .unwrap();
     assert_eq!(
-        target, 0,
-        "a rejected clone must not materialize the target volume row"
+        target, 1,
+        "an accepted clone must materialize the target volume row"
     );
 }
 
@@ -9105,42 +9111,41 @@ async fn snapshot_family_ignores_core_managed_request_node_when_volume_on_legacy
 }
 
 #[tokio::test]
-async fn snapshot_family_rejects_legacy_request_node_when_volume_on_core_managed_node() {
+async fn snapshot_family_uses_volume_node_for_the_remaining_refusals() {
     // Request names a legacy node, volume is owned by a core-managed
-    // node: the dispatch goes to the CORE-MANAGED node, so this must
-    // reject pre-journal — without the volume-node resolution the check
-    // missed exactly the case it exists to catch (the ~70 s
-    // Unimplemented-retry path).
+    // node: dispatch goes to the VOLUME's node. E04 moved snapshot-create
+    // and clone onto the Core journal path, so the snapshot must ACCEPT.
+    // Restore and snapshot-delete remain unimplemented for core-managed
+    // nodes and must still reject pre-journal using the volume's node
+    // (never the request's advisory node_id).
     let (service, pool) = snapshot_family_test_service().await;
     seed_node_with_authority_mode(&pool, "node-cm", Some("core-managed")).await;
     seed_node_with_authority_mode(&pool, "node-leg", Some("legacy")).await;
     seed_volume_on_node(&pool, "vol-mismatch-cm", "node-cm").await;
 
-    for (surface, op) in [
-        ("volume snapshot", "snapshot"),
-        ("volume restore", "restore"),
-        ("volume snapshot deletion", "snapshot deletion"),
+    let ack = service
+        .snapshot_volume(snapshot_request("node-leg", "vol-mismatch-cm"), None)
+        .await
+        .expect("E04 snapshot-create must accept on a core-managed volume node");
+    assert_eq!(ack.result.expect("ack result").status, "OK");
+
+    for (surface, result) in [
+        (
+            "volume restore",
+            service
+                .restore_volume(restore_request("node-leg", "vol-mismatch-cm"), None)
+                .await,
+        ),
+        (
+            "volume snapshot deletion",
+            service
+                .delete_volume_snapshot(
+                    delete_snapshot_request("node-leg", "vol-mismatch-cm"),
+                    None,
+                )
+                .await,
+        ),
     ] {
-        let result = match op {
-            "snapshot" => {
-                service
-                    .snapshot_volume(snapshot_request("node-leg", "vol-mismatch-cm"), None)
-                    .await
-            }
-            "restore" => {
-                service
-                    .restore_volume(restore_request("node-leg", "vol-mismatch-cm"), None)
-                    .await
-            }
-            _ => {
-                service
-                    .delete_volume_snapshot(
-                        delete_snapshot_request("node-leg", "vol-mismatch-cm"),
-                        None,
-                    )
-                    .await
-            }
-        };
         match result {
             Err(ControlPlaneServiceError::InvalidArgument(msg)) => {
                 assert_eq!(
@@ -9149,10 +9154,17 @@ async fn snapshot_family_rejects_legacy_request_node_when_volume_on_core_managed
                     "got: {msg}"
                 );
             }
-            other => panic!("expected invalid-argument for {op}, got {other:?}"),
+            other => panic!("expected invalid-argument for {surface}, got {other:?}"),
         }
-        assert_nothing_journaled(&pool, "vol-mismatch-cm").await;
     }
+    // The restore/delete refusals journaled nothing (the snapshot accept
+    // above is the only operation row).
+    let statuses: Vec<String> =
+        sqlx::query_scalar("SELECT status FROM operations ORDER BY operation_type")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(statuses, vec!["Accepted".to_string()]);
 }
 
 #[tokio::test]
@@ -10035,7 +10047,7 @@ async fn absurdly_future_nfs_timestamp_is_clamped_to_now() {
 //    lifecycle), same harness as the admin-router tests above ───────────
 
 #[tokio::test]
-async fn volume_snapshot_rejected_over_http_on_core_managed_node() {
+async fn volume_snapshot_and_clone_accepted_over_http_on_core_managed_node() {
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use tower::ServiceExt;
@@ -10064,53 +10076,30 @@ async fn volume_snapshot_rejected_over_http_on_core_managed_node() {
             .unwrap()
     };
 
-    // Core-managed node: HTTP 400 with the CP's message — the immediate,
-    // explicit rejection that replaces 200-accepted-then-~70 s-of-retries.
-    let response = app
-        .clone()
-        .oneshot(post(
-            "/v1/volumes/snapshot",
-            r#"{"volume_id":"vol-http-cm","snapshot_name":"snap-1"}"#,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert!(
-        body["message"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("volume snapshot is not supported on core-managed nodes"),
-        "rejection must carry the CP's message: {body}"
-    );
+    // E04: a core-managed snapshot is accepted (200) and journaled for Core
+    // execution, exactly like the legacy node below.
+    for (volume, label) in [("vol-http-cm", "core-managed"), ("vol-http-leg", "legacy")] {
+        let response = app
+            .clone()
+            .oneshot(post(
+                "/v1/volumes/snapshot",
+                &format!(r#"{{"volume_id":"{volume}","snapshot_name":"snap-1"}}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "{label} snapshot must be accepted"
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["accepted"].as_bool(), Some(true));
+    }
 
-    // Nothing was journaled for the rejected request.
-    let ops: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(ops, 0, "the rejected HTTP snapshot must journal nothing");
-
-    // Legacy node: unchanged — 200 accepted.
-    let response = app
-        .clone()
-        .oneshot(post(
-            "/v1/volumes/snapshot",
-            r#"{"volume_id":"vol-http-leg","snapshot_name":"snap-1"}"#,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(body["accepted"].as_bool(), Some(true));
-
-    // Clone against a core-managed source over HTTP: same 400 contract.
+    // Clone against a core-managed source over HTTP: same 200 accept.
     let response = app
         .oneshot(post(
             "/v1/volumes/clone",
@@ -10118,18 +10107,16 @@ async fn volume_snapshot_rejected_over_http_on_core_managed_node() {
         ))
         .await
         .unwrap();
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "core-managed clone must be accepted"
+    );
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
         .unwrap();
     let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert!(
-        body["message"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("volume clone is not supported on core-managed nodes"),
-        "clone rejection must carry the CP's message: {body}"
-    );
+    assert_eq!(body["accepted"].as_bool(), Some(true));
 }
 
 // ─────────────────────────────────────────────────────────────────────

@@ -254,6 +254,12 @@ async fn start_core_managed(
         .with_observed_attachments(Arc::new(
             chv_agent_core::resources::NodeCacheAttachmentSource::new(cache.clone()),
         ))
+        // E04 M2: never copy a live disk. The NodeCache is the durable
+        // projection of Core VM attachments/desired power state; a volume
+        // attached to a Running VM is refused with SNAPSHOT_IN_USE.
+        .with_volume_in_use(Arc::new(
+            chv_agent_core::resources::NodeCacheVolumeInUse::new(cache.clone()),
+        ))
         // E07 round-4 (D-CL1 rule 3): the Core executor itself consults the
         // durable lease fence, so a fenced VM cannot be started from the Core
         // journal without the explicit handler's operation-scoped
@@ -395,6 +401,12 @@ async fn start_core_native(
         // #379 DP5: LVM-class opens locate against the operator's VG
         // (the same stord-config source as the reported backend class).
         .with_lvm_volume_group(stord_backend.volume_group())
+        // E04 M2: same live-disk gate as core-managed. The in-memory cache is
+        // re-seeded from the `vms()` projection above, so a volume attached to
+        // a Running Core VM is refused instead of copied.
+        .with_volume_in_use(Arc::new(
+            chv_agent_core::resources::NodeCacheVolumeInUse::new(cache.clone()),
+        ))
         // E07 round-4 (D-CL1 rule 3): same executor fence oracle as
         // core-managed. core-native cannot use `cache.json` (a live NodeCache
         // file trips the native-only activation fence), so the fence and hint
