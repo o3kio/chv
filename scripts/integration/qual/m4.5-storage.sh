@@ -609,6 +609,14 @@ fi
 
 # Recovery must serve NEW provisioning (the repeat of the contract): a
 # fresh VM create goes through the restarted stord's open/attach.
+#
+# Placement refuses a Degraded node, and the health tick that saw the killed
+# stord reported Degraded. The agent returns to TenantReady on a later 5 s
+# tick; the socket/config checks above prove recovery of the daemon, not
+# schedulability. The 2026-12-12 full lane (run 48903981698) created inside
+# that window and was refused with `lifecycle state is Degraded`.
+wait_for "node returned to TenantReady after stord restart" 60 node_is_tenant_ready \
+    || qual_die "node stayed Degraded after stord restart (placement would refuse)"
 VM2_ID="$(create_vm qual-stor-2 2 1024)" || qual_die "fresh provisioning failed after stord restart (Leg C)"
 qual_pass "fresh vm create accepted after stord restart (qual-stor-2: ${VM2_ID})"
 VOL2_ID="$(volume_id_of "$VM2_ID")"

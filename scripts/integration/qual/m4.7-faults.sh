@@ -1556,6 +1556,13 @@ assert_ops_unchanged "F3" "$BASE_VM" "$BASE_OPS" "$(cp_vm_ops "$BASE_VM")"
 # RETRY: fresh provisioning through the RESPAWNED stord must converge,
 # and the volume must be closable/deletable afterwards (the detach/delete
 # contract on this topology: VM delete closes the stord session).
+#
+# Placement refuses a Degraded node. The tick that observed the kill reported
+# Degraded and the agent only reports TenantReady on a later 5 s tick; the
+# local assertions above can all complete inside that window, so gate the
+# create on the observed state (m4.4/m4.5 do the same).
+wait_for "F3 retry: node returned to TenantReady after stord respawn" 60 node_is_tenant_ready \
+    || qual_die "F3 retry: node stayed Degraded after stord respawn (placement would refuse)"
 F3B_VM="$(create_vm qual-fault-f3b 1 512)" || qual_error "F3 retry: create REJECTED after stord respawn"
 F3B_CONV=0
 if [ -n "${F3B_VM:-}" ]; then
@@ -1656,6 +1663,11 @@ assert_disk_state_consistent "F4"
 assert_base_undisturbed "F4"
 assert_ops_unchanged "F4" "$BASE_VM" "$BASE_OPS" "$(cp_vm_ops "$BASE_VM")"
 
+# Same gate as F3: the nwd respawn makes the agent report Degraded for at
+# least one tick, and these local assertions do not prove the control plane
+# has re-observed TenantReady.
+wait_for "F4 retry: node returned to TenantReady after nwd respawn" 60 node_is_tenant_ready \
+    || qual_die "F4 retry: node stayed Degraded after nwd respawn (placement would refuse)"
 F4B_VM="$(create_vm qual-fault-f4b 1 512)" || qual_error "F4 retry: create REJECTED after nwd respawn"
 F4B_CONV=0
 if [ -n "${F4B_VM:-}" ]; then

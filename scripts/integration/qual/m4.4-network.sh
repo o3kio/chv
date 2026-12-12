@@ -663,6 +663,15 @@ ping_ok_retry "$VM1_IP" "" 90 \
     && qual_pass "guest connectivity intact across the nwd restart" \
     || qual_error "FORBIDDEN: guest connectivity lost after nwd restart"
 
+# Placement refuses a Degraded node. The health tick that saw the killed nwd
+# reported Degraded, and the agent only returns to TenantReady on a later 5 s
+# tick; the socket liveness above is not the schedulability signal. The
+# 2026-12-12 full lane (run 48903981698) created inside that window and got
+# `PLACEMENT_UNSATISFIABLE ... lifecycle state is Degraded`, so wait for the
+# observed state before the re-attach leg.
+wait_for "node returned to TenantReady after nwd restart" 60 node_is_tenant_ready \
+    || qual_die "node stayed Degraded after nwd restart (placement would refuse)"
+
 # Re-attach on the existing network must work (idempotent topology
 # re-ensure with nwd's in-memory table lost): a NEW VM attaches fine.
 VM2_ID="$(create_vm qual-net-2 1 512M "$DEFAULT_NET")" || qual_die "aborting Leg C"
