@@ -4207,9 +4207,11 @@ async fn test_enrollment_rejects_invalid_bootstrap_token() {
 
     let result = service.enroll_node(request, None, None).await;
     match result {
-        Err(ControlPlaneServiceError::Unauthorized(_)) => { /* Correct */ }
+        Err(ControlPlaneServiceError::PermissionDenied(msg))
+            if msg.starts_with("ENROLLMENT_TOKEN_INVALID:") =>
+        { /* Correct */ }
         other => panic!(
-            "Expected Unauthorized error for invalid token, got {:?}",
+            "Expected ENROLLMENT_TOKEN_INVALID for an unknown token, got {:?}",
             other
         ),
     }

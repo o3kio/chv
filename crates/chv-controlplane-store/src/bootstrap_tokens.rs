@@ -2,10 +2,12 @@ use crate::{StoreError, StorePool};
 
 /// Atomically validate and consume a one-time-use bootstrap token in a single UPDATE.
 /// All checks (existence, expiry, already-used) are pushed into the WHERE clause to
-/// eliminate the TOCTOU race between SELECT and UPDATE.
+/// eliminate the TOCTOU race between SELECT and UPDATE. The consuming node identity
+/// is recorded in the same statement so a later reuse can be attributed (§8).
 const ATOMIC_CONSUME_SQL: &str = r#"
 UPDATE bootstrap_tokens
 SET used_at = strftime('%Y-%m-%dT%H:%M:%SZ','now'),
+    consumed_by_node_id = $2,
     updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
 WHERE token_hash = $1
   AND one_time_use = 1
@@ -16,7 +18,7 @@ RETURNING token_hash
 
 /// Check token validity for multi-use tokens (no consumption needed).
 const VALIDATE_TOKEN_SQL: &str = r#"
-SELECT token_hash, one_time_use, used_at, expires_at
+SELECT token_hash, one_time_use, used_at, expires_at, consumed_by_node_id
 FROM bootstrap_tokens
 WHERE token_hash = $1
 "#;
@@ -31,9 +33,18 @@ impl BootstrapTokenRepository {
         Self { pool }
     }
 
+    /// Validate `token` for `consuming_node_id`, consuming it when it is a
+    /// one-time-use token.
+    ///
+    /// The identity is the node the control plane has already bound to the
+    /// mTLS peer (or the wire-asserted id in insecure/dev mode). It is
+    /// recorded with the consumption so a second presentation can be
+    /// classified: same identity is an ordinary consumed token, a different
+    /// identity is a token-reuse attempt (`BootstrapTokenValidation::AlreadyUsed`).
     pub async fn validate_and_consume(
         &self,
         token: &str,
+        consuming_node_id: &str,
     ) -> Result<BootstrapTokenValidation, StoreError> {
         let token_hash = sha256(token);
 
@@ -63,6 +74,7 @@ impl BootstrapTokenRepository {
         // This eliminates the TOCTOU race entirely.
         let consumed: Option<(String,)> = sqlx::query_as(ATOMIC_CONSUME_SQL)
             .bind(&token_hash)
+            .bind(consuming_node_id)
             .fetch_optional(&self.pool)
             .await?;
 
@@ -71,7 +83,9 @@ impl BootstrapTokenRepository {
             None => {
                 // The atomic UPDATE didn't match. Determine why for a helpful response.
                 if row.used_at.is_some() {
-                    Ok(BootstrapTokenValidation::AlreadyUsed)
+                    Ok(BootstrapTokenValidation::AlreadyUsed {
+                        consumed_by_node_id: row.consumed_by_node_id,
+                    })
                 } else if row
                     .expires_at
                     .is_some_and(|e| e < time::OffsetDateTime::now_utc())
@@ -79,7 +93,22 @@ impl BootstrapTokenRepository {
                     Ok(BootstrapTokenValidation::Expired)
                 } else {
                     // Raced with another consumer — token was used between our SELECT and UPDATE.
-                    Ok(BootstrapTokenValidation::AlreadyUsed)
+                    // Re-read the row so the refusal can still name the actual consumer.
+                    let consumer: Option<(Option<String>,)> = sqlx::query_as(
+                        "SELECT consumed_by_node_id FROM bootstrap_tokens WHERE token_hash = $1",
+                    )
+                    .bind(&token_hash)
+                    .fetch_optional(&self.pool)
+                    .await?;
+                    match consumer {
+                        Some((consumed_by_node_id,)) => Ok(BootstrapTokenValidation::AlreadyUsed {
+                            consumed_by_node_id,
+                        }),
+                        // The row disappeared between the UPDATE and the re-read
+                        // (deleted token): report the generic outcome, never a
+                        // false attribution.
+                        None => Ok(BootstrapTokenValidation::Invalid),
+                    }
                 }
             }
         }
@@ -101,12 +130,18 @@ struct BootstrapTokenRow {
     #[allow(dead_code)]
     used_at: Option<time::OffsetDateTime>,
     expires_at: Option<time::OffsetDateTime>,
+    /// NULL for rows consumed before migration 0090 and for reusable tokens.
+    consumed_by_node_id: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum BootstrapTokenValidation {
     Valid,
     Invalid,
     Expired,
-    AlreadyUsed,
+    /// The one-time token was already consumed; `consumed_by_node_id` is the
+    /// identity that consumed it when the store recorded one.
+    AlreadyUsed {
+        consumed_by_node_id: Option<String>,
+    },
 }

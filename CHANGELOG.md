@@ -50,6 +50,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   brought outbox-backed coverage to 15 BFF routes and 22 gRPC RPCs.
 
 ### Added
+- **Enrollment token refusals now carry the E01 §8 codes.** A one-time
+  bootstrap token records the node identity that consumed it (migration
+  `0090_bootstrap_token_consumer.sql`), so enrollment can distinguish an
+  unknown/expired token — or one replayed by the identity that consumed it —
+  (`ENROLLMENT_TOKEN_INVALID`) from a consumed token presented by a different
+  bound identity (`ENROLLMENT_TOKEN_REUSED`). Both are `PermissionDenied`
+  (HTTP 403; the previous behavior collapsed everything into
+  `UNAUTHENTICATED`), and the reuse path logs the recorded consumer. Tokens
+  consumed before this migration have no recorded identity and stay INVALID.
+  No token format or storage format changed beyond the additive nullable
+  column; reusable tokens are unaffected.
 - **Access-mode VLAN networks (cluster-1.0 E03, ADR-032).** A network can now
   declare one VLAN on one uplink: `vlan_id` (1–4094, immutable), `uplink_iface`,
   an optional `l2_segment_id`, `mtu` (1280–9000), `dhcp_mode`

@@ -763,6 +763,20 @@ certificate and that volume/network reports return the typed `NotFound`.
   implemented here. It remains an unmet row in the epic's completeness picture,
   not a transport claim.
 
+**Addendum (2026-12-12):** the descoped token outcomes are now implemented.
+Migration `0090_bootstrap_token_consumer.sql` adds a nullable
+`bootstrap_tokens.consumed_by_node_id`, recorded in the same atomic
+one-time-consume `UPDATE`. Enrollment returns
+`ENROLLMENT_TOKEN_INVALID` for an unknown or expired token (and for the
+consuming identity replaying its own token) and `ENROLLMENT_TOKEN_REUSED` for a
+consumed token presented by a different identity bound to its mTLS peer; both
+are `PermissionDenied` (403, previously `UNAUTHENTICATED`), and the reuse path
+logs the recorded consumer. Pre-0090 rows and reusable tokens are unaffected.
+This addendum is unit/integration evidence only: the five-node lane above was
+captured before the change, and no lab or qualification lane has exercised the
+refusal paths. A later lane enrolling through the valid path does not exercise
+them.
+
 ## Not run
 
 | Item | Owner |

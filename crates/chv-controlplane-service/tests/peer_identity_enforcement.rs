@@ -301,9 +301,9 @@ async fn revoked_serial_can_enroll_with_valid_bootstrap_token() {
 }
 
 /// A revoked certificate alone is not an enrollment credential: without a
-/// valid bootstrap token the call is unauthenticated.
+/// valid bootstrap token the call is refused with the §8 token code.
 #[tokio::test]
-async fn revoked_serial_enroll_without_valid_bootstrap_token_is_unauthenticated() {
+async fn revoked_serial_enroll_without_valid_bootstrap_token_is_denied() {
     use proto::enrollment_service_server::EnrollmentService as _;
 
     let (server, _repo) = build_enrollment_server_with_revocation(&["revoked-serial"]).await;
@@ -320,12 +320,105 @@ async fn revoked_serial_enroll_without_valid_bootstrap_token_is_unauthenticated(
             .expect_err("enrollment must require a valid bootstrap token");
         assert_eq!(
             status.code(),
-            Code::Unauthenticated,
-            "invalid token must be unauthenticated; got: {} ({})",
+            Code::PermissionDenied,
+            "invalid token must be a token refusal; got: {} ({})",
             status.code(),
             status.message()
         );
+        assert!(
+            status.message().starts_with("ENROLLMENT_TOKEN_INVALID:"),
+            "refusal must carry the §8 code; got: {}",
+            status.message()
+        );
     }
+}
+
+/// E01 §8: a consumed one-time token is INVALID for the identity that
+/// consumed it and REUSED for a different identity. The consumer is recorded
+/// by the store at consumption time; the inventory node id is the identity
+/// the shim bound to the mTLS peer.
+#[tokio::test]
+async fn consumed_bootstrap_token_is_classified_by_consuming_identity() {
+    use proto::enrollment_service_server::EnrollmentService as _;
+
+    let (server, repo) = build_enrollment_server().await;
+    // sha256("123")
+    sqlx::query("INSERT INTO bootstrap_tokens (token_hash, one_time_use) VALUES (?, true)")
+        .bind("a665a45920422f9d417e4867efdc4fb8a04a1f3fff1fa07e998e86f7f7a27ae3")
+        .execute(repo.pool())
+        .await
+        .unwrap();
+
+    server
+        .enroll_node(request_with_peer_serial(
+            enroll_payload("123", "node-a"),
+            "node-a",
+            None,
+        ))
+        .await
+        .expect("first use of a fresh one-time token must enroll");
+
+    let status = server
+        .enroll_node(request_with_peer_serial(
+            enroll_payload("123", "node-b"),
+            "node-b",
+            None,
+        ))
+        .await
+        .expect_err("a different identity must not reuse the consumed token");
+    assert_eq!(status.code(), Code::PermissionDenied);
+    assert!(
+        status.message().starts_with("ENROLLMENT_TOKEN_REUSED:"),
+        "got: {}",
+        status.message()
+    );
+
+    let status = server
+        .enroll_node(request_with_peer_serial(
+            enroll_payload("123", "node-a"),
+            "node-a",
+            None,
+        ))
+        .await
+        .expect_err("the same identity may not replay its consumed token");
+    assert_eq!(status.code(), Code::PermissionDenied);
+    assert!(
+        status.message().starts_with("ENROLLMENT_TOKEN_INVALID:"),
+        "same-identity replay is a consumed token, not reuse; got: {}",
+        status.message()
+    );
+}
+
+/// E01 §8: an expired one-time token is INVALID, like an unknown one.
+#[tokio::test]
+async fn expired_bootstrap_token_is_invalid() {
+    use proto::enrollment_service_server::EnrollmentService as _;
+
+    let (server, repo) = build_enrollment_server().await;
+    // sha256("456")
+    sqlx::query(
+        "INSERT INTO bootstrap_tokens (token_hash, one_time_use, expires_at) \
+         VALUES (?, true, strftime('%Y-%m-%dT%H:%M:%SZ', strftime('%s','now') - 3600, 'unixepoch'))",
+    )
+    .bind("b3a8e0e1f9ab1bfe3a36f231f676f78bb30a519d2b21e6c530c0eee8ebb4a5d0")
+    .execute(repo.pool())
+    .await
+    .unwrap();
+
+    let status = server
+        .enroll_node(request_with_peer_serial(
+            enroll_payload("456", "node-expired"),
+            "node-expired",
+            None,
+        ))
+        .await
+        .expect_err("an expired token must not enroll");
+    assert_eq!(status.code(), Code::PermissionDenied);
+    assert!(
+        status.message().starts_with("ENROLLMENT_TOKEN_INVALID:"),
+        "got: {}",
+        status.message()
+    );
 }
 
 fn enroll_payload(token: &str, node_id: &str) -> proto::EnrollmentRequest {

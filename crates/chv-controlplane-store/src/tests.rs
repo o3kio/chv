@@ -21,15 +21,26 @@ async fn test_bootstrap_token_validation() {
         .unwrap();
 
     assert_eq!(
-        repo.validate_and_consume("123").await.unwrap(),
+        repo.validate_and_consume("123", "node-a").await.unwrap(),
         BootstrapTokenValidation::Valid
     );
+    // A different identity presenting the consumed token is attributed to the
+    // original consumer, which enrollment maps to ENROLLMENT_TOKEN_REUSED.
     assert_eq!(
-        repo.validate_and_consume("123").await.unwrap(),
-        BootstrapTokenValidation::AlreadyUsed
+        repo.validate_and_consume("123", "node-b").await.unwrap(),
+        BootstrapTokenValidation::AlreadyUsed {
+            consumed_by_node_id: Some("node-a".into()),
+        }
+    );
+    // The same identity is an ordinary consumed token, not a reuse attempt.
+    assert_eq!(
+        repo.validate_and_consume("123", "node-a").await.unwrap(),
+        BootstrapTokenValidation::AlreadyUsed {
+            consumed_by_node_id: Some("node-a".into()),
+        }
     );
     assert_eq!(
-        repo.validate_and_consume("999").await.unwrap(),
+        repo.validate_and_consume("999", "node-a").await.unwrap(),
         BootstrapTokenValidation::Invalid
     );
 }
@@ -48,7 +59,7 @@ async fn test_expired_bootstrap_token() {
         .unwrap();
 
     assert_eq!(
-        repo.validate_and_consume("123").await.unwrap(),
+        repo.validate_and_consume("123", "node-a").await.unwrap(),
         BootstrapTokenValidation::Expired
     );
 }
@@ -67,11 +78,11 @@ async fn test_reusable_bootstrap_token() {
         .unwrap();
 
     assert_eq!(
-        repo.validate_and_consume("123").await.unwrap(),
+        repo.validate_and_consume("123", "node-a").await.unwrap(),
         BootstrapTokenValidation::Valid
     );
     assert_eq!(
-        repo.validate_and_consume("123").await.unwrap(),
+        repo.validate_and_consume("123", "node-b").await.unwrap(),
         BootstrapTokenValidation::Valid
     );
 }
