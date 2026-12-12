@@ -1083,6 +1083,16 @@ wait_for "node inventory reports storage_classes=[\"lvm\"] (DP4)" 180 node_repor
     || qual_error "node inventory never reported lvm (DP4): $(sqlite_query "$QUAL_DB" "SELECT storage_classes FROM node_inventory WHERE node_id='${QUAL_NODE_ID}'" 2>/dev/null | head -1)"
 save_evidence "leg-g backend flipped"
 
+# Placement refuses a Degraded node. The agent restart above reported
+# TenantReady → Degraded on the tick that saw the supervised stord down, and
+# DP4's inventory row lands on the agent's FIRST tick (#913), before the agent
+# has climbed back to TenantReady. The 2026-12-12 full lane (run 48913210110)
+# created inside that window and was refused with `lifecycle state is
+# Degraded`; wait for the observed state, exactly as Legs C and the m4.7
+# retries do.
+wait_for "node returned to TenantReady after the LVM restart" 60 node_is_tenant_ready \
+    || qual_die "node stayed Degraded after the LVM restart (placement would refuse)"
+
 # 4. lvm-class VM create: storage_class=lvm boot volume, image_ref
 #    "default" (NO seed — the LVM contract has none), volume_size_gb
 #    sized above the guest image's 3.5 GiB virtual size.
