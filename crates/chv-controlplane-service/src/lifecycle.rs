@@ -3402,6 +3402,18 @@ impl LifecycleService for LifecycleServiceImplementation {
                 request.destination
             )));
         }
+        // A caller-supplied operation id becomes `request:<id>` and, before
+        // this payload override, its id was also the correlation value. If the
+        // destination is byte-identical to that id, dispatch cannot tell the
+        // legacy caller-id row from a real destination, so refuse to guess.
+        let caller_operation_id = meta.operation_id.trim();
+        if !caller_operation_id.is_empty() && request.destination.as_str() == caller_operation_id {
+            return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                "coredump destination must differ from meta.operation_id {:?}: the two values are \
+                 ambiguous with a legacy caller-id row",
+                caller_operation_id
+            )));
+        }
         let destination_discriminator =
             crate::dispatch_payload::coredump_destination_discriminator(&request.destination);
         let (operation_id, _, operation_created) = self

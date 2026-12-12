@@ -329,19 +329,35 @@ fn reboot_payload_force(correlation_id: Option<&str>, idempotency_key: &str) -> 
 /// pre-fix `destination=` discriminator; a non-NULL payload is never stripped,
 /// because a real path may legitimately start with `destination=`.
 ///
-/// The resolved value must be an absolute path. That rejects the ambiguous
-/// pre-fix caller-id fallback (`correlation_id = meta.operation_id`) and keeps
-/// a bare operation id or a relative path from ever reaching the agent, which
-/// would otherwise build `file://{destination}`.
-fn coredump_payload_destination<'a>(
-    correlation_id: Option<&'a str>,
-    idempotency_key: &'a str,
-) -> Option<&'a str> {
-    let destination = match correlation_id {
-        Some(value) => value,
-        None => crate::dispatch_payload::coredump_destination_from_key(idempotency_key)?,
-    };
-    crate::dispatch_payload::is_absolute_coredump_destination(destination).then_some(destination)
+/// A pre-fix caller-id row has `idempotency_key = request:<correlation_id>`:
+/// the old accept wrote `meta.operation_id` into the correlation column, so
+/// the value is an operation id even when it happens to look like an absolute
+/// path. A post-fix accept with a caller-supplied id has the same key shape
+/// but its correlation is the destination payload, so only the equality test
+/// distinguishes them. The accept rejects the genuinely ambiguous case where
+/// the destination equals the caller id.
+///
+/// Otherwise the resolved value must be an absolute path, and a NULL column
+/// may only be recovered from the exact generated coredump key prefix built
+/// from this row's stable identity.
+fn coredump_payload_destination(row: &AcceptedOperationRow) -> Option<&str> {
+    if let Some(correlation_id) = row.correlation_id.as_deref() {
+        if row.idempotency_key.strip_prefix("request:") == Some(correlation_id) {
+            return None;
+        }
+        return crate::dispatch_payload::is_absolute_coredump_destination(correlation_id)
+            .then_some(correlation_id);
+    }
+    let node_id = row.node_id.as_deref()?;
+    let desired_generation = row.desired_generation?;
+    crate::dispatch_payload::coredump_destination_from_key(
+        &row.operation_type,
+        node_id,
+        &row.resource_id,
+        desired_generation,
+        &row.idempotency_key,
+    )
+    .filter(|destination| crate::dispatch_payload::is_absolute_coredump_destination(destination))
 }
 
 /// E07.5: refuse an `nfs` create whose requested capacity exceeds the node's
@@ -2282,10 +2298,7 @@ impl Orchestrator {
                     .await
             }
             "CoredumpVm" => {
-                let Some(destination) = coredump_payload_destination(
-                    row.correlation_id.as_deref(),
-                    &row.idempotency_key,
-                ) else {
+                let Some(destination) = coredump_payload_destination(row) else {
                     return self
                         .fail_missing_dispatch_payload(
                             row,
@@ -7867,6 +7880,59 @@ mod tests {
         );
     }
 
+    /// #935 review: a destination byte-identical to a caller-supplied
+    /// `meta.operation_id` is indistinguishable from a legacy caller-id row at
+    /// dispatch, so accept rejects it rather than guessing which one it is.
+    #[tokio::test]
+    async fn coredump_vm_rejects_a_destination_equal_to_the_caller_id() {
+        use crate::lifecycle::LifecycleService as _;
+        use chv_controlplane_store::{DesiredStateRepository, EventRepository, NodeRepository};
+
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-core-ambiguous").await;
+        seed_vm(&pool, "vm-core-ambiguous", "node-core-ambiguous").await;
+        let lifecycle = crate::lifecycle::LifecycleServiceImplementation::new(
+            NodeRepository::new(pool.clone()),
+            OperationRepository::new(pool.clone()),
+            EventRepository::new(pool.clone()),
+            DesiredStateRepository::new(pool.clone()),
+        );
+        let caller_id = "/tmp/ambiguous.core";
+
+        let result = lifecycle
+            .coredump_vm(proto::CoredumpVmRequest {
+                meta: Some(proto::RequestMeta {
+                    operation_id: caller_id.into(),
+                    requested_by: "test".into(),
+                    target_node_id: "node-core-ambiguous".into(),
+                    desired_state_version: "1".into(),
+                    request_unix_ms: 1000,
+                }),
+                node_id: "node-core-ambiguous".into(),
+                vm_id: "vm-core-ambiguous".into(),
+                destination: caller_id.into(),
+            })
+            .await;
+        match result {
+            Err(crate::ControlPlaneServiceError::InvalidArgument(message)) => {
+                assert!(message.contains("ambiguous"), "got: {message}");
+            }
+            other => {
+                panic!("a destination equal to meta.operation_id must be rejected, got {other:?}")
+            }
+        }
+        let operations: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM operations WHERE operation_type = 'CoredumpVm'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            operations, 0,
+            "a rejected destination journals no operation"
+        );
+    }
+
     /// #935 backward compatibility: a genuine pre-fix `ResizeVolume` row has
     /// `correlation_id` NULL and carries the size only as the `size=`
     /// discriminator in `idempotency_key`. An already-claimed row must
@@ -8510,6 +8576,107 @@ mod tests {
         );
     }
 
+    /// #935 review: recovery must strip the exact generated key prefix, not
+    /// scan the raw key. A resource id containing `:destination=` must not
+    /// supply an earlier, wrong path.
+    #[tokio::test]
+    async fn pre_fix_coredump_ignores_destination_text_in_the_resource_id() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-core-resource-key").await;
+        let resource_id = "vm:destination=/tmp/evil";
+        seed_vm(&pool, resource_id, "node-core-resource-key").await;
+        let destination = "/var/lib/chv/core:vm:1";
+        let discriminator = format!("destination={destination}");
+        seed_pre_fix_accepted_op(
+            &pool,
+            "op-core-resource-key",
+            "node-core-resource-key",
+            "Vm",
+            resource_id,
+            "CoredumpVm",
+            Some(&discriminator),
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            coredump_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ..MockLifecycleAgent::default()
+        };
+        spawn_mock_lifecycle_agent(&pattern, "node-core-resource-key", agent.clone());
+
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("tick");
+
+        let calls = agent.coredump_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "the pre-fix row must dispatch: {calls:?}");
+        assert_eq!(
+            calls[0].destination, destination,
+            "only the suffix after the exact generated prefix is the destination"
+        );
+    }
+
+    /// #935 review: a key outside the generated coredump shape must not yield
+    /// a destination even when it contains `:destination=` text.
+    #[tokio::test]
+    async fn coredump_key_outside_the_generated_prefix_fails_closed() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-core-request-key").await;
+        seed_vm(&pool, "vm-core-request-key", "node-core-request-key").await;
+        seed_accepted_op(
+            &pool,
+            "op-core-request-key",
+            "Vm",
+            "vm-core-request-key",
+            "CoredumpVm",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        sqlx::query(
+            "UPDATE operations SET idempotency_key = 'request:caller:destination=/tmp/evil.core', \
+             correlation_id = NULL WHERE operation_id = 'op-core-request-key'",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed the non-generated key");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            coredump_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ..MockLifecycleAgent::default()
+        };
+        spawn_mock_lifecycle_agent(&pattern, "node-core-request-key", agent.clone());
+
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("tick");
+
+        let (status, error_code): (String, Option<String>) = sqlx::query_as(
+            "SELECT status, error_code FROM operations WHERE operation_id = 'op-core-request-key'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("operation row");
+        assert_eq!(status, "Failed");
+        assert_eq!(error_code.as_deref(), Some("DISPATCH_PAYLOAD_MISSING"));
+        assert!(agent.coredump_calls.lock().unwrap().is_empty());
+    }
+
     /// #935 review: a legacy caller-id coredump row (`request:<id>` key,
     /// `correlation_id = <id>`) must not dispatch the operation id as a
     /// destination; a non-absolute correlation fails closed.
@@ -8568,6 +8735,63 @@ mod tests {
         assert!(
             agent.coredump_calls.lock().unwrap().is_empty(),
             "the caller id must never reach the agent as a destination"
+        );
+    }
+
+    /// #935 review: even when a legacy caller id happens to be an absolute
+    /// path, `request:<correlation_id>` means the value is an operation id, not
+    /// a destination, so dispatch fails closed instead of writing that file.
+    #[tokio::test]
+    async fn legacy_coredump_absolute_caller_id_fails_closed() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-core-caller-abs").await;
+        seed_vm(&pool, "vm-core-caller-abs", "node-core-caller-abs").await;
+        seed_accepted_op(
+            &pool,
+            "op-core-caller-abs",
+            "Vm",
+            "vm-core-caller-abs",
+            "CoredumpVm",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        sqlx::query(
+            "UPDATE operations SET idempotency_key = 'request:/tmp/evil.core', \
+             correlation_id = '/tmp/evil.core' WHERE operation_id = 'op-core-caller-abs'",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed the absolute legacy caller-id row");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            coredump_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ..MockLifecycleAgent::default()
+        };
+        spawn_mock_lifecycle_agent(&pattern, "node-core-caller-abs", agent.clone());
+
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("tick");
+
+        let (status, error_code): (String, Option<String>) = sqlx::query_as(
+            "SELECT status, error_code FROM operations WHERE operation_id = 'op-core-caller-abs'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("operation row");
+        assert_eq!(status, "Failed");
+        assert_eq!(error_code.as_deref(), Some("DISPATCH_PAYLOAD_MISSING"));
+        assert!(
+            agent.coredump_calls.lock().unwrap().is_empty(),
+            "an absolute caller id is still an operation id, never a destination"
         );
     }
 

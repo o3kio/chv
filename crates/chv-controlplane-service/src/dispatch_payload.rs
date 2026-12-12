@@ -42,18 +42,25 @@ pub(crate) fn idempotency_discriminator(idempotency_key: &str) -> &str {
     idempotency_key.rsplit(':').next().unwrap_or("")
 }
 
-/// Recover a pre-fix coredump destination from the idempotency key.
+/// Recover a pre-fix coredump destination from the exact generated key prefix.
 ///
-/// The path is everything after the first `:destination=` delimiter, not just
-/// the last `:`-separated segment: a real destination may contain colons (for
-/// example `/var/lib/chv/core:vm:1`), and last-segment parsing would recover
-/// only `1`. The accept key shape is
-/// `<Type>:<node>:<resource>:<generation>:destination=<path>`, and the type
-/// prefix cannot contain `:destination=`.
-pub(crate) fn coredump_destination_from_key(idempotency_key: &str) -> Option<&str> {
-    idempotency_key
-        .split_once(":destination=")
-        .map(|(_, destination)| destination)
+/// The key must be the shape the accept writes from stable row identity:
+/// `<Type>:<node>:<resource>:<generation>:destination=<path>`. Building that
+/// prefix from the claimed row (and stripping it) keeps a path with colons
+/// intact while refusing to scan the raw key: a resource id containing
+/// `:destination=`, or any `request:<caller-id>` key, must never yield a
+/// destination.
+pub(crate) fn coredump_destination_from_key<'a>(
+    operation_type: &str,
+    node_id: &str,
+    resource_id: &str,
+    desired_generation: i64,
+    idempotency_key: &'a str,
+) -> Option<&'a str> {
+    let prefix = format!(
+        "{operation_type}:{node_id}:{resource_id}:{desired_generation}:{COREDUMP_DESTINATION_PREFIX}"
+    );
+    idempotency_key.strip_prefix(&prefix)
 }
 
 /// A coredump destination is a bare absolute filesystem path; the agent
