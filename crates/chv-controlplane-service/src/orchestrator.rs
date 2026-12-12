@@ -234,43 +234,32 @@ async fn mark_superseded(
     Ok(())
 }
 
-/// Terminalise a row the agent's generation fence refused when no newer
-/// intent is on record here (#801).
+/// Build the terminal status update for a row the agent's generation fence
+/// refused when no newer intent is on record here (#801).
 ///
 /// The refusal is deterministic: the agent's journal already holds a
 /// generation above this row's offered intent, so re-dispatching the same
 /// intent can never succeed. Writing the cause explicitly keeps the
 /// fail-closed restore case visible in the operations journal instead of
 /// leaving the row to exhaust its retry budget on a refusal.
-async fn mark_stale_generation(
-    operation_repo: &OperationRepository,
+fn stale_generation_status_update(
     row: &AcceptedOperationRow,
     reason: &str,
     updated_unix_ms: i64,
-) -> Result<(), ChvError> {
+) -> Result<OperationStatusUpdateInput, ChvError> {
     let operation_id =
         OperationId::new(row.operation_id.clone()).map_err(|e| ChvError::Internal {
             reason: format!("invalid operation id {}: {e}", row.operation_id),
         })?;
-    operation_repo
-        .update_status(&OperationStatusUpdateInput {
-            operation_id,
-            status: OperationStatus::Stale,
-            error_code: Some(STALE_GENERATION_ERROR_CODE.to_string()),
-            error_message: Some(format!("agent refused a stale generation: {reason}")),
-            observed_generation: None,
-            updated_by: Some("orchestrator".to_string()),
-            updated_unix_ms,
-        })
-        .await
-        .map_err(|e| ChvError::Internal {
-            reason: format!(
-                "failed to mark operation {} stale-generation: {e}",
-                row.operation_id
-            ),
-        })?;
-    metrics::counter!("orchestrator_operations_stale_generation_total").increment(1);
-    Ok(())
+    Ok(OperationStatusUpdateInput {
+        operation_id,
+        status: OperationStatus::Stale,
+        error_code: Some(STALE_GENERATION_ERROR_CODE.to_string()),
+        error_message: Some(format!("agent refused a stale generation: {reason}")),
+        observed_generation: None,
+        updated_by: Some("orchestrator".to_string()),
+        updated_unix_ms,
+    })
 }
 
 /// Terminal error code written when a dispatch fails because the agent
@@ -819,10 +808,7 @@ impl Orchestrator {
                         reason = %reason,
                         "dispatch refused on the journaled-generation fence with no newer intent on record; marking Stale without retry"
                     );
-                    if let Err(err) =
-                        mark_stale_generation(&self.operation_repo, row, reason, now_unix_ms())
-                            .await
-                    {
+                    if let Err(err) = self.mark_stale_generation(row, reason, now_unix_ms()).await {
                         error!(
                             operation_id = %row.operation_id,
                             error = %err,
@@ -2628,6 +2614,17 @@ impl Orchestrator {
                 if matches!(e, ChvError::BackendUnavailable { .. }) {
                     self.node_client_pool.evict(node_id);
                 }
+                // #937: a journaled-generation refusal is terminalised by the
+                // tick error arm as `Stale`/`STALE_GENERATION` through a
+                // guarded transition (and, for Attach/Detach, atomically with
+                // the optimistic-topology revert). Do not first write a
+                // generic `Failed`/`AGENT_REJECTED` row here: that terminal
+                // row would either block the guarded transition or force an
+                // unguarded overwrite that could clobber a concurrent
+                // terminal writer such as node removal.
+                if matches!(e, ChvError::StaleGenerationRefused { .. }) {
+                    return Err(e);
+                }
                 // #938 review: for the core-managed async execution family a
                 // retryable dispatch error leaves the execution state UNKNOWN
                 // — the agent may have journaled and started the copy before
@@ -2906,6 +2903,43 @@ impl Orchestrator {
                 "terminal volume mutation failure and the desired-topology revert also failed; the row keeps the optimistic attachment until an operator repairs it"
             ),
         }
+    }
+
+    /// Terminalise a row the agent's generation fence refused when no newer
+    /// intent is on record here (#801, #937).
+    ///
+    /// The status write goes through the same guarded terminal transition as
+    /// every other Attach/Detach failure, so an Attach/Detach row's optimistic
+    /// desired topology is reverted in the same transaction. The transition is
+    /// active-only: a row a concurrent writer already terminalised (for
+    /// example `Failed/NODE_REMOVED` by node removal) is left untouched and
+    /// its topology is not reverted by this path.
+    async fn mark_stale_generation(
+        &self,
+        row: &AcceptedOperationRow,
+        reason: &str,
+        updated_unix_ms: i64,
+    ) -> Result<(), ChvError> {
+        let status_update = stale_generation_status_update(row, reason, updated_unix_ms)?;
+        let applied = self
+            .complete_volume_topology_failure(row, &status_update, true)
+            .await
+            .map_err(|e| ChvError::Internal {
+                reason: format!(
+                    "failed to mark operation {} stale-generation: {e}",
+                    row.operation_id
+                ),
+            })?;
+        if applied {
+            metrics::counter!("orchestrator_operations_stale_generation_total").increment(1);
+        } else {
+            debug!(
+                operation_id = %row.operation_id,
+                operation_type = %row.operation_type,
+                "stale-generation mark skipped: the operation is already terminal"
+            );
+        }
+        Ok(())
     }
 
     /// Write a terminal Attach/Detach failure status and revert its optimistic
@@ -5731,6 +5765,254 @@ mod tests {
         assert_eq!(
             next_retry_at, None,
             "no backoff may be scheduled for a deterministic refusal"
+        );
+    }
+
+    /// #937: a stale-generation refusal of an AttachVolume dispatch is a
+    /// terminal failure of that attach, so the optimistic accept-time
+    /// `attached_vm_id` must be restored (here to the attachment the
+    /// `prev=` correlation says it replaced) in the same transaction as the
+    /// `Stale`/`STALE_GENERATION` status.
+    #[tokio::test]
+    async fn stale_generation_attach_failure_reverts_the_optimistic_topology() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-937").await;
+        seed_vm(&pool, "vm-prior", "node-937").await;
+        seed_vm(&pool, "vm-target", "node-937").await;
+        seed_volume(&pool, "vol-937", "node-937").await;
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id) \
+             VALUES ('vol-937', 1, 'Attached', 'vm-target')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed optimistic volume desired state");
+        seed_accepted_op(
+            &pool,
+            "op-937",
+            "Volume",
+            "vol-937",
+            "AttachVolume",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        sqlx::query(
+            "UPDATE operations SET correlation_id = 'vm=vm-target:prev=vm-prior' \
+             WHERE operation_id = 'op-937'",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed attach correlation");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = network_policy_mock_agent(tonic::Status::ok(""));
+        agent.set_stale_generation_refusal(
+            "attach_volume",
+            "stale generation for volume vol-937: offered 1 is below journaled 2",
+        );
+        spawn_mock_lifecycle_agent(&pattern, "node-937", agent.clone());
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("tick");
+
+        let (status, error_code, error_message, retry_count, next_retry_at, _) =
+            op_row(&pool, "op-937").await;
+        assert_eq!(
+            status, "Stale",
+            "a fenced attach cannot apply and must not consume the retry budget"
+        );
+        assert_eq!(error_code.as_deref(), Some(STALE_GENERATION_ERROR_CODE));
+        assert!(
+            error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("stale generation for volume vol-937"),
+            "the agent's cause must be preserved: {error_message:?}"
+        );
+        assert_eq!(retry_count, 0, "the retry arm must not run");
+        assert_eq!(next_retry_at, None, "no backoff may be scheduled");
+        assert_eq!(
+            agent.attach_calls.lock().unwrap().len(),
+            1,
+            "the refusal is terminal after one dispatch"
+        );
+
+        let attached: Option<String> = sqlx::query_scalar(
+            "SELECT attached_vm_id FROM volume_desired_state WHERE volume_id = 'vol-937'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            attached.as_deref(),
+            Some("vm-prior"),
+            "a stale-generation attach failure must restore the prior attachment"
+        );
+    }
+
+    /// #937: the topology revert remains generation-CAS'd. An older
+    /// stale-generation refusal may terminalise its own operation row, but it
+    /// must not overwrite the desired attachment a newer generation owns.
+    #[tokio::test]
+    async fn stale_generation_attach_failure_does_not_clobber_a_newer_generation() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-937-newer").await;
+        seed_vm(&pool, "vm-prior", "node-937-newer").await;
+        seed_vm(&pool, "vm-target", "node-937-newer").await;
+        seed_vm(&pool, "vm-newer", "node-937-newer").await;
+        seed_volume(&pool, "vol-937-newer", "node-937-newer").await;
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id) \
+             VALUES ('vol-937-newer', 2, 'Attached', 'vm-newer')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed a newer generation owning the desired row");
+        seed_accepted_op(
+            &pool,
+            "op-937-newer",
+            "Volume",
+            "vol-937-newer",
+            "AttachVolume",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        sqlx::query(
+            "UPDATE operations SET correlation_id = 'vm=vm-target:prev=vm-prior' \
+             WHERE operation_id = 'op-937-newer'",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed attach correlation");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = network_policy_mock_agent(tonic::Status::ok(""));
+        agent.set_stale_generation_refusal(
+            "attach_volume",
+            "stale generation for volume vol-937-newer: offered 1 is below journaled 2",
+        );
+        spawn_mock_lifecycle_agent(&pattern, "node-937-newer", agent);
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("tick");
+
+        let (status, error_code, _, _, _, _) = op_row(&pool, "op-937-newer").await;
+        assert_eq!(status, "Stale");
+        assert_eq!(error_code.as_deref(), Some(STALE_GENERATION_ERROR_CODE));
+
+        let attached: Option<String> = sqlx::query_scalar(
+            "SELECT attached_vm_id FROM volume_desired_state WHERE volume_id = 'vol-937-newer'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            attached.as_deref(),
+            Some("vm-newer"),
+            "the older refusal must not revert a newer generation's attachment"
+        );
+    }
+
+    /// #937: a row a concurrent writer already terminalised (here the
+    /// node-removal transaction's `Failed/NODE_REMOVED`) is never overwritten
+    /// by the stale-generation path and its topology is not reverted.
+    #[tokio::test]
+    async fn stale_generation_does_not_overwrite_an_already_terminal_row() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-937-terminal").await;
+        seed_vm(&pool, "vm-prior", "node-937-terminal").await;
+        seed_vm(&pool, "vm-target", "node-937-terminal").await;
+        seed_volume(&pool, "vol-937-terminal", "node-937-terminal").await;
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id) \
+             VALUES ('vol-937-terminal', 1, 'Attached', 'vm-target')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed optimistic volume desired state");
+        seed_accepted_op(
+            &pool,
+            "op-937-terminal",
+            "Volume",
+            "vol-937-terminal",
+            "AttachVolume",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        sqlx::query(
+            "UPDATE operations \
+             SET status = 'Failed', error_code = 'NODE_REMOVED', \
+                 error_message = 'node node-937-terminal was removed', \
+                 completed_at = '2026-01-01T00:00:01Z' \
+             WHERE operation_id = 'op-937-terminal'",
+        )
+        .execute(&pool)
+        .await
+        .expect("simulate a concurrent node-removal terminalisation");
+
+        let orchestrator = test_orchestrator(&pool, "/tmp/937-terminal-{node_id}.sock");
+        let row = AcceptedOperationRow {
+            operation_id: "op-937-terminal".into(),
+            operation_type: "AttachVolume".into(),
+            resource_kind: "Volume".into(),
+            resource_id: "vol-937-terminal".into(),
+            desired_generation: Some(1),
+            expected_generation: None,
+            node_id: Some("node-937-terminal".into()),
+            correlation_id: Some("vm=vm-target:prev=vm-prior".into()),
+            volume_storage_class: None,
+            volume_capacity_bytes: None,
+            volume_image_type: None,
+            volume_migratable: None,
+            volume_kind: None,
+        };
+        orchestrator
+            .mark_stale_generation(
+                &row,
+                "stale generation for volume vol-937-terminal: offered 1 is below journaled 2",
+                now_unix_ms(),
+            )
+            .await
+            .expect("the guarded transition is a no-op, not an error");
+
+        let (status, error_code, error_message, _, _, completed_at) =
+            op_row(&pool, "op-937-terminal").await;
+        assert_eq!(
+            status, "Failed",
+            "an already-terminal row must not be rewritten as Stale"
+        );
+        assert_eq!(error_code.as_deref(), Some("NODE_REMOVED"));
+        assert_eq!(
+            error_message.as_deref(),
+            Some("node node-937-terminal was removed")
+        );
+        assert_eq!(completed_at.as_deref(), Some("2026-01-01T00:00:01Z"));
+
+        let attached: Option<String> = sqlx::query_scalar(
+            "SELECT attached_vm_id FROM volume_desired_state WHERE volume_id = 'vol-937-terminal'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            attached.as_deref(),
+            Some("vm-target"),
+            "a no-op stale mark must not revert topology owned by the terminal writer"
         );
     }
 
@@ -9854,6 +10136,32 @@ mod tests {
         fn ack_override(&self, method: &str) -> Option<MockAck> {
             self.ack_overrides.lock().unwrap().get(method).cloned()
         }
+
+        /// #937: make a dispatch answer exactly as the agent's journaled-
+        /// generation fence does (`failed_precondition` plus the refusal
+        /// marker the node client maps to `ChvError::StaleGenerationRefused`).
+        fn set_stale_generation_refusal(&self, method: &str, reason: &str) {
+            self.ack_overrides.lock().unwrap().insert(
+                method.to_string(),
+                MockAck {
+                    status: "failed_precondition".to_string(),
+                    error_code: chv_errors::STALE_GENERATION_REFUSAL.to_string(),
+                    human_summary: reason.to_string(),
+                    omit_result: false,
+                },
+            );
+        }
+    }
+
+    fn stale_generation_refusal_status(reason: &str) -> tonic::Status {
+        let mut status = tonic::Status::failed_precondition(reason);
+        status.metadata_mut().insert(
+            chv_errors::REFUSAL_REASON_METADATA_KEY,
+            chv_errors::STALE_GENERATION_REFUSAL
+                .parse()
+                .expect("static ASCII"),
+        );
+        status
     }
 
     #[tonic::async_trait]
@@ -10088,6 +10396,11 @@ mod tests {
                 .map(|m| m.operation_id.clone())
                 .unwrap_or_default();
             self.attach_calls.lock().unwrap().push(inner);
+            if let Some(ack) = self.ack_override("attach_volume") {
+                if ack.error_code == chv_errors::STALE_GENERATION_REFUSAL {
+                    return Err(stale_generation_refusal_status(&ack.human_summary));
+                }
+            }
             Ok(tonic::Response::new(proto::AckResponse {
                 result: Some(proto::ResultMeta {
                     operation_id: op_id,
