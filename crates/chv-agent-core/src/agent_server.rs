@@ -2383,9 +2383,14 @@ struct CoreTopologyOutcome {
 /// * `Failed`/`Unsupported` → that status plus the journaled typed code
 ///   (`{"code": …}`) in `error_code`, which the control plane persists as the
 ///   operation's machine-readable cause;
-/// * still accepted/running at the deadline, or an unreadable journal row →
-///   a retryable `unavailable`, so the control plane re-dispatches the same
-///   operation id (a terminal journal row replays, it does not re-execute).
+/// * still accepted/running at the deadline → a distinct retryable,
+///   **non-terminal** [`ChvError::CoreOperationPending`] (`FAILED_PRECONDITION`
+///   with the pending marker). The control plane must treat it as "not finished
+///   yet" and keep observing/re-dispatching the same operation id, never as an
+///   `AGENT_REJECTED` refusal — the Core operation may still complete;
+/// * an unreadable journal row → a retryable `unavailable`, which is a genuine
+///   agent-side failure, so the control plane re-dispatches the same operation
+///   id (a terminal journal row replays, it does not re-execute).
 async fn await_core_topology_outcome(
     authority: &cellhv_core_operations::AuthorityHandle,
     id: &cellhv_core_types::OperationId,
@@ -2393,7 +2398,9 @@ async fn await_core_topology_outcome(
     use cellhv_core_types::OperationStatus;
 
     let operation_id = id.as_str();
-    let deadline = Instant::now() + CORE_TOPOLOGY_TERMINAL_WAIT;
+    // Use tokio's clock so the bounded wait is testable with paused time; it
+    // is a monotonic wrapper over the wall clock in production.
+    let deadline = tokio::time::Instant::now() + CORE_TOPOLOGY_TERMINAL_WAIT;
     let mut poll_interval = CORE_TOPOLOGY_POLL_INTERVAL;
     loop {
         let entry = authority.operation(id.clone()).await.map_err(|error| {
@@ -2437,11 +2444,15 @@ async fn await_core_topology_outcome(
             }
             OperationStatus::Accepted | OperationStatus::Running => {}
         }
-        if Instant::now() >= deadline {
-            return Err(Status::unavailable(format!(
-                "core operation {operation_id} did not reach a terminal state within {}s",
-                CORE_TOPOLOGY_TERMINAL_WAIT.as_secs()
-            )));
+        if tokio::time::Instant::now() >= deadline {
+            // #951: the op is still accepted/running, not rejected. Report a
+            // dedicated retryable class so the control plane keeps observing
+            // instead of writing a terminal `Failed/AGENT_REJECTED` row.
+            return Err(ChvError::CoreOperationPending {
+                operation_id: operation_id.to_string(),
+                waited_secs: CORE_TOPOLOGY_TERMINAL_WAIT.as_secs(),
+            }
+            .into());
         }
         tokio::time::sleep(poll_interval).await;
         poll_interval = (poll_interval * 2).min(CORE_TOPOLOGY_MAX_POLL_INTERVAL);
@@ -14955,6 +14966,89 @@ mod tests {
             cellhv_core_types::OperationStatus::Failed
         );
         executor.shutdown().await.unwrap();
+    }
+
+    /// #951: when the bounded wait expires while the Core journal row is
+    /// still `Accepted`/`Running`, the agent must report the distinct
+    /// `CORE_OPERATION_PENDING` class (marked `FAILED_PRECONDITION`), never a
+    /// plain `unavailable` that the CP flattens into `Internal` and later
+    /// mislabels `AGENT_REJECTED`. The Core operation here is deliberately
+    /// never driven to terminal by an executor.
+    #[tokio::test(start_paused = true)]
+    async fn core_managed_topology_pending_at_deadline_is_not_a_rejection() {
+        let (server, authority, _dir, _join) = shim_server().await;
+        let spec = r#"{"name":"vm-pending","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[],"nics":[]}"#;
+        proto::reconcile_service_server::ReconcileService::apply_vm_desired_state(
+            &server,
+            Request::new(desired_state_request(
+                submit_meta("1"),
+                "vm-pending",
+                "vm-pending",
+                spec,
+            )),
+        )
+        .await
+        .expect("generation-1 create must be accepted");
+
+        let latest = authority
+            .latest_create_state(cellhv_core_types::VmId::new("vm-pending").unwrap())
+            .await
+            .unwrap()
+            .expect("the create row must be journaled");
+        let operation_id = latest.operation_id;
+        let journaled = authority
+            .operation(operation_id.clone())
+            .await
+            .expect("the create row must be readable");
+        assert_eq!(
+            journaled.operation.status,
+            cellhv_core_types::OperationStatus::Accepted,
+            "the fixture must leave the operation non-terminal"
+        );
+
+        let status = await_core_topology_outcome(&authority, &operation_id)
+            .await
+            .err()
+            .expect("a non-terminal operation must not ack success or failure");
+
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(
+            status
+                .metadata()
+                .get(chv_errors::REFUSAL_REASON_METADATA_KEY)
+                .expect("the pending class must carry the refusal marker")
+                .to_str()
+                .unwrap(),
+            chv_errors::CORE_OPERATION_PENDING_MARKER
+        );
+        assert_eq!(
+            status
+                .metadata()
+                .get(chv_errors::CORE_OPERATION_ID_METADATA_KEY)
+                .expect("the pending class must carry the operation id")
+                .to_str()
+                .unwrap(),
+            operation_id.as_str()
+        );
+        assert!(
+            status.message().contains(operation_id.as_str()),
+            "the message must name the pending Core operation: {}",
+            status.message()
+        );
+
+        let journaled = authority
+            .operation(operation_id)
+            .await
+            .expect("the pending row stays journaled");
+        assert!(
+            matches!(
+                journaled.operation.status,
+                cellhv_core_types::OperationStatus::Accepted
+                    | cellhv_core_types::OperationStatus::Running
+            ),
+            "the deadline must not change the journal state: {:?}",
+            journaled.operation.status
+        );
     }
 
     /// B1 replay: after a first attach accept bumps the VM version, a
