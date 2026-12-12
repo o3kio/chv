@@ -72,9 +72,9 @@ qualification is claimed.
 | OS | Linux (container host, one kernel) |
 | Rust | workspace `rust-toolchain.toml` pin (1.98.1) |
 | Database | SQLite in-memory through `run_migrations` (unit); a file-backed lab CP for the real-export lane |
-| NFS server | none for the unit/integration suites; the lab lane mounts a real NFSv4.2 export (`192.168.122.1:/` → `/mnt/chv-shared`) |
-| KVM | unit suites on the container host; the lab lane runs two nested-KVM hypervisor VMs (`chv-a`, `chv-b`) |
-| CP + 3-node / 5-node KVM | the lab lane uses a dedicated 2-node control plane; 3-node/5-node are not available in this environment |
+| NFS server | none for the unit/integration suites; the earlier two-node lab lane mounts `192.168.122.1:/` at `/mnt/chv-shared` (the later three-host lane uses `192.168.123.1:/srv/chv-shared`, below) |
+| KVM | unit suites on the container host; the earlier lab lane runs two nested-KVM hypervisor VMs (`chv-a`, `chv-b`); the later lane runs three (CP + two agents) |
+| CP + 3-node / 5-node KVM | the earlier lane is a 2-node control plane; the later three-host lane is recorded below; a 5-node lane is not available in this environment |
 
 ## 1. Mount probe and inventory advertisement (E07.1)
 
@@ -1774,8 +1774,10 @@ $ POST /v1/volumes/mutate
 | Persisted config | `vm-config.json` disk: `{"direct":true,"id":"<vol>","image_type":"Raw","path":"/mnt/chv-shared/<vol>.img"}` |
 | Live VMM | `vm.info` disk: `direct:true, sparse:true, image_type:"Raw", lock_granularity:"ByteRange"` |
 
-Cloud Hypervisor's stderr at the hot-add confirms the device reached the VMM,
-and also surfaced three lane findings (below):
+Cloud Hypervisor's stderr at the hot-add confirms the device reached the VMM
+and records the sparse mismatch below; the other defects found in this
+sequence are listed in “Findings from the lane” (three filed as
+#949/#950/#951, plus the zero-fsid observation):
 
 ```text
 WARN  -- sparse=on requested but backend does not support sparse operations
@@ -1808,6 +1810,13 @@ $ POST /v1/volumes/mutate  {"volume_id":"…","action":"detach","vm_id":"…"}
 
 The detach-specific behaviour is correct, but `release_reason` is
 `vm_delete` for a plain detach (see finding 1).
+
+Between this detach and the delete the lane had to clear the false
+attachment created by #949, which is why the retained witness ends at epoch 4
+rather than epoch 2: a failed re-attach acquired epoch 3 and released it on
+the failure, and after a VM stop/start the successful re-attach acquired
+epoch 4, which the final successful detach
+(`DetachVolume-c349e1d911f82c2d3e1971a090d0af49`) released.
 
 ### Step 4 — delete (boundary back to legacy)
 
