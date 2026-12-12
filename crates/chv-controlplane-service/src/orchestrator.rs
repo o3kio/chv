@@ -91,6 +91,38 @@ const VM_LIFECYCLE_OPS: &[&str] = &[
     "PowerButtonVm",
 ];
 
+/// Translate a dispatched agent ack into the operation's terminal status,
+/// error code, and error message.
+///
+/// The agent's `error_code` is the executor's typed terminal code (e.g.
+/// `ATTACH_DISK_BUFFERED_IO`); it must survive to the persisted operation row
+/// instead of being replaced by a generic `INTERNAL`/`DISPATCH_FAILED`.
+fn agent_ack_terminal(
+    result: Option<&control_plane_node_api::control_plane_node_api::ResultMeta>,
+) -> (OperationStatus, Option<String>, Option<String>) {
+    let (status, agent_error_code, human_summary) = match result {
+        Some(meta) => (
+            meta.status.clone(),
+            meta.error_code.clone(),
+            meta.human_summary.clone(),
+        ),
+        None => (
+            chv_common::ACK_STATUS_OK.to_string(),
+            String::new(),
+            String::new(),
+        ),
+    };
+    let accepted = status.eq_ignore_ascii_case(chv_common::ACK_STATUS_OK);
+    let final_status = if accepted {
+        OperationStatus::Succeeded
+    } else {
+        OperationStatus::Failed
+    };
+    let error_code = (!accepted && !agent_error_code.is_empty()).then_some(agent_error_code);
+    let error_message = if accepted { None } else { Some(human_summary) };
+    (final_status, error_code, error_message)
+}
+
 /// Returns the id of a newer accepted VM mutation that supersedes `row`,
 /// or `None` when the row is still the newest intent (or is not a VM
 /// power operation at all).
@@ -2356,14 +2388,10 @@ impl Orchestrator {
                         ),
                     });
                 }
-                let (status, agent_error_code, human_summary) = match result_meta {
-                    Some(meta) => (meta.status, meta.error_code, meta.human_summary),
-                    None => (
-                        chv_common::ACK_STATUS_OK.to_string(),
-                        String::new(),
-                        String::new(),
-                    ),
-                };
+                let status = result_meta
+                    .as_ref()
+                    .map(|meta| meta.status.clone())
+                    .unwrap_or_else(|| chv_common::ACK_STATUS_OK.to_string());
                 if status.eq_ignore_ascii_case(chv_common::ACK_STATUS_IN_PROGRESS) {
                     if async_execution {
                         // The executor is still running. Leave the row
@@ -2386,15 +2414,12 @@ impl Orchestrator {
                         "agent acked `in_progress` for an operation type outside the core-managed async execution set; treating it as a failure"
                     );
                 }
-                let accepted = status.eq_ignore_ascii_case(chv_common::ACK_STATUS_OK);
-                let final_status = if accepted {
-                    OperationStatus::Succeeded
-                } else {
-                    OperationStatus::Failed
-                };
-                let error_code =
-                    (!accepted && !agent_error_code.is_empty()).then_some(agent_error_code);
-                let error_message = if accepted { None } else { Some(human_summary) };
+                // #936: the typed terminal code must reach the operation row
+                // unchanged (e.g. `ATTACH_DISK_BUFFERED_IO`) instead of
+                // collapsing to a generic `INTERNAL`/`DISPATCH_FAILED`.
+                let (final_status, error_code, error_message) =
+                    agent_ack_terminal(result_meta.as_ref());
+                let accepted = final_status == OperationStatus::Succeeded;
                 let status_update = OperationStatusUpdateInput {
                     operation_id: OperationId::new(row.operation_id.clone()).map_err(|e| {
                         ChvError::Internal {
@@ -4438,6 +4463,43 @@ mod tests {
             })
             .await
             .expect("seed nfs facts");
+    }
+
+    /// #936: the agent's typed attach-disk terminal code must reach the
+    /// operation-row update unchanged. This is the CP stage of the
+    /// Core runtime → executor JSON → Core ack → CP operation chain.
+    #[test]
+    fn agent_ack_terminal_preserves_the_typed_attach_disk_code() {
+        let meta = proto::ResultMeta {
+            operation_id: "op-attach-buffered".into(),
+            status: "failed".into(),
+            node_observed_generation: "2".into(),
+            error_code: "ATTACH_DISK_BUFFERED_IO".into(),
+            human_summary: "core operation op-attach-buffered terminally failed \
+                            (ATTACH_DISK_BUFFERED_IO)"
+                .into(),
+            receiver_url: String::new(),
+        };
+        let (status, error_code, error_message) = agent_ack_terminal(Some(&meta));
+        assert_eq!(status, OperationStatus::Failed);
+        assert_eq!(error_code.as_deref(), Some("ATTACH_DISK_BUFFERED_IO"));
+        assert!(
+            error_message
+                .as_deref()
+                .is_some_and(|message| message.contains("ATTACH_DISK_BUFFERED_IO")),
+            "{error_message:?}"
+        );
+
+        let ok = proto::ResultMeta {
+            status: "ok".into(),
+            error_code: String::new(),
+            human_summary: "attached".into(),
+            ..meta
+        };
+        let (status, error_code, error_message) = agent_ack_terminal(Some(&ok));
+        assert_eq!(status, OperationStatus::Succeeded);
+        assert_eq!(error_code, None);
+        assert_eq!(error_message, None);
     }
 
     #[tokio::test]

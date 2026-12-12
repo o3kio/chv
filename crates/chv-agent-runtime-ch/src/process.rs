@@ -2326,20 +2326,49 @@ async fn inspect_live_disk(
 }
 
 /// Pure parser for the live disk state carried by a `vm.info` document.
+///
+/// Identity must be unambiguous: a single entry may match by id and/or path,
+/// but an entry that matches one field while disagreeing on the other, or
+/// multiple matching entries, is uninspectable rather than "present" or
+/// "absent". The live document is the only proof of what the guest owns.
 fn live_disk_state_from_info(info: &serde_json::Value, params: &AddDiskParams) -> LiveDiskState {
-    let Some(disks) = info.pointer("/config/disks").and_then(|d| d.as_array()) else {
-        return LiveDiskState::Absent;
+    let Some(config) = info.get("config") else {
+        // A `vm.info` without a config cannot prove absence: issuing an
+        // add-disk against it could duplicate a device whose entry we failed
+        // to read.
+        return LiveDiskState::Uninspectable;
+    };
+    if !config.is_object() {
+        return LiveDiskState::Uninspectable;
+    }
+    let disks = match config.get("disks") {
+        None => return LiveDiskState::Absent,
+        Some(serde_json::Value::Array(disks)) => disks,
+        Some(_) => return LiveDiskState::Uninspectable,
     };
     let path = params.path.to_string_lossy();
-    let Some(disk) = disks.iter().find(|disk| {
-        params
-            .id
-            .as_deref()
-            .is_some_and(|id| disk.get("id").and_then(|v| v.as_str()) == Some(id))
-            || disk.get("path").and_then(|v| v.as_str()) == Some(path.as_ref())
-    }) else {
+    let id = params.id.as_deref();
+    let matches: Vec<&serde_json::Value> = disks
+        .iter()
+        .filter(|disk| {
+            disk_field(disk, "id") == id || disk_field(disk, "path") == Some(path.as_ref())
+        })
+        .collect();
+    if matches.len() > 1 {
+        return LiveDiskState::Uninspectable;
+    }
+    let Some(disk) = matches.first() else {
         return LiveDiskState::Absent;
     };
+    // The entry must agree with every identity field the caller supplied: a
+    // path match with a different id (or vice versa) is an ambiguous device,
+    // never the requested one.
+    if id.is_some() && disk_field(disk, "id") != id {
+        return LiveDiskState::Uninspectable;
+    }
+    if disk_field(disk, "path") != Some(path.as_ref()) {
+        return LiveDiskState::Uninspectable;
+    }
     match disk.get("direct").and_then(|v| v.as_bool()) {
         Some(direct) => LiveDiskState::Present { direct },
         // Cloud Hypervisor always serializes `DiskConfig.direct`; a missing or
@@ -2349,33 +2378,60 @@ fn live_disk_state_from_info(info: &serde_json::Value, params: &AddDiskParams) -
     }
 }
 
+fn disk_field<'a>(disk: &'a serde_json::Value, field: &str) -> Option<&'a str> {
+    disk.get(field).and_then(|value| value.as_str())
+}
+
 /// Typed, public-safe refusal for a direct-intent attach that found the live
 /// device already open buffered. The caller must detach and re-attach; the
 /// persisted payload is deliberately left untouched so it keeps describing the
 /// buffered device that is actually running.
 fn buffered_live_disk_refusal(params: &AddDiskParams) -> ChvError {
-    let device = params.id.as_deref().unwrap_or("(unnamed)");
-    ChvError::Precondition {
-        code: "ATTACH_DISK_BUFFERED_IO".to_string(),
-        reason: format!(
-            "disk {device} is already attached to the live VM without direct I/O; \
-             detach it and re-attach with direct=true — refusing a direct-intent attach \
-             that would keep reading a buffered device"
-        ),
+    ChvError::AttachDiskBufferedIo {
+        attachment_id: disk_identity(params),
+        reason: "the live device must be detached and re-attached with direct=true; \
+                 refusing a direct-intent attach that would keep reading a buffered device"
+            .to_string(),
     }
 }
 
 /// Typed refusal when the live disk is present but its open mode cannot be
 /// read from `vm.info`.
 fn uninspectable_live_disk_refusal(params: &AddDiskParams) -> ChvError {
-    let device = params.id.as_deref().unwrap_or("(unnamed)");
-    ChvError::Precondition {
-        code: "ATTACH_DISK_LIVE_SPEC_UNRESOLVED".to_string(),
-        reason: format!(
-            "disk {device} is already present in the live VM but its open mode \
-             (config.direct) could not be determined; detach and re-attach before \
-             relying on direct I/O"
-        ),
+    ChvError::AttachDiskLiveSpecUnresolved {
+        attachment_id: disk_identity(params),
+        reason: "the live disk is present but its identity or open mode (config.direct) \
+                 could not be determined; detach and re-attach before relying on direct I/O"
+            .to_string(),
+    }
+}
+
+/// The public-safe identity of a disk in refusals: the attachment id when the
+/// caller supplied one, otherwise the path (an add-disk without an id).
+fn disk_identity(params: &AddDiskParams) -> String {
+    params.id.clone().unwrap_or_else(|| {
+        params
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| params.path.to_string_lossy().to_string())
+    })
+}
+
+/// Typed indeterminate outcome: an add-disk may have reached the VMM, but its
+/// effect could not be established. Never safe to unwind the stord session.
+fn unknown_live_disk_state(params: &AddDiskParams, reason: impl std::fmt::Display) -> ChvError {
+    ChvError::AttachDiskLiveStateUnknown {
+        attachment_id: disk_identity(params),
+        reason: reason.to_string(),
+    }
+}
+
+/// Typed proven-not-applied outcome: the VMM was re-inspected successfully and
+/// does not carry the disk, so the stord session can be unwound safely.
+fn disk_not_applied(reason: impl std::fmt::Display) -> ChvError {
+    ChvError::AttachDiskNotApplied {
+        reason: reason.to_string(),
     }
 }
 
@@ -2407,18 +2463,158 @@ fn add_disk_body(params: &AddDiskParams) -> String {
     serde_json::Value::Object(obj).to_string()
 }
 
-/// Append a hot-added disk to the persisted `vm.create` payload so a VMM
-/// respawn replays it. Best effort: a write failure is warned and never fails
-/// an already-applied hotplug (the guest has the disk either way; only the
-/// respawn fidelity degrades, which the warning names).
-fn persist_hot_added_disk(vm_dir: &Path, params: &AddDiskParams) {
-    if let Err(error) = persist_disk_for_next_boot(vm_dir, params) {
+/// Converge a hot-added disk into the persisted `vm.create` payload so a VMM
+/// respawn replays it with the same path/id/read-only/O_DIRECT intent.
+///
+/// Unlike the old best-effort append, a failure is returned: a live device
+/// whose payload could not be converged would report a durable success that
+/// the next respawn silently downgrades. Callers must treat this as a
+/// non-destructive terminal failure (the guest already owns the live device;
+/// the stord session must not be unwound).
+fn persist_hot_added_disk(vm_dir: &Path, params: &AddDiskParams) -> Result<(), ChvError> {
+    persist_disk_for_next_boot(vm_dir, params).map_err(|error| {
         warn!(
             vm_dir = %vm_dir.display(),
             error = %error,
-            "hot-added disk not persisted; the VMM respawn would drop it"
+            "hot-added disk not persisted; the VMM respawn would drop or downgrade it"
         );
+        error
+    })
+}
+
+/// Resolve the single persisted disk entry that identifies the requested
+/// attachment, or `None` when the payload has no entry for it.
+///
+/// Identity is fail-closed: an entry matching the id with a different path (or
+/// the path under a different id), or more than one candidate entry, is a
+/// conflict. The caller must never guess between two disk projections.
+fn resolve_persisted_disk_index(
+    disks: &[serde_json::Value],
+    params: &AddDiskParams,
+    config_path: &Path,
+) -> Result<Option<usize>, ChvError> {
+    let path = params.path.to_string_lossy();
+    let matches: Vec<usize> = disks
+        .iter()
+        .enumerate()
+        .filter(|(_, disk)| {
+            params
+                .id
+                .as_deref()
+                .is_some_and(|id| disk.get("id").and_then(|value| value.as_str()) == Some(id))
+                || disk.get("path").and_then(|value| value.as_str()) == Some(path.as_ref())
+        })
+        .map(|(index, _)| index)
+        .collect();
+    if matches.len() > 1 {
+        return Err(ChvError::Internal {
+            reason: format!(
+                "cannot persist disk for the next boot: {} has conflicting entries for this \
+                 attachment ({} matches)",
+                config_path.display(),
+                matches.len()
+            ),
+        });
     }
+    let Some(index) = matches.first().copied() else {
+        return Ok(None);
+    };
+    let disk = &disks[index];
+    let persisted_id = disk.get("id").and_then(|value| value.as_str());
+    let persisted_path = disk.get("path").and_then(|value| value.as_str());
+    if persisted_id != params.id.as_deref() || persisted_path != Some(path.as_ref()) {
+        return Err(ChvError::Internal {
+            reason: format!(
+                "cannot persist disk for the next boot: {} has a conflicting entry \
+                 (id {:?}, path {:?}) for requested id {:?}, path {:?}",
+                config_path.display(),
+                persisted_id,
+                persisted_path,
+                params.id,
+                path
+            ),
+        });
+    }
+    Ok(Some(index))
+}
+
+/// Prove the payload carries exactly one entry for the requested attachment
+/// with the fields the caller intended. Called before the atomic write and
+/// again on the re-read payload before reporting durable success.
+fn verify_persisted_disk(
+    payload: &serde_json::Value,
+    config_path: &Path,
+    params: &AddDiskParams,
+) -> Result<(), ChvError> {
+    let Some(disks) = payload.get("disks").and_then(|v| v.as_array()) else {
+        return Err(ChvError::Internal {
+            reason: format!(
+                "cannot persist disk for the next boot: {} has no disks array",
+                config_path.display()
+            ),
+        });
+    };
+    let Some(index) = resolve_persisted_disk_index(disks, params, config_path)? else {
+        return Err(ChvError::Internal {
+            reason: format!(
+                "cannot persist disk for the next boot: {} does not carry the requested entry",
+                config_path.display()
+            ),
+        });
+    };
+    let disk = &disks[index];
+    let path = params.path.to_string_lossy();
+    let persisted_path = disk.get("path").and_then(|v| v.as_str());
+    if persisted_path != Some(path.as_ref()) {
+        return Err(ChvError::Internal {
+            reason: format!(
+                "cannot persist disk for the next boot: {} entry path {:?} does not match {:?}",
+                config_path.display(),
+                persisted_path,
+                path
+            ),
+        });
+    }
+    let persisted_id = disk.get("id").and_then(|v| v.as_str());
+    if persisted_id != params.id.as_deref() {
+        return Err(ChvError::Internal {
+            reason: format!(
+                "cannot persist disk for the next boot: {} entry id {:?} does not match {:?}",
+                config_path.display(),
+                persisted_id,
+                params.id
+            ),
+        });
+    }
+    let persisted_read_only = disk
+        .get("readonly")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if persisted_read_only != params.read_only {
+        return Err(ChvError::Internal {
+            reason: format!(
+                "cannot persist disk for the next boot: {} entry read-only {} does not match {}",
+                config_path.display(),
+                persisted_read_only,
+                params.read_only
+            ),
+        });
+    }
+    let persisted_direct = disk
+        .get("direct")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if persisted_direct != params.direct {
+        return Err(ChvError::Internal {
+            reason: format!(
+                "cannot persist disk for the next boot: {} entry direct {} does not match {}",
+                config_path.display(),
+                persisted_direct,
+                params.direct
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// Replace the persisted `vm.create` payload atomically: write a sibling
@@ -2472,11 +2668,14 @@ fn write_vm_config_atomically(path: &Path, payload: &str) -> std::io::Result<()>
     result
 }
 
-/// Fallible form of [`persist_hot_added_disk`] for the case where persistence
-/// is the *only* effect — a stopped VM cannot hot-plug, so the journaled
-/// attachment must reach the persisted `vm.create` payload that the next VMM
-/// respawn replays (M1). A failure here is the attach's failure: reporting
-/// success would promise the guest a disk that no future boot will carry.
+/// Idempotently upsert the attachment into the persisted `vm.create` payload
+/// that the next VMM respawn replays (M1).
+///
+/// A matching entry is updated in place — a stale buffered projection must
+/// become `direct:true` when the live device is direct — and conflicting
+/// matches are rejected rather than guessed between. The resulting payload is
+/// verified before the atomic write and again after re-reading it, so
+/// "success" means the durable file carries exactly the requested fields.
 pub(crate) fn persist_disk_for_next_boot(
     vm_dir: &Path,
     params: &AddDiskParams,
@@ -2515,44 +2714,82 @@ pub(crate) fn persist_disk_for_next_boot(
         });
     };
     let path_text = params.path.to_string_lossy().to_string();
-    if disks.iter().any(|disk| {
-        params
-            .id
-            .as_deref()
-            .is_some_and(|id| disk.get("id").and_then(|v| v.as_str()) == Some(id))
-            || disk.get("path").and_then(|v| v.as_str()) == Some(path_text.as_str())
-    }) {
-        return Ok(());
-    }
-    let mut disk_obj = serde_json::Map::new();
-    disk_obj.insert("path".into(), serde_json::Value::from(path_text));
-    if params.read_only {
-        disk_obj.insert("readonly".into(), serde_json::Value::from(true));
-    }
-    if let Some(ref id) = params.id {
-        disk_obj.insert("id".into(), serde_json::Value::from(id.clone()));
-    }
-    let image_type = if params
-        .path
-        .extension()
-        .map(|e| e == "qcow2")
-        .unwrap_or(false)
-    {
-        "Qcow2"
+    let matches = resolve_persisted_disk_index(disks, params, &path)?;
+    if let Some(index) = matches {
+        let Some(disk_obj) = disks[index].as_object_mut() else {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "cannot persist disk for the next boot: {} entry is not an object",
+                    path.display()
+                ),
+            });
+        };
+        disk_obj.insert("path".into(), serde_json::Value::from(path_text));
+        if let Some(ref id) = params.id {
+            disk_obj.insert("id".into(), serde_json::Value::from(id.clone()));
+        } else {
+            disk_obj.remove("id");
+        }
+        if params.read_only {
+            disk_obj.insert("readonly".into(), serde_json::Value::from(true));
+        } else {
+            disk_obj.remove("readonly");
+        }
+        if params.direct {
+            disk_obj.insert("direct".into(), serde_json::Value::from(true));
+        } else {
+            disk_obj.remove("direct");
+        }
     } else {
-        "Raw"
-    };
-    disk_obj.insert("image_type".into(), serde_json::Value::from(image_type));
-    if params.direct {
-        disk_obj.insert("direct".into(), serde_json::Value::from(true));
+        let mut disk_obj = serde_json::Map::new();
+        disk_obj.insert("path".into(), serde_json::Value::from(path_text));
+        if params.read_only {
+            disk_obj.insert("readonly".into(), serde_json::Value::from(true));
+        }
+        if let Some(ref id) = params.id {
+            disk_obj.insert("id".into(), serde_json::Value::from(id.clone()));
+        }
+        let image_type = if params
+            .path
+            .extension()
+            .map(|e| e == "qcow2")
+            .unwrap_or(false)
+        {
+            "Qcow2"
+        } else {
+            "Raw"
+        };
+        disk_obj.insert("image_type".into(), serde_json::Value::from(image_type));
+        if params.direct {
+            disk_obj.insert("direct".into(), serde_json::Value::from(true));
+        }
+        disks.push(serde_json::Value::Object(disk_obj));
     }
-    disks.push(serde_json::Value::Object(disk_obj));
-    write_vm_config_atomically(&path, &payload.to_string()).map_err(|error| ChvError::Internal {
+    verify_persisted_disk(&payload, &path, params)?;
+    write_vm_config_atomically(&path, &payload.to_string()).map_err(|error| {
+        ChvError::Internal {
+            reason: format!(
+                "cannot persist disk for the next boot: writing {} failed: {error}",
+                path.display()
+            ),
+        }
+    })?;
+    // Re-read the just-renamed payload: durable success is only claimed when
+    // the file on disk proves the exact requested entry.
+    let persisted = std::fs::read_to_string(&path).map_err(|error| ChvError::Internal {
         reason: format!(
-            "cannot persist disk for the next boot: writing {} failed: {error}",
+            "cannot persist disk for the next boot: {} is unreadable after write: {error}",
             path.display()
         ),
-    })
+    })?;
+    let persisted: serde_json::Value =
+        serde_json::from_str(&persisted).map_err(|error| ChvError::Internal {
+            reason: format!(
+                "cannot persist disk for the next boot: {} is unparseable after write: {error}",
+                path.display()
+            ),
+        })?;
+    verify_persisted_disk(&persisted, &path, params)
 }
 
 /// Remove a hot-removed device from the persisted `vm.create` payload.
@@ -5795,9 +6032,14 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
             Ok(state) => state,
             Err(error) => {
                 // The VMM cannot be inspected: refuse rather than issue a
-                // blind add-disk that could duplicate a device.
+                // blind add-disk that could duplicate a device. A prior
+                // attempt may nevertheless have hot-plugged it, so the live
+                // state is unknown and the session must not be unwound.
                 warn!(vm_id = %vm_id, op = operation_id.unwrap_or("-"), error = %error, "could not inspect vm.info before hot-add");
-                return Err(error);
+                return Err(unknown_live_disk_state(
+                    params,
+                    format!("the live VMM could not be inspected before vm.add-disk: {error}"),
+                ));
             }
         };
         match disk_replay_decision(params.direct, live_disk) {
@@ -5806,7 +6048,9 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
                 info!(vm_id = %vm_id, path = %params.path.display(), op = operation_id.unwrap_or("-"), "disk already present in the VMM; treating hot-add as an idempotent replay");
                 // The disk may have been added to the live VMM before a crash
                 // prevented the persist step; make the payload converge too.
-                persist_hot_added_disk(&vm_dir, params);
+                // A convergence failure is non-destructive: the guest already
+                // owns the live device, so the caller must not detach/close.
+                persist_hot_added_disk(&vm_dir, params)?;
                 return Ok("already-present".to_string());
             }
             DiskReplayDecision::RefuseBuffered => {
@@ -5853,11 +6097,12 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
                 // now carries it with the requested open mode, report
                 // success so the caller does not detach/close a lease the
                 // guest is actively writing. A buffered/malformed device
-                // still refuses (#936).
+                // still refuses (#936); an unreadable re-inspection is an
+                // indeterminate live state, never a safe unwind.
                 return match inspect_live_disk(&api_socket, params).await {
                     Ok(state) => match disk_replay_decision(params.direct, state) {
                         DiskReplayDecision::Accept => {
-                            persist_hot_added_disk(&vm_dir, params);
+                            persist_hot_added_disk(&vm_dir, params)?;
                             Ok(String::new())
                         }
                         DiskReplayDecision::RefuseBuffered => {
@@ -5866,9 +6111,15 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
                         DiskReplayDecision::RefuseUninspectable => {
                             Err(uninspectable_live_disk_refusal(params))
                         }
-                        DiskReplayDecision::NotPresent => Err(error),
+                        DiskReplayDecision::NotPresent => Err(disk_not_applied(error)),
                     },
-                    Err(_) => Err(error),
+                    Err(inspect_error) => Err(unknown_live_disk_state(
+                        params,
+                        format!(
+                            "vm.add-disk failed ({error}) and the follow-up inspection also \
+                             failed ({inspect_error})"
+                        ),
+                    )),
                 };
             }
         };
@@ -5879,21 +6130,29 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
             return match inspect_live_disk(&api_socket, params).await {
                 Ok(state) => match disk_replay_decision(params.direct, state) {
                     DiskReplayDecision::Accept => {
-                        persist_hot_added_disk(&vm_dir, params);
+                        persist_hot_added_disk(&vm_dir, params)?;
                         Ok(response_body)
                     }
                     DiskReplayDecision::RefuseBuffered => Err(buffered_live_disk_refusal(params)),
                     DiskReplayDecision::RefuseUninspectable => {
                         Err(uninspectable_live_disk_refusal(params))
                     }
-                    DiskReplayDecision::NotPresent => Err(error),
+                    DiskReplayDecision::NotPresent => Err(disk_not_applied(error)),
                 },
-                Err(_) => Err(error),
+                Err(inspect_error) => Err(unknown_live_disk_state(
+                    params,
+                    format!(
+                        "vm.add-disk returned status {status} ({error}) and the follow-up \
+                         inspection also failed ({inspect_error})"
+                    ),
+                )),
             };
         }
         // Persist the hot-plugged disk into the `vm.create` payload so a VMM
-        // respawn replays it with the same path/id/O_DIRECT mode.
-        persist_hot_added_disk(&vm_dir, params);
+        // respawn replays it with the same path/id/O_DIRECT mode. The live
+        // device already exists: a persistence failure is returned as a
+        // non-destructive failure (the caller must not unwind the session).
+        persist_hot_added_disk(&vm_dir, params)?;
         Ok(response_body)
     }
 
@@ -7116,6 +7375,84 @@ mod tests {
             live_disk_state_from_info(&absent, &params),
             LiveDiskState::Absent
         );
+
+        // An omitted disks array proves absence (a live VMM with no disks).
+        let no_disks = serde_json::json!({"config": {}});
+        assert_eq!(
+            live_disk_state_from_info(&no_disks, &params),
+            LiveDiskState::Absent
+        );
+
+        // A missing/non-object config or a wrong-typed disks field cannot
+        // prove absence: blind add-disk could duplicate a device.
+        for malformed in [
+            serde_json::json!({}),
+            serde_json::json!({"config": "Running"}),
+            serde_json::json!({"config": {"disks": "none"}}),
+        ] {
+            assert_eq!(
+                live_disk_state_from_info(&malformed, &params),
+                LiveDiskState::Uninspectable,
+                "{malformed}"
+            );
+        }
+    }
+
+    #[test]
+    fn live_disk_identity_conflicts_fail_closed() {
+        use chv_hypervisor_api::AddDiskParams;
+        let params = AddDiskParams {
+            path: PathBuf::from("/mnt/chv-shared/vol-live.img"),
+            read_only: false,
+            id: Some("vol-live".to_string()),
+            direct: true,
+        };
+        let path = "/mnt/chv-shared/vol-live.img";
+
+        // The id resolves to an entry at another path: not the requested
+        // device.
+        let id_elsewhere = serde_json::json!({
+            "config": {"disks": [{"id": "vol-live", "path": "/other.img", "direct": true}]}
+        });
+        assert_eq!(
+            live_disk_state_from_info(&id_elsewhere, &params),
+            LiveDiskState::Uninspectable
+        );
+
+        // The path resolves to an entry under another id.
+        let path_elsewhere = serde_json::json!({
+            "config": {"disks": [{"id": "vol-other", "path": path, "direct": true}]}
+        });
+        assert_eq!(
+            live_disk_state_from_info(&path_elsewhere, &params),
+            LiveDiskState::Uninspectable
+        );
+
+        // Duplicate matches are ambiguous even when each entry is individually
+        // well-formed.
+        let duplicate = serde_json::json!({
+            "config": {"disks": [
+                {"id": "vol-live", "path": path, "direct": true},
+                {"id": "vol-live", "path": path, "direct": false},
+            ]}
+        });
+        assert_eq!(
+            live_disk_state_from_info(&duplicate, &params),
+            LiveDiskState::Uninspectable
+        );
+
+        // Id and path matching different entries must not be stitched into a
+        // synthetic "present" result.
+        let split = serde_json::json!({
+            "config": {"disks": [
+                {"id": "vol-live", "path": "/other.img", "direct": true},
+                {"id": "vol-other", "path": path, "direct": true},
+            ]}
+        });
+        assert_eq!(
+            live_disk_state_from_info(&split, &params),
+            LiveDiskState::Uninspectable
+        );
     }
 
     /// Build an adapter whose tracked VMM is a fake `vm.info` server carrying
@@ -7184,12 +7521,17 @@ mod tests {
             .await
             .expect_err("a direct-intent attach must not report success against a buffered device");
         match error {
-            ChvError::Precondition { code, reason } => {
-                assert_eq!(code, "ATTACH_DISK_BUFFERED_IO");
-                assert!(reason.contains("without direct I/O"), "{reason}");
-                assert!(reason.contains("detach"), "{reason}");
+            ChvError::AttachDiskBufferedIo {
+                attachment_id,
+                reason,
+            } => {
+                assert_eq!(attachment_id, "vol-buffered");
+                assert!(
+                    reason.contains("detach") && reason.contains("direct=true"),
+                    "{reason}"
+                );
             }
-            other => panic!("expected a typed precondition refusal, got {other:?}"),
+            other => panic!("expected a typed buffered-I/O refusal, got {other:?}"),
         }
 
         let requests = mock.requests();
@@ -7301,10 +7643,10 @@ mod tests {
                 .await
                 .expect_err("an unreadable live open mode must refuse");
             match error {
-                ChvError::Precondition { code, .. } => {
-                    assert_eq!(code, "ATTACH_DISK_LIVE_SPEC_UNRESOLVED");
+                ChvError::AttachDiskLiveSpecUnresolved { attachment_id, .. } => {
+                    assert_eq!(attachment_id, "vol-unknown");
                 }
-                other => panic!("expected a typed precondition refusal, got {other:?}"),
+                other => panic!("expected a typed unresolved-spec refusal, got {other:?}"),
             }
         }
 
@@ -7358,8 +7700,10 @@ mod tests {
             .await
             .expect_err("a buffered effect after a lost response must refuse");
         match error {
-            ChvError::Precondition { code, .. } => assert_eq!(code, "ATTACH_DISK_BUFFERED_IO"),
-            other => panic!("expected a typed precondition refusal, got {other:?}"),
+            ChvError::AttachDiskBufferedIo { attachment_id, .. } => {
+                assert_eq!(attachment_id, "vol-lost-buffered");
+            }
+            other => panic!("expected a typed buffered-I/O refusal, got {other:?}"),
         }
 
         let requests = mock.requests();
@@ -7443,6 +7787,185 @@ mod tests {
         teardown_watchdog_vm(&adapter, vm_id).await;
     }
 
+    /// The fake VMM parses the actual `vm.add-disk` body: the live device is
+    /// the path/id/direct the adapter sent, so a second attach is an
+    /// idempotent replay rather than a duplicate hot-plug.
+    #[tokio::test]
+    async fn successful_hot_add_is_applied_from_the_wire_body() {
+        use chv_hypervisor_api::AddDiskParams;
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_id = "vm-wire-body";
+        let path = "/mnt/chv-shared/vol-wire.img";
+        let (adapter, mock, _console_peer, vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, Vec::new(), 3).await;
+        std::fs::write(vm_config_file(&vm_dir), r#"{"cpus":1,"disks":[]}"#).unwrap();
+        let params = AddDiskParams {
+            path: PathBuf::from(path),
+            read_only: false,
+            id: Some("vol-wire".to_string()),
+            direct: true,
+        };
+
+        adapter
+            .add_disk(vm_id, &params, Some("op-wire"))
+            .await
+            .expect("the hot-add must succeed");
+        let replay = adapter
+            .add_disk(vm_id, &params, Some("op-wire-replay"))
+            .await
+            .expect("the second attach must converge");
+        assert_eq!(replay, "already-present");
+
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        assert!(requests[0].starts_with("GET /api/v1/vm.info"));
+        assert!(requests[1].starts_with("PUT /api/v1/vm.add-disk"));
+        assert!(
+            requests[2].starts_with("GET /api/v1/vm.info"),
+            "the replay must see the body-applied direct device: {requests:?}"
+        );
+
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    /// A dropped `vm.add-disk` connection after the VMM applied the request is
+    /// the real lost-response case: re-inspection converges to success.
+    #[tokio::test]
+    async fn dropped_add_disk_connection_converges_when_the_device_is_live() {
+        use chv_hypervisor_api::AddDiskParams;
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_id = "vm-dropped-direct";
+        let path = "/mnt/chv-shared/vol-dropped.img";
+        let (adapter, mock, _console_peer, vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, Vec::new(), 3).await;
+        std::fs::write(vm_config_file(&vm_dir), r#"{"cpus":1,"disks":[]}"#).unwrap();
+        mock.drop_next_add_disk_response();
+        let params = AddDiskParams {
+            path: PathBuf::from(path),
+            read_only: false,
+            id: Some("vol-dropped".to_string()),
+            direct: true,
+        };
+
+        adapter
+            .add_disk(vm_id, &params, Some("op-dropped"))
+            .await
+            .expect("a live device after a dropped response must converge");
+
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        assert!(requests[1].starts_with("PUT /api/v1/vm.add-disk"));
+        assert!(requests[2].starts_with("GET /api/v1/vm.info"));
+
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    /// A lost response whose re-inspection also fails must be an indeterminate
+    /// live state, never a proven-not-applied unwind.
+    #[tokio::test]
+    async fn lost_add_disk_response_with_failed_reinspection_is_unknown() {
+        use chv_hypervisor_api::AddDiskParams;
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_id = "vm-lost-unknown";
+        let path = "/mnt/chv-shared/vol-lost-unknown.img";
+        // Two connections: the initial vm.info and the add-disk. The
+        // follow-up vm.info is refused (listener gone).
+        let (adapter, mock, _console_peer, vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, Vec::new(), 2).await;
+        std::fs::write(vm_config_file(&vm_dir), r#"{"cpus":1,"disks":[]}"#).unwrap();
+        mock.set_add_disk_response(500, "");
+        let params = AddDiskParams {
+            path: PathBuf::from(path),
+            read_only: false,
+            id: Some("vol-lost-unknown".to_string()),
+            direct: true,
+        };
+
+        let error = adapter
+            .add_disk(vm_id, &params, Some("op-lost-unknown"))
+            .await
+            .expect_err("a failed re-inspection must refuse");
+        match error {
+            ChvError::AttachDiskLiveStateUnknown { attachment_id, .. } => {
+                assert_eq!(attachment_id, "vol-lost-unknown");
+            }
+            other => panic!("expected an indeterminate live state, got {other:?}"),
+        }
+
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert!(requests[1].starts_with("PUT /api/v1/vm.add-disk"));
+
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    /// A successful re-inspection that proves absence is the only safe unwind.
+    #[tokio::test]
+    async fn lost_add_disk_response_with_absent_reinspection_is_not_applied() {
+        use chv_hypervisor_api::AddDiskParams;
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_id = "vm-lost-absent";
+        let path = "/mnt/chv-shared/vol-lost-absent.img";
+        let (adapter, mock, _console_peer, vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, Vec::new(), 3).await;
+        std::fs::write(vm_config_file(&vm_dir), r#"{"cpus":1,"disks":[]}"#).unwrap();
+        mock.set_add_disk_response(500, "");
+        let params = AddDiskParams {
+            path: PathBuf::from(path),
+            read_only: false,
+            id: Some("vol-lost-absent".to_string()),
+            direct: true,
+        };
+
+        let error = adapter
+            .add_disk(vm_id, &params, Some("op-lost-absent"))
+            .await
+            .expect_err("the original add-disk failure must surface");
+        assert!(
+            matches!(error, ChvError::AttachDiskNotApplied { .. }),
+            "a proven-absent device is safe to unwind, got {error:?}"
+        );
+
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        assert!(requests[2].starts_with("GET /api/v1/vm.info"));
+
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
+    /// A successful live hot-add whose payload cannot be converged must report
+    /// a non-destructive failure (the device is live; the session stays).
+    #[tokio::test]
+    async fn successful_hot_add_with_unpersistable_payload_fails_non_destructively() {
+        use chv_hypervisor_api::AddDiskParams;
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_id = "vm-unpersistable";
+        let path = "/mnt/chv-shared/vol-unpersistable.img";
+        // No vm-config.json exists, so convergence must fail after the VMM
+        // accepted the device. Only the initial inspection and the add-disk
+        // are needed.
+        let (adapter, mock, _console_peer, _vm_dir) =
+            hotplug_test_adapter(dir.path(), vm_id, Vec::new(), 2).await;
+        let params = AddDiskParams {
+            path: PathBuf::from(path),
+            read_only: false,
+            id: Some("vol-unpersistable".to_string()),
+            direct: true,
+        };
+
+        let error = adapter
+            .add_disk(vm_id, &params, Some("op-unpersistable"))
+            .await
+            .expect_err("a payload that cannot be converged must fail");
+        assert!(matches!(error, ChvError::Internal { .. }), "{error:?}");
+
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 2, "{requests:?}");
+        assert!(requests[1].starts_with("PUT /api/v1/vm.add-disk"));
+
+        teardown_watchdog_vm(&adapter, vm_id).await;
+    }
+
     #[test]
     fn hot_added_disk_is_persisted_for_respawn() {
         use chv_hypervisor_api::AddDiskParams;
@@ -7460,7 +7983,7 @@ mod tests {
             id: Some("vol-hot".to_string()),
             direct: true,
         };
-        persist_hot_added_disk(&vm_dir, &params);
+        persist_hot_added_disk(&vm_dir, &params).unwrap();
         let persisted: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(vm_config_file(&vm_dir)).unwrap())
                 .unwrap();
@@ -7474,7 +7997,7 @@ mod tests {
         assert_eq!(added["image_type"], "Raw");
 
         // Re-appending the same disk is a no-op (idempotent replay).
-        persist_hot_added_disk(&vm_dir, &params);
+        persist_hot_added_disk(&vm_dir, &params).unwrap();
         let persisted: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(vm_config_file(&vm_dir)).unwrap())
                 .unwrap();
@@ -7491,7 +8014,72 @@ mod tests {
     }
 
     #[test]
-    fn hotplug_persistence_tolerates_missing_or_unparseable_config() {
+    fn hotplug_persistence_upserts_and_rejects_conflicting_identity() {
+        use chv_hypervisor_api::AddDiskParams;
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_dir = dir.path().join("vms/vm-upsert");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let config = vm_config_file(&vm_dir);
+        let path = "/mnt/chv-shared/vol-upsert.img";
+        std::fs::write(
+            &config,
+            serde_json::json!({
+                "cpus": 1,
+                "disks": [{
+                    "id": "vol-upsert",
+                    "path": path,
+                    "image_type": "Raw",
+                }],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let params = AddDiskParams {
+            path: PathBuf::from(path),
+            read_only: true,
+            id: Some("vol-upsert".to_string()),
+            direct: true,
+        };
+
+        // A stale buffered projection is converged in place, not duplicated.
+        persist_hot_added_disk(&vm_dir, &params).unwrap();
+        let persisted: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config).unwrap()).unwrap();
+        let disks = persisted["disks"].as_array().unwrap();
+        assert_eq!(disks.len(), 1, "{persisted}");
+        assert_eq!(disks[0]["direct"], true);
+        assert_eq!(disks[0]["readonly"], true);
+        assert_eq!(disks[0]["image_type"], "Raw");
+
+        // Same id at a different path is a conflicting identity.
+        let id_elsewhere = serde_json::json!({
+            "cpus": 1,
+            "disks": [{"id": "vol-upsert", "path": "/other.img", "image_type": "Raw"}],
+        });
+        std::fs::write(&config, id_elsewhere.to_string()).unwrap();
+        persist_hot_added_disk(&vm_dir, &params)
+            .expect_err("an id at a different path must not be overwritten");
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            id_elsewhere.to_string()
+        );
+
+        // The requested path under a different id is also a conflict.
+        let path_elsewhere = serde_json::json!({
+            "cpus": 1,
+            "disks": [{"id": "vol-other", "path": path, "image_type": "Raw"}],
+        });
+        std::fs::write(&config, path_elsewhere.to_string()).unwrap();
+        persist_hot_added_disk(&vm_dir, &params)
+            .expect_err("a path under a different id must not be overwritten");
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            path_elsewhere.to_string()
+        );
+    }
+
+    #[test]
+    fn hotplug_persistence_reports_missing_or_unparseable_config() {
         use chv_hypervisor_api::AddDiskParams;
         let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
         let vm_dir = dir.path().join("vms/vm-missing");
@@ -7502,13 +8090,17 @@ mod tests {
             id: Some("vol-hot".to_string()),
             direct: false,
         };
-        // Missing config: warn-and-skip, never panic.
-        persist_hot_added_disk(&vm_dir, &params);
+        // Missing config: a live hot-add cannot claim durable success when no
+        // respawn source exists, but the failure must not create one either.
+        let error = persist_hot_added_disk(&vm_dir, &params)
+            .expect_err("a missing vm config must fail the durable convergence");
+        assert!(matches!(error, ChvError::Internal { .. }), "{error:?}");
         assert!(!vm_config_file(&vm_dir).exists());
 
-        // Unparseable config is left untouched.
+        // Unparseable config is reported and left untouched.
         std::fs::write(vm_config_file(&vm_dir), "not-json").unwrap();
-        persist_hot_added_disk(&vm_dir, &params);
+        persist_hot_added_disk(&vm_dir, &params)
+            .expect_err("an unparseable vm config must fail the durable convergence");
         persist_hot_removed_device(&vm_dir, "vol-hot");
         assert_eq!(
             std::fs::read_to_string(vm_config_file(&vm_dir)).unwrap(),
@@ -10285,6 +10877,7 @@ mod tests {
         vm_boot: Arc<std::sync::Mutex<(u16, String)>>,
         vm_add_disk: Arc<std::sync::Mutex<(u16, String)>>,
         vm_add_disk_applies: Arc<std::sync::Mutex<Option<serde_json::Value>>>,
+        vm_add_disk_drop: Arc<std::sync::Mutex<bool>>,
         vm_info_state_after_boot: Arc<std::sync::Mutex<Option<String>>>,
         paused: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
     }
@@ -10304,6 +10897,7 @@ mod tests {
                 vm_boot: Arc::new(std::sync::Mutex::new((204, String::new()))),
                 vm_add_disk: Arc::new(std::sync::Mutex::new((204, String::new()))),
                 vm_add_disk_applies: Arc::new(std::sync::Mutex::new(None)),
+                vm_add_disk_drop: Arc::new(std::sync::Mutex::new(false)),
                 vm_info_state_after_boot: Arc::new(std::sync::Mutex::new(None)),
                 paused: Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new())),
             };
@@ -10314,6 +10908,7 @@ mod tests {
             let vm_boot = handle.vm_boot.clone();
             let vm_add_disk = handle.vm_add_disk.clone();
             let vm_add_disk_applies = handle.vm_add_disk_applies.clone();
+            let vm_add_disk_drop = handle.vm_add_disk_drop.clone();
             let vm_info_state_after_boot = handle.vm_info_state_after_boot.clone();
             let paused = handle.paused.clone();
             std::thread::spawn(move || {
@@ -10383,13 +10978,42 @@ mod tests {
                         let _ =
                             conn.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n");
                     } else if request_line.starts_with("PUT /api/v1/vm.add-disk") {
+                        // Parse the actual add-disk body: a successful effect
+                        // is recorded from what the adapter sent (path/id/
+                        // direct), not from a test-supplied stand-in. This
+                        // pins the wire contract the live VMM would apply.
+                        let body = request
+                            .split_once("\r\n\r\n")
+                            .map(|(_, body)| body)
+                            .unwrap_or("");
+                        let (status, response_body) = vm_add_disk.lock().unwrap().clone();
                         // Apply the device before answering so a configured
                         // non-2xx models a lost/failed response whose effect
                         // already reached the VMM.
                         if let Some(disk) = vm_add_disk_applies.lock().unwrap().take() {
                             vm_info_disks.lock().unwrap().push(disk);
+                        } else if (200..300).contains(&status) {
+                            if let Ok(parsed) =
+                                serde_json::from_str::<serde_json::Value>(body.trim())
+                            {
+                                let mut live = serde_json::Map::new();
+                                for key in ["id", "path", "direct"] {
+                                    if let Some(value) = parsed.get(key) {
+                                        live.insert(key.to_string(), value.clone());
+                                    }
+                                }
+                                vm_info_disks
+                                    .lock()
+                                    .unwrap()
+                                    .push(serde_json::Value::Object(live));
+                            }
                         }
-                        let (status, body) = vm_add_disk.lock().unwrap().clone();
+                        if *vm_add_disk_drop.lock().unwrap() {
+                            // Model a connection dropped after the effect
+                            // (guest already owns the disk, caller sees no
+                            // reply).
+                            continue;
+                        }
                         let reason = match status {
                             200 => "OK",
                             204 => "No Content",
@@ -10399,8 +11023,8 @@ mod tests {
                         let _ = conn.write_all(
                             format!(
                                 "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\n\r\n{}",
-                                body.len(),
-                                body
+                                response_body.len(),
+                                response_body
                             )
                             .as_bytes(),
                         );
@@ -10438,6 +11062,13 @@ mod tests {
         /// if the response is a failure (the lost-response window).
         fn apply_disk_on_next_add(&self, disk: serde_json::Value) {
             *self.vm_add_disk_applies.lock().unwrap() = Some(disk);
+        }
+
+        /// Drop the next add-disk connection after applying the effect: the
+        /// caller sees a transport failure even though the guest got the
+        /// disk.
+        fn drop_next_add_disk_response(&self) {
+            *self.vm_add_disk_drop.lock().unwrap() = true;
         }
 
         fn set_vm_boot_response(&self, status: u16, body: &str) {

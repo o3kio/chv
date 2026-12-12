@@ -444,6 +444,16 @@ impl CloudHypervisorCoreRuntime {
             ChvError::CloneCapacity { .. } | ChvError::ResourceExhausted { .. } => {
                 RuntimeFailure::ResourceExhausted
             }
+            // E09 (#936): retain the typed attach-disk identity through the
+            // Core runtime → executor JSON → Core ack → CP operation chain.
+            ChvError::AttachDiskBufferedIo { .. } => RuntimeFailure::AttachDiskBufferedIo,
+            ChvError::AttachDiskLiveSpecUnresolved { .. } => {
+                RuntimeFailure::AttachDiskLiveSpecUnresolved
+            }
+            ChvError::AttachDiskLiveStateUnknown { .. } => {
+                RuntimeFailure::AttachDiskLiveStateUnknown
+            }
+            ChvError::AttachDiskNotApplied { .. } => RuntimeFailure::AttachDiskNotApplied,
             ChvError::BackendUnavailable { .. } | ChvError::NetworkUnavailable { .. } => {
                 RuntimeFailure::RuntimeUnavailable
             }
@@ -897,20 +907,36 @@ impl CloudHypervisorCoreRuntime {
                     "attaching volume to a reachable VMM (hot-plug or next in-place boot)"
                 );
                 if let Err(error) = self.adapter.add_disk(vm_id, &params, Some(op_id)).await {
-                    // The guest never received the disk: detach and close so
-                    // the volume is not left attached/leased to a VM that does
-                    // not use it. A cleanup failure is escalated as a
-                    // `RuntimeUnavailable` terminal failure (the lease may
-                    // still be held); otherwise the original error is the
-                    // cause.
-                    let clean = self
-                        .unwind_dynamic_attach(vm_id, &attachment.storage_ref, &handle, op_id)
-                        .await;
-                    return Err(if clean {
-                        Self::map_err(error)
-                    } else {
-                        RuntimeFailure::RuntimeUnavailable
-                    });
+                    // Only a proven-not-applied add-disk may be unwound. Any
+                    // other failure — already-live buffered/unresolved, or an
+                    // indeterminate outcome after a lost response — means the
+                    // guest may already own the device; detaching/closing the
+                    // stord session would revoke the lease under a live disk.
+                    // Keep the session and report the typed failure.
+                    if matches!(error, ChvError::AttachDiskNotApplied { .. }) {
+                        // The guest never received the disk: detach and close
+                        // so the volume is not left attached/leased to a VM
+                        // that does not use it. A cleanup failure is escalated
+                        // as `RuntimeUnavailable` (the lease may still be
+                        // held); otherwise the original typed error is the
+                        // cause.
+                        let clean = self
+                            .unwind_dynamic_attach(vm_id, &attachment.storage_ref, &handle, op_id)
+                            .await;
+                        return Err(if clean {
+                            Self::map_err(error)
+                        } else {
+                            RuntimeFailure::RuntimeUnavailable
+                        });
+                    }
+                    error!(
+                        vm_id,
+                        volume_id = %attachment.storage_ref,
+                        operation_id = op_id,
+                        error = ?error,
+                        "add-disk did not prove the device absent; preserving the stord session because the guest may own the live disk"
+                    );
+                    return Err(Self::map_err(error));
                 }
             }
             Err(ChvError::NotFound { .. }) => {
@@ -932,14 +958,19 @@ impl CloudHypervisorCoreRuntime {
                 );
             }
             Err(error) => {
-                let clean = self
-                    .unwind_dynamic_attach(vm_id, &attachment.storage_ref, &handle, op_id)
-                    .await;
-                return Err(if clean {
-                    Self::map_err(error)
-                } else {
-                    RuntimeFailure::RuntimeUnavailable
-                });
+                // Liveness could not be established (and it was not an
+                // authoritative `NotFound`). A prior attempt may have
+                // hot-plugged the disk, so only a proven-not-live outcome may
+                // unwind; preserve the stord session and fail with the typed
+                // probe error.
+                error!(
+                    vm_id,
+                    volume_id = %attachment.storage_ref,
+                    operation_id = op_id,
+                    error = %error,
+                    "liveness probe failed with an indeterminate result; preserving the stord session"
+                );
+                return Err(Self::map_err(error));
             }
         }
         // Track the new handle on an existing in-memory entry only. Creating

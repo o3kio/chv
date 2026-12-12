@@ -69,6 +69,42 @@ pub enum ChvError {
     #[error("{code}: {reason}")]
     Precondition { code: String, reason: String },
 
+    /// E09 (#936): a direct-intent attach found the disk already present in
+    /// the live VMM but opened buffered. Never a success: migration/precopy
+    /// would read page-cache-backed data. The caller must detach and
+    /// re-attach; this error must never trigger stord detach/close because the
+    /// live device already owns the session.
+    #[error("disk {attachment_id} is already attached without direct I/O: {reason}")]
+    AttachDiskBufferedIo {
+        attachment_id: String,
+        reason: String,
+    },
+
+    /// E09 (#936): the live disk matched the attach request but its
+    /// `config.direct` could not be determined (missing/non-boolean, or an
+    /// ambiguous id/path identity). Fail closed; never unwind the live
+    /// session.
+    #[error("disk {attachment_id} live open mode is unresolved: {reason}")]
+    AttachDiskLiveSpecUnresolved {
+        attachment_id: String,
+        reason: String,
+    },
+
+    /// E09 (#936): an add-disk may have reached the VMM but the follow-up
+    /// inspection could not establish the resulting live state. The session
+    /// must be preserved because the guest may already own the device.
+    #[error("disk {attachment_id} live state is unknown: {reason}")]
+    AttachDiskLiveStateUnknown {
+        attachment_id: String,
+        reason: String,
+    },
+
+    /// E09 (#936): the add-disk was proven not to have reached the live VMM
+    /// (re-inspection established absence). Only this outcome is safe to
+    /// unwind by detaching/closing the stord session.
+    #[error("disk attach was not applied: {reason}")]
+    AttachDiskNotApplied { reason: String },
+
     #[error("stale generation: {resource} {id} — expected >= {expected}, got {got}")]
     StaleGeneration {
         resource: String,
@@ -208,6 +244,10 @@ impl ErrorCode {
     pub const TOPOLOGY_MISMATCH: &str = "TOPOLOGY_MISMATCH";
     pub const CONFLICT: &str = "CONFLICT";
     pub const FAILED_PRECONDITION: &str = "FAILED_PRECONDITION";
+    pub const ATTACH_DISK_BUFFERED_IO: &str = "ATTACH_DISK_BUFFERED_IO";
+    pub const ATTACH_DISK_LIVE_SPEC_UNRESOLVED: &str = "ATTACH_DISK_LIVE_SPEC_UNRESOLVED";
+    pub const ATTACH_DISK_LIVE_STATE_UNKNOWN: &str = "ATTACH_DISK_LIVE_STATE_UNKNOWN";
+    pub const ATTACH_DISK_NOT_APPLIED: &str = "ATTACH_DISK_NOT_APPLIED";
     pub const STALE_GENERATION: &str = "STALE_GENERATION";
     pub const SNAPSHOT_IN_USE: &str = "SNAPSHOT_IN_USE";
     pub const SNAPSHOT_UNSUPPORTED_BACKEND: &str = "SNAPSHOT_UNSUPPORTED_BACKEND";
@@ -243,6 +283,14 @@ impl ChvError {
             ChvError::TopologyMismatch { .. } => ErrorCode::TOPOLOGY_MISMATCH,
             ChvError::Conflict { .. } => ErrorCode::CONFLICT,
             ChvError::Precondition { .. } => ErrorCode::FAILED_PRECONDITION,
+            ChvError::AttachDiskBufferedIo { .. } => ErrorCode::ATTACH_DISK_BUFFERED_IO,
+            ChvError::AttachDiskLiveSpecUnresolved { .. } => {
+                ErrorCode::ATTACH_DISK_LIVE_SPEC_UNRESOLVED
+            }
+            ChvError::AttachDiskLiveStateUnknown { .. } => {
+                ErrorCode::ATTACH_DISK_LIVE_STATE_UNKNOWN
+            }
+            ChvError::AttachDiskNotApplied { .. } => ErrorCode::ATTACH_DISK_NOT_APPLIED,
             ChvError::StaleGeneration { .. } => ErrorCode::STALE_GENERATION,
             ChvError::StaleGenerationRefused { .. } => ErrorCode::STALE_GENERATION,
             ChvError::SnapshotInUse { .. } => ErrorCode::SNAPSHOT_IN_USE,
@@ -311,6 +359,31 @@ impl From<ChvError> for tonic::Status {
             ChvError::Precondition { code, reason } => {
                 tonic::Status::failed_precondition(format!("{code}: {reason}"))
             }
+            ChvError::AttachDiskBufferedIo {
+                attachment_id,
+                reason,
+            } => tonic::Status::failed_precondition(format!(
+                "{}: disk {attachment_id} is already attached without direct I/O: {reason}",
+                ErrorCode::ATTACH_DISK_BUFFERED_IO
+            )),
+            ChvError::AttachDiskLiveSpecUnresolved {
+                attachment_id,
+                reason,
+            } => tonic::Status::failed_precondition(format!(
+                "{}: disk {attachment_id} live open mode is unresolved: {reason}",
+                ErrorCode::ATTACH_DISK_LIVE_SPEC_UNRESOLVED
+            )),
+            ChvError::AttachDiskLiveStateUnknown {
+                attachment_id,
+                reason,
+            } => tonic::Status::failed_precondition(format!(
+                "{}: disk {attachment_id} live state is unknown: {reason}",
+                ErrorCode::ATTACH_DISK_LIVE_STATE_UNKNOWN
+            )),
+            ChvError::AttachDiskNotApplied { reason } => tonic::Status::internal(format!(
+                "{}: disk attach was not applied: {reason}",
+                ErrorCode::ATTACH_DISK_NOT_APPLIED
+            )),
             ChvError::StaleGeneration {
                 resource,
                 id,
@@ -548,6 +621,57 @@ mod tests {
         assert_eq!(
             tonic::Status::from(err).code(),
             tonic::Code::InvalidArgument
+        );
+    }
+
+    /// E09 (#936): each attach-disk refusal keeps its distinct typed code and
+    /// gRPC `FAILED_PRECONDITION` so the refusal identity survives the
+    /// Core/agent surfaces instead of collapsing to `INTERNAL`.
+    #[test]
+    fn attach_disk_refusals_preserve_their_codes_and_map_to_failed_precondition() {
+        let buffered = ChvError::AttachDiskBufferedIo {
+            attachment_id: "vol-1".to_string(),
+            reason: "the live device is buffered".to_string(),
+        };
+        assert_eq!(buffered.error_code(), ErrorCode::ATTACH_DISK_BUFFERED_IO);
+        assert_eq!(
+            tonic::Status::from(buffered).code(),
+            tonic::Code::FailedPrecondition
+        );
+
+        let unresolved = ChvError::AttachDiskLiveSpecUnresolved {
+            attachment_id: "vol-1".to_string(),
+            reason: "config.direct is not a boolean".to_string(),
+        };
+        assert_eq!(
+            unresolved.error_code(),
+            ErrorCode::ATTACH_DISK_LIVE_SPEC_UNRESOLVED
+        );
+        assert_eq!(
+            tonic::Status::from(unresolved).code(),
+            tonic::Code::FailedPrecondition
+        );
+
+        let unknown = ChvError::AttachDiskLiveStateUnknown {
+            attachment_id: "vol-1".to_string(),
+            reason: "re-inspection failed".to_string(),
+        };
+        assert_eq!(
+            unknown.error_code(),
+            ErrorCode::ATTACH_DISK_LIVE_STATE_UNKNOWN
+        );
+        assert_eq!(
+            tonic::Status::from(unknown).code(),
+            tonic::Code::FailedPrecondition
+        );
+
+        let not_applied = ChvError::AttachDiskNotApplied {
+            reason: "re-inspection proved absence".to_string(),
+        };
+        assert_eq!(not_applied.error_code(), ErrorCode::ATTACH_DISK_NOT_APPLIED);
+        assert_eq!(
+            tonic::Status::from(not_applied).code(),
+            tonic::Code::Internal
         );
     }
 

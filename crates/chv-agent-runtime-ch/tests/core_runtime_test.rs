@@ -16,6 +16,7 @@ use cellhv_core_types::{
 use chv_agent_runtime_ch::core_runtime::CloudHypervisorCoreRuntime;
 use chv_agent_runtime_ch::mock::{MockCloudHypervisorAdapter, MockHostResourceController};
 use chv_agent_runtime_ch::CloudHypervisorAdapter;
+use chv_errors::ChvError;
 use chv_hypervisor_api::resources::{
     vm_api_socket, vm_config_file, vm_pid_file, ObservedAttachmentSource, ObservedVmAttachments,
     VmNicAttachmentRef,
@@ -2562,11 +2563,11 @@ async fn migratable_attach_carries_direct_to_the_adapter() {
     );
 }
 
-/// m4: a failed `add_disk` must not leave the stord session attached/leased
-/// to a VM that never received the disk. The attach unwinds (detach + close)
-/// and reports the original failure.
+/// m4/#936: only an add-disk proven not to have reached the VMM may unwind
+/// the stord session. Here the adapter reports `AttachDiskNotApplied`, so the
+/// attach detaches + closes and surfaces the typed failure.
 #[tokio::test]
-async fn add_disk_failure_unwinds_the_attach_session() {
+async fn add_disk_not_applied_unwinds_the_attach_session() {
     let h = harness(None);
     let vm_id = "vm-add-disk-fail";
     h.runtime
@@ -2581,7 +2582,10 @@ async fn add_disk_failure_unwinds_the_attach_session() {
         .await
         .expect("create must succeed");
 
-    h.adapter.fail_next_add_disk();
+    h.adapter
+        .fail_next_add_disk_with(ChvError::AttachDiskNotApplied {
+            reason: "vm.add-disk was proven absent on re-inspection".to_string(),
+        });
     let attachment = StorageAttachmentRef {
         attachment_id: "vol-addfail".to_string(),
         storage_ref: "vol-addfail".to_string(),
@@ -2609,8 +2613,8 @@ async fn add_disk_failure_unwinds_the_attach_session() {
         ))
         .await;
     assert!(
-        matches!(result, Err(RuntimeFailure::Internal)),
-        "a failed add_disk is an Internal effect failure, got {result:?}"
+        matches!(result, Err(RuntimeFailure::AttachDiskNotApplied)),
+        "a proven-not-applied add_disk keeps its typed code, got {result:?}"
     );
     assert!(
         h.adapter.added_disks.lock().unwrap().is_empty(),
@@ -2628,6 +2632,135 @@ async fn add_disk_failure_unwinds_the_attach_session() {
             ]
         ),
         "the failed attach must detach and close the session: {log:?}"
+    );
+}
+
+/// #936 blocker: an already-live buffered device is never unwound. Detaching
+/// or closing the stord session would revoke the lease under the live disk the
+/// guest is actively using.
+#[tokio::test]
+async fn already_live_add_disk_failure_does_not_unwind_the_session() {
+    let h = harness(None);
+    let vm_id = "vm-add-disk-live";
+    h.runtime
+        .execute(entry(
+            OperationKind::CreateVm,
+            vm_id,
+            "op-create-addlive",
+            envelope(MutationCommand::CreateVm {
+                definition: definition(vm_id, 0, 0),
+            }),
+        ))
+        .await
+        .expect("create must succeed");
+
+    h.adapter
+        .fail_next_add_disk_with(ChvError::AttachDiskBufferedIo {
+            attachment_id: "vol-addlive".to_string(),
+            reason: "live device is buffered".to_string(),
+        });
+    let attachment = StorageAttachmentRef {
+        attachment_id: "vol-addlive".to_string(),
+        storage_ref: "vol-addlive".to_string(),
+        read_only: false,
+        size_bytes: None,
+        seed_from: None,
+        backend_class: None,
+        nfs_mount_path: None,
+        nfs_fsid: None,
+        image_type: None,
+        migratable: None,
+        direct: Some(true),
+        locator: None,
+    };
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::AttachVolume,
+            vm_id,
+            "op-addlive",
+            envelope(MutationCommand::AttachVolume {
+                vm_id: VmId::new(vm_id).unwrap(),
+                attachment,
+            }),
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::AttachDiskBufferedIo)),
+        "the buffered refusal must keep its typed code, got {result:?}"
+    );
+    let log = calls(&h.controller);
+    assert!(
+        !log.iter().any(|call| call.starts_with("detach:")),
+        "an already-live disk must never be detached: {log:?}"
+    );
+    assert!(
+        !log.iter().any(|call| call.starts_with("close:")),
+        "an already-live disk must never have its session closed: {log:?}"
+    );
+}
+
+/// #936 blocker: an indeterminate add-disk outcome (the VMM may own the
+/// device) is also never unwound, and its typed code survives to the executor.
+#[tokio::test]
+async fn unknown_live_add_disk_failure_does_not_unwind_the_session() {
+    let h = harness(None);
+    let vm_id = "vm-add-disk-unknown";
+    h.runtime
+        .execute(entry(
+            OperationKind::CreateVm,
+            vm_id,
+            "op-create-addunknown",
+            envelope(MutationCommand::CreateVm {
+                definition: definition(vm_id, 0, 0),
+            }),
+        ))
+        .await
+        .expect("create must succeed");
+
+    h.adapter
+        .fail_next_add_disk_with(ChvError::AttachDiskLiveStateUnknown {
+            attachment_id: "vol-addunknown".to_string(),
+            reason: "re-inspection failed after a lost response".to_string(),
+        });
+    let attachment = StorageAttachmentRef {
+        attachment_id: "vol-addunknown".to_string(),
+        storage_ref: "vol-addunknown".to_string(),
+        read_only: false,
+        size_bytes: None,
+        seed_from: None,
+        backend_class: None,
+        nfs_mount_path: None,
+        nfs_fsid: None,
+        image_type: None,
+        migratable: None,
+        direct: Some(true),
+        locator: None,
+    };
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::AttachVolume,
+            vm_id,
+            "op-addunknown",
+            envelope(MutationCommand::AttachVolume {
+                vm_id: VmId::new(vm_id).unwrap(),
+                attachment,
+            }),
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::AttachDiskLiveStateUnknown)),
+        "the indeterminate live state must keep its typed code, got {result:?}"
+    );
+    let log = calls(&h.controller);
+    assert!(
+        !log.iter().any(|call| call.starts_with("detach:")),
+        "an indeterminate live state must never be detached: {log:?}"
+    );
+    assert!(
+        !log.iter().any(|call| call.starts_with("close:")),
+        "an indeterminate live state must never have its session closed: {log:?}"
     );
 }
 
@@ -2712,11 +2845,12 @@ async fn detach_close_failure_escalates_after_device_removal() {
     );
 }
 
-/// m4: when liveness cannot be determined (a probe error that is not
+/// m4/#936: when liveness cannot be determined (a probe error that is not
 /// `NotFound`), the attach must fail closed rather than guess "stopped" and
-/// silently defer the disk. The stord session is unwound so no lease leaks.
+/// silently defer the disk. A prior attempt may have hot-plugged the disk, so
+/// the stord session is preserved (never a guess-driven unwind).
 #[tokio::test]
-async fn indeterminate_vm_probe_fails_closed_and_unwinds_the_attach() {
+async fn indeterminate_vm_probe_fails_closed_without_unwinding_the_attach() {
     let h = harness(None);
     let vm_id = "vm-probe-unknown";
     h.runtime
@@ -2770,14 +2904,17 @@ async fn indeterminate_vm_probe_fails_closed_and_unwinds_the_attach() {
     assert!(
         is_subsequence(
             &log,
-            &[
-                "open:vol-probe-unknown",
-                "attach:vol-probe-unknown",
-                "detach:vol-probe-unknown",
-                "close:vol-probe-unknown"
-            ]
+            &["open:vol-probe-unknown", "attach:vol-probe-unknown"]
         ),
-        "the failed attach must unwind the session: {log:?}"
+        "the session must be opened/attached before the indeterminate probe: {log:?}"
+    );
+    assert!(
+        !log.iter().any(|call| call.starts_with("detach:")),
+        "an indeterminate probe must not detach the live session: {log:?}"
+    );
+    assert!(
+        !log.iter().any(|call| call.starts_with("close:")),
+        "an indeterminate probe must not close the live session: {log:?}"
     );
 }
 
