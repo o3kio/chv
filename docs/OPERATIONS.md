@@ -351,9 +351,11 @@ For detailed step-by-step procedures covering VM snapshot restore, volume snapsh
 > five-node nested-KVM lane, but there is no bare-metal 3-/5-node
 > qualification, no control-plane HA, and no live migration. The qualified
 > topology is the single-host all-in-one install.
-> `scripts/install.sh --role=node|control-plane` is still refused because the
-> installer only generates the single-host certificate set; a multi-host
-> deployment is configured by hand from the runbook below.
+> `scripts/install.sh --role=control-plane` / `--role=node` generates the
+> multi-host three-CA shape and writes the corresponding TOMLs (covered by
+> unit/contract tests and the package build, not by a bare-metal qualification
+> lane). The runbook below remains authoritative for the trust model and for
+> hand-configured deployments.
 
 ### Add a hypervisor-only node
 

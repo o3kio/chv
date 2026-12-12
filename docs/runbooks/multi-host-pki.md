@@ -89,7 +89,11 @@ the node.
 | node-client / node-server | no (serial only in the DB) | cache + `{runtime_dir}/identity/` generations | issued at enrollment; rotation commits a new generation |
 | `bootstrap-<node-id>.crt` / `.key` | no | one node only, until enrolled | enrollment bootstrap credential (§3) |
 
-Permissions: directory `0750`, private keys `0600`, certificates `0644`.
+Permissions in the PKI directory: directory `0750`, private keys `0600`,
+certificates `0644`. The **node-side** bootstrap key is installed
+`0640 root:chv`, not `0600`: the agent runs as `chv` and `/etc/chv` is
+root-owned, so the agent must be able to read it. `scripts/install.sh
+--role=node` applies that mode; a hand-copied pair must match it.
 
 ### Enrollment bootstrap credential
 
@@ -107,11 +111,22 @@ scripts/gen-node-bootstrap-cert.sh /etc/chv/pki chv-a /root/chv-bootstrap
 # /etc/chv/pki/bootstrap-chv-a.{crt,key} (crt 0644, key 0640 root:chv)
 ```
 
+`scripts/mint-node-bootstrap.sh` is the reproducible wrapper: it calls the
+generator, mints the matching one-time token, writes it `0600`, and prints the
+exact `bootstrap_tokens` insert for this control plane:
+
+```bash
+scripts/mint-node-bootstrap.sh /etc/chv/pki chv-a /root/chv-a-bootstrap
+```
+
 For a **fresh** node this pair is what makes token-only enrollment work as
 shipped. The control plane returns the long-lived node-client/node-server
 identities in the enrollment response and the agent prefers them; delete the
-bootstrap pair once `enroll-node` has succeeded. A node that already has a
-valid enrolled identity does not need one.
+bootstrap pair once enrollment completes (the agent logs the enrolled identity
+and the control plane reports `TenantReady`). There is no operator
+`enroll-node` command: enrollment is agent-driven when `chv-agent` starts with
+the bootstrap pair and token in place. A node that already has a valid enrolled
+identity does not need a bootstrap pair.
 
 
 ## 3. Control plane configuration
@@ -147,9 +162,21 @@ Startup refuses, with an error naming the field and ADR-029, when:
 | `[agent_transport.tls]` missing or partial | `[agent_transport.tls] requires …` |
 | `agent_transport.mode = "unix"` | `agent_transport.mode = unix` |
 
-The installer (`scripts/install.sh`) generates a **single-host** certificate set
-(`DNS:localhost`, one CA for everything). It cannot be reused for multi-host;
-the startup gate above rejects it by design.
+The all-in-one installer (`scripts/install.sh` with the default role) generates
+a **single-host** certificate set (`DNS:localhost`, one CA for everything). It
+cannot be reused for multi-host; the startup gate above rejects it by design.
+The multi-host role install generates this section automatically:
+
+```bash
+sudo ./scripts/install.sh --role=control-plane \
+  --control-plane-address 192.168.122.12 \
+  --control-plane-dns chv-cp.lab
+```
+
+It writes `${CHV_CONFIG_DIR}/pki` with `scripts/gen-multi-host-pki.sh`, writes
+`controlplane.toml` with the keys above, applies migrations, seeds the admin
+user, and prints the per-node enrollment commands. Rerunning it reuses an
+existing complete PKI instead of rotating the node CA.
 
 ## 4. Agent configuration
 
@@ -175,6 +202,11 @@ port = 9443
 client_ca_path = "/etc/chv/pki/cp-client-ca.crt"
 allowed_client_identity = "chv-controlplane-client"
 ```
+
+`scripts/install.sh --role=node` writes this file from the operator-supplied
+`--control-plane-url`, `--node-id`, `--advertise-addr`, bootstrap pair, and the
+two public CP CA certificates. It never mints a certificate on the node: the
+node CA private key must stay on the control-plane host.
 
 The agent refuses to start when:
 
@@ -286,18 +318,24 @@ bounded to the time between receiving the response and writing the marker.
 
 ## 5. Enrollment sequence
 
-1. Start the control plane with §3 and an empty database.
+1. Start the control plane with §3 and an empty database (`--role=control-plane`
+   does this and leaves the API healthy).
 2. Mint a one-time bootstrap token and place it on the node as
    `/etc/chv/bootstrap.token` (owner `root:chv`, mode `0640`). The token is
    stored as a SHA-256 hash in `bootstrap_tokens`; see
    [`docs/DEPLOYMENT.md`](../../DEPLOYMENT.md) §10 for the exact insert.
+   `scripts/mint-node-bootstrap.sh` mints the credential from step 3 and prints
+   that insert; it is the supported path.
 3. Mint that node's enrollment bootstrap credential (§2) and place the pair on
    the node. This is the client certificate the first connection presents; the
-   token is what authorises it.
-4. Start the agent with §4. It dials `control_plane_addr` (override the
-   default `https://127.0.0.1:8443` for a remote CP), verifies the CP server
-   certificate against `control_plane_ca_cert_path`, enrolls, and receives the
-   node-client and node-server identities. Delete the bootstrap pair afterwards.
+   token is what authorises it. `scripts/install.sh --role=node` installs the
+   pair with `crt 0644` and `key 0640 root:chv`.
+4. Start the agent with §4 (`--role=node` also starts it). It dials
+   `control_plane_addr` (override the default `https://127.0.0.1:8443` for a
+   remote CP), verifies the CP server certificate against
+   `control_plane_ca_cert_path`, enrolls, and receives the node-client and
+   node-server identities. Delete the bootstrap pair after the node reports
+   `TenantReady`.
 5. The control plane first binds the inventory's asserted `node_id` to the mTLS
    peer identity. A bootstrap credential whose CN/DNS SAN is a different node id
    is refused with `PermissionDenied` **before** the token is consumed, so the

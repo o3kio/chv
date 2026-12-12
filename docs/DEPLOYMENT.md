@@ -15,14 +15,15 @@ This guide deploys CHV on a single Linux host. The host runs the **control plane
 ## Table of Contents
 
 1. [Quick Start (One-Liner Install)](#quick-start-one-liner-install)
-2. [Quick Install (single command, from GitHub releases)](#quick-install-single-command-from-github-releases)
-3. [What Gets Installed](#what-gets-installed)
-4. [Build & Package a Release](#build--package-a-release)
-5. [Manual Deployment (Step-by-Step)](#manual-deployment-step-by-step)
-6. [Multi-Node WebSocket Console Routing](#multi-node-websocket-console-routing)
-7. [Serving the Web UI in package mode](#serving-the-web-ui-in-package-mode)
-8. [Hosting the Installer (`get.cellhv.com`)](#hosting-the-installer-getcellhvcom)
-9. [Operations & Troubleshooting](#operations--troubleshooting)
+2. [Multi-Host Role Install (cluster-1.0 E01)](#multi-host-role-install-cluster-10-e01)
+3. [Quick Install (single command, from GitHub releases)](#quick-install-single-command-from-github-releases)
+4. [What Gets Installed](#what-gets-installed)
+5. [Build & Package a Release](#build--package-a-release)
+6. [Manual Deployment (Step-by-Step)](#manual-deployment-step-by-step)
+7. [Multi-Node WebSocket Console Routing](#multi-node-websocket-console-routing)
+8. [Serving the Web UI in package mode](#serving-the-web-ui-in-package-mode)
+9. [Hosting the Installer (`get.cellhv.com`)](#hosting-the-installer-getcellhvcom)
+10. [Operations & Troubleshooting](#operations--troubleshooting)
 
 ---
 
@@ -56,8 +57,11 @@ WebUI. The installer requires `bash` (`set -o pipefail`); do not replace
 
 **Disclosures:** x86_64/amd64 only. The installer pins Cloud Hypervisor and
 `ch-remote` to v53.0; `INSTALL_CHV_ALLOW_VMM_MISMATCH=1` keeps host binaries
-that differ, producing an **OFF-PIN and UNQUALIFIED** install. Single host
-only: no multi-host, HA, backup/restore, or live migration.
+that differ, producing an **OFF-PIN and UNQUALIFIED** install. This quick
+start is single host only: no multi-host, HA, backup/restore, or live
+migration. The separate `--role=control-plane` / `--role=node` path below
+writes the multi-host mTLS shape; it is unit/contract-tested but not part of
+this all-in-one qualified lane.
 
 ### Network defaults
 
@@ -97,6 +101,95 @@ Local tarballs verify only `INSTALL_CHV_TARBALL_SHA256`; local directories
 have no authenticity check. See
 [install/installer-reference.md](install/installer-reference.md) and
 [Verify Release Artifacts](release/verify-release-artifacts.md).
+
+---
+
+## Multi-Host Role Install (cluster-1.0 E01)
+
+The primary path for a control plane that dispatches to remote node agents over
+mTLS. It is separate from the all-in-one quick start above, which stays
+unchanged. The credential model, trust directions, enrollment sequence, and
+failure modes are in [`runbooks/multi-host-pki.md`](runbooks/multi-host-pki.md);
+this section is the host-level install order.
+
+Topology used by the first test environment: **control plane on one host,
+agents on the others**. The control-plane host does not have to be a member of
+the agent set; the example below uses `192.168.122.12` as the CP and
+`192.168.122.11`/`.13` as nodes.
+
+### 1. Control plane
+
+Run from a repository checkout or a tarball directory that has
+`scripts/gen-multi-host-pki.sh` available (the release tarball does not ship
+`scripts/`; use the checkout or copy the PKI helper beside `install.sh`).
+
+```bash
+sudo ./scripts/install.sh --role=control-plane \
+  --control-plane-address 192.168.122.12 \
+  --control-plane-dns chv-cp.lab
+```
+
+This installs only `chv-controlplane`, the Web UI, and migrations; generates
+the three-CA PKI in `/etc/chv/pki`; writes `controlplane.toml` with
+`deployment.topology = "multi-host"`, the `[tls]` node CA, and
+`[agent_transport] mode = "tcp"` plus `[agent_transport.tls]`; applies the
+database migrations; seeds the `admin` user exactly as the all-in-one path does;
+and leaves the control plane healthy. It also writes the shared
+`/etc/chv/jwt.secret` (`root:chv 0640`) that every node needs. It does not
+install Cloud Hypervisor, base images, or a default network.
+
+### 2. Mint one bootstrap credential and token per node
+
+On the control-plane host:
+
+```bash
+sudo scripts/mint-node-bootstrap.sh /etc/chv/pki 192-168-122-11 /root/node1-bootstrap
+```
+
+The wrapper calls `gen-node-bootstrap-cert.sh` (the node CA key never leaves
+this host), writes `bootstrap.token` `0600`, and prints the exact
+`bootstrap_tokens` insert. Insert it with the control plane stopped, as in
+[§10](#10-bootstrap-token); a live SQLite write can leave a WAL sidecar the
+service cannot open. The token is single-use.
+
+### 3. Node
+
+Copy to the node: `cp-server-ca.crt`, `cp-client-ca.crt`,
+`bootstrap-<node-id>.crt`, `bootstrap-<node-id>.key`, `bootstrap.token`, and
+`jwt.secret`. Then:
+
+```bash
+sudo ./scripts/install.sh --role=node \
+  --control-plane-url https://192.168.122.12:8443 \
+  --node-id 192-168-122-11 \
+  --advertise-addr 192.168.122.11 \
+  --bootstrap-token-file /root/node1-bootstrap/bootstrap.token \
+  --bootstrap-cert /root/node1-bootstrap/bootstrap-192-168-122-11.crt \
+  --bootstrap-key  /root/node1-bootstrap/bootstrap-192-168-122-11.key \
+  --control-plane-ca-cert /root/node1-bootstrap/cp-server-ca.crt \
+  --client-ca-cert /root/node1-bootstrap/cp-client-ca.crt \
+  --jwt-secret-file /root/node1-bootstrap/jwt.secret
+```
+
+This installs the `chv-node` payload only (`chv-agent`, `chv-stord`, `chv-nwd`,
+Cloud Hypervisor, and firmware), writes the multi-host `agent.toml` with
+`[agent.grpc]`, installs the bootstrap pair `crt 0644` / `key 0640 root:chv`,
+and starts the node units. Enrollment is agent-driven; there is no
+`enroll-node` command. Verify from the control plane:
+
+```bash
+chvctl node list    # status must be TenantReady before placement
+```
+
+The role path refuses an unknown role, missing role inputs, a node without a
+bootstrap credential/token, and mixing a role with all-in-one-only flags. It
+does **not** mint certificates on the node and does not rotate an existing
+complete PKI on rerun.
+
+> **Evidence boundary.** This is the supported install shape and is covered by
+> unit/contract tests plus the package build. A package-installed 3-node lane is
+> still required before claiming multi-host qualification; see
+> [`plans/epics/cluster-1.0/E01-multi-host-transport.md`](plans/epics/cluster-1.0/E01-multi-host-transport.md).
 
 ---
 
@@ -653,6 +746,11 @@ Service startup order:
 - `chv-agent` — starts after all three above are up; enrolls with the control plane
 
 ### 10. Bootstrap Token
+
+`--role=node` consumes `/etc/chv/bootstrap.token`; `--role=control-plane`
+prints the supported mint/insert commands. For a manual multi-host install,
+`scripts/mint-node-bootstrap.sh` wraps both halves (credential + token + insert)
+and is preferred over the hand-written sequence below.
 
 ```bash
 BOOTSTRAP_TOKEN=$(openssl rand -hex 32)
