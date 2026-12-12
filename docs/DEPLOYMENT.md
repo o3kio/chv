@@ -119,12 +119,17 @@ the agent set; the example below uses `192.168.122.12` as the CP and
 
 ### 1. Control plane
 
-Run from a repository checkout or a tarball directory that has
-`scripts/gen-multi-host-pki.sh` available (the release tarball does not ship
-`scripts/`; use the checkout or copy the PKI helper beside `install.sh`).
+The role tooling ships in `v0.4.0-rc.19+` release tarballs under `scripts/`.
+Run from a repository checkout or the extracted tarball (the installer path
+differs by layout; the role flags do not):
 
 ```bash
-sudo ./scripts/install.sh --role=control-plane \
+# repository checkout
+INSTALL=./scripts/install.sh
+# extracted v0.4.0-rc.19+ tarball
+INSTALL=./install.sh
+
+sudo "$INSTALL" --role=control-plane \
   --control-plane-address 192.168.122.12 \
   --control-plane-dns chv-cp.lab
 ```
@@ -159,7 +164,12 @@ Copy to the node: `cp-server-ca.crt`, `cp-client-ca.crt`,
 `jwt.secret`. Then:
 
 ```bash
-sudo ./scripts/install.sh --role=node \
+# repository checkout
+INSTALL=./scripts/install.sh
+# extracted v0.4.0-rc.19+ tarball
+INSTALL=./install.sh
+
+sudo "$INSTALL" --role=node \
   --control-plane-url https://192.168.122.12:8443 \
   --node-id 192-168-122-11 \
   --advertise-addr 192.168.122.11 \
@@ -186,9 +196,11 @@ bootstrap credential/token, and mixing a role with all-in-one-only flags. It
 does **not** mint certificates on the node and does not rotate an existing
 complete PKI on rerun.
 
-> **Evidence boundary.** This is the supported install shape and is covered by
-> unit/contract tests plus the package build. A package-installed 3-node lane is
-> still required before claiming multi-host qualification; see
+> **Evidence boundary.** The role path is covered by unit/contract tests plus
+> the package and tarball assembly checks. `v0.4.0-rc.19+` tarballs ship the
+> three helper scripts under `scripts/`, so no repository checkout is required.
+> A package-installed 3-node lane is still required before claiming multi-host
+> qualification; see
 > [`plans/epics/cluster-1.0/E01-multi-host-transport.md`](plans/epics/cluster-1.0/E01-multi-host-transport.md).
 
 ---

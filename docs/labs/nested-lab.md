@@ -383,8 +383,9 @@ Multi-host enrollment was **not** part of this lab run: at the time,
 the single-host all-in-one shape (one CA, loopback control-plane address),
 which a multi-host control plane rejects. The installer now supports
 `--role=control-plane` / `--role=node` (see
-[`docs/DEPLOYMENT.md`](../DEPLOYMENT.md)); this lab procedure still configures
-the nodes by hand. The transport and enrollment path is documented in
+[`docs/DEPLOYMENT.md`](../DEPLOYMENT.md)), and `v0.4.0-rc.19+` release tarballs
+ship the three helpers under `scripts/`; this lab run predates that and still
+configures the nodes by hand. The transport and enrollment path is documented in
 [`docs/runbooks/multi-host-pki.md`](../runbooks/multi-host-pki.md)
 (`scripts/gen-multi-host-pki.sh`, `scripts/gen-node-bootstrap-cert.sh`,
 `scripts/mint-node-bootstrap.sh`).

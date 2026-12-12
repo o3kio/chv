@@ -113,7 +113,9 @@ scripts/gen-node-bootstrap-cert.sh /etc/chv/pki chv-a /root/chv-bootstrap
 
 `scripts/mint-node-bootstrap.sh` is the reproducible wrapper: it calls the
 generator, mints the matching one-time token, writes it `0600`, and prints the
-exact `bootstrap_tokens` insert for this control plane:
+exact `bootstrap_tokens` insert for this control plane. It and the two
+generators ship under `scripts/` in `v0.4.0-rc.19+` release tarballs, so a
+repository checkout is not required:
 
 ```bash
 scripts/mint-node-bootstrap.sh /etc/chv/pki chv-a /root/chv-a-bootstrap
@@ -165,10 +167,17 @@ Startup refuses, with an error naming the field and ADR-029, when:
 The all-in-one installer (`scripts/install.sh` with the default role) generates
 a **single-host** certificate set (`DNS:localhost`, one CA for everything). It
 cannot be reused for multi-host; the startup gate above rejects it by design.
-The multi-host role install generates this section automatically:
+The multi-host role install generates this section automatically. A repository
+checkout runs `./scripts/install.sh`; an extracted `v0.4.0-rc.19+` tarball has
+`install.sh` at the root and the helpers under `./scripts/`:
 
 ```bash
-sudo ./scripts/install.sh --role=control-plane \
+# repository checkout
+INSTALL=./scripts/install.sh
+# extracted v0.4.0-rc.19+ tarball
+INSTALL=./install.sh
+
+sudo "$INSTALL" --role=control-plane \
   --control-plane-address 192.168.122.12 \
   --control-plane-dns chv-cp.lab
 ```
@@ -176,7 +185,11 @@ sudo ./scripts/install.sh --role=control-plane \
 It writes `${CHV_CONFIG_DIR}/pki` with `scripts/gen-multi-host-pki.sh`, writes
 `controlplane.toml` with the keys above, applies migrations, seeds the admin
 user, and prints the per-node enrollment commands. Rerunning it reuses an
-existing complete PKI instead of rotating the node CA.
+existing complete PKI instead of rotating the node CA. Release tarballs from
+`v0.4.0-rc.19` onward carry `gen-multi-host-pki.sh`,
+`gen-node-bootstrap-cert.sh`, and `mint-node-bootstrap.sh` under `scripts/`, so
+the tarball layout is fully supported; the three-node qualification lane is
+still pending.
 
 ## 4. Agent configuration
 
