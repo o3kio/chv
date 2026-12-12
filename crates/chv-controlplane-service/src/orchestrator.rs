@@ -29,18 +29,22 @@ const MAX_DISPATCH_RETRIES: i32 = 3;
 /// Core journal reaches `Succeeded`/`Failed`.
 const CORE_OPERATION_POLL_INTERVAL_SECONDS: i64 = 2;
 
-/// Durable bound on the `in_progress` polling loop (#938). An operation that
-/// has not reached a terminal Core state within this window is terminalised
-/// `Failed/CORE_OPERATION_TIMEOUT` instead of polling forever.
+/// How long an execution observation may stay fresh before the poll switches
+/// to a degraded cadence (#938). Elapsed time is measured from
+/// `operations.started_at`, the first `in_progress` ack — never from queue or
+/// retry-backoff age.
 const CORE_OPERATION_POLL_WINDOW_SECONDS: i64 = 30 * 60;
 
-/// Terminal error code written when a core-managed async operation never
-/// reaches a terminal Core state inside [`CORE_OPERATION_POLL_WINDOW_SECONDS`].
-const CORE_OPERATION_TIMEOUT_ERROR_CODE: &str = "CORE_OPERATION_TIMEOUT";
+/// Degraded re-dispatch cadence once an execution observation has outlived
+/// [`CORE_OPERATION_POLL_WINDOW_SECONDS`] (#938).
+const CORE_OPERATION_DEGRADED_POLL_INTERVAL_SECONDS: i64 = 60;
 
-/// Public-safe explanation attached to a `CORE_OPERATION_TIMEOUT` row.
-const CORE_OPERATION_TIMEOUT_MESSAGE: &str =
-    "the node did not report a terminal outcome for this operation within the polling window";
+/// Public-safe operator-facing cause written while an execution observation
+/// is long-running. This is deliberately NOT a terminal status: a CP timeout
+/// is not an executor terminal state, so the row keeps polling and the
+/// snapshot marker stays fail-closed.
+const CORE_OPERATION_LONG_RUNNING_MESSAGE: &str =
+    "the node has not reported a terminal outcome for this operation within the expected window; continuing to poll at a reduced cadence";
 
 /// Error code written when a lifecycle operation is abandoned because a
 /// newer mutation for the same VM was accepted while this one was still
@@ -830,6 +834,37 @@ impl Orchestrator {
                             );
                         }
                     }
+                }
+
+                // #938 review: a remaining dispatch error for a core-managed
+                // async execution operation leaves its execution state
+                // UNKNOWN (the agent may have journaled and started the copy
+                // before the ack or connection was lost). Do not let the
+                // generic arm consume the retry budget and then terminalise
+                // Failed + clear the snapshot marker. Keep observing instead;
+                // `poll_core_operation_execution` schedules normal backoff and
+                // switches to the degraded cadence once the execution window
+                // is exceeded. The deterministic arms above (Unimplemented,
+                // StaleGenerationRefused, superseded intent) still terminalise.
+                if matches!(
+                    row.operation_type.as_str(),
+                    "SnapshotVolume" | "CloneVolume" | "SnapshotVm"
+                ) {
+                    if let Err(poll_err) = self
+                        .poll_core_operation_execution(
+                            row,
+                            "core-managed operation dispatch failed; execution state is unknown",
+                        )
+                        .await
+                    {
+                        error!(
+                            operation_id = %row.operation_id,
+                            operation_type = %row.operation_type,
+                            error = %poll_err,
+                            "failed to keep observing a core-managed operation after a dispatch error"
+                        );
+                    }
+                    continue;
                 }
 
                 // Check current retry count
@@ -2298,7 +2333,30 @@ impl Orchestrator {
                 // code in `error_code`; carry it through to the operation row
                 // instead of discarding it, so the operator surface keeps the
                 // machine-readable cause.
-                let (status, agent_error_code, human_summary) = match result.result {
+                let result_meta = result.result;
+                let async_execution = matches!(
+                    row.operation_type.as_str(),
+                    "SnapshotVolume" | "CloneVolume" | "SnapshotVm"
+                );
+                if result_meta.is_none() && async_execution {
+                    // #938 review: an empty ack for an execution operation is
+                    // not evidence of success. It is a retryable contract
+                    // violation: the tick routes it through the non-terminal
+                    // observation path (re-dispatch, budget unchanged), so the
+                    // row can never become Succeeded.
+                    warn!(
+                        operation_id = %row.operation_id,
+                        operation_type = %row.operation_type,
+                        "agent ack for a core-managed async operation omitted ResultMeta; treating as a retryable dispatch failure"
+                    );
+                    return Err(ChvError::Internal {
+                        reason: format!(
+                            "agent ack for async operation {} omitted ResultMeta",
+                            row.operation_id
+                        ),
+                    });
+                }
+                let (status, agent_error_code, human_summary) = match result_meta {
                     Some(meta) => (meta.status, meta.error_code, meta.human_summary),
                     None => (
                         chv_common::ACK_STATUS_OK.to_string(),
@@ -2307,15 +2365,17 @@ impl Orchestrator {
                     ),
                 };
                 if status.eq_ignore_ascii_case(chv_common::ACK_STATUS_IN_PROGRESS) {
-                    if matches!(
-                        row.operation_type.as_str(),
-                        "SnapshotVolume" | "CloneVolume" | "SnapshotVm"
-                    ) {
+                    if async_execution {
                         // The executor is still running. Leave the row
                         // non-terminal (no status write, no topology revert,
-                        // no `snapshot_op` clear) and schedule a short
-                        // re-dispatch that replays the same operation id.
-                        return self.poll_core_operation_in_progress(row).await;
+                        // no `snapshot_op` clear) and schedule a re-dispatch
+                        // that replays the same operation id.
+                        return self
+                            .poll_core_operation_execution(
+                                row,
+                                "core-managed operation is still executing on the node",
+                            )
+                            .await;
                     }
                     // Outside the three async execution types `in_progress`
                     // is a contract violation. Never silently succeed: fall
@@ -2543,6 +2603,35 @@ impl Orchestrator {
                 if matches!(e, ChvError::BackendUnavailable { .. }) {
                     self.node_client_pool.evict(node_id);
                 }
+                // #938 review: for the core-managed async execution family a
+                // retryable dispatch error leaves the execution state UNKNOWN
+                // — the agent may have journaled and started the copy before
+                // the ack was lost. Do not write a terminal row and do not let
+                // the generic retry arm exhaust into Failed (which would clear
+                // the snapshot marker): route it through the same non-terminal
+                // observation path and rely on idempotent replay.
+                //
+                // The deterministic terminal arms stay untouched:
+                // `Unimplemented` and `StaleGenerationRefused` are handled by
+                // the tick error arm, and a newer accepted intent still wins
+                // via `terminalise_if_superseded` below.
+                if matches!(
+                    row.operation_type.as_str(),
+                    "SnapshotVolume" | "CloneVolume" | "SnapshotVm"
+                ) && !matches!(
+                    e,
+                    ChvError::Unimplemented { .. } | ChvError::StaleGenerationRefused { .. }
+                ) {
+                    if self.terminalise_if_superseded(row).await {
+                        return Ok(());
+                    }
+                    return self
+                        .poll_core_operation_execution(
+                            row,
+                            "core-managed operation execution state is unknown after a dispatch error",
+                        )
+                        .await;
+                }
                 // #378 §7 fast-fail: an UNIMPLEMENTED answer names the
                 // cause (the agent does not implement this RPC — e.g. a
                 // legacy-only surface behind the Core authority), so the
@@ -2602,116 +2691,132 @@ impl Orchestrator {
     }
 
     /// #938: keep a core-managed async operation alive while the agent's Core
-    /// executor is still working.
+    /// executor is still working (or while its execution state is unknown).
     ///
-    /// The agent acked `in_progress` for an `Accepted`/`Running` journal row.
-    /// Schedule the same operation id for a short re-dispatch without
-    /// consuming the ordinary dispatch-retry budget: `retry_count` is read and
-    /// written back unchanged so a long-but-healthy execution cannot exhaust
-    /// `MAX_DISPATCH_RETRIES`. The tick replays the id and the Core store
-    /// returns the existing row (a terminal row replays; it does not
-    /// re-execute), so `Succeeded`/`Failed` eventually arrives.
+    /// The agent acked `in_progress` for an `Accepted`/`Running` journal row,
+    /// or the dispatch failed in a way that leaves the execution state
+    /// unknown. In both cases the CP must not write a terminal row: the
+    /// executor may still be copying. Schedule the same operation id for a
+    /// re-dispatch without consuming the ordinary dispatch-retry budget:
+    /// `retry_count` is read and written back unchanged so a long-but-healthy
+    /// execution cannot exhaust `MAX_DISPATCH_RETRIES`. The tick replays the
+    /// id and the Core store returns the existing row (a terminal row replays;
+    /// it does not re-execute), so the eventual terminal ack arrives.
     ///
-    /// Durability without a schema migration: `operations.created_at` bounds
-    /// the loop. Once the elapsed time exceeds
-    /// [`CORE_OPERATION_POLL_WINDOW_SECONDS`] the row is terminalised
-    /// `Failed/CORE_OPERATION_TIMEOUT`, and a snapshot's in-flight
-    /// `snapshot_op` marker is cleared exactly as on any other terminal
-    /// transition.
-    async fn poll_core_operation_in_progress(
+    /// Execution-observation bound without a schema migration:
+    /// `operations.started_at` is written once, on the FIRST observation, and
+    /// is the only anchor. `created_at` includes queueing, retry backoff and
+    /// agent-unreachable time, so it must never bound the executor. Once
+    /// `now - started_at` exceeds [`CORE_OPERATION_POLL_WINDOW_SECONDS`] the
+    /// row keeps polling at the slower
+    /// [`CORE_OPERATION_DEGRADED_POLL_INTERVAL_SECONDS`] cadence and records a
+    /// public-safe long-running cause. It is deliberately NOT terminalised: a
+    /// CP timeout is not an executor terminal state, and clearing
+    /// `snapshot_op` here would leak the marker (there is no CP->Core
+    /// reconciliation). Only the agent's terminal ack (or the existing
+    /// deterministic terminal paths such as NODE_REMOVED / superseded intent)
+    /// may end these operations. Residual operator action: an operation that
+    /// stays long-running is visible via its `error_message`/log/metric and
+    /// must be resolved by the executor reaching a terminal state or by an
+    /// operator-driven node/volume repair.
+    async fn poll_core_operation_execution(
         &self,
         row: &AcceptedOperationRow,
+        observation_message: &str,
     ) -> Result<(), ChvError> {
         let operation_id =
             OperationId::new(row.operation_id.clone()).map_err(|e| ChvError::Internal {
                 reason: format!("invalid operation_id: {e}"),
             })?;
-        let created_at: Option<String> =
-            sqlx::query_scalar("SELECT created_at FROM operations WHERE operation_id = ?")
+        let now = time::OffsetDateTime::now_utc();
+
+        // Anchor the observation once. `started_at IS NULL` makes the first
+        // observation win, so a re-dispatch can neither reset nor extend the
+        // bound.
+        let started_at: Option<String> =
+            sqlx::query_scalar("SELECT started_at FROM operations WHERE operation_id = ?")
                 .bind(&row.operation_id)
                 .fetch_optional(&self.pool)
                 .await
                 .map_err(|e| ChvError::Internal {
-                    reason: format!("failed to read created_at for {}: {e}", row.operation_id),
+                    reason: format!("failed to read started_at for {}: {e}", row.operation_id),
                 })?;
-        let now = time::OffsetDateTime::now_utc();
-        let expired = created_at
-            .as_deref()
-            .and_then(|value| chv_common::datetime::parse_rfc3339(value).ok())
-            .is_some_and(|created| {
-                now - created >= time::Duration::seconds(CORE_OPERATION_POLL_WINDOW_SECONDS)
-            });
+        let anchor = match started_at.as_deref().filter(|value| !value.is_empty()) {
+            Some(value) => chv_common::datetime::parse_rfc3339(value).ok(),
+            None => {
+                let started_at_value = chv_common::datetime::format_rfc3339(now);
+                self.operation_repo
+                    .mark_started_once(&operation_id, &started_at_value)
+                    .await
+                    .map_err(|e| ChvError::Internal {
+                        reason: format!(
+                            "failed to anchor the execution observation for {}: {e}",
+                            row.operation_id
+                        ),
+                    })?;
+                Some(now)
+            }
+        };
+        let elapsed = anchor.map(|anchor| now - anchor);
+        let degraded = elapsed.is_some_and(|elapsed| {
+            elapsed >= time::Duration::seconds(CORE_OPERATION_POLL_WINDOW_SECONDS)
+        });
+        let interval = if degraded {
+            CORE_OPERATION_DEGRADED_POLL_INTERVAL_SECONDS
+        } else {
+            CORE_OPERATION_POLL_INTERVAL_SECONDS
+        };
 
-        if expired {
-            let status_update = OperationStatusUpdateInput {
-                operation_id: operation_id.clone(),
-                status: OperationStatus::Failed,
-                error_code: Some(CORE_OPERATION_TIMEOUT_ERROR_CODE.into()),
-                error_message: Some(CORE_OPERATION_TIMEOUT_MESSAGE.into()),
-                observed_generation: None,
-                updated_by: Some("orchestrator".into()),
-                updated_unix_ms: now_unix_ms(),
-            };
-            self.operation_repo
-                .update_status(&status_update)
-                .await
-                .map_err(|e| ChvError::Internal {
-                    reason: format!(
-                        "failed to terminalise timed-out core operation {}: {e}",
-                        row.operation_id
-                    ),
-                })?;
-            // The operation is terminal now; a snapshot must not leave its
-            // durable in-flight marker behind.
-            self.clear_volume_snapshot_intent(
-                &row.operation_type,
-                &row.resource_id,
-                row.desired_generation,
-                &row.operation_id,
-            )
-            .await;
-            warn!(
-                operation_id = %row.operation_id,
-                operation_type = %row.operation_type,
-                window_seconds = CORE_OPERATION_POLL_WINDOW_SECONDS,
-                "core-managed operation did not reach a terminal state within the polling window; marked Failed"
-            );
-            return Ok(());
-        }
-
-        // Poll without burning the failure budget: a still-running executor is
-        // not a dispatch failure.
+        // Poll without burning the failure budget: a still-running (or
+        // unknown-state) executor is not a dispatch failure.
         let retry_count: i32 =
             sqlx::query_scalar("SELECT retry_count FROM operations WHERE operation_id = ?")
                 .bind(&row.operation_id)
                 .fetch_one(&self.pool)
                 .await
                 .unwrap_or(0);
-        let next_retry_at = chv_common::datetime::format_rfc3339(
-            now + time::Duration::seconds(CORE_OPERATION_POLL_INTERVAL_SECONDS),
-        );
+        let next_retry_at =
+            chv_common::datetime::format_rfc3339(now + time::Duration::seconds(interval));
+        let message = if degraded {
+            CORE_OPERATION_LONG_RUNNING_MESSAGE
+        } else {
+            observation_message
+        };
         self.operation_repo
             .mark_for_retry(
                 &operation_id,
                 retry_count,
                 &next_retry_at,
-                "core-managed operation is still executing on the node; polling for its terminal state",
+                message,
                 now_unix_ms(),
             )
             .await
             .map_err(|e| ChvError::Internal {
                 reason: format!(
-                    "failed to schedule the in-progress poll for {}: {e}",
+                    "failed to schedule the execution poll for {}: {e}",
                     row.operation_id
                 ),
             })?;
-        debug!(
-            operation_id = %row.operation_id,
-            operation_type = %row.operation_type,
-            retry_count,
-            next_retry_at = %next_retry_at,
-            "core-managed operation still in progress; scheduled a short re-dispatch"
-        );
+
+        if degraded {
+            metrics::counter!("orchestrator_core_operation_long_running_total").increment(1);
+            warn!(
+                operation_id = %row.operation_id,
+                operation_type = %row.operation_type,
+                started_at = ?started_at,
+                window_seconds = CORE_OPERATION_POLL_WINDOW_SECONDS,
+                interval_seconds = interval,
+                "core-managed operation is still non-terminal past the expected execution window; polling at a degraded cadence"
+            );
+        } else {
+            debug!(
+                operation_id = %row.operation_id,
+                operation_type = %row.operation_type,
+                retry_count,
+                next_retry_at = %next_retry_at,
+                "core-managed operation still executing; scheduled a short re-dispatch"
+            );
+        }
         Ok(())
     }
 
@@ -9574,6 +9679,8 @@ mod tests {
         status: String,
         error_code: String,
         human_summary: String,
+        /// #938 review: model a peer that omits `ResultMeta` entirely.
+        omit_result: bool,
     }
 
     #[derive(Clone)]
@@ -9663,6 +9770,21 @@ mod tests {
                     status: status.to_string(),
                     error_code: error_code.to_string(),
                     human_summary: human_summary.to_string(),
+                    omit_result: false,
+                },
+            );
+        }
+
+        /// #938 review: answer with `AckResponse { result: None }`, the
+        /// shape that must never be read as success for an async execution.
+        fn set_empty_ack(&self, method: &str) {
+            self.ack_overrides.lock().unwrap().insert(
+                method.to_string(),
+                MockAck {
+                    status: String::new(),
+                    error_code: String::new(),
+                    human_summary: String::new(),
+                    omit_result: true,
                 },
             );
         }
@@ -9694,7 +9816,11 @@ mod tests {
                     status: chv_common::ACK_STATUS_OK.to_string(),
                     error_code: String::new(),
                     human_summary: "snapshot accepted".to_string(),
+                    omit_result: false,
                 });
+            if ack.omit_result {
+                return Ok(tonic::Response::new(proto::AckResponse { result: None }));
+            }
             Ok(tonic::Response::new(proto::AckResponse {
                 result: Some(proto::ResultMeta {
                     operation_id: op_id,
@@ -9957,9 +10083,30 @@ mod tests {
 
         async fn clone_volume(
             &self,
-            _request: tonic::Request<proto::CloneVolumeRequest>,
+            request: tonic::Request<proto::CloneVolumeRequest>,
         ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
-            Err(tonic::Status::unimplemented(""))
+            let inner = request.into_inner();
+            let op_id = inner
+                .meta
+                .as_ref()
+                .map(|m| m.operation_id.clone())
+                .unwrap_or_default();
+            let Some(ack) = self.ack_override("clone_volume") else {
+                return Err(tonic::Status::unimplemented(""));
+            };
+            if ack.omit_result {
+                return Ok(tonic::Response::new(proto::AckResponse { result: None }));
+            }
+            Ok(tonic::Response::new(proto::AckResponse {
+                result: Some(proto::ResultMeta {
+                    operation_id: op_id,
+                    status: ack.status,
+                    node_observed_generation: "1".to_string(),
+                    error_code: ack.error_code,
+                    human_summary: ack.human_summary,
+                    receiver_url: String::new(),
+                }),
+            }))
         }
 
         async fn add_disk(
@@ -9994,11 +10141,29 @@ mod tests {
             &self,
             request: tonic::Request<proto::SnapshotVmRequest>,
         ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
-            self.snapshot_vm_calls
-                .lock()
-                .unwrap()
-                .push(request.into_inner());
-            Err(self.snapshot_vm_status.clone())
+            let inner = request.into_inner();
+            let op_id = inner
+                .meta
+                .as_ref()
+                .map(|m| m.operation_id.clone())
+                .unwrap_or_default();
+            self.snapshot_vm_calls.lock().unwrap().push(inner);
+            let Some(ack) = self.ack_override("snapshot_vm") else {
+                return Err(self.snapshot_vm_status.clone());
+            };
+            if ack.omit_result {
+                return Ok(tonic::Response::new(proto::AckResponse { result: None }));
+            }
+            Ok(tonic::Response::new(proto::AckResponse {
+                result: Some(proto::ResultMeta {
+                    operation_id: op_id,
+                    status: ack.status,
+                    node_observed_generation: "1".to_string(),
+                    error_code: ack.error_code,
+                    human_summary: ack.human_summary,
+                    receiver_url: String::new(),
+                }),
+            }))
         }
 
         async fn restore_snapshot(
@@ -10149,6 +10314,44 @@ mod tests {
             "2026-01-01T00:00:00Z",
         )
         .await;
+    }
+
+    /// #938: seed the durable in-flight snapshot marker a `SnapshotVolume`
+    /// dispatch is expected to keep (or clear) on a terminal ack.
+    async fn seed_snapshot_intent(pool: &StorePool, volume_id: &str, snapshot_name: &str) {
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, snapshot_op, snapshot_name) \
+             VALUES (?, 1, 'Available', 'create', ?)",
+        )
+        .bind(volume_id)
+        .bind(snapshot_name)
+        .execute(pool)
+        .await
+        .expect("seed snapshot intent");
+    }
+
+    async fn assert_snapshot_intent(pool: &StorePool, volume_id: &str, expected: Option<&str>) {
+        let intent: Option<String> =
+            sqlx::query_scalar("SELECT snapshot_op FROM volume_desired_state WHERE volume_id = ?")
+                .bind(volume_id)
+                .fetch_one(pool)
+                .await
+                .expect("read snapshot intent");
+        assert_eq!(intent.as_deref(), expected, "snapshot_op for {volume_id}");
+    }
+
+    /// #938: let the next tick claim the row without waiting out the poll
+    /// interval.
+    async fn backdate_next_retry_at(pool: &StorePool, op_id: &str) {
+        sqlx::query(
+            "UPDATE operations SET next_retry_at = '2026-01-01T00:00:00Z' \
+             WHERE operation_id = ?",
+        )
+        .bind(op_id)
+        .execute(pool)
+        .await
+        .expect("backdate the poll anchor");
     }
 
     /// Seed the VM-snapshot shape the second fast-fail test dispatches:
@@ -10419,17 +10622,16 @@ mod tests {
         assert_eq!(next_retry_at, None);
     }
 
-    /// Control for the fast-fail: a non-Unimplemented tonic status
-    /// (`Unavailable` from the agent) keeps today's retry semantics
-    /// byte-for-byte — the dispatch failure write (`Failed` /
-    /// `AGENT_REJECTED`) is resurrected to `RetryPending` by the tick
-    /// error handler with the 10/20/40 s backoff curve, and exhaustion
-    /// still lands on `Failed` / `DISPATCH_FAILED` after exactly
-    /// MAX_DISPATCH_RETRIES retries.
+    /// #938 review: a non-Unimplemented tonic status (`Unavailable` from the
+    /// agent) leaves a core-managed async operation's execution state
+    /// UNKNOWN. It must keep observing at the poll cadence — never consume
+    /// `MAX_DISPATCH_RETRIES` and never terminalise Failed + clear the
+    /// snapshot marker.
     #[tokio::test]
-    async fn unavailable_dispatch_retries_exactly_as_before() {
+    async fn unavailable_dispatch_keeps_observing_without_consuming_the_budget() {
         let pool = create_test_pool().await;
         seed_snapshot_op(&pool, "node-ff", "vol-ff", "op-ff-2").await;
+        seed_snapshot_intent(&pool, "vol-ff", "snap-ff").await;
 
         let dir = tempfile::tempdir().unwrap();
         let pattern = dir
@@ -10438,79 +10640,37 @@ mod tests {
             .to_str()
             .unwrap()
             .to_string();
-        let agent = MockLifecycleAgent {
-            snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-            snapshot_status: tonic::Status::unavailable("agent restarting"),
-            snapshot_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-            ack_overrides: std::sync::Arc::default(),
-            snapshot_vm_status: tonic::Status::unavailable("agent restarting"),
-            overlay_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-            overlay_status_by_node: std::sync::Arc::new(std::sync::Mutex::new(
-                std::collections::HashMap::new(),
-            )),
-            attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-            network_policy_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-            network_policy_status: tonic::Status::ok(""),
-            stop_status: tonic::Status::unimplemented(""),
-            supersede_on_stop: None,
-            create_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-            delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-            delete_status: tonic::Status::ok(""),
-            create_status: tonic::Status::ok(""),
-        };
+        let mut agent = mock_lifecycle_agent();
+        agent.snapshot_status = tonic::Status::unavailable("agent restarting");
         spawn_mock_lifecycle_agent(&pattern, "node-ff", agent.clone());
 
         let orchestrator = test_orchestrator(&pool, &pattern);
 
-        // Attempt 1: dispatch fails → Failed/AGENT_REJECTED written by
-        // dispatch_operation, then resurrected to RetryPending (retry 1).
-        orchestrator.tick().await.expect("tick 1");
-        let (status, _, _, retry_count, next_retry_at, _) = op_row(&pool, "op-ff-2").await;
-        assert_eq!(
-            status, "RetryPending",
-            "non-Unimplemented errors keep the retry semantics"
-        );
-        assert_eq!(retry_count, 1);
-        assert!(
-            next_retry_at.is_some(),
-            "the backoff schedule is written as before"
-        );
-
-        // Attempts 2 and 3: backdate the backoff anchor and re-tick.
-        for expected_retry in [2, 3] {
-            sqlx::query("UPDATE operations SET next_retry_at = '2026-01-01T00:00:00Z' WHERE operation_id = 'op-ff-2'")
-                .execute(&pool)
-                .await
-                .expect("backdate retry anchor");
-            orchestrator.tick().await.expect("retry tick");
-            let (status, _, _, retry_count, _, _) = op_row(&pool, "op-ff-2").await;
-            assert_eq!(status, "RetryPending");
-            assert_eq!(retry_count, expected_retry);
+        // Four ticks would previously exhaust MAX_DISPATCH_RETRIES and write
+        // Failed/DISPATCH_FAILED + clear the marker.
+        for attempt in 1..=4 {
+            backdate_next_retry_at(&pool, "op-ff-2").await;
+            orchestrator.tick().await.expect("observation tick");
+            let (status, error_code, _, retry_count, next_retry_at, completed_at) =
+                op_row(&pool, "op-ff-2").await;
+            assert_eq!(
+                status, "RetryPending",
+                "attempt {attempt}: unknown execution state stays non-terminal"
+            );
+            assert_eq!(error_code, None);
+            assert_eq!(
+                retry_count, 0,
+                "attempt {attempt}: observation must not consume the failure budget"
+            );
+            assert!(next_retry_at.is_some());
+            assert_eq!(completed_at, None);
+            assert_snapshot_intent(&pool, "vol-ff", Some("create")).await;
         }
 
-        // Attempt 4 exceeds MAX_DISPATCH_RETRIES: terminal
-        // Failed/DISPATCH_FAILED with the exhaustion message.
-        sqlx::query("UPDATE operations SET next_retry_at = '2026-01-01T00:00:00Z' WHERE operation_id = 'op-ff-2'")
-            .execute(&pool)
-            .await
-            .expect("backdate retry anchor");
-        orchestrator.tick().await.expect("exhaustion tick");
-        let (status, error_code, error_message, _, _, _) = op_row(&pool, "op-ff-2").await;
-        assert_eq!(status, "Failed");
-        assert_eq!(error_code.as_deref(), Some("DISPATCH_FAILED"));
-        assert!(
-            error_message
-                .as_deref()
-                .unwrap_or_default()
-                .contains("permanently failed after 3 retries"),
-            "the exhaustion message shape is unchanged: {error_message:?}"
-        );
-
-        // The full curve dispatched exactly 1 + MAX_DISPATCH_RETRIES times.
         assert_eq!(
             agent.snapshot_calls.lock().unwrap().len(),
             4,
-            "initial attempt plus 3 retries — the retry curve is unchanged"
+            "each tick replayed the same operation id"
         );
     }
 
@@ -10877,21 +11037,23 @@ mod tests {
         assert!(completed_at.is_some());
     }
 
-    /// #938: the polling loop is durably bounded by `operations.created_at`.
-    /// Once the window is exceeded the row terminalises with the public-safe
-    /// timeout cause instead of polling forever (no schema migration needed).
+    /// #938 review: queue age is not execution age. `created_at` includes
+    /// queueing, retry backoff and agent-unreachable time, so an operation
+    /// queued for 31 minutes must NOT be considered timed out on its first
+    /// `in_progress` ack. The first observation anchors on `started_at`.
     #[tokio::test]
-    async fn in_progress_snapshot_ack_times_out_after_the_window() {
+    async fn old_created_at_does_not_expire_a_fresh_first_poll() {
         let pool = create_test_pool().await;
-        seed_snapshot_op(&pool, "node-938-to", "vol-938-to", "op-938-to").await;
+        seed_snapshot_op(&pool, "node-938-q", "vol-938-q", "op-938-q").await;
+        seed_snapshot_intent(&pool, "vol-938-q", "snap-938-q").await;
         sqlx::query(
             "UPDATE operations \
              SET created_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-31 minutes') \
-             WHERE operation_id = 'op-938-to'",
+             WHERE operation_id = 'op-938-q'",
         )
         .execute(&pool)
         .await
-        .expect("backdate created_at beyond the polling window");
+        .expect("backdate created_at");
 
         let dir = tempfile::tempdir().unwrap();
         let pattern = dir
@@ -10907,37 +11069,380 @@ mod tests {
             "",
             "core operation is Running",
         );
-        spawn_mock_lifecycle_agent(&pattern, "node-938-to", agent.clone());
+        spawn_mock_lifecycle_agent(&pattern, "node-938-q", agent.clone());
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("dispatch tick");
+
+        let (status, error_code, _, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, "op-938-q").await;
+        assert_eq!(
+            status, "RetryPending",
+            "queue age must not terminalise a freshly observed execution"
+        );
+        assert_eq!(error_code, None);
+        assert_eq!(retry_count, 0);
+        assert_eq!(completed_at, None);
+        let started_at: Option<String> =
+            sqlx::query_scalar("SELECT started_at FROM operations WHERE operation_id = 'op-938-q'")
+                .fetch_one(&pool)
+                .await
+                .expect("read started_at");
+        assert!(
+            started_at.is_some(),
+            "the first in_progress ack anchors the observation"
+        );
+        let next_retry_at = next_retry_at.expect("a re-dispatch is scheduled");
+        let next =
+            chv_common::datetime::parse_rfc3339(&next_retry_at).expect("parse next_retry_at");
+        assert!(
+            next - time::OffsetDateTime::now_utc() < time::Duration::seconds(30),
+            "a fresh observation polls at the short cadence"
+        );
+        assert_snapshot_intent(&pool, "vol-938-q", Some("create")).await;
+    }
+
+    /// #938 review: once the *execution* observation outlives the window the
+    /// row is still non-terminal. It polls at a degraded cadence, records a
+    /// public-safe cause, and retains the in-flight snapshot marker
+    /// fail-closed. Only the executor's terminal ack may end it.
+    #[tokio::test]
+    async fn old_started_at_polls_degraded_and_stays_non_terminal() {
+        let pool = create_test_pool().await;
+        seed_snapshot_op(&pool, "node-938-d", "vol-938-d", "op-938-d").await;
+        seed_snapshot_intent(&pool, "vol-938-d", "snap-938-d").await;
+        sqlx::query(
+            "UPDATE operations \
+             SET started_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-31 minutes') \
+             WHERE operation_id = 'op-938-d'",
+        )
+        .execute(&pool)
+        .await
+        .expect("backdate started_at");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_ack(
+            "snapshot_volume",
+            chv_common::ACK_STATUS_IN_PROGRESS,
+            "",
+            "core operation is Running",
+        );
+        spawn_mock_lifecycle_agent(&pattern, "node-938-d", agent.clone());
 
         let orchestrator = test_orchestrator(&pool, &pattern);
         orchestrator.tick().await.expect("dispatch tick");
 
         let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
-            op_row(&pool, "op-938-to").await;
-        assert_eq!(status, "Failed");
+            op_row(&pool, "op-938-d").await;
         assert_eq!(
-            error_code.as_deref(),
-            Some("CORE_OPERATION_TIMEOUT"),
-            "the bound names its own cause"
+            status, "RetryPending",
+            "a CP observation timeout is not an executor terminal state"
         );
+        assert_eq!(error_code, None);
+        assert_eq!(
+            retry_count, 0,
+            "degraded polling does not consume the budget"
+        );
+        assert_eq!(completed_at, None);
         assert!(
             error_message
                 .as_deref()
                 .unwrap_or_default()
-                .contains("polling window"),
-            "the message is public-safe and explains the timeout: {error_message:?}"
+                .contains("reduced cadence"),
+            "the long-running cause is operator visible: {error_message:?}"
         );
+        let next_retry_at = next_retry_at.expect("a re-dispatch is scheduled");
+        let next =
+            chv_common::datetime::parse_rfc3339(&next_retry_at).expect("parse next_retry_at");
+        assert!(
+            next - time::OffsetDateTime::now_utc() >= time::Duration::seconds(45),
+            "the poll interval degrades to the slower cadence"
+        );
+        assert_snapshot_intent(&pool, "vol-938-d", Some("create")).await;
+
+        // The eventual terminal ack still wins and clears the marker.
+        agent.set_ack(
+            "snapshot_volume",
+            chv_common::ACK_STATUS_OK,
+            "",
+            "snapshot done",
+        );
+        backdate_next_retry_at(&pool, "op-938-d").await;
+        orchestrator.tick().await.expect("terminal tick");
+        let (status, _, _, retry_count, _, completed_at) = op_row(&pool, "op-938-d").await;
+        assert_eq!(status, "Succeeded");
+        assert_eq!(retry_count, 0);
+        assert!(completed_at.is_some());
+        assert_snapshot_intent(&pool, "vol-938-d", None).await;
+    }
+
+    /// #938 review: a dispatch transport error leaves the execution state
+    /// unknown — the agent may have journaled and started the copy before the
+    /// ack/connection was lost. It must stay non-terminal with the marker
+    /// held, and a later terminal ack must still land.
+    #[tokio::test]
+    async fn dispatch_transport_error_after_started_at_is_not_terminal() {
+        let pool = create_test_pool().await;
+        seed_snapshot_op(&pool, "node-938-t", "vol-938-t", "op-938-t").await;
+        seed_snapshot_intent(&pool, "vol-938-t", "snap-938-t").await;
+        sqlx::query(
+            "UPDATE operations \
+             SET started_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-31 minutes') \
+             WHERE operation_id = 'op-938-t'",
+        )
+        .execute(&pool)
+        .await
+        .expect("backdate started_at");
+
+        // No socket bound: the connect failure is the transport class.
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("dispatch tick");
+
+        let (status, error_code, _, retry_count, _, completed_at) = op_row(&pool, "op-938-t").await;
+        assert_eq!(
+            status, "RetryPending",
+            "unknown execution state must not be terminalised"
+        );
+        assert_eq!(error_code, None);
+        assert_eq!(retry_count, 0);
+        assert_eq!(completed_at, None);
+        assert_snapshot_intent(&pool, "vol-938-t", Some("create")).await;
+
+        // The executor actually refused the copy; the terminal ack lands.
+        let agent = mock_lifecycle_agent();
+        agent.set_ack(
+            "snapshot_volume",
+            chv_common::ACK_STATUS_FAILED,
+            "SNAPSHOT_IN_USE",
+            "source attached to vm-live",
+        );
+        spawn_mock_lifecycle_agent(&pattern, "node-938-t", agent.clone());
+        backdate_next_retry_at(&pool, "op-938-t").await;
+        orchestrator.tick().await.expect("terminal tick");
+
+        let (status, error_code, _, retry_count, _, completed_at) = op_row(&pool, "op-938-t").await;
+        assert_eq!(status, "Failed");
+        assert_eq!(error_code.as_deref(), Some("SNAPSHOT_IN_USE"));
+        assert_eq!(retry_count, 0);
+        assert!(completed_at.is_some());
+        assert_snapshot_intent(&pool, "vol-938-t", None).await;
+    }
+
+    /// #938 review: a terminal `NODE_REMOVED` row must never be resurrected
+    /// or otherwise changed by a later poll attempt.
+    #[tokio::test]
+    async fn terminal_node_removed_row_survives_a_poll_attempt() {
+        let pool = create_test_pool().await;
+        seed_snapshot_op(&pool, "node-938-nr", "vol-938-nr", "op-938-nr").await;
+        sqlx::query(
+            "UPDATE operations \
+             SET status = 'Failed', error_code = 'NODE_REMOVED', \
+                 error_message = 'node was removed', \
+                 completed_at = strftime('%Y-%m-%dT%H:%M:%SZ','now','-1 hour') \
+             WHERE operation_id = 'op-938-nr'",
+        )
+        .execute(&pool)
+        .await
+        .expect("terminalise as NODE_REMOVED");
+
+        let orchestrator = test_orchestrator(&pool, "unused-{node_id}.sock");
+        let row = claimed_lifecycle_row("op-938-nr", "SnapshotVolume", "vol-938-nr", 1);
+        orchestrator
+            .poll_core_operation_execution(&row, "poll attempt")
+            .await
+            .expect("poll attempt is inert");
+
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, "op-938-nr").await;
+        assert_eq!(status, "Failed");
+        assert_eq!(error_code.as_deref(), Some("NODE_REMOVED"));
+        assert_eq!(error_message.as_deref(), Some("node was removed"));
         assert_eq!(retry_count, 0);
         assert_eq!(next_retry_at, None);
         assert!(completed_at.is_some());
+        let started_at: Option<String> = sqlx::query_scalar(
+            "SELECT started_at FROM operations WHERE operation_id = 'op-938-nr'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read started_at");
+        assert_eq!(started_at, None, "a terminal row is not even anchored");
+    }
+
+    /// #938 review: an ack that omits `ResultMeta` is not evidence of success
+    /// for an async execution operation. It must stay retryable/non-terminal
+    /// and never become `Succeeded`.
+    #[tokio::test]
+    async fn empty_ack_on_snapshot_volume_is_never_succeeded() {
+        let pool = create_test_pool().await;
+        seed_snapshot_op(&pool, "node-938-e", "vol-938-e", "op-938-e").await;
+        seed_snapshot_intent(&pool, "vol-938-e", "snap-938-e").await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_empty_ack("snapshot_volume");
+        spawn_mock_lifecycle_agent(&pattern, "node-938-e", agent.clone());
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("dispatch tick");
+
+        let (status, error_code, _, retry_count, _, completed_at) = op_row(&pool, "op-938-e").await;
+        assert_eq!(status, "RetryPending", "an empty ack is not success");
+        assert_eq!(retry_count, 0);
+        assert_ne!(status, "Succeeded");
+        assert_eq!(error_code, None);
+        assert_eq!(completed_at, None);
+        assert_snapshot_intent(&pool, "vol-938-e", Some("create")).await;
+    }
+
+    /// #938 review: the CP-side sequence — first a live executor, then a
+    /// terminal refusal. Table-driven across all three async execution types
+    /// so a missing arm in any one of them fails.
+    #[tokio::test]
+    async fn in_progress_then_terminal_failure_lands_across_the_async_family() {
+        struct Case {
+            operation_type: &'static str,
+            node: &'static str,
+            resource: &'static str,
+            op: &'static str,
+            rpc: &'static str,
+            snapshot_marker: bool,
+        }
+        let cases = [
+            Case {
+                operation_type: "SnapshotVolume",
+                node: "node-938-seq-sv",
+                resource: "vol-938-seq-sv",
+                op: "op-938-seq-sv",
+                rpc: "snapshot_volume",
+                snapshot_marker: true,
+            },
+            Case {
+                operation_type: "CloneVolume",
+                node: "node-938-seq-cl",
+                resource: "vol-938-seq-cl",
+                op: "op-938-seq-cl",
+                rpc: "clone_volume",
+                snapshot_marker: false,
+            },
+            Case {
+                operation_type: "SnapshotVm",
+                node: "node-938-seq-vm",
+                resource: "vm-938-seq-vm",
+                op: "op-938-seq-vm",
+                rpc: "snapshot_vm",
+                snapshot_marker: false,
+            },
+        ];
+
+        for case in cases {
+            let pool = create_test_pool().await;
+            match case.operation_type {
+                "SnapshotVm" => {
+                    seed_snapshot_vm_op(&pool, case.node, case.resource, case.op).await;
+                }
+                "CloneVolume" => {
+                    seed_node(&pool, case.node).await;
+                    seed_volume(&pool, case.resource, case.node).await;
+                    seed_accepted_op(
+                        &pool,
+                        case.op,
+                        "Volume",
+                        case.resource,
+                        "CloneVolume",
+                        "2026-01-01T00:00:00Z",
+                    )
+                    .await;
+                }
+                _ => seed_snapshot_op(&pool, case.node, case.resource, case.op).await,
+            }
+            if case.snapshot_marker {
+                seed_snapshot_intent(&pool, case.resource, "snap-938-seq").await;
+            }
+
+            let dir = tempfile::tempdir().unwrap();
+            let pattern = dir
+                .path()
+                .join("agent-{node_id}.sock")
+                .to_str()
+                .unwrap()
+                .to_string();
+            let agent = mock_lifecycle_agent();
+            agent.set_ack(
+                case.rpc,
+                chv_common::ACK_STATUS_IN_PROGRESS,
+                "",
+                "core operation is Running",
+            );
+            spawn_mock_lifecycle_agent(&pattern, case.node, agent.clone());
+
+            let orchestrator = test_orchestrator(&pool, &pattern);
+            orchestrator.tick().await.expect("poll tick");
+            let (status, _, _, retry_count, _, completed_at) = op_row(&pool, case.op).await;
+            assert_eq!(
+                status, "RetryPending",
+                "{}: a live executor stays non-terminal",
+                case.operation_type
+            );
+            assert_eq!(retry_count, 0);
+            assert_eq!(completed_at, None);
+
+            agent.set_ack(
+                case.rpc,
+                chv_common::ACK_STATUS_FAILED,
+                "SNAPSHOT_IN_USE",
+                "core operation is terminally Failed: source attached",
+            );
+            backdate_next_retry_at(&pool, case.op).await;
+            orchestrator.tick().await.expect("terminal tick");
+            let (status, error_code, _, retry_count, _, completed_at) =
+                op_row(&pool, case.op).await;
+            assert_eq!(
+                status, "Failed",
+                "{}: the terminal refusal must land",
+                case.operation_type
+            );
+            assert_eq!(
+                error_code.as_deref(),
+                Some("SNAPSHOT_IN_USE"),
+                "{}: the agent's typed cause is preserved",
+                case.operation_type
+            );
+            assert_eq!(retry_count, 0);
+            assert!(completed_at.is_some());
+            if case.snapshot_marker {
+                assert_snapshot_intent(&pool, case.resource, None).await;
+            }
+        }
     }
 
     /// Control for the fast-fail, transport class: an unreachable agent
     /// (no socket — the `BackendUnavailable` connect failure, which
-    /// bypasses `dispatch_operation`'s error arm entirely) is scheduled
-    /// for retry exactly as before, with no terminal write.
+    /// bypasses `dispatch_operation`'s error arm entirely) is re-observed,
+    /// not terminalised and not charged to the retry budget.
     #[tokio::test]
-    async fn transport_unavailable_dispatch_retries_as_before() {
+    async fn transport_unavailable_dispatch_keeps_observing() {
         let pool = create_test_pool().await;
         seed_snapshot_op(&pool, "node-ff", "vol-ff", "op-ff-3").await;
 
@@ -10958,27 +11463,30 @@ mod tests {
             op_row(&pool, "op-ff-3").await;
         assert_eq!(
             status, "RetryPending",
-            "transport failures keep the retry semantics"
+            "a transport failure keeps observing rather than terminalising"
         );
-        assert_eq!(retry_count, 1);
+        assert_eq!(
+            retry_count, 0,
+            "unknown execution state must not consume the failure budget"
+        );
         assert!(
             next_retry_at.is_some(),
-            "the backoff schedule is written as before"
+            "the observation re-dispatch is scheduled"
         );
         assert_eq!(
             error_code, None,
-            "no terminal write happens on the connect-failure path (as before)"
+            "no terminal write happens on the connect-failure path"
         );
         assert!(
             completed_at.is_none(),
-            "the op is not terminal: it is queued for retry"
+            "the op is not terminal: it is re-observed"
         );
         assert!(
             error_message
                 .as_deref()
                 .unwrap_or_default()
-                .contains("agent"),
-            "the retry row carries the failure text: {error_message:?}"
+                .contains("unknown"),
+            "the observation row names the unknown execution state: {error_message:?}"
         );
     }
 

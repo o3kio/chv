@@ -840,6 +840,32 @@ impl OperationRepository {
         Ok(true)
     }
 
+    /// #938: anchor a core-managed async operation's execution-observation
+    /// window.
+    ///
+    /// Call this on the FIRST `in_progress` ack, never at claim time: a claim
+    /// can spend its time in retry backoff or waiting for an unreachable
+    /// agent, and that queue time must not count against the executor's poll
+    /// window. The `started_at IS NULL` (or legacy empty-string) guard makes
+    /// the first observation win, so a re-dispatch can neither reset nor
+    /// extend the bound.
+    pub async fn mark_started_once(
+        &self,
+        operation_id: &OperationId,
+        started_at: &str,
+    ) -> Result<bool, StoreError> {
+        let result = sqlx::query(
+            "UPDATE operations SET started_at = ?2 \
+             WHERE operation_id = ?1 AND (started_at IS NULL OR started_at = '') \
+               AND status IN ('Accepted', 'Running', 'RetryPending')",
+        )
+        .bind(operation_id.as_str())
+        .bind(started_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     pub async fn mark_for_retry(
         &self,
         operation_id: &OperationId,
