@@ -6183,6 +6183,7 @@ mod tests {
         let orchestrator = test_orchestrator(&pool, "/tmp/937-terminal-{node_id}.sock");
         let row = AcceptedOperationRow {
             operation_id: "op-937-terminal".into(),
+            idempotency_key: "idem-op-937-terminal".into(),
             operation_type: "AttachVolume".into(),
             resource_kind: "Volume".into(),
             resource_id: "vol-937-terminal".into(),
