@@ -75,6 +75,19 @@ expect_refusal "unicast management address" --role=node \
     --control-plane-url https://192.0.2.12:8443 --node-id node-a --advertise-addr 127.0.0.1
 expect_refusal "IP literal" --role=node \
     --control-plane-url https://192.0.2.12:8443 --node-id node-a --advertise-addr node-a.lab
+expect_refusal "IP literal" --role=control-plane --control-plane-address not-an-ip
+expect_refusal "non-loopback management address" --role=control-plane --control-plane-address 127.0.0.1
+expect_refusal "DNS name" --role=control-plane --control-plane-address 192.0.2.12 --control-plane-dns 'bad dns'
+expect_refusal "--grpc-bind must be an IP:port" --role=control-plane \
+    --control-plane-address 192.0.2.12 --grpc-bind 192.0.2.12
+expect_refusal "--agent-bind must be an IP:port" --role=node \
+    --control-plane-url https://192.0.2.12:8443 --node-id node-a \
+    --advertise-addr 192.0.2.11 --bootstrap-token deadbeef \
+    --bootstrap-cert /nonexistent/c --bootstrap-key /nonexistent/k \
+    --control-plane-ca-cert /nonexistent/ca --client-ca-cert /nonexistent/client-ca \
+    --agent-bind not-a-bind
+expect_refusal "not valid with --role=control-plane" --role=control-plane \
+    --confirm-clean-pki
 
 node_base=(
     --role=node
@@ -87,6 +100,8 @@ node_base=(
     --client-ca-cert /nonexistent/cp-client-ca.crt
 )
 expect_refusal "bootstrap token" "${node_base[@]}"
+expect_refusal "not valid with --role=node" "${node_base[@]}" --bootstrap-token deadbeef \
+    --rotate-jwt-secret
 
 # Missing CA/cert inputs are also explicit.
 expect_refusal "--bootstrap-cert" --role=node \
@@ -156,6 +171,75 @@ case "${default_role}" in
     all-in-one) ;;
     *) FAIL "default role was '${default_role}', expected 'all-in-one'" ;;
 esac
+
+# A role re-run must refuse to tear down running VMs. Exercise the guard
+# directly (sourcing does not run main) with a stub process list.
+set +e
+guard_out="$(
+    set --
+    # shellcheck source=/dev/null
+    source "${INSTALL}" >/dev/null 2>&1
+    INSTALL_CHV_ROLE=node
+    INSTALL_CHV_WIPE=0
+    list_chv_vmm_processes() { printf '123 cloud-hypervisor\n'; }
+    role_reinstall_guard 2>&1
+)"
+guard_status=$?
+set -e
+if [ "${guard_status}" -ne 1 ] || [[ "${guard_out}" != *"CHV VMs are running"* ]]; then
+    FAIL "role guard did not refuse running VMs; status=${guard_status} output=${guard_out}"
+fi
+
+# A parse-time-invalid CP address must fail before any teardown. A fake
+# systemctl records the mutation that must not happen.
+guard_tmp="$(mktemp -d)"
+trap 'rm -rf "${guard_tmp}"' EXIT
+cat > "${guard_tmp}/systemctl" <<'EOF'
+#!/bin/sh
+: > "${TEARDOWN_MARKER:?}"
+EOF
+chmod +x "${guard_tmp}/systemctl"
+TEARDOWN_MARKER="${guard_tmp}/teardown" PATH="${guard_tmp}:${PATH}" \
+    bash "${INSTALL}" --role=control-plane --control-plane-address not-an-ip \
+    >/dev/null 2>&1 || true
+[ ! -e "${guard_tmp}/teardown" ] \
+    || FAIL "invalid CP address reached the destructive teardown path"
+
+# A node install on a converted CP host must refuse while CP private keys are
+# still readable by the agent, and delete them only with the explicit confirm.
+conv="${guard_tmp}/convert"
+mkdir -p "${conv}/pki" "${conv}/certs"
+: > "${conv}/pki/node-ca.key"
+: > "${conv}/certs/ca.key"
+set +e
+conv_out="$(
+    set --
+    # shellcheck source=/dev/null
+    source "${INSTALL}" >/dev/null 2>&1
+    CHV_CONFIG_DIR="$conv"
+    INSTALL_CHV_WIPE=0
+    INSTALL_CHV_CONFIRM_CLEAN_PKI=0
+    refuse_control_plane_keys_on_node 2>&1
+)"
+conv_status=$?
+set -e
+if [ "${conv_status}" -ne 1 ] || [[ "${conv_out}" != *"control-plane/all-in-one private keys"* ]]; then
+    FAIL "node conversion did not refuse CP private keys; status=${conv_status} output=${conv_out}"
+fi
+[ -e "${conv}/pki/node-ca.key" ] \
+    || FAIL "node conversion deleted a CP key before confirmation"
+
+(
+    set --
+    # shellcheck source=/dev/null
+    source "${INSTALL}" >/dev/null 2>&1
+    CHV_CONFIG_DIR="$conv"
+    INSTALL_CHV_WIPE=0
+    INSTALL_CHV_CONFIRM_CLEAN_PKI=1
+    refuse_control_plane_keys_on_node
+) >/dev/null 2>&1
+[ ! -e "${conv}/pki/node-ca.key" ] && [ ! -e "${conv}/certs/ca.key" ] \
+    || FAIL "node conversion did not delete CP keys after --confirm-clean-pki"
 
 if [ "${failures}" -ne 0 ]; then
     echo "install role negative test FAILED (${failures} failure(s))." >&2

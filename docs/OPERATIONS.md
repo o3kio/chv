@@ -353,7 +353,7 @@ For detailed step-by-step procedures covering VM snapshot restore, volume snapsh
 > topology is the single-host all-in-one install.
 > `scripts/install.sh --role=control-plane` / `--role=node` generates the
 > multi-host three-CA shape and writes the corresponding TOMLs (covered by
-> unit/contract tests and the package build, not by a bare-metal qualification
+> offline contract tests and tarball assembly, not by a bare-metal qualification
 > lane). The runbook below remains authoritative for the trust model and for
 > hand-configured deployments.
 

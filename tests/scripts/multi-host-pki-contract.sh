@@ -41,6 +41,17 @@ expect_mode() {
     fi
 }
 
+installer_ensure_multi_host_pki() {
+    local -a args=("$@")
+    (
+        set --
+        # shellcheck source=/dev/null
+        source "${REPO_ROOT}/scripts/install.sh" >/dev/null
+        CHV_USER="$(id -gn)"
+        ensure_multi_host_pki "${args[@]}"
+    )
+}
+
 CP_IP="192.168.122.12"
 CP_DNS="chv-cp.lab"
 PKI="$TMP/pki"
@@ -55,6 +66,30 @@ expect_mode "$PKI/node-ca.key" 600
 expect_mode "$PKI/cp-server.key" 600
 expect_mode "$PKI/cp-server.crt" 644
 expect_mode "$PKI/node-ca.crt" 644
+
+# The generator's 0600 keys are transient staging state. Assert the installer's
+# final installed modes/ownership: CP runs as User=chv and must read the keys.
+(
+    set --
+    # shellcheck source=/dev/null
+    source "${REPO_ROOT}/scripts/install.sh" >/dev/null
+    CHV_USER="$(id -gn)"
+    secure_multi_host_pki_modes "$PKI"
+)
+expect_mode "$PKI/node-ca.key" 640
+expect_mode "$PKI/cp-server.key" 640
+expect_mode "$PKI/cp-client.key" 640
+expect_mode "$PKI/cp-server.crt" 644
+expect_mode "$PKI/cp-server-ca.crt" 644
+if [ "$(id -u)" -eq 0 ]; then
+    want_owner="root:$(id -gn)"
+    for f in node-ca.key cp-server.key cp-server.crt; do
+        got_owner="$(stat -c '%U:%G' "$PKI/$f")"
+        [ "$got_owner" = "$want_owner" ] \
+            && pass "$f installed owner $got_owner" \
+            || FAIL "$f owner is ${got_owner}, expected ${want_owner}"
+    done
+fi
 
 for pair in "node-ca cp-server-ca" "node-ca cp-client-ca" "cp-server-ca cp-client-ca"; do
     set -- $pair
@@ -106,6 +141,76 @@ if openssl verify -CAfile "$PKI/node-ca.crt" "$PKI/cp-client.crt" >/dev/null 2>&
     FAIL "cp-client verifies against the node CA"
 else
     pass "cp-client does not verify against the node CA"
+fi
+
+# --refresh-leaves reissues only the CP leaves; the node CA (and therefore
+# every enrolled node's trust) must be byte-identical.
+ca_before="$(cat "$PKI/node-ca.crt" "$PKI/cp-server-ca.crt" "$PKI/cp-client-ca.crt" | sha256sum | awk '{print $1}')"
+"${REPO_ROOT}/scripts/gen-multi-host-pki.sh" --refresh-leaves "$PKI" 192.168.122.99 "$CP_DNS" >/dev/null
+ca_after="$(cat "$PKI/node-ca.crt" "$PKI/cp-server-ca.crt" "$PKI/cp-client-ca.crt" | sha256sum | awk '{print $1}')"
+[ "$ca_before" = "$ca_after" ] \
+    && pass "--refresh-leaves keeps the CA set" \
+    || FAIL "--refresh-leaves rotated a CA"
+openssl x509 -in "$PKI/cp-server.crt" -noout -ext subjectAltName | grep -Fq "IP Address:192.168.122.99" \
+    && pass "--refresh-leaves applies the new SAN" \
+    || FAIL "--refresh-leaves did not apply the new SAN"
+
+# Installer preflight: a missing leaf is reissued from the existing CA (safe);
+# a changed address reloads the SAN; a missing CA fails closed.
+ca_before="$(sha256sum "$PKI/node-ca.crt" | awk '{print $1}')"
+rm -f "$PKI/cp-server.crt" "$PKI/cp-server.key"
+if installer_ensure_multi_host_pki "$PKI" "$CP_IP" "$CP_DNS" >/dev/null 2>&1; then
+    [ -s "$PKI/cp-server.crt" ] && [ -s "$PKI/cp-server.key" ] \
+        && pass "installer reissues a missing CP leaf" \
+        || FAIL "installer did not recreate a missing CP leaf"
+else
+    FAIL "installer refused/mishandled a missing CP leaf"
+fi
+ca_after="$(sha256sum "$PKI/node-ca.crt" | awk '{print $1}')"
+[ "$ca_before" = "$ca_after" ] \
+    && pass "leaf reissue keeps the node CA" \
+    || FAIL "leaf reissue rotated the node CA"
+openssl x509 -in "$PKI/cp-server.crt" -noout -ext subjectAltName | grep -Fq "IP Address:${CP_IP}" \
+    && pass "installer restores the current CP SAN" \
+    || FAIL "installer did not restore the current CP SAN"
+
+# A rerun with a different management address must detect the stale SAN and
+# reissue the leaf, not silently reuse an endpoint agents cannot verify.
+ca_before="$(sha256sum "$PKI/node-ca.crt" | awk '{print $1}')"
+if installer_ensure_multi_host_pki "$PKI" 192.168.122.77 >/dev/null 2>&1; then
+    openssl x509 -in "$PKI/cp-server.crt" -noout -ext subjectAltName | grep -Fq "IP Address:192.168.122.77" \
+        && pass "installer detects a stale SAN and reissues" \
+        || FAIL "installer reused a stale SAN"
+else
+    FAIL "installer refused a stale-SAN refresh from the existing CAs"
+fi
+ca_after="$(sha256sum "$PKI/node-ca.crt" | awk '{print $1}')"
+[ "$ca_before" = "$ca_after" ] \
+    && pass "stale-SAN refresh keeps the node CA" \
+    || FAIL "stale-SAN refresh rotated the node CA"
+
+# A leaf whose key does not match its certificate is unusable; repair it from
+# the existing CA rather than failing the control plane at startup.
+openssl genrsa -out "$PKI/cp-client.key" 2048 2>/dev/null
+if installer_ensure_multi_host_pki "$PKI" 192.168.122.77 >/dev/null 2>&1; then
+    installer_cert_pub="$(openssl x509 -in "$PKI/cp-client.crt" -noout -pubkey \
+        | openssl pkey -pubin -outform DER | sha256sum | awk '{print $1}')"
+    installer_key_pub="$(openssl pkey -in "$PKI/cp-client.key" -pubout -outform DER \
+        | sha256sum | awk '{print $1}')"
+    [ "$installer_cert_pub" = "$installer_key_pub" ] \
+        && pass "installer repairs a mismatched CP key" \
+        || FAIL "installer kept a mismatched CP key"
+else
+    FAIL "installer refused to repair a mismatched CP key"
+fi
+
+BROKEN_PKI="$TMP/broken-pki"
+mkdir -p "$BROKEN_PKI"
+cp "$PKI/node-ca.crt" "$BROKEN_PKI/"
+if installer_ensure_multi_host_pki "$BROKEN_PKI" "$CP_IP" >/dev/null 2>&1; then
+    FAIL "installer accepted a PKI with missing CA files"
+else
+    pass "installer refuses an incomplete CA set instead of rotating it"
 fi
 
 # One bootstrap credential per node, named by CN and first DNS SAN.

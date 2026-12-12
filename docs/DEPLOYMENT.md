@@ -135,7 +135,8 @@ sudo "$INSTALL" --role=control-plane \
 ```
 
 This installs only `chv-controlplane`, the Web UI, and migrations; generates
-the three-CA PKI in `/etc/chv/pki`; writes `controlplane.toml` with
+the three-CA PKI in `/etc/chv/pki` on a fresh host (later runs reuse it), writes
+`controlplane.toml` with
 `deployment.topology = "multi-host"`, the `[tls]` node CA, and
 `[agent_transport] mode = "tcp"` plus `[agent_transport.tls]`; applies the
 database migrations; seeds the `admin` user exactly as the all-in-one path does;
@@ -193,11 +194,20 @@ chvctl node list    # status must be TenantReady before placement
 
 The role path refuses an unknown role, missing role inputs, a node without a
 bootstrap credential/token, and mixing a role with all-in-one-only flags. It
-does **not** mint certificates on the node and does not rotate an existing
-complete PKI on rerun.
+validates and stages every input (and the release) before stopping a service:
+a role re-run refuses to proceed while CHV VMs are running, or when persistent
+node data is present, unless `--wipe` is explicit. A control-plane re-run
+preserves the database and the shared `jwt.secret`; pass
+`--rotate-jwt-secret` to replace the secret deliberately. It does **not** mint
+certificates on the node. An existing PKI is reused, and a missing/stale
+control-plane leaf is reissued from the existing CAs without rotating the node
+CA; an incomplete CA set fails closed instead. A node install on a host that
+still carries control-plane/all-in-one private keys refuses until the operator
+passes `--confirm-clean-pki` (delete them) or `--wipe`. Installed PKI keys are
+`0640 root:chv` so the `chv` service can read them.
 
-> **Evidence boundary.** The role path is covered by unit/contract tests plus
-> the package and tarball assembly checks. `v0.4.0-rc.19+` tarballs ship the
+> **Evidence boundary.** The role path is covered by offline contract tests plus
+> tarball assembly checks. `v0.4.0-rc.19+` tarballs ship the
 > three helper scripts under `scripts/`, so no repository checkout is required.
 > A package-installed 3-node lane is still required before claiming multi-host
 > qualification; see
@@ -780,11 +790,12 @@ curl --retry 30 --retry-delay 1 --retry-connrefused -fsS \
 sudo systemctl stop chv-controlplane
 TOKEN_HASH=$(printf '%s' "$BOOTSTRAP_TOKEN" | sha256sum | awk '{print $1}')
 EXPIRES=$(date -u -d "+1 hour" '+%Y-%m-%dT%H:%M:%SZ')
-sqlite3 /var/lib/chv/controlplane.db \
+sudo runuser -u chv -- sqlite3 /var/lib/chv/controlplane.db \
   "INSERT OR IGNORE INTO bootstrap_tokens
    (token_hash, description, one_time_use, expires_at, created_at)
    VALUES ('${TOKEN_HASH}', 'Manual deploy', 1,
            '${EXPIRES}', strftime('%Y-%m-%dT%H:%M:%SZ','now'));"
+sudo chown chv:chv /var/lib/chv/controlplane.db /var/lib/chv/controlplane.db-wal /var/lib/chv/controlplane.db-shm 2>/dev/null || true
 sudo systemctl start chv-controlplane
 ```
 

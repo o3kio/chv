@@ -20,6 +20,8 @@
 #   gen-multi-host-pki.sh [options] <outdir> <cp-ip> [cp-dns]
 #
 #     --force          overwrite existing files
+#     --refresh-leaves reissue only cp-server/cp-client from the existing CAs
+#                      (safe: enrolled nodes pin the node CA, not these leaves)
 #     --months N       leaf lifetime in months (default 27)
 #     --ca-years N     CA lifetime in years (default 10)
 #
@@ -35,6 +37,7 @@
 set -euo pipefail
 
 FORCE=0
+REFRESH_LEAVES=0
 LEAF_MONTHS=27
 CA_YEARS=10
 
@@ -46,6 +49,7 @@ usage() {
 while [[ $# -gt 0 ]]; do
   case "$1" in
   --force) FORCE=1; shift ;;
+  --refresh-leaves) REFRESH_LEAVES=1; shift ;;
   --months) LEAF_MONTHS=${2:?--months needs a value}; shift 2 ;;
   --ca-years) CA_YEARS=${2:?--ca-years needs a value}; shift 2 ;;
   -h | --help) usage ;;
@@ -137,24 +141,40 @@ leaf() {
   openssl verify -CAfile "$OUT/$ca.crt" "$OUT/$name.crt" >/dev/null
 }
 
-echo "==> node CA (issues node identities at enrollment)"
-gen_ca node-ca chv-node-ca
-echo "==> control-plane server CA"
-gen_ca cp-server-ca chv-control-plane-server-ca
-echo "==> control-plane client CA"
-gen_ca cp-client-ca chv-control-plane-client-ca
+if [[ $REFRESH_LEAVES -eq 1 ]]; then
+  for f in node-ca.crt node-ca.key cp-server-ca.crt cp-server-ca.key \
+    cp-client-ca.crt cp-client-ca.key; do
+    [[ -s "$OUT/$f" ]] || {
+      echo "FATAL: --refresh-leaves requires the existing CA set ($OUT/$f is missing)" >&2
+      exit 1
+    }
+  done
+  echo "==> reissuing control-plane leaves from the existing CAs"
+  rm -f "$OUT/cp-server.crt" "$OUT/cp-server.key" \
+    "$OUT/cp-client.crt" "$OUT/cp-client.key"
+  leaf cp-server-ca cp-server chv-controlplane-server serverAuth "$(san_for)"
+  leaf cp-client-ca cp-client chv-controlplane-client clientAuth \
+    "DNS:chv-controlplane-client"
+else
+  echo "==> node CA (issues node identities at enrollment)"
+  gen_ca node-ca chv-node-ca
+  echo "==> control-plane server CA"
+  gen_ca cp-server-ca chv-control-plane-server-ca
+  echo "==> control-plane client CA"
+  gen_ca cp-client-ca chv-control-plane-client-ca
 
-echo "==> control-plane server certificate (agents verify this)"
-leaf cp-server-ca cp-server chv-controlplane-server serverAuth "$(san_for)"
+  echo "==> control-plane server certificate (agents verify this)"
+  leaf cp-server-ca cp-server chv-controlplane-server serverAuth "$(san_for)"
 
-echo "==> control-plane client identity (node listeners verify this)"
-# The CN is the allowlist token node listeners check; it is not a node id.
-leaf cp-client-ca cp-client chv-controlplane-client clientAuth \
-  "DNS:chv-controlplane-client"
+  echo "==> control-plane client identity (node listeners verify this)"
+  # The CN is the allowlist token node listeners check; it is not a node id.
+  leaf cp-client-ca cp-client chv-controlplane-client clientAuth \
+    "DNS:chv-controlplane-client"
+fi
 
 # ---------------------------------------------------------------------------
-# Separation proofs. These are the properties the control plane re-checks at
-# startup (E01.3b); failing here is cheaper than failing there.
+# Separation proofs. These are the trust-separation properties the control
+# plane depends on; failing here is cheaper than failing at startup.
 # ---------------------------------------------------------------------------
 fail() {
   echo "FATAL: $*" >&2

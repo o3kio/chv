@@ -69,7 +69,9 @@ The script:
 - puts the dialled IP (and optional DNS name) in the `cp-server` SAN;
 - proves the three CAs are distinct and that neither control-plane certificate
   verifies against the node CA;
-- refuses to overwrite existing files without `--force`;
+- refuses to overwrite existing files without `--force`; `--refresh-leaves`
+  reissues only the two control-plane leaves from the existing CAs (the node
+  CA and all enrolled-node trust stay unchanged);
 - prints the exact configuration snippets for §3 and §4.
 
 It never issues node certificates: those are minted by the control plane at
@@ -89,11 +91,24 @@ the node.
 | node-client / node-server | no (serial only in the DB) | cache + `{runtime_dir}/identity/` generations | issued at enrollment; rotation commits a new generation |
 | `bootstrap-<node-id>.crt` / `.key` | no | one node only, until enrolled | enrollment bootstrap credential (§3) |
 
-Permissions in the PKI directory: directory `0750`, private keys `0600`,
-certificates `0644`. The **node-side** bootstrap key is installed
-`0640 root:chv`, not `0600`: the agent runs as `chv` and `/etc/chv` is
-root-owned, so the agent must be able to read it. `scripts/install.sh
---role=node` applies that mode; a hand-copied pair must match it.
+**Generator output vs installed state.** The generator writes into a staging
+directory it owns: directory `0750`, private keys `0600`, certificates `0644`
+(all `root`). The control plane runs as `User=chv`, so before starting it the
+keys must be group-readable by `chv`. `scripts/install.sh --role=control-plane`
+installs the final modes; a hand-followed runbook must do the same:
+
+```bash
+sudo chown root:chv /etc/chv/pki
+sudo chmod 0750 /etc/chv/pki
+sudo chown root:chv /etc/chv/pki/*.key /etc/chv/pki/*.crt
+sudo chmod 0640 /etc/chv/pki/*.key
+sudo chmod 0644 /etc/chv/pki/*.crt
+```
+
+The **node-side** bootstrap key is installed `0640 root:chv`, not `0600`: the
+agent runs as `chv` and `/etc/chv` is root-owned, so the agent must be able to
+read it. `scripts/install.sh --role=node` applies that mode; a hand-copied pair
+must match it.
 
 ### Enrollment bootstrap credential
 
@@ -382,7 +397,7 @@ openssl s_client -connect 192.168.122.11:9443 \
 | Credential | Mechanism | Operator action |
 |---|---|---|
 | node-client / node-server | automatic, every 12 h (`rotate_certificate_serials` CAS + denylist) | none; a successful rotation advances `agent_endpoint_generation` and atomically publishes a new identity generation, then the live listener reloads in-process. A failed rotation before the commit leaves the previous generation live and the cache unchanged; a cache-save failure after the commit keeps the new generation authoritative and is repaired at startup |
-| control-plane server certificate | manual | replace `server_cert_path`/`server_key_path`, restart; agents verify on reconnect |
+| control-plane server certificate | manual | change `--control-plane-address`/`--control-plane-dns` and rerun: the installer detects a stale SAN and reissues the leaf from the existing CA; otherwise replace `server_cert_path`/`server_key_path`, restart; agents verify on reconnect |
 | control-plane client identity | manual | replace `[agent_transport.tls].client_*`, restart; a node listener accepts the new CN-identical certificate without a config change |
 | node CA | out of scope for v1 | re-enrollment |
 | control-plane CAs | out of scope for v1 | re-enrollment |

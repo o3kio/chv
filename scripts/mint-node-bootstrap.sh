@@ -104,11 +104,12 @@ Insert the token hash on the control-plane host with the control plane
 stopped (see docs/DEPLOYMENT.md §10):
 
   sudo systemctl stop chv-controlplane
-  sqlite3 '${DB_PATH}' \\
+  sudo runuser -u chv -- sqlite3 '${DB_PATH}' \\
     "INSERT OR IGNORE INTO bootstrap_tokens
        (token_hash, description, one_time_use, expires_at, created_at)
      VALUES ('${TOKEN_HASH}', 'node ${NODE_ID}', 1,
              '${EXPIRES}', strftime('%Y-%m-%dT%H:%M:%SZ','now'));"
+  sudo chown chv:chv '${DB_PATH}' '${DB_PATH}-wal' '${DB_PATH}-shm' 2>/dev/null || true
   sudo systemctl start chv-controlplane
 
 The token is single-use. After the node reports TenantReady, delete the

@@ -26,11 +26,8 @@ set --
 source "${REPO_ROOT}/scripts/install.sh" >/dev/null
 
 CHV_CONFIG_DIR="$OUT"
-# shellcheck disable=SC2034  # consumed by the sourced renderer functions
 CHV_DATA_DIR="$OUT/data"
-# shellcheck disable=SC2034
 CHV_UI_DIR="$OUT/ui"
-# shellcheck disable=SC2034
 CHV_MIGRATIONS_DIR="$OUT/migrations"
 # shellcheck disable=SC2034
 CHV_MONITORING_MIGRATIONS_DIR="$OUT/monitoring-migrations"

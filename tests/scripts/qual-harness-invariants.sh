@@ -1001,17 +1001,4 @@ else
     printf '%s\n' "$bootstrap_out" >&2
 fi
 
-# cluster-1.0 E01: the multi-host PKI generator, bootstrap mint helper, and the
-# role-installer TOMLs are contract surfaces. Keep them in the qual harness so a
-# change to the scripts cannot silently diverge from what install.sh emits.
-multi_host_test="${REPO_ROOT}/tests/scripts/multi-host-pki-contract.sh"
-if [ ! -x "$multi_host_test" ]; then
-    fail "multi-host PKI contract test is missing or not executable"
-elif multi_host_out="$("$multi_host_test" 2>&1)"; then
-    pass "multi-host PKI + role-config contract holds"
-else
-    fail "multi-host PKI + role-config contract regressed"
-    printf '%s\n' "$multi_host_out" >&2
-fi
-
 exit "$rc"
