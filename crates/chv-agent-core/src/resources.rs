@@ -251,6 +251,30 @@ impl HostResourceController for AgentResourceController {
         Ok(closed)
     }
 
+    async fn prepare_volume_snapshot(
+        &self,
+        volume_id: &str,
+        snapshot_name: &str,
+        operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
+        let mut client = StordClient::connect(&self.stord_socket).await?;
+        client
+            .prepare_snapshot_checked(volume_id, snapshot_name, operation_id)
+            .await
+    }
+
+    async fn prepare_volume_clone(
+        &self,
+        source_volume_id: &str,
+        clone_name: &str,
+        operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
+        let mut client = StordClient::connect(&self.stord_socket).await?;
+        client
+            .prepare_clone_checked(source_volume_id, clone_name, operation_id)
+            .await
+    }
+
     async fn ensure_network_topology(
         &self,
         network_id: &str,

@@ -23,6 +23,8 @@ pub enum RuntimeFailure {
     Unsupported,
     NotFound,
     Conflict,
+    /// E04 clone capacity refusal: the destination lacks space for the copy.
+    ResourceExhausted,
     RuntimeUnavailable,
     Internal,
 }
@@ -33,6 +35,7 @@ impl RuntimeFailure {
             Self::Unsupported => "UNSUPPORTED",
             Self::NotFound => "NOT_FOUND",
             Self::Conflict => "CONFLICT",
+            Self::ResourceExhausted => "RESOURCE_EXHAUSTED",
             Self::RuntimeUnavailable => "RUNTIME_UNAVAILABLE",
             Self::Internal => "INTERNAL",
         };
@@ -157,13 +160,15 @@ struct Work {
 /// includes its source) plus the journal subject as a safety union when the
 /// request envelope cannot be parsed.
 ///
-/// The fallback locks only the journal subject (a clone's target). That is
-/// safe today because the runtime returns `Unsupported` for
-/// `SnapshotVolume`/`CloneVolume`/`SnapshotVm` before any effect, so no work
-/// reads the source under a lock set this fallback derived. **Before enabling
-/// a clone execution path, this fallback must be revisited**: an unparseable
-/// clone envelope must not let an effect run that reads the source without
-/// holding the source lock.
+/// The fallback locks only the journal subject (a clone's target). E04 makes
+/// that safe by construction: the runtime de-envelopes the request before any
+/// effect and returns `InvalidRequest` for a value that is not the canonical
+/// envelope, so an unparseable clone can never read the source at all. The
+/// only effect-free execution this fallback can admit is the typed refusal;
+/// the runtime-side `unparseable_clone_envelope_has_no_side_effects` test pins
+/// that invariant (zero controller calls), and E04 clone execution always
+/// arrives through a canonical envelope whose `lock_subjects` contains BOTH
+/// source and target.
 fn lock_subjects_for_entry(entry: &OperationJournalEntry) -> Vec<OperationSubject> {
     let mut locks = match CanonicalRequest::try_from_value(&entry.request) {
         Ok(Some(request)) => request.command.lock_subjects(),

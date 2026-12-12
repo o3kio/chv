@@ -9,9 +9,9 @@
 use cellhv_core_executor::{CoreVmRuntime, RuntimeFailure};
 use cellhv_core_operations::{MutationCommand, OperationJournalEntry};
 use cellhv_core_types::{
-    BootSpec, ComputeSpec, NetworkAttachmentRef, ObservedPowerState, Operation, OperationId,
-    OperationKind, OperationStatus, OperationSubject, RequestedPowerState, ResourceVersion,
-    StorageAttachmentRef, VmDefinition, VmId, VolumeId,
+    BootSpec, ComputeSpec, IdempotencyKey, NetworkAttachmentRef, ObservedPowerState, Operation,
+    OperationId, OperationKind, OperationRequestMetadata, OperationStatus, OperationSubject,
+    RequestedPowerState, ResourceVersion, StorageAttachmentRef, VmDefinition, VmId, VolumeId,
 };
 use chv_agent_runtime_ch::core_runtime::CloudHypervisorCoreRuntime;
 use chv_agent_runtime_ch::mock::{MockCloudHypervisorAdapter, MockHostResourceController};
@@ -2009,13 +2009,6 @@ async fn update_attach_detach_are_unsupported() {
                 attachment_id: format!("{vm_id}-netx"),
             },
         ),
-        (
-            OperationKind::SnapshotVm,
-            MutationCommand::SnapshotVm {
-                vm_id: vm.clone(),
-                snapshot_name: "snap-vm".to_string(),
-            },
-        ),
     ];
     for (op_index, (kind, command)) in cases.into_iter().enumerate() {
         let result = h
@@ -2032,47 +2025,328 @@ async fn update_attach_detach_are_unsupported() {
             "{kind:?} must be Unsupported, got {result:?}"
         );
     }
+}
 
-    // Volume-subject commands go through the same fail-closed arm; E04 PR1
-    // journals them but executes nothing.
-    let source = VolumeId::new("vol-f-source").expect("volume id");
-    let target = VolumeId::new("vol-f-target").expect("volume id");
-    let volume_cases: Vec<(OperationKind, &str, MutationCommand)> = vec![
-        (
+#[tokio::test]
+async fn volume_snapshot_executes_through_the_resource_controller() {
+    let h = harness(None);
+    let volume_id = VolumeId::new("vol-e04").expect("volume id");
+    let command = MutationCommand::SnapshotVolume {
+        volume_id: volume_id.clone(),
+        snapshot_name: "snap-e04".to_string(),
+        source_generation: ResourceVersion::new(3).expect("version"),
+    };
+    let result = h
+        .runtime
+        .execute(volume_entry(
             OperationKind::SnapshotVolume,
-            "vol-f-source",
-            MutationCommand::SnapshotVolume {
-                volume_id: source.clone(),
-                snapshot_name: "snap-vol".to_string(),
-                source_generation: ResourceVersion::new(1).expect("version"),
-            },
-        ),
-        (
+            volume_id.as_str(),
+            "op-snap-e04",
+            envelope(command),
+        ))
+        .await;
+    assert!(
+        result.is_ok(),
+        "a volume snapshot must execute through stord: {result:?}"
+    );
+    assert_eq!(
+        h.controller.snapshot_calls.lock().unwrap().clone(),
+        vec![("vol-e04".to_string(), "snap-e04".to_string())],
+        "the source volume and snapshot name must reach the storage seam"
+    );
+    assert_eq!(
+        calls(&h.controller),
+        vec!["snapshot:vol-e04:snap-e04".to_string()],
+        "no other storage side effect may run"
+    );
+}
+
+#[tokio::test]
+async fn clone_executes_through_the_resource_controller() {
+    let h = harness(None);
+    let source = VolumeId::new("vol-e04-src").expect("volume id");
+    let target = VolumeId::new("vol-e04-dst").expect("volume id");
+    let command = MutationCommand::CloneVolume {
+        source_volume_id: source.clone(),
+        target_volume_id: target.clone(),
+        snapshot_name: target.as_str().to_string(),
+        source_generation: ResourceVersion::new(3).expect("version"),
+    };
+    let result = h
+        .runtime
+        .execute(volume_entry(
             OperationKind::CloneVolume,
-            "vol-f-target",
-            MutationCommand::CloneVolume {
+            target.as_str(),
+            "op-clone-e04",
+            envelope(command),
+        ))
+        .await;
+    assert!(
+        result.is_ok(),
+        "a clone must execute through stord: {result:?}"
+    );
+    assert_eq!(
+        h.controller.clone_calls.lock().unwrap().clone(),
+        vec![("vol-e04-src".to_string(), "vol-e04-dst".to_string())],
+        "the source is read and the target names the new artifact"
+    );
+}
+
+#[tokio::test]
+async fn unparseable_clone_envelope_has_no_side_effects() {
+    // E04: the executor's lock-set fallback only has the journal subject
+    // (the clone target) when the envelope cannot be parsed. That is safe
+    // because the runtime refuses BEFORE any effect, so it can never read
+    // the source without the source lock. Pin the zero-effect invariant.
+    let h = harness(None);
+    let request = serde_json::json!({
+        "command": {
+            "CloneVolume": {
+                "source_volume_id": "vol-e04-src",
+                "target_volume_id": "vol-e04-dst",
+                "snapshot_name": "vol-e04-dst",
+                "source_generation": 3
+            }
+        }
+        // `expected_vm_version` deliberately missing: not the canonical
+        // envelope shape, so it is unparseable.
+    });
+    let result = h
+        .runtime
+        .execute(volume_entry(
+            OperationKind::CloneVolume,
+            "vol-e04-dst",
+            "op-clone-unparseable",
+            request,
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::InvalidRequest)),
+        "an unparseable clone must fail closed, got {result:?}"
+    );
+    assert!(
+        calls(&h.controller).is_empty(),
+        "no controller side effect may run: {:?}",
+        calls(&h.controller)
+    );
+    assert!(h.controller.clone_calls.lock().unwrap().is_empty());
+    assert!(h.controller.snapshot_calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn snapshot_vm_pauses_snapshots_and_resumes_a_running_guest() {
+    let h = harness(None);
+    h.adapter.seed_vm("vm-e04-snap", "Running");
+    let command = MutationCommand::SnapshotVm {
+        vm_id: VmId::new("vm-e04-snap").expect("vm id"),
+        snapshot_name: "/tmp/vm-e04-snap".to_string(),
+    };
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::SnapshotVm,
+            "vm-e04-snap",
+            "op-vm-snap",
+            envelope(command),
+        ))
+        .await;
+    assert!(
+        result.is_ok(),
+        "running VM snapshot must succeed: {result:?}"
+    );
+    assert_eq!(
+        h.adapter.lifecycle_calls.lock().unwrap().clone(),
+        vec![
+            "pause:vm-e04-snap".to_string(),
+            "snapshot:vm-e04-snap:/tmp/vm-e04-snap".to_string(),
+            "resume:vm-e04-snap".to_string(),
+        ],
+        "the pause window must wrap exactly the snapshot"
+    );
+    assert_eq!(
+        h.adapter
+            .vm_states
+            .lock()
+            .unwrap()
+            .get("vm-e04-snap")
+            .map(String::as_str),
+        Some("Running"),
+        "the guest must be running after the snapshot"
+    );
+}
+
+#[tokio::test]
+async fn snapshot_vm_of_a_stopped_guest_skips_the_pause_window() {
+    let h = harness(None);
+    h.adapter.seed_vm("vm-e04-stopped", "Stopped");
+    let command = MutationCommand::SnapshotVm {
+        vm_id: VmId::new("vm-e04-stopped").expect("vm id"),
+        snapshot_name: "/tmp/vm-e04-stopped".to_string(),
+    };
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::SnapshotVm,
+            "vm-e04-stopped",
+            "op-vm-snap-stopped",
+            envelope(command),
+        ))
+        .await;
+    assert!(
+        result.is_ok(),
+        "stopped VM snapshot must succeed: {result:?}"
+    );
+    assert_eq!(
+        h.adapter.lifecycle_calls.lock().unwrap().clone(),
+        vec!["snapshot:vm-e04-stopped:/tmp/vm-e04-stopped".to_string()],
+        "a stopped guest is not paused or resumed"
+    );
+    assert!(h.adapter.pause_calls.lock().unwrap().is_empty());
+    assert!(h.adapter.resume_calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn failed_running_vm_snapshot_still_resumes_the_guest() {
+    let h = harness(None);
+    h.adapter.seed_vm("vm-e04-fail", "Running");
+    *h.adapter.fail_snapshot.lock().unwrap() = true;
+    let command = MutationCommand::SnapshotVm {
+        vm_id: VmId::new("vm-e04-fail").expect("vm id"),
+        snapshot_name: "/tmp/vm-e04-fail".to_string(),
+    };
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::SnapshotVm,
+            "vm-e04-fail",
+            "op-vm-snap-fail",
+            envelope(command),
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::Internal)),
+        "a failed snapshot must fail the operation, got {result:?}"
+    );
+    assert_eq!(
+        h.adapter.lifecycle_calls.lock().unwrap().clone(),
+        vec![
+            "pause:vm-e04-fail".to_string(),
+            "resume:vm-e04-fail".to_string(),
+        ],
+        "resume must still run after a failed snapshot"
+    );
+    assert_eq!(
+        h.adapter
+            .vm_states
+            .lock()
+            .unwrap()
+            .get("vm-e04-fail")
+            .map(String::as_str),
+        Some("Running")
+    );
+}
+
+#[tokio::test]
+async fn snapshot_vm_of_an_unknown_guest_fails_closed() {
+    let h = harness(None);
+    let command = MutationCommand::SnapshotVm {
+        vm_id: VmId::new("vm-e04-missing").expect("vm id"),
+        snapshot_name: "/tmp/vm-e04-missing".to_string(),
+    };
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::SnapshotVm,
+            "vm-e04-missing",
+            "op-vm-snap-missing",
+            envelope(command),
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::NotFound)),
+        "an unknown guest must fail closed as NotFound, got {result:?}"
+    );
+    assert!(h.adapter.lifecycle_calls.lock().unwrap().is_empty());
+}
+
+/// Restart mid-copy at the runtime layer: the clone was claimed (Running)
+/// when the agent died. The executor must surface it as `InspectRequired`
+/// and never hand it to the runtime, so the real runtime performs zero
+/// storage effects (the copy may have partially written the target).
+#[tokio::test]
+async fn restart_mid_clone_never_reaches_the_runtime() {
+    use cellhv_core_operations::{AuthorityActor, OperationService, SubmitMutation};
+    use cellhv_core_store::CoreStore;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = CoreStore::create_new(&dir.path().join("core.db")).expect("core store");
+    let (authority, execution, join) =
+        AuthorityActor::spawn_with_execution(OperationService::new(store), 8).expect("actor");
+
+    let operation_id = OperationId::new("op-restart-clone").expect("operation id");
+    let source = VolumeId::new("vol-restart-src").expect("volume id");
+    let target = VolumeId::new("vol-restart-dst").expect("volume id");
+    authority
+        .submit(SubmitMutation {
+            operation_id: operation_id.clone(),
+            idempotency_scope: "e04-restart".to_string(),
+            idempotency_key: IdempotencyKey::new("op-restart-clone").expect("key"),
+            expected_vm_version: None,
+            metadata: OperationRequestMetadata {
+                requested_by: "test-requester".to_string(),
+                external_operation_id: "op-restart-clone".to_string(),
+                request_unix_ms: 1_700_000_000_000,
+                legacy_generation: Some(1),
+            },
+            command: MutationCommand::CloneVolume {
                 source_volume_id: source,
-                target_volume_id: target,
-                snapshot_name: "snap-clone".to_string(),
+                target_volume_id: target.clone(),
+                snapshot_name: target.as_str().to_string(),
                 source_generation: ResourceVersion::new(1).expect("version"),
             },
-        ),
-    ];
-    for (op_index, (kind, subject, command)) in volume_cases.into_iter().enumerate() {
-        let result = h
-            .runtime
-            .execute(volume_entry(
-                kind,
-                subject,
-                &format!("op-{}-{}", kind_name(kind), op_index),
-                envelope(command),
-            ))
-            .await;
-        assert!(
-            matches!(result, Err(RuntimeFailure::Unsupported)),
-            "{kind:?} must be Unsupported, got {result:?}"
-        );
-    }
+        })
+        .await
+        .expect("clone must journal");
+
+    // The dead agent's attempt claimed the clone, then the process died
+    // mid-copy. Restart classification marks it in doubt.
+    execution
+        .claim_attempt(
+            operation_id.clone(),
+            cellhv_core_operations::AttemptToken::new("dead-attempt").expect("token"),
+        )
+        .await
+        .expect("claim");
+    execution
+        .classify_restart_interrupted()
+        .await
+        .expect("classify");
+
+    let h = harness(None);
+    let controller = h.controller.clone();
+    let runtime: Arc<dyn CoreVmRuntime> = h.runtime.clone();
+    let executor =
+        cellhv_core_executor::JournalExecutor::start(execution, runtime, 1, 2).expect("executor");
+    let report = executor.scan_ready().await.expect("scan");
+    assert_eq!(
+        report.inspect_required,
+        vec![operation_id],
+        "a mid-copy clone must be surfaced for inspection"
+    );
+    assert!(
+        report.scheduled.is_empty(),
+        "an in-doubt copy must never be retried automatically"
+    );
+    assert!(
+        calls(&controller).is_empty(),
+        "the runtime must not run any storage effect: {:?}",
+        calls(&controller)
+    );
+    assert!(controller.clone_calls.lock().unwrap().is_empty());
+
+    executor.shutdown().await.expect("executor shutdown");
+    authority.shutdown().await.expect("authority shutdown");
+    join.join().await.expect("actor join");
 }
 
 fn kind_name(kind: OperationKind) -> &'static str {

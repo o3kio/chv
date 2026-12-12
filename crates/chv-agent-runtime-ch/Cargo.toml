@@ -25,5 +25,6 @@ cellhv-core-executor = { version = "0.1.0", path = "../cellhv-core-executor" }
 cellhv-core-operations = { version = "0.1.0", path = "../cellhv-core-operations" }
 
 [dev-dependencies]
+cellhv-core-store = { version = "0.1.0", path = "../cellhv-core-store" }
 tempfile = { workspace = true }
 serde-saphyr = { version = "2.0", default-features = false, features = ["deserialize"] }

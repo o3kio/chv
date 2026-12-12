@@ -64,6 +64,12 @@ pub struct MockHostResourceController {
     /// default; tests add sessions explicitly to model a restart where the
     /// cache handle died but stord's durable session row survived.
     pub volume_sessions: Arc<Mutex<Vec<MockVolumeSession>>>,
+    /// `(volume_id, snapshot_name)` passed to `prepare_volume_snapshot`
+    /// (E04), in call order.
+    pub snapshot_calls: Arc<Mutex<Vec<(String, String)>>>,
+    /// `(source_volume_id, clone_name)` passed to `prepare_volume_clone`
+    /// (E04), in call order.
+    pub clone_calls: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 impl MockHostResourceController {
@@ -80,6 +86,8 @@ impl MockHostResourceController {
             open_locators: Arc::new(Mutex::new(Vec::new())),
             open_read_only: Arc::new(Mutex::new(Vec::new())),
             volume_sessions: Arc::new(Mutex::new(Vec::new())),
+            snapshot_calls: Arc::new(Mutex::new(Vec::new())),
+            clone_calls: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -248,6 +256,36 @@ impl HostResourceController for MockHostResourceController {
         Ok(count)
     }
 
+    async fn prepare_volume_snapshot(
+        &self,
+        volume_id: &str,
+        snapshot_name: &str,
+        _operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
+        self.begin_step("snapshot")?;
+        self.record("snapshot", &format!("{volume_id}:{snapshot_name}"));
+        self.snapshot_calls
+            .lock()
+            .unwrap()
+            .push((volume_id.to_string(), snapshot_name.to_string()));
+        Ok(())
+    }
+
+    async fn prepare_volume_clone(
+        &self,
+        source_volume_id: &str,
+        clone_name: &str,
+        _operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
+        self.begin_step("clone")?;
+        self.record("clone", &format!("{source_volume_id}:{clone_name}"));
+        self.clone_calls
+            .lock()
+            .unwrap()
+            .push((source_volume_id.to_string(), clone_name.to_string()));
+        Ok(())
+    }
+
     async fn ensure_network_topology(
         &self,
         network_id: &str,
@@ -375,8 +413,20 @@ pub struct MockCloudHypervisorAdapter {
     /// `stop_vm`/`resume_vm` update it so state-transition tests can assert
     /// the adapter's observed state.
     pub vm_states: Arc<Mutex<HashMap<String, String>>>,
+    /// When true, `snapshot_vm` fails deterministically (generic `Internal`)
+    /// without recording the artifact. Lets E04 tests pin that a failed
+    /// running-VM snapshot still resumes the guest.
+    pub fail_snapshot: Arc<Mutex<bool>>,
     /// VM ids passed to `pause_vm`, in call order.
     pub pause_calls: Arc<Mutex<Vec<String>>>,
+    /// VM ids passed to `resume_vm`, in call order (E04 pause window).
+    pub resume_calls: Arc<Mutex<Vec<String>>>,
+    /// `(vm_id, destination)` passed to `snapshot_vm`, in call order (E04).
+    pub snapshot_calls: Arc<Mutex<Vec<(String, String)>>>,
+    /// Relative ordering of the VM snapshot lifecycle: `pause:<vm>`,
+    /// `snapshot:<vm>:<destination>`, `resume:<vm>`. Lets E04 tests pin the
+    /// pause → consistent snapshot → resume window exactly.
+    pub lifecycle_calls: Arc<Mutex<Vec<String>>>,
 }
 
 impl MockCloudHypervisorAdapter {
@@ -502,6 +552,10 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
 
     async fn pause_vm(&self, vm_id: &str, _operation_id: Option<&str>) -> Result<(), ChvError> {
         self.pause_calls.lock().unwrap().push(vm_id.to_string());
+        self.lifecycle_calls
+            .lock()
+            .unwrap()
+            .push(format!("pause:{vm_id}"));
         if self.vms.lock().unwrap().contains_key(vm_id) {
             self.vm_states
                 .lock()
@@ -512,6 +566,11 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
     }
 
     async fn resume_vm(&self, vm_id: &str, _operation_id: Option<&str>) -> Result<(), ChvError> {
+        self.resume_calls.lock().unwrap().push(vm_id.to_string());
+        self.lifecycle_calls
+            .lock()
+            .unwrap()
+            .push(format!("resume:{vm_id}"));
         if self.vms.lock().unwrap().contains_key(vm_id) {
             self.vm_states
                 .lock()
@@ -589,10 +648,23 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
 
     async fn snapshot_vm(
         &self,
-        _vm_id: &str,
-        _destination: &str,
+        vm_id: &str,
+        destination: &str,
         _operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
+        if std::mem::take(&mut *self.fail_snapshot.lock().unwrap()) {
+            return Err(ChvError::Internal {
+                reason: "forced snapshot failure (fail_snapshot knob)".to_string(),
+            });
+        }
+        self.snapshot_calls
+            .lock()
+            .unwrap()
+            .push((vm_id.to_string(), destination.to_string()));
+        self.lifecycle_calls
+            .lock()
+            .unwrap()
+            .push(format!("snapshot:{vm_id}:{destination}"));
         Ok(())
     }
 

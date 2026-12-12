@@ -336,6 +336,12 @@ impl CloudHypervisorCoreRuntime {
             ChvError::InvalidArgument { .. } | ChvError::BadRequest { .. } => {
                 RuntimeFailure::InvalidRequest
             }
+            // E04: an unsupported backend is a durable refusal, never a
+            // silent success. `Unsupported` is the executor's typed
+            // terminal outcome (same family as the old fail-closed arm).
+            ChvError::SnapshotUnsupportedBackend { .. } => RuntimeFailure::Unsupported,
+            ChvError::SnapshotInUse { .. } => RuntimeFailure::Conflict,
+            ChvError::CloneCapacity { .. } => RuntimeFailure::ResourceExhausted,
             ChvError::BackendUnavailable { .. } | ChvError::NetworkUnavailable { .. } => {
                 RuntimeFailure::RuntimeUnavailable
             }
@@ -1284,6 +1290,130 @@ impl CloudHypervisorCoreRuntime {
         }
         Ok(())
     }
+
+    /// Execute a volume snapshot (E04).
+    ///
+    /// The executor already holds the source volume's single-writer lock for
+    /// this operation's whole duration (`MutationCommand::lock_subjects`), so
+    /// no other journaled writer can touch the source while stord copies it.
+    /// The backend does the actual copy through its session; a timeout or
+    /// crash leaves the operation non-terminal and the restart classifier
+    /// marks it `InspectRequired` rather than retrying the copy blindly.
+    async fn snapshot_volume(
+        &self,
+        operation: &OperationJournalEntry,
+        op_id: &str,
+    ) -> Result<Option<serde_json::Value>, RuntimeFailure> {
+        let MutationCommand::SnapshotVolume {
+            volume_id,
+            snapshot_name,
+            ..
+        } = Self::request_command(&operation.request)?
+        else {
+            return Err(RuntimeFailure::InvalidRequest);
+        };
+        // Defense in depth: even a journal row that bypassed the authority
+        // gate must not turn a backend file name into a path primitive.
+        if !is_safe_resource_id(volume_id.as_str()) || !is_safe_resource_id(&snapshot_name) {
+            return Err(RuntimeFailure::InvalidRequest);
+        }
+        self.resources
+            .prepare_volume_snapshot(volume_id.as_str(), &snapshot_name, Some(op_id))
+            .await
+            .map_err(Self::map_err)?;
+        Ok(None)
+    }
+
+    /// Execute a volume clone (E04).
+    ///
+    /// Holds both the target (journal subject) and source volume locks for
+    /// the copy window via the executor's lock set; the source is read-only
+    /// and the target is the only writer of the new artifact. A crash mid-copy
+    /// is never retried blindly (restart disposition `InspectRequired`).
+    async fn clone_volume(
+        &self,
+        operation: &OperationJournalEntry,
+        op_id: &str,
+    ) -> Result<Option<serde_json::Value>, RuntimeFailure> {
+        let MutationCommand::CloneVolume {
+            source_volume_id,
+            target_volume_id,
+            snapshot_name,
+            ..
+        } = Self::request_command(&operation.request)?
+        else {
+            return Err(RuntimeFailure::InvalidRequest);
+        };
+        if !is_safe_resource_id(source_volume_id.as_str())
+            || !is_safe_resource_id(target_volume_id.as_str())
+            || !is_safe_resource_id(&snapshot_name)
+        {
+            return Err(RuntimeFailure::InvalidRequest);
+        }
+        self.resources
+            .prepare_volume_clone(source_volume_id.as_str(), &snapshot_name, Some(op_id))
+            .await
+            .map_err(Self::map_err)?;
+        Ok(None)
+    }
+
+    /// Execute a VM snapshot (E04).
+    ///
+    /// A running guest is paused first so the hypervisor snapshot is
+    /// crash-consistent, then resumed whether the snapshot succeeded or
+    /// failed (a failed snapshot must never leave the guest paused). A
+    /// non-running guest is snapshotted directly; a backend that cannot
+    /// snapshot it fails closed (typed error, never a false success).
+    async fn snapshot_vm(
+        &self,
+        operation: &OperationJournalEntry,
+        op_id: &str,
+    ) -> Result<Option<serde_json::Value>, RuntimeFailure> {
+        let MutationCommand::SnapshotVm {
+            vm_id,
+            snapshot_name,
+        } = Self::request_command(&operation.request)?
+        else {
+            return Err(RuntimeFailure::InvalidRequest);
+        };
+        if !is_safe_resource_id(vm_id.as_str()) {
+            return Err(RuntimeFailure::InvalidRequest);
+        }
+        let state = self
+            .adapter
+            .vm_info(vm_id.as_str())
+            .await
+            .map_err(Self::map_err)?;
+        let was_running = state.state.eq_ignore_ascii_case("running");
+        if was_running {
+            self.adapter
+                .pause_vm(vm_id.as_str(), Some(op_id))
+                .await
+                .map_err(Self::map_err)?;
+        }
+        let snapshot_result = self
+            .adapter
+            .snapshot_vm(vm_id.as_str(), &snapshot_name, Some(op_id))
+            .await;
+        let resume_result = if was_running {
+            Some(self.adapter.resume_vm(vm_id.as_str(), Some(op_id)).await)
+        } else {
+            None
+        };
+        if let Some(Err(error)) = &resume_result {
+            warn!(
+                vm_id = vm_id.as_str(),
+                operation_id = op_id,
+                error = ?error,
+                "vm snapshot resume failed; the guest may remain paused"
+            );
+        }
+        snapshot_result.map_err(Self::map_err)?;
+        if let Some(Err(error)) = resume_result {
+            return Err(Self::map_err(error));
+        }
+        Ok(None)
+    }
 }
 
 #[async_trait::async_trait]
@@ -1320,6 +1450,11 @@ impl CoreVmRuntime for CloudHypervisorCoreRuntime {
                 self.start_with_fence(&operation, op_id).await?;
                 Ok(None)
             }
+            // E04 snapshot/clone execute through the Core executor; the
+            // executor's lock set keeps the source volume single-writer.
+            OperationKind::SnapshotVolume => self.snapshot_volume(&operation, op_id).await,
+            OperationKind::CloneVolume => self.clone_volume(&operation, op_id).await,
+            OperationKind::SnapshotVm => self.snapshot_vm(&operation, op_id).await,
             // Out-of-RC-lifecycle in M2.2a: these mutate a running VM's
             // attachment set, which needs the M2.2b/M3 projection work and
             // durable handle bookkeeping. Fail closed and honest (Unsupported)
@@ -1329,10 +1464,7 @@ impl CoreVmRuntime for CloudHypervisorCoreRuntime {
             | OperationKind::AttachVolume
             | OperationKind::DetachVolume
             | OperationKind::AttachNetwork
-            | OperationKind::DetachNetwork
-            | OperationKind::SnapshotVolume
-            | OperationKind::CloneVolume
-            | OperationKind::SnapshotVm => Err(RuntimeFailure::Unsupported),
+            | OperationKind::DetachNetwork => Err(RuntimeFailure::Unsupported),
         }
     }
 }
@@ -1378,6 +1510,37 @@ mod tests {
             empty,
             chv_common::hypervisor::HypervisorOverrides::default()
         );
+    }
+
+    #[test]
+    fn e04_snapshot_refusals_map_to_typed_public_failures() {
+        // The executor journals only the public-safe code. Keep the E04
+        // contract mapping explicit so an unsupported backend stays a
+        // fail-closed `Unsupported` (never a false success), an in-use source
+        // is a conflict, and a capacity refusal is distinct from a generic
+        // `Internal`.
+        assert!(matches!(
+            CloudHypervisorCoreRuntime::map_err(ChvError::SnapshotUnsupportedBackend {
+                volume_id: "vol-1".to_string(),
+                backend: "nfs".to_string(),
+                reason: "remote snapshot unsupported".to_string(),
+            }),
+            RuntimeFailure::Unsupported
+        ));
+        assert!(matches!(
+            CloudHypervisorCoreRuntime::map_err(ChvError::SnapshotInUse {
+                volume_id: "vol-1".to_string(),
+                reason: "attached to a running VM".to_string(),
+            }),
+            RuntimeFailure::Conflict
+        ));
+        assert!(matches!(
+            CloudHypervisorCoreRuntime::map_err(ChvError::CloneCapacity {
+                volume_id: "vol-1".to_string(),
+                reason: "destination full".to_string(),
+            }),
+            RuntimeFailure::ResourceExhausted
+        ));
     }
 
     #[test]

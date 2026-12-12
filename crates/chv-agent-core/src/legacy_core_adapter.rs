@@ -32,7 +32,9 @@ pub struct LegacyRequestMeta {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LegacyVersionContext {
     pub desired_generation: u64,
-    pub expected_core_version: ResourceVersion,
+    /// Expected Core VM version for VM-subject mutations. Volume snapshot/
+    /// clone commands are volume-subject and carry no VM version.
+    pub expected_core_version: Option<ResourceVersion>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -46,11 +48,51 @@ pub struct LegacyMutationIntent {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum LegacyVmMutation {
-    Create { vm_id: String, spec: Box<VmSpec> },
-    Start { vm_id: String },
-    Stop { vm_id: String, force: bool },
-    Reboot { vm_id: String, force: bool },
-    Delete { vm_id: String, force: bool },
+    Create {
+        vm_id: String,
+        spec: Box<VmSpec>,
+    },
+    Start {
+        vm_id: String,
+    },
+    Stop {
+        vm_id: String,
+        force: bool,
+    },
+    Reboot {
+        vm_id: String,
+        force: bool,
+    },
+    Delete {
+        vm_id: String,
+        force: bool,
+    },
+    Snapshot {
+        vm_id: String,
+        snapshot_name: String,
+    },
+}
+
+/// The legacy volume snapshot/clone vocabulary (E04).
+///
+/// These commands journal against a volume subject, so they cannot use
+/// [`LegacyVmMutation`] / [`adapt_legacy_vm_mutation`]: the Core command
+/// carries no `expected_vm_version` and binds its source generation inside
+/// the command instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LegacyVolumeMutation {
+    Snapshot {
+        volume_id: String,
+        snapshot_name: String,
+    },
+    Clone {
+        source_volume_id: String,
+        target_volume_id: String,
+        /// Materialized artifact name for the copy. The legacy clone RPC has
+        /// no snapshot-name field; the target volume id is the clone name
+        /// the stord local backend navigates (`{target}.img`).
+        clone_name: String,
+    },
 }
 
 /// Translate a legacy request without executing or persisting it.
@@ -102,6 +144,20 @@ pub fn adapt_legacy_vm_mutation(
             let vm_id = VmId::new(vm_id)?;
             (vm_id.clone(), MutationCommand::DeleteVm { vm_id })
         }
+        LegacyVmMutation::Snapshot {
+            vm_id,
+            snapshot_name,
+        } => {
+            require_non_empty("snapshot_name", &snapshot_name)?;
+            let vm_id = VmId::new(vm_id)?;
+            (
+                vm_id.clone(),
+                MutationCommand::SnapshotVm {
+                    vm_id,
+                    snapshot_name,
+                },
+            )
+        }
     };
 
     let submission = SubmitMutation {
@@ -133,10 +189,124 @@ pub fn adapt_legacy_vm_mutation(
         request_unix_ms: meta.request_unix_ms,
         version: LegacyVersionContext {
             desired_generation,
-            expected_core_version,
+            expected_core_version: Some(expected_core_version),
         },
         submission,
     })
+}
+
+/// Translate a legacy volume snapshot/clone request into a Core
+/// `SnapshotVolume`/`CloneVolume` submission.
+///
+/// The submission is volume-subject: `expected_vm_version` is `None` and the
+/// caller's desired generation is carried as the command's
+/// `source_generation` (Core validates it is non-zero; execution serializes
+/// through the volume's single-writer lock). The journal subject is the
+/// target volume for a clone and the source volume for a snapshot.
+pub fn adapt_legacy_volume_mutation(
+    meta: &LegacyRequestMeta,
+    node_id: &str,
+    mutation: LegacyVolumeMutation,
+) -> Result<LegacyMutationIntent, ChvError> {
+    require_non_empty("node_id", node_id)?;
+    require_non_empty("target_node_id", &meta.target_node_id)?;
+    if meta.target_node_id != node_id {
+        return invalid("target_node_id", "must match request node_id");
+    }
+    require_non_empty("operation_id", &meta.operation_id)?;
+    let desired_generation = parse_generation(&meta.desired_state_version)?;
+    let source_generation = ResourceVersion::new(desired_generation)?;
+
+    let (subject_volume_id, command) = match mutation {
+        LegacyVolumeMutation::Snapshot {
+            volume_id,
+            snapshot_name,
+        } => {
+            require_non_empty("snapshot_name", &snapshot_name)?;
+            let volume_id = cellhv_core_types::VolumeId::new(volume_id)?;
+            (
+                volume_id.clone(),
+                MutationCommand::SnapshotVolume {
+                    volume_id,
+                    snapshot_name,
+                    source_generation,
+                },
+            )
+        }
+        LegacyVolumeMutation::Clone {
+            source_volume_id,
+            target_volume_id,
+            clone_name,
+        } => {
+            require_non_empty("clone_name", &clone_name)?;
+            let source_volume_id = cellhv_core_types::VolumeId::new(source_volume_id)?;
+            let target_volume_id = cellhv_core_types::VolumeId::new(target_volume_id)?;
+            if source_volume_id == target_volume_id {
+                return invalid("target_volume_id", "must differ from the source volume");
+            }
+            (
+                target_volume_id.clone(),
+                MutationCommand::CloneVolume {
+                    source_volume_id,
+                    target_volume_id,
+                    snapshot_name: clone_name,
+                    source_generation,
+                },
+            )
+        }
+    };
+
+    let submission = SubmitMutation {
+        operation_id: legacy_volume_operation_id(node_id, &subject_volume_id, &meta.operation_id)?,
+        idempotency_scope: format!(
+            "{SCOPE_PREFIX}/node/{}:{node_id}/volume/{}:{}",
+            node_id.len(),
+            subject_volume_id.as_str().len(),
+            subject_volume_id.as_str()
+        ),
+        idempotency_key: IdempotencyKey::new(format!(
+            "operation/{}:{}/generation/{}:{}",
+            meta.operation_id.len(),
+            meta.operation_id,
+            meta.desired_state_version.len(),
+            meta.desired_state_version
+        ))?,
+        expected_vm_version: None,
+        metadata: OperationRequestMetadata {
+            requested_by: meta.requested_by.clone(),
+            external_operation_id: meta.operation_id.clone(),
+            request_unix_ms: meta.request_unix_ms,
+            legacy_generation: Some(desired_generation),
+        },
+        command,
+    };
+    Ok(LegacyMutationIntent {
+        external_operation_id: meta.operation_id.clone(),
+        requested_by: meta.requested_by.clone(),
+        request_unix_ms: meta.request_unix_ms,
+        version: LegacyVersionContext {
+            desired_generation,
+            expected_core_version: None,
+        },
+        submission,
+    })
+}
+
+/// Derives the Core operation id for a legacy volume snapshot/clone. The
+/// length-prefixed segments keep the id unambiguous for any safe-id
+/// content; the volume id is the journal subject (the clone target).
+pub(crate) fn legacy_volume_operation_id(
+    node_id: &str,
+    volume_id: &cellhv_core_types::VolumeId,
+    operation_id: &str,
+) -> Result<OperationId, ChvError> {
+    OperationId::new(format!(
+        "{LEGACY_OPERATION_ID_PREFIX}{SCOPE_PREFIX}:node:{}:{node_id}:volume:{}:{volume_id}:operation:{}:{}",
+        node_id.len(),
+        volume_id.as_str().len(),
+        operation_id.len(),
+        operation_id
+    ))
 }
 
 /// Derives the Core operation id for a legacy control-plane task. This is
@@ -975,6 +1145,172 @@ mod tests {
                 "case {index}: legacy boundary says {legacy_verdict}, Core mirror says {core_verdict}"
             );
         }
+    }
+
+    #[test]
+    fn volume_snapshot_maps_to_a_volume_subject_core_command() {
+        let intent = adapt_legacy_volume_mutation(
+            &meta(),
+            "node-a",
+            LegacyVolumeMutation::Snapshot {
+                volume_id: "vol-a".into(),
+                snapshot_name: "snap-1".into(),
+            },
+        )
+        .expect("volume snapshot must translate");
+
+        let volume_id = cellhv_core_types::VolumeId::new("vol-a").unwrap();
+        let expected = MutationCommand::SnapshotVolume {
+            volume_id: volume_id.clone(),
+            snapshot_name: "snap-1".into(),
+            // The caller's desired generation is the source generation; the
+            // single-writer lock is the effective execution fence.
+            source_generation: version(7),
+        };
+        assert_eq!(intent.submission.command, expected);
+        assert_eq!(
+            intent.submission.command.subject(),
+            cellhv_core_types::OperationSubject::Volume(volume_id.clone())
+        );
+        assert_eq!(
+            intent.submission.expected_vm_version, None,
+            "volume commands are not VM-version gated"
+        );
+        assert_eq!(intent.version.expected_core_version, None);
+        assert_eq!(
+            intent.submission.metadata.external_operation_id,
+            "op-42".to_owned()
+        );
+        assert_eq!(intent.submission.metadata.legacy_generation, Some(7));
+        assert!(
+            intent
+                .submission
+                .operation_id
+                .as_str()
+                .contains("volume:5:vol-a"),
+            "operation id must be volume-subject: {}",
+            intent.submission.operation_id.as_str()
+        );
+        assert!(
+            intent
+                .submission
+                .idempotency_scope
+                .contains("volume/5:vol-a"),
+            "idempotency scope must be volume-subject: {}",
+            intent.submission.idempotency_scope
+        );
+        assert_eq!(
+            intent.submission.idempotency_key.as_str(),
+            "operation/5:op-42/generation/1:7",
+            "the caller id + generation must key the replay"
+        );
+        // A re-dispatch of the same legacy request must be byte-identical,
+        // so the authority resolves it as an idempotent replay.
+        let again = adapt_legacy_volume_mutation(
+            &meta(),
+            "node-a",
+            LegacyVolumeMutation::Snapshot {
+                volume_id: "vol-a".into(),
+                snapshot_name: "snap-1".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(intent, again);
+    }
+
+    #[test]
+    fn clone_maps_to_the_target_subject_and_carries_the_source() {
+        let intent = adapt_legacy_volume_mutation(
+            &meta(),
+            "node-a",
+            LegacyVolumeMutation::Clone {
+                source_volume_id: "vol-src".into(),
+                target_volume_id: "vol-dst".into(),
+                clone_name: "vol-dst".into(),
+            },
+        )
+        .expect("clone must translate");
+
+        let source = cellhv_core_types::VolumeId::new("vol-src").unwrap();
+        let target = cellhv_core_types::VolumeId::new("vol-dst").unwrap();
+        assert_eq!(
+            intent.submission.command,
+            MutationCommand::CloneVolume {
+                source_volume_id: source.clone(),
+                target_volume_id: target.clone(),
+                snapshot_name: "vol-dst".into(),
+                source_generation: version(7),
+            }
+        );
+        assert_eq!(
+            intent.submission.command.subject(),
+            cellhv_core_types::OperationSubject::Volume(target.clone()),
+            "a clone journals against its target"
+        );
+        assert_eq!(
+            intent.submission.command.lock_subjects(),
+            vec![
+                cellhv_core_types::OperationSubject::Volume(target),
+                cellhv_core_types::OperationSubject::Volume(source),
+            ],
+            "execution must lock both target and source"
+        );
+        assert_eq!(intent.submission.expected_vm_version, None);
+    }
+
+    #[test]
+    fn volume_mutations_reject_the_same_source_and_target_and_zero_generation() {
+        assert!(adapt_legacy_volume_mutation(
+            &meta(),
+            "node-a",
+            LegacyVolumeMutation::Clone {
+                source_volume_id: "vol-same".into(),
+                target_volume_id: "vol-same".into(),
+                clone_name: "vol-same".into(),
+            },
+        )
+        .is_err());
+
+        let mut zero = meta();
+        zero.desired_state_version = "0".into();
+        assert!(adapt_legacy_volume_mutation(
+            &zero,
+            "node-a",
+            LegacyVolumeMutation::Snapshot {
+                volume_id: "vol-a".into(),
+                snapshot_name: "snap-1".into(),
+            },
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn vm_snapshot_carries_the_expected_core_version_and_vm_subject() {
+        let intent = adapt_legacy_vm_mutation(
+            &meta(),
+            "node-a",
+            LegacyVmMutation::Snapshot {
+                vm_id: "vm-a".into(),
+                snapshot_name: "/var/lib/chv/snapshots/vm-a".into(),
+            },
+            version(4),
+        )
+        .expect("vm snapshot must translate");
+
+        let vm_id = cellhv_core_types::VmId::new("vm-a").unwrap();
+        assert_eq!(
+            intent.submission.command,
+            MutationCommand::SnapshotVm {
+                vm_id: vm_id.clone(),
+                snapshot_name: "/var/lib/chv/snapshots/vm-a".into(),
+            }
+        );
+        assert_eq!(
+            intent.submission.command.subject(),
+            cellhv_core_types::OperationSubject::Vm(vm_id)
+        );
+        assert_eq!(intent.submission.expected_vm_version, Some(version(4)));
+        assert_eq!(intent.version.expected_core_version, Some(version(4)));
     }
 
     #[test]

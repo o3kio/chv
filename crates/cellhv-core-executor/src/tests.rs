@@ -1762,6 +1762,64 @@ async fn resolving_inspect_required_clone_unquarantines_source_and_target() {
     stop(f).await;
 }
 
+/// E04 restart-mid-copy: a volume operation that was Running when the agent
+/// died must surface as `InspectRequired` and never be re-executed blindly
+/// (the copy may have partially written the artifact).
+#[tokio::test]
+async fn restart_mid_copy_marks_a_running_volume_operation_inspect_required() {
+    let f = fixture();
+    f.authority
+        .submit(submit_snapshot_volume("vol-copy", "snap-copy"))
+        .await
+        .unwrap();
+    f.execution
+        .claim_attempt(
+            OperationId::new("snap-copy").unwrap(),
+            AttemptToken::new("prior-attempt").unwrap(),
+        )
+        .await
+        .unwrap();
+    f.execution.classify_restart_interrupted().await.unwrap();
+
+    let entry = f
+        .authority
+        .operation(OperationId::new("snap-copy").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        entry.operation.status,
+        cellhv_core_types::OperationStatus::Running,
+        "a mid-copy operation is still non-terminal"
+    );
+    assert!(
+        entry.recovery_assessment.is_some(),
+        "the restart classifier must mark it in doubt"
+    );
+
+    let runtime = Arc::new(Counting {
+        calls: AtomicUsize::new(0),
+        result: Some(serde_json::json!({"ok": true})),
+    });
+    let executor = JournalExecutor::start(f.execution.clone(), runtime.clone(), 1, 2).unwrap();
+    let report = executor.scan_ready().await.unwrap();
+    assert_eq!(
+        report.inspect_required,
+        vec![OperationId::new("snap-copy").unwrap()],
+        "the interrupted copy must be inspect-required, not ready"
+    );
+    assert!(
+        report.scheduled.is_empty(),
+        "an in-doubt copy must never be retried automatically"
+    );
+    assert_eq!(
+        runtime.calls.load(Ordering::SeqCst),
+        0,
+        "the runtime must not be invoked for an in-doubt copy"
+    );
+    executor.shutdown().await.unwrap();
+    stop(f).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn volume_operations_serialize_by_volume() {
     struct VolumeConcurrency {

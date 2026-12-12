@@ -479,15 +479,17 @@ impl LifecycleServiceImplementation {
         })
     }
 
-    /// #378: accept-time rejection of the volume snapshot family
-    /// (snapshot / restore / delete-snapshot / clone) on core-managed
-    /// nodes. The agent's fail-closed dispatch (`Unimplemented`) remains
-    /// the enforcement boundary; this check is UX hardening so an
-    /// operator gets an immediate `InvalidArgument` (HTTP 400 through the
-    /// BFF's `map_ack`) instead of a 200-accepted operation that burns
-    /// ~70 s of dispatch retries against a node that will never execute
-    /// it. Must be called BEFORE any journaling: a rejection leaves no
-    /// operations row and no desired-state intent. Fails OPEN on unknown
+    /// #378: accept-time rejection of the still-unimplemented volume
+    /// snapshot *restore/delete* surfaces on core-managed nodes. E04 moved
+    /// snapshot-create and clone to the Core execution path (see
+    /// `snapshot_volume` / `clone_volume`), so they no longer call this
+    /// helper. The agent's fail-closed dispatch (`Unimplemented`) remains
+    /// the enforcement boundary for restore/delete; this check is UX
+    /// hardening so an operator gets an immediate `InvalidArgument` (HTTP
+    /// 400 through the BFF's `map_ack`) instead of a 200-accepted operation
+    /// that burns ~70 s of dispatch retries against a node that will never
+    /// execute it. Must be called BEFORE any journaling: a rejection leaves
+    /// no operations row and no desired-state intent. Fails OPEN on unknown
     /// mode (NULL / never reported / legacy / core-native) — a node whose
     /// inventory has not landed keeps accepting exactly as before.
     ///
@@ -2042,12 +2044,11 @@ impl LifecycleService for LifecycleServiceImplementation {
         let node_id = Self::parse_node_id(request.node_id)?;
         let volume_id = Self::parse_volume_id(request.volume_id)?;
 
-        // #378: reject before journaling. #495 review: the helper checks
-        // the VOLUME's node (volumes.node_id — the node the orchestrator
-        // dispatches to), not the request's node_id, which is advisory
-        // here for direct-gRPC callers.
-        self.ensure_volume_snapshot_family_supported(&volume_id, "snapshot")
-            .await?;
+        // E04: volume snapshot is a Core execution operation on core-managed
+        // nodes (the agent journals it and the Core executor runs it), so the
+        // accept-time mode refusal is gone here. The agent-side capability /
+        // backend enforcement remains the boundary. Restore and delete-snapshot
+        // still refuse on core-managed nodes below.
 
         let (operation_id, desired_generation, _operation_created) = self
             .create_operation_and_emit(
@@ -2246,12 +2247,10 @@ impl LifecycleService for LifecycleServiceImplementation {
             })?
             .unwrap_or_else(|| node_id.clone());
 
-        // #378: reject before journaling — checked against the PLACEMENT
-        // node (the source's node, the one the operation journals, the
-        // target materializes on, and the orchestrator dispatches to),
-        // not the raw request node_id.
-        self.ensure_node_not_core_managed(&placement_node_id, "clone")
-            .await?;
+        // E04: clone is a Core execution operation on core-managed nodes (the
+        // agent journals it; the executor holds both source and target volume
+        // locks for the copy window). The accept-time mode refusal is gone;
+        // the agent-side backend/capability enforcement remains the boundary.
 
         let (operation_id, desired_generation, operation_created) = self
             .create_operation_and_emit(
