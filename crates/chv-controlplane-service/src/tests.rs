@@ -8634,6 +8634,45 @@ async fn clone_volume_replayed_operation_id_is_idempotent() {
     );
 }
 
+/// E04 live-leg regression: a row created before the payload fix has NULL in
+/// `operations.correlation_id`. A same-key replay returns that row, so the
+/// accept must backfill the dispatch payload instead of dispatching the empty
+/// value again. (A non-NULL stale value is not overwritten: a caller-supplied
+/// operation id could be replayed with a different request, and redirecting
+/// it would be worse — see `backfill_dispatch_payload`.)
+#[tokio::test]
+async fn clone_volume_replay_backfills_a_null_dispatch_payload() {
+    let (service, pool) = clone_test_service().await;
+    seed_clone_source(&pool, "vol-src-1", 10_737_418_240).await;
+
+    let mut request = clone_request("node-clone-1", "vol-src-1", "vol-dst-1");
+    if let Some(meta) = request.meta.as_mut() {
+        meta.operation_id = "replay-backfill-934".into();
+    }
+
+    service.clone_volume(request.clone(), None).await.unwrap();
+    // Simulate the pre-fix row: the payload never reached the column.
+    sqlx::query("UPDATE operations SET correlation_id = NULL WHERE operation_type = 'CloneVolume'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let replay = service.clone_volume(request, None).await.unwrap();
+    assert_eq!(replay.result.expect("ack result").status, "OK");
+
+    let correlation: Option<String> = sqlx::query_scalar(
+        "SELECT correlation_id FROM operations WHERE operation_type = 'CloneVolume'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        correlation.as_deref(),
+        Some("source=vol-src-1"),
+        "a same-key replay must backfill the dispatch payload before dispatch"
+    );
+}
+
 /// #706 review: a clone replay that finds the target absent (a crash between
 /// the operation journal INSERT and the target transaction) materializes the
 /// target and commits the request's outbox row with it, so the ticket is
@@ -8996,6 +9035,12 @@ async fn restore_volume_accepts_legacy_and_threads_snapshot_name() {
         .expect("legacy restore must be accepted");
     assert_eq!(ack.result.expect("ack result").status, "OK");
 
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM operations WHERE operation_type = 'RestoreVolume'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "Accepted");
     let correlation: Option<String> = sqlx::query_scalar(
         "SELECT correlation_id FROM operations WHERE operation_type = 'RestoreVolume'",
     )
@@ -9023,6 +9068,13 @@ async fn delete_volume_snapshot_accepts_legacy_and_threads_snapshot_name() {
         .expect("legacy snapshot deletion must be accepted");
     assert_eq!(ack.result.expect("ack result").status, "OK");
 
+    let status: String = sqlx::query_scalar(
+        "SELECT status FROM operations WHERE operation_type = 'DeleteVolumeSnapshot'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(status, "Accepted");
     let correlation: Option<String> = sqlx::query_scalar(
         "SELECT correlation_id FROM operations WHERE operation_type = 'DeleteVolumeSnapshot'",
     )

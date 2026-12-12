@@ -872,10 +872,10 @@ impl LifecycleServiceImplementation {
     }
 
     /// Same as [`Self::create_operation_and_emit`], but allows the caller to
-    /// supply `operations.correlation_id` in the INSERT itself.
-    ///
-    /// `MigrateVm` carries its source/dest/config discriminator through that
-    /// column. Writing it at INSERT time (rather than a post-hoc UPDATE)
+    /// supply `operations.correlation_id` in the INSERT itself. The snapshot
+    /// and clone family use it as their dispatch payload (`snapshot_name` /
+    /// `source=`), and `MigrateVm` carries its source/dest/config token here.
+    /// Writing it at INSERT time (rather than a post-hoc UPDATE)
     /// removes the failure window where an operation existed as `Pending`
     /// with a NULL correlation id: that state is never claimed or reaped, so
     /// a failed UPDATE could strand it forever.
@@ -979,6 +979,52 @@ impl LifecycleServiceImplementation {
             .await?;
 
         Ok((receipt.operation_id, desired_generation, receipt.created))
+    }
+
+    /// Backfill a pre-fix dispatch payload onto a replayed operation (#933).
+    ///
+    /// Before the E04 payload fix the snapshot/clone accepts wrote the name or
+    /// source only into the idempotency discriminator, so
+    /// `operations.correlation_id` stayed NULL. A retry with the same key then
+    /// replayed the row and dispatched the empty value again. The dispatch
+    /// payload is a function of the same discriminator, so filling a NULL
+    /// column cannot change what this key means.
+    ///
+    /// Deliberately NULL-only. A non-NULL value is either the correct payload
+    /// or a caller-supplied `meta.operation_id` from the pre-fix fallback; in
+    /// the latter case a same-key replay can carry a *different* request, so
+    /// overwriting would silently redirect the operation. That is the same
+    /// hazard `MigrateVm`'s replay guard rejects, and this helper is not used
+    /// there.
+    ///
+    /// Called before the accept, so a dispatcher that already claimed the row
+    /// may still read the NULL value and fail as it did before. That is the
+    /// pre-existing behavior, not a new failure mode; the backfill only makes
+    /// the next replay dispatchable.
+    async fn backfill_dispatch_payload(
+        &self,
+        operation_id: &OperationId,
+        created: bool,
+        payload: &str,
+    ) -> Result<(), ControlPlaneServiceError> {
+        if created {
+            return Ok(());
+        }
+        sqlx::query(
+            "UPDATE operations SET correlation_id = ? \
+             WHERE operation_id = ? AND correlation_id IS NULL",
+        )
+        .bind(payload)
+        .bind(operation_id.as_str())
+        .execute(self.operation_repo.pool())
+        .await
+        .map_err(|e| {
+            ControlPlaneServiceError::Internal(format!(
+                "failed to backfill correlation_id on operation {}: {}",
+                operation_id, e
+            ))
+        })?;
+        Ok(())
     }
 
     async fn accept_operation(
@@ -2054,10 +2100,11 @@ impl LifecycleService for LifecycleServiceImplementation {
         // from `operations.correlation_id`. Writing it only into the
         // idempotency discriminator left the column NULL, so the agent
         // received an empty `snapshot_name` and refused every accepted
-        // operation ("must not be empty") after three retries. The
-        // discriminator and the dispatch payload are intentionally the same
-        // value here; the idempotency key still includes it.
-        let (operation_id, desired_generation, _operation_created) = self
+        // operation ("must not be empty") after three retries. The dispatch
+        // payload is derived from the same value as the discriminator
+        // (`snapshot_name=<name>` → `<name>`); the idempotency key is
+        // unchanged.
+        let (operation_id, desired_generation, operation_created) = self
             .create_operation_and_emit_with_correlation(
                 "SnapshotVolume",
                 node_id.clone(),
@@ -2067,6 +2114,8 @@ impl LifecycleService for LifecycleServiceImplementation {
                 Some(format!("snapshot_name={}", request.snapshot_name)),
                 Some(request.snapshot_name.clone()),
             )
+            .await?;
+        self.backfill_dispatch_payload(&operation_id, operation_created, &request.snapshot_name)
             .await?;
 
         self.persist_intent_and_accept_adopted(&operation_id, audit, || async {
@@ -2107,7 +2156,7 @@ impl LifecycleService for LifecycleServiceImplementation {
 
         // E04 live-leg fix: `RestoreVolume` also dispatches its snapshot
         // name from `operations.correlation_id` (see `snapshot_volume`).
-        let (operation_id, desired_generation, _operation_created) = self
+        let (operation_id, desired_generation, operation_created) = self
             .create_operation_and_emit_with_correlation(
                 "RestoreVolume",
                 node_id.clone(),
@@ -2117,6 +2166,8 @@ impl LifecycleService for LifecycleServiceImplementation {
                 Some(format!("snapshot_name={}", request.snapshot_name)),
                 Some(request.snapshot_name.clone()),
             )
+            .await?;
+        self.backfill_dispatch_payload(&operation_id, operation_created, &request.snapshot_name)
             .await?;
 
         self.persist_intent_and_accept_adopted(&operation_id, audit, || async {
@@ -2157,7 +2208,7 @@ impl LifecycleService for LifecycleServiceImplementation {
 
         // E04 live-leg fix: `DeleteVolumeSnapshot` dispatches its snapshot
         // name from `operations.correlation_id` (see `snapshot_volume`).
-        let (operation_id, desired_generation, _operation_created) = self
+        let (operation_id, desired_generation, operation_created) = self
             .create_operation_and_emit_with_correlation(
                 "DeleteVolumeSnapshot",
                 node_id.clone(),
@@ -2167,6 +2218,8 @@ impl LifecycleService for LifecycleServiceImplementation {
                 Some(format!("snapshot_name={}", request.snapshot_name)),
                 Some(request.snapshot_name.clone()),
             )
+            .await?;
+        self.backfill_dispatch_payload(&operation_id, operation_created, &request.snapshot_name)
             .await?;
 
         self.persist_intent_and_accept_adopted(&operation_id, audit, || async {
@@ -2271,6 +2324,7 @@ impl LifecycleService for LifecycleServiceImplementation {
         // Writing it only into the idempotency discriminator left the
         // column NULL, so the agent received an empty source volume id and
         // refused every accepted clone ("must not be empty").
+        let source_discriminator = format!("source={}", source_volume_id);
         let (operation_id, desired_generation, operation_created) = self
             .create_operation_and_emit_with_correlation(
                 "CloneVolume",
@@ -2278,9 +2332,11 @@ impl LifecycleService for LifecycleServiceImplementation {
                 ResourceKind::Volume,
                 Some(target_volume_id.clone()),
                 &meta,
-                Some(format!("source={}", source_volume_id)),
-                Some(format!("source={}", source_volume_id)),
+                Some(source_discriminator.clone()),
+                Some(source_discriminator.clone()),
             )
+            .await?;
+        self.backfill_dispatch_payload(&operation_id, operation_created, &source_discriminator)
             .await?;
 
         // #384: the target materialization is one BEGIN IMMEDIATE
@@ -3207,31 +3263,20 @@ impl LifecycleService for LifecycleServiceImplementation {
         let node_id = Self::parse_node_id(request.node_id)?;
         let vm_id = Self::parse_vm_id(request.vm_id)?;
 
-        let (operation_id, _, _) = self
-            .create_operation_and_emit(
+        let (operation_id, _, operation_created) = self
+            .create_operation_and_emit_with_correlation(
                 "SnapshotVm",
                 node_id.clone(),
                 ResourceKind::Vm,
                 Some(vm_id.clone()),
                 &meta,
                 Some(format!("destination={}", request.destination)),
+                (!request.destination.is_empty()).then(|| request.destination.clone()),
             )
             .await?;
-
         if !request.destination.is_empty() {
-            if let Err(e) =
-                sqlx::query("UPDATE operations SET correlation_id = ? WHERE operation_id = ?")
-                    .bind(&request.destination)
-                    .bind(operation_id.as_str())
-                    .execute(self.operation_repo.pool())
-                    .await
-            {
-                tracing::error!(
-                    error = %e,
-                    operation_id = %operation_id,
-                    "failed to set snapshot destination correlation_id"
-                );
-            }
+            self.backfill_dispatch_payload(&operation_id, operation_created, &request.destination)
+                .await?;
         }
 
         self.accept_operation_adopted(&operation_id, audit).await?;
@@ -3248,31 +3293,20 @@ impl LifecycleService for LifecycleServiceImplementation {
         let node_id = Self::parse_node_id(request.node_id)?;
         let vm_id = Self::parse_vm_id(request.vm_id)?;
 
-        let (operation_id, _, _) = self
-            .create_operation_and_emit(
+        let (operation_id, _, operation_created) = self
+            .create_operation_and_emit_with_correlation(
                 "RestoreSnapshot",
                 node_id.clone(),
                 ResourceKind::Vm,
                 Some(vm_id.clone()),
                 &meta,
                 Some(format!("source={}", request.source)),
+                (!request.source.is_empty()).then(|| request.source.clone()),
             )
             .await?;
-
         if !request.source.is_empty() {
-            if let Err(e) =
-                sqlx::query("UPDATE operations SET correlation_id = ? WHERE operation_id = ?")
-                    .bind(&request.source)
-                    .bind(operation_id.as_str())
-                    .execute(self.operation_repo.pool())
-                    .await
-            {
-                tracing::error!(
-                    error = %e,
-                    operation_id = %operation_id,
-                    "failed to set restore source correlation_id"
-                );
-            }
+            self.backfill_dispatch_payload(&operation_id, operation_created, &request.source)
+                .await?;
         }
 
         self.accept_operation_adopted(&operation_id, audit).await?;
