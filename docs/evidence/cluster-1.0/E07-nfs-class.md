@@ -1,9 +1,10 @@
 # E07 — interim `nfs` storage class
 
-**Status:** local/unit verification complete for the landed slice, plus a
-two-node nested-KVM lab lane over a real NFS export (§“Real-export lab lane”);
-the 3-node and 5-node NFS lanes were **not run** in this environment (see
-“Not run”).
+**Status:** local/unit verification complete for the landed slice, a two-node
+nested-KVM lab lane over a real NFS export (§“Real-export lab lane”), and a
+three-host (CP + two enrolled agents) nested-KVM NFS lane at `1d9f56a5`
+(§“Three-host nested-KVM lane, 2026-12-12”); the 5-node NFS lane was **not
+run** in this environment (see “Not run”).
 **Program:** `cluster-1.0`
 **Epic:** [E07](../../plans/epics/cluster-1.0/E07-nfs-class.md)
 **Contract:** [`chv-cluster-storage-profile-v1`](../../specs/contracts/chv-cluster-storage-profile-v1.md)
@@ -71,9 +72,9 @@ qualification is claimed.
 | OS | Linux (container host, one kernel) |
 | Rust | workspace `rust-toolchain.toml` pin (1.98.1) |
 | Database | SQLite in-memory through `run_migrations` (unit); a file-backed lab CP for the real-export lane |
-| NFS server | none for the unit/integration suites; the lab lane mounts a real NFSv4.2 export (`192.168.122.1:/` → `/mnt/chv-shared`) |
-| KVM | unit suites on the container host; the lab lane runs two nested-KVM hypervisor VMs (`chv-a`, `chv-b`) |
-| CP + 3-node / 5-node KVM | the lab lane uses a dedicated 2-node control plane; 3-node/5-node are not available in this environment |
+| NFS server | none for the unit/integration suites; the earlier two-node lab lane mounts `192.168.122.1:/` at `/mnt/chv-shared` (the later three-host lane uses `192.168.123.1:/srv/chv-shared`, below) |
+| KVM | unit suites on the container host; the earlier lab lane runs two nested-KVM hypervisor VMs (`chv-a`, `chv-b`); the later lane runs three (CP + two agents) |
+| CP + 3-node / 5-node KVM | the earlier lane is a 2-node control plane; the later three-host lane is recorded below; a 5-node lane is not available in this environment |
 
 ## 1. Mount probe and inventory advertisement (E07.1)
 
@@ -1671,6 +1672,215 @@ The confirmed-sound lease/epoch/witness design is unchanged.
   (`indeterminate_vm_probe_fails_closed_and_unwinds_the_attach`,
   `persist_for_next_boot_failure_fails_and_unwinds_the_attach`).
 
+## Three-host nested-KVM NFS lane (2026-12-12)
+
+**Lab-only, not qualification.** One control plane plus two enrolled
+hypervisor agents over a single real NFSv4.2 export, on the nested-KVM lab.
+The guest image panics on boot, so this lane makes **no guest data-plane or
+guest-boot claim**; it proves control-plane/agent/stord/VMM plumbing and the
+single-export lease/witness behaviour.
+
+### Environment and artifacts
+
+| Role | Host | Address | Authority mode during the lane | Version |
+|---|---|---|---|---|
+| control plane + BFF | node2 | `192.168.122.12` | — | `0.4.0` (commit `1d9f56a5`) |
+| agent + stord + nwd + hypervisor | node1 | `192.168.122.11` | `legacy` for create/delete, `core-managed` for attach/detach | `0.4.0` (commit `1d9f56a5`) |
+| agent + stord + nwd + hypervisor | node3 | `192.168.122.13` | same | `0.4.0` (commit `1d9f56a5`) |
+
+- Packages built from `main` `1d9f56a5` as `0.4.0~snapshot.1d9f56a5` and
+  installed with `dpkg -i` (existing configs preserved by
+  `config|noreplace`; all services restarted cleanly):
+
+  | Package | SHA-256 |
+  |---|---|
+  | `chv-controlplane_0.4.0.snapshot.1d9f56a5_amd64.deb` | `b12ebb49214a5dbda8fb339bf9486afe814d9976b88bf3732ddfe445ae9b5f98` |
+  | `chv-node_0.4.0.snapshot.1d9f56a5_amd64.deb` | `bc44b84562c4bcbf070fa7f37de315fec500d7e4cf7f960622190ea073239435` |
+  | `chvctl_0.4.0.snapshot.1d9f56a5_amd64.deb` | `aa57598eaa2f25a7292a9e285f9357fb93a0a8326b77429df6de1da56dc6421c` |
+  | `chv-monitor-agent_0.4.0.snapshot.1d9f56a5_amd64.deb` | `d12083c2a87724960c571d9f502bc56054ce49a16fea328dbe6c97a507a83fb1` |
+
+- Export: `/srv/chv-shared` on `192.168.123.1`, exported to
+  `192.168.123.0/24`, mounted on **all three** hosts at `/mnt/chv-shared` as
+  `nfs4 (rw,relatime,vers=4.2,rsize=1048576,wsize=1048576,hard,proto=tcp,sec=sys)`.
+- The CP's NFS probe reported `status=ok`, `writable=1`, `sparse_capable=1`
+  for node1 and node3 with the same `export_fsid`.
+
+### Lane design and the legacy/core-managed boundary
+
+The standalone-volume control plane surface (`POST /v1/volumes` + the
+`legacy`-mode stord path) is the only path that creates a bare `nfs` volume
+today; core-managed owns VM attach/detach. The lane therefore crossed the
+boundary explicitly and recorded each side:
+
+1. **`legacy`** on node1/node3: create the standalone NFS volume.
+2. **`core-managed`**: start the pre-existing VM and attach/detach the volume
+   through `POST /v1/volumes/mutate`.
+3. **`legacy`**: delete the (detached) standalone volume.
+4. Back to **`core-managed`**.
+
+What this proves: the volume is one file on one export, visible identically
+from three hosts; the lease/witness authority is the control plane; the
+core-managed attach/detach path hot-plugs, persists, releases, and removes the
+device. What it does **not** prove: a create/attach/detach/delete sequence
+entirely inside one authority mode, cross-host attach of the same volume, or
+any guest I/O.
+
+### Step 1 — legacy create
+
+```console
+$ chvctl --server http://127.0.0.1:8080 volume create e07nfs \
+    --node node1 --size 1G --storage-class nfs
+```
+
+- Volume `f175b6f51cc88b907ec87f65b60330bc`, `display_name=e07nfs`,
+  `node_id=node1`, `storage_class=nfs`, `volume_kind=data`,
+  `image_type=raw`, `migratable=1`, `capacity_bytes=1073741824`.
+- CP `CreateVolume` operation `Succeeded`.
+- Backing file `/mnt/chv-shared/<id>.img`, 1 GiB apparent size, sparse on the
+  export (`ls -ls` allocated only a few KiB).
+- Node1 wrote `e07-marker` at offset 4096; the same 10 bytes read back on
+  **node1, node2, and node3**, so all three hosts see one file, not three
+  local copies.
+- The create acquired lease epoch 1 and released it with
+  `create_provisioning_complete`. The CP row records
+  `state=held, released_unix_ms=…, release_reason=create_provisioning_complete`;
+  the witness file records `state=released`. This is the implemented
+  semantics, not a bug: `volume_lease.state` is the grant state, and release
+  is expressed by `released_unix_ms` + `release_reason` (see
+  `chv-controlplane-store::volume_lease`), while the stord witness file flips
+  to `released` (`lease_witness`).
+
+### Step 2 — core-managed attach
+
+After flipping node1/node3 back to `core-managed` (CP inventory confirmed),
+`e04vm3` (`40bc280d17b34ff1dacf7fbc9105140a`) was started; `StartVm`
+`succeeded`. This is a VMM-liveness fact only — the guest image panics, so
+nothing below claims guest boot.
+
+```console
+$ POST /v1/volumes/mutate
+  {"volume_id":"f175b6f51cc88b907ec87f65b60330bc",
+   "action":"attach",
+   "vm_id":"40bc280d17b34ff1dacf7fbc9105140a"}
+```
+
+| Check | Observed |
+|---|---|
+| CP operation | `AttachVolume Succeeded`, `retry_count=0` |
+| CP desired state | `attached_vm_id` = the VM, `desired_generation=1797108426042` |
+| Agent Core | `attach_volume: succeeded`; request carried `backend_class=nfs`, `direct=true`, `image_type=raw`, `nfs_mount_path=/mnt/chv-shared`, `size_bytes=null` |
+| CP lease | `lease_id=2, epoch=2, owner=node1`, live |
+| Witness | `state=held, epoch=2, owner_node=node1` |
+| Persisted config | `vm-config.json` disk: `{"direct":true,"id":"<vol>","image_type":"Raw","path":"/mnt/chv-shared/<vol>.img"}` |
+| Live VMM | `vm.info` disk: `direct:true, sparse:true, image_type:"Raw", lock_granularity:"ByteRange"` |
+
+Cloud Hypervisor's stderr at the hot-add confirms the device reached the VMM
+and records the sparse mismatch below; the other defects found in this
+sequence are listed in “Findings from the lane” (three filed as
+#949/#950/#951, plus the zero-fsid observation):
+
+```text
+WARN  -- sparse=on requested but backend does not support sparse operations
+WARN  -- DEPRECATION: auto-detection of disk image type is deprecated ...
+WARN  -- No image_type specified - detected as raw ...
+WARN  -- Autodetected raw image type. Disabling sector 0 writes.
+```
+
+The first line is an NFS/CH capability mismatch: the attach spec requests
+sparse, the export/backend cannot do sparse operations, and CH proceeds with a
+warning. The file is still sparse at the filesystem level (it was created by
+truncation and only the marker page is allocated). This is recorded, not
+claimed as sparse-device support.
+
+### Step 3 — core-managed detach
+
+```console
+$ POST /v1/volumes/mutate  {"volume_id":"…","action":"detach","vm_id":"…"}
+```
+
+| Check | Observed |
+|---|---|
+| CP operation | `DetachVolume Succeeded` |
+| CP desired state | `attached_vm_id` cleared |
+| Agent Core | `detach_volume: succeeded` |
+| CP lease 2 | `released_unix_ms` set, `release_reason=vm_delete` |
+| Witness | `state=released, epoch=2` |
+| Persisted config | no occurrence of the volume id |
+| Live VMM | disk id no longer in `vm.info` |
+
+The detach-specific behaviour is correct, but `release_reason` is
+`vm_delete` for a plain detach (see finding 1).
+
+Between this detach and the delete the lane had to clear the false
+attachment created by #949, which is why the retained witness ends at epoch 4
+rather than epoch 2: a failed re-attach acquired epoch 3 and released it on
+the failure, and after a VM stop/start the successful re-attach acquired
+epoch 4, which the final successful detach
+(`DetachVolume-c349e1d911f82c2d3e1971a090d0af49`) released.
+
+### Step 4 — delete (boundary back to legacy)
+
+After detaching, node1/node3 were flipped to `legacy` again and:
+
+```console
+$ chvctl --server http://127.0.0.1:8080 volume delete f175b6f51cc88b907ec87f65b60330bc
+```
+
+- Task `4cd1d82c97a1bd9d4684ed2782fbe631` `Succeeded`.
+- `/mnt/chv-shared/<id>.img` is gone on **all three** hosts.
+- CP `volume_observed_state.runtime_status=Deleted`; the `volumes` row is
+  retained (there is no `deleted_at` column — deletion is observed state, not
+  row removal) and `volume_lease` has zero unreleased rows.
+- The witness file **survives** at `.chv/leases/<id>.lease` on all three
+  hosts in `state=released` (last epoch 4). This is by design
+  (`lease_witness` keeps the file for forensics; it is never deleted), so its
+  presence after a successful destroy is expected.
+
+### Findings from the lane
+
+1. **#949 — detach is not idempotent; re-attach on the same running VM fails
+   at the VMM device id; the failed retry reverts the CP topology.**
+   A repeated detach is accepted, then `DetachVolume Failed / INTERNAL`
+   (Core `detach_volume failed`, `{"code":"INTERNAL"}`); CH logs
+   `DeviceManager(UnknownDeviceId("<vol>"))`. The failed-detach path then
+   restores `volume_desired_state.attached_vm_id` although the device is gone,
+   which makes delete refuse (`there is no force delete`). Re-attaching to the
+   still-running VM fails `ATTACH_DISK_NOT_APPLIED` with CH
+   `DeviceManager(IdentifierNotUnique("<vol>"))` (the VMM retains removed
+   device ids) and keeps the false attachment. Stop+start of the VM resets the
+   device namespace and the cycle then completes. Also recorded there: a plain
+   detach releases with `release_reason=vm_delete`.
+2. **#950 — the live `vm.add-disk` body omits `image_type`.** CH autodetects
+   (deprecated) and logs `Disabling sector 0 writes`, i.e. a guest partition
+   table write on this data volume is silently blocked. The spec already
+   carries `image_type`; only the live hot-add request drops it.
+3. **#951 — the fixed 20 s Core-terminal wait is reported as a retryable
+   `AGENT_REJECTED`.** While the agent serialized a graceful stop/start, the
+   same re-attach sat `accepted` past 20 s; the CP wrote
+   `RetryPending / AGENT_REJECTED` with the "did not reach a terminal state
+   within 20s" message, then converged to `Succeeded` (`retry_count=1`) when
+   the Core row finished. No duplicate device was added.
+4. **Export identity is a zero fsid on this kernel.** `stat -f` reports
+   `f_fsid = 0` for the NFSv4.2 mount, so every grant/witness carries
+   `export_fsid=0000000000000000`. The witness `NFS_EXPORT_IDENTITY_MISMATCH`
+   check therefore compares equal for any NFSv4 export with the same
+   zero/unknown fsid. This does not break the single-export lane (all hosts
+   see the same file), but it means the identity check is vacuous here until
+   the portable `export_ref` lands (#893).
+
+### What this lane does and does not establish
+
+| Statement | Status |
+|---|---|
+| One raw `nfs` data volume is one file on one export, readable identically from three hosts | **lab-observed** |
+| Create/destroy work in `legacy`; hot attach/detach work in `core-managed`; the boundary was crossed explicitly | **lab-observed** |
+| Attach acquires/witnesses the lease and detach releases it; `direct=true` reaches both the persisted config and the live VMM | **lab-observed** |
+| `nfs` attach/detach is idempotent and a re-attach on a running VM works | **no — #949** |
+| The live disk is opened with an explicit image type and is fully writable including sector 0 | **no — #950** |
+| Export identity is strongly bound (nonzero/portable) | **no — zero fsid, #893** |
+| Guest boot, guest I/O, or data-plane connectivity | **not tested; guest image panics** |
+| Cross-host attach of the same volume, acquire race, NFS disconnect/`ESTALE`/`ENOSPC` | **not tested** |
+
 ## Not run
 
 The lease **grant/epoch authority** (E07 items 3–4), the stord **export
@@ -1678,18 +1888,16 @@ witness**, the agent **acquire/release wiring**, the **renewal + self-pause
 loop**, the **agent stop-after-unconfirmed-pause ladder including its
 `write_unfenced` invocation**, and the **CP fail-closed `write_unfenced`
 report** are implemented and unit/integration-tested. A real NFS export was
-exercised on two nested-KVM nodes (above); core-managed attach/detach is wired
-but has not been exercised on a multi-host lane, the portable `export_ref`
-identity is still unimplemented (#893), and no 3/5-node KVM lane ran. The lanes
-below remain open.
+exercised on two nested-KVM nodes (above) and on the three-host lane above;
+the portable `export_ref` identity is still unimplemented (#893), and no
+5-node KVM lane ran. The lanes below remain open.
 
 | Lane / item | Why | Owner |
 |---|---|---|
-| Multi-host acquire race over a real NFS export | the lab lane is two nodes and did not race; the SQLite/database race is what the suites prove | E07 / E13 |
-| Multi-host attach/detach cycle | wired in core-managed through the journal and unit/integration-tested; not run against a real multi-host export | E07 / E13 |
+| Multi-host acquire race over a real NFS export | the three-host lane ran attach/detach on node1 only and did not race; the SQLite/database race is what the suites prove | E07 / E13 |
+| Cross-host attach of the same volume (node1 then node3) | the lane proved shared visibility and the witness, not a second host opening the volume | E07 / E13 |
 | Stop after an unconfirmed self-pause, and the agent's invocation of `write_unfenced` | implemented and unit-tested (pause → stop → report, including the restored-hint startup path); not exercised against a real VMM lane | E07 / E09 |
 | `NFS_BUFFERED_IO_NOT_MIGRATABLE` / `MIGRATION_DISK_BUFFERED_IO` preflight over persisted config | implemented (#869 W2): the applied disk spec is inspected and a missing/malformed fragment is `MIGRATION_DISK_SPEC_UNRESOLVED`; not exercised in a live shared-storage migration lane | E09 |
-| 3-node lane: same mount/export on three hosts, create raw, attach, detach, destroy | the lab has two hypervisor VMs; a third would need the E03 VLAN lane | E07 / E13 |
 | 5-node lane: simultaneous attach race, NFS disconnect during I/O, degraded health | no 5-node KVM + NFS lane here | E07 / E13 |
 | Real `ENOSPC` fill and a real `ESTALE`/server-restart cycle | the mapping is unit-tested; the lab export is not sized to force it | E13 |
 | Live migration on shared storage | E09 | E09 |
