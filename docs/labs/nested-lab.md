@@ -416,5 +416,5 @@ Keep the disk images if you want to preserve node state; delete
 - `chv-agent` runs as `chv` and cannot read `/dev/kvm` unless the `chv` user is
   in `kvm` and the unit's `SupplementaryGroups=kvm` applies. The package
   postinstall handles this; verify `sudo -u chv test -r /dev/kvm` after install.
-- Multi-host enrollment and role-based install are E01/E02 work, not covered
-  here.
+- Multi-host enrollment needs the manual E01 PKI/config path; automated
+  role-based install is not implemented. Neither is covered here.
