@@ -415,6 +415,67 @@ class CellHvCorePackagingTests(unittest.TestCase):
         self.assertEqual(out, list(cases.values()))
 
     @unittest.skipUnless(shutil.which("bash"), "bash is required")
+    def test_release_tarball_ships_the_multi_host_role_helpers(self):
+        # cluster-1.0 E01: a released tarball must be able to run
+        # `install.sh --role=control-plane` and mint-node-bootstrap.sh without
+        # a repository checkout. The assembler is the single source of truth
+        # for the tarball layout, so assert its copy list and the helpers'
+        # syntax/executable mode rather than building a full release artifact
+        # (which needs release binaries and a UI build).
+        assemble = (ROOT / "scripts/release/assemble-tarball.sh").read_text()
+        self.assertIn('mkdir -p "${RELEASE_DIR}/scripts"', assemble)
+        helpers = (
+            "gen-multi-host-pki.sh",
+            "gen-node-bootstrap-cert.sh",
+            "mint-node-bootstrap.sh",
+        )
+        subprocess.run(
+            ["bash", "-n", str(ROOT / "scripts/release/assemble-tarball.sh")],
+            check=True,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            scripts_dest = pathlib.Path(tmp) / "scripts"
+            scripts_dest.mkdir()
+            for helper in helpers:
+                pattern = re.compile(
+                    r"install -m 0755 scripts/"
+                    + re.escape(helper)
+                    + r"\s+"
+                    + re.escape('"${RELEASE_DIR}/scripts/"')
+                )
+                self.assertRegex(
+                    assemble,
+                    pattern,
+                    f"assemble-tarball.sh must install {helper} 0755 under scripts/",
+                )
+                source = ROOT / "scripts" / helper
+                subprocess.run(["bash", "-n", str(source)], check=True)
+                # Prove the manifest's install command yields an executable
+                # copy with the mode the installer will find in the tarball.
+                subprocess.run(
+                    ["install", "-m", "0755", str(source), str(scripts_dest)],
+                    check=True,
+                )
+                self.assertEqual(
+                    (scripts_dest / helper).stat().st_mode & 0o777,
+                    0o755,
+                    f"{helper} must be executable in the tarball",
+                )
+
+        installer = (ROOT / "scripts/install.sh").read_text()
+        self.assertIn(
+            '"${SCRIPT_DIR}/scripts/gen-multi-host-pki.sh"',
+            installer,
+            "install.sh must resolve the tarball's scripts/ helper directory",
+        )
+        mint = (ROOT / "scripts/mint-node-bootstrap.sh").read_text()
+        self.assertIn(
+            'GEN="${SCRIPT_DIR}/gen-node-bootstrap-cert.sh"',
+            mint,
+            "mint-node-bootstrap.sh must resolve its sibling generator",
+        )
+
+    @unittest.skipUnless(shutil.which("bash"), "bash is required")
     def test_wipe_removes_identity_bound_core_state_but_keeps_other_agent_state(self):
         # Exercise the helper itself: only the identity-bound authority files
         # may disappear; certificates and anything else in the agent dir stay.

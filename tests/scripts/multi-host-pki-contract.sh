@@ -159,6 +159,20 @@ case "$mint_out" in
     *) FAIL "mint output does not contain the requested database path" ;;
 esac
 
+# A v0.4.0-rc.19+ tarball puts install.sh at the root and these helpers under
+# scripts/. Prove the mint wrapper resolves its sibling generator from that
+# copied layout, not just from a repository checkout.
+RELEASE_SCRIPTS="$TMP/release/scripts"
+mkdir -p "$RELEASE_SCRIPTS"
+for helper in gen-multi-host-pki.sh gen-node-bootstrap-cert.sh mint-node-bootstrap.sh; do
+    install -m 0755 "${REPO_ROOT}/scripts/${helper}" "$RELEASE_SCRIPTS/${helper}"
+done
+MINT_TARBALL="$TMP/mint-tarball"
+"$RELEASE_SCRIPTS/mint-node-bootstrap.sh" "$PKI" node-c "$MINT_TARBALL" >/dev/null \
+    && pass "tarball-layout mint finds its sibling generator" \
+    || FAIL "tarball-layout mint could not find gen-node-bootstrap-cert.sh"
+[ -s "$MINT_TARBALL/bootstrap-node-c.crt" ] || FAIL "tarball-layout mint did not write the bootstrap cert"
+
 # The role renderer emits both TOMLs with the gates the Rust loader enforces.
 ROLE="$TMP/role"
 "${REPO_ROOT}/tests/scripts/role-install-config-contract.sh" "$ROLE" >/dev/null

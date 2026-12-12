@@ -3113,9 +3113,9 @@ install_role_binaries() {
     esac
 }
 
-# Locate scripts/gen-multi-host-pki.sh. The release tarball does not ship the
-# scripts/ tree, so a role install requires a repository checkout (or the
-# script copied next to install.sh). Fail closed with the manual fallback.
+# Locate scripts/gen-multi-host-pki.sh. A repository checkout has it beside
+# install.sh (scripts/); a v0.4.0-rc.19+ release tarball has install.sh at the
+# root and the helpers under scripts/. Fail closed with the manual fallback.
 locate_multi_host_pki_script() {
     local candidate
     for candidate in \
@@ -3128,6 +3128,16 @@ locate_multi_host_pki_script() {
         fi
     done
     return 1
+}
+
+# Directory that holds the shipped role helpers for printed instructions.
+# Repository checkout: <repo>/scripts; tarball: <extracted>/scripts.
+locate_role_scripts_dir() {
+    if [ -x "${SCRIPT_DIR}/mint-node-bootstrap.sh" ]; then
+        printf '%s\n' "$SCRIPT_DIR"
+    else
+        printf '%s\n' "${SCRIPT_DIR}/scripts"
+    fi
 }
 
 # Reuse a complete PKI set instead of rotating it on rerun. Rotation is not
@@ -3149,7 +3159,7 @@ ensure_multi_host_pki() {
         info "Reusing the existing multi-host PKI in ${pki_dir} (not rotating enrolled identities)."
     else
         pki_script="$(locate_multi_host_pki_script)" || {
-            fatal "multi-host PKI helper not found. Run --role=control-plane from a repository checkout (scripts/gen-multi-host-pki.sh) or generate the PKI manually as described in docs/runbooks/multi-host-pki.md §2."
+            fatal "multi-host PKI helper not found. Reinstall from a v0.4.0-rc.19+ tarball (scripts/gen-multi-host-pki.sh), run from a repository checkout, or generate the PKI manually as described in docs/runbooks/multi-host-pki.md §2."
         }
 
         if [ -n "$cp_dns" ]; then
@@ -3216,6 +3226,9 @@ install_control_plane_role() {
 
     seed_admin_user || fatal "Failed to seed bootstrap admin user."
 
+    local role_scripts_dir
+    role_scripts_dir="$(locate_role_scripts_dir)"
+
     cat <<EOF
 
 ===============================================
@@ -3231,8 +3244,10 @@ PKI:            ${CHV_CONFIG_DIR}/pki
 Shared secret:  ${CHV_CONFIG_DIR}/jwt.secret (copy to each node, root:chv 0640)
 
 Next: mint one bootstrap credential + token per node, then install the node.
+The helper paths below are absolute, so they work from this release tarball or
+a repository checkout alike.
 
-  scripts/mint-node-bootstrap.sh ${CHV_CONFIG_DIR}/pki <node-id> /root/<node-id>-bootstrap
+  ${role_scripts_dir}/mint-node-bootstrap.sh ${CHV_CONFIG_DIR}/pki <node-id> /root/<node-id>-bootstrap
 
 That prints the certificate/key paths, a one-time token, and the exact SQLite
 insert for this control plane. Copy these to the node:
@@ -3242,10 +3257,9 @@ insert for this control plane. Copy these to the node:
   bootstrap-<node-id>.key
   jwt.secret
 
-Then on the node, from a repository checkout (or a tarball directory that also
-carries the PKI helper), run:
+Then on the node, run:
 
-  sudo ./scripts/install.sh --role=node \\
+  sudo ${SCRIPT_DIR}/install.sh --role=node \\
     --control-plane-url https://${cp_address}:${cp_port} \\
     --node-id <node-id> \\
     --advertise-addr <node-management-ip> \\
