@@ -206,6 +206,20 @@ still carries control-plane/all-in-one private keys refuses until the operator
 passes `--confirm-clean-pki` (delete them) or `--wipe`. Installed PKI keys are
 `0640 root:chv` so the `chv` service can read them.
 
+Role inputs are validated and staged before `--wipe` removes anything. Node
+certificates, key, CA files, and token source are copied into a root-only
+`0700` directory under `/run` and the staged copies are validated; the JWT
+source is read into memory and length-checked in the same pre-wipe pass. A
+missing, unreadable, empty, or malformed input aborts before any service stop
+or state removal. This validation runs before the installer's dependency step,
+so `openssl` must already be present on the node. A `--wipe` node rebuild
+without `--jwt-secret-file` or `CHV_JWT_SECRET` reuses the existing
+`/etc/chv/jwt.secret` before the wipe deletes it and prints a warning; pass the
+control plane's current secret explicitly instead of relying on the deployment
+being destroyed. On the control plane, a short `CHV_JWT_SECRET` and
+`--rotate-jwt-secret` without a candidate are likewise rejected before
+`--wipe`; PKI generation still happens after the wipe.
+
 > **Evidence boundary.** The role path is covered by offline contract tests plus
 > tarball assembly checks. `v0.4.0-rc.19+` tarballs ship the
 > three helper scripts under `scripts/`, so no repository checkout is required.

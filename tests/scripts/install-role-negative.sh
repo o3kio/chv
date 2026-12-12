@@ -241,6 +241,316 @@ fi
 [ ! -e "${conv}/pki/node-ca.key" ] && [ ! -e "${conv}/certs/ca.key" ] \
     || FAIL "node conversion did not delete CP keys after --confirm-clean-pki"
 
+# #932: --wipe must not run until every role input has been validated. The
+# installer supports sourcing (its BASH_SOURCE guard skips main), so run the
+# real main() with wipe_deployment overridden to record entry and stop. That
+# keeps production free of test-only early exits and never wipes the test host
+# even if the ordering regresses.
+prewipe="${guard_tmp}/prewipe"
+mkdir -p "${prewipe}/bin" "${prewipe}/stage"
+real_id="$(command -v id)"
+cat > "${prewipe}/bin/id" <<EOF
+#!/bin/sh
+if [ "\$1" = "-u" ]; then printf '0\\n'; exit 0; fi
+exec "${real_id}" "\$@"
+EOF
+chmod +x "${prewipe}/bin/id"
+
+run_prewipe() {
+    local marker="$1"
+    shift
+    (
+        PATH="${prewipe}/bin:${PATH}"
+        # shellcheck source=/dev/null
+        source "${INSTALL}" "$@" >/dev/null 2>&1
+        # The test is unprivileged; production stages under /run.
+        # shellcheck disable=SC2034  # read by the sourced installer.
+        CHV_ROLE_INSTALL_STAGE_ROOT="${prewipe}/stage"
+        if [ "${PREWIPE_HIDE_OPENSSL:-0}" = "1" ]; then
+            # Simulate a host without openssl so the ordering of token/JWT
+            # input checks relative to the openssl prerequisite is provable.
+            # shellcheck disable=SC2317  # invoked indirectly by main.
+            cmd_exists() { [ "$1" != "openssl" ]; }
+        fi
+        # Override the destructive function after sourcing: record that it was
+        # reached and stop before it can touch the host.
+        # shellcheck disable=SC2317  # invoked indirectly by main.
+        wipe_deployment() {
+            printf 'wipe_deployment\n' >> "$marker"
+            exit 0
+        }
+        main
+    )
+}
+
+missing_cert_marker="${prewipe}/wipe-missing-cert"
+set +e
+missing_cert_out="$(run_prewipe "${missing_cert_marker}" \
+    --role=node --wipe \
+    --control-plane-url https://192.0.2.12:8443 --node-id node-a \
+    --advertise-addr 192.0.2.11 --bootstrap-token deadbeef \
+    --bootstrap-cert "${prewipe}/does-not-exist.crt" \
+    --bootstrap-key "${prewipe}/does-not-exist.key" \
+    --control-plane-ca-cert "${prewipe}/does-not-exist-ca.crt" \
+    --client-ca-cert "${prewipe}/does-not-exist-client-ca.crt" 2>&1)"
+missing_cert_status=$?
+set -e
+if [ "${missing_cert_status}" -eq 0 ]; then
+    FAIL "node --wipe with a missing bootstrap cert was accepted"
+elif [[ "${missing_cert_out}" != *"required role input is missing or empty"* ]]; then
+    FAIL "missing bootstrap cert did not report the refused input; output: ${missing_cert_out}"
+fi
+[ ! -e "${missing_cert_marker}" ] \
+    || FAIL "missing bootstrap cert reached --wipe (destructive marker written)"
+
+# Control-plane JWT inputs are also validated before the wipe. A short
+# candidate, and --rotate-jwt-secret without a candidate, must fail before any
+# teardown; valid JWT inputs must reach the (test-stubbed) wipe.
+cp_short_marker="${prewipe}/wipe-cp-short-jwt"
+set +e
+cp_short_out="$(
+    CHV_JWT_SECRET=short
+    export CHV_JWT_SECRET
+    run_prewipe "${cp_short_marker}" \
+        --role=control-plane --wipe --control-plane-address 192.0.2.12 2>&1
+)"
+cp_short_status=$?
+set -e
+if [ "${cp_short_status}" -eq 0 ]; then
+    FAIL "control-plane --wipe accepted a short JWT secret"
+elif [[ "${cp_short_out}" != *"shorter than 32"* ]]; then
+    FAIL "short control-plane JWT secret did not report the refused input; output: ${cp_short_out}"
+fi
+[ ! -e "${cp_short_marker}" ] \
+    || FAIL "short control-plane JWT secret reached --wipe (destructive marker written)"
+
+cp_rotate_marker="${prewipe}/wipe-cp-rotate-no-secret"
+set +e
+cp_rotate_out="$(
+    unset CHV_JWT_SECRET
+    run_prewipe "${cp_rotate_marker}" \
+        --role=control-plane --wipe --control-plane-address 192.0.2.12 \
+        --rotate-jwt-secret 2>&1
+)"
+cp_rotate_status=$?
+set -e
+if [ "${cp_rotate_status}" -eq 0 ]; then
+    FAIL "control-plane --wipe accepted --rotate-jwt-secret without a candidate"
+elif [[ "${cp_rotate_out}" != *"requires a new secret"* ]]; then
+    FAIL "--rotate-jwt-secret without a candidate did not report the refused input; output: ${cp_rotate_out}"
+fi
+[ ! -e "${cp_rotate_marker}" ] \
+    || FAIL "--rotate-jwt-secret without a candidate reached --wipe (destructive marker written)"
+
+cp_valid_marker="${prewipe}/wipe-cp-valid-jwt"
+set +e
+cp_valid_out="$(
+    CHV_JWT_SECRET=0123456789abcdef0123456789abcdef
+    export CHV_JWT_SECRET
+    run_prewipe "${cp_valid_marker}" \
+        --role=control-plane --wipe --control-plane-address 192.0.2.12 2>&1
+)"
+cp_valid_status=$?
+set -e
+if [ "${cp_valid_status}" -ne 0 ]; then
+    FAIL "valid control-plane JWT inputs did not reach the wipe marker; status=${cp_valid_status} output: ${cp_valid_out}"
+fi
+[ -e "${cp_valid_marker}" ] \
+    || FAIL "valid control-plane JWT inputs never reached wipe_deployment; the marker assertion above is not meaningful"
+
+# Token/JWT inputs must be named even when openssl is unavailable: the
+# certificate-validation prerequisite comes after those input checks.
+no_openssl="${prewipe}/no-openssl"
+mkdir -p "${no_openssl}" "${no_openssl}/token-dir"
+for f in cert key cp-ca client-ca; do
+    printf 'placeholder\n' > "${no_openssl}/${f}"
+done
+printf 'deadbeef\n' > "${no_openssl}/token"
+printf '%s\n' '0123456789abcdef0123456789abcdef' > "${no_openssl}/jwt"
+
+no_openssl_token_marker="${prewipe}/wipe-no-openssl-token"
+set +e
+no_openssl_token_out="$(
+    PREWIPE_HIDE_OPENSSL=1
+    export PREWIPE_HIDE_OPENSSL
+    run_prewipe "${no_openssl_token_marker}" \
+        --role=node --wipe \
+        --control-plane-url https://192.0.2.12:8443 --node-id node-a \
+        --advertise-addr 192.0.2.11 \
+        --bootstrap-token-file "${no_openssl}/token-dir" \
+        --bootstrap-cert "${no_openssl}/cert" \
+        --bootstrap-key "${no_openssl}/key" \
+        --control-plane-ca-cert "${no_openssl}/cp-ca" \
+        --client-ca-cert "${no_openssl}/client-ca" \
+        --jwt-secret-file "${no_openssl}/jwt" 2>&1
+)"
+no_openssl_token_status=$?
+set -e
+if [ "${no_openssl_token_status}" -eq 0 ]; then
+    FAIL "node --wipe without openssl accepted an unreadable token source"
+elif [[ "${no_openssl_token_out}" != *"could not stage role input"* ]]; then
+    FAIL "unreadable token source was not named without openssl; output: ${no_openssl_token_out}"
+elif [[ "${no_openssl_token_out}" == *"openssl is required"* ]]; then
+    FAIL "unreadable token source reported the openssl prerequisite instead; output: ${no_openssl_token_out}"
+fi
+[ ! -e "${no_openssl_token_marker}" ] \
+    || FAIL "unreadable token source without openssl reached --wipe (destructive marker written)"
+
+no_openssl_jwt_marker="${prewipe}/wipe-no-openssl-jwt"
+set +e
+no_openssl_jwt_out="$(
+    CHV_JWT_SECRET=short
+    export CHV_JWT_SECRET
+    PREWIPE_HIDE_OPENSSL=1
+    export PREWIPE_HIDE_OPENSSL
+    run_prewipe "${no_openssl_jwt_marker}" \
+        --role=node --wipe \
+        --control-plane-url https://192.0.2.12:8443 --node-id node-a \
+        --advertise-addr 192.0.2.11 \
+        --bootstrap-token-file "${no_openssl}/token" \
+        --bootstrap-cert "${no_openssl}/cert" \
+        --bootstrap-key "${no_openssl}/key" \
+        --control-plane-ca-cert "${no_openssl}/cp-ca" \
+        --client-ca-cert "${no_openssl}/client-ca" 2>&1
+)"
+no_openssl_jwt_status=$?
+set -e
+if [ "${no_openssl_jwt_status}" -eq 0 ]; then
+    FAIL "node --wipe without openssl accepted a short JWT secret"
+elif [[ "${no_openssl_jwt_out}" != *"shorter than 32"* ]]; then
+    FAIL "short JWT secret was not named without openssl; output: ${no_openssl_jwt_out}"
+elif [[ "${no_openssl_jwt_out}" == *"openssl is required"* ]]; then
+    FAIL "short JWT secret reported the openssl prerequisite instead; output: ${no_openssl_jwt_out}"
+fi
+[ ! -e "${no_openssl_jwt_marker}" ] \
+    || FAIL "short JWT secret without openssl reached --wipe (destructive marker written)"
+
+# A valid staged credential set is required to reach the bootstrap-token and
+# JWT checks, so generate a throwaway identity. Then prove unreadable token,
+# malformed PEM, and short JWT inputs are refused before --wipe, and that the
+# same shape with valid inputs DOES reach the (test-stubbed) wipe. The positive
+# control keeps the marker assertions above honest.
+if command -v openssl >/dev/null 2>&1; then
+    pki="${prewipe}/pki"
+    mkdir -p "${pki}"
+    openssl req -x509 -newkey rsa:2048 -nodes \
+        -keyout "${pki}/ca.key" -out "${pki}/ca.crt" \
+        -subj "/CN=chv-role-test-ca" -days 1 >/dev/null 2>&1
+    openssl req -newkey rsa:2048 -nodes \
+        -keyout "${pki}/bootstrap.key" -out "${pki}/bootstrap.csr" \
+        -subj "/CN=node-a" >/dev/null 2>&1
+    printf 'subjectAltName=DNS:node-a\nextendedKeyUsage=clientAuth\n' \
+        > "${pki}/extensions.cnf"
+    openssl x509 -req -in "${pki}/bootstrap.csr" \
+        -CA "${pki}/ca.crt" -CAkey "${pki}/ca.key" -CAcreateserial \
+        -out "${pki}/bootstrap.crt" -days 1 \
+        -extfile "${pki}/extensions.cnf" >/dev/null 2>&1
+    printf '%s\n' '0123456789abcdef0123456789abcdef' > "${pki}/jwt.secret"
+
+    token_src="${pki}/unreadable.token"
+    printf 'deadbeef\n' > "${token_src}"
+    chmod 000 "${token_src}"
+    if [ -r "${token_src}" ]; then
+        # Running as root can read a 000 file; a directory is still an
+        # unstgable token source and exercises the same refusal path.
+        token_src="${pki}/token-is-a-directory"
+        mkdir -p "${token_src}"
+    fi
+
+    unreadable_token_marker="${prewipe}/wipe-unreadable-token"
+    set +e
+    unreadable_token_out="$(run_prewipe "${unreadable_token_marker}" \
+        --role=node --wipe \
+        --control-plane-url https://192.0.2.12:8443 --node-id node-a \
+        --advertise-addr 192.0.2.11 \
+        --bootstrap-token-file "${token_src}" \
+        --bootstrap-cert "${pki}/bootstrap.crt" \
+        --bootstrap-key "${pki}/bootstrap.key" \
+        --control-plane-ca-cert "${pki}/ca.crt" \
+        --client-ca-cert "${pki}/ca.crt" \
+        --jwt-secret-file "${pki}/jwt.secret" 2>&1)"
+    unreadable_token_status=$?
+    set -e
+    if [ "${unreadable_token_status}" -eq 0 ]; then
+        FAIL "node --wipe with an unreadable bootstrap token source was accepted"
+    elif [[ "${unreadable_token_out}" != *"could not stage role input"* ]]; then
+        FAIL "unreadable bootstrap token source did not report the refused input; output: ${unreadable_token_out}"
+    fi
+    [ ! -e "${unreadable_token_marker}" ] \
+        || FAIL "unreadable bootstrap token source reached --wipe (destructive marker written)"
+
+    printf 'deadbeef\n' > "${pki}/readable.token"
+    printf 'not a PEM certificate\n' > "${pki}/malformed-ca.crt"
+    malformed_cert_marker="${prewipe}/wipe-malformed-ca"
+    set +e
+    malformed_cert_out="$(run_prewipe "${malformed_cert_marker}" \
+        --role=node --wipe \
+        --control-plane-url https://192.0.2.12:8443 --node-id node-a \
+        --advertise-addr 192.0.2.11 \
+        --bootstrap-token-file "${pki}/readable.token" \
+        --bootstrap-cert "${pki}/bootstrap.crt" \
+        --bootstrap-key "${pki}/bootstrap.key" \
+        --control-plane-ca-cert "${pki}/malformed-ca.crt" \
+        --client-ca-cert "${pki}/ca.crt" \
+        --jwt-secret-file "${pki}/jwt.secret" 2>&1)"
+    malformed_cert_status=$?
+    set -e
+    if [ "${malformed_cert_status}" -eq 0 ]; then
+        FAIL "node --wipe with a malformed control-plane CA was accepted"
+    elif [[ "${malformed_cert_out}" != *"not a valid PEM certificate"* ]]; then
+        FAIL "malformed control-plane CA did not report the refused input; output: ${malformed_cert_out}"
+    fi
+    [ ! -e "${malformed_cert_marker}" ] \
+        || FAIL "malformed control-plane CA reached --wipe (destructive marker written)"
+
+    node_short_jwt_marker="${prewipe}/wipe-node-short-jwt"
+    set +e
+    node_short_jwt_out="$(
+        CHV_JWT_SECRET=short
+        export CHV_JWT_SECRET
+        run_prewipe "${node_short_jwt_marker}" \
+            --role=node --wipe \
+            --control-plane-url https://192.0.2.12:8443 --node-id node-a \
+            --advertise-addr 192.0.2.11 \
+            --bootstrap-token-file "${pki}/readable.token" \
+            --bootstrap-cert "${pki}/bootstrap.crt" \
+            --bootstrap-key "${pki}/bootstrap.key" \
+            --control-plane-ca-cert "${pki}/ca.crt" \
+            --client-ca-cert "${pki}/ca.crt" 2>&1
+    )"
+    node_short_jwt_status=$?
+    set -e
+    if [ "${node_short_jwt_status}" -eq 0 ]; then
+        FAIL "node --wipe accepted a short JWT secret"
+    elif [[ "${node_short_jwt_out}" != *"shorter than 32"* ]]; then
+        FAIL "short node JWT secret did not report the refused input; output: ${node_short_jwt_out}"
+    fi
+    [ ! -e "${node_short_jwt_marker}" ] \
+        || FAIL "short node JWT secret reached --wipe (destructive marker written)"
+
+    control_marker="${prewipe}/wipe-valid-inputs"
+    set +e
+    control_out="$(run_prewipe "${control_marker}" \
+        --role=node --wipe \
+        --control-plane-url https://192.0.2.12:8443 --node-id node-a \
+        --advertise-addr 192.0.2.11 \
+        --bootstrap-token-file "${pki}/readable.token" \
+        --bootstrap-cert "${pki}/bootstrap.crt" \
+        --bootstrap-key "${pki}/bootstrap.key" \
+        --control-plane-ca-cert "${pki}/ca.crt" \
+        --client-ca-cert "${pki}/ca.crt" \
+        --jwt-secret-file "${pki}/jwt.secret" 2>&1)"
+    control_status=$?
+    set -e
+    if [ "${control_status}" -ne 0 ]; then
+        FAIL "valid node inputs did not reach the wipe marker; status=${control_status} output: ${control_out}"
+    fi
+    [ -e "${control_marker}" ] \
+        || FAIL "valid node inputs never reached wipe_deployment; the marker assertion above is not meaningful"
+else
+    echo "SKIP: openssl is not installed; node cert/token/JWT ordering cases need a bootstrap cert." >&2
+fi
+
 if [ "${failures}" -ne 0 ]; then
     echo "install role negative test FAILED (${failures} failure(s))." >&2
     exit 1
