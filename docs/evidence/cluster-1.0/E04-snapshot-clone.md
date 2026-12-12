@@ -2,12 +2,16 @@
 
 Status: **partial**. The stopped-volume snapshot and clone paths executed through
 the Core journal on the shipped default (`authority_mode = "core-managed"`), with
-byte-identical artifacts. The CP operation row does **not** report the execution
-outcome (finding F1 / #938), so this evidence does not authorize E11 backup.
-Running-VM snapshot, agent restart mid-copy, and the 3-/5-node lanes were not run.
+byte-identical artifacts. The original lane at `f6a36b07` found that the CP
+operation row did not report the execution outcome (F1 / #938); the 2026-12-12
+re-run at `1d9f56a5` (§7) re-checked that live and the CP now reports
+`Failed/SNAPSHOT_IN_USE` for a refusal and `Succeeded` only for a terminal
+success on this family. Running-VM snapshot, agent restart mid-copy, and the
+5-node lane were not run; the 3-node lane (snapshot+clone on node1 and on
+node3, no cross-node artifact access) was run in §7.
 
-Lab only: three nested VMs on one host, `192.168.122.0/24` management network.
-This is not bare metal, not qualification, and not a multi-host execution lane.
+Lab only: nested VMs under one lab hypervisor host, `192.168.122.0/24`
+management network. This is not bare metal and not qualification.
 
 ## 1. Artifact under test
 
@@ -203,3 +207,148 @@ Raw operator logs: `/tmp/opencode/e04-lane2/logs/` on the lab operator host:
 `snapshot-ops.txt`, `finding-f1-false-success.txt`, `snapshot-fail2.txt`,
 `create-vm3.txt`, `snapshot3.txt`, `clone3.txt`, `clone-assert.txt`,
 `refusals.txt`, `final-assert.txt`, `lab-cleanup-space.txt`.
+
+## 7. Re-run and 3-node lane at `1d9f56a5` (2026-12-12)
+
+Lab-only. Three nodes under the lab hypervisor: CP on node2, agents on node1
+and node3, all `core-managed`, all `0.4.0 (commit 1d9f56a5)`.
+
+### 7.0 Artifact under test
+
+| Item | Value |
+|---|---|
+| Commit | `1d9f56a5` (`main`) |
+| Debian version | `0.4.0~snapshot.1d9f56a5` |
+| `chv-controlplane` SHA-256 | `b12ebb49214a5dbda8fb339bf9486afe814d9976b88bf3732ddfe445ae9b5f98` |
+| `chv-node` SHA-256 | `bc44b84562c4bcbf070fa7f37de315fec500d7e4cf7f960622190ea073239435` |
+
+### 7.1 #938 live re-check: a refusal is no longer `Succeeded`
+
+On node1, with `e04vm3` (`40bc…`) still running, the lane issued `vm stop` and
+then a snapshot 0.5 s later, inside the unfinished-stop window (the same window
+as F2):
+
+```console
+$ chvctl vm stop 40bc280d17b34ff1dacf7fbc9105140a
+$ chvctl volume snapshot 2e73cf6b23ea3d3c3cc9be9b1d703c98 --name e04snap3b
+```
+
+| Row | Observed |
+|---|---|
+| CP `SnapshotVolume-5507c676…` | **`Failed`**, `error_code=SNAPSHOT_IN_USE`, `retry_count=0` |
+| CP `error_message` | `core operation … is terminally Failed: core operation is terminal` |
+| Agent Core | `snapshot_volume failed`, `{"code":"SNAPSHOT_IN_USE"}`, accepted `20:56:34.461Z`, completed `20:56:34.655Z` |
+| `volume_desired_state` | `snapshot_op` NULL, `snapshot_name` NULL |
+
+This is the F1 regression check: the CP row is **not** `Succeeded` for the
+refused execution. The in-use gate refused it before any file was created.
+
+The Core `stop_vm` op then terminalized `succeeded` at `20:57:32.979Z` (the
+graceful stop waits out the panicking guest, 60.5 s). Only then were the
+positive operations issued.
+
+### 7.2 Positive snapshot and clone on node1
+
+```console
+$ chvctl volume snapshot 2e73cf6b23ea3d3c3cc9be9b1d703c98 --name e04snap3b
+$ chvctl volume clone    2e73cf6b23ea3d3c3cc9be9b1d703c98 --name e04clone3b
+```
+
+| Row | Observed |
+|---|---|
+| CP `SnapshotVolume-5cf39af4…` | `Succeeded`, `retry_count=0` |
+| CP `CloneVolume-f9a2371b…` | `Succeeded` (transient `RetryPending` while the Core copy ran) |
+| Core `snapshot_volume` | `succeeded`, `20:58:00.141Z` |
+| Core `clone_volume` | `succeeded`, `20:58:21.945Z` |
+| `snapshot_op` after success | NULL |
+
+Artifacts on node1 (all three byte-identical, 3,758,096,384 bytes):
+
+| File | SHA-256 |
+|---|---|
+| source `/var/lib/chv/agent/vms/40bc…/2e73cf6b….img` | `bf85b5bc0dca49a013d10026c007b6441611a2a55fe886f36952f11231134a40` |
+| snapshot `/var/lib/chv/storage/localdisk/2e73cf6b…-e04snap3b.img` | `bf85b5bc0dca49a013d10026c007b6441611a2a55fe886f36952f11231134a40` |
+| clone `/var/lib/chv/storage/localdisk/e04clone3b.img` | `bf85b5bc0dca49a013d10026c007b6441611a2a55fe886f36952f11231134a40` |
+
+The CP now reflects terminal success as `Succeeded` and terminal refusal as
+`Failed` for the snapshot family at this commit; that is the #938 fix in the
+live lane, not only in unit tests.
+
+### 7.3 Snapshot and clone on node3 (second node)
+
+Node3 lacked the lab image, so `/var/lib/chv/images/noble-lab.raw` (3.5 GiB)
+was copied to `/var/lib/chv/images/` on node3 as **lab setup** (operator-to-node
+file copy, not a product path). Then:
+
+```console
+$ chvctl vm create e04vm4 --node node3 --image e01-target-only --disk-size-gb 1
+$ chvctl vm list                      # e04vm4 Running (desired)
+$ chvctl vm stop 76fcd68c383bc90fc5bff9fc4299bb5b
+$ chvctl volume snapshot bd19865523ac6159c02cb8080c826938 --name e04snap4
+$ chvctl volume clone    bd19865523ac6159c02cb8080c826938 --name e04clone4
+```
+
+The first Core `create_vm` attempt failed at `20:59:24.497Z` with
+`RUNTIME_UNAVAILABLE` after a 30 s stord seed timeout:
+
+```text
+WARN chv_agent_runtime_ch::core_runtime: vm runtime effector failed; mapping to public-safe failure code
+error=BackendUnavailable { backend: "stord", reason: "code: 'The operation was cancelled', message: \"Timeout expired\", ..." }
+```
+
+The agent/CP requeue then recovered: a `create_vm` row `succeeded` at
+`20:59:46.327Z`, the CP created `RecreateVm-77febae6…` (Succeeded) and
+`RecreateVm-20087d8d…` (transient `RetryPending/AGENT_REJECTED`, then
+Succeeded with `retry_count=1`), and `vm_observed_state` reached
+`Running`. **Observation:** the CP `CreateVm` row was already `Succeeded` at
+`20:58:54Z`, before the first Core attempt failed; the create family is
+accept-level on this path (unlike the snapshot family fixed by #938), so its
+CP status alone is not execution truth.
+
+The stop, snapshot, and clone then terminalized:
+
+| Core op | Status | Completed |
+|---|---|---|
+| `stop_vm` | `succeeded` | `21:00:01.144Z` |
+| `snapshot_volume` (`SnapshotVolume-507d1c37…`) | `succeeded` | `21:00:16.159Z` |
+| `clone_volume` (`CloneVolume-c4204d5e…`) | `succeeded` | `21:00:34.718Z` |
+
+CP rows: `SnapshotVolume-507d1c378e16ff1eb3260b3ffda3fb8e` `Succeeded`;
+`CloneVolume-c4204d5ecaa350c7f529faddd97f2d61` converged from `Running` to
+`RetryPending` to `Succeeded`.
+
+Artifacts on node3 (all three byte-identical, 3,758,096,384 bytes):
+
+| File | SHA-256 |
+|---|---|
+| source `/var/lib/chv/agent/vms/76fc…/bd198655….img` | `9eb6d35e9d82a6298943159893bb87f56ea95001c1f93ad06ae6a2d7608e2475` |
+| snapshot `/var/lib/chv/storage/localdisk/bd198655…-e04snap4.img` | `9eb6d35e9d82a6298943159893bb87f56ea95001c1f93ad06ae6a2d7608e2475` |
+| clone `/var/lib/chv/storage/localdisk/e04clone4.img` | `9eb6d35e9d82a6298943159893bb87f56ea95001c1f93ad06ae6a2d7608e2475` |
+
+**No cross-node artifact access:** a `find /var/lib/chv -name e04clone4.img`
+(or `*e04snap4*`) on node1 returns nothing; the node3 artifacts are local to
+node3. The lane did not attempt to attach a node3 artifact to a node1 VM, so it
+proves local execution on each node, not a cross-node denial path.
+
+### 7.4 Capacity truth observation (#953)
+
+`--disk-size-gb 1` materialized a 3,758,096,384-byte (3.5 GiB) file, because the
+seed image is 3.5 GiB and the stord seed path copies it rather than shrinking
+it; the CP still records `volumes.capacity_bytes = 1073741824` (1 GiB). The
+clone inherits the source's logical 3 GiB (`capacity_bytes = 3221225472`) while
+its artifact is also 3.5 GiB. Filed as #953; this lane records the artifact
+size, not `capacity_bytes`, as the truth.
+
+### 7.5 What §7 does and does not prove
+
+| Statement | Status |
+|---|---|
+| A refused snapshot in the unfinished-stop window is `Failed/SNAPSHOT_IN_USE` at the CP, not `Succeeded` (#938) | **lab-observed at `1d9f56a5`** |
+| A terminal snapshot success is `Succeeded` at the CP and byte-identical to the source | **lab-observed** |
+| The same stopped-volume snapshot+clone executes on a second node, with local artifacts and no cross-node access | **lab-observed (3-node topology)** |
+| Running-VM snapshot with the pause window | **not run** |
+| Agent restart mid-copy (`InspectRequired` recovery) | **not run** |
+| Concurrent attach/migration second-writer protection, `ENOSPC`, `ESTALE` | **not run** |
+| Guest I/O, export/backup (E11), 5-node lane, qualification | **not run** |
+
+Raw operator logs for §7 (lab operator host): `/tmp/opencode/e04-lane3/logs/`.
