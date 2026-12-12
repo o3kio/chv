@@ -15,10 +15,16 @@ use chv_stord_api::chv_stord_api::{
     TriggerDiskMigrationRequest, VolumeHealthRequest, VolumeLeaseGrant,
 };
 use std::path::Path;
+use std::time::Duration;
 use tokio::net::UnixStream;
 use tonic::transport::{Channel, Endpoint, Uri};
 use tower::service_fn;
 use tracing::Instrument;
+
+/// Per-request deadline for stord administrative RPCs. Copy-class RPCs use a
+/// channel without this deadline (#955).
+const STORD_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const STORD_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// stord returns RPC-OK with an in-band non-OK `Result` on backend failures.
 /// Callers must check it instead of treating transport success as an operation
@@ -111,37 +117,159 @@ fn with_operation_id<T>(req: T, operation_id: Option<&str>) -> tonic::Request<T>
     grpc_req
 }
 
+/// Build a stord endpoint with an optional fixed per-request deadline.
+/// [`connect_stord_channel`] attaches the local Unix-socket connector.
+///
+/// `request_timeout` applies to every RPC on the resulting channel. `None`
+/// leaves the channel without one: copy RPCs whose server-side duration scales
+/// with volume size must not be cancelled by a deadline sized for
+/// administrative calls (#955).
+fn stord_endpoint(request_timeout: Option<Duration>) -> Endpoint {
+    let endpoint =
+        Endpoint::from_static("http://[::]:50051").connect_timeout(STORD_CONNECT_TIMEOUT);
+    match request_timeout {
+        Some(timeout) => endpoint.timeout(timeout),
+        None => endpoint,
+    }
+}
+
+async fn connect_stord_channel(
+    socket_path: &Path,
+    request_timeout: Option<Duration>,
+) -> Result<Channel, ChvError> {
+    let path = socket_path.to_path_buf();
+    stord_endpoint(request_timeout)
+        .connect_with_connector(service_fn(move |_: Uri| {
+            let p = path.clone();
+            async move {
+                let stream = UnixStream::connect(p).await?;
+                Ok::<_, std::io::Error>(hyper_util::rt::tokio::TokioIo::new(stream))
+            }
+        }))
+        .await
+        .map_err(|e| ChvError::BackendUnavailable {
+            backend: "stord".to_string(),
+            reason: e.to_string(),
+        })
+}
+
+/// stord RPC classes for the per-request-deadline routing decision (#955).
+///
+/// Copy-class RPCs move volume bytes, so their server-side duration scales
+/// with volume size and they must not carry a fixed deadline. Administrative
+/// RPCs are bounded and stay on the short-deadline client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StordMethod {
+    ListVolumeSessions,
+    OpenVolume,
+    ReleaseVolumeLease,
+    AttachVolumeToVm,
+    DetachVolumeFromVm,
+    CloseVolume,
+    DestroyVolume,
+    ResizeVolume,
+    GetVolumeHealth,
+    PrepareSnapshot,
+    PrepareClone,
+    RestoreSnapshot,
+    /// Artifact removal only: every v1 backend deletes the snapshot in place
+    /// rather than copying bytes back, so it keeps the short deadline. Move
+    /// this to the copy class if a backend ever restores a backup first.
+    DeleteSnapshot,
+    /// Returns after the pre-copy handshake (bounded by stord's admission
+    /// path), not after bytes move, so it keeps the short deadline.
+    TriggerDiskMigration,
+    GetDiskMigrationStatus,
+    /// Signals an existing migration and returns; it does not copy bytes.
+    ResumeDiskMigration,
+    SetDevicePolicy,
+}
+
+impl StordMethod {
+    /// Exhaustive on purpose: adding an RPC must classify it here before the
+    /// crate compiles. Only seed-on-open, snapshot, clone and restore copy
+    /// volume bytes synchronously (#955).
+    fn uses_copy_client(self) -> bool {
+        match self {
+            Self::OpenVolume
+            | Self::PrepareSnapshot
+            | Self::PrepareClone
+            | Self::RestoreSnapshot => true,
+            Self::ListVolumeSessions
+            | Self::ReleaseVolumeLease
+            | Self::AttachVolumeToVm
+            | Self::DetachVolumeFromVm
+            | Self::CloseVolume
+            | Self::DestroyVolume
+            | Self::ResizeVolume
+            | Self::GetVolumeHealth
+            | Self::DeleteSnapshot
+            | Self::TriggerDiskMigration
+            | Self::GetDiskMigrationStatus
+            | Self::ResumeDiskMigration
+            | Self::SetDevicePolicy => false,
+        }
+    }
+}
+
 pub struct StordClient {
+    /// Administrative RPCs: short per-request deadline
+    /// ([`STORD_REQUEST_TIMEOUT`]).
     inner: StorageServiceClient<Channel>,
+    /// Byte-copying RPCs on the core-managed executor path (#955):
+    /// seed-on-open, snapshot, clone and restore. No fixed per-request
+    /// deadline: a copy whose duration scales with volume size must not
+    /// fail terminally at 30 s. A wedged daemon is a liveness concern
+    /// tracked by #947, not a reason to cancel a healthy large copy.
+    ///
+    /// This deliberately does not touch the CP transport. A legacy-authority
+    /// agent copies synchronously inside the CP dispatch and remains bounded
+    /// by the CP's legacy-copy deadline; moving that dispatch out of the
+    /// global tick is tracked by #959. Short RPCs stay on `inner`.
+    copy_inner: StorageServiceClient<Channel>,
     socket_path: std::path::PathBuf,
+    /// Test-only routing observer: records the actual client branch selected
+    /// by [`Self::client_for`] so the class of every public method can be
+    /// asserted at its real call site.
+    #[cfg(test)]
+    observed_routes: std::sync::Mutex<Vec<(StordMethod, bool)>>,
 }
 
 impl StordClient {
     pub async fn connect(socket_path: &Path) -> Result<Self, ChvError> {
-        let path = socket_path.to_path_buf();
-        let channel = Endpoint::try_from("http://[::]:50051")
-            .map_err(|e| ChvError::InvalidArgument {
-                field: "stord_socket".to_string(),
-                reason: e.to_string(),
-            })?
-            .timeout(std::time::Duration::from_secs(30))
-            .connect_timeout(std::time::Duration::from_secs(5))
-            .connect_with_connector(service_fn(move |_: Uri| {
-                let p = path.clone();
-                async move {
-                    let stream = UnixStream::connect(p).await?;
-                    Ok::<_, std::io::Error>(hyper_util::rt::tokio::TokioIo::new(stream))
-                }
-            }))
-            .await
-            .map_err(|e| ChvError::BackendUnavailable {
-                backend: "stord".to_string(),
-                reason: e.to_string(),
-            })?;
+        let inner = StorageServiceClient::new(
+            connect_stord_channel(socket_path, Some(STORD_REQUEST_TIMEOUT)).await?,
+        );
+        let copy_inner = StorageServiceClient::new(connect_stord_channel(socket_path, None).await?);
         Ok(Self {
-            inner: StorageServiceClient::new(channel),
+            inner,
+            copy_inner,
             socket_path: socket_path.to_path_buf(),
+            #[cfg(test)]
+            observed_routes: std::sync::Mutex::new(Vec::new()),
         })
+    }
+
+    /// Select the gRPC client for `method`. This is the single routing point
+    /// used by every RPC below so the #955 deadline policy cannot drift from
+    /// the call sites.
+    fn client_for(&mut self, method: StordMethod) -> &mut StorageServiceClient<Channel> {
+        let use_copy_client = method.uses_copy_client();
+        #[cfg(test)]
+        self.observed_routes
+            .lock()
+            .unwrap()
+            .push((method, use_copy_client));
+        if use_copy_client {
+            &mut self.copy_inner
+        } else {
+            &mut self.inner
+        }
+    }
+
+    #[cfg(test)]
+    fn observed_routes(&self) -> Vec<(StordMethod, bool)> {
+        self.observed_routes.lock().unwrap().clone()
     }
 
     /// The Unix socket this client connected to. Used by the cancellation-safe
@@ -153,7 +281,7 @@ impl StordClient {
     pub async fn health_probe(&mut self) -> Result<bool, ChvError> {
         let span = tracing::info_span!("stord_health_probe");
         let _ = self
-            .inner
+            .client_for(StordMethod::ListVolumeSessions)
             .list_volume_sessions(ListVolumeSessionsRequest {})
             .instrument(span)
             .await
@@ -228,7 +356,7 @@ impl StordClient {
         };
         let span = tracing::info_span!("open_volume", operation_id = operation_id.unwrap_or(""));
         let resp = self
-            .inner
+            .client_for(StordMethod::OpenVolume)
             .open_volume(with_operation_id(req, operation_id))
             .instrument(span)
             .await
@@ -297,7 +425,7 @@ impl StordClient {
             operation_id = operation_id.unwrap_or("")
         );
         let resp = self
-            .inner
+            .client_for(StordMethod::ReleaseVolumeLease)
             .release_volume_lease(with_operation_id(req, operation_id))
             .instrument(span)
             .await
@@ -345,7 +473,7 @@ impl StordClient {
             operation_id = operation_id.unwrap_or("")
         );
         let resp = self
-            .inner
+            .client_for(StordMethod::AttachVolumeToVm)
             .attach_volume_to_vm(with_operation_id(req, operation_id))
             .instrument(span)
             .await
@@ -386,7 +514,7 @@ impl StordClient {
             operation_id = operation_id.unwrap_or("")
         );
         let resp = self
-            .inner
+            .client_for(StordMethod::DetachVolumeFromVm)
             .detach_volume_from_vm(with_operation_id(req, operation_id))
             .instrument(span)
             .await
@@ -417,7 +545,7 @@ impl StordClient {
         };
         let span = tracing::info_span!("close_volume", operation_id = operation_id.unwrap_or(""));
         let resp = self
-            .inner
+            .client_for(StordMethod::CloseVolume)
             .close_volume(with_operation_id(req, operation_id))
             .instrument(span)
             .await
@@ -453,7 +581,7 @@ impl StordClient {
     ) -> Result<usize, ChvError> {
         let span = tracing::info_span!("close_detached_volume_sessions", volume_id);
         let mut handles: Vec<String> = self
-            .inner
+            .client_for(StordMethod::ListVolumeSessions)
             .list_volume_sessions(tonic::Request::new(ListVolumeSessionsRequest {}))
             .instrument(span)
             .await
@@ -503,7 +631,7 @@ impl StordClient {
     ) -> Result<usize, ChvError> {
         let span = tracing::info_span!("close_unattached_volume_sessions", volume_id);
         let mut handles: Vec<String> = self
-            .inner
+            .client_for(StordMethod::ListVolumeSessions)
             .list_volume_sessions(tonic::Request::new(ListVolumeSessionsRequest {}))
             .instrument(span)
             .await
@@ -566,7 +694,7 @@ impl StordClient {
         };
         let span = tracing::info_span!("destroy_volume", operation_id = operation_id.unwrap_or(""));
         let resp = self
-            .inner
+            .client_for(StordMethod::DestroyVolume)
             .destroy_volume(with_operation_id(req, operation_id))
             .instrument(span)
             .await
@@ -611,7 +739,7 @@ impl StordClient {
             new_size_bytes,
         };
         let span = tracing::info_span!("resize_volume", operation_id = operation_id.unwrap_or(""));
-        self.inner
+        self.client_for(StordMethod::ResizeVolume)
             .resize_volume(with_operation_id(req, operation_id))
             .instrument(span)
             .await
@@ -631,7 +759,7 @@ impl StordClient {
         };
         let span = tracing::info_span!("get_volume_health");
         let resp = self
-            .inner
+            .client_for(StordMethod::GetVolumeHealth)
             .get_volume_health(req)
             .instrument(span)
             .await
@@ -694,7 +822,7 @@ impl StordClient {
             "prepare_snapshot",
             operation_id = operation_id.unwrap_or("")
         );
-        self.inner
+        self.client_for(StordMethod::PrepareSnapshot)
             .prepare_snapshot(with_operation_id(req, operation_id))
             .instrument(span)
             .await
@@ -750,7 +878,7 @@ impl StordClient {
             clone_name: clone_name.to_string(),
         };
         let span = tracing::info_span!("prepare_clone", operation_id = operation_id.unwrap_or(""));
-        self.inner
+        self.client_for(StordMethod::PrepareClone)
             .prepare_clone(with_operation_id(req, operation_id))
             .instrument(span)
             .await
@@ -782,7 +910,7 @@ impl StordClient {
             "restore_snapshot",
             operation_id = operation_id.unwrap_or("")
         );
-        self.inner
+        self.client_for(StordMethod::RestoreSnapshot)
             .restore_snapshot(with_operation_id(req, operation_id))
             .instrument(span)
             .await
@@ -812,7 +940,7 @@ impl StordClient {
         };
         let span =
             tracing::info_span!("delete_snapshot", operation_id = operation_id.unwrap_or(""));
-        self.inner
+        self.client_for(StordMethod::DeleteSnapshot)
             .delete_snapshot(with_operation_id(req, operation_id))
             .instrument(span)
             .await
@@ -856,7 +984,7 @@ impl StordClient {
             operation_id = operation_id.unwrap_or("")
         );
         let resp = self
-            .inner
+            .client_for(StordMethod::TriggerDiskMigration)
             .trigger_disk_migration(with_operation_id(req, operation_id))
             .instrument(span)
             .await
@@ -916,7 +1044,7 @@ impl StordClient {
         };
         let span = tracing::info_span!("get_disk_migration_status", migration_id = %migration_id);
         let resp = self
-            .inner
+            .client_for(StordMethod::GetDiskMigrationStatus)
             .get_disk_migration_status(req)
             .instrument(span)
             .await
@@ -944,7 +1072,7 @@ impl StordClient {
             vm_paused = vm_paused
         );
         let resp = self
-            .inner
+            .client_for(StordMethod::ResumeDiskMigration)
             .resume_disk_migration(req)
             .instrument(span)
             .await
@@ -988,7 +1116,7 @@ impl StordClient {
             "set_device_policy",
             operation_id = operation_id.unwrap_or("")
         );
-        self.inner
+        self.client_for(StordMethod::SetDevicePolicy)
             .set_device_policy(with_operation_id(req, operation_id))
             .instrument(span)
             .await
@@ -1997,6 +2125,13 @@ mod tests {
                 std::sync::Mutex<Option<chv_stord_api::chv_stord_api::OpenVolumeRequest>>,
             >,
         >,
+        /// #955 regression: when set, `prepare_snapshot` sleeps this long
+        /// before answering OK, modelling a copy whose duration scales with
+        /// volume size.
+        prepare_snapshot_delay: Option<Duration>,
+        /// #955 regression: same shape for an administrative RPC, proving the
+        /// short client still enforces its 30 s deadline.
+        list_sessions_delay: Option<Duration>,
     }
 
     #[tonic::async_trait]
@@ -2006,6 +2141,9 @@ mod tests {
             _req: Request<chv_stord_api::chv_stord_api::ListVolumeSessionsRequest>,
         ) -> Result<Response<chv_stord_api::chv_stord_api::ListVolumeSessionsResponse>, Status>
         {
+            if let Some(delay) = self.list_sessions_delay {
+                tokio::time::sleep(delay).await;
+            }
             Ok(Response::new(
                 chv_stord_api::chv_stord_api::ListVolumeSessionsResponse {
                     sessions: self.sessions.clone(),
@@ -2095,7 +2233,16 @@ mod tests {
             &self,
             _req: Request<chv_stord_api::chv_stord_api::PrepareSnapshotRequest>,
         ) -> Result<Response<chv_stord_api::chv_stord_api::Result>, Status> {
-            Err(Status::unimplemented(""))
+            if let Some(delay) = self.prepare_snapshot_delay {
+                tokio::time::sleep(delay).await;
+            } else {
+                return Err(Status::unimplemented(""));
+            }
+            Ok(Response::new(chv_stord_api::chv_stord_api::Result {
+                status: "OK".to_string(),
+                error_code: "OK".to_string(),
+                human_summary: String::new(),
+            }))
         }
         async fn prepare_clone(
             &self,
@@ -2333,6 +2480,182 @@ mod tests {
         }
     }
 
+    /// #955: the endpoint helper must build both a short-deadline and a
+    /// no-deadline endpoint without panicking. (The deadline itself is not
+    /// introspectable on an `Endpoint`; the routing test below pins which
+    /// class gets which client.)
+    #[test]
+    fn stord_endpoint_accepts_both_deadline_classes() {
+        let _admin = stord_endpoint(Some(STORD_REQUEST_TIMEOUT));
+        let _copy = stord_endpoint(None);
+    }
+
+    /// #955 MINOR 1: exercise every public `StordClient` RPC and assert the
+    /// branch `client_for` actually took. The expected copy set is seed-on-
+    /// open, snapshot, clone and restore — the methods that copy bytes
+    /// synchronously. Disk-migration trigger/resume only do a handshake/signal
+    /// and stay administrative. The observer makes this a call-site assertion
+    /// rather than a second copy of `uses_copy_client`.
+    #[tokio::test]
+    async fn every_public_stord_method_routes_through_its_classified_client() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("stord.sock");
+        let uds = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(
+                    chv_stord_api::chv_stord_api::storage_service_server::StorageServiceServer::new(
+                        MockStord::default(),
+                    ),
+                )
+                .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
+                .await
+                .ok();
+        });
+        let mut client = StordClient::connect(&socket).await.unwrap();
+
+        // Every call is expected to fail with the mock's `unimplemented`;
+        // the routing observer records the selected client before the RPC.
+        let _ = client.health_probe().await;
+        let _ = client
+            .open_volume("vol-1", "local", "/tmp/vol.img", None, false, Some("op"))
+            .await;
+        let _ = client
+            .release_volume_lease(
+                "vol-1",
+                "local",
+                "/tmp/vol.img",
+                Default::default(),
+                "node-1",
+                1,
+                "test",
+                Some("op"),
+            )
+            .await;
+        let _ = client
+            .attach_volume_to_vm("vol-1", "vm-1", "handle-1", Some("op"))
+            .await;
+        let _ = client
+            .detach_volume_from_vm("vol-1", "vm-1", false, Some("op"))
+            .await;
+        let _ = client.close_volume("vol-1", "handle-1", Some("op")).await;
+        let _ = client
+            .close_detached_volume_sessions("vol-1", Some("op"))
+            .await;
+        let _ = client
+            .close_unattached_volume_sessions("vol-1", Some("op"))
+            .await;
+        let _ = client
+            .destroy_volume(
+                "vol-1",
+                "local",
+                "/tmp/vol.img",
+                Default::default(),
+                Some("op"),
+            )
+            .await;
+        let _ = client.resize_volume("vol-1", 2048, Some("op")).await;
+        let _ = client.get_volume_health("vol-1").await;
+        let _ = client.prepare_snapshot("vol-1", "snap-1", Some("op")).await;
+        let _ = client.prepare_clone("vol-1", "clone-1", Some("op")).await;
+        let _ = client.restore_snapshot("vol-1", "snap-1", Some("op")).await;
+        let _ = client.delete_snapshot("vol-1", "snap-1", Some("op")).await;
+        let _ = client
+            .trigger_disk_migration("vol-1", "handle-1", "peer", "auth", false, Some("op"))
+            .await;
+        let _ = client.get_disk_migration_status("dm-1").await;
+        let _ = client.resume_disk_migration("dm-1", false).await;
+        let _ = client
+            .set_device_policy("vol-1", DevicePolicy::default(), Some("op"))
+            .await;
+
+        let observed = client.observed_routes();
+        for (method, used_copy_client) in &observed {
+            let expected_copy_client = matches!(
+                method,
+                StordMethod::OpenVolume
+                    | StordMethod::PrepareSnapshot
+                    | StordMethod::PrepareClone
+                    | StordMethod::RestoreSnapshot
+            );
+            assert_eq!(
+                *used_copy_client, expected_copy_client,
+                "{method:?} routed to the wrong deadline class"
+            );
+        }
+
+        for method in [
+            StordMethod::ListVolumeSessions,
+            StordMethod::OpenVolume,
+            StordMethod::ReleaseVolumeLease,
+            StordMethod::AttachVolumeToVm,
+            StordMethod::DetachVolumeFromVm,
+            StordMethod::CloseVolume,
+            StordMethod::DestroyVolume,
+            StordMethod::ResizeVolume,
+            StordMethod::GetVolumeHealth,
+            StordMethod::PrepareSnapshot,
+            StordMethod::PrepareClone,
+            StordMethod::RestoreSnapshot,
+            StordMethod::DeleteSnapshot,
+            StordMethod::TriggerDiskMigration,
+            StordMethod::GetDiskMigrationStatus,
+            StordMethod::ResumeDiskMigration,
+            StordMethod::SetDevicePolicy,
+        ] {
+            assert!(
+                observed
+                    .iter()
+                    .any(|(observed_method, _)| *observed_method == method),
+                "{method:?} was not exercised by the public call-site test"
+            );
+        }
+    }
+
+    /// #955 regression shape: a copy that takes longer than the 30 s
+    /// administrative deadline must complete, while an administrative RPC
+    /// against the same server must still time out. Time is paused so the
+    /// 31 s server sleeps advance instantly instead of costing a real minute.
+    #[tokio::test]
+    async fn copy_rpc_survives_past_the_admin_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("stord.sock");
+        let mock = MockStord {
+            prepare_snapshot_delay: Some(Duration::from_secs(31)),
+            list_sessions_delay: Some(Duration::from_secs(31)),
+            ..Default::default()
+        };
+        let uds = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(
+                    chv_stord_api::chv_stord_api::storage_service_server::StorageServiceServer::new(
+                        mock,
+                    ),
+                )
+                .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
+                .await
+                .ok();
+        });
+
+        let mut client = StordClient::connect(&socket).await.unwrap();
+        tokio::time::pause();
+
+        let copy = client
+            .prepare_snapshot("vol-1", "snap-1", Some("op-1"))
+            .await;
+        assert!(
+            copy.is_ok(),
+            "copy RPC must not be cancelled by the administrative deadline: {copy:?}"
+        );
+
+        let admin = client.health_probe().await;
+        assert!(
+            matches!(admin, Err(ChvError::BackendUnavailable { .. })),
+            "administrative RPC must still time out after 30 s: {admin:?}"
+        );
+    }
+
     #[tokio::test]
     async fn stord_health_probe_mock() {
         let dir = tempfile::tempdir().unwrap();
@@ -2506,6 +2829,8 @@ mod tests {
             skew_no_echo: false,
             resource_exhausted_first: std::sync::atomic::AtomicU32::new(0),
             capture_open: None,
+            prepare_snapshot_delay: None,
+            list_sessions_delay: None,
         };
 
         let uds = tokio::net::UnixListener::bind(&socket).unwrap();
@@ -2580,6 +2905,8 @@ mod tests {
             skew_no_echo: true,
             resource_exhausted_first: std::sync::atomic::AtomicU32::new(0),
             capture_open: None,
+            prepare_snapshot_delay: None,
+            list_sessions_delay: None,
         };
 
         let uds = tokio::net::UnixListener::bind(&socket).unwrap();
@@ -2671,6 +2998,8 @@ mod tests {
             skew_no_echo: false,
             resource_exhausted_first: std::sync::atomic::AtomicU32::new(resource_exhausted_first),
             capture_open: None,
+            prepare_snapshot_delay: None,
+            list_sessions_delay: None,
         };
 
         let uds = tokio::net::UnixListener::bind(&socket).unwrap();
