@@ -761,13 +761,6 @@ impl LocalFileBackend {
             .truncate(true)
             .open(&part)
             .map_err(|e| Self::copy_error(op_label, "failed to create copy temporary", &e))?;
-        // Preserve `std::fs::copy` semantics: publish the source's mode, not
-        // the umask-filtered default from OpenOptions. fchmod the already-open
-        // temp so a read-only source mode is applied without blocking writes
-        // through this handle.
-        std_part
-            .set_permissions(source_permissions)
-            .map_err(|e| Self::copy_error(op_label, "failed to set copy permissions", &e))?;
         let mut part_file = tokio::fs::File::from_std(std_part);
 
         let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
@@ -798,6 +791,17 @@ impl LocalFileBackend {
             .flush()
             .await
             .map_err(|e| Self::copy_error(op_label, "failed to flush copy", &e))?;
+        // Preserve `std::fs::copy` semantics: publish the source's mode, not
+        // the umask-filtered default from OpenOptions. Apply it only after the
+        // data is complete in the temp and before the durability barrier and
+        // publish, so a failed/partial copy returns its ENOSPC/EDQUOT error
+        // before mutating the temp's (or a symlinked target's) metadata.
+        // fchmod the open temp fd, so a read-only source mode does not block
+        // the writes above and no path is re-resolved.
+        part_file
+            .set_permissions(source_permissions)
+            .await
+            .map_err(|e| Self::copy_error(op_label, "failed to set copy permissions", &e))?;
         part_file
             .sync_all()
             .await
