@@ -95,15 +95,19 @@ pool evicts the old channel by generation, never by hostname.
 All are terminal for the attempt; only transport-level `UNAVAILABLE` is
 retried, with bounded backoff. Refusals are audited, never retried by a reaper.
 
-**Descoped (round-1 N1, pre-existing):** `ENROLLMENT_TOKEN_INVALID` and
-`ENROLLMENT_TOKEN_REUSED` are **not implemented**. Invalid, expired, and
-already-used bootstrap tokens currently collapse into
-`Unauthorized("invalid bootstrap token")` → gRPC `UNAUTHENTICATED`, and the store
-records no consuming identity, so the "consumed token presented by a different
-identity" distinction cannot be made. This predates the E01 transport PR and is
-a follow-up; it stays listed here so E01 is not reported as fully complete on
-this row. See the descope note in
-[`E01-transport.md`](../../../evidence/cluster-1.0/E01-transport.md).
+**Token outcomes (implemented 2026-12-12):** the store records the consuming
+node identity with the atomic one-time consumption
+(`bootstrap_tokens.consumed_by_node_id`, migration
+`0090_bootstrap_token_consumer.sql`). Enrollment maps an unknown or expired
+token, and a token replayed by the identity that consumed it, to
+`ENROLLMENT_TOKEN_INVALID`; a consumed token presented by a *different* bound
+identity maps to `ENROLLMENT_TOKEN_REUSED` and logs the recorded consumer.
+Both are `PermissionDenied` (gRPC `PERMISSION_DENIED`, HTTP 403 — the 403
+`AccessDenied` class; gRPC has no separate `ACCESS_DENIED` code). Tokens
+consumed before migration 0090 carry no identity and cannot prove a different
+presenter, so they stay INVALID. These outcomes were implemented after the
+E01 transport evidence capture; the transport evidence doc records that
+history.
 
 ## 9. Tests and evidence
 

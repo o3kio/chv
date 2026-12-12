@@ -1243,7 +1243,12 @@ async fn server_audit_failed_adopted_enroll_writes_only_the_direct_denied_row() 
         .enroll_node(request)
         .await
         .expect_err("invalid bootstrap token is denied");
-    assert_eq!(status.code(), Code::Unauthenticated);
+    assert_eq!(status.code(), Code::PermissionDenied);
+    assert!(
+        status.message().starts_with("ENROLLMENT_TOKEN_INVALID:"),
+        "got: {}",
+        status.message()
+    );
 
     assert!(
         outbox_rows(&db.pool).await.is_empty(),
@@ -1253,7 +1258,7 @@ async fn server_audit_failed_adopted_enroll_writes_only_the_direct_denied_row() 
     assert_eq!(rows.len(), 1, "exactly one direct failed/denied row");
     assert_eq!(rows[0].action, "EnrollNode");
     assert_eq!(rows[0].outcome, "denied");
-    assert_eq!(rows[0].status_code, 401);
+    assert_eq!(rows[0].status_code, 403);
     assert_eq!(rows[0].actor_id, "anonymous");
     assert_eq!(rows[0].resource_id.as_deref(), Some("node-claimed"));
 }

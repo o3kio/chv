@@ -21,16 +21,58 @@ async fn test_bootstrap_token_validation() {
         .unwrap();
 
     assert_eq!(
-        repo.validate_and_consume("123").await.unwrap(),
+        repo.validate_and_consume("123", "node-a").await.unwrap(),
         BootstrapTokenValidation::Valid
     );
+    // A different identity presenting the consumed token is attributed to the
+    // original consumer, which enrollment maps to ENROLLMENT_TOKEN_REUSED.
     assert_eq!(
-        repo.validate_and_consume("123").await.unwrap(),
-        BootstrapTokenValidation::AlreadyUsed
+        repo.validate_and_consume("123", "node-b").await.unwrap(),
+        BootstrapTokenValidation::AlreadyUsed {
+            consumed_by_node_id: Some("node-a".into()),
+        }
+    );
+    // The same identity is an ordinary consumed token, not a reuse attempt.
+    assert_eq!(
+        repo.validate_and_consume("123", "node-a").await.unwrap(),
+        BootstrapTokenValidation::AlreadyUsed {
+            consumed_by_node_id: Some("node-a".into()),
+        }
     );
     assert_eq!(
-        repo.validate_and_consume("999").await.unwrap(),
+        repo.validate_and_consume("999", "node-a").await.unwrap(),
         BootstrapTokenValidation::Invalid
+    );
+}
+
+/// A one-time token consumed before migration 0090 has no recorded consumer
+/// (the additive column is NULL). The store must report that absence rather
+/// than inventing an attribution; enrollment maps it to
+/// ENROLLMENT_TOKEN_INVALID because a NULL consumer cannot prove a different
+/// presenter.
+#[tokio::test]
+async fn test_pre_migration_consumed_token_has_no_consumer() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let repo = BootstrapTokenRepository::new(pool.clone());
+
+    let hash = "a665a45920422f9d417e4867efdc4fb8a04a1f3fff1fa07e998e86f7f7a27ae3"; // sha256("123")
+                                                                                   // Shape of a row consumed under 0089 and carried through 0090's
+                                                                                   // `ADD COLUMN` (used_at set, consumed_by_node_id NULL).
+    sqlx::query(
+        "INSERT INTO bootstrap_tokens (token_hash, one_time_use, used_at) \
+         VALUES ($1, true, strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+    )
+    .bind(hash)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    assert_eq!(
+        repo.validate_and_consume("123", "node-b").await.unwrap(),
+        BootstrapTokenValidation::AlreadyUsed {
+            consumed_by_node_id: None,
+        }
     );
 }
 
@@ -48,7 +90,7 @@ async fn test_expired_bootstrap_token() {
         .unwrap();
 
     assert_eq!(
-        repo.validate_and_consume("123").await.unwrap(),
+        repo.validate_and_consume("123", "node-a").await.unwrap(),
         BootstrapTokenValidation::Expired
     );
 }
@@ -67,11 +109,11 @@ async fn test_reusable_bootstrap_token() {
         .unwrap();
 
     assert_eq!(
-        repo.validate_and_consume("123").await.unwrap(),
+        repo.validate_and_consume("123", "node-a").await.unwrap(),
         BootstrapTokenValidation::Valid
     );
     assert_eq!(
-        repo.validate_and_consume("123").await.unwrap(),
+        repo.validate_and_consume("123", "node-b").await.unwrap(),
         BootstrapTokenValidation::Valid
     );
 }

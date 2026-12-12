@@ -406,16 +406,49 @@ impl EnrollmentService for EnrollmentServiceImplementation {
         let endpoint = reported_endpoint(&inventory, &node_id)?;
         self.ensure_multi_host_tcp_advertisement(&node_id, &endpoint)?;
 
+        // One-time bootstrap tokens are consumed here, before any certificate
+        // is minted. The store records the consumer so the §8 error table can
+        // distinguish a generic invalid/expired/consumed token from a consumed
+        // token presented by *another* node identity. The inventory node id is
+        // the identity the server shim already bound to the mTLS peer (or the
+        // asserted id in insecure/dev mode).
         match self
             .token_repo
-            .validate_and_consume(&request.bootstrap_token)
+            .validate_and_consume(&request.bootstrap_token, node_id.as_str())
             .await?
         {
             BootstrapTokenValidation::Valid => {}
-            _ => {
-                return Err(ControlPlaneServiceError::Unauthorized(
-                    "invalid bootstrap token".into(),
-                ))
+            BootstrapTokenValidation::Invalid | BootstrapTokenValidation::Expired => {
+                return Err(ControlPlaneServiceError::PermissionDenied(format!(
+                    "ENROLLMENT_TOKEN_INVALID: bootstrap token is unknown, expired, or already \
+                     used; nothing was enrolled for node {node_id}"
+                )));
+            }
+            BootstrapTokenValidation::AlreadyUsed {
+                consumed_by_node_id,
+            } => {
+                // A different (bound) identity presenting someone else's
+                // consumed token is a reuse attempt, not a typo. A NULL
+                // consumer cannot prove a different identity (pre-0090 row),
+                // so it stays INVALID rather than making an unprovable claim.
+                let reused = consumed_by_node_id
+                    .as_deref()
+                    .is_some_and(|consumer| consumer != node_id.as_str());
+                if reused {
+                    tracing::warn!(
+                        node_id = %node_id,
+                        consumed_by = consumed_by_node_id.as_deref().unwrap_or("unknown"),
+                        "bootstrap token reused by a different node identity"
+                    );
+                    return Err(ControlPlaneServiceError::PermissionDenied(format!(
+                        "ENROLLMENT_TOKEN_REUSED: bootstrap token was already consumed by a \
+                         different node identity; nothing was enrolled for node {node_id}"
+                    )));
+                }
+                return Err(ControlPlaneServiceError::PermissionDenied(format!(
+                    "ENROLLMENT_TOKEN_INVALID: bootstrap token is unknown, expired, or already \
+                     used; nothing was enrolled for node {node_id}"
+                )));
             }
         }
 
