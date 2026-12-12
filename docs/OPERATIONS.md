@@ -452,7 +452,7 @@ network constraints are checked after that and report their own messages.
 | `lifecycle state is …` | The node has not converged to `TenantReady`; wait for the reconciler, or clear drain/maintenance |
 | `scheduling is paused` | `chvctl node resume <node>` (or the Web UI action) |
 | `heartbeat evidence is stale` / `no inventory reported` / `inventory is stale` | The agent is down, wedged, or not connected. `chvctl health report <node>` shows `age_seconds`/`stale`; `journalctl -u chv-agent` shows the report cadence |
-| `derived health is suspect` (or `unreachable`/`unknown`) | Evidence is fresh but not healthy: the agent declared degraded/warning/critical (→ `suspect`), or its health value is missing/unrecognized (→ `unknown`). Inspect node alerts plus `chv-stord`/`chv-nwd` |
+| `derived health is suspect` (or `unknown`) | Evidence is fresh but not healthy: the agent declared degraded/warning/critical (→ `suspect`), or its health value is missing/unrecognized (→ `unknown`). Inspect node alerts plus `chv-stord`/`chv-nwd` |
 | `inventory advertises no capacity` | Broken or pre-migration inventory; restart the agent and confirm a fresh report |
 | `does not offer storage class …` | The requested `storage_class` is not advertised by that node |
 | network class/uplink messages | The requested network needs a capability the node does not advertise |
