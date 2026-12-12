@@ -8916,6 +8916,20 @@ async fn snapshot_volume_accepts_core_managed_node() {
             .await
             .unwrap();
     assert_eq!(status, "Accepted");
+    // E04 live-leg regression: the orchestrator reads the snapshot name from
+    // `operations.correlation_id`. A NULL column dispatched an empty name,
+    // which the agent refused after three retries.
+    let correlation: Option<String> = sqlx::query_scalar(
+        "SELECT correlation_id FROM operations WHERE operation_type = 'SnapshotVolume'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        correlation.as_deref(),
+        Some("snap-1"),
+        "the accepted snapshot must carry its dispatch payload in correlation_id"
+    );
     let intent: Option<String> = sqlx::query_scalar(
         "SELECT snapshot_op FROM volume_desired_state WHERE volume_id = 'vol-cm-1'",
     )
@@ -8968,6 +8982,61 @@ async fn delete_volume_snapshot_rejects_core_managed_node() {
 }
 
 #[tokio::test]
+async fn restore_volume_accepts_legacy_and_threads_snapshot_name() {
+    // E04 live-leg regression: RestoreVolume dispatches its snapshot name
+    // from `operations.correlation_id`. A NULL column meant an empty name
+    // and a terminal agent refusal on every legacy restore.
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_with_authority_mode(&pool, "node-leg", Some("legacy")).await;
+    seed_volume_on_node(&pool, "vol-leg-1", "node-leg").await;
+
+    let ack = service
+        .restore_volume(restore_request("node-leg", "vol-leg-1"), None)
+        .await
+        .expect("legacy restore must be accepted");
+    assert_eq!(ack.result.expect("ack result").status, "OK");
+
+    let correlation: Option<String> = sqlx::query_scalar(
+        "SELECT correlation_id FROM operations WHERE operation_type = 'RestoreVolume'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        correlation.as_deref(),
+        Some("snap-1"),
+        "the accepted restore must carry its dispatch payload in correlation_id"
+    );
+}
+
+#[tokio::test]
+async fn delete_volume_snapshot_accepts_legacy_and_threads_snapshot_name() {
+    // E04 live-leg regression: DeleteVolumeSnapshot dispatches its snapshot
+    // name from `operations.correlation_id` (see restore above).
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_with_authority_mode(&pool, "node-leg", Some("legacy")).await;
+    seed_volume_on_node(&pool, "vol-leg-1", "node-leg").await;
+
+    let ack = service
+        .delete_volume_snapshot(delete_snapshot_request("node-leg", "vol-leg-1"), None)
+        .await
+        .expect("legacy snapshot deletion must be accepted");
+    assert_eq!(ack.result.expect("ack result").status, "OK");
+
+    let correlation: Option<String> = sqlx::query_scalar(
+        "SELECT correlation_id FROM operations WHERE operation_type = 'DeleteVolumeSnapshot'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        correlation.as_deref(),
+        Some("snap-1"),
+        "the accepted snapshot deletion must carry its dispatch payload in correlation_id"
+    );
+}
+
+#[tokio::test]
 async fn clone_volume_accepts_core_managed_placement_node() {
     // E04: clone is a Core execution operation on the placement node (the
     // source's node). The accept path journals the target-volume operation
@@ -8990,6 +9059,20 @@ async fn clone_volume_accepts_core_managed_placement_node() {
             .await
             .unwrap();
     assert_eq!(status, "Accepted");
+    // E04 live-leg regression: clone dispatches its source from
+    // `operations.correlation_id` (`source=<id>`); NULL meant an empty source
+    // and a terminal agent refusal.
+    let correlation: Option<String> = sqlx::query_scalar(
+        "SELECT correlation_id FROM operations WHERE operation_type = 'CloneVolume'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        correlation.as_deref(),
+        Some("source=vol-src-cm"),
+        "the accepted clone must carry its dispatch payload in correlation_id"
+    );
     let target: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM volumes WHERE volume_id = 'vol-dst-cm'")
             .fetch_one(&pool)

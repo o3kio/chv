@@ -2050,14 +2050,22 @@ impl LifecycleService for LifecycleServiceImplementation {
         // backend enforcement remains the boundary. Restore and delete-snapshot
         // still refuse on core-managed nodes below.
 
+        // E04 live-leg fix: the orchestrator dispatches the snapshot name
+        // from `operations.correlation_id`. Writing it only into the
+        // idempotency discriminator left the column NULL, so the agent
+        // received an empty `snapshot_name` and refused every accepted
+        // operation ("must not be empty") after three retries. The
+        // discriminator and the dispatch payload are intentionally the same
+        // value here; the idempotency key still includes it.
         let (operation_id, desired_generation, _operation_created) = self
-            .create_operation_and_emit(
+            .create_operation_and_emit_with_correlation(
                 "SnapshotVolume",
                 node_id.clone(),
                 ResourceKind::Volume,
                 Some(volume_id.clone()),
                 &meta,
                 Some(format!("snapshot_name={}", request.snapshot_name)),
+                Some(request.snapshot_name.clone()),
             )
             .await?;
 
@@ -2097,14 +2105,17 @@ impl LifecycleService for LifecycleServiceImplementation {
         self.ensure_volume_snapshot_family_supported(&volume_id, "restore")
             .await?;
 
+        // E04 live-leg fix: `RestoreVolume` also dispatches its snapshot
+        // name from `operations.correlation_id` (see `snapshot_volume`).
         let (operation_id, desired_generation, _operation_created) = self
-            .create_operation_and_emit(
+            .create_operation_and_emit_with_correlation(
                 "RestoreVolume",
                 node_id.clone(),
                 ResourceKind::Volume,
                 Some(volume_id.clone()),
                 &meta,
                 Some(format!("snapshot_name={}", request.snapshot_name)),
+                Some(request.snapshot_name.clone()),
             )
             .await?;
 
@@ -2144,14 +2155,17 @@ impl LifecycleService for LifecycleServiceImplementation {
         self.ensure_volume_snapshot_family_supported(&volume_id, "snapshot deletion")
             .await?;
 
+        // E04 live-leg fix: `DeleteVolumeSnapshot` dispatches its snapshot
+        // name from `operations.correlation_id` (see `snapshot_volume`).
         let (operation_id, desired_generation, _operation_created) = self
-            .create_operation_and_emit(
+            .create_operation_and_emit_with_correlation(
                 "DeleteVolumeSnapshot",
                 node_id.clone(),
                 ResourceKind::Volume,
                 Some(volume_id.clone()),
                 &meta,
                 Some(format!("snapshot_name={}", request.snapshot_name)),
+                Some(request.snapshot_name.clone()),
             )
             .await?;
 
@@ -2252,13 +2266,19 @@ impl LifecycleService for LifecycleServiceImplementation {
         // locks for the copy window). The accept-time mode refusal is gone;
         // the agent-side backend/capability enforcement remains the boundary.
 
+        // E04 live-leg fix: `CloneVolume` dispatches its source from
+        // `operations.correlation_id` (the orchestrator strips `source=`).
+        // Writing it only into the idempotency discriminator left the
+        // column NULL, so the agent received an empty source volume id and
+        // refused every accepted clone ("must not be empty").
         let (operation_id, desired_generation, operation_created) = self
-            .create_operation_and_emit(
+            .create_operation_and_emit_with_correlation(
                 "CloneVolume",
                 placement_node_id.clone(),
                 ResourceKind::Volume,
                 Some(target_volume_id.clone()),
                 &meta,
+                Some(format!("source={}", source_volume_id)),
                 Some(format!("source={}", source_volume_id)),
             )
             .await?;
