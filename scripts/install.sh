@@ -3673,10 +3673,49 @@ prepare_node_role() {
     role_stage_input "$INSTALL_CHV_CONTROL_PLANE_CA_CERT" "$NODE_CP_CA_STAGED"
     role_stage_input "$INSTALL_CHV_CLIENT_CA_CERT" "$NODE_CLIENT_CA_STAGED"
 
-    # This runs before install_dependencies and before --wipe, so openssl may
-    # not have been installed by the installer yet. Missing/unreadable inputs
-    # are already refused above; fail closed here with an actionable message
-    # instead of reporting a bogus PEM error.
+    # Token and JWT inputs are validated before the openssl check so that a
+    # missing/unreadable token or JWT source (or a short secret) names the
+    # actual bad input even on a host without openssl.
+    if [ -n "$INSTALL_CHV_BOOTSTRAP_TOKEN_FILE" ]; then
+        role_stage_input "$INSTALL_CHV_BOOTSTRAP_TOKEN_FILE" "$NODE_BOOTSTRAP_TOKEN_STAGED"
+    else
+        bootstrap_token="${INSTALL_CHV_BOOTSTRAP_TOKEN:-${CHV_BOOTSTRAP_TOKEN:-}}"
+        [ -n "$bootstrap_token" ] \
+            || fatal "--role=node requires a bootstrap token (--bootstrap-token, --bootstrap-token-file, or CHV_BOOTSTRAP_TOKEN)"
+        printf '%s' "$bootstrap_token" > "$NODE_BOOTSTRAP_TOKEN_STAGED"
+        chmod 0600 "$NODE_BOOTSTRAP_TOKEN_STAGED"
+    fi
+
+    # Resolve the shared secret into memory before any teardown; only the
+    # credential file set is staged. Guard the reads so an unreadable file
+    # cannot exit via set -e without naming the input.
+    if [ -n "$INSTALL_CHV_JWT_SECRET_FILE" ]; then
+        [ -s "$INSTALL_CHV_JWT_SECRET_FILE" ] \
+            || fatal "JWT secret file not found: ${INSTALL_CHV_JWT_SECRET_FILE}"
+        if ! jwt_secret="$(tr -d '[:space:]' < "$INSTALL_CHV_JWT_SECRET_FILE")"; then
+            fatal "JWT secret file is not readable: ${INSTALL_CHV_JWT_SECRET_FILE}"
+        fi
+    elif [ -n "${CHV_JWT_SECRET:-}" ]; then
+        jwt_secret="$CHV_JWT_SECRET"
+    elif [ -s "${CHV_CONFIG_DIR}/jwt.secret" ]; then
+        if ! jwt_secret="$(tr -d '[:space:]' < "${CHV_CONFIG_DIR}/jwt.secret")"; then
+            fatal "could not read the shared JWT secret from ${CHV_CONFIG_DIR}/jwt.secret"
+        fi
+        if [ "$INSTALL_CHV_WIPE" = "1" ]; then
+            warn "Reusing the control plane shared secret from ${CHV_CONFIG_DIR}/jwt.secret before --wipe removes it. The rebuilt node will keep the destroyed deployment's secret; pass --jwt-secret-file or CHV_JWT_SECRET to use the current control plane's secret explicitly."
+        else
+            warn "Reusing the control plane shared secret from ${CHV_CONFIG_DIR}/jwt.secret. Pass --jwt-secret-file or CHV_JWT_SECRET to be explicit."
+        fi
+    else
+        fatal "--role=node requires the control plane's shared secret (--jwt-secret-file, CHV_JWT_SECRET, or ${CHV_CONFIG_DIR}/jwt.secret)"
+    fi
+    [ "${#jwt_secret}" -ge 32 ] \
+        || fatal "the shared JWT secret is shorter than 32 characters; copy ${CHV_CONFIG_DIR}/jwt.secret from the control plane"
+    JWT_SECRET="$jwt_secret"
+
+    # Keep the openssl prerequisite immediately before the first openssl
+    # invocation. This runs before install_dependencies and before --wipe, so
+    # openssl may not have been installed by the installer yet.
     cmd_exists openssl \
         || fatal "openssl is required to validate node role certificates before any teardown; install openssl and retry"
 
@@ -3693,8 +3732,9 @@ prepare_node_role() {
         | openssl pkey -pubin -outform DER 2>/dev/null | sha256sum | awk '{print $1}')"
     key_pub="$(openssl pkey -in "$NODE_BOOTSTRAP_KEY_STAGED" -pubout -outform DER 2>/dev/null \
         | sha256sum | awk '{print $1}')"
-    [ -n "$cert_pub" ] && [ "$cert_pub" = "$key_pub" ] \
-        || fatal "bootstrap certificate and private key do not match: ${INSTALL_CHV_BOOTSTRAP_CERT} / ${INSTALL_CHV_BOOTSTRAP_KEY}"
+    if [ -z "$cert_pub" ] || [ "$cert_pub" != "$key_pub" ]; then
+        fatal "bootstrap certificate and private key do not match: ${INSTALL_CHV_BOOTSTRAP_CERT} / ${INSTALL_CHV_BOOTSTRAP_KEY}"
+    fi
 
     eku="$(openssl x509 -in "$NODE_BOOTSTRAP_CERT_STAGED" -noout -ext extendedKeyUsage 2>/dev/null)"
     case "$eku" in
@@ -3712,38 +3752,6 @@ prepare_node_role() {
     fi
     [ "$cert_identity" = "$node_id" ] \
         || fatal "bootstrap certificate identity '${cert_identity}' does not match --node-id '${node_id}'"
-
-    if [ -n "$INSTALL_CHV_BOOTSTRAP_TOKEN_FILE" ]; then
-        role_stage_input "$INSTALL_CHV_BOOTSTRAP_TOKEN_FILE" "$NODE_BOOTSTRAP_TOKEN_STAGED"
-    else
-        bootstrap_token="${INSTALL_CHV_BOOTSTRAP_TOKEN:-${CHV_BOOTSTRAP_TOKEN:-}}"
-        [ -n "$bootstrap_token" ] \
-            || fatal "--role=node requires a bootstrap token (--bootstrap-token, --bootstrap-token-file, or CHV_BOOTSTRAP_TOKEN)"
-        printf '%s' "$bootstrap_token" > "$NODE_BOOTSTRAP_TOKEN_STAGED"
-        chmod 0600 "$NODE_BOOTSTRAP_TOKEN_STAGED"
-    fi
-
-    # Resolve the shared secret before any teardown; the staged credential set
-    # is what the install writes afterwards.
-    if [ -n "$INSTALL_CHV_JWT_SECRET_FILE" ]; then
-        [ -s "$INSTALL_CHV_JWT_SECRET_FILE" ] \
-            || fatal "JWT secret file not found: ${INSTALL_CHV_JWT_SECRET_FILE}"
-        jwt_secret="$(tr -d '[:space:]' < "$INSTALL_CHV_JWT_SECRET_FILE")"
-    elif [ -n "${CHV_JWT_SECRET:-}" ]; then
-        jwt_secret="$CHV_JWT_SECRET"
-    elif [ -s "${CHV_CONFIG_DIR}/jwt.secret" ]; then
-        jwt_secret="$(tr -d '[:space:]' < "${CHV_CONFIG_DIR}/jwt.secret")"
-        if [ "$INSTALL_CHV_WIPE" = "1" ]; then
-            warn "Reusing the control plane shared secret from ${CHV_CONFIG_DIR}/jwt.secret before --wipe removes it. The rebuilt node will keep the destroyed deployment's secret; pass --jwt-secret-file or CHV_JWT_SECRET to use the current control plane's secret explicitly."
-        else
-            warn "Reusing the control plane shared secret from ${CHV_CONFIG_DIR}/jwt.secret. Pass --jwt-secret-file or CHV_JWT_SECRET to be explicit."
-        fi
-    else
-        fatal "--role=node requires the control plane's shared secret (--jwt-secret-file, CHV_JWT_SECRET, or ${CHV_CONFIG_DIR}/jwt.secret)"
-    fi
-    [ "${#jwt_secret}" -ge 32 ] \
-        || fatal "the shared JWT secret is shorter than 32 characters; copy ${CHV_CONFIG_DIR}/jwt.secret from the control plane"
-    JWT_SECRET="$jwt_secret"
 
     info "Role inputs validated; node ${node_id} will be installed after the release is staged."
 }

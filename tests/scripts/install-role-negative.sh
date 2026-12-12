@@ -266,6 +266,12 @@ run_prewipe() {
         # The test is unprivileged; production stages under /run.
         # shellcheck disable=SC2034  # read by the sourced installer.
         CHV_ROLE_INSTALL_STAGE_ROOT="${prewipe}/stage"
+        if [ "${PREWIPE_HIDE_OPENSSL:-0}" = "1" ]; then
+            # Simulate a host without openssl so the ordering of token/JWT
+            # input checks relative to the openssl prerequisite is provable.
+            # shellcheck disable=SC2317  # invoked indirectly by main.
+            cmd_exists() { [ "$1" != "openssl" ]; }
+        fi
         # Override the destructive function after sourcing: record that it was
         # reached and stop before it can touch the host.
         # shellcheck disable=SC2317  # invoked indirectly by main.
@@ -351,6 +357,73 @@ if [ "${cp_valid_status}" -ne 0 ]; then
 fi
 [ -e "${cp_valid_marker}" ] \
     || FAIL "valid control-plane JWT inputs never reached wipe_deployment; the marker assertion above is not meaningful"
+
+# Token/JWT inputs must be named even when openssl is unavailable: the
+# certificate-validation prerequisite comes after those input checks.
+no_openssl="${prewipe}/no-openssl"
+mkdir -p "${no_openssl}" "${no_openssl}/token-dir"
+for f in cert key cp-ca client-ca; do
+    printf 'placeholder\n' > "${no_openssl}/${f}"
+done
+printf 'deadbeef\n' > "${no_openssl}/token"
+printf '%s\n' '0123456789abcdef0123456789abcdef' > "${no_openssl}/jwt"
+
+no_openssl_token_marker="${prewipe}/wipe-no-openssl-token"
+set +e
+no_openssl_token_out="$(
+    PREWIPE_HIDE_OPENSSL=1
+    export PREWIPE_HIDE_OPENSSL
+    run_prewipe "${no_openssl_token_marker}" \
+        --role=node --wipe \
+        --control-plane-url https://192.0.2.12:8443 --node-id node-a \
+        --advertise-addr 192.0.2.11 \
+        --bootstrap-token-file "${no_openssl}/token-dir" \
+        --bootstrap-cert "${no_openssl}/cert" \
+        --bootstrap-key "${no_openssl}/key" \
+        --control-plane-ca-cert "${no_openssl}/cp-ca" \
+        --client-ca-cert "${no_openssl}/client-ca" \
+        --jwt-secret-file "${no_openssl}/jwt" 2>&1
+)"
+no_openssl_token_status=$?
+set -e
+if [ "${no_openssl_token_status}" -eq 0 ]; then
+    FAIL "node --wipe without openssl accepted an unreadable token source"
+elif [[ "${no_openssl_token_out}" != *"could not stage role input"* ]]; then
+    FAIL "unreadable token source was not named without openssl; output: ${no_openssl_token_out}"
+elif [[ "${no_openssl_token_out}" == *"openssl is required"* ]]; then
+    FAIL "unreadable token source reported the openssl prerequisite instead; output: ${no_openssl_token_out}"
+fi
+[ ! -e "${no_openssl_token_marker}" ] \
+    || FAIL "unreadable token source without openssl reached --wipe (destructive marker written)"
+
+no_openssl_jwt_marker="${prewipe}/wipe-no-openssl-jwt"
+set +e
+no_openssl_jwt_out="$(
+    CHV_JWT_SECRET=short
+    export CHV_JWT_SECRET
+    PREWIPE_HIDE_OPENSSL=1
+    export PREWIPE_HIDE_OPENSSL
+    run_prewipe "${no_openssl_jwt_marker}" \
+        --role=node --wipe \
+        --control-plane-url https://192.0.2.12:8443 --node-id node-a \
+        --advertise-addr 192.0.2.11 \
+        --bootstrap-token-file "${no_openssl}/token" \
+        --bootstrap-cert "${no_openssl}/cert" \
+        --bootstrap-key "${no_openssl}/key" \
+        --control-plane-ca-cert "${no_openssl}/cp-ca" \
+        --client-ca-cert "${no_openssl}/client-ca" 2>&1
+)"
+no_openssl_jwt_status=$?
+set -e
+if [ "${no_openssl_jwt_status}" -eq 0 ]; then
+    FAIL "node --wipe without openssl accepted a short JWT secret"
+elif [[ "${no_openssl_jwt_out}" != *"shorter than 32"* ]]; then
+    FAIL "short JWT secret was not named without openssl; output: ${no_openssl_jwt_out}"
+elif [[ "${no_openssl_jwt_out}" == *"openssl is required"* ]]; then
+    FAIL "short JWT secret reported the openssl prerequisite instead; output: ${no_openssl_jwt_out}"
+fi
+[ ! -e "${no_openssl_jwt_marker}" ] \
+    || FAIL "short JWT secret without openssl reached --wipe (destructive marker written)"
 
 # A valid staged credential set is required to reach the bootstrap-token and
 # JWT checks, so generate a throwaway identity. Then prove unreadable token,

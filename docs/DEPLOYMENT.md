@@ -207,9 +207,10 @@ passes `--confirm-clean-pki` (delete them) or `--wipe`. Installed PKI keys are
 `0640 root:chv` so the `chv` service can read them.
 
 Role inputs are validated and staged before `--wipe` removes anything. Node
-certificates, key, CA files, token source, and JWT source are copied into a
-root-only `0700` directory under `/run` and the staged copies are validated, so
-a missing, unreadable, empty, or malformed input aborts before any service stop
+certificates, key, CA files, and token source are copied into a root-only
+`0700` directory under `/run` and the staged copies are validated; the JWT
+source is read into memory and length-checked in the same pre-wipe pass. A
+missing, unreadable, empty, or malformed input aborts before any service stop
 or state removal. This validation runs before the installer's dependency step,
 so `openssl` must already be present on the node. A `--wipe` node rebuild
 without `--jwt-secret-file` or `CHV_JWT_SECRET` reuses the existing

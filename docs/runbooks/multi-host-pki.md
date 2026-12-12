@@ -357,10 +357,11 @@ bounded to the time between receiving the response and writing the marker.
 3. Mint that node's enrollment bootstrap credential (§2) and place the pair on
    the node. This is the client certificate the first connection presents; the
    token is what authorises it. `scripts/install.sh --role=node` installs the
-   pair with `crt 0644` and `key 0640 root:chv`. It stages and validates the
-   credential, CA, token, and JWT inputs under a root-only `/run` directory
-   before any `--wipe` teardown, so `openssl` must already be installed on the
-   node before the installer's dependency step runs.
+   pair with `crt 0644` and `key 0640 root:chv`. It stages the credential, CA,
+   and token inputs under a root-only `/run` directory and validates them,
+   together with the JWT input read into memory, before any `--wipe` teardown;
+   `openssl` must therefore already be installed on the node before the
+   installer's dependency step runs.
 4. Start the agent with §4 (`--role=node` also starts it). It dials
    `control_plane_addr` (override the default `https://127.0.0.1:8443` for a
    remote CP), verifies the CP server certificate against

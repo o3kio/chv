@@ -53,9 +53,12 @@ step-by-step path, see the [Quickstart](quickstart.md).
 ## `install.sh` flags and `--wipe`
 
 The wipe flags `--wipe` and `--fresh` are identical. Role flags (`--role`,
-the `--control-plane-*` and `--bootstrap-*` options, `--jwt-secret-file`,
-`--rotate-jwt-secret`, and `--confirm-clean-pki`) are listed in the role
-section below. Unknown arguments are a usage error.
+`--control-plane-url`, `--control-plane-address`, `--control-plane-dns`,
+`--node-id`, `--advertise-addr`, `--grpc-bind`, `--agent-bind`,
+`--bootstrap-token`, `--bootstrap-token-file`, `--bootstrap-cert`,
+`--bootstrap-key`, `--control-plane-ca-cert`, `--client-ca-cert`,
+`--jwt-secret-file`, `--rotate-jwt-secret`, and `--confirm-clean-pki`) are
+listed in the role section below. Unknown arguments are a usage error.
 
 | Flag | Effect |
 |---|---|
@@ -81,12 +84,14 @@ A plain re-run **refuses** when persistent data is present (`/var/lib/chv/agent/
 [DEPLOYMENT.md §3](../DEPLOYMENT.md#3-node). Installer-specific behavior that
 differs from the all-in-one path:
 
-- Node inputs (`--bootstrap-cert`, `--bootstrap-key`,
+- Node file inputs (`--bootstrap-cert`, `--bootstrap-key`,
   `--control-plane-ca-cert`, `--client-ca-cert`, `--bootstrap-token-file`,
-  `--jwt-secret-file`, and their inline/env equivalents) are staged into a
-  root-only `0700` directory under `/run` and validated **before** `--wipe`
-  runs. A missing, unreadable, empty, malformed, or mismatched input aborts
-  before any service stop or state removal.
+  and their inline/env equivalents) are staged into a root-only `0700`
+  directory under `/run` and validated **before** `--wipe` runs. The JWT
+  source (`--jwt-secret-file`, `CHV_JWT_SECRET`, or the existing
+  `${CHV_CONFIG_DIR}/jwt.secret`) is read into memory and length-checked in
+  the same pre-wipe pass. A missing, unreadable, empty, malformed, or
+  mismatched input aborts before any service stop or state removal.
 - That pre-wipe validation requires `openssl` to be installed already. It runs
   before `install_dependencies`, so a minimal node host must provide
   `openssl` before invoking the installer (`INSTALL_CHV_SKIP_DEPS=1` does not
