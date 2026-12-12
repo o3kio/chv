@@ -123,6 +123,19 @@ pub enum ChvError {
     #[error("stale generation refused by peer: {reason}")]
     StaleGenerationRefused { reason: String },
 
+    /// #951: the agent accepted a core-managed topology mutation but the Core
+    /// journal row was still `Accepted`/`Running` when the agent's bounded
+    /// wait expired. This is retryable and explicitly **not** a rejection:
+    /// the operation may still complete, so the control plane must keep
+    /// observing/re-dispatching it without writing a terminal `Failed` row or
+    /// consuming the dispatch-retry budget. Maps to `FAILED_PRECONDITION`
+    /// (HTTP 409) carrying [`CORE_OPERATION_PENDING_MARKER`].
+    #[error("core operation {operation_id} is still pending after {waited_secs}s")]
+    CoreOperationPending {
+        operation_id: String,
+        waited_secs: u64,
+    },
+
     /// E04 snapshot refusal: the source volume is attached to a running VM
     /// that is not paused, so a consistent snapshot cannot be taken. Maps to
     /// the contract's `SNAPSHOT_IN_USE` code (HTTP 409).
@@ -210,21 +223,37 @@ pub enum ChvError {
 
 pub struct ErrorCode;
 
-/// gRPC **response-status** metadata key carrying a machine-readable
-/// refusal reason (#801).
+/// gRPC **response-status** metadata key naming a machine-readable refusal
+/// **class** carried on a `FAILED_PRECONDITION` status.
 ///
-/// The agent attaches it to a `FAILED_PRECONDITION` status when the cause
-/// is deterministic for the offered intent, so the control plane can act
-/// on it without string-matching the human-readable message. Absent on
-/// every other status (including retryable preconditions such as "create
-/// is still in flight"), which keeps `FAILED_PRECONDITION` itself
-/// unclassified.
+/// Two values are currently defined:
+/// [`STALE_GENERATION_REFUSAL`] is deterministic for the offered intent
+/// (terminalise it, never retry), while [`CORE_OPERATION_PENDING_MARKER`] is
+/// retryable (the same operation id is still in flight; observe/retry it,
+/// never terminalise it or revert topology). Consumers must key on this
+/// marker, never on the human-readable message text. An unmarked
+/// `FAILED_PRECONDITION` stays unclassified and keeps the historical
+/// `Internal` mapping — several agent preconditions are explicitly retryable,
+/// such as "create is still in flight".
 pub const REFUSAL_REASON_METADATA_KEY: &str = "chv-refusal-reason";
 
 /// [`REFUSAL_REASON_METADATA_KEY`] value: the offered intent's generation
 /// is below the receiving journal's high-water mark. The same intent can
 /// never apply, so callers must not retry it.
 pub const STALE_GENERATION_REFUSAL: &str = "stale-generation";
+
+/// [`REFUSAL_REASON_METADATA_KEY`] value: the agent accepted the mutation into
+/// the Core journal, but the operation had not reached a terminal state when
+/// the agent's bounded wait expired (#951). This is retryable: observe/retry
+/// the same operation id and do not revert the optimistic attachment topology.
+/// It must never be terminalised as `AGENT_REJECTED`, because the Core
+/// operation may still complete.
+pub const CORE_OPERATION_PENDING_MARKER: &str = "core-operation-pending";
+
+/// gRPC **response-status** metadata key carrying the Core journal operation id
+/// behind [`CORE_OPERATION_PENDING_MARKER`] (#951). The control plane reads it
+/// to keep the typed error's `operation_id` without parsing the message text.
+pub const CORE_OPERATION_ID_METADATA_KEY: &str = "x-chv-operation-id";
 
 #[allow(non_upper_case_globals)]
 impl ErrorCode {
@@ -249,6 +278,7 @@ impl ErrorCode {
     pub const ATTACH_DISK_LIVE_STATE_UNKNOWN: &str = "ATTACH_DISK_LIVE_STATE_UNKNOWN";
     pub const ATTACH_DISK_NOT_APPLIED: &str = "ATTACH_DISK_NOT_APPLIED";
     pub const STALE_GENERATION: &str = "STALE_GENERATION";
+    pub const CORE_OPERATION_PENDING: &str = "CORE_OPERATION_PENDING";
     pub const SNAPSHOT_IN_USE: &str = "SNAPSHOT_IN_USE";
     pub const SNAPSHOT_UNSUPPORTED_BACKEND: &str = "SNAPSHOT_UNSUPPORTED_BACKEND";
     pub const CLONE_CAPACITY: &str = "CLONE_CAPACITY";
@@ -293,6 +323,7 @@ impl ChvError {
             ChvError::AttachDiskNotApplied { .. } => ErrorCode::ATTACH_DISK_NOT_APPLIED,
             ChvError::StaleGeneration { .. } => ErrorCode::STALE_GENERATION,
             ChvError::StaleGenerationRefused { .. } => ErrorCode::STALE_GENERATION,
+            ChvError::CoreOperationPending { .. } => ErrorCode::CORE_OPERATION_PENDING,
             ChvError::SnapshotInUse { .. } => ErrorCode::SNAPSHOT_IN_USE,
             ChvError::SnapshotUnsupportedBackend { .. } => ErrorCode::SNAPSHOT_UNSUPPORTED_BACKEND,
             ChvError::CloneCapacity { .. } => ErrorCode::CLONE_CAPACITY,
@@ -402,6 +433,31 @@ impl From<ChvError> for tonic::Status {
                     REFUSAL_REASON_METADATA_KEY,
                     STALE_GENERATION_REFUSAL.parse().expect("static ASCII"),
                 );
+                status
+            }
+            // #951: a still-pending Core operation is retryable, but it is
+            // not a generic `unavailable` (that would flatten to `Internal`
+            // downstream) and it is not a rejection. Keep `FAILED_PRECONDITION`
+            // plus the same machine-readable marker shape as the
+            // stale-generation refusal, and carry the Core operation id in
+            // dedicated metadata so the control plane can re-dispatch without
+            // parsing the message.
+            ChvError::CoreOperationPending {
+                operation_id,
+                waited_secs,
+            } => {
+                let mut status = tonic::Status::failed_precondition(format!(
+                    "core operation {operation_id} is still pending after {waited_secs}s"
+                ));
+                status.metadata_mut().insert(
+                    REFUSAL_REASON_METADATA_KEY,
+                    CORE_OPERATION_PENDING_MARKER.parse().expect("static ASCII"),
+                );
+                if let Ok(value) = operation_id.parse() {
+                    status
+                        .metadata_mut()
+                        .insert(CORE_OPERATION_ID_METADATA_KEY, value);
+                }
                 status
             }
             ChvError::SnapshotInUse { volume_id, reason } => {
@@ -535,6 +591,54 @@ mod tests {
                 .to_str()
                 .unwrap(),
             STALE_GENERATION_REFUSAL
+        );
+    }
+
+    /// #951: a still-pending Core topology operation is retryable and
+    /// explicitly not a rejection. It must keep its own structured code, map
+    /// to `FAILED_PRECONDITION` (never `UNAVAILABLE`), carry the pending
+    /// marker, and name the Core operation id in both the message and
+    /// dedicated metadata.
+    #[test]
+    fn core_operation_pending_preserves_identity_in_structured_renderings() {
+        let err = ChvError::CoreOperationPending {
+            operation_id: "core-op-951".to_string(),
+            waited_secs: 20,
+        };
+
+        assert_eq!(err.error_code(), ErrorCode::CORE_OPERATION_PENDING);
+        let (status, code, message) = err.to_result_fields();
+        assert_eq!(status, "error");
+        assert_eq!(code, ErrorCode::CORE_OPERATION_PENDING);
+        assert!(
+            message.contains("core-op-951") && message.contains("20s"),
+            "the Display must name the operation and wait: {message}"
+        );
+
+        let tonic_status = tonic::Status::from(err);
+        assert_eq!(tonic_status.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            tonic_status.message().contains("core-op-951"),
+            "{}",
+            tonic_status.message()
+        );
+        assert_eq!(
+            tonic_status
+                .metadata()
+                .get(REFUSAL_REASON_METADATA_KEY)
+                .expect("pending marker")
+                .to_str()
+                .unwrap(),
+            CORE_OPERATION_PENDING_MARKER
+        );
+        assert_eq!(
+            tonic_status
+                .metadata()
+                .get(CORE_OPERATION_ID_METADATA_KEY)
+                .expect("operation id metadata")
+                .to_str()
+                .unwrap(),
+            "core-op-951"
         );
     }
 

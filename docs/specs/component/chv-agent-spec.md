@@ -67,14 +67,24 @@ Generations must remain monotonic per node; if they ever regress (for example
 a control-plane database restore below the journal's high-water), new
 mutations fail closed instead of silently reordering.
 
-The fence refusal carries gRPC response metadata
-`chv-refusal-reason: stale-generation` (`REFUSAL_REASON_METADATA_KEY` /
-`STALE_GENERATION_REFUSAL` in `chv-errors`). The marker is what makes the
-refusal machine-readable: the control plane terminalises the operation
-(`Stale`, error code `STALE_GENERATION`) instead of retrying it, and it never
-has to match the human-readable message. No other `failed_precondition` is
-tagged — several agent preconditions are explicitly retryable — so consumers
-must not treat the bare code as terminal.
+The refusal class is carried in gRPC response metadata under
+`chv-refusal-reason` (`REFUSAL_REASON_METADATA_KEY` in `chv-errors`), so the
+control plane never has to match the human-readable message. Two values are
+currently defined:
+
+- `stale-generation` (`STALE_GENERATION_REFUSAL`) is deterministic for the
+  offered intent: the control plane terminalises the operation (`Stale`, error
+  code `STALE_GENERATION`) instead of retrying it.
+- `core-operation-pending` (`CORE_OPERATION_PENDING_MARKER`, #951) means the
+  agent accepted the mutation into the Core journal but the operation was still
+  `Accepted`/`Running` when its bounded wait expired. The same operation id is
+  still in flight, so the control plane observes/retries it, does not
+  terminalise it, and does not revert the optimistic attachment topology.
+
+An unmarked `failed_precondition` is unclassified and keeps the historical
+`Internal` mapping — several agent preconditions are explicitly retryable — so
+consumers must not treat the bare code as terminal and must not string-match
+messages.
 
 ## Required capabilities
 - idempotent reconcile loop

@@ -39,6 +39,12 @@ const CORE_OPERATION_POLL_WINDOW_SECONDS: i64 = 30 * 60;
 /// [`CORE_OPERATION_POLL_WINDOW_SECONDS`] (#938).
 const CORE_OPERATION_DEGRADED_POLL_INTERVAL_SECONDS: i64 = 60;
 
+/// Short re-dispatch cadence after the agent reported a still-pending Core
+/// topology operation (#951). The node and the Core journal are healthy — the
+/// executor simply has not finished — so the row is re-driven without a
+/// terminal `Failed` write and without consuming the dispatch-retry budget.
+const CORE_OPERATION_PENDING_RETRY_INTERVAL_SECONDS: i64 = 5;
+
 /// Public-safe operator-facing cause written while an execution observation
 /// is long-running. This is deliberately NOT a terminal status: a CP timeout
 /// is not an executor terminal state, so the row keeps polling and the
@@ -2777,6 +2783,73 @@ impl Orchestrator {
             Err(e) => {
                 if matches!(e, ChvError::BackendUnavailable { .. }) {
                     self.node_client_pool.evict(node_id);
+                }
+                // #951: the agent accepted the mutation into the Core journal
+                // but its bounded wait expired while the operation was still
+                // `Accepted`/`Running`. The node is healthy and the operation
+                // may still complete, so this must not write a terminal
+                // `Failed/AGENT_REJECTED` row and must not consume the dispatch
+                // retry budget. Re-dispatch after a short delay exactly like
+                // `poll_core_operation_execution`; the optimistic topology is
+                // intentionally left untouched (no revert) and the node client
+                // stays pooled.
+                //
+                // The marker contract is attachment-topology only. Scope this
+                // bypass to Attach/Detach so a future or misbehaving peer
+                // cannot use it on another RPC to skip that operation's
+                // Unimplemented/stale/snapshot/migration/bounded-retry
+                // handling. Any other operation type fails closed into the
+                // existing arms below, which apply their normal terminal or
+                // retry policy to the error.
+                if matches!(row.operation_type.as_str(), "AttachVolume" | "DetachVolume") {
+                    if let ChvError::CoreOperationPending { operation_id, .. } = &e {
+                        let pending_id =
+                            OperationId::new(row.operation_id.clone()).map_err(|e| {
+                                ChvError::Internal {
+                                    reason: format!("invalid operation_id: {e}"),
+                                }
+                            })?;
+                        let retry_count: i32 = sqlx::query_scalar(
+                            "SELECT retry_count FROM operations WHERE operation_id = ?",
+                        )
+                        .bind(&row.operation_id)
+                        .fetch_one(&self.pool)
+                        .await
+                        .unwrap_or(0);
+                        let next_retry_at = chv_common::datetime::format_rfc3339(
+                            time::OffsetDateTime::now_utc()
+                                + time::Duration::seconds(
+                                    CORE_OPERATION_PENDING_RETRY_INTERVAL_SECONDS,
+                                ),
+                        );
+                        let message = format!(
+                            "core operation {operation_id} is still pending; re-dispatching to \
+                         observe its terminal outcome"
+                        );
+                        self.operation_repo
+                            .mark_for_retry(
+                                &pending_id,
+                                retry_count,
+                                &next_retry_at,
+                                &message,
+                                now_unix_ms(),
+                            )
+                            .await
+                            .map_err(|e| ChvError::Internal {
+                                reason: format!(
+                                "failed to schedule the pending-core-operation retry for {}: {e}",
+                                row.operation_id
+                            ),
+                            })?;
+                        info!(
+                            operation_id = %row.operation_id,
+                            core_operation_id = %operation_id,
+                            retry_count,
+                            next_retry_at = %next_retry_at,
+                            "core operation still pending; scheduled a non-terminal re-dispatch"
+                        );
+                        return Ok(());
+                    }
                 }
                 // #937: a journaled-generation refusal is terminalised by the
                 // tick error arm as `Stale`/`STALE_GENERATION` through a
@@ -5527,6 +5600,168 @@ mod tests {
             attached.as_deref(),
             Some("vm-a"),
             "retry exhaustion must revert the accepted attach topology"
+        );
+    }
+
+    /// #951: an attach whose Core operation is still pending is NOT a
+    /// rejection. The dispatch error arm must schedule a plain retry —
+    /// `RetryPending` with the existing `retry_count` preserved and no
+    /// `Failed/AGENT_REJECTED` row — and must not revert the accept-time
+    /// optimistic topology, because the executor may still complete it.
+    #[tokio::test]
+    async fn core_operation_pending_is_retried_without_rejection_or_topology_revert() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-951").await;
+        seed_vm(&pool, "vm-a", "node-951").await;
+        seed_vm(&pool, "vm-b", "node-951").await;
+        seed_volume(&pool, "vol-951", "node-951").await;
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id) \
+             VALUES ('vol-951', 1, 'Attached', 'vm-b')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed volume desired state");
+        seed_accepted_op(
+            &pool,
+            "op-951",
+            "Volume",
+            "vol-951",
+            "AttachVolume",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        sqlx::query(
+            "UPDATE operations SET correlation_id = 'vm=vm-b:prev=vm-a', retry_count = 2 \
+             WHERE operation_id = 'op-951'",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed correlation and prior retry count");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_ack(
+            "attach_volume",
+            "failed_precondition",
+            chv_errors::CORE_OPERATION_PENDING_MARKER,
+            "core-op-951",
+        );
+        spawn_mock_lifecycle_agent(&pattern, "node-951", agent);
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("tick");
+
+        let (status, error_code, error_message, retry_count, next_retry_at, _) =
+            op_row(&pool, "op-951").await;
+        assert_eq!(
+            status, "RetryPending",
+            "a pending Core operation must be re-dispatched, not terminalised"
+        );
+        assert_ne!(
+            error_code.as_deref(),
+            Some("AGENT_REJECTED"),
+            "a pending Core operation is not an agent rejection"
+        );
+        assert_eq!(
+            retry_count, 2,
+            "observing a pending Core operation must not burn the dispatch-retry budget"
+        );
+        assert!(
+            next_retry_at.is_some(),
+            "a short non-terminal re-dispatch must be scheduled"
+        );
+        assert!(
+            error_message
+                .as_deref()
+                .is_some_and(|message| message.contains("core-op-951")),
+            "the operator-facing message must name the pending Core operation: {error_message:?}"
+        );
+
+        let attached: Option<String> = sqlx::query_scalar(
+            "SELECT attached_vm_id FROM volume_desired_state WHERE volume_id = 'vol-951'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            attached.as_deref(),
+            Some("vm-b"),
+            "a still-pending attach must keep the accept-time optimistic topology"
+        );
+    }
+
+    /// #951 review: the pending marker is an attachment-topology contract, so
+    /// the non-terminal bypass must be scoped to Attach/Detach. An unrelated
+    /// operation type that (mis)uses the marker must fall through to its
+    /// normal handling: here StopVm takes the generic terminal-`Failed`-then-
+    /// retry arm, which writes `AGENT_REJECTED` and burns the dispatch budget
+    /// instead of preserving `retry_count` like the pending branch.
+    #[tokio::test]
+    async fn core_operation_pending_on_an_unrelated_operation_takes_the_generic_retry_arm() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-951-unrelated").await;
+        seed_vm(&pool, "vm-951-unrelated", "node-951-unrelated").await;
+        seed_lifecycle_op(
+            &pool,
+            "StopVm-951-unrelated",
+            "StopVm",
+            "vm-951-unrelated",
+            100,
+            "Accepted",
+        )
+        .await;
+        sqlx::query("UPDATE operations SET retry_count = 2 WHERE operation_id = ?")
+            .bind("StopVm-951-unrelated")
+            .execute(&pool)
+            .await
+            .expect("seed prior retry count");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let mut agent = mock_lifecycle_agent();
+        agent.stop_status = core_operation_pending_status("core-op-951-unrelated");
+        spawn_mock_lifecycle_agent(&pattern, "node-951-unrelated", agent);
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("tick");
+
+        let (status, error_code, error_message, retry_count, next_retry_at, _) =
+            op_row(&pool, "StopVm-951-unrelated").await;
+        assert_eq!(
+            status, "RetryPending",
+            "an unrelated operation still takes the generic retry arm"
+        );
+        assert_eq!(
+            error_code.as_deref(),
+            Some("AGENT_REJECTED"),
+            "the generic terminal write must run for an out-of-scope operation type"
+        );
+        assert_eq!(
+            retry_count, 3,
+            "the generic arm burns the dispatch-retry budget instead of preserving it"
+        );
+        assert!(
+            next_retry_at.is_some(),
+            "the generic arm schedules its ordinary backoff"
+        );
+        assert!(
+            !error_message
+                .as_deref()
+                .is_some_and(|message| message.contains("re-dispatching to observe")),
+            "the pending-retry branch must not be taken for StopVm: {error_message:?}"
         );
     }
 
@@ -11935,6 +12170,27 @@ mod tests {
         status
     }
 
+    /// #951: the status the real agent returns when a Core topology operation
+    /// is still `Accepted`/`Running` at the bounded-wait deadline. Modeling it
+    /// over the real tonic client pins the full server-status → `with_timeout`
+    /// → typed `ChvError` → orchestrator classification path.
+    fn core_operation_pending_status(operation_id: &str) -> tonic::Status {
+        let mut status = tonic::Status::failed_precondition(format!(
+            "core operation {operation_id} is still pending after 20s"
+        ));
+        status.metadata_mut().insert(
+            chv_errors::REFUSAL_REASON_METADATA_KEY,
+            chv_errors::CORE_OPERATION_PENDING_MARKER
+                .parse()
+                .expect("static ASCII"),
+        );
+        status.metadata_mut().insert(
+            chv_errors::CORE_OPERATION_ID_METADATA_KEY,
+            operation_id.parse().expect("static ASCII"),
+        );
+        status
+    }
+
     #[tonic::async_trait]
     impl proto::lifecycle_service_server::LifecycleService for MockLifecycleAgent {
         async fn snapshot_volume(
@@ -12186,6 +12442,9 @@ mod tests {
             if let Some(ack) = self.ack_override("attach_volume") {
                 if ack.error_code == chv_errors::STALE_GENERATION_REFUSAL {
                     return Err(stale_generation_refusal_status(&ack.human_summary));
+                }
+                if ack.error_code == chv_errors::CORE_OPERATION_PENDING_MARKER {
+                    return Err(core_operation_pending_status(&ack.human_summary));
                 }
             }
             Ok(tonic::Response::new(proto::AckResponse {

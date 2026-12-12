@@ -1,5 +1,8 @@
 use chv_controlplane_store::CertificateRevocationRepository;
-use chv_errors::{ChvError, REFUSAL_REASON_METADATA_KEY, STALE_GENERATION_REFUSAL};
+use chv_errors::{
+    ChvError, CORE_OPERATION_ID_METADATA_KEY, CORE_OPERATION_PENDING_MARKER,
+    REFUSAL_REASON_METADATA_KEY, STALE_GENERATION_REFUSAL,
+};
 use control_plane_node_api::control_plane_node_api as proto;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
@@ -182,6 +185,30 @@ where
                     field: method.to_string(),
                     reason: format!("{method} failed: {e}"),
                 },
+                // #951: the agent accepted the mutation into the Core
+                // journal but the operation was still non-terminal at its
+                // bounded wait. This is neither a rejection nor a generic
+                // `Internal`/`Unavailable`: keep the typed retryable class so
+                // the orchestrator can re-dispatch without writing a
+                // terminal `Failed/AGENT_REJECTED` row. The agent carries
+                // the Core operation id in dedicated metadata.
+                tonic::Code::FailedPrecondition
+                    if e.metadata()
+                        .get(REFUSAL_REASON_METADATA_KEY)
+                        .and_then(|value| value.to_str().ok())
+                        == Some(CORE_OPERATION_PENDING_MARKER) =>
+                {
+                    let operation_id = e
+                        .metadata()
+                        .get(CORE_OPERATION_ID_METADATA_KEY)
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or("unknown")
+                        .to_string();
+                    ChvError::CoreOperationPending {
+                        operation_id,
+                        waited_secs: 0,
+                    }
+                }
                 // #801: the agent's journal already holds a higher
                 // generation than the intent we offered. The refusal is
                 // deterministic for this intent, and the agent marks it in
@@ -2479,7 +2506,10 @@ mod tests {
         test_util::TestDb, CertificateRevocationRepository, NodeRepository, NodeUpsertInput,
     };
     use chv_controlplane_types::domain::NodeId;
-    use chv_errors::{ChvError, REFUSAL_REASON_METADATA_KEY, STALE_GENERATION_REFUSAL};
+    use chv_errors::{
+        ChvError, CORE_OPERATION_ID_METADATA_KEY, CORE_OPERATION_PENDING_MARKER,
+        REFUSAL_REASON_METADATA_KEY, STALE_GENERATION_REFUSAL,
+    };
     use rustls::pki_types::pem::PemObject;
     use std::sync::Arc;
 
@@ -2550,6 +2580,60 @@ mod tests {
                     if reason.contains("offered 100 is below journaled 101")
             ),
             "a marked fence refusal must be typed, got {err:?}"
+        );
+
+        let unmarked = tonic::Status::failed_precondition(
+            "create for this VM is incomplete (in flight or inspect-required); retry after it resolves",
+        );
+        let err = with_timeout(
+            async move { Err::<tonic::Response<()>, _>(unmarked) },
+            "agent",
+            "create_vm",
+        )
+        .await
+        .expect_err("the refusal must propagate");
+        assert!(
+            matches!(
+                &err,
+                ChvError::Internal { reason } if reason.contains("incomplete")
+            ),
+            "an unmarked retryable precondition must keep the historical flattening, got {err:?}"
+        );
+    }
+
+    /// #951: a still-pending Core topology operation arrives as
+    /// `FAILED_PRECONDITION` **with** the pending marker and the Core
+    /// operation id in dedicated metadata. It must stay a typed retryable
+    /// `CoreOperationPending`, not flatten to `Internal`. An unmarked
+    /// `FAILED_PRECONDITION` keeps the historical `Internal` mapping (it may
+    /// be an explicitly retryable "create still in flight" precondition).
+    #[tokio::test]
+    async fn with_timeout_types_the_marked_core_operation_pending_status() {
+        let mut marked = tonic::Status::failed_precondition(
+            "core operation core-op-951 is still pending after 20s",
+        );
+        marked.metadata_mut().insert(
+            REFUSAL_REASON_METADATA_KEY,
+            CORE_OPERATION_PENDING_MARKER.parse().expect("static ASCII"),
+        );
+        marked.metadata_mut().insert(
+            CORE_OPERATION_ID_METADATA_KEY,
+            "core-op-951".parse().expect("static ASCII"),
+        );
+        let err = with_timeout(
+            async move { Err::<tonic::Response<()>, _>(marked) },
+            "agent",
+            "attach_volume",
+        )
+        .await
+        .expect_err("the pending class must propagate");
+        assert!(
+            matches!(
+                &err,
+                ChvError::CoreOperationPending { operation_id, .. }
+                    if operation_id == "core-op-951"
+            ),
+            "a marked pending operation must stay typed, got {err:?}"
         );
 
         let unmarked = tonic::Status::failed_precondition(
