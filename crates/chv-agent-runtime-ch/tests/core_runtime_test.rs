@@ -9,9 +9,9 @@
 use cellhv_core_executor::{CoreVmRuntime, RuntimeFailure};
 use cellhv_core_operations::{MutationCommand, OperationJournalEntry};
 use cellhv_core_types::{
-    BootSpec, ComputeSpec, IdempotencyKey, NetworkAttachmentRef, ObservedPowerState, Operation,
-    OperationId, OperationKind, OperationRequestMetadata, OperationStatus, OperationSubject,
-    RequestedPowerState, ResourceVersion, StorageAttachmentRef, VmDefinition, VmId, VolumeId,
+    BootSpec, ComputeSpec, NetworkAttachmentRef, ObservedPowerState, Operation, OperationId,
+    OperationKind, OperationStatus, OperationSubject, RequestedPowerState, ResourceVersion,
+    StorageAttachmentRef, VmDefinition, VmId, VolumeId,
 };
 use chv_agent_runtime_ch::core_runtime::CloudHypervisorCoreRuntime;
 use chv_agent_runtime_ch::mock::{MockCloudHypervisorAdapter, MockHostResourceController};
