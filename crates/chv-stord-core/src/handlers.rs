@@ -166,6 +166,13 @@ impl<B: StorageBackend> StorageServiceImpl<B> {
         self.sessions.clone()
     }
 
+    /// #946: repopulate the backend's per-volume class registry from a
+    /// hydrated session (or an already-open one) without reopening the
+    /// volume. Default no-op for backends without a class registry.
+    pub(crate) async fn note_hydrated_volume_class(&self, volume_id: &str, class: &str) {
+        self.backend.note_volume_class(volume_id, class).await;
+    }
+
     pub fn set_store(&mut self, store: crate::store::SessionStore) {
         self.store = Some(Arc::new(store));
     }
@@ -599,6 +606,10 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
                 .find_by_volume_and_path(&req.volume_id, &precompute_path)
             {
                 if !s.export_path.is_empty() {
+                    // #946: this shortcut returns before `backend.open`, so
+                    // repopulate the class registry here too.
+                    self.note_hydrated_volume_class(&s.volume_id, &s.backend_class)
+                        .await;
                     return Ok(Response::new(proto::OpenVolumeResponse {
                         result: Some(Self::ok_result()),
                         volume_id: s.volume_id,
@@ -684,6 +695,7 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             export_kind: export.export_kind.clone(),
             export_path: export.export_path.clone(),
             runtime_status: "open".to_string(),
+            backend_class: locator.backend_class.clone(),
         };
         self.sessions.upsert(session.clone());
         self.persist_upsert(&session).await;
@@ -2385,6 +2397,7 @@ mod tests {
             export_kind: "raw".to_string(),
             export_path: img.to_string_lossy().to_string(),
             runtime_status: "open".to_string(),
+            backend_class: "local".to_string(),
         });
 
         let resp = proto::storage_service_server::StorageService::destroy_volume(

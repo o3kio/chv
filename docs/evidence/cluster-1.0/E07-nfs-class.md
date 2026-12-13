@@ -146,13 +146,22 @@ prefix; other classes get `CAPACITY_EXHAUSTED:`; every other errno keeps its
 existing mapping. This covers parent-directory creation, seed copy, sparse
 `set_len`, and the migration receiver's create/size path.
 
+**stord copy-time `ENOSPC` (#946).** The snapshot/clone/restore copy path maps
+through `copy_capacity_error`, which threads the operation kind and the storage
+class into the reason: an `nfs`-class volume gets `NFS_CAPACITY_EXHAUSTED: … for
+snapshot|clone|restore`; a `local`-class clone gets the `CLONE_CAPACITY`
+contract refusal (the same code as the pre-copy check); local snapshot/restore
+keep `CAPACITY_EXHAUSTED:`. The class is persisted on the stord session and
+rehydrated after a restart. Today #968 fences `nfs` snapshot/clone **sources**
+before any copy, so the reachable `nfs` copy path is restore; the mapping is in
+place for E11 when shared-storage copy destinations land.
+
 **Health.** `GetVolumeHealth` is unchanged because the honest minimal behaviour
 already holds: with a session it returns the backend health (and the backend
 error text on failure); without a session it returns `unknown`/`closed`. It does
-**not** invent a healthy value. Reporting export capacity per volume would
-require the session to carry the storage class/export identity, which the stord
-session table does not have; adding that is new state and is deliberately not
-done in this slice.
+**not** invent a healthy value. The session now persists the storage class
+(#946), but per-volume export capacity reporting would also need the export
+identity; that remains new state and is deliberately not done in this slice.
 
 Proved by:
 
@@ -163,7 +172,9 @@ Proved by:
 | `chv-controlplane-service::orchestrator::tests::create_volume_nfs_dispatch_without_facts_never_calls_the_agent` | missing facts keep the existing refusal |
 | `chv-controlplane-service::orchestrator::tests::nfs_capacity_refusal_is_inclusive_at_the_available_boundary` | `available >= requested` passes; below refuses with the typed reason |
 | `chv-controlplane-store::nfs_mounts::tests::placement_gate_refuses_missing_stale_and_future_facts` | stale/missing facts are the gate's typed refusal, not capacity |
-| `chv-stord-backends::local::tests::capacity_exhausted_error_maps_enospc_per_class` | both `StorageFull` and raw `ENOSPC` map; `nfs` prefix; generic other-class reason; non-ENOSPC unchanged |
+| `chv-stord-backends::local::tests::capacity_exhausted_error_maps_enospc_and_edquot_per_class` | both `StorageFull`/`ENOSPC` and `QuotaExceeded`/`EDQUOT` map; `nfs` prefix; generic other-class reason; non-capacity unchanged |
+| `chv-stord-backends::local::tests::copy_error_for_an_nfs_class_names_nfs_capacity_exhausted` | the copy path (snapshot/clone/restore) names `NFS_CAPACITY_EXHAUSTED` for an `nfs` class and never the clone code |
+| `chv-stord-core` `smoke::hydrated_nfs_session_class_names_nfs_capacity_on_restore` | the class survives a restart: a hydrated `nfs` session makes a restore copy failure name `NFS_CAPACITY_EXHAUSTED` |
 | `chv-stord-core` `smoke::open_close_health_list_smoke` | health is backend-derived while open and `closed` after close |
 
 ## 6. Delete carries the export identity (E07.2c)
@@ -1077,7 +1088,7 @@ Proved by:
 | `NFS_READ_ONLY_UNSUPPORTED` | a `read_only` disk requests class `nfs` | implemented at CP dispatch (before facts) and at the agent before lease acquisition (`InvalidArgument`, no retry) |
 | `NFS_BUFFERED_IO_NOT_MIGRATABLE` (wire `MIGRATION_DISK_BUFFERED_IO`) | migratable disk not opened with `direct=true` | implemented (#869 W2): the applied spec is inspected; an absent/malformed fragment is refused `MIGRATION_DISK_SPEC_UNRESOLVED` rather than admitted |
 | `NFS_LEASE_FENCED` | caller presents a stale epoch | implemented: CP refusal of a fenced claim, stord refuses a witness epoch higher than the grant and an `nfs` open with no grant, agent fail-closed acquire |
-| `NFS_CAPACITY_EXHAUSTED` | fresh free space below request, or `ENOSPC` | implemented in CP create dispatch and stord create/open (`ResourceExhausted`) |
+| `NFS_CAPACITY_EXHAUSTED` | fresh free space below request, `ENOSPC` at create/open, or a copy-time `ENOSPC`/`EDQUOT` on an `nfs`-class volume (restore is the reachable copy path until the #968 source fence is lifted for snapshot/clone, E11) | implemented in CP create dispatch, stord create/open, and the stord copy path (`ResourceExhausted`) |
 | `NFS_UID_MISMATCH` | probe file ownership differs from the cluster identity | implemented (#869 W2): every fresh eligible node's probe `uid`/`gid` must match; divergence is `AccessDenied` (403 at the BFF) and the row stays eligible |
 
 ## Commands and results

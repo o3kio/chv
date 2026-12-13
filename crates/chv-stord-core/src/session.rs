@@ -9,6 +9,10 @@ pub struct Session {
     pub export_kind: String,
     pub export_path: String,
     pub runtime_status: String,
+    /// #946: the storage class the volume was last served under. Persisted so
+    /// a restarted stord can repopulate the backend's copy-time class registry
+    /// without reopening the volume.
+    pub backend_class: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -86,6 +90,7 @@ mod tests {
             export_kind: "raw".to_string(),
             export_path: "/dev/null".to_string(),
             runtime_status: "open".to_string(),
+            backend_class: "local".to_string(),
         }
     }
 

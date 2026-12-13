@@ -3,7 +3,7 @@ use chv_stord_api::chv_stord_api::{
     storage_service_client::StorageServiceClient, AttachVolumeToVmRequest, BackendLocator,
     CloseVolumeRequest, DetachVolumeFromVmRequest, DevicePolicy, ListVolumeSessionsRequest,
     OpenVolumeRequest, PrepareCloneRequest, PrepareSnapshotRequest, ResizeVolumeRequest,
-    SetDevicePolicyRequest, VolumeHealthRequest,
+    RestoreSnapshotRequest, SetDevicePolicyRequest, VolumeHealthRequest,
 };
 use chv_stord_backends::LocalFileBackend;
 use chv_stord_core::migration::auth::{MigrationLimits, MigrationReceiverAuthorization};
@@ -755,12 +755,12 @@ async fn prepare_snapshot_enospc_is_resource_exhausted_through_agent_checked_sea
         .into_inner();
 }
 
-/// #939: the clone analogue of the snapshot `/dev/full` smoke test. The
+/// #939/#946: the clone analogue of the snapshot `/dev/full` smoke test. The
 /// pre-copy capacity probe passes (the destination has room), then the real
-/// copy hits `ENOSPC`, so this pins the copy-time classification rather than
-/// the `CLONE_CAPACITY` pre-check.
+/// copy hits `ENOSPC`, so this pins the copy-time classification: the clone
+/// contract refusal `CLONE_CAPACITY`, not the generic `RESOURCE_EXHAUSTED`.
 #[tokio::test]
-async fn prepare_clone_enospc_is_resource_exhausted_through_agent_checked_seam() {
+async fn prepare_clone_enospc_is_the_clone_capacity_refusal_through_agent_checked_seam() {
     let (dir, socket, mut client) = setup_server().await;
 
     let volume_id = "vol-clone-enospc";
@@ -803,10 +803,10 @@ async fn prepare_clone_enospc_is_resource_exhausted_through_agent_checked_seam()
         .unwrap()
         .into_inner();
     assert_eq!(resp.status, "error");
-    assert_eq!(resp.error_code, "RESOURCE_EXHAUSTED");
+    assert_eq!(resp.error_code, "CLONE_CAPACITY");
     assert!(
-        resp.human_summary.contains("CAPACITY_EXHAUSTED:"),
-        "the backend reason must name the capacity condition: {}",
+        resp.human_summary.contains("for clone"),
+        "the backend reason must name the clone copy step: {}",
         resp.human_summary
     );
     assert_copy_failure_left_no_artifact(dir.path(), &dest_file);
@@ -819,13 +819,10 @@ async fn prepare_clone_enospc_is_resource_exhausted_through_agent_checked_seam()
         .await
         .expect_err("the checked seam must fail on the in-band capacity refusal");
     assert!(
-        matches!(error, chv_errors::ChvError::ResourceExhausted { .. }),
-        "expected ResourceExhausted through the agent seam, got {error:?}"
+        matches!(error, chv_errors::ChvError::CloneCapacity { .. }),
+        "expected CloneCapacity through the agent seam, got {error:?}"
     );
-    assert_eq!(
-        error.error_code(),
-        chv_errors::ErrorCode::RESOURCE_EXHAUSTED
-    );
+    assert_eq!(error.error_code(), chv_errors::ErrorCode::CLONE_CAPACITY);
     assert_copy_failure_left_no_artifact(dir.path(), &dest_file);
 
     client
@@ -928,6 +925,10 @@ async fn sqlite_persistence_roundtrip() {
     let sessions = store2.list().await.unwrap();
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0].volume_id, "vol-persist");
+    assert_eq!(
+        sessions[0].backend_class, "local",
+        "the open locator's class must be persisted with the session"
+    );
 
     // Close volume
     client
@@ -944,6 +945,92 @@ async fn sqlite_persistence_roundtrip() {
     let store3 = SessionStore::new(&db_path).unwrap();
     let sessions = store3.list().await.unwrap();
     assert!(sessions.is_empty());
+}
+
+/// #946: the backend class registry is process memory. A stord restart
+/// hydrates sessions from SQLite without calling `backend.open`, so it must
+/// also repopulate the registry from the persisted class. Seed an `nfs`-class
+/// session (the shape a pre-restart `nfs` open writes), start the server, and
+/// drive a real restore copy into a `/dev/full` temp: the refusal must carry
+/// `NFS_CAPACITY_EXHAUSTED`, not the generic `CAPACITY_EXHAUSTED`.
+#[tokio::test]
+async fn hydrated_nfs_session_class_names_nfs_capacity_on_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("stord-hydrate.sock");
+    let db_path = dir.path().join("stord.db");
+
+    // The live volume and its snapshot live under the runtime dir; the
+    // persisted handle resolves the live path exactly as a hydrated real
+    // session would.
+    let volume_path = dir.path().join("vol-1.img");
+    std::fs::write(&volume_path, vec![7u8; 4096]).unwrap();
+    std::fs::write(dir.path().join("vol-1-snap1.img"), vec![7u8; 4096]).unwrap();
+
+    // Seed the persisted session with a non-default class and no in-process
+    // open behind it.
+    let seed_store = SessionStore::new(&db_path).unwrap();
+    seed_store
+        .upsert(&chv_stord_core::session::Session {
+            volume_id: "vol-1".to_string(),
+            vm_id: None,
+            attachment_handle: "local-vol-1-vol-1.img".to_string(),
+            export_kind: "raw".to_string(),
+            export_path: volume_path.to_string_lossy().to_string(),
+            runtime_status: "open".to_string(),
+            backend_class: "nfs".to_string(),
+        })
+        .await
+        .unwrap();
+
+    // Restore copies into `vol-1.img.restore-tmp`; point it at `/dev/full` so
+    // the first write is ENOSPC without filling the test disk.
+    let restore_tmp = dir.path().join("vol-1.img.restore-tmp");
+    std::os::unix::fs::symlink("/dev/full", &restore_tmp).unwrap();
+
+    let backend = LocalFileBackend::new(dir.path().to_path_buf());
+    let server = StorageServer::new(
+        backend,
+        dir.path().to_path_buf(),
+        Metrics::new(),
+        vec!["local".to_string()],
+        vec![],
+        vec![],
+        vec![],
+        None,
+        None,
+        MigrationReceiverAuthorization::DenyAll,
+        MigrationLimits::default(),
+        Some(SessionStore::new(&db_path).unwrap()),
+    );
+    let socket_clone = socket.clone();
+    let db_path_clone = db_path.clone();
+    tokio::spawn(async move {
+        server.serve(&socket_clone, Some(&db_path_clone)).await.ok();
+    });
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut client = make_client(socket).await;
+
+    let resp = client
+        .restore_snapshot(RestoreSnapshotRequest {
+            meta: None,
+            volume_id: "vol-1".to_string(),
+            snapshot_name: "snap1".to_string(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(resp.status, "error");
+    assert_eq!(resp.error_code, "RESOURCE_EXHAUSTED");
+    assert!(
+        resp.human_summary.contains("NFS_CAPACITY_EXHAUSTED:"),
+        "a hydrated nfs session must name the nfs capacity prefix: {}",
+        resp.human_summary
+    );
+    assert!(
+        !restore_tmp.exists(),
+        "the failed restore must remove its temp"
+    );
 }
 
 /// #368 residue-idempotency pin (local backend): a re-driven create

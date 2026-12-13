@@ -1094,6 +1094,7 @@ async fn destination_capacity_rejection_is_synchronous_and_same_token_retry_succ
             .to_string_lossy()
             .to_string(),
         runtime_status: "open".to_string(),
+        backend_class: "local".to_string(),
     });
 
     let token = migration_token("vol-cap", BLOCK);
@@ -1266,6 +1267,7 @@ async fn pause_signal_latches_for_senders_not_yet_at_their_gate() {
             .to_string_lossy()
             .to_string(),
         runtime_status: "open".to_string(),
+        backend_class: "local".to_string(),
     });
 
     // Trigger through the REAL handler, pause-first.
@@ -1393,6 +1395,7 @@ async fn resume_after_completion_is_a_benign_noop() {
             .to_string_lossy()
             .to_string(),
         runtime_status: "open".to_string(),
+        backend_class: "local".to_string(),
     });
 
     // Trigger through the REAL handler, pause-first, then latch an
