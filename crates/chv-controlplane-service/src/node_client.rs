@@ -1500,11 +1500,13 @@ impl NodeClient {
     /// [`Self::snapshot_volume`], bounded by an explicit deadline instead of
     /// the fixed 30 s administrative one.
     ///
-    /// PR 3 wires this into the supervised legacy-copy lane; no dispatch path
-    /// calls it yet, so it is intentionally dead here.
+    /// This variant carries no replay marker: it keeps the pre-#959 wire
+    /// shape and is what a test or a future non-offloaded caller uses. The
+    /// supervised legacy-copy lane calls
+    /// [`Self::snapshot_volume_with_deadline_and_replay`] instead.
     // The request fields mirror the administrative wrapper exactly; the
     // explicit deadline is the deliberate eighth argument (#959).
-    #[allow(dead_code, clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub async fn snapshot_volume_with_deadline(
         &mut self,
         node_id: &str,
@@ -1514,6 +1516,60 @@ impl NodeClient {
         operation_id: &str,
         requested_by: Option<&str>,
         deadline: Duration,
+    ) -> Result<proto::AckResponse, ChvError> {
+        self.snapshot_volume_with_deadline_impl(
+            node_id,
+            volume_id,
+            generation,
+            snapshot_name,
+            operation_id,
+            requested_by,
+            deadline,
+            false,
+        )
+        .await
+    }
+
+    /// #959 PR 3: the supervised legacy-copy dispatch. Identical to
+    /// [`Self::snapshot_volume_with_deadline`] but sets the
+    /// `x-chv-legacy-copy-replay: 1` marker, opting the dispatched operation
+    /// into the agent's PR 2 replay fence (a re-dispatch observes the live
+    /// copy or replays its cached terminal ack).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn snapshot_volume_with_deadline_and_replay(
+        &mut self,
+        node_id: &str,
+        volume_id: &str,
+        generation: &str,
+        snapshot_name: &str,
+        operation_id: &str,
+        requested_by: Option<&str>,
+        deadline: Duration,
+    ) -> Result<proto::AckResponse, ChvError> {
+        self.snapshot_volume_with_deadline_impl(
+            node_id,
+            volume_id,
+            generation,
+            snapshot_name,
+            operation_id,
+            requested_by,
+            deadline,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn snapshot_volume_with_deadline_impl(
+        &mut self,
+        node_id: &str,
+        volume_id: &str,
+        generation: &str,
+        snapshot_name: &str,
+        operation_id: &str,
+        requested_by: Option<&str>,
+        deadline: Duration,
+        legacy_copy_replay: bool,
     ) -> Result<proto::AckResponse, ChvError> {
         let req = proto::SnapshotVolumeRequest {
             meta: Some(proto::RequestMeta {
@@ -1532,10 +1588,11 @@ impl NodeClient {
         self.circuit_breaker.check(method)?;
         let result = with_deadline(
             self.lifecycle
-                .snapshot_volume(with_operation_id_metadata(
+                .snapshot_volume(with_legacy_copy_metadata(
                     req,
                     operation_id,
                     &self.auth_token,
+                    legacy_copy_replay,
                 ))
                 .instrument(span),
             "agent",
@@ -1576,11 +1633,12 @@ impl NodeClient {
     /// [`Self::restore_volume`], bounded by an explicit deadline instead of
     /// the fixed 30 s administrative one.
     ///
-    /// PR 3 wires this into the supervised legacy-copy lane; no dispatch path
-    /// calls it yet, so it is intentionally dead here.
+    /// This variant carries no replay marker (the pre-#959 wire shape).
+    /// The supervised legacy-copy lane calls
+    /// [`Self::restore_volume_with_deadline_and_replay`].
     // The request fields mirror the administrative wrapper exactly; the
     // explicit deadline is the deliberate eighth argument (#959).
-    #[allow(dead_code, clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub async fn restore_volume_with_deadline(
         &mut self,
         node_id: &str,
@@ -1590,6 +1648,59 @@ impl NodeClient {
         operation_id: &str,
         requested_by: Option<&str>,
         deadline: Duration,
+    ) -> Result<proto::AckResponse, ChvError> {
+        self.restore_volume_with_deadline_impl(
+            node_id,
+            volume_id,
+            generation,
+            snapshot_name,
+            operation_id,
+            requested_by,
+            deadline,
+            false,
+        )
+        .await
+    }
+
+    /// #959 PR 3: the supervised legacy-copy dispatch with the
+    /// `x-chv-legacy-copy-replay: 1` marker. The marker is what makes a
+    /// legacy restore observe a live duplicate instead of starting a second
+    /// copy (PR 2's deliberate restore asymmetry).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn restore_volume_with_deadline_and_replay(
+        &mut self,
+        node_id: &str,
+        volume_id: &str,
+        generation: &str,
+        snapshot_name: &str,
+        operation_id: &str,
+        requested_by: Option<&str>,
+        deadline: Duration,
+    ) -> Result<proto::AckResponse, ChvError> {
+        self.restore_volume_with_deadline_impl(
+            node_id,
+            volume_id,
+            generation,
+            snapshot_name,
+            operation_id,
+            requested_by,
+            deadline,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn restore_volume_with_deadline_impl(
+        &mut self,
+        node_id: &str,
+        volume_id: &str,
+        generation: &str,
+        snapshot_name: &str,
+        operation_id: &str,
+        requested_by: Option<&str>,
+        deadline: Duration,
+        legacy_copy_replay: bool,
     ) -> Result<proto::AckResponse, ChvError> {
         let req = proto::RestoreVolumeRequest {
             meta: Some(proto::RequestMeta {
@@ -1608,10 +1719,11 @@ impl NodeClient {
         self.circuit_breaker.check(method)?;
         let result = with_deadline(
             self.lifecycle
-                .restore_volume(with_operation_id_metadata(
+                .restore_volume(with_legacy_copy_metadata(
                     req,
                     operation_id,
                     &self.auth_token,
+                    legacy_copy_replay,
                 ))
                 .instrument(span),
             "agent",
@@ -1696,11 +1808,12 @@ impl NodeClient {
     /// [`Self::clone_volume`], bounded by an explicit deadline instead of the
     /// fixed 30 s administrative one.
     ///
-    /// PR 3 wires this into the supervised legacy-copy lane; no dispatch path
-    /// calls it yet, so it is intentionally dead here.
+    /// This variant carries no replay marker (the pre-#959 wire shape).
+    /// The supervised legacy-copy lane calls
+    /// [`Self::clone_volume_with_deadline_and_replay`].
     // The request fields mirror the administrative wrapper exactly; the
     // explicit deadline is the deliberate eighth argument (#959).
-    #[allow(dead_code, clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub async fn clone_volume_with_deadline(
         &mut self,
         node_id: &str,
@@ -1710,6 +1823,57 @@ impl NodeClient {
         operation_id: &str,
         requested_by: Option<&str>,
         deadline: Duration,
+    ) -> Result<proto::AckResponse, ChvError> {
+        self.clone_volume_with_deadline_impl(
+            node_id,
+            source_volume_id,
+            target_volume_id,
+            generation,
+            operation_id,
+            requested_by,
+            deadline,
+            false,
+        )
+        .await
+    }
+
+    /// #959 PR 3: the supervised legacy-copy dispatch with the
+    /// `x-chv-legacy-copy-replay: 1` marker.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn clone_volume_with_deadline_and_replay(
+        &mut self,
+        node_id: &str,
+        source_volume_id: &str,
+        target_volume_id: &str,
+        generation: &str,
+        operation_id: &str,
+        requested_by: Option<&str>,
+        deadline: Duration,
+    ) -> Result<proto::AckResponse, ChvError> {
+        self.clone_volume_with_deadline_impl(
+            node_id,
+            source_volume_id,
+            target_volume_id,
+            generation,
+            operation_id,
+            requested_by,
+            deadline,
+            true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn clone_volume_with_deadline_impl(
+        &mut self,
+        node_id: &str,
+        source_volume_id: &str,
+        target_volume_id: &str,
+        generation: &str,
+        operation_id: &str,
+        requested_by: Option<&str>,
+        deadline: Duration,
+        legacy_copy_replay: bool,
     ) -> Result<proto::AckResponse, ChvError> {
         let req = proto::CloneVolumeRequest {
             meta: Some(proto::RequestMeta {
@@ -1728,10 +1892,11 @@ impl NodeClient {
         self.circuit_breaker.check(method)?;
         let result = with_deadline(
             self.lifecycle
-                .clone_volume(with_operation_id_metadata(
+                .clone_volume(with_legacy_copy_metadata(
                     req,
                     operation_id,
                     &self.auth_token,
+                    legacy_copy_replay,
                 ))
                 .instrument(span),
             "agent",
@@ -2483,6 +2648,21 @@ fn with_operation_id_metadata<T>(
     operation_id: &str,
     auth_token: &Option<Arc<str>>,
 ) -> tonic::Request<T> {
+    with_legacy_copy_metadata(req, operation_id, auth_token, false)
+}
+
+/// Build the common dispatch metadata and, for a supervised legacy-copy
+/// dispatch (#959), the replay opt-in marker.
+///
+/// The marker is deliberately a parameter rather than unconditional: the
+/// administrative 30 s copy wrappers must keep the pre-#959 wire shape so an
+/// old control plane/agent pair never sees the restore fence.
+fn with_legacy_copy_metadata<T>(
+    req: T,
+    operation_id: &str,
+    auth_token: &Option<Arc<str>>,
+    legacy_copy_replay: bool,
+) -> tonic::Request<T> {
     let mut grpc_req = tonic::Request::new(req);
     if let Ok(val) = tonic::metadata::MetadataValue::try_from(operation_id) {
         grpc_req
@@ -2494,6 +2674,13 @@ fn with_operation_id_metadata<T>(
             grpc_req
                 .metadata_mut()
                 .insert(chv_common::NODE_AUTH_METADATA_KEY, val);
+        }
+    }
+    if legacy_copy_replay {
+        if let Ok(val) = tonic::metadata::MetadataValue::try_from("1") {
+            grpc_req
+                .metadata_mut()
+                .insert(chv_common::LEGACY_COPY_REPLAY_METADATA_KEY, val);
         }
     }
     grpc_req

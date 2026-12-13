@@ -400,6 +400,94 @@ bootstrap pair after enrollment.
 
 ---
 
+## Supervised Legacy Volume Copies (#959)
+
+`SnapshotVolume`, `RestoreVolume`, and `CloneVolume` are synchronous inside a
+legacy-authority agent. The orchestrator runs those three verbs in a bounded,
+tick-supervised lane so a slow in-guest copy never blocks the orchestrator
+tick. Every other operation (including administrative RPCs) keeps the fixed
+30 s dispatch bound.
+
+### Eligibility
+
+A claimed copy is offloaded only when its target node has
+`node_inventory.authority_mode = 'legacy'` **and** advertises
+`legacy_copy_replay_v1`. The capability lookup is one batch query per claim;
+a lookup failure fails closed to the historical inline dispatch. Core-managed
+`SnapshotVolume`/`CloneVolume` keep the journal path, and core-managed
+`RestoreVolume` keeps its terminal `UNIMPLEMENTED` refusal. `SnapshotVm`,
+`DeleteVolumeSnapshot`, and administrative RPCs are never offloaded.
+
+### Queue, concurrency, and deadlines
+
+The lane is configured by `[orchestrator.legacy_copy]` (see
+[`docs/examples/controlplane.toml`](examples/controlplane.toml)):
+
+| Limit | Default | Effect |
+|-------|---------|--------|
+| `max_concurrent` | 4 | In-flight copies control-plane-wide |
+| `max_concurrent_per_node` | 1 | In-flight copies per node |
+| `max_queued` | 64 | Copies waiting for a slot |
+| `queue_timeout_seconds` | 3600 | Queue wait before the row is handed back |
+| `timeout_base_seconds` | 300 | Fixed copy-deadline component |
+| `timeout_seconds_per_gib` | 120 | Additional deadline per GiB of target capacity |
+| `timeout_max_seconds` | 604800 | Copy-deadline ceiling |
+
+A queued copy that times out, or a copy that arrives when the queue is full,
+is deferred to `RetryPending` without recording a dispatch attempt and its
+`retry_count` is unchanged. The deadline is
+`min(timeout_max_seconds, timeout_base_seconds + ceil(capacity / 1 GiB) *
+timeout_seconds_per_gib)`; unknown, zero, or negative capacity uses the
+ceiling, never the base.
+
+### Ambiguous outcomes and restore
+
+`in_progress`, a missing `ResultMeta`, and a timeout or transport loss after
+the RPC was sent mean the copy may still be running. The operation stays
+non-terminal: the orchestrator schedules a replay-marked re-dispatch, keeps
+`retry_count` unchanged, and retains the snapshot marker. A `RestoreVolume`
+therefore never exhausts the dispatch retry budget through observation. The
+agent's `legacy_copy_replay_v1` fence answers the replay with `in_progress`
+or the cached terminal ack instead of starting a second copy.
+
+A pre-send failure (resolve, connect, or dispatch-attempt record) never
+started a copy and uses the ordinary bounded retry policy, which may end in
+`DISPATCH_FAILED`. Deterministic refusals (`UNIMPLEMENTED`, `INVALID_ARGUMENT`,
+stale generation) keep their existing terminal handling.
+
+### Restart, orphan, and shutdown behaviour
+
+The supervision registry is in memory in one control-plane process. Live
+copies refresh their operation row's `updated_at` every 60 s and are excluded
+from the stuck-operation reaper while the registry owns them. After a control
+plane crash or restart the registry is empty, so the ordinary 600 s copy grace
+reclaims the orphaned `Running` row; the replay marker makes the re-dispatch
+an observation rather than a second copy. There is **no exactly-once outcome
+application across a restart** and no control-plane HA claim.
+
+On graceful shutdown the lane stops admitting, drops queued copies without
+sending them, and aborts running tasks without writing lifecycle state. The
+affected rows recover through the same orphan grace.
+
+### Relevant metrics
+
+`orchestrator_legacy_copy_queue_depth`,
+`orchestrator_legacy_copy_running`,
+`orchestrator_legacy_copy_admissions_total{result}`,
+`orchestrator_legacy_copy_attempts_total{operation,outcome}`,
+`orchestrator_legacy_copy_duration_seconds{operation}`,
+`orchestrator_legacy_copy_queue_wait_seconds`,
+`orchestrator_legacy_copy_queue_timeouts_total`,
+`orchestrator_legacy_copy_stale_results_total`,
+`orchestrator_legacy_copy_observations_total{operation}`,
+`orchestrator_legacy_copy_ambiguous_outcomes_total{operation}`,
+`orchestrator_legacy_copy_outcome_apply_failures_total`,
+`orchestrator_legacy_copy_requeue_vanished_total`,
+`orchestrator_legacy_copy_abandoned_tasks_total`, and
+`orchestrator_legacy_copy_long_running_total`.
+
+---
+
 ## Troubleshooting Quick Reference
 
 ### Agent Fails to Enroll

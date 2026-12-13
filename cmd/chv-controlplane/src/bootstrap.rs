@@ -1031,7 +1031,8 @@ pub async fn build_service(
         std::time::Duration::from_secs(config.migration.token_ttl_seconds),
         config.migration.allow_insecure_unauthenticated,
     )
-    .with_migration_network_cidr(migrations_network_cidr);
+    .with_migration_network_cidr(migrations_network_cidr)
+    .with_legacy_copy_config(config.orchestrator.legacy_copy.clone());
     let orchestrator_handle = tokio::spawn(orchestrator.run(shutdown_rx.clone()));
 
     let backup_staging_dir = config.runtime_dir.join("backups");
