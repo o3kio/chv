@@ -9437,7 +9437,6 @@ async fn canonical_snapshot_name_accepts_and_clears_its_marker_at_terminal() {
             },
             "SnapshotVolume",
             "vol-leg-1",
-            Some(1),
             dispatched,
             TerminalStatusGuard::ActiveOnly,
             None,
@@ -12351,6 +12350,153 @@ async fn cleanup_persistence_failure_never_destroys_the_removal_outcome_and_stay
     .await
     .unwrap();
     assert_eq!(desired, "Stopped");
+}
+
+/// #994: seed a live `SnapshotVolume` operation that owns the volume's
+/// in-flight marker.
+async fn seed_994_snapshot_operation(
+    pool: &StorePool,
+    operation_id: &str,
+    volume_id: &str,
+    snapshot_name: &str,
+) {
+    sqlx::query(
+        "INSERT INTO nodes (node_id, hostname, display_name) \
+         VALUES ('node-994', 'host', 'host')",
+    )
+    .execute(pool)
+    .await
+    .expect("seed the node");
+    sqlx::query(
+        "INSERT INTO volumes (volume_id, node_id, display_name, capacity_bytes) \
+         VALUES (?, 'node-994', ?, 1024)",
+    )
+    .bind(volume_id)
+    .bind(volume_id)
+    .execute(pool)
+    .await
+    .expect("seed the volume");
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+          status, correlation_id, desired_generation, requested_at, created_at, updated_at) \
+         VALUES (?, ?, 'volume', ?, 'SnapshotVolume', 'Pending', ?, 1, \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now'), \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now'), \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+    )
+    .bind(operation_id)
+    .bind(format!("request:{operation_id}"))
+    .bind(volume_id)
+    .bind(snapshot_name)
+    .execute(pool)
+    .await
+    .expect("seed the operation");
+    sqlx::query(
+        "INSERT INTO volume_desired_state \
+         (volume_id, desired_generation, desired_status, snapshot_op, snapshot_name, \
+          snapshot_operation_id) \
+         VALUES (?, 1, 'Available', 'create', ?, ?)",
+    )
+    .bind(volume_id)
+    .bind(snapshot_name)
+    .bind(operation_id)
+    .execute(pool)
+    .await
+    .expect("seed the marker");
+}
+
+/// #994: a non-cleanup persist failure is not the authoritative terminal
+/// outcome. Node removal can commit `Failed/NODE_REMOVED` while the persist is
+/// in flight; the active-only guard must leave that status, code, message and
+/// `completed_at` untouched instead of overwriting them.
+#[tokio::test]
+async fn non_cleanup_persist_failure_keeps_a_racing_removal_outcome() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_994_snapshot_operation(
+        &pool,
+        "op-994-removed",
+        "vol-994-removed",
+        "snap-994-removed",
+    )
+    .await;
+    let operation_id = chv_controlplane_types::domain::OperationId::new("op-994-removed").unwrap();
+    let removal_pool = pool.clone();
+    let error = service
+        .persist_intent_and_accept_adopted_when_written(&operation_id, None, move || async move {
+            // The tombstone commits its truthful outcome between the persist
+            // attempt's start and its failure.
+            sqlx::query(
+                "UPDATE operations SET status = 'Failed', error_code = 'NODE_REMOVED', \
+                 error_message = 'node removed', completed_at = '2026-01-01T00:00:00Z' \
+                 WHERE operation_id = 'op-994-removed'",
+            )
+            .execute(&removal_pool)
+            .await
+            .expect("simulate a concurrent removal");
+            Err::<bool, ControlPlaneServiceError>(ControlPlaneServiceError::Internal(
+                "persist boom".into(),
+            ))
+        })
+        .await
+        .expect_err("the persist error is still returned");
+    assert!(matches!(error, ControlPlaneServiceError::Internal(_)));
+    let (status, code, message, completed_at): (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT status, error_code, error_message, completed_at FROM operations \
+         WHERE operation_id = 'op-994-removed'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(status, "Failed");
+    assert_eq!(code.as_deref(), Some("NODE_REMOVED"));
+    assert_eq!(message.as_deref(), Some("node removed"));
+    assert_eq!(
+        completed_at.as_deref(),
+        Some("2026-01-01T00:00:00Z"),
+        "the racing removal's completion timestamp must survive"
+    );
+}
+
+/// #994: the non-cleanup persist-failure arm still terminalises a live row
+/// (active-only) and clears the snapshot marker it owns, so migration
+/// preflight cannot refuse the volume forever.
+#[tokio::test]
+async fn non_cleanup_persist_failure_terminalises_a_live_row_and_clears_the_marker() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_994_snapshot_operation(&pool, "op-994-live", "vol-994-live", "snap-994-live").await;
+    let operation_id = chv_controlplane_types::domain::OperationId::new("op-994-live").unwrap();
+    service
+        .persist_intent_and_accept_adopted(&operation_id, None, || async {
+            Err::<(), ControlPlaneServiceError>(ControlPlaneServiceError::Internal(
+                "persist boom".into(),
+            ))
+        })
+        .await
+        .expect_err("the persist error is still returned");
+
+    let (status, code, completed_at): (String, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT status, error_code, completed_at FROM operations WHERE operation_id = 'op-994-live'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(status, "Failed");
+    assert_eq!(code.as_deref(), Some("INTENT_PERSISTENCE_FAILED"));
+    assert!(completed_at.is_some(), "the live row is terminalised");
+    let marker: (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT snapshot_op, snapshot_name, snapshot_operation_id \
+         FROM volume_desired_state WHERE volume_id = 'vol-994-live'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(marker, (None, None, None));
 }
 
 #[tokio::test]

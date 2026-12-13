@@ -3101,7 +3101,8 @@ mod tests {
 
         sqlx::query(
             "UPDATE volume_desired_state \
-             SET snapshot_op = 'restore', snapshot_name = 'snap-a' \
+             SET snapshot_op = 'restore', snapshot_name = 'snap-a', \
+                 snapshot_operation_id = 'op-restore-a' \
              WHERE volume_id = 'vol-a'",
         )
         .execute(&pool)
@@ -3111,12 +3112,13 @@ mod tests {
             .await
             .expect_err("a non-NULL snapshot marker still refuses preflight");
 
-        // The exact store clear the orchestrator's terminal arms call (#988).
+        // The exact store clear the orchestrator's terminal arms call (#988):
+        // fenced on the owning operation id (#993/#996).
         let cleared = chv_controlplane_store::OperationRepository::new(pool.clone())
-            .clear_volume_snapshot_intent("RestoreVolume", "vol-a", Some(1), Some("snap-a"))
+            .clear_volume_snapshot_intent("RestoreVolume", "vol-a", "op-restore-a", Some("snap-a"))
             .await
             .expect("clear the restore marker");
-        assert!(cleared, "the generation-matching marker must be cleared");
+        assert!(cleared, "the operation-owned marker must be cleared");
 
         shared_preflight(&orchestrator, &state)
             .await

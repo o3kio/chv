@@ -1216,35 +1216,19 @@ impl LifecycleServiceImplementation {
         )
     }
 
-    async fn fail_operation(
-        &self,
-        operation_id: &OperationId,
-        original_error: &ControlPlaneServiceError,
-    ) -> Result<(), ControlPlaneServiceError> {
-        self.fail_operation_inner(operation_id, original_error, false)
-            .await
-    }
-
-    /// Cleanup-class failure transition. A cleanup operation may already be
-    /// terminal because node removal failed it (`NODE_REMOVED`) or because an
-    /// earlier persistence attempt failed (`INTENT_PERSISTENCE_FAILED`). Never
-    /// overwrite either outcome: the first is the truthful removal result and
-    /// the second must remain retryable so a later successful persistence can
-    /// still complete the cleanup.
+    /// Failure transition for a non-authoritative writer.
+    ///
+    /// A persist-intent or accept-transition failure never owns the terminal
+    /// outcome: node removal may already have committed `Failed/NODE_REMOVED`,
+    /// or an earlier persistence attempt may have recorded
+    /// `INTENT_PERSISTENCE_FAILED` (which must stay retryable so a later
+    /// successful persistence can still complete the cleanup). Never overwrite
+    /// either. Only an active row is terminalised; the guarded write and its
+    /// snapshot-marker clear commit in one transaction (#988/#994).
     async fn fail_operation_if_active(
         &self,
         operation_id: &OperationId,
         original_error: &ControlPlaneServiceError,
-    ) -> Result<(), ControlPlaneServiceError> {
-        self.fail_operation_inner(operation_id, original_error, true)
-            .await
-    }
-
-    async fn fail_operation_inner(
-        &self,
-        operation_id: &OperationId,
-        original_error: &ControlPlaneServiceError,
-        only_if_active: bool,
     ) -> Result<(), ControlPlaneServiceError> {
         let input = OperationStatusUpdateInput {
             operation_id: operation_id.clone(),
@@ -1255,19 +1239,17 @@ impl LifecycleServiceImplementation {
             updated_by: None,
             updated_unix_ms: Self::now_ms(),
         };
-        let guard = if only_if_active {
-            TerminalStatusGuard::ActiveOnly
-        } else {
-            TerminalStatusGuard::Unconditional
-        };
         // #988 round 2: the terminal status write and the snapshot-marker
         // clear commit in one transaction. The operation row (created before
-        // the intent write) supplies the type, volume and generation the CAS
-        // needs, so a `Pending`/`Accepted` row can never be left behind
-        // holding a live marker that migration preflight refuses on.
+        // the intent write) supplies the type, volume, owning operation id and
+        // name the CAS needs, so a `Pending`/`Accepted` row can never be left
+        // behind holding a live marker that migration preflight refuses on.
         let completion = self
             .operation_repo
-            .complete_terminal_and_clear_snapshot_intent_for_operation(&input, guard)
+            .complete_terminal_and_clear_snapshot_intent_for_operation(
+                &input,
+                TerminalStatusGuard::ActiveOnly,
+            )
             .await?;
         if !completion.status_applied {
             // The recorded terminal outcome (node removal or an earlier
@@ -1275,10 +1257,10 @@ impl LifecycleServiceImplementation {
             // failure event.
             return Ok(());
         }
-        if completion.snapshot_intent == SnapshotIntentClear::MissingGeneration {
+        if completion.snapshot_intent == SnapshotIntentClear::MissingSnapshotName {
             tracing::warn!(
                 operation_id = %operation_id.as_str(),
-                "terminal volume snapshot operation has no generation; leaving snapshot_op in place (fail-closed)"
+                "terminal volume snapshot operation has no snapshot name; leaving snapshot_op in place (fail-closed)"
             );
         }
 
@@ -1322,7 +1304,10 @@ impl LifecycleServiceImplementation {
     /// committed — and *before* the separate `Accepted` status update, so
     /// a later status failure cannot make the adapter re-insert evidence
     /// the outbox already holds.
-    async fn persist_intent_and_accept_adopted<F, Fut, E>(
+    ///
+    /// `pub(crate)` so the admission tests can drive the failure arms with a
+    /// persist closure that simulates a concurrent writer.
+    pub(crate) async fn persist_intent_and_accept_adopted<F, Fut, E>(
         &self,
         operation_id: &OperationId,
         audit: Option<&AdoptedAudit<'_>>,
@@ -1344,7 +1329,10 @@ impl LifecycleServiceImplementation {
     /// case, so a replay that materialized state after an earlier crash stays
     /// coupled while a pure no-op replay falls through to the adapter's
     /// direct audit row.
-    async fn persist_intent_and_accept_adopted_when_written<F, Fut, E>(
+    ///
+    /// `pub(crate)` for the same admission-test reason as
+    /// [`Self::persist_intent_and_accept_adopted`].
+    pub(crate) async fn persist_intent_and_accept_adopted_when_written<F, Fut, E>(
         &self,
         operation_id: &OperationId,
         audit: Option<&AdoptedAudit<'_>>,
@@ -1405,7 +1393,11 @@ impl LifecycleServiceImplementation {
             }
             Err(e) => {
                 let err = e.into();
-                self.fail_operation(operation_id, &err).await?;
+                // A persist failure is never the authoritative terminal
+                // outcome: node removal may have committed `Failed/NODE_REMOVED`
+                // while this write was in flight (#994). Only the active row is
+                // terminalised; the marker clear is part of that guarded write.
+                self.fail_operation_if_active(operation_id, &err).await?;
                 Err(err)
             }
         }
@@ -1500,13 +1492,14 @@ impl LifecycleServiceImplementation {
             }
             Err(e) => {
                 let err = e.into();
-                if persist_when_removed {
-                    // Keep a cleanup operation retryable when persistence
-                    // fails; never overwrite a removal's NODE_REMOVED result.
-                    self.fail_operation_if_active(operation_id, &err).await?;
-                } else {
-                    self.fail_operation(operation_id, &err).await?;
-                }
+                // #994: a persist failure is never the authoritative terminal
+                // outcome, for a cleanup operation or any other class. Node
+                // removal can commit `Failed/NODE_REMOVED` while this write is
+                // in flight; an unconditional failure would mask that cause and
+                // its `completed_at`. Active-only still terminalises a live row
+                // (and clears its marker) and keeps a cleanup operation
+                // retryable.
+                self.fail_operation_if_active(operation_id, &err).await?;
                 Err(err)
             }
         }
@@ -2334,6 +2327,7 @@ impl LifecycleService for LifecycleServiceImplementation {
                         updated_by: None,
                         snapshot_op: Some("create".to_string()),
                         snapshot_name: Some(request.snapshot_name),
+                        snapshot_operation_id: Some(operation_id.to_string()),
                         requested_unix_ms: Self::now_ms(),
                     },
                     audit.map(AdoptedAudit::insert),
@@ -2387,6 +2381,7 @@ impl LifecycleService for LifecycleServiceImplementation {
                         updated_by: None,
                         snapshot_op: Some("restore".to_string()),
                         snapshot_name: Some(request.snapshot_name),
+                        snapshot_operation_id: Some(operation_id.to_string()),
                         requested_unix_ms: Self::now_ms(),
                     },
                     audit.map(AdoptedAudit::insert),
@@ -2440,6 +2435,7 @@ impl LifecycleService for LifecycleServiceImplementation {
                         updated_by: None,
                         snapshot_op: Some("delete".to_string()),
                         snapshot_name: Some(request.snapshot_name),
+                        snapshot_operation_id: Some(operation_id.to_string()),
                         requested_unix_ms: Self::now_ms(),
                     },
                     audit.map(AdoptedAudit::insert),

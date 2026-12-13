@@ -5440,6 +5440,7 @@ async fn volume_snapshot_patch_refuses_to_journal_over_a_deleting_tombstone() {
                 updated_by: None,
                 snapshot_op: Some("create".into()),
                 snapshot_name: Some("snap".into()),
+                snapshot_operation_id: Some("op-patch-test".into()),
                 requested_unix_ms: CP_WALL_CLOCK_GENERATION,
             },
             None,
@@ -5532,6 +5533,7 @@ async fn test_set_volume_snapshot_audit_is_atomic_with_the_intent() {
         updated_by: None,
         snapshot_op: Some("create".into()),
         snapshot_name: Some("snap-new".into()),
+        snapshot_operation_id: Some("op-patch-test".into()),
         requested_unix_ms: 1_000,
     };
     let insert = AuditOutboxInsert {
@@ -5614,6 +5616,7 @@ async fn test_set_volume_snapshot_audit_is_atomic_with_the_intent() {
                 updated_by: None,
                 snapshot_op: Some("delete".into()),
                 snapshot_name: Some("snap-x".into()),
+                snapshot_operation_id: Some("op-patch-test".into()),
                 requested_unix_ms: 2_000,
             },
             Some(&AuditOutboxInsert {
@@ -5688,6 +5691,7 @@ async fn test_set_volume_snapshot_audit_is_atomic_with_the_intent() {
                 updated_by: None,
                 snapshot_op: Some("create".into()),
                 snapshot_name: Some("snap-stale".into()),
+                snapshot_operation_id: Some("op-patch-test".into()),
                 requested_unix_ms: 3_000,
             },
             Some(&AuditOutboxInsert {
@@ -5785,6 +5789,7 @@ async fn test_set_volume_snapshot_audit_commit_failure_rolls_back_the_intent() {
         updated_by: None,
         snapshot_op: Some("delete".into()),
         snapshot_name: Some("snap-fail".into()),
+        snapshot_operation_id: Some("op-patch-test".into()),
         requested_unix_ms: 2_000,
     };
     let insert = AuditOutboxInsert {
@@ -6954,13 +6959,13 @@ fn snapshot_marker_mapping_is_exact_for_the_snapshot_family_only() {
     }
 }
 
-/// #988: node removal terminalises every queued volume operation inside the
-/// tombstone transaction, never through the orchestrator's completion arms.
-/// The removal transaction must clear each snapshot-family operation's own
-/// marker at its own generation, and must not clear a marker a newer
-/// generation (or a different literal) owns.
+/// #988/#993: node removal terminalises every queued volume operation inside
+/// the tombstone transaction, never through the orchestrator's completion
+/// arms. The removal transaction must clear each snapshot-family operation's
+/// own marker (fenced on the owning operation id), and must not clear a
+/// marker another operation (or a different literal) owns.
 #[tokio::test]
-async fn tombstone_node_clears_snapshot_family_markers_at_their_own_generation() {
+async fn tombstone_node_clears_snapshot_family_markers_at_their_own_operation() {
     use chv_controlplane_types::domain::{OperationStatus, ResourceKind};
 
     let test_db = TestDb::new().await;
@@ -6972,20 +6977,56 @@ async fn tombstone_node_clears_snapshot_family_markers_at_their_own_generation()
     .await
     .unwrap();
 
-    // (volume, marker literal, volume generation, operation type, op generation)
+    // (volume, marker literal, volume generation, operation type, op generation,
+    //  marker owner operation id)
     let cases = [
-        ("vol-snap-restore", "restore", 5, "RestoreVolume", 5),
-        ("vol-snap-delete", "delete", 5, "DeleteVolumeSnapshot", 5),
-        // The volume intent moved on to generation 6; the generation-5
+        (
+            "vol-snap-restore",
+            "restore",
+            5,
+            "RestoreVolume",
+            5,
+            "op-vol-snap-restore",
+        ),
+        (
+            "vol-snap-delete",
+            "delete",
+            5,
+            "DeleteVolumeSnapshot",
+            5,
+            "op-vol-snap-delete",
+        ),
+        // The marker now belongs to a newer operation; the generation-5
         // operation's terminal clear must not erase it.
-        ("vol-snap-newer", "create", 6, "SnapshotVolume", 5),
+        (
+            "vol-snap-newer",
+            "create",
+            6,
+            "SnapshotVolume",
+            5,
+            "op-snap-newer-owner",
+        ),
         // A different literal is owned by another operation, not this one.
-        ("vol-snap-other-literal", "delete", 5, "RestoreVolume", 5),
+        (
+            "vol-snap-other-literal",
+            "delete",
+            5,
+            "RestoreVolume",
+            5,
+            "op-vol-snap-other-literal",
+        ),
         // A terminal operation is excluded from the mass-fail; a legacy
         // marker it left must survive untouched here.
-        ("vol-snap-done", "create", 5, "SnapshotVolume", 5),
+        (
+            "vol-snap-done",
+            "create",
+            5,
+            "SnapshotVolume",
+            5,
+            "op-vol-snap-done",
+        ),
     ];
-    for (volume_id, marker, generation, _, _) in cases {
+    for (volume_id, marker, generation, _, _, owner) in cases {
         sqlx::query(
             "INSERT INTO volumes (volume_id, node_id, display_name, capacity_bytes) \
              VALUES (?, 'node-snap', ?, 1024)",
@@ -6997,12 +7038,14 @@ async fn tombstone_node_clears_snapshot_family_markers_at_their_own_generation()
         .unwrap();
         sqlx::query(
             "INSERT INTO volume_desired_state \
-             (volume_id, desired_generation, desired_status, snapshot_op, snapshot_name) \
-             VALUES (?, ?, 'Available', ?, 'snap-name')",
+             (volume_id, desired_generation, desired_status, snapshot_op, snapshot_name, \
+              snapshot_operation_id) \
+             VALUES (?, ?, 'Available', ?, 'snap-name', ?)",
         )
         .bind(volume_id)
         .bind(generation)
         .bind(marker)
+        .bind(owner)
         .execute(&pool)
         .await
         .unwrap();
@@ -7048,7 +7091,7 @@ async fn tombstone_node_clears_snapshot_family_markers_at_their_own_generation()
         })
         .await
         .unwrap();
-    for (volume_id, _, _, operation_type, generation) in cases {
+    for (volume_id, _, _, operation_type, generation, _) in cases {
         let status = if volume_id == "vol-snap-done" {
             OperationStatus::Succeeded
         } else {
@@ -7083,9 +7126,9 @@ async fn tombstone_node_clears_snapshot_family_markers_at_their_own_generation()
     let marker = |volume_id: &'static str| {
         let pool = pool.clone();
         async move {
-            sqlx::query_as::<_, (Option<String>, Option<String>)>(
-                "SELECT snapshot_op, snapshot_name FROM volume_desired_state \
-                 WHERE volume_id = ?",
+            sqlx::query_as::<_, (Option<String>, Option<String>, Option<String>)>(
+                "SELECT snapshot_op, snapshot_name, snapshot_operation_id \
+                 FROM volume_desired_state WHERE volume_id = ?",
             )
             .bind(volume_id)
             .fetch_one(&pool)
@@ -7094,23 +7137,39 @@ async fn tombstone_node_clears_snapshot_family_markers_at_their_own_generation()
         }
     };
     for volume_id in ["vol-snap-restore", "vol-snap-delete"] {
-        let (op, name) = marker(volume_id).await;
+        let (op, name, owner) = marker(volume_id).await;
         assert_eq!(op, None, "{volume_id}: removal must clear its own marker");
         assert_eq!(name, None, "{volume_id}: removal must clear the name");
+        assert_eq!(
+            owner, None,
+            "{volume_id}: removal must clear the marker owner"
+        );
     }
     assert_eq!(
         marker("vol-snap-newer").await,
-        (Some("create".to_string()), Some("snap-name".to_string())),
-        "the generation-5 clear must not erase the generation-6 marker"
+        (
+            Some("create".to_string()),
+            Some("snap-name".to_string()),
+            Some("op-snap-newer-owner".to_string())
+        ),
+        "an earlier operation must not erase the newer owner's marker"
     );
     assert_eq!(
         marker("vol-snap-other-literal").await,
-        (Some("delete".to_string()), Some("snap-name".to_string())),
+        (
+            Some("delete".to_string()),
+            Some("snap-name".to_string()),
+            Some("op-vol-snap-other-literal".to_string())
+        ),
         "a restore operation must not clear a delete marker"
     );
     assert_eq!(
         marker("vol-snap-done").await,
-        (Some("create".to_string()), Some("snap-name".to_string())),
+        (
+            Some("create".to_string()),
+            Some("snap-name".to_string()),
+            Some("op-vol-snap-done".to_string())
+        ),
         "a terminal operation is excluded from the removal mass-fail"
     );
 
@@ -7171,13 +7230,22 @@ async fn tombstone_node_clears_snapshot_marker_only_for_the_owning_name() {
         .execute(&pool)
         .await
         .unwrap();
+        // The owner is the operation that actually wrote this marker; for
+        // the shared-name case that is the already-terminal `op-snap-b-terminal`.
+        let owner = if volume_id == "vol-snap-shared-name" {
+            "op-snap-b-terminal".to_string()
+        } else {
+            format!("op-{volume_id}")
+        };
         sqlx::query(
             "INSERT INTO volume_desired_state \
-             (volume_id, desired_generation, desired_status, snapshot_op, snapshot_name) \
-             VALUES (?, 5, 'Available', 'create', ?)",
+             (volume_id, desired_generation, desired_status, snapshot_op, snapshot_name, \
+              snapshot_operation_id) \
+             VALUES (?, 5, 'Available', 'create', ?, ?)",
         )
         .bind(volume_id)
         .bind(marker_name)
+        .bind(owner)
         .execute(&pool)
         .await
         .unwrap();
@@ -7261,9 +7329,9 @@ async fn tombstone_node_clears_snapshot_marker_only_for_the_owning_name() {
         let pool = pool.clone();
         let volume_id = volume_id.to_string();
         async move {
-            sqlx::query_as::<_, (Option<String>, Option<String>)>(
-                "SELECT snapshot_op, snapshot_name FROM volume_desired_state \
-                 WHERE volume_id = ?",
+            sqlx::query_as::<_, (Option<String>, Option<String>, Option<String>)>(
+                "SELECT snapshot_op, snapshot_name, snapshot_operation_id \
+                 FROM volume_desired_state WHERE volume_id = ?",
             )
             .bind(volume_id)
             .fetch_one(&pool)
@@ -7273,17 +7341,25 @@ async fn tombstone_node_clears_snapshot_marker_only_for_the_owning_name() {
     };
     assert_eq!(
         marker("vol-snap-shared-name").await,
-        (Some("create".to_string()), Some("snap-b".to_string())),
-        "a same-generation operation with another name must not clear the marker"
+        (
+            Some("create".to_string()),
+            Some("snap-b".to_string()),
+            Some("op-snap-b-terminal".to_string())
+        ),
+        "a non-owning operation must not clear the marker"
     );
     assert_eq!(
         marker("vol-snap-active-match").await,
-        (None, None),
+        (None, None, None),
         "the owning operation clears its marker"
     );
     assert_eq!(
         marker("vol-snap-no-name").await,
-        (Some("create".to_string()), Some("snap-d".to_string())),
+        (
+            Some("create".to_string()),
+            Some("snap-d".to_string()),
+            Some("op-vol-snap-no-name".to_string())
+        ),
         "a row without a usable snapshot name fails closed"
     );
 
@@ -7353,8 +7429,9 @@ async fn complete_terminal_and_clear_snapshot_intent_commits_status_and_clear() 
         .unwrap();
     sqlx::query(
         "INSERT INTO volume_desired_state \
-         (volume_id, desired_generation, desired_status, snapshot_op, snapshot_name) \
-         VALUES ('vol-atomic-ok', 1, 'Available', 'restore', 'snap')",
+         (volume_id, desired_generation, desired_status, snapshot_op, snapshot_name, \
+          snapshot_operation_id) \
+         VALUES ('vol-atomic-ok', 1, 'Available', 'restore', 'snap', 'op-atomic-ok')",
     )
     .execute(&pool)
     .await
@@ -7373,7 +7450,6 @@ async fn complete_terminal_and_clear_snapshot_intent_commits_status_and_clear() 
             },
             "RestoreVolume",
             "vol-atomic-ok",
-            Some(1),
             Some("snap"),
             TerminalStatusGuard::Unconditional,
             None,
@@ -7398,6 +7474,369 @@ async fn complete_terminal_and_clear_snapshot_intent_commits_status_and_clear() 
     .await
     .unwrap();
     assert_eq!(marker, (None, None));
+}
+
+/// #993: a sibling attach/resize accept bumps `desired_generation` while a
+/// snapshot-family operation is still live. The marker must survive those
+/// patches and the terminal clear must still match on the owning operation
+/// id, leaving the sibling intent in place.
+#[tokio::test]
+async fn sibling_volume_verbs_do_not_strand_or_clear_a_live_snapshot_marker() {
+    use chv_controlplane_types::domain::{OperationStatus, ResourceKind};
+
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_atomic_snapshot_fixture(&pool, "vol-sibling").await;
+    let desired_repo = DesiredStateRepository::new(pool.clone());
+    let op_repo = OperationRepository::new(pool.clone());
+    op_repo
+        .create_or_get(&OperationCreateInput {
+            operation_id: OperationId::new("op-sibling-snap").unwrap(),
+            idempotency_key: "snapshot:vol-sibling".into(),
+            resource_kind: ResourceKind::Volume,
+            resource_id: Some(ResourceId::new("vol-sibling").unwrap()),
+            operation_type: "SnapshotVolume".into(),
+            status: OperationStatus::Accepted,
+            requested_by: None,
+            updated_by: None,
+            desired_generation: Some(Generation::new(1)),
+            observed_generation: None,
+            correlation_id: Some("snap".into()),
+            requested_unix_ms: 1000,
+        })
+        .await
+        .unwrap();
+    desired_repo
+        .set_volume_snapshot(
+            &VolumeSnapshotPatchInput {
+                volume_id: ResourceId::new("vol-sibling").unwrap(),
+                desired_generation: Generation::new(1),
+                desired_status: None,
+                requested_by: Some("test".into()),
+                updated_by: None,
+                snapshot_op: Some("create".into()),
+                snapshot_name: Some("snap".into()),
+                snapshot_operation_id: Some("op-sibling-snap".into()),
+                requested_unix_ms: 1000,
+            },
+            None,
+        )
+        .await
+        .expect("snapshot accept");
+
+    // Sibling attach and resize, both accepted mid-snapshot (generations
+    // 2 and 3), must not touch any marker column.
+    sqlx::query("INSERT INTO vms (vm_id, display_name) VALUES ('vm-sibling', 'vm-sibling')")
+        .execute(&pool)
+        .await
+        .expect("seed the attach target vm");
+    desired_repo
+        .set_volume_attachment(
+            &VolumeAttachmentPatchInput {
+                volume_id: ResourceId::new("vol-sibling").unwrap(),
+                desired_generation: Generation::new(2),
+                desired_status: None,
+                requested_by: Some("test".into()),
+                updated_by: None,
+                attached_vm_id: Some(ResourceId::new("vm-sibling").unwrap()),
+                requested_unix_ms: 2000,
+            },
+            None,
+        )
+        .await
+        .expect("sibling attach accepted mid-snapshot");
+    desired_repo
+        .set_volume_resize(
+            &VolumeResizePatchInput {
+                volume_id: ResourceId::new("vol-sibling").unwrap(),
+                desired_generation: Generation::new(3),
+                desired_status: None,
+                requested_by: Some("test".into()),
+                updated_by: None,
+                resize_to_bytes: Some(4096),
+                requested_unix_ms: 3000,
+            },
+            None,
+        )
+        .await
+        .expect("sibling resize accepted mid-snapshot");
+
+    let marker = |pool: StorePool| async move {
+        sqlx::query_as::<_, (Option<String>, Option<String>, Option<String>, i64)>(
+            "SELECT snapshot_op, snapshot_name, snapshot_operation_id, desired_generation \
+             FROM volume_desired_state WHERE volume_id = 'vol-sibling'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    assert_eq!(
+        marker(pool.clone()).await,
+        (
+            Some("create".into()),
+            Some("snap".into()),
+            Some("op-sibling-snap".into()),
+            3
+        ),
+        "sibling verbs bump the generation but never touch the snapshot marker"
+    );
+
+    let completion = op_repo
+        .complete_terminal_and_clear_snapshot_intent(
+            &OperationStatusUpdateInput {
+                operation_id: OperationId::new("op-sibling-snap").unwrap(),
+                status: OperationStatus::Succeeded,
+                error_code: None,
+                error_message: None,
+                observed_generation: None,
+                updated_by: Some("orchestrator".into()),
+                updated_unix_ms: 4000,
+            },
+            "SnapshotVolume",
+            "vol-sibling",
+            Some("snap"),
+            TerminalStatusGuard::ActiveOnly,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        completion.snapshot_intent,
+        SnapshotIntentClear::Cleared,
+        "a sibling generation bump must not strand the marker"
+    );
+    assert_eq!(
+        marker(pool.clone()).await,
+        (None, None, None, 3),
+        "the clear removes all three marker columns and keeps the sibling generation"
+    );
+    let (attached, resized): (Option<String>, Option<i64>) = sqlx::query_as(
+        "SELECT attached_vm_id, resize_to_bytes FROM volume_desired_state \
+         WHERE volume_id = 'vol-sibling'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(attached.as_deref(), Some("vm-sibling"));
+    assert_eq!(resized, Some(4096), "the sibling intents are untouched");
+}
+
+/// #996: two direct accepts with distinct operation ids but the same volume,
+/// snapshot name and desired generation share one literal marker. The first
+/// terminal writer must not clear the second's marker; the second clears it.
+#[tokio::test]
+async fn same_generation_direct_accepts_are_owned_by_operation_id() {
+    use chv_controlplane_types::domain::{OperationStatus, ResourceKind};
+
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_atomic_snapshot_fixture(&pool, "vol-direct").await;
+    let desired_repo = DesiredStateRepository::new(pool.clone());
+    let op_repo = OperationRepository::new(pool.clone());
+    for op_id in ["op-direct-a", "op-direct-b"] {
+        op_repo
+            .create_or_get(&OperationCreateInput {
+                operation_id: OperationId::new(op_id).unwrap(),
+                idempotency_key: format!("request:{op_id}"),
+                resource_kind: ResourceKind::Volume,
+                resource_id: Some(ResourceId::new("vol-direct").unwrap()),
+                operation_type: "SnapshotVolume".into(),
+                status: OperationStatus::Accepted,
+                requested_by: None,
+                updated_by: None,
+                desired_generation: Some(Generation::new(1)),
+                observed_generation: None,
+                correlation_id: Some("snap".into()),
+                requested_unix_ms: 1000,
+            })
+            .await
+            .unwrap();
+        // Both accepts land at generation 1 with the identical canonical
+        // name; only the operation id distinguishes them.
+        desired_repo
+            .set_volume_snapshot(
+                &VolumeSnapshotPatchInput {
+                    volume_id: ResourceId::new("vol-direct").unwrap(),
+                    desired_generation: Generation::new(1),
+                    desired_status: None,
+                    requested_by: Some("test".into()),
+                    updated_by: None,
+                    snapshot_op: Some("create".into()),
+                    snapshot_name: Some("snap".into()),
+                    snapshot_operation_id: Some(op_id.into()),
+                    requested_unix_ms: 1000,
+                },
+                None,
+            )
+            .await
+            .expect("equal-generation accept");
+    }
+    let owner: Option<String> = sqlx::query_scalar(
+        "SELECT snapshot_operation_id FROM volume_desired_state WHERE volume_id = 'vol-direct'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        owner.as_deref(),
+        Some("op-direct-b"),
+        "the last equal-generation accept owns the marker"
+    );
+
+    let update = |op_id: &str| OperationStatusUpdateInput {
+        operation_id: OperationId::new(op_id).unwrap(),
+        status: OperationStatus::Failed,
+        error_code: Some("SNAPSHOT_IN_USE".into()),
+        error_message: Some("source attached".into()),
+        observed_generation: None,
+        updated_by: Some("orchestrator".into()),
+        updated_unix_ms: 2000,
+    };
+    let a = op_repo
+        .complete_terminal_and_clear_snapshot_intent(
+            &update("op-direct-a"),
+            "SnapshotVolume",
+            "vol-direct",
+            Some("snap"),
+            TerminalStatusGuard::ActiveOnly,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(a.status_applied);
+    assert_eq!(
+        a.snapshot_intent,
+        SnapshotIntentClear::NotMatched,
+        "the first accept cannot clear the second's marker"
+    );
+    let marker: (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT snapshot_op, snapshot_operation_id FROM volume_desired_state \
+         WHERE volume_id = 'vol-direct'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(marker, (Some("create".into()), Some("op-direct-b".into())));
+
+    let b = op_repo
+        .complete_terminal_and_clear_snapshot_intent(
+            &update("op-direct-b"),
+            "SnapshotVolume",
+            "vol-direct",
+            Some("snap"),
+            TerminalStatusGuard::ActiveOnly,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(b.snapshot_intent, SnapshotIntentClear::Cleared);
+    let marker: (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT snapshot_op, snapshot_name, snapshot_operation_id \
+         FROM volume_desired_state WHERE volume_id = 'vol-direct'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(marker, (None, None, None));
+}
+
+/// #993/#996: a terminal clear replayed on behalf of an already-terminal
+/// operation (an accept retry) matches no active row and must leave the newer
+/// owner's marker exactly as it was.
+#[tokio::test]
+async fn retrying_an_already_terminal_accept_cannot_clear_a_newer_marker() {
+    use chv_controlplane_types::domain::{OperationStatus, ResourceKind};
+
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_atomic_snapshot_fixture(&pool, "vol-retry").await;
+    let op_repo = OperationRepository::new(pool.clone());
+    op_repo
+        .create_or_get(&OperationCreateInput {
+            operation_id: OperationId::new("op-retry-old").unwrap(),
+            idempotency_key: "request:op-retry-old".into(),
+            resource_kind: ResourceKind::Volume,
+            resource_id: Some(ResourceId::new("vol-retry").unwrap()),
+            operation_type: "SnapshotVolume".into(),
+            status: OperationStatus::Succeeded,
+            requested_by: None,
+            updated_by: None,
+            desired_generation: Some(Generation::new(1)),
+            observed_generation: None,
+            correlation_id: Some("snap".into()),
+            requested_unix_ms: 1000,
+        })
+        .await
+        .unwrap();
+    // A newer operation owns the marker (same literal and canonical name).
+    sqlx::query(
+        "INSERT INTO volume_desired_state \
+         (volume_id, desired_generation, desired_status, snapshot_op, snapshot_name, \
+          snapshot_operation_id) \
+         VALUES ('vol-retry', 1, 'Available', 'create', 'snap', 'op-retry-new')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let completion = op_repo
+        .complete_terminal_and_clear_snapshot_intent(
+            &OperationStatusUpdateInput {
+                operation_id: OperationId::new("op-retry-old").unwrap(),
+                status: OperationStatus::Failed,
+                error_code: Some("INTENT_PERSISTENCE_FAILED".into()),
+                error_message: Some("persist boom".into()),
+                observed_generation: None,
+                updated_by: Some("test".into()),
+                updated_unix_ms: 2000,
+            },
+            "SnapshotVolume",
+            "vol-retry",
+            Some("snap"),
+            TerminalStatusGuard::ActiveOnly,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!completion.status_applied);
+    assert_eq!(
+        completion.snapshot_intent,
+        SnapshotIntentClear::StatusNotApplied
+    );
+
+    assert!(
+        !op_repo
+            .clear_volume_snapshot_intent(
+                "SnapshotVolume",
+                "vol-retry",
+                "op-retry-old",
+                Some("snap")
+            )
+            .await
+            .unwrap(),
+        "the retried operation does not own the marker"
+    );
+    let marker: (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT snapshot_op, snapshot_name, snapshot_operation_id \
+         FROM volume_desired_state WHERE volume_id = 'vol-retry'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        marker,
+        (
+            Some("create".into()),
+            Some("snap".into()),
+            Some("op-retry-new".into())
+        ),
+        "the newer owner's marker survives the retry"
+    );
+
+    assert!(op_repo
+        .clear_volume_snapshot_intent("SnapshotVolume", "vol-retry", "op-retry-new", Some("snap"))
+        .await
+        .unwrap());
 }
 
 /// #988 round 2: a clear that matches no row (the marker moved to a newer
@@ -7431,8 +7870,9 @@ async fn complete_terminal_and_clear_snapshot_intent_keeps_status_when_clear_mis
     // A newer intent owns the marker at generation 2.
     sqlx::query(
         "INSERT INTO volume_desired_state \
-         (volume_id, desired_generation, desired_status, snapshot_op, snapshot_name) \
-         VALUES ('vol-atomic-newer', 2, 'Available', 'restore', 'snap-newer')",
+         (volume_id, desired_generation, desired_status, snapshot_op, snapshot_name, \
+          snapshot_operation_id) \
+         VALUES ('vol-atomic-newer', 2, 'Available', 'restore', 'snap-newer', 'op-atomic-newer-b')",
     )
     .execute(&pool)
     .await
@@ -7451,7 +7891,6 @@ async fn complete_terminal_and_clear_snapshot_intent_keeps_status_when_clear_mis
             },
             "RestoreVolume",
             "vol-atomic-newer",
-            Some(1),
             Some("snap"),
             TerminalStatusGuard::Unconditional,
             None,
@@ -7514,8 +7953,9 @@ async fn complete_terminal_clear_is_fenced_by_snapshot_name() {
     // B installed the in-flight marker at the shared generation.
     sqlx::query(
         "INSERT INTO volume_desired_state \
-         (volume_id, desired_generation, desired_status, snapshot_op, snapshot_name) \
-         VALUES ('vol-name-fence', 1, 'Available', 'create', 'snap-b')",
+         (volume_id, desired_generation, desired_status, snapshot_op, snapshot_name, \
+          snapshot_operation_id) \
+         VALUES ('vol-name-fence', 1, 'Available', 'create', 'snap-b', 'op-name-b')",
     )
     .execute(&pool)
     .await
@@ -7535,7 +7975,6 @@ async fn complete_terminal_clear_is_fenced_by_snapshot_name() {
             &update("op-name-a"),
             "SnapshotVolume",
             "vol-name-fence",
-            Some(1),
             Some("snap-a"),
             TerminalStatusGuard::ActiveOnly,
             None,
@@ -7567,7 +8006,6 @@ async fn complete_terminal_clear_is_fenced_by_snapshot_name() {
             &update("op-name-b"),
             "SnapshotVolume",
             "vol-name-fence",
-            Some(1),
             Some("snap-b"),
             TerminalStatusGuard::ActiveOnly,
             None,
@@ -7624,8 +8062,9 @@ async fn complete_terminal_clear_skips_when_status_not_applied() {
     .unwrap();
     sqlx::query(
         "INSERT INTO volume_desired_state \
-         (volume_id, desired_generation, desired_status, snapshot_op, snapshot_name) \
-         VALUES ('vol-lost-writer', 1, 'Available', 'create', 'snap-lost')",
+         (volume_id, desired_generation, desired_status, snapshot_op, snapshot_name, \
+          snapshot_operation_id) \
+         VALUES ('vol-lost-writer', 1, 'Available', 'create', 'snap-lost', 'op-lost-writer')",
     )
     .execute(&pool)
     .await
@@ -7644,7 +8083,6 @@ async fn complete_terminal_clear_skips_when_status_not_applied() {
             },
             "SnapshotVolume",
             "vol-lost-writer",
-            Some(1),
             Some("snap-lost"),
             TerminalStatusGuard::ActiveOnly,
             None,
@@ -7732,10 +8170,12 @@ async fn complete_terminal_clear_requires_the_operation_name() {
             .unwrap();
         sqlx::query(
             "INSERT INTO volume_desired_state \
-             (volume_id, desired_generation, desired_status, snapshot_op, snapshot_name) \
-             VALUES (?, 1, 'Available', 'create', 'snap')",
+             (volume_id, desired_generation, desired_status, snapshot_op, snapshot_name, \
+              snapshot_operation_id) \
+             VALUES (?, 1, 'Available', 'create', 'snap', ?)",
         )
         .bind(volume_id)
+        .bind(op_id)
         .execute(&pool)
         .await
         .unwrap();
@@ -7757,7 +8197,6 @@ async fn complete_terminal_clear_requires_the_operation_name() {
                 },
                 "SnapshotVolume",
                 volume_id,
-                Some(1),
                 snapshot_name,
                 TerminalStatusGuard::ActiveOnly,
                 None,
@@ -7823,8 +8262,9 @@ async fn complete_terminal_and_clear_snapshot_intent_rolls_back_both_on_error() 
         .unwrap();
     sqlx::query(
         "INSERT INTO volume_desired_state \
-         (volume_id, desired_generation, desired_status, snapshot_op, snapshot_name) \
-         VALUES ('vol-atomic-forced', 1, 'Available', 'restore', 'snap')",
+         (volume_id, desired_generation, desired_status, snapshot_op, snapshot_name, \
+          snapshot_operation_id) \
+         VALUES ('vol-atomic-forced', 1, 'Available', 'restore', 'snap', 'op-atomic-forced')",
     )
     .execute(&pool)
     .await
@@ -7853,7 +8293,6 @@ async fn complete_terminal_and_clear_snapshot_intent_rolls_back_both_on_error() 
             },
             "RestoreVolume",
             "vol-atomic-forced",
-            Some(1),
             Some("snap"),
             TerminalStatusGuard::Unconditional,
             None,
@@ -7951,7 +8390,6 @@ async fn complete_terminal_and_clear_snapshot_intent_applies_the_topology_revert
             },
             "AttachVolume",
             "vol-topology-guard",
-            Some(1),
             None,
             TerminalStatusGuard::Unconditional,
             Some(&revert_to(None)),
@@ -7985,7 +8423,6 @@ async fn complete_terminal_and_clear_snapshot_intent_applies_the_topology_revert
             },
             "AttachVolume",
             "vol-topology-guard",
-            Some(1),
             None,
             TerminalStatusGuard::Unconditional,
             Some(&revert_to(Some("vm-prev"))),

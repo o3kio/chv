@@ -493,6 +493,7 @@ INSERT INTO volume_desired_state (
     updated_by,
     snapshot_op,
     snapshot_name,
+    snapshot_operation_id,
     requested_at,
     updated_at
 )
@@ -504,8 +505,9 @@ VALUES (
     $5,
     $6,
     $7,
-    strftime('%Y-%m-%dT%H:%M:%SZ', $8 / 1000.0, 'unixepoch'),
-    strftime('%Y-%m-%dT%H:%M:%SZ', $8 / 1000.0, 'unixepoch')
+    $8,
+    strftime('%Y-%m-%dT%H:%M:%SZ', $9 / 1000.0, 'unixepoch'),
+    strftime('%Y-%m-%dT%H:%M:%SZ', $9 / 1000.0, 'unixepoch')
 )
 ON CONFLICT (volume_id) DO UPDATE SET
     desired_generation = EXCLUDED.desired_generation,
@@ -514,6 +516,7 @@ ON CONFLICT (volume_id) DO UPDATE SET
     updated_by = EXCLUDED.updated_by,
     snapshot_op = EXCLUDED.snapshot_op,
     snapshot_name = EXCLUDED.snapshot_name,
+    snapshot_operation_id = EXCLUDED.snapshot_operation_id,
     requested_at = EXCLUDED.requested_at,
     updated_at = EXCLUDED.updated_at
 WHERE volume_desired_state.desired_generation <= EXCLUDED.desired_generation
@@ -1037,6 +1040,12 @@ impl DesiredStateRepository {
     /// Persist a volume snapshot-family intent fragment (create, restore,
     /// or delete).
     ///
+    /// The patch stamps `snapshot_operation_id` with the accepting
+    /// operation's id (#993/#996). The marker is last-writer-owned: an
+    /// equal-or-newer accept replaces the owner, so the terminal clear is
+    /// fenced on that identity rather than the mutable `desired_generation`.
+    /// Sibling attach/resize patches do not touch any marker column.
+    ///
     /// `audit` is the request's pre-minted audit-outbox row (#706 PR 4).
     /// When present, the intent patch, its `'Deleting'`-tombstone check,
     /// and the outbox enqueue share one `BEGIN IMMEDIATE` transaction, so
@@ -1076,6 +1085,7 @@ impl DesiredStateRepository {
             .bind(&input.updated_by)
             .bind(&input.snapshot_op)
             .bind(&input.snapshot_name)
+            .bind(&input.snapshot_operation_id)
             .bind(input.requested_unix_ms)
             .execute(&mut *conn)
             .await
@@ -1668,6 +1678,13 @@ pub struct VolumeSnapshotPatchInput {
     pub updated_by: Option<String>,
     pub snapshot_op: Option<String>,
     pub snapshot_name: Option<String>,
+    /// The `operations.operation_id` that owns this marker (#993/#996).
+    ///
+    /// The terminal clear CASes on this identity, not on the mutable
+    /// `desired_generation`, so a sibling attach/resize generation bump (or
+    /// a second same-generation same-name accept) cannot strand or steal the
+    /// marker. `None`/legacy rows are never cleared by an operation.
+    pub snapshot_operation_id: Option<String>,
     pub requested_unix_ms: i64,
 }
 
