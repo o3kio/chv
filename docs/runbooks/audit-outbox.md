@@ -104,10 +104,17 @@ volume, and canonical `snapshot_name` match, and must persist its intent,
 re-conflicting while another live owner holds the marker. Replaying a
 caller-supplied `meta.operation_id` (set by direct gRPC callers; the BFF and
 `chvctl` do not set it) with a different RPC, volume id, or canonical
-`snapshot_name` is refused before any write, naming the journaled operation
+`snapshot_name` is refused before any marker, outbox, operation-status, or
+correlation write (the journaled `OperationStarted` event and the adapter's
+direct failed 409 audit row still happen), naming the journaled operation
 type, volume, and recorded vs requested name; a legacy NULL `correlation_id`
 row is backfilled only when the requested name matches the volume marker's
-recorded name for that operation (or no name is recorded). A pending row here
+recorded name for that operation (or no name is recorded). A NULL-correlation
+replay with no marker name or another owner's marker still falls through to
+that backfill; only a marker-proven different name is refused. The marker
+write itself binds `snapshot_name` to the operation's recorded
+`correlation_id` in the same transaction, so a concurrent NULL-correlation
+replay loser cannot diverge the marker from the operation. A pending row here
 means the snapshot intent
 **committed** and its evidence is queued. Their `operations` row and
 `OperationStarted` event commit **earlier** and are not coupled: a crash

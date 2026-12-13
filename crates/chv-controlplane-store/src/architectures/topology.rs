@@ -652,7 +652,7 @@ fn map_create_error(err: sqlx::Error, name: &str) -> StoreError {
             return StoreError::Conflict {
                 entity: ENTITY,
                 id: name.to_string(),
-                reason: "name already exists",
+                reason: "name already exists".into(),
             };
         }
     }

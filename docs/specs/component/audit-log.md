@@ -568,7 +568,11 @@ exactly one statement pair: the intent upsert (with its
   refused with 409/`ALREADY_EXISTS` before any marker write, naming the
   journaled operation type, volume id, and recorded vs requested
   `snapshot_name`; the original operation row is unchanged and no outbox row
-  is enqueued. A **non-retryable terminal** accept replay
+  is enqueued. The marker write itself binds `snapshot_name` to the owning
+  operation's recorded `correlation_id` inside the same `BEGIN IMMEDIATE`
+  transaction, so the marker name can never diverge from
+  `operations.correlation_id` (a concurrent NULL-correlation replay loser is
+  refused there). A **non-retryable terminal** accept replay
   (`Succeeded`/`Rejected`/`Cancelled`/`Stale`/`Conflict`, or
   `Failed/NODE_REMOVED`) is a pure no-op that writes no marker and enqueues no
   evidence, whereas a retryable `Failed` (e.g.

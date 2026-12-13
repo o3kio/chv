@@ -192,14 +192,14 @@ impl CertificateRevocationRepository {
                 .ok_or_else(|| StoreError::Conflict {
                     entity: "node_certificate_revocation",
                     id: input.certificate_serial.to_string(),
-                    reason: "revocation row vanished between insert and read",
+                    reason: "revocation row vanished between insert and read".into(),
                 })?;
 
         if revocation.node_id != input.node_id {
             return Err(StoreError::Conflict {
                 entity: "node_certificate_revocation",
                 id: input.certificate_serial.to_string(),
-                reason: "certificate serial is already revoked for a different node",
+                reason: "certificate serial is already revoked for a different node".into(),
             });
         }
 

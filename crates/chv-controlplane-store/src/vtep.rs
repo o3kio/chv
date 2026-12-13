@@ -247,7 +247,8 @@ impl VtepRepository {
                         entity: "vtep_registry",
                         id: node_id.to_string(),
                         reason:
-                            "fabric transport IP allocation lost repeated races in 100.100.0.0/16",
+                            "fabric transport IP allocation lost repeated races in 100.100.0.0/16"
+                                .into(),
                     });
                 }
                 Err(err) => return Err(err),

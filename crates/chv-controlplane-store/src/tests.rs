@@ -7888,6 +7888,133 @@ async fn snapshot_accepts_are_serialised_per_volume_owner() {
     );
 }
 
+/// #993 follow-up (review 5 BLOCKER): `set_volume_snapshot_on` binds the marker
+/// name to the owning operation's `correlation_id` in its one
+/// `BEGIN IMMEDIATE` transaction. Concurrent NULL-correlation replays can both
+/// pass the service guard, but only one wins the NULL-only backfill; the loser
+/// must then be refused here instead of committing a marker name the
+/// correlation-derived terminal clear can never match. A matching name and a
+/// NULL correlation (legacy backfill) keep working.
+#[tokio::test]
+async fn snapshot_marker_name_is_bound_to_the_operation_correlation_name() {
+    use chv_controlplane_types::domain::{OperationStatus, ResourceKind};
+
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let desired_repo = DesiredStateRepository::new(pool.clone());
+    let op_repo = OperationRepository::new(pool.clone());
+
+    for (volume_id, op_id, correlation, requested, expect_conflict) in [
+        (
+            "vol-name-bind-mismatch",
+            "op-name-bind-mismatch",
+            Some("snap-a"),
+            "snap-b",
+            true,
+        ),
+        (
+            "vol-name-bind-match",
+            "op-name-bind-match",
+            Some("snap-a"),
+            "snap-a",
+            false,
+        ),
+        (
+            "vol-name-bind-null",
+            "op-name-bind-null",
+            None,
+            "snap-any",
+            false,
+        ),
+    ] {
+        seed_snapshot_vds(&pool, volume_id, 1, None, None, None, None).await;
+        op_repo
+            .create_or_get(&OperationCreateInput {
+                operation_id: OperationId::new(op_id).unwrap(),
+                idempotency_key: format!("request:{op_id}"),
+                resource_kind: ResourceKind::Volume,
+                resource_id: Some(ResourceId::new(volume_id).unwrap()),
+                operation_type: "SnapshotVolume".into(),
+                status: OperationStatus::Accepted,
+                requested_by: None,
+                updated_by: None,
+                desired_generation: Some(Generation::new(1)),
+                observed_generation: None,
+                correlation_id: correlation.map(str::to_string),
+                requested_unix_ms: 1000,
+            })
+            .await
+            .unwrap();
+
+        let result = desired_repo
+            .set_volume_snapshot(
+                &VolumeSnapshotPatchInput {
+                    volume_id: ResourceId::new(volume_id).unwrap(),
+                    desired_generation: Generation::new(1),
+                    desired_status: None,
+                    requested_by: Some("test".into()),
+                    updated_by: None,
+                    snapshot_op: Some("create".into()),
+                    snapshot_name: Some(requested.into()),
+                    snapshot_operation_id: Some(op_id.into()),
+                    requested_unix_ms: 1000,
+                },
+                None,
+            )
+            .await;
+
+        let correlation_after: Option<String> =
+            sqlx::query_scalar("SELECT correlation_id FROM operations WHERE operation_id = $1")
+                .bind(op_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        if expect_conflict {
+            let err = result.expect_err("a name that diverges from correlation_id is refused");
+            match err {
+                StoreError::Conflict {
+                    entity,
+                    id,
+                    ref reason,
+                } => {
+                    assert_eq!(entity, "volume");
+                    assert_eq!(id, volume_id);
+                    assert!(
+                        reason.contains("recorded snapshot name 'snap-a' does not match 'snap-b'"),
+                        "the refusal must name the recorded and requested names, got: {reason}"
+                    );
+                }
+                other => panic!("expected StoreError::Conflict, got: {other:?}"),
+            }
+            assert_eq!(
+                snapshot_vds_shape(&pool, volume_id).await,
+                (None, None, None, 1),
+                "the refused patch must write no marker"
+            );
+            assert_eq!(
+                correlation_after.as_deref(),
+                Some("snap-a"),
+                "the refused patch must not touch the operation row"
+            );
+        } else {
+            assert!(
+                result.expect("a matching or NULL-correlation name is accepted"),
+                "the patch writes the marker"
+            );
+            assert_eq!(
+                snapshot_vds_shape(&pool, volume_id).await,
+                (Some("create".into()), Some(requested.into()), None, 1),
+                "the accepted patch writes the marker it owns"
+            );
+            assert_eq!(
+                correlation_after.as_deref(),
+                correlation,
+                "the store never rewrites correlation_id"
+            );
+        }
+    }
+}
+
 /// #993 follow-up: the snapshot-accept no-op guard must mirror the accept
 /// SQL's retry rule. `Failed/INTENT_PERSISTENCE_FAILED` is retryable, so it
 /// reaches the per-volume conflict instead of silently writing nothing;

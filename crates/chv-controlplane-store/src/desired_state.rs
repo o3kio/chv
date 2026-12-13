@@ -1,4 +1,5 @@
 use crate::audit_outbox::{enqueue_adopted_row, AuditOutboxInsert};
+use crate::snapshot_name_from_correlation;
 use crate::{NetworkExposureInput, StoreError, StorePool};
 use chv_controlplane_types::domain::{Generation, NodeId, OperationId, ResourceId};
 
@@ -876,7 +877,7 @@ impl DesiredStateRepository {
             return Err(StoreError::Conflict {
                 entity: "volume",
                 id: volume_id.to_string(),
-                reason: "volume is deleting; the mutation verb was refused",
+                reason: "volume is deleting; the mutation verb was refused".into(),
             });
         }
         Err(StoreError::StaleGeneration {
@@ -1056,6 +1057,16 @@ impl DesiredStateRepository {
     /// and the patch share that one `BEGIN IMMEDIATE` transaction, so a
     /// terminal writer cannot interleave between the check and the write.
     ///
+    /// The same transaction binds the marker name to the operation's recorded
+    /// name: when the owning `operations.correlation_id` is non-NULL, its
+    /// canonical [`snapshot_name_from_correlation`] must equal the patch's
+    /// `snapshot_name`, otherwise the patch is refused with
+    /// [`StoreError::Conflict`] and writes nothing. This closes the concurrent
+    /// NULL-correlation replay race: whichever replay wins the NULL-only
+    /// backfill, the loser's marker write can no longer commit a name that
+    /// diverges from `operations.correlation_id` (which the terminal clear
+    /// derives from). A NULL `correlation_id` keeps the legacy backfill.
+    ///
     /// Returns `true` when the patch was written (including an idempotent
     /// same-owner rewrite or a retryable `Failed` accept) and `false` for a
     /// non-retryable terminal-operation replay, which is a pure no-op.
@@ -1102,12 +1113,13 @@ impl DesiredStateRepository {
         // no-op would let the retry be re-accepted with no durable intent or
         // migration-blocking marker. Keep the two predicates in lockstep.
         if let Some(owner) = input.snapshot_operation_id.as_deref() {
-            let row: Option<(String, Option<String>)> =
-                sqlx::query_as("SELECT status, error_code FROM operations WHERE operation_id = ?1")
-                    .bind(owner)
-                    .fetch_optional(&mut *conn)
-                    .await?;
-            if let Some((status, error_code)) = row {
+            let row: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
+                "SELECT status, error_code, correlation_id FROM operations WHERE operation_id = ?1",
+            )
+            .bind(owner)
+            .fetch_optional(&mut *conn)
+            .await?;
+            if let Some((status, error_code, correlation_id)) = row {
                 let not_retryable = matches!(
                     status.as_str(),
                     "Succeeded" | "Rejected" | "Cancelled" | "Stale" | "Conflict"
@@ -1115,6 +1127,31 @@ impl DesiredStateRepository {
                     && error_code.as_deref() == Some("NODE_REMOVED"));
                 if not_retryable {
                     return Ok(false);
+                }
+                // #993 follow-up: bind the marker name to the operation's own
+                // recorded name in this same write transaction. Two concurrent
+                // NULL-correlation replays can both pass the service guard;
+                // only one wins the NULL-only backfill, and the loser's UPDATE
+                // affects zero rows without error. Without this check both
+                // would write their own name through the same-owner arm,
+                // leaving `operations.correlation_id` and the marker's
+                // `snapshot_name` divergent, so the correlation-derived
+                // terminal clear could never match. A NULL correlation keeps
+                // the legacy backfill (nothing recorded yet to bind against).
+                if let Some(correlation_id) = correlation_id.as_deref() {
+                    let recorded = snapshot_name_from_correlation(Some(correlation_id));
+                    let requested = input.snapshot_name.as_deref();
+                    if recorded != requested {
+                        return Err(StoreError::Conflict {
+                            entity: "volume",
+                            id: input.volume_id.to_string(),
+                            reason: format!(
+                                "operation {owner} recorded snapshot name '{}' does not match '{}'",
+                                recorded.unwrap_or(correlation_id),
+                                requested.unwrap_or("")
+                            ),
+                        });
+                    }
                 }
             }
         }
@@ -1142,7 +1179,8 @@ impl DesiredStateRepository {
                     return Err(StoreError::Conflict {
                         entity: "volume",
                         id: input.volume_id.to_string(),
-                        reason: "a snapshot-family operation is already in flight for this volume",
+                        reason: "a snapshot-family operation is already in flight for this volume"
+                            .into(),
                     });
                 }
             }
@@ -1338,14 +1376,14 @@ impl DesiredStateRepository {
                     return Err(StoreError::Conflict {
                         entity: "volume",
                         id: spec.target_volume_id.to_string(),
-                        reason: "target volume id is not owned by this operation",
+                        reason: "target volume id is not owned by this operation".into(),
                     });
                 }
             }
             return Err(StoreError::Conflict {
                 entity: "volume",
                 id: spec.target_volume_id.to_string(),
-                reason: "target volume id already materialized by a concurrent request",
+                reason: "target volume id already materialized by a concurrent request".into(),
             });
         }
 
@@ -1440,7 +1478,8 @@ impl DesiredStateRepository {
             return Err(StoreError::Conflict {
                 entity: "network",
                 id: network_id.to_string(),
-                reason: "network is deleting; the write was refused (the network stays deleted)",
+                reason: "network is deleting; the write was refused (the network stays deleted)"
+                    .into(),
             });
         }
         Err(StoreError::StaleGeneration {

@@ -44,7 +44,7 @@ pub enum StoreError {
     Conflict {
         entity: &'static str,
         id: String,
-        reason: &'static str,
+        reason: String,
     },
     #[error("invalid store configuration: {reason}")]
     InvalidConfiguration { reason: String },

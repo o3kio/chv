@@ -819,7 +819,7 @@ impl NodeRepository {
             return Err(StoreError::Conflict {
                 entity: "node",
                 id: input.node_id.to_string(),
-                reason: "node id is a tombstone; re-enroll with a new node_id",
+                reason: "node id is a tombstone; re-enroll with a new node_id".into(),
             });
         }
         // Enrollment issues both identities; record them in the same

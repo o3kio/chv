@@ -1191,12 +1191,19 @@ forever. The execution poll now reads the node's journal through the read-only
   canonical `snapshot_name` is refused with 409/`ALREADY_EXISTS` instead of
   being redirected onto the original operation. The refusal names the
   journaled operation type (e.g. `SnapshotVolume`), the volume id, and the
-  recorded vs requested `snapshot_name`, writes no marker or audit row, and
+  recorded vs requested `snapshot_name`, writes no marker and no audit-outbox
+  row (the adapter's direct failed 409 audit row is still written), and
   leaves the original operation row unchanged. A legacy NULL `correlation_id`
   row is backfilled with the requested `snapshot_name` and re-accepted only
   when the volume's live marker either records the same name for this
   operation id or records no name at all; if the marker proves this operation
-  owns a different name, the replay is refused rather than rewriting it.
+  owns a different name, the replay is refused rather than rewriting it. A
+  NULL-correlation replay with no marker name (or another owner's marker)
+  still falls through to that backfill — only a marker-proven different name
+  is refused. Independently of the guard, the marker write binds its
+  `snapshot_name` to the owning operation's recorded `correlation_id` in the
+  same transaction, so the marker name can never diverge from the operation
+  (the loser of a concurrent NULL-correlation replay is refused there).
 - **Non-terminal** (`accepted`/`running`), **not found**, **identity
   mismatch**, **observation unsupported**, an **old agent** that predates the
   RPC (gRPC `UNIMPLEMENTED`), or any timeout/transport failure: the row keeps

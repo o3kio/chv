@@ -326,7 +326,7 @@ impl NetboxProjectionRunRepository {
                 Err(StoreError::Conflict {
                     entity: ENTITY,
                     id: run_id.to_string(),
-                    reason,
+                    reason: reason.into(),
                 })
             }
         }
@@ -348,7 +348,7 @@ impl NetboxProjectionRunRepository {
             _ => StoreError::Conflict {
                 entity: ENTITY,
                 id: run_id.to_string(),
-                reason,
+                reason: reason.into(),
             },
         }
     }
@@ -477,7 +477,7 @@ fn active_run_conflict(id: String) -> StoreError {
     StoreError::Conflict {
         entity: ENTITY,
         id,
-        reason: ACTIVE_RUN_CONFLICT_MARKER,
+        reason: ACTIVE_RUN_CONFLICT_MARKER.into(),
     }
 }
 
@@ -498,7 +498,7 @@ fn map_create_error(err: sqlx::Error, input: &NetboxProjectionRunCreateInput) ->
             return StoreError::Conflict {
                 entity: ENTITY,
                 id: input.id.to_string(),
-                reason: "run id already exists",
+                reason: "run id already exists".into(),
             };
         }
         if db_err.is_foreign_key_violation() {

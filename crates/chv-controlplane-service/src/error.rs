@@ -201,7 +201,7 @@ mod tests {
         let err: ControlPlaneServiceError = chv_controlplane_store::StoreError::Conflict {
             entity: "volume",
             id: "vol-dst".into(),
-            reason: "target volume id already materialized by a concurrent request",
+            reason: "target volume id already materialized by a concurrent request".into(),
         }
         .into();
         match &err {

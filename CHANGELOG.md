@@ -40,7 +40,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   journaled operation type, volume, and recorded vs requested name, instead of
   redirecting the existing operation. A legacy NULL `correlation_id` row is
   backfilled and re-accepted only when the requested name matches the volume
-  marker's recorded name for that operation (or no name is recorded).
+  marker's recorded name for that operation (or no name is recorded); the
+  marker write binds `snapshot_name` to the operation's recorded
+  `correlation_id` in the same transaction, so the marker name can never
+  diverge from `operations.correlation_id`.
 - **Buffered-I/O shared-storage preflight fails closed (#869).** An absent,
   non-UTF-8, or malformed applied disk fragment is refused
   (`MIGRATION_DISK_SPEC_UNRESOLVED`) instead of being treated as "all disks

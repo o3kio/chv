@@ -10044,6 +10044,132 @@ async fn snapshot_family_legacy_null_correlation_replay_with_a_different_name_is
     }
 }
 
+/// Review 5 regression for the concurrent NULL-correlation replay shape
+/// (sequential here): both replays can pass the service guard when the marker
+/// proves nothing, and only one wins the NULL-only backfill. The store's
+/// atomic name binding must refuse the loser's marker write; the operation and
+/// marker stay as they were, and a subsequent matching replay still accepts,
+/// backfills, and clears the marker at terminal.
+#[tokio::test]
+async fn snapshot_family_null_correlation_replay_race_loser_writes_no_marker() {
+    for rpc in [
+        SnapshotFamilyRpc::Snapshot,
+        SnapshotFamilyRpc::Restore,
+        SnapshotFamilyRpc::Delete,
+    ] {
+        let (service, pool) = snapshot_family_test_service().await;
+        seed_node_with_authority_mode(&pool, "node-leg", Some("legacy")).await;
+        seed_volume_on_node(&pool, "vol-leg-1", "node-leg").await;
+
+        call_snapshot_family(
+            &service,
+            rpc,
+            "node-leg",
+            "vol-leg-1",
+            "snap-a",
+            "req-replay-legacy-race",
+        )
+        .await
+        .expect("the first accept succeeds");
+        let operation_id = operation_id_for_request_key(&pool, "req-replay-legacy-race").await;
+        sqlx::query("UPDATE operations SET correlation_id = NULL WHERE operation_id = ?1")
+            .bind(&operation_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let marker_before = (
+            Some(rpc.snapshot_op().to_string()),
+            Some("snap-a".to_string()),
+            Some(operation_id.clone()),
+        );
+        let operation_before = (
+            rpc.operation_type().to_string(),
+            Some("vol-leg-1".to_string()),
+            None,
+            "Accepted".to_string(),
+        );
+        assert_eq!(
+            snapshot_marker_columns(&pool, "vol-leg-1").await,
+            marker_before,
+            "{rpc:?}: the marker proves the accepted name while the row is legacy-NULL"
+        );
+        assert_eq!(
+            operation_replay_fields(&pool, "req-replay-legacy-race").await,
+            operation_before,
+            "{rpc:?}: the legacy row starts with a NULL correlation"
+        );
+
+        // The race loser: same key, different name. The service guard cannot
+        // prove the name from a NULL correlation, so the store's atomic
+        // binding (marker name == recorded correlation name) refuses it.
+        assert_replay_conflict(
+            call_snapshot_family(
+                &service,
+                rpc,
+                "node-leg",
+                "vol-leg-1",
+                "snap-b",
+                "req-replay-legacy-race",
+            )
+            .await,
+            &format!("{rpc:?}: the race loser's different name"),
+            &[rpc.operation_type(), "vol-leg-1", "snap-a", "snap-b"],
+        );
+        assert_eq!(
+            snapshot_marker_columns(&pool, "vol-leg-1").await,
+            marker_before,
+            "{rpc:?}: the loser must not rewrite the marker name"
+        );
+        assert_eq!(
+            operation_replay_fields(&pool, "req-replay-legacy-race").await,
+            operation_before,
+            "{rpc:?}: the loser must not backfill correlation_id"
+        );
+        assert_eq!(
+            operation_row_count_for_request_key(&pool, "req-replay-legacy-race").await,
+            1,
+            "{rpc:?}: the refused replay must not journal a second operation"
+        );
+
+        // The race winner's (or a later matching) replay still accepts and
+        // records the name the marker already holds.
+        let ack = call_snapshot_family(
+            &service,
+            rpc,
+            "node-leg",
+            "vol-leg-1",
+            "snap-a",
+            "req-replay-legacy-race",
+        )
+        .await
+        .expect("the matching replay must still accept");
+        assert_eq!(ack.result.expect("ack result").operation_id, operation_id);
+        assert_eq!(
+            operation_replay_fields(&pool, "req-replay-legacy-race").await,
+            (
+                rpc.operation_type().to_string(),
+                Some("vol-leg-1".to_string()),
+                Some("snap-a".to_string()),
+                "Accepted".to_string()
+            ),
+            "{rpc:?}: the matching replay backfills the recorded name"
+        );
+        assert_eq!(
+            snapshot_marker_columns(&pool, "vol-leg-1").await,
+            marker_before,
+            "{rpc:?}: the matching replay keeps the same marker"
+        );
+
+        clear_snapshot_marker(&pool, rpc, &operation_id, "vol-leg-1", "snap-a").await;
+        assert_eq!(
+            snapshot_marker_columns(&pool, "vol-leg-1").await,
+            (None, None, None),
+            "{rpc:?}: the correlation-derived terminal clear still matches the marker"
+        );
+    }
+}
+
 /// A mismatched replay is refused before the intent write, so its adopted
 /// audit ticket must stay uncommitted and no outbox row may be enqueued; the
 /// direct path records the refused request.
