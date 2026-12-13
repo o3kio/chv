@@ -107,6 +107,20 @@ impl From<chv_controlplane_store::StoreError> for ControlPlaneServiceError {
             chv_controlplane_store::StoreError::Conflict { entity, id, reason } => {
                 Self::Conflict(format!("{} '{}': {}", entity, id, reason))
             }
+            // #993: the atomic store binding refuses a marker name that
+            // diverges from the owning operation's recorded correlation name.
+            // Keep the same outward Conflict class/message shape as the
+            // per-volume `Conflict` arm, but (unlike that arm) the snapshot
+            // accept path must not terminalise the shared operation.
+            chv_controlplane_store::StoreError::SnapshotNameMismatch {
+                volume_id,
+                operation_id,
+                recorded,
+                requested,
+            } => Self::Conflict(format!(
+                "volume '{}': operation {} recorded snapshot name '{}' does not match '{}'",
+                volume_id, operation_id, recorded, requested
+            )),
             chv_controlplane_store::StoreError::StaleGeneration {
                 entity,
                 id,

@@ -114,7 +114,12 @@ replay with no marker name or another owner's marker still falls through to
 that backfill; only a marker-proven different name is refused. The marker
 write itself binds `snapshot_name` to the operation's recorded
 `correlation_id` in the same transaction, so a concurrent NULL-correlation
-replay loser cannot diverge the marker from the operation. A pending row here
+replay loser cannot diverge the marker from the operation. That store-binding
+refusal returns the same 409 and likewise leaves the operation row and marker
+untouched: no terminal status and no failed audit row. Both the fast guard's
+early refusal and this store-binding refusal are non-terminalising; only the
+per-volume live-owner refusal terminalises the refused operation as
+`Failed/INTENT_PERSISTENCE_FAILED`. A pending row here
 means the snapshot intent
 **committed** and its evidence is queued. Their `operations` row and
 `OperationStarted` event commit **earlier** and are not coupled: a crash

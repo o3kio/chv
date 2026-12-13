@@ -572,7 +572,12 @@ exactly one statement pair: the intent upsert (with its
   operation's recorded `correlation_id` inside the same `BEGIN IMMEDIATE`
   transaction, so the marker name can never diverge from
   `operations.correlation_id` (a concurrent NULL-correlation replay loser is
-  refused there). A **non-retryable terminal** accept replay
+  refused there). That store-binding refusal returns the same 409 and
+  likewise leaves the operation row and marker untouched: it writes no
+  terminal status and produces no failed audit row. Both the fast guard's
+  early refusal and this store-binding refusal are non-terminalising; only
+  the per-volume live-owner refusal terminalises the refused operation as
+  `Failed/INTENT_PERSISTENCE_FAILED`. A **non-retryable terminal** accept replay
   (`Succeeded`/`Rejected`/`Cancelled`/`Stale`/`Conflict`, or
   `Failed/NODE_REMOVED`) is a pure no-op that writes no marker and enqueues no
   evidence, whereas a retryable `Failed` (e.g.

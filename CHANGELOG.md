@@ -43,7 +43,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   marker's recorded name for that operation (or no name is recorded); the
   marker write binds `snapshot_name` to the operation's recorded
   `correlation_id` in the same transaction, so the marker name can never
-  diverge from `operations.correlation_id`.
+  diverge from `operations.correlation_id`. A mismatch refused by that atomic
+  binding is non-terminalising: it cannot fail the shared operation or clear
+  the live marker.
 - **Buffered-I/O shared-storage preflight fails closed (#869).** An absent,
   non-UTF-8, or malformed applied disk fragment is refused
   (`MIGRATION_DISK_SPEC_UNRESOLVED`) instead of being treated as "all disks

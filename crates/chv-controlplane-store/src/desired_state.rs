@@ -1061,11 +1061,14 @@ impl DesiredStateRepository {
     /// name: when the owning `operations.correlation_id` is non-NULL, its
     /// canonical [`snapshot_name_from_correlation`] must equal the patch's
     /// `snapshot_name`, otherwise the patch is refused with
-    /// [`StoreError::Conflict`] and writes nothing. This closes the concurrent
-    /// NULL-correlation replay race: whichever replay wins the NULL-only
-    /// backfill, the loser's marker write can no longer commit a name that
-    /// diverges from `operations.correlation_id` (which the terminal clear
-    /// derives from). A NULL `correlation_id` keeps the legacy backfill.
+    /// [`StoreError::SnapshotNameMismatch`] and writes nothing. The variant is
+    /// deliberately not [`StoreError::Conflict`]: the refusal is a stale
+    /// request, not live-owner contention, so the service must not terminalise
+    /// the shared operation. This closes the concurrent NULL-correlation replay
+    /// race: whichever replay wins the NULL-only backfill, the loser's marker
+    /// write can no longer commit a name that diverges from
+    /// `operations.correlation_id` (which the terminal clear derives from). A
+    /// NULL `correlation_id` keeps the legacy backfill.
     ///
     /// Returns `true` when the patch was written (including an idempotent
     /// same-owner rewrite or a retryable `Failed` accept) and `false` for a
@@ -1142,14 +1145,11 @@ impl DesiredStateRepository {
                     let recorded = snapshot_name_from_correlation(Some(correlation_id));
                     let requested = input.snapshot_name.as_deref();
                     if recorded != requested {
-                        return Err(StoreError::Conflict {
-                            entity: "volume",
-                            id: input.volume_id.to_string(),
-                            reason: format!(
-                                "operation {owner} recorded snapshot name '{}' does not match '{}'",
-                                recorded.unwrap_or(correlation_id),
-                                requested.unwrap_or("")
-                            ),
+                        return Err(StoreError::SnapshotNameMismatch {
+                            volume_id: input.volume_id.to_string(),
+                            operation_id: owner.to_string(),
+                            recorded: recorded.unwrap_or(correlation_id).to_string(),
+                            requested: requested.unwrap_or("").to_string(),
                         });
                     }
                 }

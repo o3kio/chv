@@ -13579,9 +13579,11 @@ async fn non_cleanup_persist_failure_keeps_a_racing_removal_outcome() {
             .execute(&removal_pool)
             .await
             .expect("simulate a concurrent removal");
-            Err::<bool, ControlPlaneServiceError>(ControlPlaneServiceError::Internal(
-                "persist boom".into(),
-            ))
+            Err::<bool, crate::lifecycle::SnapshotIntentPersistError>(
+                crate::lifecycle::SnapshotIntentPersistError::Other(
+                    ControlPlaneServiceError::Internal("persist boom".into()),
+                ),
+            )
         })
         .await
         .expect_err("the persist error is still returned");
@@ -14662,5 +14664,258 @@ async fn explicit_desired_generation_is_not_replaced_by_the_reserved_sequence() 
         generation,
         Some(2),
         "an explicit generation must not be replaced by the reserved sequence"
+    );
+}
+
+/// #993 (review 6): the store's atomic name binding is a *non-terminalising*
+/// refusal. Driving the adopt helper directly with `NameMismatch` (the store
+/// variant's service mapping) must return `Conflict` and leave the shared
+/// `Accepted` operation, its live marker, and the adopted audit ticket
+/// untouched: no `Failed/INTENT_PERSISTENCE_FAILED`, no marker clear, and no
+/// outbox enqueue. This is the arm the concurrent replay loser takes; the
+/// #994 `Other` arm still terminalises (pinned separately).
+#[tokio::test]
+async fn snapshot_name_mismatch_persist_refusal_does_not_terminalise_the_operation() {
+    use crate::audit_coupling::AdoptedAudit;
+    use crate::lifecycle::SnapshotIntentPersistError;
+    use chv_controlplane_store::{AuditLogInsert, AuditOutboxInsert};
+    use chv_controlplane_types::domain::{OperationId, OperationStatus, ResourceKind};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_with_authority_mode(&pool, "node-name-refusal", Some("legacy")).await;
+    seed_volume_on_node(&pool, "vol-name-refusal", "node-name-refusal").await;
+
+    let operation_id = OperationId::new("op-name-refusal").unwrap();
+    OperationRepository::new(pool.clone())
+        .create_or_get(&OperationCreateInput {
+            operation_id: operation_id.clone(),
+            idempotency_key: "request:op-name-refusal".into(),
+            resource_kind: ResourceKind::Volume,
+            resource_id: Some(ResourceId::new("vol-name-refusal").unwrap()),
+            operation_type: "SnapshotVolume".into(),
+            status: OperationStatus::Accepted,
+            requested_by: Some("test-user".into()),
+            updated_by: None,
+            desired_generation: Some(Generation::new(1)),
+            observed_generation: None,
+            correlation_id: Some("snap-a".into()),
+            requested_unix_ms: 1000,
+        })
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE volume_desired_state \
+         SET snapshot_op = 'create', snapshot_name = 'snap-a', \
+             snapshot_operation_id = 'op-name-refusal' \
+         WHERE volume_id = 'vol-name-refusal'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let insert = AuditOutboxInsert {
+        outbox_id: "ob-name-refusal".into(),
+        audit_id: "audit-name-refusal".into(),
+        payload: AuditLogInsert {
+            occurred_at_ms: chv_common::now_unix_ms(),
+            actor_id: "node-name-refusal".into(),
+            actor_username: "node-name-refusal".into(),
+            actor_role: "node".into(),
+            action: "SnapshotVolume".into(),
+            method: "gRPC".into(),
+            path: "chv.controlplane.node.v1.LifecycleService/SnapshotVolume".into(),
+            resource_kind: Some("volume".into()),
+            resource_id: Some("vol-name-refusal".into()),
+            outcome: "success".into(),
+            status_code: 200,
+            correlation_id: None,
+            operation_id: Some("op-name-refusal".into()),
+            source_ip: None,
+            metadata: r#"{"transport":"grpc","auth_source":"mtls"}"#.into(),
+        },
+        created_at_ms: chv_common::now_unix_ms(),
+    };
+    let committed = AtomicBool::new(false);
+    let audit = AdoptedAudit::new(&insert, &committed);
+
+    let error = service
+        .persist_intent_and_accept_adopted_when_written(&operation_id, Some(&audit), || async {
+            // Exercise the production mapping, not just the enum variant: the
+            // store's new variant must land in `NameMismatch` (non-terminalising)
+            // rather than `Other` (which would terminalise).
+            Err::<bool, SnapshotIntentPersistError>(SnapshotIntentPersistError::from(
+                chv_controlplane_store::StoreError::SnapshotNameMismatch {
+                    volume_id: "vol-name-refusal".into(),
+                    operation_id: "op-name-refusal".into(),
+                    recorded: "snap-a".into(),
+                    requested: "snap-b".into(),
+                },
+            ))
+        })
+        .await
+        .expect_err("the mismatched persist is refused");
+    match error {
+        ControlPlaneServiceError::Conflict(message) => {
+            assert!(message.contains("vol-name-refusal"), "got: {message}");
+            assert!(message.contains("op-name-refusal"), "got: {message}");
+            assert!(message.contains("snap-a"), "got: {message}");
+            assert!(message.contains("snap-b"), "got: {message}");
+        }
+        other => panic!("expected Conflict, got {other:?}"),
+    }
+    assert!(
+        !committed.load(Ordering::SeqCst),
+        "a non-terminalising refusal must not mark the adopted ticket committed"
+    );
+
+    let (status, correlation_id, error_code): (String, Option<String>, Option<String>) =
+        sqlx::query_as(
+            "SELECT status, correlation_id, error_code FROM operations \
+         WHERE operation_id = 'op-name-refusal'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "Accepted", "the shared operation must stay live");
+    assert_eq!(correlation_id.as_deref(), Some("snap-a"));
+    assert_eq!(
+        error_code, None,
+        "the refusal must not write INTENT_PERSISTENCE_FAILED"
+    );
+    assert_eq!(
+        snapshot_marker_columns(&pool, "vol-name-refusal").await,
+        (
+            Some("create".into()),
+            Some("snap-a".into()),
+            Some("op-name-refusal".into())
+        ),
+        "the live marker must be untouched"
+    );
+    let outbox: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_outbox")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(outbox, 0, "a refused persist enqueues no outbox row");
+}
+
+/// #993 (review 6) end-to-end race regression: two concurrent `SnapshotVolume`
+/// calls share a caller-supplied `meta.operation_id` and carry different
+/// snapshot names, while the journaled operation has a NULL `correlation_id`
+/// and the volume has no marker yet. Exactly one wins; the loser is refused
+/// with `Conflict`, which may come from the fast caller-side replay guard (if
+/// it observes the winner's NULL-only backfill) or from the store's atomic name
+/// binding (if both guards passed while the correlation was still NULL).
+/// Either way the shared operation must stay `Accepted` and the marker name
+/// must equal the recorded correlation name and belong to that operation.
+///
+/// On `ed4be69f` the store-refusal arm ran `fail_operation_if_active`, so the
+/// loser could turn the shared row into `Failed/INTENT_PERSISTENCE_FAILED` and
+/// clear the winner's marker; this test pins the non-terminalising refusal.
+#[tokio::test]
+async fn concurrent_null_correlation_replay_race_never_fails_the_shared_operation() {
+    use chv_controlplane_types::domain::{OperationId, OperationStatus, ResourceKind};
+
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_with_authority_mode(&pool, "node-race", Some("legacy")).await;
+    seed_volume_on_node(&pool, "vol-race", "node-race").await;
+
+    // The pre-race row: request-keyed, NULL correlation (the legacy backfill
+    // shape), Pending so either racer may accept it.
+    OperationRepository::new(pool.clone())
+        .create_or_get(&OperationCreateInput {
+            operation_id: OperationId::new("op-race").unwrap(),
+            idempotency_key: "request:req-race".into(),
+            resource_kind: ResourceKind::Volume,
+            resource_id: Some(ResourceId::new("vol-race").unwrap()),
+            operation_type: "SnapshotVolume".into(),
+            status: OperationStatus::Pending,
+            requested_by: Some("test-user".into()),
+            updated_by: None,
+            desired_generation: Some(Generation::new(1)),
+            observed_generation: None,
+            correlation_id: None,
+            requested_unix_ms: 1000,
+        })
+        .await
+        .unwrap();
+
+    let mut request_a = snapshot_request("node-race", "vol-race");
+    request_a.meta.as_mut().unwrap().operation_id = "req-race".into();
+    request_a.snapshot_name = "snap-a".into();
+    let mut request_b = snapshot_request("node-race", "vol-race");
+    request_b.meta.as_mut().unwrap().operation_id = "req-race".into();
+    request_b.snapshot_name = "snap-b".into();
+
+    let (result_a, result_b) = tokio::join!(
+        service.snapshot_volume(request_a, None),
+        service.snapshot_volume(request_b, None)
+    );
+
+    let mut winner: Option<&str> = None;
+    let mut conflicts = 0;
+    for (name, result) in [("snap-a", result_a), ("snap-b", result_b)] {
+        match result {
+            Ok(ack) => {
+                assert_eq!(
+                    ack.result.expect("ack result").operation_id,
+                    "op-race",
+                    "both racers reuse the journaled operation"
+                );
+                assert!(
+                    winner.replace(name).is_none(),
+                    "exactly one racer may succeed"
+                );
+            }
+            Err(ControlPlaneServiceError::Conflict(message)) => {
+                conflicts += 1;
+                assert!(
+                    message.contains("vol-race") && message.contains("op-race"),
+                    "the refusal must identify the replay mismatch, got: {message}"
+                );
+            }
+            Err(other) => panic!("{name}: expected Conflict, got {other:?}"),
+        }
+    }
+    assert_eq!(conflicts, 1, "exactly one racer must be refused");
+    let winner = winner.expect("exactly one racer must succeed");
+    let loser = if winner == "snap-a" {
+        "snap-b"
+    } else {
+        "snap-a"
+    };
+
+    let (status, correlation_id, error_code): (String, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT status, correlation_id, error_code FROM operations WHERE operation_id = 'op-race'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        status, "Accepted",
+        "the loser must never terminalise the shared operation (loser: {loser})"
+    );
+    assert_eq!(
+        error_code, None,
+        "the loser must not write INTENT_PERSISTENCE_FAILED"
+    );
+    assert_eq!(
+        correlation_id.as_deref(),
+        Some(winner),
+        "the recorded correlation must be the winning name"
+    );
+    assert_eq!(
+        snapshot_marker_columns(&pool, "vol-race").await,
+        (
+            Some("create".into()),
+            Some(winner.to_string()),
+            Some("op-race".into())
+        ),
+        "the marker name must match the correlation name and be owned by the shared operation"
+    );
+    assert_eq!(
+        operation_row_count_for_request_key(&pool, "req-race").await,
+        1,
+        "the race must not journal a second operation"
     );
 }

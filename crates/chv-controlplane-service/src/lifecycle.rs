@@ -332,6 +332,47 @@ struct NodeEgress {
     agent_transport: AgentTransportConfig,
 }
 
+/// Error returned by a snapshot-family intent-persist closure.
+///
+/// The store's atomic name binding refuses a replay whose marker name
+/// diverges from the operation's recorded correlation name with
+/// [`chv_controlplane_store::StoreError::SnapshotNameMismatch`]. That refusal
+/// is a stale/incorrect request, not live-owner contention, so it must not
+/// terminalise the shared operation (#993). Every other persist failure keeps
+/// the #994 terminalisation behaviour.
+#[derive(Debug)]
+pub(crate) enum SnapshotIntentPersistError {
+    /// The marker name does not match the operation's recorded name; the
+    /// payload is the outward `Conflict` message (volume, operation, and both
+    /// names).
+    NameMismatch(String),
+    /// Any other store/service failure, still terminalised by the caller.
+    Other(ControlPlaneServiceError),
+}
+
+impl From<chv_controlplane_store::StoreError> for SnapshotIntentPersistError {
+    fn from(err: chv_controlplane_store::StoreError) -> Self {
+        if matches!(
+            err,
+            chv_controlplane_store::StoreError::SnapshotNameMismatch { .. }
+        ) {
+            // Reuse the service mapping so the outward message style cannot
+            // drift from `From<StoreError> for ControlPlaneServiceError`.
+            return match ControlPlaneServiceError::from(err) {
+                ControlPlaneServiceError::Conflict(message) => Self::NameMismatch(message),
+                other => Self::Other(other),
+            };
+        }
+        Self::Other(err.into())
+    }
+}
+
+impl From<ControlPlaneServiceError> for SnapshotIntentPersistError {
+    fn from(err: ControlPlaneServiceError) -> Self {
+        Self::Other(err)
+    }
+}
+
 impl LifecycleServiceImplementation {
     pub fn new(
         node_repo: NodeRepository,
@@ -1456,7 +1497,7 @@ impl LifecycleServiceImplementation {
     ///
     /// `pub(crate)` for the same admission-test reason as
     /// [`Self::persist_intent_and_accept_adopted`].
-    pub(crate) async fn persist_intent_and_accept_adopted_when_written<F, Fut, E>(
+    pub(crate) async fn persist_intent_and_accept_adopted_when_written<F, Fut>(
         &self,
         operation_id: &OperationId,
         audit: Option<&AdoptedAudit<'_>>,
@@ -1464,8 +1505,7 @@ impl LifecycleServiceImplementation {
     ) -> Result<(), ControlPlaneServiceError>
     where
         F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = Result<bool, E>>,
-        E: Into<ControlPlaneServiceError>,
+        Fut: std::future::Future<Output = Result<bool, SnapshotIntentPersistError>>,
     {
         if self
             .operation_failed_with_code(operation_id, "NODE_REMOVED")
@@ -1515,8 +1555,18 @@ impl LifecycleServiceImplementation {
                 }
                 Ok(())
             }
-            Err(e) => {
-                let err = e.into();
+            Err(SnapshotIntentPersistError::NameMismatch(message)) => {
+                // #993: the atomic store binding refused a replay whose marker
+                // name diverges from the operation's recorded correlation name.
+                // The shared operation is already accepted and this request is
+                // merely a mismatched replay, so it must not be terminalised,
+                // must not have its marker cleared, and must not commit (or
+                // enqueue) the adopted audit ticket. Return the same outward
+                // Conflict the API surfaced before the refusal was split out of
+                // `StoreError::Conflict`.
+                Err(ControlPlaneServiceError::Conflict(message))
+            }
+            Err(SnapshotIntentPersistError::Other(err)) => {
                 // A persist failure is never the authoritative terminal
                 // outcome: node removal may have committed `Failed/NODE_REMOVED`
                 // while this write was in flight (#994). Only the active row is
@@ -2465,6 +2515,7 @@ impl LifecycleService for LifecycleServiceImplementation {
                     audit.map(AdoptedAudit::insert),
                 )
                 .await
+                .map_err(SnapshotIntentPersistError::from)
         })
         .await?;
 
@@ -2527,6 +2578,7 @@ impl LifecycleService for LifecycleServiceImplementation {
                     audit.map(AdoptedAudit::insert),
                 )
                 .await
+                .map_err(SnapshotIntentPersistError::from)
         })
         .await?;
 
@@ -2589,6 +2641,7 @@ impl LifecycleService for LifecycleServiceImplementation {
                     audit.map(AdoptedAudit::insert),
                 )
                 .await
+                .map_err(SnapshotIntentPersistError::from)
         })
         .await?;
 
@@ -2761,6 +2814,7 @@ impl LifecycleService for LifecycleServiceImplementation {
                     )
                     .await
                     .map(|materialization| materialization.created)
+                    .map_err(SnapshotIntentPersistError::from)
             })
             .await?;
         }

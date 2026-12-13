@@ -1203,7 +1203,12 @@ forever. The execution poll now reads the node's journal through the read-only
   is refused. Independently of the guard, the marker write binds its
   `snapshot_name` to the owning operation's recorded `correlation_id` in the
   same transaction, so the marker name can never diverge from the operation
-  (the loser of a concurrent NULL-correlation replay is refused there).
+  (the loser of a concurrent NULL-correlation replay is refused there). That
+  store-binding refusal returns the same 409 and likewise leaves the operation
+  row and marker untouched: no terminal status and no failed audit row. Both
+  the fast guard's early refusal and this store-binding refusal are
+  non-terminalising; only the per-volume live-owner refusal terminalises the
+  refused operation as `Failed/INTENT_PERSISTENCE_FAILED`.
 - **Non-terminal** (`accepted`/`running`), **not found**, **identity
   mismatch**, **observation unsupported**, an **old agent** that predates the
   RPC (gRPC `UNIMPLEMENTED`), or any timeout/transport failure: the row keeps

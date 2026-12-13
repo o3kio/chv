@@ -7972,19 +7972,18 @@ async fn snapshot_marker_name_is_bound_to_the_operation_correlation_name() {
         if expect_conflict {
             let err = result.expect_err("a name that diverges from correlation_id is refused");
             match err {
-                StoreError::Conflict {
-                    entity,
-                    id,
-                    ref reason,
+                StoreError::SnapshotNameMismatch {
+                    volume_id: refused_volume,
+                    operation_id,
+                    recorded,
+                    requested,
                 } => {
-                    assert_eq!(entity, "volume");
-                    assert_eq!(id, volume_id);
-                    assert!(
-                        reason.contains("recorded snapshot name 'snap-a' does not match 'snap-b'"),
-                        "the refusal must name the recorded and requested names, got: {reason}"
-                    );
+                    assert_eq!(refused_volume, volume_id);
+                    assert_eq!(operation_id, op_id);
+                    assert_eq!(recorded, "snap-a");
+                    assert_eq!(requested, "snap-b");
                 }
-                other => panic!("expected StoreError::Conflict, got: {other:?}"),
+                other => panic!("expected StoreError::SnapshotNameMismatch, got: {other:?}"),
             }
             assert_eq!(
                 snapshot_vds_shape(&pool, volume_id).await,
