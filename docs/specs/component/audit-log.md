@@ -568,7 +568,12 @@ exactly one statement pair: the intent upsert (with its
   refused with 409/`ALREADY_EXISTS` before any marker write, naming the
   journaled operation type, volume id, and recorded vs requested
   `snapshot_name`; the original operation row is unchanged and no outbox row
-  is enqueued. The marker write itself binds `snapshot_name` to the owning
+  is enqueued. Independently of that snapshot-family name check, every accept
+  enforces the type/resource floor: a caller-supplied `meta.operation_id` is
+  scoped to one operation type and resource id, so replaying it for a
+  different RPC or resource is refused with 409/`ALREADY_EXISTS` before any
+  backfill, intent, marker, or accept write, naming the journaled vs requested
+  RPC and resource. The marker write itself binds `snapshot_name` to the owning
   operation's recorded `correlation_id` inside the same `BEGIN IMMEDIATE`
   transaction, so the marker name can never diverge from
   `operations.correlation_id` (a concurrent NULL-correlation replay loser is

@@ -246,7 +246,9 @@ WHERE operation_id = $1
 const SELECT_OPERATION_SQL: &str = r#"
 SELECT
     operation_id,
-    status
+    status,
+    operation_type,
+    resource_id
 FROM operations
 WHERE idempotency_key = $1
 "#;
@@ -697,6 +699,8 @@ impl OperationRepository {
             OperationReceipt {
                 operation_id: input.operation_id.clone(),
                 status: input.status,
+                operation_type: input.operation_type.clone(),
+                resource_id: input.resource_id.clone(),
                 created: true,
             },
             generation,
@@ -742,10 +746,11 @@ impl OperationRepository {
         // target row apart from a racing different request's row).
         let created = insert.rows_affected() > 0;
 
-        let row = sqlx::query_as::<_, (String, String)>(SELECT_OPERATION_SQL)
-            .bind(&input.idempotency_key)
-            .fetch_optional(&self.pool)
-            .await?;
+        let row =
+            sqlx::query_as::<_, (String, String, String, Option<String>)>(SELECT_OPERATION_SQL)
+                .bind(&input.idempotency_key)
+                .fetch_optional(&self.pool)
+                .await?;
 
         let Some(row) = row else {
             // The INSERT was suppressed by the admission guard and no
@@ -775,6 +780,12 @@ impl OperationRepository {
                 .map_err(|e: _| StoreError::InvalidConfiguration {
                     reason: format!("invalid operation status in database: {e}"),
                 })?,
+            operation_type: row.2,
+            resource_id: row.3.map(ResourceId::new).transpose().map_err(|e| {
+                StoreError::InvalidConfiguration {
+                    reason: format!("invalid operation resource id in database: {e}"),
+                }
+            })?,
             created,
         })
     }
@@ -1777,6 +1788,13 @@ pub fn volume_topology_revert_target<'a>(
 pub struct OperationReceipt {
     pub operation_id: OperationId,
     pub status: OperationStatus,
+    /// The journaled operation's RPC type and resource. A replay must be the
+    /// same RPC on the same resource: the caller-supplied
+    /// `meta.operation_id` key (`request:<id>`) is type-agnostic, so the
+    /// accept path refuses a receipt whose type/resource differ from the
+    /// request before it persists anything.
+    pub operation_type: String,
+    pub resource_id: Option<ResourceId>,
     /// `true` when this call journaled a NEW operation; `false` when the
     /// idempotency key already existed and the receipt describes the
     /// earlier request's operation (an idempotent replay). Callers that
@@ -1797,10 +1815,10 @@ fn generation_to_i64(generation: Generation) -> Result<i64, StoreError> {
 async fn select_operation_by_key(
     conn: &mut SqliteConnection,
     idempotency_key: &str,
-) -> Result<Option<(String, String, Option<i64>)>, StoreError> {
+) -> Result<Option<(String, String, Option<i64>, String, Option<String>)>, StoreError> {
     Ok(sqlx::query_as(
-        "SELECT operation_id, status, desired_generation FROM operations \
-         WHERE idempotency_key = $1",
+        "SELECT operation_id, status, desired_generation, operation_type, resource_id \
+         FROM operations WHERE idempotency_key = $1",
     )
     .bind(idempotency_key)
     .fetch_optional(conn)
@@ -1809,9 +1827,9 @@ async fn select_operation_by_key(
 
 /// Description of an already-recorded auto-generation operation.
 fn auto_replay_receipt(
-    row: (String, String, Option<i64>),
+    row: (String, String, Option<i64>, String, Option<String>),
 ) -> Result<(OperationReceipt, Generation), StoreError> {
-    let (operation_id, status, desired_generation) = row;
+    let (operation_id, status, desired_generation, operation_type, resource_id) = row;
     let generation = desired_generation.ok_or_else(|| StoreError::InvalidConfiguration {
         reason: format!(
             "auto-generation replay for operation '{operation_id}' has no recorded generation"
@@ -1832,6 +1850,12 @@ fn auto_replay_receipt(
                 .map_err(|e: _| StoreError::InvalidConfiguration {
                     reason: format!("invalid operation status in database: {e}"),
                 })?,
+            operation_type,
+            resource_id: resource_id.map(ResourceId::new).transpose().map_err(|e| {
+                StoreError::InvalidConfiguration {
+                    reason: format!("invalid operation resource id in database: {e}"),
+                }
+            })?,
             created: false,
         },
         Generation::new(generation),

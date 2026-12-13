@@ -8633,6 +8633,16 @@ async fn clone_volume_replayed_operation_id_is_idempotent() {
             .await
             .unwrap();
     assert_eq!(op_count, 1, "replay must not journal a second operation");
+    assert_eq!(
+        operation_replay_fields(&pool, "replay-op-384").await,
+        (
+            "CloneVolume".to_string(),
+            Some("vol-dst-1".to_string()),
+            Some("source=vol-src-1".to_string()),
+            "Accepted".to_string()
+        ),
+        "a same-type/same-resource replay must stay idempotent and keep its journal fields"
+    );
 
     let (row_count, updated_at_2, requested_at_2): (i64, String, String) = sqlx::query_as(
         "SELECT COUNT(*), MAX(v.updated_at), MAX(vds.requested_at) FROM volumes v \
@@ -9890,6 +9900,238 @@ async fn snapshot_family_replay_on_a_different_volume_is_refused() {
             "{rpc:?}: the operation keeps its original resource and payload"
         );
     }
+}
+
+/// The exact review reproduction: a live `SnapshotVolume` operation is replayed
+/// through `CloneVolume` with the same caller-supplied operation id. The clone
+/// key (`request:<id>`) matches the snapshot's row, but the request is a
+/// different RPC and resource, so it must be refused before the clone's target
+/// materialization can Conflict and terminalise the snapshot operation.
+#[tokio::test]
+async fn cross_rpc_replay_cannot_fail_or_clear_a_live_snapshot_operation() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_with_authority_mode(&pool, "node-leg", Some("legacy")).await;
+    seed_volume_on_node(&pool, "vol-tgt-1", "node-leg").await;
+    seed_volume_on_node(&pool, "vol-src-1", "node-leg").await;
+    seed_volume_on_node(&pool, "vol-tgt-2", "node-leg").await;
+
+    let mut snapshot = snapshot_request("node-leg", "vol-tgt-1");
+    snapshot.snapshot_name = "snap-a".into();
+    snapshot.meta.as_mut().expect("snapshot meta").operation_id = "op-x".into();
+    let ack = service
+        .snapshot_volume(snapshot, None)
+        .await
+        .expect("the snapshot accept succeeds");
+    let operation_id = ack.result.expect("ack result").operation_id;
+    let marker = (
+        Some("create".to_string()),
+        Some("snap-a".to_string()),
+        Some(operation_id.clone()),
+    );
+    assert_eq!(
+        snapshot_marker_columns(&pool, "vol-tgt-1").await,
+        marker,
+        "the snapshot accept owns a live marker"
+    );
+
+    let mut clone = clone_request("node-leg", "vol-src-1", "vol-tgt-2");
+    clone.meta.as_mut().expect("clone meta").operation_id = "op-x".into();
+    assert_replay_conflict(
+        service.clone_volume(clone, None).await,
+        "a CloneVolume replaying a live SnapshotVolume operation id",
+        &["SnapshotVolume", "vol-tgt-1", "CloneVolume", "vol-tgt-2"],
+    );
+
+    assert_eq!(
+        operation_replay_fields(&pool, "op-x").await,
+        (
+            "SnapshotVolume".to_string(),
+            Some("vol-tgt-1".to_string()),
+            Some("snap-a".to_string()),
+            "Accepted".to_string()
+        ),
+        "the snapshot operation must stay Accepted with its correlation intact"
+    );
+    assert_eq!(
+        snapshot_marker_columns(&pool, "vol-tgt-1").await,
+        marker,
+        "the refused foreign replay must not clear the live marker"
+    );
+    let failed_events: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM events WHERE operation_id = ?1 AND event_type = 'OperationFailed'",
+    )
+    .bind(&operation_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        failed_events, 0,
+        "the refused foreign replay must not journal a failed operation event"
+    );
+    let outbox: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_outbox")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        outbox, 0,
+        "the refused foreign replay must not enqueue a failed audit row"
+    );
+    let target: (Option<String>, i64) = sqlx::query_as(
+        "SELECT clone_source_volume_id, capacity_bytes FROM volume_desired_state vds \
+         JOIN volumes v USING (volume_id) WHERE vds.volume_id = 'vol-tgt-2'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        target,
+        (None, 1024),
+        "the refused clone must leave its named target untouched"
+    );
+}
+
+/// The type/resource floor is not snapshot-specific: a live `SnapshotVolume`
+/// operation id replayed through `AttachVolume` is refused before the attach
+/// writes an attachment or changes the operation.
+#[tokio::test]
+async fn cross_rpc_replay_from_a_snapshot_to_attach_is_refused() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_with_authority_mode(&pool, "node-leg", Some("legacy")).await;
+    seed_volume_on_node(&pool, "vol-leg-1", "node-leg").await;
+    seed_volume_on_node(&pool, "vol-leg-2", "node-leg").await;
+    sqlx::query("INSERT INTO vms (vm_id, display_name) VALUES ('vm-cross', 'vm-cross')")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    call_snapshot_family(
+        &service,
+        SnapshotFamilyRpc::Snapshot,
+        "node-leg",
+        "vol-leg-1",
+        "snap-a",
+        "op-cross",
+    )
+    .await
+    .expect("the snapshot accept succeeds");
+    let operation_id = operation_id_for_request_key(&pool, "op-cross").await;
+    let marker = (
+        Some("create".to_string()),
+        Some("snap-a".to_string()),
+        Some(operation_id),
+    );
+
+    let attach = proto::AttachVolumeRequest {
+        meta: Some(proto::RequestMeta {
+            operation_id: "op-cross".into(),
+            requested_by: "test-user".into(),
+            target_node_id: "node-leg".into(),
+            desired_state_version: "1".into(),
+            request_unix_ms: 1000,
+        }),
+        node_id: "node-leg".into(),
+        volume: Some(proto::VolumeMutationSpec {
+            volume_id: "vol-leg-2".into(),
+            vm_id: "vm-cross".into(),
+            volume_spec_json: vec![],
+        }),
+    };
+    assert_replay_conflict(
+        service.attach_volume(attach, None).await,
+        "an AttachVolume replaying a SnapshotVolume operation id",
+        &["SnapshotVolume", "vol-leg-1", "AttachVolume", "vol-leg-2"],
+    );
+
+    assert_eq!(
+        operation_replay_fields(&pool, "op-cross").await,
+        (
+            "SnapshotVolume".to_string(),
+            Some("vol-leg-1".to_string()),
+            Some("snap-a".to_string()),
+            "Accepted".to_string()
+        ),
+        "the original snapshot operation is untouched"
+    );
+    assert_eq!(
+        snapshot_marker_columns(&pool, "vol-leg-1").await,
+        marker,
+        "the original snapshot marker is untouched"
+    );
+    let attached: Option<String> =
+        sqlx::query_scalar("SELECT attached_vm_id FROM volume_desired_state WHERE volume_id = ?")
+            .bind("vol-leg-2")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(
+        attached.is_none(),
+        "the refused attach must not write the second volume's attachment"
+    );
+}
+
+/// Same-type/different-resource replays are refused too: the caller key is
+/// not scoped by the operation type alone.
+#[tokio::test]
+async fn same_rpc_replay_on_a_different_resource_is_refused() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_with_authority_mode(&pool, "node-leg", Some("legacy")).await;
+    seed_volume_on_node(&pool, "vol-leg-1", "node-leg").await;
+    seed_volume_on_node(&pool, "vol-leg-2", "node-leg").await;
+
+    let resize = |volume: &str| proto::ResizeVolumeRequest {
+        meta: Some(proto::RequestMeta {
+            operation_id: "op-resize-replay".into(),
+            requested_by: "test-user".into(),
+            target_node_id: "node-leg".into(),
+            desired_state_version: "1".into(),
+            request_unix_ms: 1000,
+        }),
+        node_id: "node-leg".into(),
+        volume_id: volume.into(),
+        new_size_bytes: 2048,
+    };
+    service
+        .resize_volume(resize("vol-leg-1"), None)
+        .await
+        .expect("the first resize accept succeeds");
+
+    assert_replay_conflict(
+        service.resize_volume(resize("vol-leg-2"), None).await,
+        "a ResizeVolume replay on a different volume",
+        &["ResizeVolume", "vol-leg-1", "vol-leg-2"],
+    );
+
+    assert_eq!(
+        operation_replay_fields(&pool, "op-resize-replay").await,
+        (
+            "ResizeVolume".to_string(),
+            Some("vol-leg-1".to_string()),
+            Some("size=2048".to_string()),
+            "Accepted".to_string()
+        ),
+        "the original resize operation is untouched"
+    );
+    let second_resize: Option<i64> = sqlx::query_scalar(
+        "SELECT resize_to_bytes FROM volume_desired_state WHERE volume_id = 'vol-leg-2'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        second_resize.is_none(),
+        "the refused replay must not persist the second volume's resize intent"
+    );
+    let first_resize: Option<i64> = sqlx::query_scalar(
+        "SELECT resize_to_bytes FROM volume_desired_state WHERE volume_id = 'vol-leg-1'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        first_resize,
+        Some(2048),
+        "the original volume keeps the accepted resize intent"
+    );
 }
 
 /// A pre-E04 row has a NULL `correlation_id`. A same-key replay with a

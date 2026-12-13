@@ -1088,6 +1088,33 @@ impl LifecycleServiceImplementation {
             (receipt, desired_generation)
         };
 
+        // A caller-supplied `meta.operation_id` becomes a type-agnostic
+        // `request:<id>` key, so an idempotency-key replay alone does not
+        // prove the request is the same RPC on the same resource. Refuse a
+        // mismatch here, before any backfill/intent/marker/accept write for
+        // this request: otherwise (for example) a `CloneVolume` replaying a
+        // live `SnapshotVolume` id would run clone persistence against the
+        // snapshot's operation and terminalise it on its own Conflict.
+        //
+        // The per-RPC guards (snapshot-family name check, MigrateVm config
+        // check) remain and add finer checks; this is the type/resource floor
+        // for every RPC. The receipt read carries the journaled type/resource,
+        // so no second connection is needed.
+        if !receipt.created {
+            let recorded_resource = receipt.resource_id.as_ref().map(ResourceId::as_str);
+            let requested_resource = resource_id.as_ref().map(ResourceId::as_str);
+            if receipt.operation_type != operation_type || recorded_resource != requested_resource {
+                return Err(ControlPlaneServiceError::Conflict(format!(
+                    "operation {} already exists for {} on resource {}, not this {} on resource {}",
+                    receipt.operation_id,
+                    receipt.operation_type,
+                    recorded_resource.unwrap_or("<none>"),
+                    operation_type,
+                    requested_resource.unwrap_or("<none>"),
+                )));
+            }
+        }
+
         self.event_repo
             .append(&EventAppendInput {
                 occurred_unix_ms: now,

@@ -1193,7 +1193,13 @@ forever. The execution poll now reads the node's journal through the read-only
   journaled operation type (e.g. `SnapshotVolume`), the volume id, and the
   recorded vs requested `snapshot_name`, writes no marker and no audit-outbox
   row (the adapter's direct failed 409 audit row is still written), and
-  leaves the original operation row unchanged. A legacy NULL `correlation_id`
+  leaves the original operation row unchanged. Independently of that
+  snapshot-family name check, the accept path enforces the type/resource floor
+  for every RPC: a caller-supplied `meta.operation_id` is scoped to one
+  operation type and resource id, so replaying it for a different RPC or
+  resource is refused with 409/`ALREADY_EXISTS` before any backfill, intent,
+  marker, or accept write, naming the journaled vs requested RPC and resource.
+  A legacy NULL `correlation_id`
   row is backfilled with the requested `snapshot_name` and re-accepted only
   when the volume's live marker either records the same name for this
   operation id or records no name at all; if the marker proves this operation
