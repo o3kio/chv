@@ -51,6 +51,7 @@ qualification lane.
 | File | Content | Lane |
 |---|---|---|
 | [`E12-nested-lab.md`](E12-nested-lab.md) | three nested L2 nodes on dedicated management/storage/migration networks, host SSH, nested `svm` + `KVM_CREATE_VM`, an L3 CHV guest boot proof, a managed tenant VM booting through the lifecycle path to a login prompt (tenant data plane still policy-gated), and `0.4.0` package install / single-host enrollment status | lab-only |
+| [`2026-12-13-first-test-environment.md`](2026-12-13-first-test-environment.md) | first test-environment run at `44b9a837`: pre-run cleanup, #970/#969/#968/#967 rechecks, #978/#979/#974/#972 checks, core lifecycle / volume / nfs / BFF restore; typed legacy refusals, single-dispatch target discard, unique+monotonic generations and the durable-floor term observed; #974, #990 and #969 reproduced; new defects #1001–#1005; guest boot through the create path **not** demonstrated (#1002) | lab-only |
 
 ## Cross-references
 
