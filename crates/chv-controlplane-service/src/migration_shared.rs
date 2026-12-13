@@ -3094,6 +3094,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shared_preflight_accepts_a_volume_after_its_snapshot_marker_is_cleared() {
+        let pool = create_test_pool().await;
+        let state = seed_valid_migration(&pool).await;
+        let orchestrator = test_orchestrator(&pool, Some(cidr()));
+
+        sqlx::query(
+            "UPDATE volume_desired_state \
+             SET snapshot_op = 'restore', snapshot_name = 'snap-a' \
+             WHERE volume_id = 'vol-a'",
+        )
+        .execute(&pool)
+        .await
+        .expect("mark an in-flight restore");
+        shared_preflight(&orchestrator, &state)
+            .await
+            .expect_err("a non-NULL snapshot marker still refuses preflight");
+
+        // The exact store clear the orchestrator's terminal arms call (#988).
+        let cleared = chv_controlplane_store::OperationRepository::new(pool.clone())
+            .clear_volume_snapshot_intent("RestoreVolume", "vol-a", Some(1))
+            .await
+            .expect("clear the restore marker");
+        assert!(cleared, "the generation-matching marker must be cleared");
+
+        shared_preflight(&orchestrator, &state)
+            .await
+            .expect("a terminal restore's cleared marker must allow the migration");
+    }
+
+    #[tokio::test]
     async fn handoff_tickets_are_committed_once_and_released_on_abandonment() {
         let pool = create_test_pool().await;
         let state = seed_valid_migration(&pool).await;

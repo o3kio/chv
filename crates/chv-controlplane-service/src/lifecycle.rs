@@ -7,8 +7,9 @@ use chv_controlplane_store::{
     DesiredStateRepository, EventAppendInput, EventRepository, NetworkStatusPatchInput,
     NodeDrainIntentInput, NodeLifecycleRow, NodeRemovalInput, NodeRepository,
     NodeSchedulingPatchInput, NodeStatePatchInput, NodeWorkloadRow, OperationCreateInput,
-    OperationRepository, OperationStatusUpdateInput, VmDesiredStateInput, VmPowerStatePatchInput,
-    VmResourcesPatchInput, VolumeAttachmentPatchInput, VolumeResizePatchInput,
+    OperationRepository, OperationStatusUpdateInput, SnapshotIntentClear, TerminalStatusGuard,
+    VmDesiredStateInput, VmPowerStatePatchInput, VmResourcesPatchInput, VolumeAttachmentPatchInput,
+    VolumeResizePatchInput,
 };
 use chv_controlplane_types::domain::{
     EventSeverity, EventType, Generation, NodeId, NodeState, OperationId, OperationStatus,
@@ -1170,17 +1171,31 @@ impl LifecycleServiceImplementation {
             updated_by: None,
             updated_unix_ms: Self::now_ms(),
         };
-        let updated = if only_if_active {
-            self.operation_repo.complete_if_active(&input).await?
+        let guard = if only_if_active {
+            TerminalStatusGuard::ActiveOnly
         } else {
-            self.operation_repo.update_status(&input).await?;
-            true
+            TerminalStatusGuard::Unconditional
         };
-        if !updated {
+        // #988 round 2: the terminal status write and the snapshot-marker
+        // clear commit in one transaction. The operation row (created before
+        // the intent write) supplies the type, volume and generation the CAS
+        // needs, so a `Pending`/`Accepted` row can never be left behind
+        // holding a live marker that migration preflight refuses on.
+        let completion = self
+            .operation_repo
+            .complete_terminal_and_clear_snapshot_intent_for_operation(&input, guard)
+            .await?;
+        if !completion.status_applied {
             // The recorded terminal outcome (node removal or an earlier
             // cleanup completion) stands; do not append a contradictory
             // failure event.
             return Ok(());
+        }
+        if completion.snapshot_intent == SnapshotIntentClear::MissingGeneration {
+            tracing::warn!(
+                operation_id = %operation_id.as_str(),
+                "terminal volume snapshot operation has no generation; leaving snapshot_op in place (fail-closed)"
+            );
         }
 
         self.event_repo
@@ -1269,7 +1284,32 @@ impl LifecycleServiceImplementation {
                         audit.mark_committed();
                     }
                 }
-                let accepted = self.accept_operation(operation_id).await?;
+                // #988 round 2 (medium 3): an `Accepted` transition error must
+                // not leave a Pending row holding the marker the intent write
+                // just committed. Route it through the same terminal-failure
+                // cleanup, which now writes the status and clears the marker
+                // atomically.
+                //
+                // Round 3: use the ACTIVE-ONLY cleanup. Node removal can
+                // commit a terminal `Failed/NODE_REMOVED` between the intent
+                // write and this transition; an unconditional failure write
+                // would overwrite that authoritative outcome. The original
+                // accept error is what the caller sees regardless of whether
+                // a concurrent terminal writer already won.
+                let accepted = match self.accept_operation(operation_id).await {
+                    Ok(accepted) => accepted,
+                    Err(e) => {
+                        if let Err(cleanup) = self.fail_operation_if_active(operation_id, &e).await
+                        {
+                            tracing::warn!(
+                                operation_id = %operation_id.as_str(),
+                                error = %cleanup,
+                                "failed to terminalise an operation after its accept transition failed"
+                            );
+                        }
+                        return Err(e);
+                    }
+                };
                 if !accepted
                     && self
                         .operation_failed_with_code(operation_id, "NODE_REMOVED")
@@ -1338,7 +1378,29 @@ impl LifecycleServiceImplementation {
                 if let Some(audit) = audit {
                     audit.mark_committed();
                 }
-                let accepted = self.accept_operation(operation_id).await?;
+                // #988 round 2 (medium 3): see
+                // `persist_intent_and_accept_adopted_when_written`. A guarded
+                // `Accepted` failure must still terminalise the row and clear
+                // the marker its intent write committed.
+                //
+                // Round 3: the cleanup is ACTIVE-ONLY so a concurrent node
+                // removal (`Failed/NODE_REMOVED`) committed between the intent
+                // write and this transition is never overwritten. The accept
+                // error returned to the caller is unchanged.
+                let accepted = match self.accept_operation(operation_id).await {
+                    Ok(accepted) => accepted,
+                    Err(e) => {
+                        if let Err(cleanup) = self.fail_operation_if_active(operation_id, &e).await
+                        {
+                            tracing::warn!(
+                                operation_id = %operation_id.as_str(),
+                                error = %cleanup,
+                                "failed to terminalise an operation after its accept transition failed"
+                            );
+                        }
+                        return Err(e);
+                    }
+                };
                 if !accepted
                     && self
                         .operation_failed_with_code(operation_id, "NODE_REMOVED")

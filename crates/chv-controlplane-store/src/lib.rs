@@ -120,9 +120,10 @@ pub use observed_state::{
     VmObservedStateInput, VolumeObservedStateInput,
 };
 pub use operations::{
-    volume_topology_revert_target, AdoptedAcceptance, CloneRefusalCompletion, CloneRetentionReason,
-    CloneTargetDiscard, OperationCreateInput, OperationRepository, OperationStatusUpdateInput,
-    VolumeTopologyRevert,
+    snapshot_op_for_operation_type, volume_topology_revert_target, AdoptedAcceptance,
+    CloneRefusalCompletion, CloneRetentionReason, CloneTargetDiscard, OperationCreateInput,
+    OperationRepository, OperationStatusUpdateInput, SnapshotIntentClear, TerminalCompletion,
+    TerminalStatusGuard, VolumeTopologyRevert,
 };
 pub use placement::{
     PlacementCandidate, PlacementDecision, PlacementError, PlacementPolicy, PlacementRefusal,
