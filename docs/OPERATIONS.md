@@ -1185,7 +1185,10 @@ forever. The execution poll now reads the node's journal through the read-only
   operation (`Succeeded`/`Rejected`/`Cancelled`/`Stale`/`Conflict`, or
   `Failed/NODE_REMOVED`) writes no marker state, while a retryable `Failed`
   (e.g. `INTENT_PERSISTENCE_FAILED`) is re-accepted, persists its intent, and
-  re-conflicts if another live owner holds the marker.
+  re-conflicts if another live owner holds the marker. A caller-supplied
+  operation id replayed with a different snapshot payload, snapshot-family
+  RPC, or volume is refused with 409/`ALREADY_EXISTS` instead of being
+  redirected onto the original operation.
 - **Non-terminal** (`accepted`/`running`), **not found**, **identity
   mismatch**, **observation unsupported**, an **old agent** that predates the
   RPC (gRPC `UNIMPLEMENTED`), or any timeout/transport failure: the row keeps

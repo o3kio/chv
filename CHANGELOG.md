@@ -32,7 +32,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   operation id and can only be cleared by that operation's terminal
   transition; a terminal accept replay is a no-op that writes no marker state
   (while `Failed/INTENT_PERSISTENCE_FAILED` accepts remain retryable and
-  re-conflict until the live owner clears).
+  re-conflict until the live owner clears). Replaying a caller-supplied
+  operation id with a different snapshot payload, snapshot-family RPC, or
+  volume is refused with 409 instead of being redirected onto the existing
+  operation.
 - **Buffered-I/O shared-storage preflight fails closed (#869).** An absent,
   non-UTF-8, or malformed applied disk fragment is refused
   (`MIGRATION_DISK_SPEC_UNRESOLVED`) instead of being treated as "all disks

@@ -562,7 +562,10 @@ exactly one statement pair: the intent upsert (with its
   exactly **one direct failed row** (`status_code = 409`, gRPC
   `ALREADY_EXISTS`), a `Failed` operation journal with its
   `OperationFailed` event, **no outbox row**, and the volume row
-  byte-for-byte unchanged.
+  byte-for-byte unchanged. Replaying a caller-supplied operation id with a
+  different snapshot payload, snapshot-family RPC, or volume is also refused
+  with 409/`ALREADY_EXISTS` before any marker write, instead of redirecting
+  the original operation.
 - A crash after the intent + outbox commit but before the operation's
   `Accepted` status update leaves the **applied snapshot intent plus a
   `success` audit row** and a possibly **stale operation status** — the

@@ -9320,11 +9320,146 @@ async fn assert_nothing_journaled(pool: &StorePool, volume_id: &str) {
     );
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SnapshotFamilyRpc {
     Snapshot,
     Restore,
     Delete,
+}
+
+impl SnapshotFamilyRpc {
+    fn operation_type(self) -> &'static str {
+        match self {
+            Self::Snapshot => "SnapshotVolume",
+            Self::Restore => "RestoreVolume",
+            Self::Delete => "DeleteVolumeSnapshot",
+        }
+    }
+
+    fn snapshot_op(self) -> &'static str {
+        match self {
+            Self::Snapshot => "create",
+            Self::Restore => "restore",
+            Self::Delete => "delete",
+        }
+    }
+}
+
+async fn call_snapshot_family(
+    service: &crate::lifecycle::LifecycleServiceImplementation,
+    rpc: SnapshotFamilyRpc,
+    node: &str,
+    volume: &str,
+    snapshot_name: &str,
+    operation_key: &str,
+) -> Result<proto::AckResponse, ControlPlaneServiceError> {
+    let meta = |request_meta: &mut Option<proto::RequestMeta>| {
+        request_meta.as_mut().unwrap().operation_id = operation_key.into();
+    };
+    match rpc {
+        SnapshotFamilyRpc::Snapshot => {
+            let mut request = snapshot_request(node, volume);
+            request.snapshot_name = snapshot_name.into();
+            meta(&mut request.meta);
+            service.snapshot_volume(request, None).await
+        }
+        SnapshotFamilyRpc::Restore => {
+            let mut request = restore_request(node, volume);
+            request.snapshot_name = snapshot_name.into();
+            meta(&mut request.meta);
+            service.restore_volume(request, None).await
+        }
+        SnapshotFamilyRpc::Delete => {
+            let mut request = delete_snapshot_request(node, volume);
+            request.snapshot_name = snapshot_name.into();
+            meta(&mut request.meta);
+            service.delete_volume_snapshot(request, None).await
+        }
+    }
+}
+
+async fn snapshot_marker_columns(
+    pool: &StorePool,
+    volume_id: &str,
+) -> (Option<String>, Option<String>, Option<String>) {
+    sqlx::query_as(
+        "SELECT snapshot_op, snapshot_name, snapshot_operation_id \
+         FROM volume_desired_state WHERE volume_id = ?1",
+    )
+    .bind(volume_id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+async fn operation_id_for_request_key(pool: &StorePool, request_key: &str) -> String {
+    sqlx::query_scalar("SELECT operation_id FROM operations WHERE idempotency_key = ?1")
+        .bind(format!("request:{request_key}"))
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+fn assert_replay_conflict(
+    result: Result<proto::AckResponse, ControlPlaneServiceError>,
+    context: &str,
+) {
+    match result {
+        Err(ControlPlaneServiceError::Conflict(message)) => {
+            assert!(
+                !message.is_empty(),
+                "{context}: the conflict must explain why the replay was refused"
+            );
+        }
+        other => panic!("{context}: expected Conflict, got {other:?}"),
+    }
+}
+
+/// `(operation_type, resource_id, correlation_id, status)` for the operation
+/// journaled under a caller-supplied request key.
+async fn operation_replay_fields(
+    pool: &StorePool,
+    request_key: &str,
+) -> (String, Option<String>, Option<String>, String) {
+    sqlx::query_as(
+        "SELECT operation_type, resource_id, correlation_id, status \
+         FROM operations WHERE idempotency_key = ?1",
+    )
+    .bind(format!("request:{request_key}"))
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+async fn clear_snapshot_marker(
+    pool: &StorePool,
+    rpc: SnapshotFamilyRpc,
+    operation_id: &str,
+    volume_id: &str,
+    snapshot_name: &str,
+) {
+    let completion = OperationRepository::new(pool.clone())
+        .complete_terminal_and_clear_snapshot_intent(
+            &OperationStatusUpdateInput {
+                operation_id: chv_controlplane_types::domain::OperationId::new(operation_id)
+                    .unwrap(),
+                status: chv_controlplane_types::domain::OperationStatus::Succeeded,
+                error_code: None,
+                error_message: None,
+                observed_generation: None,
+                updated_by: Some("test".into()),
+                updated_unix_ms: 2000,
+            },
+            rpc.operation_type(),
+            volume_id,
+            Some(snapshot_name),
+            TerminalStatusGuard::ActiveOnly,
+            None,
+        )
+        .await
+        .expect("terminal completion");
+    assert!(completion.status_applied);
+    assert_eq!(completion.snapshot_intent, SnapshotIntentClear::Cleared);
 }
 
 /// #947 round 3: the accept persists the raw name into both the dispatch
@@ -9457,6 +9592,326 @@ async fn canonical_snapshot_name_accepts_and_clears_its_marker_at_terminal() {
         (None, None),
         "the accepted canonical name must clear its own marker"
     );
+}
+
+/// A caller-supplied `meta.operation_id` is a type-agnostic `request:<id>`
+/// key, so replaying it with a different snapshot name must be refused before
+/// any marker write. Otherwise the same-owner arm would rewrite the marker to
+/// a name the terminal clear (derived from the original `correlation_id`) can
+/// never match, stranding the volume. Covered while the first marker is live
+/// and after it has been cleared at terminal.
+#[tokio::test]
+async fn snapshot_family_replay_with_a_different_snapshot_name_is_refused() {
+    for rpc in [
+        SnapshotFamilyRpc::Snapshot,
+        SnapshotFamilyRpc::Restore,
+        SnapshotFamilyRpc::Delete,
+    ] {
+        // Live marker: the refused replay must not rewrite it.
+        let (service, pool) = snapshot_family_test_service().await;
+        seed_node_with_authority_mode(&pool, "node-leg", Some("legacy")).await;
+        seed_volume_on_node(&pool, "vol-leg-1", "node-leg").await;
+
+        call_snapshot_family(
+            &service,
+            rpc,
+            "node-leg",
+            "vol-leg-1",
+            "snap-a",
+            "req-replay-name",
+        )
+        .await
+        .expect("the first accept succeeds");
+        let operation_id = operation_id_for_request_key(&pool, "req-replay-name").await;
+        let marker = (
+            Some(rpc.snapshot_op().to_string()),
+            Some("snap-a".to_string()),
+            Some(operation_id.clone()),
+        );
+        assert_eq!(
+            snapshot_marker_columns(&pool, "vol-leg-1").await,
+            marker,
+            "{rpc:?}: the first accept owns the marker"
+        );
+
+        assert_replay_conflict(
+            call_snapshot_family(
+                &service,
+                rpc,
+                "node-leg",
+                "vol-leg-1",
+                "snap-b",
+                "req-replay-name",
+            )
+            .await,
+            &format!("{rpc:?}: a different snapshot name on the same key"),
+        );
+        assert_eq!(
+            snapshot_marker_columns(&pool, "vol-leg-1").await,
+            marker,
+            "{rpc:?}: the refused replay must not rewrite the live marker"
+        );
+        assert_eq!(
+            operation_replay_fields(&pool, "req-replay-name").await,
+            (
+                rpc.operation_type().to_string(),
+                Some("vol-leg-1".to_string()),
+                Some("snap-a".to_string()),
+                "Accepted".to_string()
+            ),
+            "{rpc:?}: the refused replay must not redirect the original operation"
+        );
+
+        // Cleared marker: the refused replay must not re-stamp it either.
+        let (service, pool) = snapshot_family_test_service().await;
+        seed_node_with_authority_mode(&pool, "node-leg", Some("legacy")).await;
+        seed_volume_on_node(&pool, "vol-leg-1", "node-leg").await;
+
+        call_snapshot_family(
+            &service,
+            rpc,
+            "node-leg",
+            "vol-leg-1",
+            "snap-a",
+            "req-replay-name",
+        )
+        .await
+        .expect("the first accept succeeds");
+        let operation_id = operation_id_for_request_key(&pool, "req-replay-name").await;
+        clear_snapshot_marker(&pool, rpc, &operation_id, "vol-leg-1", "snap-a").await;
+        assert_eq!(
+            snapshot_marker_columns(&pool, "vol-leg-1").await,
+            (None, None, None),
+            "{rpc:?}: the terminal clear empties the marker"
+        );
+
+        assert_replay_conflict(
+            call_snapshot_family(
+                &service,
+                rpc,
+                "node-leg",
+                "vol-leg-1",
+                "snap-b",
+                "req-replay-name",
+            )
+            .await,
+            &format!("{rpc:?}: a different snapshot name after the marker cleared"),
+        );
+        assert_eq!(
+            snapshot_marker_columns(&pool, "vol-leg-1").await,
+            (None, None, None),
+            "{rpc:?}: the refused replay must not re-stamp a cleared marker"
+        );
+        assert_eq!(
+            operation_replay_fields(&pool, "req-replay-name").await,
+            (
+                rpc.operation_type().to_string(),
+                Some("vol-leg-1".to_string()),
+                Some("snap-a".to_string()),
+                "Succeeded".to_string()
+            ),
+            "{rpc:?}: the terminal outcome and payload stay authoritative"
+        );
+    }
+}
+
+/// The same caller-supplied key replayed through a different snapshot-family
+/// RPC must be refused rather than executing the original operation's row
+/// under a new operation type.
+#[tokio::test]
+async fn snapshot_family_replay_as_a_different_rpc_is_refused() {
+    let all = [
+        SnapshotFamilyRpc::Snapshot,
+        SnapshotFamilyRpc::Restore,
+        SnapshotFamilyRpc::Delete,
+    ];
+    for first in all {
+        for second in all {
+            if first == second {
+                continue;
+            }
+            let (service, pool) = snapshot_family_test_service().await;
+            seed_node_with_authority_mode(&pool, "node-leg", Some("legacy")).await;
+            seed_volume_on_node(&pool, "vol-leg-1", "node-leg").await;
+
+            call_snapshot_family(
+                &service,
+                first,
+                "node-leg",
+                "vol-leg-1",
+                "snap-a",
+                "req-replay-rpc",
+            )
+            .await
+            .expect("the first accept succeeds");
+            let operation_id = operation_id_for_request_key(&pool, "req-replay-rpc").await;
+            let marker = (
+                Some(first.snapshot_op().to_string()),
+                Some("snap-a".to_string()),
+                Some(operation_id),
+            );
+
+            assert_replay_conflict(
+                call_snapshot_family(
+                    &service,
+                    second,
+                    "node-leg",
+                    "vol-leg-1",
+                    "snap-a",
+                    "req-replay-rpc",
+                )
+                .await,
+                &format!("{first:?} replayed as {second:?}"),
+            );
+            assert_eq!(
+                snapshot_marker_columns(&pool, "vol-leg-1").await,
+                marker,
+                "{first:?} replayed as {second:?}: the marker is untouched"
+            );
+            assert_eq!(
+                operation_replay_fields(&pool, "req-replay-rpc").await,
+                (
+                    first.operation_type().to_string(),
+                    Some("vol-leg-1".to_string()),
+                    Some("snap-a".to_string()),
+                    "Accepted".to_string()
+                ),
+                "{first:?} replayed as {second:?}: the original operation is unchanged"
+            );
+        }
+    }
+}
+
+/// The same caller-supplied key replayed for a different volume must be
+/// refused; it must not write a marker onto the second volume or retarget the
+/// original operation.
+#[tokio::test]
+async fn snapshot_family_replay_on_a_different_volume_is_refused() {
+    for rpc in [
+        SnapshotFamilyRpc::Snapshot,
+        SnapshotFamilyRpc::Restore,
+        SnapshotFamilyRpc::Delete,
+    ] {
+        let (service, pool) = snapshot_family_test_service().await;
+        seed_node_with_authority_mode(&pool, "node-leg", Some("legacy")).await;
+        seed_volume_on_node(&pool, "vol-leg-1", "node-leg").await;
+        seed_volume_on_node(&pool, "vol-leg-2", "node-leg").await;
+
+        call_snapshot_family(
+            &service,
+            rpc,
+            "node-leg",
+            "vol-leg-1",
+            "snap-a",
+            "req-replay-vol",
+        )
+        .await
+        .expect("the first accept succeeds");
+        let operation_id = operation_id_for_request_key(&pool, "req-replay-vol").await;
+        let marker = (
+            Some(rpc.snapshot_op().to_string()),
+            Some("snap-a".to_string()),
+            Some(operation_id),
+        );
+
+        assert_replay_conflict(
+            call_snapshot_family(
+                &service,
+                rpc,
+                "node-leg",
+                "vol-leg-2",
+                "snap-a",
+                "req-replay-vol",
+            )
+            .await,
+            &format!("{rpc:?}: a different volume on the same key"),
+        );
+        assert_eq!(
+            snapshot_marker_columns(&pool, "vol-leg-1").await,
+            marker,
+            "{rpc:?}: the original volume keeps its marker"
+        );
+        assert_eq!(
+            snapshot_marker_columns(&pool, "vol-leg-2").await,
+            (None, None, None),
+            "{rpc:?}: the refused replay must not write a marker on the other volume"
+        );
+        assert_eq!(
+            operation_replay_fields(&pool, "req-replay-vol").await,
+            (
+                rpc.operation_type().to_string(),
+                Some("vol-leg-1".to_string()),
+                Some("snap-a".to_string()),
+                "Accepted".to_string()
+            ),
+            "{rpc:?}: the operation keeps its original resource and payload"
+        );
+    }
+}
+
+/// A pre-E04 row has a NULL `correlation_id`. A same-key replay with a
+/// matching type/resource/name must still backfill the dispatch payload and
+/// accept, and the marker stays owned by that operation.
+#[tokio::test]
+async fn snapshot_family_legacy_null_correlation_replay_backfills_and_accepts() {
+    for rpc in [
+        SnapshotFamilyRpc::Snapshot,
+        SnapshotFamilyRpc::Restore,
+        SnapshotFamilyRpc::Delete,
+    ] {
+        let (service, pool) = snapshot_family_test_service().await;
+        seed_node_with_authority_mode(&pool, "node-leg", Some("legacy")).await;
+        seed_volume_on_node(&pool, "vol-leg-1", "node-leg").await;
+
+        call_snapshot_family(
+            &service,
+            rpc,
+            "node-leg",
+            "vol-leg-1",
+            "snap-a",
+            "req-replay-legacy",
+        )
+        .await
+        .expect("the first accept succeeds");
+        let operation_id = operation_id_for_request_key(&pool, "req-replay-legacy").await;
+        sqlx::query("UPDATE operations SET correlation_id = NULL WHERE operation_id = ?1")
+            .bind(&operation_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let ack = call_snapshot_family(
+            &service,
+            rpc,
+            "node-leg",
+            "vol-leg-1",
+            "snap-a",
+            "req-replay-legacy",
+        )
+        .await
+        .expect("a matching legacy NULL-correlation replay must accept");
+        assert_eq!(ack.result.expect("ack result").operation_id, operation_id);
+
+        assert_eq!(
+            operation_replay_fields(&pool, "req-replay-legacy").await,
+            (
+                rpc.operation_type().to_string(),
+                Some("vol-leg-1".to_string()),
+                Some("snap-a".to_string()),
+                "Accepted".to_string()
+            ),
+            "{rpc:?}: the NULL correlation is backfilled with the request name"
+        );
+        assert_eq!(
+            snapshot_marker_columns(&pool, "vol-leg-1").await,
+            (
+                Some(rpc.snapshot_op().to_string()),
+                Some("snap-a".to_string()),
+                Some(operation_id)
+            ),
+            "{rpc:?}: the accepted replay keeps the marker it owns"
+        );
+    }
 }
 
 /// #993: replaying a snapshot accept whose operation already reached a

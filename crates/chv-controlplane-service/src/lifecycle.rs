@@ -1067,6 +1067,70 @@ impl LifecycleServiceImplementation {
         Ok((receipt.operation_id, desired_generation, receipt.created))
     }
 
+    /// Refuse a replay of a caller-supplied operation id when its journaled
+    /// request does not match this snapshot-family accept.
+    ///
+    /// `meta.operation_id` becomes a type-agnostic `request:<id>` idempotency
+    /// key, so without this guard a replay could name an operation journaled
+    /// by another RPC, volume, or snapshot payload. The same-owner marker
+    /// rewrite would then persist a name the terminal clear (derived from the
+    /// original `correlation_id`) can never match, stranding the marker.
+    /// A NULL `correlation_id` is the documented pre-E04 legacy row and stays
+    /// backfillable; status is deliberately not checked so retryable `Failed`
+    /// accepts still re-accept.
+    async fn ensure_snapshot_replay_matches(
+        &self,
+        operation_id: &OperationId,
+        created: bool,
+        expected_operation_type: &str,
+        volume_id: &ResourceId,
+        snapshot_name: &str,
+    ) -> Result<(), ControlPlaneServiceError> {
+        if created {
+            return Ok(());
+        }
+        let (operation_type, resource_id, correlation_id): (
+            String,
+            Option<String>,
+            Option<String>,
+        ) = sqlx::query_as(
+            "SELECT operation_type, resource_id, correlation_id \
+             FROM operations WHERE operation_id = ?",
+        )
+        .bind(operation_id.as_str())
+        .fetch_one(self.operation_repo.pool())
+        .await
+        .map_err(|e| {
+            ControlPlaneServiceError::Internal(format!(
+                "failed to read replayed {expected_operation_type} operation {operation_id}: {e}"
+            ))
+        })?;
+        if operation_type != expected_operation_type
+            || resource_id.as_deref() != Some(volume_id.as_str())
+        {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "operation {} already exists for {}{}, not this {} on volume {}",
+                operation_id,
+                operation_type,
+                resource_id
+                    .as_deref()
+                    .map(|id| format!(" {id}"))
+                    .unwrap_or_default(),
+                expected_operation_type,
+                volume_id
+            )));
+        }
+        if let Some(correlation_id) = correlation_id.as_deref() {
+            if snapshot_name_from_correlation(Some(correlation_id)) != Some(snapshot_name) {
+                return Err(ControlPlaneServiceError::Conflict(format!(
+                    "operation {} already exists with a different snapshot payload",
+                    operation_id
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Backfill a pre-fix dispatch payload onto a replayed operation (#933).
     ///
     /// Before the E04 payload fix the snapshot/clone accepts wrote the name or
@@ -2313,6 +2377,14 @@ impl LifecycleService for LifecycleServiceImplementation {
                 Some(request.snapshot_name.clone()),
             )
             .await?;
+        self.ensure_snapshot_replay_matches(
+            &operation_id,
+            operation_created,
+            "SnapshotVolume",
+            &volume_id,
+            &request.snapshot_name,
+        )
+        .await?;
         self.backfill_dispatch_payload(&operation_id, operation_created, &request.snapshot_name)
             .await?;
 
@@ -2367,6 +2439,14 @@ impl LifecycleService for LifecycleServiceImplementation {
                 Some(request.snapshot_name.clone()),
             )
             .await?;
+        self.ensure_snapshot_replay_matches(
+            &operation_id,
+            operation_created,
+            "RestoreVolume",
+            &volume_id,
+            &request.snapshot_name,
+        )
+        .await?;
         self.backfill_dispatch_payload(&operation_id, operation_created, &request.snapshot_name)
             .await?;
 
@@ -2421,6 +2501,14 @@ impl LifecycleService for LifecycleServiceImplementation {
                 Some(request.snapshot_name.clone()),
             )
             .await?;
+        self.ensure_snapshot_replay_matches(
+            &operation_id,
+            operation_created,
+            "DeleteVolumeSnapshot",
+            &volume_id,
+            &request.snapshot_name,
+        )
+        .await?;
         self.backfill_dispatch_payload(&operation_id, operation_created, &request.snapshot_name)
             .await?;
 
