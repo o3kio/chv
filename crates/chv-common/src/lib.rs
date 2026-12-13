@@ -30,6 +30,26 @@ pub const CONSOLE_AUDIENCE: &str = "chv:console";
 /// `docs/runbooks/agent-auth-and-secret-rotation.md`.
 pub const NODE_AUTH_METADATA_KEY: &str = "x-chv-agent-token";
 
+/// gRPC request metadata marker a control plane sets on a legacy-mode volume
+/// copy dispatch (`SnapshotVolume` / `CloneVolume` / `RestoreVolume`) after it
+/// has observed the node advertise
+/// `NodeInventory.legacy_copy_replay_v1` (#959).
+///
+/// The value `"1"` opts the dispatch into replaying a cached *terminal* ack:
+/// after a copy finished, re-dispatching the same `operation_id` returns the
+/// recorded success or typed refusal without copying again. The value is
+/// intentionally absent for pre-#959 control planes, which keep the old
+/// completed-dispatch behaviour (a repeated dispatch after completion copies
+/// again).
+///
+/// Marker-independent live fencing applies to `SnapshotVolume` and
+/// `CloneVolume`: an agent always refuses to start a second concurrent copy
+/// on the same operation/resource for those RPCs. `RestoreVolume` is fenced
+/// **only** when this marker is present, because a pre-#959 control plane
+/// terminalises a non-`ok` restore ack while the original copy is still live;
+/// without the marker an old CP keeps the exact pre-#959 restore path.
+pub const LEGACY_COPY_REPLAY_METADATA_KEY: &str = "x-chv-legacy-copy-replay";
+
 /// Constant-time byte comparison for bearer credentials.
 ///
 /// Length is not secret (tokens have a fixed configured size), but the

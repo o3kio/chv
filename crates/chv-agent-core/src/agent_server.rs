@@ -288,6 +288,11 @@ pub struct AgentServer {
     /// applies (a failed generation must not block an older one that
     /// still matches the last applied state).
     pub network_policy_fence: Arc<tokio::sync::Mutex<std::collections::HashMap<String, u64>>>,
+    /// #959: bounded, per-process replay/single-flight fence for the legacy
+    /// volume snapshot/clone/restore copies. Per-server (not a process
+    /// global) so tests and independent servers do not share state; the
+    /// Core-managed paths bypass it because they journal.
+    pub legacy_copy_replay: Arc<crate::legacy_copy_replay::LegacyCopyReplay>,
     pub core_authority: Option<cellhv_core_operations::AuthorityHandle>,
     /// Inbound control-plane authentication (#662). Deny-all until
     /// production wiring calls [`AgentServer::with_agent_auth`].
@@ -455,6 +460,7 @@ impl AgentServer {
             network_policy_fence: Arc::new(tokio::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
+            legacy_copy_replay: Arc::new(crate::legacy_copy_replay::LegacyCopyReplay::new()),
             core_authority: None,
             auth: AgentAuth::deny_all(),
             allow_insecure_migration_dispatch: false,
@@ -2397,6 +2403,42 @@ fn typed_refusal_meta(
         human_summary,
         receiver_url: String::new(),
     })
+}
+
+/// True when a control plane opted this legacy-copy dispatch into terminal
+/// replay (#959). See [`chv_common::LEGACY_COPY_REPLAY_METADATA_KEY`].
+///
+/// Marker absent is the pre-#959 control plane: a first dispatch is
+/// byte-identical to before, `SnapshotVolume`/`CloneVolume` still suppress a
+/// concurrent duplicate, and a completed operation is not replayed.
+/// `RestoreVolume` is different — without the marker it bypasses the fence
+/// entirely so an old CP keeps the exact pre-#959 restore path (see the
+/// `restore_volume` handler).
+fn legacy_copy_replay_requested<T>(request: &tonic::Request<T>) -> bool {
+    request
+        .metadata()
+        .get(chv_common::LEGACY_COPY_REPLAY_METADATA_KEY)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value == "1")
+}
+
+/// The `in_progress` ack the fence returns when it refuses to start a second
+/// concurrent copy. This is the existing ack vocabulary (the same status the
+/// Core-managed execution path returns), not a new failure spelling; the CP
+/// already treats it as a retryable observation.
+fn legacy_copy_in_progress_meta(
+    operation_id: &str,
+    observed_generation: String,
+    reason: crate::legacy_copy_replay::BusyReason,
+) -> proto::ResultMeta {
+    proto::ResultMeta {
+        operation_id: operation_id.to_string(),
+        status: chv_common::ACK_STATUS_IN_PROGRESS.to_string(),
+        node_observed_generation: observed_generation,
+        error_code: String::new(),
+        human_summary: reason.summary().to_string(),
+        receiver_url: String::new(),
+    }
 }
 
 /// Maps a control-plane `FabricPlan` (chv.controlplane.node.v1) to the nwd
@@ -4740,6 +4782,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
     ) -> Result<Response<proto::AckResponse>, Status> {
         self.ensure_request_targets_this_node(&req.get_ref().node_id, "snapshot_volume")
             .await?;
+        let replay_mode =
+            crate::legacy_copy_replay::ReplayMode::from_marker(legacy_copy_replay_requested(&req));
         let inner = req.into_inner();
         let meta = inner
             .meta
@@ -4784,6 +4828,28 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 }),
             }));
         }
+        let copy_guard = match self.legacy_copy_replay.admit(
+            &meta.operation_id,
+            crate::legacy_copy_replay::CopyResource::Volume(inner.volume_id.clone()),
+            replay_mode,
+        ) {
+            crate::legacy_copy_replay::Admission::Replay(result) => {
+                return Ok(Response::new(proto::AckResponse {
+                    result: Some(result),
+                }));
+            }
+            crate::legacy_copy_replay::Admission::Busy(reason) => {
+                let observed_generation = self.cache.lock().await.observed_generation.clone();
+                return Ok(Response::new(proto::AckResponse {
+                    result: Some(legacy_copy_in_progress_meta(
+                        &meta.operation_id,
+                        observed_generation,
+                        reason,
+                    )),
+                }));
+            }
+            crate::legacy_copy_replay::Admission::Start(guard) => guard,
+        };
         {
             let cache = self.cache.lock().await;
             ControlPlaneClient::stale_generation_check(meta, &cache, "volume", &inner.volume_id)
@@ -4804,11 +4870,16 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         {
             let observed_generation = self.cache.lock().await.observed_generation.clone();
             return match typed_refusal_meta(&meta.operation_id, observed_generation, &e) {
-                Some(result) => Ok(Response::new(proto::AckResponse {
-                    result: Some(result),
-                })),
+                Some(result) => {
+                    copy_guard.complete(result.clone());
+                    Ok(Response::new(proto::AckResponse {
+                        result: Some(result),
+                    }))
+                }
                 // Transport/internal failures stay gRPC statuses; the CP
-                // retries them instead of recording a terminal refusal.
+                // retries them instead of recording a terminal refusal. The
+                // guard's drop releases the operation/resource so that retry
+                // can start.
                 None => Err(Status::internal(format!("prepare_snapshot failed: {}", e))),
             };
         }
@@ -4819,15 +4890,17 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             self.persist_cache(&cache).await;
             cache.observed_generation.clone()
         };
+        let result = proto::ResultMeta {
+            operation_id: meta.operation_id.clone(),
+            status: "ok".to_string(),
+            node_observed_generation: observed_generation,
+            error_code: "".to_string(),
+            human_summary: "volume snapshot created".to_string(),
+            receiver_url: String::new(),
+        };
+        copy_guard.complete(result.clone());
         Ok(Response::new(proto::AckResponse {
-            result: Some(proto::ResultMeta {
-                operation_id: meta.operation_id.clone(),
-                status: "ok".to_string(),
-                node_observed_generation: observed_generation,
-                error_code: "".to_string(),
-                human_summary: "volume snapshot created".to_string(),
-                receiver_url: String::new(),
-            }),
+            result: Some(result),
         }))
     }
 
@@ -4845,11 +4918,48 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 "restore_volume is unsupported in core-managed mode",
             ));
         }
+        let marker_present = legacy_copy_replay_requested(&req);
         let inner = req.into_inner();
         let meta = inner
             .meta
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing meta"))?;
+        // #959 PR 2 restore asymmetry: a pre-#959 control plane maps every
+        // non-`ok` RestoreVolume ack to terminal `Failed`/`DISPATCH_FAILED`
+        // and clears the in-flight marker, so an `in_progress` ack here would
+        // stop the CP observing a copy that is still running. Until PR 3
+        // teaches the CP to observe legacy restores, fence restore only when
+        // this dispatch carries the replay marker; without it the handler
+        // keeps the exact pre-#959 behaviour (a duplicate starts the copy
+        // again — no `in_progress`, no cached replay). Snapshot/clone fence in
+        // both modes because the existing CP already treats their
+        // `in_progress` as a non-terminal observation.
+        let mut copy_guard = if marker_present {
+            match self.legacy_copy_replay.admit(
+                &meta.operation_id,
+                crate::legacy_copy_replay::CopyResource::Volume(inner.volume_id.clone()),
+                crate::legacy_copy_replay::ReplayMode::LiveAndTerminal,
+            ) {
+                crate::legacy_copy_replay::Admission::Replay(result) => {
+                    return Ok(Response::new(proto::AckResponse {
+                        result: Some(result),
+                    }));
+                }
+                crate::legacy_copy_replay::Admission::Busy(reason) => {
+                    let observed_generation = self.cache.lock().await.observed_generation.clone();
+                    return Ok(Response::new(proto::AckResponse {
+                        result: Some(legacy_copy_in_progress_meta(
+                            &meta.operation_id,
+                            observed_generation,
+                            reason,
+                        )),
+                    }));
+                }
+                crate::legacy_copy_replay::Admission::Start(guard) => Some(guard),
+            }
+        } else {
+            None
+        };
         {
             let cache = self.cache.lock().await;
             ControlPlaneClient::stale_generation_check(meta, &cache, "volume", &inner.volume_id)
@@ -4870,11 +4980,18 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         {
             let observed_generation = self.cache.lock().await.observed_generation.clone();
             return match typed_refusal_meta(&meta.operation_id, observed_generation, &e) {
-                Some(result) => Ok(Response::new(proto::AckResponse {
-                    result: Some(result),
-                })),
+                Some(result) => {
+                    if let Some(guard) = copy_guard.take() {
+                        guard.complete(result.clone());
+                    }
+                    Ok(Response::new(proto::AckResponse {
+                        result: Some(result),
+                    }))
+                }
                 // Transport/internal failures stay gRPC statuses; the CP
-                // retries them instead of recording a terminal refusal.
+                // retries them instead of recording a terminal refusal. The
+                // guard's drop releases the operation/resource so that retry
+                // can start.
                 None => Err(Status::internal(format!("restore_snapshot failed: {}", e))),
             };
         }
@@ -4885,15 +5002,19 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             self.persist_cache(&cache).await;
             cache.observed_generation.clone()
         };
+        let result = proto::ResultMeta {
+            operation_id: meta.operation_id.clone(),
+            status: "ok".to_string(),
+            node_observed_generation: observed_generation,
+            error_code: "".to_string(),
+            human_summary: "volume snapshot restored".to_string(),
+            receiver_url: String::new(),
+        };
+        if let Some(guard) = copy_guard.take() {
+            guard.complete(result.clone());
+        }
         Ok(Response::new(proto::AckResponse {
-            result: Some(proto::ResultMeta {
-                operation_id: meta.operation_id.clone(),
-                status: "ok".to_string(),
-                node_observed_generation: observed_generation,
-                error_code: "".to_string(),
-                human_summary: "volume snapshot restored".to_string(),
-                receiver_url: String::new(),
-            }),
+            result: Some(result),
         }))
     }
 
@@ -4969,6 +5090,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
     ) -> Result<Response<proto::AckResponse>, Status> {
         self.ensure_request_targets_this_node(&req.get_ref().node_id, "clone_volume")
             .await?;
+        let replay_mode =
+            crate::legacy_copy_replay::ReplayMode::from_marker(legacy_copy_replay_requested(&req));
         let inner = req.into_inner();
         let meta = inner
             .meta
@@ -5016,6 +5139,31 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 }),
             }));
         }
+        let copy_guard = match self.legacy_copy_replay.admit(
+            &meta.operation_id,
+            crate::legacy_copy_replay::CopyResource::Clone {
+                source_volume_id: inner.source_volume_id.clone(),
+                target_volume_id: inner.target_volume_id.clone(),
+            },
+            replay_mode,
+        ) {
+            crate::legacy_copy_replay::Admission::Replay(result) => {
+                return Ok(Response::new(proto::AckResponse {
+                    result: Some(result),
+                }));
+            }
+            crate::legacy_copy_replay::Admission::Busy(reason) => {
+                let observed_generation = self.cache.lock().await.observed_generation.clone();
+                return Ok(Response::new(proto::AckResponse {
+                    result: Some(legacy_copy_in_progress_meta(
+                        &meta.operation_id,
+                        observed_generation,
+                        reason,
+                    )),
+                }));
+            }
+            crate::legacy_copy_replay::Admission::Start(guard) => guard,
+        };
         {
             let cache = self.cache.lock().await;
             ControlPlaneClient::stale_generation_check(
@@ -5041,11 +5189,16 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         {
             let observed_generation = self.cache.lock().await.observed_generation.clone();
             return match typed_refusal_meta(&meta.operation_id, observed_generation, &e) {
-                Some(result) => Ok(Response::new(proto::AckResponse {
-                    result: Some(result),
-                })),
+                Some(result) => {
+                    copy_guard.complete(result.clone());
+                    Ok(Response::new(proto::AckResponse {
+                        result: Some(result),
+                    }))
+                }
                 // Transport/internal failures stay gRPC statuses; the CP
-                // retries them instead of recording a terminal refusal.
+                // retries them instead of recording a terminal refusal. The
+                // guard's drop releases the operation/resource so that retry
+                // can start.
                 None => Err(Status::internal(format!("prepare_clone failed: {}", e))),
             };
         }
@@ -5060,15 +5213,17 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             self.persist_cache(&cache).await;
             cache.observed_generation.clone()
         };
+        let result = proto::ResultMeta {
+            operation_id: meta.operation_id.clone(),
+            status: "ok".to_string(),
+            node_observed_generation: observed_generation,
+            error_code: "".to_string(),
+            human_summary: "volume cloned".to_string(),
+            receiver_url: String::new(),
+        };
+        copy_guard.complete(result.clone());
         Ok(Response::new(proto::AckResponse {
-            result: Some(proto::ResultMeta {
-                operation_id: meta.operation_id.clone(),
-                status: "ok".to_string(),
-                node_observed_generation: observed_generation,
-                error_code: "".to_string(),
-                human_summary: "volume cloned".to_string(),
-                receiver_url: String::new(),
-            }),
+            result: Some(result),
         }))
     }
 
@@ -8197,11 +8352,61 @@ mod tests {
         restore_snapshot_refusal: Arc<std::sync::Mutex<Option<(String, String)>>>,
         /// #980: same shape for `delete_snapshot`.
         delete_snapshot_refusal: Arc<std::sync::Mutex<Option<(String, String)>>>,
+        /// #959: invocation counters for the copy RPCs, so replay tests can
+        /// prove a duplicate dispatch never reaches stord.
+        prepare_snapshot_calls: Arc<std::sync::atomic::AtomicUsize>,
+        prepare_clone_calls: Arc<std::sync::atomic::AtomicUsize>,
+        restore_snapshot_calls: Arc<std::sync::atomic::AtomicUsize>,
+        /// #959: test gate held by a copy RPC so a test can observe a genuinely
+        /// live handler and then release it or drop the handler future.
+        copy_gate: Arc<CopyGate>,
+    }
+
+    /// #959: coordinates the mock copy RPCs with the replay tests. Zero
+    /// initial permits: `started` is incremented by a copy RPC and consumed by
+    /// the test; `release` is incremented by the test to let the copy finish.
+    struct CopyGate {
+        block: std::sync::atomic::AtomicBool,
+        started: tokio::sync::Semaphore,
+        release: tokio::sync::Semaphore,
+    }
+
+    impl Default for CopyGate {
+        fn default() -> Self {
+            Self {
+                block: std::sync::atomic::AtomicBool::new(false),
+                started: tokio::sync::Semaphore::new(0),
+                release: tokio::sync::Semaphore::new(0),
+            }
+        }
     }
 
     #[derive(Default)]
     struct MockStord {
         opens: StordOpenLog,
+    }
+
+    impl MockStord {
+        /// #959: optionally hold the copy RPC open so a test can observe a
+        /// live handler and then release it (or abort the handler future).
+        async fn hold_copy_gate(&self) {
+            if self
+                .opens
+                .copy_gate
+                .block
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                self.opens.copy_gate.started.add_permits(1);
+                let permit = self
+                    .opens
+                    .copy_gate
+                    .release
+                    .acquire()
+                    .await
+                    .expect("the copy-release semaphore is never closed");
+                permit.forget();
+            }
+        }
     }
 
     #[tonic::async_trait]
@@ -8469,6 +8674,10 @@ mod tests {
             &self,
             _req: Request<chv_stord_api::chv_stord_api::PrepareSnapshotRequest>,
         ) -> Result<Response<chv_stord_api::chv_stord_api::Result>, Status> {
+            self.opens
+                .prepare_snapshot_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.hold_copy_gate().await;
             if let Some((error_code, human_summary)) =
                 self.opens.prepare_snapshot_refusal.lock().unwrap().take()
             {
@@ -8489,6 +8698,10 @@ mod tests {
             &self,
             req: Request<chv_stord_api::chv_stord_api::PrepareCloneRequest>,
         ) -> Result<Response<chv_stord_api::chv_stord_api::Result>, Status> {
+            self.opens
+                .prepare_clone_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.hold_copy_gate().await;
             if let Some((error_code, human_summary)) =
                 self.opens.prepare_clone_refusal.lock().unwrap().take()
             {
@@ -8524,6 +8737,10 @@ mod tests {
             &self,
             _req: Request<chv_stord_api::chv_stord_api::RestoreSnapshotRequest>,
         ) -> Result<Response<chv_stord_api::chv_stord_api::Result>, Status> {
+            self.opens
+                .restore_snapshot_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.hold_copy_gate().await;
             if let Some((error_code, human_summary)) =
                 self.opens.restore_snapshot_refusal.lock().unwrap().take()
             {
@@ -9547,6 +9764,547 @@ mod tests {
             dir.path().to_path_buf(),
         );
         (server, opens, dir)
+    }
+
+    fn snapshot_calls(opens: &StordOpenLog) -> usize {
+        opens
+            .prepare_snapshot_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn clone_calls(opens: &StordOpenLog) -> usize {
+        opens
+            .prepare_clone_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn restore_calls(opens: &StordOpenLog) -> usize {
+        opens
+            .restore_snapshot_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Build a legacy-copy request, optionally carrying the post-#959 replay
+    /// negotiation marker.
+    fn copy_request<T>(payload: T, replay_marker: bool) -> Request<T> {
+        let mut request = Request::new(payload);
+        if replay_marker {
+            request.metadata_mut().insert(
+                chv_common::LEGACY_COPY_REPLAY_METADATA_KEY,
+                "1".parse().expect("static ASCII"),
+            );
+        }
+        request
+    }
+
+    /// Wait until the mock stord has entered a blocked copy RPC.
+    async fn wait_for_stord_copy_start(opens: &StordOpenLog) {
+        let permit =
+            tokio::time::timeout(Duration::from_secs(5), opens.copy_gate.started.acquire())
+                .await
+                .expect("the copy handler must reach stord")
+                .expect("the copy-start semaphore is never closed");
+        permit.forget();
+    }
+
+    fn snapshot_request() -> proto::SnapshotVolumeRequest {
+        proto::SnapshotVolumeRequest {
+            meta: Some(test_meta("1")),
+            node_id: "node-1".to_string(),
+            volume_id: "vol-replay".to_string(),
+            snapshot_name: "snap-replay".to_string(),
+        }
+    }
+
+    /// #959: a re-dispatch while the legacy snapshot copy is live observes it
+    /// (`in_progress`, no second stord call); a marker-carrying replay after
+    /// completion returns the cached success; the same replay *without* the
+    /// marker keeps the pre-#959 behaviour and copies again.
+    #[tokio::test]
+    async fn legacy_snapshot_replay_is_fenced_while_running_and_after_success() {
+        let (server, opens, _dir) = create_volume_test_server().await;
+        opens
+            .copy_gate
+            .block
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        // Old-style first dispatch: no negotiation marker, copy runs normally.
+        let first = {
+            let server = server.clone();
+            tokio::spawn(async move {
+                proto::lifecycle_service_server::LifecycleService::snapshot_volume(
+                    &server,
+                    copy_request(snapshot_request(), false),
+                )
+                .await
+            })
+        };
+        wait_for_stord_copy_start(&opens).await;
+        assert_eq!(snapshot_calls(&opens), 1);
+
+        let replay = proto::lifecycle_service_server::LifecycleService::snapshot_volume(
+            &server,
+            copy_request(snapshot_request(), true),
+        )
+        .await
+        .expect("a live replay is an ack, not an RPC error")
+        .into_inner()
+        .result
+        .expect("ack result");
+        assert_eq!(
+            replay.status,
+            chv_common::ACK_STATUS_IN_PROGRESS,
+            "a live duplicate must be observed, never copied"
+        );
+        assert_eq!(
+            snapshot_calls(&opens),
+            1,
+            "the replay must not invoke stord again"
+        );
+
+        opens.copy_gate.release.add_permits(1);
+        let first_ack = first
+            .await
+            .expect("the first handler joins")
+            .expect("the first copy succeeds")
+            .into_inner()
+            .result
+            .expect("ack result");
+        assert_eq!(first_ack.status, chv_common::ACK_STATUS_OK);
+
+        // Marker present after completion: the recorded ack is replayed.
+        let cached = proto::lifecycle_service_server::LifecycleService::snapshot_volume(
+            &server,
+            copy_request(snapshot_request(), true),
+        )
+        .await
+        .expect("a completed replay is an ack")
+        .into_inner()
+        .result
+        .expect("ack result");
+        assert_eq!(cached, first_ack);
+        assert_eq!(snapshot_calls(&opens), 1);
+
+        // Marker absent after completion: pre-#959 behaviour, a fresh copy.
+        opens
+            .copy_gate
+            .block
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let old_style = proto::lifecycle_service_server::LifecycleService::snapshot_volume(
+            &server,
+            copy_request(snapshot_request(), false),
+        )
+        .await
+        .expect("the old-style dispatch must still copy")
+        .into_inner()
+        .result
+        .expect("ack result");
+        assert_eq!(old_style.status, chv_common::ACK_STATUS_OK);
+        assert_eq!(
+            snapshot_calls(&opens),
+            2,
+            "without the marker a completed operation keeps the historical \
+             re-copy behaviour"
+        );
+    }
+
+    /// #959: a typed stord refusal is cached, so a marker-carrying replay
+    /// returns the same refusal and never retries the copy.
+    #[tokio::test]
+    async fn legacy_snapshot_replay_of_a_typed_refusal_is_verbatim() {
+        let (server, opens, _dir) = create_volume_test_server().await;
+        *opens.prepare_snapshot_refusal.lock().unwrap() = Some((
+            chv_errors::ErrorCode::SNAPSHOT_IN_USE.to_string(),
+            "source is attached".to_string(),
+        ));
+
+        let first = proto::lifecycle_service_server::LifecycleService::snapshot_volume(
+            &server,
+            copy_request(snapshot_request(), true),
+        )
+        .await
+        .expect("the refusal is an ack")
+        .into_inner()
+        .result
+        .expect("ack result");
+        assert_eq!(first.status, chv_common::ACK_STATUS_FAILED);
+        assert_eq!(first.error_code, chv_errors::ErrorCode::SNAPSHOT_IN_USE);
+
+        let replay = proto::lifecycle_service_server::LifecycleService::snapshot_volume(
+            &server,
+            copy_request(snapshot_request(), true),
+        )
+        .await
+        .expect("the cached refusal is an ack")
+        .into_inner()
+        .result
+        .expect("ack result");
+        assert_eq!(replay, first);
+        assert_eq!(
+            snapshot_calls(&opens),
+            1,
+            "a terminal refusal must replay instead of retrying stord"
+        );
+    }
+
+    /// #959: with the replay marker a live restore is observed as
+    /// `in_progress` and a completed restore replays its cached ack.
+    #[tokio::test]
+    async fn legacy_restore_with_marker_is_fenced_while_running_and_after_success() {
+        let (server, opens, _dir) = create_volume_test_server().await;
+        opens
+            .copy_gate
+            .block
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let request = || proto::RestoreVolumeRequest {
+            meta: Some(test_meta("1")),
+            node_id: "node-1".to_string(),
+            volume_id: "vol-restore-replay".to_string(),
+            snapshot_name: "snap-restore-replay".to_string(),
+        };
+        // The first dispatch must also carry the marker: only a marker-carrying
+        // dispatch engages the restore fence (old CPs keep pre-#959 behaviour).
+        let first = {
+            let server = server.clone();
+            tokio::spawn(async move {
+                proto::lifecycle_service_server::LifecycleService::restore_volume(
+                    &server,
+                    copy_request(request(), true),
+                )
+                .await
+            })
+        };
+        wait_for_stord_copy_start(&opens).await;
+        assert_eq!(restore_calls(&opens), 1);
+
+        let replay = proto::lifecycle_service_server::LifecycleService::restore_volume(
+            &server,
+            copy_request(request(), true),
+        )
+        .await
+        .expect("a live replay is an ack")
+        .into_inner()
+        .result
+        .expect("ack result");
+        assert_eq!(replay.status, chv_common::ACK_STATUS_IN_PROGRESS);
+        assert_eq!(restore_calls(&opens), 1);
+
+        opens.copy_gate.release.add_permits(1);
+        let first_ack = first
+            .await
+            .expect("the first handler joins")
+            .expect("the first restore succeeds")
+            .into_inner()
+            .result
+            .expect("ack result");
+        assert_eq!(first_ack.status, chv_common::ACK_STATUS_OK);
+
+        let cached = proto::lifecycle_service_server::LifecycleService::restore_volume(
+            &server,
+            copy_request(request(), true),
+        )
+        .await
+        .expect("a completed replay is an ack")
+        .into_inner()
+        .result
+        .expect("ack result");
+        assert_eq!(cached, first_ack);
+        assert_eq!(restore_calls(&opens), 1);
+    }
+
+    /// #959 PR 2: without the marker a duplicate restore keeps the exact
+    /// pre-#959 behaviour — it starts the copy again rather than returning
+    /// `in_progress`, because an old CP would terminalise that ack while the
+    /// original copy is still live.
+    #[tokio::test]
+    async fn legacy_restore_without_marker_keeps_pre_959_recopy() {
+        let (server, opens, _dir) = create_volume_test_server().await;
+        let request = || proto::RestoreVolumeRequest {
+            meta: Some(test_meta("1")),
+            node_id: "node-1".to_string(),
+            volume_id: "vol-restore-old-cp".to_string(),
+            snapshot_name: "snap-restore-old-cp".to_string(),
+        };
+
+        let first = proto::lifecycle_service_server::LifecycleService::restore_volume(
+            &server,
+            copy_request(request(), false),
+        )
+        .await
+        .expect("the first old-style restore succeeds")
+        .into_inner()
+        .result
+        .expect("ack result");
+        assert_eq!(first.status, chv_common::ACK_STATUS_OK);
+        assert_eq!(restore_calls(&opens), 1);
+
+        let second = proto::lifecycle_service_server::LifecycleService::restore_volume(
+            &server,
+            copy_request(request(), false),
+        )
+        .await
+        .expect("the duplicate old-style restore succeeds")
+        .into_inner()
+        .result
+        .expect("ack result");
+        assert_eq!(
+            second.status,
+            chv_common::ACK_STATUS_OK,
+            "an old CP must never see a non-ok restore ack"
+        );
+        assert_eq!(
+            restore_calls(&opens),
+            2,
+            "without the marker the duplicate still runs the copy, as before"
+        );
+        assert_eq!(
+            server.legacy_copy_replay.live_len(),
+            0,
+            "the old-style restore must not touch the fence"
+        );
+        assert_eq!(server.legacy_copy_replay.completed_len(), 0);
+    }
+
+    /// #959 PR 2: without the marker a second restore arriving while the first
+    /// copy is still live also starts its own copy. An old CP sees only `ok`
+    /// acks and the fence is never engaged.
+    #[tokio::test]
+    async fn legacy_restore_without_marker_does_not_suppress_a_live_duplicate() {
+        let (server, opens, _dir) = create_volume_test_server().await;
+        opens
+            .copy_gate
+            .block
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let request = || proto::RestoreVolumeRequest {
+            meta: Some(test_meta("1")),
+            node_id: "node-1".to_string(),
+            volume_id: "vol-restore-old-cp-live".to_string(),
+            snapshot_name: "snap-restore-old-cp-live".to_string(),
+        };
+
+        let first = {
+            let server = server.clone();
+            tokio::spawn(async move {
+                proto::lifecycle_service_server::LifecycleService::restore_volume(
+                    &server,
+                    copy_request(request(), false),
+                )
+                .await
+            })
+        };
+        wait_for_stord_copy_start(&opens).await;
+        assert_eq!(restore_calls(&opens), 1);
+
+        // The duplicate arrives while the first stord call is still blocked.
+        let second = {
+            let server = server.clone();
+            tokio::spawn(async move {
+                proto::lifecycle_service_server::LifecycleService::restore_volume(
+                    &server,
+                    copy_request(request(), false),
+                )
+                .await
+            })
+        };
+        wait_for_stord_copy_start(&opens).await;
+        assert_eq!(
+            restore_calls(&opens),
+            2,
+            "without the marker a live duplicate must start its own copy"
+        );
+
+        opens.copy_gate.release.add_permits(2);
+        let first_ack = first
+            .await
+            .expect("the first handler joins")
+            .expect("the first restore succeeds")
+            .into_inner()
+            .result
+            .expect("ack result");
+        let second_ack = second
+            .await
+            .expect("the duplicate handler joins")
+            .expect("the duplicate restore succeeds")
+            .into_inner()
+            .result
+            .expect("ack result");
+        assert_eq!(first_ack.status, chv_common::ACK_STATUS_OK);
+        assert_eq!(second_ack.status, chv_common::ACK_STATUS_OK);
+        assert_ne!(
+            second_ack.status,
+            chv_common::ACK_STATUS_IN_PROGRESS,
+            "an old CP must never see an in_progress restore ack"
+        );
+        assert_eq!(restore_calls(&opens), 2);
+        assert_eq!(
+            server.legacy_copy_replay.live_len(),
+            0,
+            "the old-style live duplicate must not touch the fence"
+        );
+        assert_eq!(server.legacy_copy_replay.completed_len(), 0);
+    }
+    /// `in_progress` and never starts a second copy (reversed pair shown here;
+    /// the registry tests cover `A→B` vs `B→C`/`C→B`).
+    #[tokio::test]
+    async fn legacy_clone_conflict_on_a_shared_endpoint_is_in_progress() {
+        let (server, opens, _dir) = create_volume_test_server().await;
+        opens
+            .copy_gate
+            .block
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let request = |operation_id: &str, source: &str, target: &str| {
+            let mut meta = test_meta("1");
+            meta.operation_id = operation_id.to_string();
+            proto::CloneVolumeRequest {
+                meta: Some(meta),
+                node_id: "node-1".to_string(),
+                source_volume_id: source.to_string(),
+                target_volume_id: target.to_string(),
+            }
+        };
+
+        let first = {
+            let server = server.clone();
+            tokio::spawn(async move {
+                proto::lifecycle_service_server::LifecycleService::clone_volume(
+                    &server,
+                    copy_request(request("op-clone-a", "vol-a", "vol-b"), false),
+                )
+                .await
+            })
+        };
+        wait_for_stord_copy_start(&opens).await;
+        assert_eq!(clone_calls(&opens), 1);
+
+        // Reversed pair, different operation: same resource, no second copy.
+        let conflict = proto::lifecycle_service_server::LifecycleService::clone_volume(
+            &server,
+            copy_request(request("op-clone-b", "vol-b", "vol-a"), true),
+        )
+        .await
+        .expect("a resource conflict is an ack")
+        .into_inner()
+        .result
+        .expect("ack result");
+        assert_eq!(conflict.status, chv_common::ACK_STATUS_IN_PROGRESS);
+        assert_eq!(clone_calls(&opens), 1);
+
+        opens.copy_gate.release.add_permits(1);
+        let first_ack = first
+            .await
+            .expect("the first handler joins")
+            .expect("the first clone succeeds")
+            .into_inner()
+            .result
+            .expect("ack result");
+        assert_eq!(first_ack.status, chv_common::ACK_STATUS_OK);
+
+        // Once the pair is released the other operation may copy.
+        opens
+            .copy_gate
+            .block
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let second = proto::lifecycle_service_server::LifecycleService::clone_volume(
+            &server,
+            copy_request(request("op-clone-b", "vol-b", "vol-a"), true),
+        )
+        .await
+        .expect("the released pair accepts the other operation")
+        .into_inner()
+        .result
+        .expect("ack result");
+        assert_eq!(second.status, chv_common::ACK_STATUS_OK);
+        assert_eq!(clone_calls(&opens), 2);
+    }
+
+    /// #959: cancellation/timeout drops the handler future, which drops the
+    /// guard, releases the operation and resource, and lets a later attempt
+    /// start.
+    #[tokio::test]
+    async fn dropping_a_legacy_copy_handler_releases_the_fence() {
+        let (server, opens, _dir) = create_volume_test_server().await;
+        opens
+            .copy_gate
+            .block
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let handler = {
+            let server = server.clone();
+            tokio::spawn(async move {
+                proto::lifecycle_service_server::LifecycleService::snapshot_volume(
+                    &server,
+                    copy_request(snapshot_request(), false),
+                )
+                .await
+            })
+        };
+        wait_for_stord_copy_start(&opens).await;
+        assert_eq!(server.legacy_copy_replay.live_len(), 1);
+
+        handler.abort();
+        let _ = handler.await;
+        assert_eq!(
+            server.legacy_copy_replay.live_len(),
+            0,
+            "dropping the handler future must release the live entry"
+        );
+
+        opens
+            .copy_gate
+            .block
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let retry = proto::lifecycle_service_server::LifecycleService::snapshot_volume(
+            &server,
+            copy_request(snapshot_request(), false),
+        )
+        .await
+        .expect("the released operation must be startable again")
+        .into_inner()
+        .result
+        .expect("ack result");
+        assert_eq!(retry.status, chv_common::ACK_STATUS_OK);
+        assert_eq!(snapshot_calls(&opens), 2);
+    }
+
+    /// #959: Core-managed handlers journal and never touch the legacy fence.
+    #[tokio::test]
+    async fn core_managed_copies_bypass_the_legacy_replay_fence() {
+        let (server, authority, _dir, join) = shim_server().await;
+        let snapshot = proto::SnapshotVolumeRequest {
+            meta: Some(lifecycle_meta("op-fence-core-snapshot", "3")),
+            node_id: "node-1".to_string(),
+            volume_id: "vol-fence-core".to_string(),
+            snapshot_name: "snap-fence-core".to_string(),
+        };
+        let clone = proto::CloneVolumeRequest {
+            meta: Some(lifecycle_meta("op-fence-core-clone", "4")),
+            node_id: "node-1".to_string(),
+            source_volume_id: "vol-fence-core-src".to_string(),
+            target_volume_id: "vol-fence-core-dst".to_string(),
+        };
+
+        for _ in 0..2 {
+            proto::lifecycle_service_server::LifecycleService::snapshot_volume(
+                &server,
+                Request::new(snapshot.clone()),
+            )
+            .await
+            .expect("core-managed snapshot is accepted");
+            proto::lifecycle_service_server::LifecycleService::clone_volume(
+                &server,
+                Request::new(clone.clone()),
+            )
+            .await
+            .expect("core-managed clone is accepted");
+        }
+
+        assert_eq!(server.legacy_copy_replay.live_len(), 0);
+        assert_eq!(server.legacy_copy_replay.completed_len(), 0);
+
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
     }
 
     /// #978: the legacy snapshot/clone handlers must not ack `ok` when stord

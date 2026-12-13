@@ -366,6 +366,7 @@ mod tests {
             agent_grpc_port: 0,
             nfs_mount: None,
             migration_advertise_addr: String::new(),
+            legacy_copy_replay_v1: false,
         };
         let versions = proto::ServiceVersions {
             node_id: "node-123".to_string(),

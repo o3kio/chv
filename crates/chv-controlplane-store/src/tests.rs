@@ -8661,6 +8661,7 @@ fn node_transport_inventory_input(
         labels: None,
         hypervisor_capabilities: None,
         authority_mode: None,
+        legacy_copy_replay_v1: false,
         agent_transport: transport,
         agent_grpc_address: address.map(str::to_string),
         agent_grpc_port: port,
@@ -8758,6 +8759,39 @@ async fn changing_only_the_port_bumps_generation_by_exactly_one() {
             .unwrap()
             .agent_endpoint_generation,
         2
+    );
+}
+
+#[tokio::test]
+async fn inventory_persists_legacy_copy_replay_capability() {
+    let repo = NodeRepository::new(TestDb::new().await.pool.clone());
+    let node_id = NodeId::new("node-legacy-replay").unwrap();
+    repo.upsert_node(&node_transport_upsert_input(
+        &node_id, None, None, None, None,
+    ))
+    .await
+    .unwrap();
+
+    // No inventory row yet: the capability is off (absent field == false).
+    assert!(
+        !repo.get_legacy_copy_replay_v1(&node_id).await.unwrap(),
+        "a node that never reported must not be trusted to replay"
+    );
+
+    // A post-#959 agent advertises true; the upsert persists it.
+    let mut reported = node_transport_inventory_input(&node_id, 8, None, None, None, None);
+    reported.legacy_copy_replay_v1 = true;
+    repo.upsert_inventory(&reported).await.unwrap();
+    assert!(repo.get_legacy_copy_replay_v1(&node_id).await.unwrap());
+
+    // An old agent (wire field absent -> false) must withdraw the claim so a
+    // downgrade cannot inherit a stale capability.
+    let withdrawn = node_transport_inventory_input(&node_id, 8, None, None, None, None);
+    assert!(!withdrawn.legacy_copy_replay_v1);
+    repo.upsert_inventory(&withdrawn).await.unwrap();
+    assert!(
+        !repo.get_legacy_copy_replay_v1(&node_id).await.unwrap(),
+        "an absent capability report must overwrite a previous true"
     );
 }
 
