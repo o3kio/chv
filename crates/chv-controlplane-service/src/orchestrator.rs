@@ -15335,6 +15335,21 @@ mod tests {
                 if ack.error_code == chv_errors::CORE_OPERATION_PENDING_MARKER {
                     return Err(core_operation_pending_status(&ack.human_summary));
                 }
+                if ack.omit_result {
+                    return Ok(tonic::Response::new(proto::AckResponse { result: None }));
+                }
+                // #1004: a generic terminal ack override (for example the
+                // agent's in-band `Failed`/`INVALID_ARGUMENT` spec refusal).
+                return Ok(tonic::Response::new(proto::AckResponse {
+                    result: Some(proto::ResultMeta {
+                        operation_id: op_id,
+                        status: ack.status,
+                        node_observed_generation: "1".to_string(),
+                        error_code: ack.error_code,
+                        human_summary: ack.human_summary,
+                        receiver_url: String::new(),
+                    }),
+                }));
             }
             Ok(tonic::Response::new(proto::AckResponse {
                 result: Some(proto::ResultMeta {
@@ -16996,6 +17011,148 @@ mod tests {
         assert_eq!(next_retry_at, None);
         assert!(completed_at.is_some());
         assert_eq!(agent.snapshot_calls.lock().unwrap().len(), 1);
+    }
+
+    /// #981: the agent classifies an unmapped stord in-band code as a typed
+    /// `InvalidArgument`, which it acks in-band `Failed/INVALID_ARGUMENT`.
+    /// The CP must take the terminal-ack path (one dispatch, terminal row,
+    /// no retry budget), never the core-managed poll/redispatch path that
+    /// leaves the operation `RetryPending` forever. The poll path is only
+    /// reachable from `handle_dispatch_error`, so a single successful
+    /// dispatch and a completed terminal row prove it was not entered.
+    #[tokio::test]
+    async fn unmapped_stord_code_ack_terminalises_as_invalid_argument() {
+        let pool = create_test_pool().await;
+        seed_snapshot_op(&pool, "node-981-map", "vol-981-map", "op-981-map").await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_ack(
+            "snapshot_volume",
+            chv_common::ACK_STATUS_FAILED,
+            "INVALID_ARGUMENT",
+            "invalid argument: stord prepare_snapshot — unmapped stord code NEW_CODE: backend said no",
+        );
+        spawn_mock_lifecycle_agent(&pattern, "node-981-map", agent.clone());
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("dispatch tick");
+
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, "op-981-map").await;
+        assert_eq!(
+            status, "Failed",
+            "an unmapped stord code must terminalise, never stay RetryPending"
+        );
+        assert_eq!(error_code.as_deref(), Some("INVALID_ARGUMENT"));
+        let message = error_message.as_deref().unwrap_or_default();
+        assert!(
+            message.contains("unmapped stord code") && message.contains("NEW_CODE"),
+            "the journaled reason must carry the raw unmapped code: {error_message:?}"
+        );
+        assert_eq!(retry_count, 0, "a terminal failure does not retry");
+        assert_eq!(next_retry_at, None);
+        assert!(completed_at.is_some());
+        assert_eq!(
+            agent.snapshot_calls.lock().unwrap().len(),
+            1,
+            "a terminal ack must not be dispatched or polled again"
+        );
+    }
+
+    /// #1004: the agent acks a spec-level attach refusal in-band
+    /// (`Failed`/`INVALID_ARGUMENT`). The CP must terminalise that operation
+    /// on the first dispatch (terminal row, topology revert, no retry budget)
+    /// instead of treating it as an `AGENT_REJECTED` transport failure and
+    /// ending `DISPATCH_FAILED` after retries. Mirrors the #981 snapshot test.
+    #[tokio::test]
+    async fn spec_level_attach_refusal_ack_terminalises_as_invalid_argument() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-1004-att").await;
+        seed_vm(&pool, "vm-1004-att", "node-1004-att").await;
+        seed_volume(&pool, "vol-1004-att", "node-1004-att").await;
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id) \
+             VALUES ('vol-1004-att', 1, 'Attached', 'vm-1004-att')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed optimistic volume desired state");
+        seed_accepted_op(
+            &pool,
+            "op-1004-att",
+            "Volume",
+            "vol-1004-att",
+            "AttachVolume",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        sqlx::query(
+            "UPDATE operations SET correlation_id = 'vm=vm-1004-att' \
+             WHERE operation_id = 'op-1004-att'",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed attach correlation");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_ack(
+            "attach_volume",
+            chv_common::ACK_STATUS_FAILED,
+            "INVALID_ARGUMENT",
+            "invalid argument: nfs — class nfs attach requires the nfs export block",
+        );
+        spawn_mock_lifecycle_agent(&pattern, "node-1004-att", agent.clone());
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("dispatch tick");
+
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, "op-1004-att").await;
+        assert_eq!(
+            status, "Failed",
+            "a spec-level attach refusal must terminalise, never stay RetryPending"
+        );
+        assert_eq!(error_code.as_deref(), Some("INVALID_ARGUMENT"));
+        assert!(
+            error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("requires the nfs export block"),
+            "the journaled reason must carry the agent refusal: {error_message:?}"
+        );
+        assert_eq!(retry_count, 0, "a deterministic refusal does not retry");
+        assert_eq!(next_retry_at, None);
+        assert!(completed_at.is_some());
+        assert_eq!(
+            agent.attach_calls.lock().unwrap().len(),
+            1,
+            "a terminal ack must not be dispatched again"
+        );
+        let attached: Option<String> = sqlx::query_scalar(
+            "SELECT attached_vm_id FROM volume_desired_state WHERE volume_id = 'vol-1004-att'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            attached, None,
+            "the optimistic attachment is reverted on the terminal refusal"
+        );
     }
 
     /// #938: `in_progress` is only meaningful for the three core-managed

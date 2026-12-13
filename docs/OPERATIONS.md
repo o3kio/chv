@@ -488,6 +488,34 @@ affected rows recover through the same orphan grace.
 
 ---
 
+## Agent In-Band Stord Failures and Attach Refusals (#981, #1004)
+
+stord reports backend failures as RPC-OK with an in-band `error_code`. The
+agent's snapshot/clone/restore/delete seam classifies that code as follows:
+
+- **Retryable:** only `BACKEND_UNAVAILABLE` and `IO_ERROR`. Both keep the
+  transport class (`ChvError::BackendUnavailable`), so the agent returns a
+  gRPC status and the control plane observes/re-dispatches under the normal
+  bounded retry policy. `IO_ERROR` covers transient LVM/Ceph spawn/read/write
+  failures and must not be terminalised.
+- **Terminal:** every other code is a deterministic caller refusal, acked
+  in-band `Failed` with its own typed code — `SNAPSHOT_UNSUPPORTED_BACKEND`,
+  `SNAPSHOT_IN_USE`, `CLONE_CAPACITY`/`RESOURCE_EXHAUSTED`, `NOT_FOUND`, or
+  `INVALID_ARGUMENT` — so the operation row ends terminal on that dispatch
+  (`retry_count` unchanged). An unrecognised code joins them as
+  `INVALID_ARGUMENT` carrying the raw stord code
+  (`unmapped stord code <CODE>: <summary>`). To make a new stord code
+  retryable, extend the allowlist rather than guessing at runtime.
+
+A spec-level attach refusal follows the same terminal in-band ack path. An
+`nfs` attach with a missing/malformed export block, an empty or relative
+`nfs.mount_path`, or an `nfs` block on a non-`nfs` class is acked
+`Failed`/`INVALID_ARGUMENT` before any lease or stord open; it is not a
+retryable transport failure. Stord connect/open/attach failures and lease
+authority failures keep their existing gRPC statuses and retry behaviour.
+
+---
+
 ## Troubleshooting Quick Reference
 
 ### Agent Fails to Enroll
@@ -1232,6 +1260,11 @@ identity disagreement (including the journal generation) is reported instead of
 a state, so a stale row cannot terminalise a newer operation. There is no
 control-plane timeout: an unreachable or removed node cannot terminalise an
 operation, and the row stays visible for operator repair.
+
+A spec-level attach refusal is not a lost-ack candidate: the agent returns it
+as an in-band terminal `Failed`/`INVALID_ARGUMENT` ack on the dispatch, so the
+ordinary terminal-ack path writes the row immediately (see
+[Agent In-Band Stord Failures and Attach Refusals](#agent-in-band-stord-failures-and-attach-refusals-981-1004)).
 
 ---
 

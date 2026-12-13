@@ -56,6 +56,30 @@ fn check_stord_result(
 /// `Unsupported`/`Conflict` mapping depends on the typed variant, so
 /// preserving the contract code here keeps an unsupported backend a
 /// fail-closed refusal (never a silent success).
+///
+/// # Retryable allowlist (#981, the #969 `RETRYABLE_CREATE_FAILURE_CODES`
+/// shape)
+///
+/// stord reports failures RPC-OK with an in-band `error_code`. The retryable
+/// set is exactly `BACKEND_UNAVAILABLE` and `IO_ERROR`: both map to
+/// [`ChvError::BackendUnavailable`], which [`crate::agent_server`]'s
+/// `typed_refusal_meta` deliberately leaves as a gRPC status so the control
+/// plane treats the execution state as unknown and observes/retries it.
+/// `IO_ERROR` is emitted by the LVM/Ceph snapshot, clone, and delete paths
+/// (spawn/read/write failures, including transient `EAGAIN`/`ENOMEM`), so
+/// treating it as a caller error would terminalise a healthy retry.
+///
+/// Every other unrecognised code fails closed toward a terminal outcome: it
+/// maps to [`ChvError::InvalidArgument`], which the handler acks in-band
+/// `Failed/INVALID_ARGUMENT`. Those codes are deterministic caller errors
+/// (bad artifact name, unsupported backend, in-use source, capacity bound)
+/// where a verbatim retry can never succeed. Before #981 the `_` arm also
+/// returned `BackendUnavailable`, so a deterministic stord refusal with a
+/// code this agent did not know became a gRPC `internal`, and the CP
+/// re-dispatched the snapshot/clone without consuming its retry budget —
+/// `RetryPending` forever. A new code is therefore treated as deterministic
+/// until this allowlist (and the mapping above) is deliberately extended; a
+/// genuinely transient new code must be added here, not guessed at runtime.
 fn map_prepare_result(
     result: &chv_stord_api::chv_stord_api::Result,
     operation: &str,
@@ -103,7 +127,23 @@ fn map_prepare_result(
             field: format!("stord {operation}"),
             reason,
         }),
-        _ => Err(ChvError::BackendUnavailable { backend, reason }),
+        // The retryable in-band classes (#981; see the allowlist policy in
+        // this function's doc comment). `IO_ERROR` is the LVM/Ceph
+        // spawn/read/write failure class, which may be transient.
+        // Transport failures are shaped as this variant elsewhere, so the
+        // retry class is unchanged.
+        ErrorCode::BACKEND_UNAVAILABLE | ErrorCode::IO => {
+            Err(ChvError::BackendUnavailable { backend, reason })
+        }
+        // Fail closed toward terminal: an unmapped code is deterministic
+        // until this allowlist is deliberately extended. `typed_refusal_meta`
+        // turns this variant into an in-band `Failed` ack, and the raw code
+        // rides the reason so the operator sees what stord actually
+        // reported.
+        unmapped => Err(ChvError::InvalidArgument {
+            field: format!("stord {operation}"),
+            reason: format!("unmapped stord code {unmapped}: {}", result.human_summary),
+        }),
     }
 }
 
@@ -2099,41 +2139,66 @@ mod tests {
                 "status {ok:?} must be a success"
             );
         }
-        assert!(matches!(
-            map_prepare_result(
-                &result("error", ErrorCode::SNAPSHOT_UNSUPPORTED_BACKEND),
-                "prepare_snapshot",
-                "vol-a"
+        // #981: every code stord can emit today maps explicitly. Keep this
+        // table exhaustive so a new stord code cannot silently inherit the
+        // fail-closed `unmapped` arm without a deliberate decision here.
+        // `RESOURCE_EXHAUSTED` (#939) keeps the capacity class; a copy-time
+        // ENOSPC must never flatten into a backend outage.
+        // `BACKEND_UNAVAILABLE` and `IO_ERROR` are the two retryable
+        // allowlist entries, so they must stay a transport-class
+        // `BackendUnavailable` (no in-band `Failed` ack). Every other code
+        // here must remain a terminal `InvalidArgument` unless explicitly
+        // reclassified.
+        for (code, expected) in [
+            (
+                ErrorCode::SNAPSHOT_UNSUPPORTED_BACKEND,
+                "SnapshotUnsupportedBackend",
             ),
-            Err(ChvError::SnapshotUnsupportedBackend { .. })
-        ));
-        assert!(matches!(
-            map_prepare_result(
-                &result("error", ErrorCode::SNAPSHOT_IN_USE),
-                "prepare_snapshot",
-                "vol-a"
-            ),
-            Err(ChvError::SnapshotInUse { .. })
-        ));
-        assert!(matches!(
-            map_prepare_result(
-                &result("error", ErrorCode::CLONE_CAPACITY),
-                "prepare_clone",
-                "vol-a"
-            ),
-            Err(ChvError::CloneCapacity { .. })
-        ));
-        // #939: a copy-time capacity failure carries its own class across the
-        // stord/agent boundary; it must not be flattened into a backend
-        // outage.
-        assert!(matches!(
-            map_prepare_result(
-                &result("error", ErrorCode::RESOURCE_EXHAUSTED),
-                "prepare_snapshot",
-                "vol-a"
-            ),
-            Err(ChvError::ResourceExhausted { .. })
-        ));
+            (ErrorCode::SNAPSHOT_IN_USE, "SnapshotInUse"),
+            (ErrorCode::CLONE_CAPACITY, "CloneCapacity"),
+            (ErrorCode::RESOURCE_EXHAUSTED, "ResourceExhausted"),
+            (ErrorCode::INVALID_ARGUMENT, "InvalidArgument"),
+            (ErrorCode::NOT_FOUND, "NotFound"),
+            (ErrorCode::BACKEND_UNAVAILABLE, "BackendUnavailable"),
+            (ErrorCode::IO, "BackendUnavailable"),
+        ] {
+            let mapped = map_prepare_result(&result("error", code), "prepare_snapshot", "vol-a")
+                .expect_err("a non-OK stord result is never a success");
+            let variant = match &mapped {
+                ChvError::SnapshotUnsupportedBackend { .. } => "SnapshotUnsupportedBackend",
+                ChvError::SnapshotInUse { .. } => "SnapshotInUse",
+                ChvError::CloneCapacity { .. } => "CloneCapacity",
+                ChvError::ResourceExhausted { .. } => "ResourceExhausted",
+                ChvError::InvalidArgument { .. } => "InvalidArgument",
+                ChvError::NotFound { .. } => "NotFound",
+                ChvError::BackendUnavailable { .. } => "BackendUnavailable",
+                other => panic!("stord code {code} mapped to an unexpected variant: {other:?}"),
+            };
+            assert_eq!(
+                variant, expected,
+                "stord code {code} must map to {expected}: {mapped:?}"
+            );
+        }
+        // #981: `IO_ERROR` is the second retryable allowlist entry (the
+        // LVM/Ceph spawn/read/write class). Pin the public error code the
+        // transport path observes: `BACKEND_UNAVAILABLE`, with the raw stord
+        // code still in the reason, so `typed_refusal_meta` leaves it as a
+        // gRPC status instead of an in-band FAILED ack.
+        let io = map_prepare_result(&result("error", ErrorCode::IO), "prepare_snapshot", "vol-a")
+            .expect_err("a non-OK stord result is never a success");
+        assert!(
+            matches!(io, ChvError::BackendUnavailable { .. }),
+            "IO_ERROR must keep the transport/retry class: {io:?}"
+        );
+        assert_eq!(
+            io.error_code(),
+            ErrorCode::BACKEND_UNAVAILABLE,
+            "IO_ERROR must not terminalise as INVALID_ARGUMENT"
+        );
+        assert!(
+            io.to_string().contains(ErrorCode::IO),
+            "the raw stord code must ride the reason: {io}"
+        );
         // #980 review: stord's in-band `NOT_FOUND` carries its own Display
         // text, which names the real missing resource. Relaying it must not
         // degrade to "not found: volume <id>" for a missing session or a
@@ -2163,18 +2228,34 @@ mod tests {
                 other => panic!("expected NotFound, got {other:?}"),
             }
         }
-        assert!(matches!(
-            map_prepare_result(
-                &result("error", ErrorCode::INVALID_ARGUMENT),
-                "prepare_clone",
-                "vol-a"
-            ),
-            Err(ChvError::InvalidArgument { .. })
-        ));
-        assert!(matches!(
-            map_prepare_result(&result("error", "SOMETHING_NEW"), "prepare_clone", "vol-a"),
-            Err(ChvError::BackendUnavailable { .. })
-        ));
+        // #981: an unmapped code fails closed toward a terminal in-band
+        // `Failed` instead of the transport-retry path. The raw code and the
+        // stord summary must survive in the reason so an operator can see
+        // what the backend actually reported.
+        match map_prepare_result(&result("error", "NEW_CODE"), "prepare_clone", "vol-a") {
+            Err(ChvError::InvalidArgument { field, reason }) => {
+                assert_eq!(field, "stord prepare_clone");
+                assert!(
+                    reason.contains("NEW_CODE"),
+                    "the raw stord code must ride the reason: {reason:?}"
+                );
+                assert!(
+                    reason.contains("backend said no"),
+                    "the stord summary must ride the reason: {reason:?}"
+                );
+            }
+            other => {
+                panic!("an unmapped stord code must be a deterministic InvalidArgument: {other:?}")
+            }
+        }
+        // The same code through the public error class: the CP journals this
+        // code, so it must be INVALID_ARGUMENT (not BACKEND_UNAVAILABLE).
+        assert_eq!(
+            map_prepare_result(&result("error", "NEW_CODE"), "prepare_clone", "vol-a")
+                .expect_err("unmapped code is a failure")
+                .error_code(),
+            ErrorCode::INVALID_ARGUMENT
+        );
     }
 
     /// #980 review: `stord_not_found_error` only trusts the summary shape

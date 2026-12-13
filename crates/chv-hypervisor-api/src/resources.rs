@@ -122,6 +122,22 @@ pub fn normalize_declared_image_type(value: &str) -> Result<&'static str, String
     }
 }
 
+/// Validate the shared `nfs.mount_path` invariant: a non-empty absolute
+/// path. A relative path would silently resolve against stord's local
+/// runtime directory instead of the shared export (ADR-031 §2), so both the
+/// locator and the locator-option producers refuse it at this one seam.
+fn validate_nfs_mount_path(mount_path: &str) -> Result<(), String> {
+    if mount_path.trim().is_empty() {
+        return Err("nfs.mount_path must not be empty".to_string());
+    }
+    if !Path::new(mount_path).is_absolute() {
+        return Err(format!(
+            "nfs.mount_path must be an absolute path, got '{mount_path}'"
+        ));
+    }
+    Ok(())
+}
+
 /// The one producer of the class-`nfs` locator option map (ADR-031,
 /// E07.2a).
 ///
@@ -133,8 +149,8 @@ pub fn normalize_declared_image_type(value: &str) -> Result<&'static str, String
 /// rule. `chv-agent-core::spec::NfsVolumeSpec::locator_options` delegates
 /// here and its historical output is byte-identical.
 ///
-/// Validation mirrors the `nfs` contract: a non-empty mount path and
-/// fsid, and an image type of `raw` or `qcow2`. `migratable` is
+/// Validation mirrors the `nfs` contract: a non-empty absolute mount path,
+/// a non-empty fsid, and an image type of `raw` or `qcow2`. `migratable` is
 /// serialized as the exact `true`/`false` token the backend parses.
 pub fn nfs_locator_options(
     mount_path: &str,
@@ -142,9 +158,7 @@ pub fn nfs_locator_options(
     image_type: &str,
     migratable: bool,
 ) -> Result<HashMap<String, String>, String> {
-    if mount_path.trim().is_empty() {
-        return Err("nfs.mount_path must not be empty".to_string());
-    }
+    validate_nfs_mount_path(mount_path)?;
     if fsid.trim().is_empty() {
         return Err("nfs.fsid must not be empty".to_string());
     }
@@ -171,6 +185,7 @@ pub fn nfs_locator_options(
 /// it. `chv-agent-core::spec::NfsVolumeSpec::volume_locator` delegates
 /// here.
 pub fn nfs_volume_locator(mount_path: &str, volume_id: &str) -> Result<PathBuf, String> {
+    validate_nfs_mount_path(mount_path)?;
     if !chv_common::is_safe_id(volume_id) {
         return Err(format!(
             "class nfs: volume_id '{volume_id}' is not a safe id \
@@ -788,6 +803,10 @@ mod tests {
         );
 
         assert!(nfs_locator_options("", "fsid", "raw", false).is_err());
+        assert!(
+            nfs_locator_options("mnt/chv-shared", "fsid", "raw", false).is_err(),
+            "a relative mount path must be refused, not resolved locally"
+        );
         assert!(nfs_locator_options("/mnt/chv-shared", " ", "raw", false).is_err());
         assert!(nfs_locator_options("/mnt/chv-shared", "fsid", "vmdk", false).is_err());
     }
@@ -804,6 +823,14 @@ mod tests {
             assert!(
                 nfs_volume_locator("/mnt/chv-shared", unsafe_id).is_err(),
                 "{unsafe_id:?} must be refused"
+            );
+        }
+        for relative_or_empty in ["", "mnt/chv-shared", "chv-shared/"] {
+            let error = nfs_volume_locator(relative_or_empty, "vol-1")
+                .expect_err("a non-absolute mount path must be refused");
+            assert!(
+                error.contains("nfs.mount_path"),
+                "the refusal must name the field: {error}"
             );
         }
     }
