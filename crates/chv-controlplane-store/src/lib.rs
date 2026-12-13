@@ -14,6 +14,7 @@ pub use credential_crypto::{
 mod db;
 mod desired_state;
 mod events;
+mod generation;
 mod hypervisor_settings;
 mod images;
 mod migration_endpoints;
@@ -82,6 +83,7 @@ pub use desired_state::{
     VolumeResizePatchInput, VolumeSnapshotPatchInput, VolumeSummaryRow,
 };
 pub use events::{EventAppendInput, EventRepository};
+pub use generation::{allocate_generation, DESIRED_GENERATION_AUTO};
 pub use hypervisor_settings::{HypervisorSettingsRepository, HypervisorSettingsRow};
 pub use images::{ImageRepository, ImageRow};
 pub use migration_endpoints::{
@@ -121,9 +123,9 @@ pub use observed_state::{
 };
 pub use operations::{
     snapshot_op_for_operation_type, volume_topology_revert_target, AdoptedAcceptance,
-    CloneRefusalCompletion, CloneRetentionReason, CloneTargetDiscard, OperationCreateInput,
-    OperationRepository, OperationStatusUpdateInput, SnapshotIntentClear, TerminalCompletion,
-    TerminalStatusGuard, VolumeTopologyRevert,
+    AutoOperationCreateInput, AutoOperationKey, CloneRefusalCompletion, CloneRetentionReason,
+    CloneTargetDiscard, OperationCreateInput, OperationRepository, OperationStatusUpdateInput,
+    SnapshotIntentClear, TerminalCompletion, TerminalStatusGuard, VolumeTopologyRevert,
 };
 pub use placement::{
     PlacementCandidate, PlacementDecision, PlacementError, PlacementPolicy, PlacementRefusal,

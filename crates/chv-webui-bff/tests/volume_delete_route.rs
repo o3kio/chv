@@ -556,7 +556,11 @@ async fn delete_on_a_removed_node_journals_a_succeeded_control_plane_operation()
     .fetch_one(&state.pool)
     .await
     .expect("volume desired state");
-    assert_eq!(desired.0, 2);
+    assert!(
+        desired.0 > 1,
+        "the tombstone must reserve above the create's generation 1, got {}",
+        desired.0
+    );
     assert_eq!(desired.1.as_deref(), Some("Deleting"));
 }
 
@@ -607,9 +611,10 @@ async fn happy_path_journals_the_design_row_shapes() {
     );
 
     // The tombstone (DP1): desired_status 'Deleting', generation
-    // bumped 1 → 2, updated_by the deleter. The volumes row is NOT
-    // deleted — claim-time class resolution and clone replay depend
-    // on living rows.
+    // reserved above the create's 1 (the durable sequence, #972),
+    // updated_by the deleter. The volumes row is NOT deleted —
+    // claim-time class resolution and clone replay depend on living
+    // rows.
     let vds: (i64, Option<String>, Option<String>) = sqlx::query_as(
         "SELECT desired_generation, desired_status, updated_by FROM volume_desired_state WHERE volume_id = ?",
     )
@@ -617,7 +622,11 @@ async fn happy_path_journals_the_design_row_shapes() {
     .fetch_one(&state.pool)
     .await
     .expect("volume desired state row");
-    assert_eq!(vds.0, 2, "the tombstone bumps the generation exactly once");
+    assert!(
+        vds.0 > 1,
+        "the tombstone reserves above the create's generation 1, got {}",
+        vds.0
+    );
     assert_eq!(
         vds.1.as_deref(),
         Some("Deleting"),
@@ -656,7 +665,11 @@ async fn happy_path_journals_the_design_row_shapes() {
     assert_eq!(op.2, "DeleteVolume");
     assert_eq!(op.3, "Accepted");
     assert_eq!(op.4, "u-operator");
-    assert_eq!(op.5, Some(2), "the operation carries the bumped generation");
+    assert_eq!(
+        op.5,
+        Some(vds.0),
+        "the operation and tombstone carry the same reserved generation"
+    );
 
     // The read surfaces render the tombstone with zero extra work (the
     // COALESCE already prefers vds.desired_status).
@@ -1203,7 +1216,11 @@ async fn allows_delete_of_a_volume_attached_to_a_deleting_vm() {
     .await
     .unwrap();
     assert_eq!(vds.1.as_deref(), Some("Deleting"));
-    assert_eq!(vds.0, 2);
+    assert!(
+        vds.0 > 1,
+        "the tombstone must reserve above the seeded generation 1, got {}",
+        vds.0
+    );
 }
 
 #[tokio::test]
@@ -1481,9 +1498,9 @@ async fn idempotent_retry_replays_the_recorded_outcome() {
     // generation or journaling a second operation. The replay check runs
     // BEFORE the guards, so the delete's own now-in-flight operation
     // cannot 409 the retry. Both calls pin generation 1 explicitly: the
-    // tombstone advances the stored generation to 2, so re-reading it (as
-    // `delete_as` does) would send a DIFFERENT payload and must conflict
-    // (see `idempotent_retry_with_a_changed_generation_conflicts`).
+    // tombstone advances the stored generation above 1, so re-reading it
+    // (as `delete_as` does) would send a DIFFERENT payload and must
+    // conflict (see `idempotent_retry_with_a_changed_generation_conflicts`).
     let state = build_state().await;
     seed_node(&state, "n-1").await;
     seed_data_volume(&state, "vol-retry", Some("u-operator"), None).await;
@@ -1491,6 +1508,12 @@ async fn idempotent_retry_replays_the_recorded_outcome() {
     let (status, first) = delete_with_generation(&state, "u-operator", "vol-retry", 1).await;
     assert_eq!(status, StatusCode::OK, "body: {first}");
     let first_task = first["task_id"].as_str().unwrap().to_string();
+    let generation_after_first: i64 = sqlx::query_scalar(
+        "SELECT desired_generation FROM volume_desired_state WHERE volume_id = 'vol-retry'",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
 
     let (status, second) = delete_with_generation(&state, "u-operator", "vol-retry", 1).await;
     assert_eq!(
@@ -1524,14 +1547,17 @@ async fn idempotent_retry_replays_the_recorded_outcome() {
     .fetch_one(&state.pool)
     .await
     .unwrap();
-    assert_eq!(generation, 2, "the retry must not re-bump the generation");
+    assert_eq!(
+        generation, generation_after_first,
+        "the retry must not re-bump the generation"
+    );
 }
 
 #[tokio::test]
 async fn idempotent_retry_with_a_changed_generation_conflicts() {
     // Contract §6.1: a replay is only valid for the recorded payload. The
     // generation is part of the delete payload, so a retry that presents a
-    // different precondition (here: the post-tombstone generation 2) is a
+    // different precondition (here: a different expected generation) is a
     // conflicting request, not a replay. It must 409 without a second
     // operation, a second tombstone, or another generation bump.
     let state = build_state().await;
@@ -1540,6 +1566,12 @@ async fn idempotent_retry_with_a_changed_generation_conflicts() {
 
     let (status, first) = delete_with_generation(&state, "u-operator", "vol-changed", 1).await;
     assert_eq!(status, StatusCode::OK, "body: {first}");
+    let generation_after_first: i64 = sqlx::query_scalar(
+        "SELECT desired_generation FROM volume_desired_state WHERE volume_id = 'vol-changed'",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
 
     let (status, second) = delete_with_generation(&state, "u-operator", "vol-changed", 2).await;
     assert_eq!(
@@ -1570,7 +1602,7 @@ async fn idempotent_retry_with_a_changed_generation_conflicts() {
     .await
     .unwrap();
     assert_eq!(
-        generation, 2,
+        generation, generation_after_first,
         "the conflicting retry must not re-bump the generation"
     );
     let recorded: i64 = sqlx::query_scalar(
@@ -1582,6 +1614,135 @@ async fn idempotent_retry_with_a_changed_generation_conflicts() {
     assert_eq!(
         recorded, 1,
         "the journal keeps the original request's precondition"
+    );
+}
+
+/// #972: the control plane reserves an attach generation in the operation
+/// INSERT transaction, then persists desired state in a *later* transaction.
+/// A volume delete accepted in that gap reserves a strictly higher number
+/// and wins; the attach's deferred persist is refused rather than rewinding
+/// the tombstone. This pins the chosen reservation/persist split semantics
+/// (#801 arrival order): the later acceptance takes the higher generation,
+/// and the earlier intent is the one that loses.
+#[tokio::test]
+async fn a_delete_accepted_between_attach_reservation_and_persist_wins() {
+    use chv_controlplane_store::{
+        AutoOperationCreateInput, AutoOperationKey, StoreError, VolumeAttachmentPatchInput,
+    };
+    use chv_controlplane_types::domain::{
+        Generation, OperationId, OperationStatus, ResourceId, ResourceKind,
+    };
+
+    let state = build_state().await;
+    seed_node(&state, "n-1").await;
+    seed_data_volume(&state, "vol-split", Some("u-operator"), None).await;
+
+    // (1) The CP accept path reserves the attach generation inside its
+    // operation INSERT transaction. A `Pending` row does not trip the
+    // delete's DP7 in-flight guard, which only blocks accepted/running
+    // operations.
+    let (_receipt, attach_generation) = state
+        .operation_repo
+        .create_or_get_auto_generation(
+            &AutoOperationCreateInput {
+                operation_id: OperationId::new("op-split-attach").unwrap(),
+                resource_kind: ResourceKind::Volume,
+                resource_id: Some(ResourceId::new("vol-split").unwrap()),
+                operation_type: "AttachVolume".into(),
+                status: OperationStatus::Pending,
+                requested_by: Some("u-operator".into()),
+                updated_by: None,
+                observed_generation: None,
+                correlation_id: None,
+                requested_unix_ms: 1000,
+            },
+            AutoOperationKey::PerGeneration(Box::new(|generation: Generation| {
+                format!("attach-volume-vol-split-{generation}")
+            })),
+        )
+        .await
+        .expect("attach reservation");
+
+    // (2) A delete accepted in the reservation/persist gap.
+    let (status, body) = delete_as(&state, "u-operator", "vol-split").await;
+    assert_eq!(status, StatusCode::OK, "delete body: {body}");
+
+    let (tombstone_generation, tombstone_status): (i64, Option<String>) = sqlx::query_as(
+        "SELECT desired_generation, desired_status FROM volume_desired_state WHERE volume_id = 'vol-split'",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(tombstone_status.as_deref(), Some("Deleting"));
+    let attach_generation = i64::try_from(attach_generation.get()).unwrap();
+    assert!(
+        tombstone_generation > attach_generation,
+        "the later delete must reserve above the already-reserved attach generation \
+         ({tombstone_generation} <= {attach_generation})"
+    );
+
+    // (3) The attach's deferred persist arrives with its lower generation.
+    // The later acceptance wins: the tombstone is not rewound and the
+    // attach patch is refused.
+    let refused = state
+        .desired_state_repo
+        .set_volume_attachment(
+            &VolumeAttachmentPatchInput {
+                volume_id: ResourceId::new("vol-split").unwrap(),
+                desired_generation: Generation::new(u64::try_from(attach_generation).unwrap()),
+                desired_status: None,
+                requested_by: Some("u-operator".into()),
+                updated_by: None,
+                attached_vm_id: None,
+                requested_unix_ms: 2000,
+            },
+            None,
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(StoreError::Conflict { .. })),
+        "the earlier intent's persist must be refused, not rewind the tombstone: {refused:?}"
+    );
+
+    let (after_generation, after_status): (i64, Option<String>) = sqlx::query_as(
+        "SELECT desired_generation, desired_status FROM volume_desired_state WHERE volume_id = 'vol-split'",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        after_generation, tombstone_generation,
+        "the refused persist must not rewind the later acceptance"
+    );
+    assert_eq!(after_status.as_deref(), Some("Deleting"));
+
+    // (4) A CP acceptance after the delete reserves strictly above the
+    // tombstone: the sequence is the single ordering authority in both
+    // directions, so nothing is fenced stale.
+    let (_receipt, later) = state
+        .operation_repo
+        .create_or_get_auto_generation(
+            &AutoOperationCreateInput {
+                operation_id: OperationId::new("op-split-later").unwrap(),
+                resource_kind: ResourceKind::Volume,
+                resource_id: Some(ResourceId::new("vol-split").unwrap()),
+                operation_type: "DetachVolume".into(),
+                status: OperationStatus::Pending,
+                requested_by: Some("u-operator".into()),
+                updated_by: None,
+                observed_generation: None,
+                correlation_id: None,
+                requested_unix_ms: 3000,
+            },
+            AutoOperationKey::PerGeneration(Box::new(|generation: Generation| {
+                format!("detach-volume-vol-split-{generation}")
+            })),
+        )
+        .await
+        .expect("later CP reservation");
+    assert!(
+        i64::try_from(later.get()).unwrap() > after_generation,
+        "a later control-plane acceptance must reserve above the earlier delete"
     );
 }
 
@@ -1707,7 +1868,11 @@ async fn allows_delete_under_an_expired_held_lease() {
     .await
     .unwrap();
     assert_eq!(vds.1.as_deref(), Some("Deleting"));
-    assert_eq!(vds.0, 2);
+    assert!(
+        vds.0 > 1,
+        "the tombstone must reserve above the seeded generation 1, got {}",
+        vds.0
+    );
 }
 
 #[tokio::test]

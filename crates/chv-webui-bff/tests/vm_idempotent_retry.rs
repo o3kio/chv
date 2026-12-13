@@ -150,7 +150,35 @@ async fn build_state() -> AppState {
     chv_controlplane_store::run_migrations(&pool, None)
         .await
         .expect("run migrations");
+    build_state_with_pool(pool).await
+}
 
+/// A temp-file, WAL-backed state whose pool holds several real connections.
+/// Concurrency tests need this: an in-memory sqlite pool is effectively a
+/// single connection, so two requests can never contend for the write lock.
+async fn build_file_state() -> (tempfile::TempDir, AppState) {
+    use std::str::FromStr as _;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let url = format!("sqlite://{}", dir.path().join("bff.db").display());
+    let opts = sqlx::sqlite::SqliteConnectOptions::from_str(&url)
+        .expect("sqlite url")
+        .create_if_missing(true)
+        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+        .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
+        .busy_timeout(std::time::Duration::from_secs(5));
+    let pool = SqlitePoolOptions::new()
+        .max_connections(8)
+        .acquire_timeout(std::time::Duration::from_secs(5))
+        .connect_with(opts)
+        .await
+        .expect("connect file-backed sqlite");
+    chv_controlplane_store::run_migrations(&pool, None)
+        .await
+        .expect("run migrations");
+    (dir, build_state_with_pool(pool).await)
+}
+
+async fn build_state_with_pool(pool: chv_controlplane_store::StorePool) -> AppState {
     AppState {
         network_vlan_enabled: false,
         pool: pool.clone(),
@@ -1016,5 +1044,249 @@ async fn repeated_terminal_failures_with_one_operation_id_do_not_collide() {
         operation_rows(&state, &format!("delete-vm-{vm_id}")).await,
         1,
         "only the live operation may hold the per-VM key"
+    );
+}
+
+/// #972: the BFF delete handler and the control-plane accept path reserve
+/// from the same durable sequence. They used to mint independently — the
+/// handler from `max(now, floor + 1)` and the control plane from a
+/// process-local counter seeded by the same floor — so two concurrent
+/// acceptances could journal the same generation. Whichever committed
+/// second then sat *below* the first in the agent's #801 fence and was
+/// refused `STALE_GENERATION`.
+///
+/// This runs the two real paths concurrently against one WAL database and
+/// asserts every journaled generation is unique, so no later acceptance can
+/// be ordered below an earlier one.
+#[tokio::test]
+async fn concurrent_handler_and_control_plane_mints_never_collide() {
+    use chv_controlplane_store::{AutoOperationCreateInput, AutoOperationKey};
+    use chv_controlplane_types::domain::{
+        Generation, OperationId, OperationStatus, ResourceId, ResourceKind,
+    };
+
+    let (_dir, state) = build_file_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state).await;
+    // Room for every delete racer's VM on the single node.
+    sqlx::query(
+        "UPDATE node_inventory SET cpu_count = 128, memory_bytes = 274877906944 \
+         WHERE node_id = 'n-1'",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("grow node inventory");
+    let net_id = create_network(&state, &token, "net-972", "10.88.0.0/24").await;
+
+    // Future-dated high-water, like an attach/detach the agent journaled
+    // against the VM (#970). Both pre-fix mint paths read this floor and
+    // would produce `floor + 1` for a concurrent request.
+    const HIGH_WATER: i64 = 4_000_000_000_000_000;
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, desired_generation) \
+         VALUES ('op-972-highwater', 'op-972-highwater', 'volume', 'vol-972', 'DetachVolume', 'Failed', ?)",
+    )
+    .bind(HIGH_WATER)
+    .execute(&state.pool)
+    .await
+    .expect("seed the journaled high-water");
+
+    // One VM per delete: a retried delete replays, so mints need distinct VMs.
+    const RACERS: usize = 8;
+    let mut vm_ids = Vec::with_capacity(RACERS);
+    for _ in 0..RACERS {
+        vm_ids.push(create_vm_on_network(&state, &token, &net_id).await);
+    }
+
+    let mut tasks = Vec::new();
+    for vm_id in vm_ids {
+        let state = state.clone();
+        let token = token.clone();
+        tasks.push(tokio::spawn(async move {
+            let (status, body) = delete_vm(&state, &token, &vm_id).await;
+            assert_eq!(status, StatusCode::OK, "delete body: {body}");
+            let task_id = body["task_id"].as_str().expect("task_id").to_string();
+            let generation: i64 = sqlx::query_scalar(
+                "SELECT desired_generation FROM operations WHERE operation_id = ?",
+            )
+            .bind(&task_id)
+            .fetch_one(&state.pool)
+            .await
+            .expect("read delete generation");
+            generation
+        }));
+    }
+    for index in 0..RACERS {
+        let state = state.clone();
+        tasks.push(tokio::spawn(async move {
+            let (_receipt, generation) = state
+                .operation_repo
+                .create_or_get_auto_generation(
+                    &AutoOperationCreateInput {
+                        operation_id: OperationId::new(format!("op-972-cp-{index}")).unwrap(),
+                        resource_kind: ResourceKind::Vm,
+                        resource_id: Some(ResourceId::new("vm-972-cp").unwrap()),
+                        operation_type: "StartVm".into(),
+                        status: OperationStatus::Pending,
+                        requested_by: Some("test-user".into()),
+                        updated_by: None,
+                        observed_generation: None,
+                        correlation_id: None,
+                        requested_unix_ms: 1000,
+                    },
+                    AutoOperationKey::PerGeneration(Box::new(move |generation: Generation| {
+                        format!("op-972-cp:{index}:{generation}")
+                    })),
+                )
+                .await
+                .expect("control-plane auto mint");
+            i64::try_from(generation.get()).unwrap()
+        }));
+    }
+
+    let mut generations = Vec::with_capacity(tasks.len());
+    for task in tasks {
+        generations.push(task.await.expect("mint task"));
+    }
+    generations.sort_unstable();
+
+    assert_eq!(
+        generations.len(),
+        2 * RACERS,
+        "every mint must be journaled"
+    );
+    for pair in generations.windows(2) {
+        assert!(
+            pair[0] < pair[1],
+            "concurrent handler/control-plane mints must be unique: {generations:?}"
+        );
+    }
+    assert!(
+        generations[0] > HIGH_WATER,
+        "every mint must clear the durable high-water {HIGH_WATER}: {generations:?}"
+    );
+
+    // The durable sequence is the authority, and the next acceptance is not
+    // fenced behind any raced generation.
+    let sequenced: i64 =
+        sqlx::query_scalar("SELECT last_generation FROM generation_sequence WHERE singleton = 1")
+            .fetch_one(&state.pool)
+            .await
+            .expect("read generation sequence");
+    assert_eq!(
+        sequenced,
+        *generations.last().unwrap(),
+        "the sequence must equal the highest journaled generation"
+    );
+
+    let (_receipt, next) = state
+        .operation_repo
+        .create_or_get_auto_generation(
+            &AutoOperationCreateInput {
+                operation_id: OperationId::new("op-972-cp-next").unwrap(),
+                resource_kind: ResourceKind::Vm,
+                resource_id: Some(ResourceId::new("vm-972-cp").unwrap()),
+                operation_type: "StartVm".into(),
+                status: OperationStatus::Pending,
+                requested_by: Some("test-user".into()),
+                updated_by: None,
+                observed_generation: None,
+                correlation_id: None,
+                requested_unix_ms: 1000,
+            },
+            AutoOperationKey::Fixed("op-972-cp-next".into()),
+        )
+        .await
+        .expect("post-race mint");
+    assert!(
+        i64::try_from(next.get()).unwrap() > *generations.last().unwrap(),
+        "a later acceptance must not be fenced below the raced maximum"
+    );
+}
+
+/// #972: VM resize is a lifecycle mint like delete, not a row-local bump.
+/// It reserves from the same durable sequence: a CP acceptance before the
+/// resize is outranked, and one after it outranks the resize.
+#[tokio::test]
+async fn resize_and_control_plane_reservations_share_one_sequence() {
+    use chv_controlplane_store::{AutoOperationCreateInput, AutoOperationKey};
+    use chv_controlplane_types::domain::{
+        Generation, OperationId, OperationStatus, ResourceId, ResourceKind,
+    };
+
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state).await;
+    let net_id = create_network(&state, &token, "net-mono", "10.88.2.0/24").await;
+    let vm_id = create_vm_on_network(&state, &token, &net_id).await;
+
+    let (_receipt, before) = state
+        .operation_repo
+        .create_or_get_auto_generation(
+            &AutoOperationCreateInput {
+                operation_id: OperationId::new("op-resize-before").unwrap(),
+                resource_kind: ResourceKind::Vm,
+                resource_id: Some(ResourceId::new(&vm_id).unwrap()),
+                operation_type: "StartVm".into(),
+                status: OperationStatus::Pending,
+                requested_by: Some("test-user".into()),
+                updated_by: None,
+                observed_generation: None,
+                correlation_id: None,
+                requested_unix_ms: 1000,
+            },
+            AutoOperationKey::PerGeneration(Box::new(|generation: Generation| {
+                format!("start-vm-{generation}")
+            })),
+        )
+        .await
+        .expect("prior CP reservation");
+    let before = i64::try_from(before.get()).unwrap();
+
+    let (status, body) = resize_vm(&state, &token, &vm_id, 4, 2048).await;
+    assert_eq!(status, StatusCode::OK, "resize body: {body}");
+    let task_id = body["task_id"].as_str().expect("task_id");
+    let resize_generation: i64 =
+        sqlx::query_scalar("SELECT desired_generation FROM operations WHERE operation_id = ?")
+            .bind(task_id)
+            .fetch_one(&state.pool)
+            .await
+            .expect("resize operation generation");
+    assert!(
+        resize_generation > before,
+        "the resize must reserve above the prior CP acceptance \
+         ({resize_generation} <= {before})"
+    );
+    assert_eq!(
+        desired_generation(&state, &vm_id).await,
+        resize_generation,
+        "vm_desired_state and the journalled operation share the reserved number"
+    );
+
+    let (_receipt, later) = state
+        .operation_repo
+        .create_or_get_auto_generation(
+            &AutoOperationCreateInput {
+                operation_id: OperationId::new("op-resize-after").unwrap(),
+                resource_kind: ResourceKind::Vm,
+                resource_id: Some(ResourceId::new(&vm_id).unwrap()),
+                operation_type: "StopVm".into(),
+                status: OperationStatus::Pending,
+                requested_by: Some("test-user".into()),
+                updated_by: None,
+                observed_generation: None,
+                correlation_id: None,
+                requested_unix_ms: 2000,
+            },
+            AutoOperationKey::PerGeneration(Box::new(|generation: Generation| {
+                format!("stop-vm-{generation}")
+            })),
+        )
+        .await
+        .expect("later CP reservation");
+    assert!(
+        i64::try_from(later.get()).unwrap() > resize_generation,
+        "a later CP acceptance must reserve above the resize"
     );
 }

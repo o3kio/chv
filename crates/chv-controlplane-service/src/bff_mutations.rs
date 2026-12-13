@@ -1,12 +1,10 @@
 use async_trait::async_trait;
 use chv_controlplane_store::StorePool;
-use chv_controlplane_types::domain::Generation;
 use chv_webui_bff::{BffError, MutationService};
 use chv_webui_bff_api::chv_webui_bff_v1::{
     MutateNetworkResponse, MutateNodeResponse, MutateVmResponse, MutateVolumeResponse,
 };
 use control_plane_node_api::control_plane_node_api as proto;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -17,10 +15,6 @@ use crate::ControlPlaneServiceError;
 pub struct ControlPlaneMutationService {
     pool: StorePool,
     lifecycle_service: Arc<dyn LifecycleService>,
-    /// Monotonic generation counter. Tracks the last generation value issued
-    /// so that NTP clock adjustments (rollbacks) cannot produce a generation
-    /// lower than one already in use.
-    last_generation: Arc<AtomicU64>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -70,7 +64,6 @@ impl ControlPlaneMutationService {
         Self {
             pool,
             lifecycle_service,
-            last_generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -81,74 +74,22 @@ impl ControlPlaneMutationService {
             .as_millis() as i64
     }
 
-    fn fresh_generation(&self) -> Generation {
-        let clock_ms = Self::now_ms() as u64;
-        let mut prev = self.last_generation.load(Ordering::Acquire);
-        loop {
-            let next = if clock_ms > prev { clock_ms } else { prev + 1 };
-            match self.last_generation.compare_exchange_weak(
-                prev,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return Generation::new(next),
-                Err(actual) => prev = actual,
-            }
-        }
-    }
-
-    /// Highest generation already durably recorded, across every table a
-    /// generation can order. The control plane mints wall-clock
-    /// milliseconds, so a clock rollback across a restart could otherwise
-    /// produce a generation below an existing row and have the guarded
-    /// desired-state upserts silently discard the write (#664).
-    async fn generation_floor(&self) -> Result<u64, BffError> {
-        let floor: Option<i64> =
-            sqlx::query_scalar(chv_webui_bff::handlers::operations::GENERATION_FLOOR_SQL)
-                .fetch_one(&self.pool)
-                .await
-                .map_err(|e| {
-                    BffError::Internal(format!("failed to read generation floor: {}", e))
-                })?;
-        Ok(floor.unwrap_or(0).max(0) as u64)
-    }
-
-    /// Raise the process-local counter to at least `floor`, preserving the
-    /// in-process monotonicity guarantee while seeding it from durable
-    /// state after a restart.
-    fn observe_generation_floor(&self, floor: u64) {
-        let mut prev = self.last_generation.load(Ordering::Acquire);
-        while prev < floor {
-            match self.last_generation.compare_exchange_weak(
-                prev,
-                floor,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return,
-                Err(actual) => prev = actual,
-            }
-        }
-    }
-
     async fn build_meta(
         &self,
         node_id: String,
         requested_by: String,
     ) -> Result<proto::RequestMeta, BffError> {
-        // Read the durable floor on every mint. It is a single statement of
-        // indexed MAX lookups; correctness matters more than the microseconds
-        // saved by caching it, and a cached floor could be stale after a
-        // database restore.
-        let floor = self.generation_floor().await?;
-        self.observe_generation_floor(floor);
-        let generation = self.fresh_generation();
+        // #972: the generation is reserved by the lifecycle service's
+        // operation INSERT, inside its `BEGIN IMMEDIATE` transaction, from
+        // the durable `generation_sequence`. Minting here from a
+        // process-local counter let two services (or a service and a BFF
+        // handler) observe the same durable floor and mint below each
+        // other.
         Ok(proto::RequestMeta {
             operation_id: "".into(),
             requested_by,
             target_node_id: node_id,
-            desired_state_version: generation.to_string(),
+            desired_state_version: chv_controlplane_store::DESIRED_GENERATION_AUTO.into(),
             request_unix_ms: Self::now_ms(),
         })
     }
@@ -2048,15 +1989,13 @@ mod tests {
         );
     }
 
-    /// #664: a restart after a clock rollback must not mint generations
-    /// below rows already in the database. The mint reads the durable
-    /// floor (here, a future-dated `vm_desired_state` row) and the next
-    /// two mutations remain strictly above it and above each other.
+    /// #972: `build_meta` no longer mints from a process-local counter. It
+    /// hands the `auto` sentinel to the lifecycle accept path, which reserves
+    /// the real generation in the operation-INSERT transaction. Two service
+    /// instances sharing one database therefore cannot each mint the same
+    /// value from their own cache.
     #[tokio::test]
-    async fn generation_floor_is_seeded_from_durable_state() {
-        // Larger than wall-clock milliseconds and comfortably inside i64.
-        const SEEDED: i64 = 4_000_000_000_000_000;
-
+    async fn build_meta_defers_generation_to_the_store_allocator() {
         let pool = chv_controlplane_store::test_util::create_test_pool().await;
         sqlx::query(
             "INSERT INTO nodes (node_id, hostname, display_name) \
@@ -2072,25 +2011,21 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        sqlx::query(
-            "INSERT INTO vm_desired_state (vm_id, desired_generation) VALUES ('vm-floor', ?)",
-        )
-        .bind(SEEDED)
-        .execute(&pool)
-        .await
-        .unwrap();
 
         let migrate_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let service = ControlPlaneMutationService::new(
-            pool,
-            std::sync::Arc::new(RecordingLifecycle {
-                attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-                detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-                migrate_calls: migrate_calls.clone(),
-            }),
-        );
-
-        for _ in 0..2 {
+        let recording = || {
+            ControlPlaneMutationService::new(
+                pool.clone(),
+                std::sync::Arc::new(RecordingLifecycle {
+                    attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                    detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                    migrate_calls: migrate_calls.clone(),
+                }),
+            )
+        };
+        // Two independent service instances: if either still minted from its
+        // own counter, the two recorded values could collide.
+        for service in [recording(), recording()] {
             service
                 .migrate_vm(
                     "vm-floor".to_string(),
@@ -2104,26 +2039,86 @@ mod tests {
 
         let calls = migrate_calls.lock().unwrap();
         assert_eq!(calls.len(), 2);
-        let generations: Vec<u64> = calls
-            .iter()
-            .map(|request| {
-                request
-                    .meta
-                    .as_ref()
-                    .expect("meta")
-                    .desired_state_version
-                    .parse()
-                    .expect("numeric generation")
-            })
-            .collect();
+        for request in calls.iter() {
+            assert_eq!(
+                request.meta.as_ref().expect("meta").desired_state_version,
+                chv_controlplane_store::DESIRED_GENERATION_AUTO,
+                "build_meta must defer the generation to the operation insert"
+            );
+        }
+    }
+
+    /// #972/#664: two service instances sharing one database reserve from the
+    /// same durable sequence. Even with a future-dated floor (a clock
+    /// rollback), each acceptance carries a strictly higher generation.
+    #[tokio::test]
+    async fn two_service_instances_share_one_monotonic_allocator() {
+        // Larger than wall-clock milliseconds and comfortably inside i64.
+        const SEEDED: i64 = 4_000_000_000_000_000;
+
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        seed_power_vm(&pool).await;
+        sqlx::query(
+            "INSERT INTO vm_desired_state (vm_id, desired_generation) VALUES ('vm-power', ?)",
+        )
+        .bind(SEEDED)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let first_service = power_service(&pool);
+        let second_service = power_service(&pool);
+
+        let mut task_ids = Vec::new();
+        for (service, action) in [
+            (&first_service, "start"),
+            (&second_service, "stop"),
+            (&first_service, "start"),
+        ] {
+            let response = service
+                .mutate_vm(
+                    "vm-power".into(),
+                    action.into(),
+                    false,
+                    "test-user".into(),
+                    None,
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{action}: mutation failed: {e:?}"));
+            assert!(response.accepted);
+            task_ids.push(response.task_id);
+        }
+
+        let mut generations = Vec::new();
+        for task_id in task_ids {
+            let generation: Option<i64> = sqlx::query_scalar(
+                "SELECT desired_generation FROM operations WHERE operation_id = ?",
+            )
+            .bind(task_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read operation generation");
+            generations.push(generation.expect("operation generation"));
+        }
         assert!(
-            generations[0] > SEEDED as u64,
-            "first mint {} must exceed the durable floor {SEEDED}",
+            generations[0] > SEEDED,
+            "the first acceptance {} must exceed the durable floor {SEEDED}",
             generations[0]
         );
         assert!(
-            generations[1] > generations[0],
-            "successive mints must strictly increase: {generations:?}"
+            generations[1] > generations[0] && generations[2] > generations[1],
+            "acceptances must strictly increase across service instances: {generations:?}"
+        );
+
+        let sequenced: i64 = sqlx::query_scalar(
+            "SELECT last_generation FROM generation_sequence WHERE singleton = 1",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read generation sequence");
+        assert_eq!(
+            sequenced, generations[2],
+            "the durable sequence must be the authority, not a process-local cache"
         );
     }
 

@@ -67,6 +67,44 @@ Generations must remain monotonic per node; if they ever regress (for example
 a control-plane database restore below the journal's high-water), new
 mutations fail closed instead of silently reordering.
 
+Reservation (#972): the control plane does not mint a generation for a
+mutation by reading the highest committed value. The durable floor is a
+*reserved sequence* — the single-row `generation_sequence` table — and every
+acceptance of a mutation to an existing resource reserves from it with
+`last = max(max(last, durable floor) + 1, now_ms)` inside the same
+`BEGIN IMMEDIATE` transaction as the operation INSERT that consumes the number.
+Every mutation-acceptance mint shares the allocator — the control-plane accept
+path, BFF VM delete and resize, BFF volume delete, BFF network delete and
+update, and the VM-delete detach completion (one reservation per retained
+volume); no mutation-acceptance path mints a row-local `+ 1`.
+
+Initial resource creation is outside the sequence: VM create, volume create,
+template-created VM, import-created VM, and network create write generation `1`
+directly inside the creating transaction. The resource id is newly generated
+and has no prior intent to order against, and generations are scoped per
+resource, so two concurrent creations of *different* resources may both use
+`1` safely. Every later mutation of either resource reserves above the durable
+floor.
+
+The control-plane accept path defers to the allocator by carrying the `auto`
+sentinel in `RequestMeta.desired_state_version`: the `auto` value is replaced
+by the reserved decimal generation before the operation is journaled, so the
+agent never observes a non-numeric generation. `auto` is an internal
+BFF→lifecycle handoff, not a wire value: the gRPC lifecycle adapter rejects it
+with `INVALID_ARGUMENT` before the service runs. An idempotent replay returns
+the recorded generation without reserving, and a failed admission rolls the
+reservation back with its transaction. A crash between reservation and commit
+can therefore burn a generation; that is acceptable, because the fence only
+requires that generations never repeat or move backwards.
+
+The operation INSERT and its desired-state persist may be separate
+transactions (for example an attach or start-network accept). If a later
+acceptance commits in between, it reserves the higher number and wins; the
+earlier persist then carries the lower generation and is refused against the
+newer row (or its `Deleting` tombstone) rather than rewinding it. This is the
+intended #801 arrival-order semantics: the later acceptance is authoritative,
+and the earlier intent is the one that loses.
+
 The refusal class is carried in gRPC response metadata under
 `chv-refusal-reason` (`REFUSAL_REASON_METADATA_KEY` in `chv-errors`), so the
 control plane never has to match the human-readable message. Two values are

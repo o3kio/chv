@@ -457,6 +457,10 @@ pub async fn clone_vm_template(
     .await
     .map_err(super::vms::placement_error)?;
 
+    // #972: initial resource creation writes generation 1. Both the vm_id and
+    // its boot volume_id are new, so there is no prior intent to order
+    // against; generations are scoped per resource and later mutations
+    // reserve from the durable sequence.
     // Insert VM desired state
     sqlx::query(
         r#"

@@ -841,11 +841,11 @@ impl DesiredStateRepository {
     /// reclaiming.
     ///
     /// The general [`Self::upsert_volume`] path (agent-fragment
-    /// reconcile) needs no such guard: the tombstone writes
-    /// `desired_generation + 1` over the row's current maximum, and
-    /// the delete's agent handler evicts the volume from its cache,
-    /// so any fragment still in flight carries a generation the
-    /// existing `<=` guard already refuses.
+    /// reconcile) needs no such guard: the delete tombstone reserves a
+    /// generation above the row's current maximum from the durable
+    /// sequence (#972), and the delete's agent handler evicts the volume
+    /// from its cache, so any fragment still in flight carries a
+    /// generation the existing `<=` guard already refuses.
     /// Refuse a volume patch against a `Deleting` tombstone on an explicit
     /// connection.
     ///

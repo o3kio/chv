@@ -2583,7 +2583,8 @@ async fn volume_delete_row() {
     .expect("chvctl volume delete against POST /v1/volumes/delete");
 
     // The tombstone (DP1): desired_status flipped to 'Deleting', the
-    // generation bumped 1 → 2, the operator stamped as updated_by.
+    // generation advanced above the seeded 1 by the durable #972
+    // allocator, the operator stamped as updated_by.
     let vds: (i64, String, String) = sqlx::query_as(
         "SELECT desired_generation, desired_status, updated_by FROM volume_desired_state WHERE volume_id = ?",
     )
@@ -2591,9 +2592,10 @@ async fn volume_delete_row() {
     .fetch_one(&h.pool)
     .await
     .expect("volume desired state row");
-    assert_eq!(
-        vds.0, 2,
-        "the tombstone must bump the generation exactly once"
+    assert!(
+        vds.0 > 1,
+        "the tombstone must reserve a generation above the seeded 1 (got {})",
+        vds.0
     );
     assert_eq!(vds.1, "Deleting", "the tombstone must journal 'Deleting'");
     assert_eq!(
@@ -2613,17 +2615,22 @@ async fn volume_delete_row() {
 
     // The Accepted DeleteVolume operation (the PR 1 dispatch carrier's
     // producer) with the design's idempotency key.
-    let op: (String, String, String, String) = sqlx::query_as(
-        "SELECT operation_id, operation_type, status, idempotency_key FROM operations WHERE resource_kind = 'volume' AND resource_id = ?",
+    let op: (String, String, String, String, i64) = sqlx::query_as(
+        "SELECT operation_id, operation_type, status, idempotency_key, desired_generation FROM operations WHERE resource_kind = 'volume' AND resource_id = ?",
     )
     .bind("vol-del")
     .fetch_one(&h.pool)
     .await
     .expect("operation row");
-    let (operation_id, operation_type, operation_status, idempotency_key) = op;
+    let (operation_id, operation_type, operation_status, idempotency_key, operation_generation) =
+        op;
     assert_eq!(operation_type, "DeleteVolume");
     assert_eq!(operation_status, "Accepted");
     assert_eq!(idempotency_key, "delete-volume-vol-del");
+    assert_eq!(
+        operation_generation, vds.0,
+        "the journalled DeleteVolume must carry the tombstone's reserved generation"
+    );
 
     // The response shape (the create route's five keys) — pinned
     // through the #406 idempotent re-post of the exact body the
@@ -2668,7 +2675,8 @@ async fn volume_delete_row() {
         "the delete response must carry the task's next_refresh_path"
     );
     // The replay re-journals nothing: still exactly one DeleteVolume
-    // operation, still one tombstone (generation 2, not 3).
+    // operation, still one tombstone (the reserved generation is
+    // unchanged by the replay, not bumped again).
     let delete_ops: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM operations WHERE operation_type = 'DeleteVolume' AND resource_id = 'vol-del'",
     )
@@ -2676,6 +2684,16 @@ async fn volume_delete_row() {
     .await
     .unwrap();
     assert_eq!(delete_ops, 1, "an idempotent retry must not re-journal");
+    let replay_generation: i64 = sqlx::query_scalar(
+        "SELECT desired_generation FROM volume_desired_state WHERE volume_id = 'vol-del'",
+    )
+    .fetch_one(&h.pool)
+    .await
+    .expect("volume desired state row after replay");
+    assert_eq!(
+        replay_generation, vds.0,
+        "an idempotent retry must not re-reserve the tombstone generation"
+    );
 
     // #887: once the DeleteVolume operation reaches terminal Succeeded the
     // retained row is an internal tombstone, not an operator-visible volume:

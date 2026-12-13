@@ -10680,8 +10680,10 @@ async fn late_network_fragment_cannot_resurrect_a_deleted_network() {
     .await
     .unwrap();
 
-    // The operator delete — the exact tombstone statement the BFF
-    // route's transaction writes (#499).
+    // The operator delete — the exact tombstone shape the BFF
+    // route's transaction writes (#499). Production reserves the generation
+    // from the #972 durable sequence; this test stands in with a relative
+    // `+ 1` because it only needs to dominate the seeded value.
     sqlx::query(
         r#"
         INSERT INTO network_desired_state (
@@ -13080,4 +13082,87 @@ async fn unix_advertisement_persists_unix_without_an_address() {
     assert_eq!(record.agent_grpc_port, None);
     assert_eq!(record.agent_advertise_addr, None);
     assert_eq!(record.agent_endpoint_generation, 1);
+}
+
+/// #972: only the `auto` sentinel defers to the reserved sequence. An
+/// explicit decimal generation is journaled verbatim, so a request that
+/// genuinely carries an older number still reaches the agent's #801 fence
+/// (`stale_generation_rejected` in `chv-agent-core`) and is refused
+/// `STALE_GENERATION` instead of being silently bumped to a fresh number.
+#[tokio::test]
+async fn explicit_desired_generation_is_not_replaced_by_the_reserved_sequence() {
+    use chv_controlplane_types::domain::{OperationId, OperationStatus, ResourceKind};
+
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_e02_node(
+        &pool,
+        "node-explicit",
+        "TenantReady",
+        Some(1),
+        Some(1),
+        None,
+    )
+    .await;
+    seed_e02_vm(
+        &pool,
+        "vm-explicit",
+        "node-explicit",
+        "Stopped",
+        Some("Stopped"),
+    )
+    .await;
+
+    // Advance the durable sequence past the explicit value first.
+    let repo = OperationRepository::new(pool.clone());
+    let (_receipt, reserved) = repo
+        .create_or_get_auto_generation(
+            &chv_controlplane_store::AutoOperationCreateInput {
+                operation_id: OperationId::new("op-explicit-reserve").unwrap(),
+                resource_kind: ResourceKind::Vm,
+                resource_id: Some(
+                    chv_controlplane_types::domain::ResourceId::new("vm-explicit").unwrap(),
+                ),
+                operation_type: "StartVm".into(),
+                status: OperationStatus::Pending,
+                requested_by: Some("test-operator".into()),
+                updated_by: None,
+                observed_generation: None,
+                correlation_id: None,
+                requested_unix_ms: 1000,
+            },
+            chv_controlplane_store::AutoOperationKey::PerGeneration(Box::new(|generation| {
+                format!("explicit-reserve:{}", generation)
+            })),
+        )
+        .await
+        .expect("reserve a newer generation");
+    assert!(reserved.get() > 2);
+
+    let service = e02_service(&pool);
+    let ack = service
+        .start_vm(
+            proto::StartVmRequest {
+                meta: Some(e02_meta("op-explicit-start", "node-explicit")),
+                node_id: "node-explicit".into(),
+                vm_id: "vm-explicit".into(),
+            },
+            None,
+        )
+        .await
+        .expect("start with an explicit generation is still accepted");
+    assert_eq!(ack.result.unwrap().status, "OK");
+
+    let generation: Option<i64> = sqlx::query_scalar(
+        "SELECT desired_generation FROM operations \
+         WHERE idempotency_key = 'request:op-explicit-start'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        generation,
+        Some(2),
+        "an explicit generation must not be replaced by the reserved sequence"
+    );
 }

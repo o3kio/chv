@@ -4,12 +4,13 @@ use crate::node_endpoint::resolve_node_endpoint;
 use async_trait::async_trait;
 use chv_config::AgentTransportConfig;
 use chv_controlplane_store::{
-    DesiredStateRepository, EventAppendInput, EventRepository, NetworkStatusPatchInput,
-    NodeDrainIntentInput, NodeLifecycleRow, NodeRemovalInput, NodeRepository,
-    NodeSchedulingPatchInput, NodeStatePatchInput, NodeWorkloadRow, OperationCreateInput,
-    OperationRepository, OperationStatusUpdateInput, SnapshotIntentClear, TerminalStatusGuard,
-    VmDesiredStateInput, VmPowerStatePatchInput, VmResourcesPatchInput, VolumeAttachmentPatchInput,
-    VolumeResizePatchInput,
+    AutoOperationCreateInput, AutoOperationKey, DesiredStateRepository, EventAppendInput,
+    EventRepository, NetworkStatusPatchInput, NodeDrainIntentInput, NodeLifecycleRow,
+    NodeRemovalInput, NodeRepository, NodeSchedulingPatchInput, NodeStatePatchInput,
+    NodeWorkloadRow, OperationCreateInput, OperationRepository, OperationStatusUpdateInput,
+    SnapshotIntentClear, TerminalStatusGuard, VmDesiredStateInput, VmPowerStatePatchInput,
+    VmResourcesPatchInput, VolumeAttachmentPatchInput, VolumeResizePatchInput,
+    DESIRED_GENERATION_AUTO,
 };
 use chv_controlplane_types::domain::{
     EventSeverity, EventType, Generation, NodeId, NodeState, OperationId, OperationStatus,
@@ -895,27 +896,11 @@ impl LifecycleServiceImplementation {
         self.require_node_admits_operation(operation_type, &node_id)
             .await?;
         let now = Self::now_ms();
-        let desired_generation = Self::desired_generation_from_meta(meta)?;
-        let desired_generation_str = desired_generation.to_string();
         let resource_id_str = resource_id
             .as_ref()
             .map(|r| r.as_str())
             .unwrap_or("")
             .to_string();
-        let idempotency_key = if meta.operation_id.trim().is_empty() {
-            match idempotency_discriminator {
-                Some(discriminator) => format!(
-                    "{}:{}:{}:{}:{}",
-                    operation_type, node_id, resource_id_str, desired_generation_str, discriminator
-                ),
-                None => format!(
-                    "{}:{}:{}:{}",
-                    operation_type, node_id, resource_id_str, desired_generation_str
-                ),
-            }
-        } else {
-            format!("request:{}", meta.operation_id.trim())
-        };
 
         let operation_id = OperationId::new(format!(
             "{}-{}",
@@ -932,36 +917,106 @@ impl LifecycleServiceImplementation {
             }
         });
 
-        let create_input = OperationCreateInput {
-            operation_id,
-            idempotency_key,
-            resource_kind,
-            resource_id: resource_id.clone(),
-            operation_type: operation_type.into(),
-            status: OperationStatus::Pending,
-            requested_by: Self::normalize_requested_by(meta),
-            updated_by: None,
-            desired_generation: Some(desired_generation),
-            observed_generation: None,
-            correlation_id: caller_correlation_id.clone(),
-            requested_unix_ms: now,
-        };
-        // Cleanup operations are the one class allowed to reference a
-        // tombstoned node (stop/delete of a retained VM). They are completed
-        // synchronously by the caller and never dispatched. Every other
-        // operation is admitted only while the node is live, atomically with
-        // the journal INSERT.
-        let receipt = if Self::operation_allows_removed_node(operation_type) {
-            self.operation_repo.create_or_get(&create_input).await
+        // #972: `auto` defers the generation to the store's operation INSERT,
+        // which reserves it from the durable sequence in the same
+        // `BEGIN IMMEDIATE` transaction. An explicit decimal generation keeps
+        // the historical behavior (callers that already hold a number).
+        let (receipt, desired_generation) = if meta.desired_state_version == DESIRED_GENERATION_AUTO
+        {
+            let key = if meta.operation_id.trim().is_empty() {
+                let operation_type = operation_type.to_string();
+                let node = node_id.to_string();
+                let resource = resource_id_str;
+                AutoOperationKey::PerGeneration(Box::new(move |generation| {
+                    match idempotency_discriminator {
+                        Some(discriminator) => format!(
+                            "{}:{}:{}:{}:{}",
+                            operation_type, node, resource, generation, discriminator
+                        ),
+                        None => format!("{}:{}:{}:{}", operation_type, node, resource, generation),
+                    }
+                }))
+            } else {
+                AutoOperationKey::Fixed(format!("request:{}", meta.operation_id.trim()))
+            };
+            let input = AutoOperationCreateInput {
+                operation_id,
+                resource_kind,
+                resource_id: resource_id.clone(),
+                operation_type: operation_type.into(),
+                status: OperationStatus::Pending,
+                requested_by: Self::normalize_requested_by(meta),
+                updated_by: None,
+                observed_generation: None,
+                correlation_id: caller_correlation_id.clone(),
+                requested_unix_ms: now,
+            };
+            // Cleanup operations are the one class allowed to reference a
+            // tombstoned node (stop/delete of a retained VM). They are
+            // completed synchronously by the caller and never dispatched.
+            // Every other operation is admitted only while the node is
+            // live, atomically with the journal INSERT.
+            let result = if Self::operation_allows_removed_node(operation_type) {
+                self.operation_repo
+                    .create_or_get_auto_generation(&input, key)
+                    .await
+            } else {
+                self.operation_repo
+                    .create_or_get_auto_generation_for_node(&input, key, node_id.as_str())
+                    .await
+            };
+            result.map_err(|err| match err {
+                chv_controlplane_store::StoreError::NotFound { .. } => {
+                    Self::node_not_found(&node_id)
+                }
+                other => other.into(),
+            })?
         } else {
-            self.operation_repo
-                .create_or_get_for_node(&create_input, node_id.as_str())
-                .await
-        }
-        .map_err(|err| match err {
-            chv_controlplane_store::StoreError::NotFound { .. } => Self::node_not_found(&node_id),
-            other => other.into(),
-        })?;
+            let desired_generation = Self::desired_generation_from_meta(meta)?;
+            let idempotency_key = if meta.operation_id.trim().is_empty() {
+                let generation = desired_generation.to_string();
+                match idempotency_discriminator {
+                    Some(discriminator) => format!(
+                        "{}:{}:{}:{}:{}",
+                        operation_type, node_id, resource_id_str, generation, discriminator
+                    ),
+                    None => format!(
+                        "{}:{}:{}:{}",
+                        operation_type, node_id, resource_id_str, generation
+                    ),
+                }
+            } else {
+                format!("request:{}", meta.operation_id.trim())
+            };
+            let create_input = OperationCreateInput {
+                operation_id,
+                idempotency_key,
+                resource_kind,
+                resource_id: resource_id.clone(),
+                operation_type: operation_type.into(),
+                status: OperationStatus::Pending,
+                requested_by: Self::normalize_requested_by(meta),
+                updated_by: None,
+                desired_generation: Some(desired_generation),
+                observed_generation: None,
+                correlation_id: caller_correlation_id.clone(),
+                requested_unix_ms: now,
+            };
+            let receipt = if Self::operation_allows_removed_node(operation_type) {
+                self.operation_repo.create_or_get(&create_input).await
+            } else {
+                self.operation_repo
+                    .create_or_get_for_node(&create_input, node_id.as_str())
+                    .await
+            }
+            .map_err(|err| match err {
+                chv_controlplane_store::StoreError::NotFound { .. } => {
+                    Self::node_not_found(&node_id)
+                }
+                other => other.into(),
+            })?;
+            (receipt, desired_generation)
+        };
 
         self.event_repo
             .append(&EventAppendInput {

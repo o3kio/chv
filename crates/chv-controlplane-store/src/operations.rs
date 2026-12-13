@@ -1,9 +1,10 @@
 use crate::audit_outbox::{enqueue_adopted_row, AuditOutboxInsert};
+use crate::generation::allocate_generation;
 use crate::{StoreError, StorePool};
 use chv_controlplane_types::domain::{
     Generation, OperationId, OperationStatus, ResourceId, ResourceKind,
 };
-use sqlx::{Row, SqliteConnection};
+use sqlx::SqliteConnection;
 
 /// The exact `volume_desired_state.snapshot_op` literal a volume
 /// snapshot-family operation owns.
@@ -281,21 +282,30 @@ WHERE operation_id = $1
 /// #792: a succeeded `DeleteVm` detaches (but never deletes) the volumes that
 /// were attached to the VM. OpenStack/Cinder semantics: the instance
 /// disappears, its attached volumes are detached and retained, and an
-/// explicit `volume delete` remains the destructive action. The generation
-/// bump is the ordinary repo convention for a desired-state mutation.
-const CLEAR_VOLUME_ATTACHMENTS_FOR_DELETED_VM_SQL: &str = r#"
+/// explicit `volume delete` remains the destructive action.
+///
+/// #972: the detach is an acceptance mint for each retained volume, not a
+/// row-local `+ 1`. `complete_delete_vm_succeeded` reserves one generation
+/// per attached volume from the durable sequence inside the delete
+/// transaction, so the detach cannot land below a concurrent attach/delete
+/// acceptance. The caller binds the reserved value.
+const CLEAR_VOLUME_ATTACHMENT_SQL: &str = r#"
 UPDATE volume_desired_state
 SET
     attached_vm_id = NULL,
     -- The BFF prefers desired_status over runtime_status, so a retained
     -- volume must not keep displaying Attached after the VM is gone.
     desired_status = 'Detached',
-    desired_generation = desired_generation + 1,
-    updated_by = $2,
-    updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', $3 / 1000.0, 'unixepoch')
-WHERE attached_vm_id = $1
-RETURNING volume_id, desired_generation
+    desired_generation = $2,
+    updated_by = $3,
+    updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', $4 / 1000.0, 'unixepoch')
+WHERE volume_id = $1 AND attached_vm_id = $5
 "#;
+
+/// Volumes still attached to the VM being deleted. Read inside the same
+/// write transaction as the per-volume reservation and clear.
+const ATTACHED_VOLUME_IDS_SQL: &str =
+    "SELECT volume_id FROM volume_desired_state WHERE attached_vm_id = $1 ORDER BY volume_id";
 
 /// #876: a succeeded `DeleteVm` detaches and retains the VM's volumes, but
 /// the agent removes them from both `volume_handles` and `vm_attachments`
@@ -546,6 +556,122 @@ impl OperationRepository {
         node_id: &str,
     ) -> Result<OperationReceipt, StoreError> {
         self.create_or_get_inner(input, Some(node_id)).await
+    }
+
+    /// Create (or replay) an operation whose desired generation is reserved
+    /// inside the INSERT transaction (#972).
+    ///
+    /// This is the control-plane accept path for
+    /// [`crate::DESIRED_GENERATION_AUTO`]. The `BEGIN IMMEDIATE` transaction
+    /// spans the reservation, the idempotency-key construction that embeds
+    /// it, and the operation INSERT, so another process can never journal a
+    /// later acceptance below this one. A replay with a [`AutoOperationKey::Fixed`]
+    /// key returns the recorded generation and does not burn a number; a
+    /// failed admission rolls the reservation back with the transaction.
+    pub async fn create_or_get_auto_generation(
+        &self,
+        input: &AutoOperationCreateInput,
+        key: AutoOperationKey,
+    ) -> Result<(OperationReceipt, Generation), StoreError> {
+        self.create_or_get_auto_generation_inner(input, key, None)
+            .await
+    }
+
+    /// [`Self::create_or_get_auto_generation`] with the same live-node
+    /// admission guard as [`Self::create_or_get_for_node`].
+    pub async fn create_or_get_auto_generation_for_node(
+        &self,
+        input: &AutoOperationCreateInput,
+        key: AutoOperationKey,
+        node_id: &str,
+    ) -> Result<(OperationReceipt, Generation), StoreError> {
+        self.create_or_get_auto_generation_inner(input, key, Some(node_id))
+            .await
+    }
+
+    async fn create_or_get_auto_generation_inner(
+        &self,
+        input: &AutoOperationCreateInput,
+        key: AutoOperationKey,
+        admission_node_id: Option<&str>,
+    ) -> Result<(OperationReceipt, Generation), StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
+
+        // A fixed key is known before allocation, so an idempotent replay is
+        // detected without reserving (and then burning) a generation. A
+        // `PerGeneration` key needs the reserved number, so allocate exactly
+        // once here and use that same value for the key and the row.
+        let (idempotency_key, generation) = match key {
+            AutoOperationKey::Fixed(key) => {
+                if let Some(row) = select_operation_by_key(&mut tx, &key).await? {
+                    let (receipt, generation) = auto_replay_receipt(row)?;
+                    tx.rollback().await?;
+                    return Ok((receipt, generation));
+                }
+                let generation = allocate_generation(&mut tx).await?;
+                (key, generation)
+            }
+            AutoOperationKey::PerGeneration(build) => {
+                let generation = allocate_generation(&mut tx).await?;
+                (build(generation), generation)
+            }
+        };
+
+        let insert = sqlx::query(INSERT_OPERATION_SQL)
+            .bind(input.operation_id.as_str())
+            .bind(idempotency_key.as_str())
+            .bind(input.resource_kind.as_str())
+            .bind(input.resource_id.as_ref().map(ResourceId::as_str))
+            .bind(&input.operation_type)
+            .bind(input.status.as_str())
+            .bind(&input.requested_by)
+            .bind(&input.updated_by)
+            .bind(Some(generation_to_i64(generation)?))
+            .bind(
+                input
+                    .observed_generation
+                    .map(generation_to_i64)
+                    .transpose()?,
+            )
+            .bind(&input.correlation_id)
+            .bind(input.requested_unix_ms)
+            .bind(admission_node_id)
+            .execute(&mut *tx)
+            .await?;
+
+        if insert.rows_affected() == 0 {
+            // Either the key appeared (a racing replay) or the node
+            // admission guard suppressed the row. Re-select to distinguish
+            // the two. Roll back rather than commit: a replay must not burn
+            // the generation this call reserved, and a refused admission
+            // must not journal anything.
+            if let Some(row) = select_operation_by_key(&mut tx, &idempotency_key).await? {
+                let (receipt, generation) = auto_replay_receipt(row)?;
+                tx.rollback().await?;
+                return Ok((receipt, generation));
+            }
+            return Err(match admission_node_id {
+                Some(node_id) => StoreError::NotFound {
+                    entity: "node",
+                    id: node_id.to_string(),
+                },
+                None => StoreError::InvalidConfiguration {
+                    reason: "auto-generation operation insert produced no row and has no \
+                             idempotency record"
+                        .to_string(),
+                },
+            });
+        }
+
+        tx.commit().await?;
+        Ok((
+            OperationReceipt {
+                operation_id: input.operation_id.clone(),
+                status: input.status,
+                created: true,
+            },
+            generation,
+        ))
     }
 
     async fn create_or_get_inner(
@@ -1167,7 +1293,7 @@ impl OperationRepository {
             });
         }
 
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
         let updated = sqlx::query(COMPLETE_DELETE_VM_STATUS_SQL)
             .bind(input.operation_id.as_str())
             .bind(vm_id)
@@ -1193,21 +1319,34 @@ impl OperationRepository {
             return Ok(0);
         }
 
-        let detached = sqlx::query(CLEAR_VOLUME_ATTACHMENTS_FOR_DELETED_VM_SQL)
+        // #972: reserve one generation per retained volume and stamp it in the
+        // same transaction. A row-local `+ 1` could land below a concurrent
+        // attach/delete acceptance and be refused `STALE_GENERATION` at the
+        // agent's #801 fence.
+        let volume_ids: Vec<String> = sqlx::query_scalar(ATTACHED_VOLUME_IDS_SQL)
             .bind(vm_id)
-            .bind(&input.updated_by)
-            .bind(input.updated_unix_ms)
             .fetch_all(&mut *tx)
             .await?;
+        let mut detached = Vec::with_capacity(volume_ids.len());
+        for volume_id in volume_ids {
+            let generation = generation_to_i64(allocate_generation(&mut tx).await?)?;
+            sqlx::query(CLEAR_VOLUME_ATTACHMENT_SQL)
+                .bind(&volume_id)
+                .bind(generation)
+                .bind(&input.updated_by)
+                .bind(input.updated_unix_ms)
+                .bind(vm_id)
+                .execute(&mut *tx)
+                .await?;
+            detached.push((volume_id, generation));
+        }
 
         // #876: the agent drops detached volumes from every telemetry
         // source during the same delete, so the control plane must converge
         // their observed row to the generation the detach just minted.
-        for row in &detached {
-            let volume_id: String = row.try_get("volume_id")?;
-            let desired_generation: i64 = row.try_get("desired_generation")?;
+        for (volume_id, desired_generation) in &detached {
             sqlx::query(CONVERGE_VOLUME_OBSERVED_STATE_SQL)
-                .bind(&volume_id)
+                .bind(volume_id)
                 .bind(desired_generation)
                 // #876 review: `Available` is the steady runtime state the
                 // agent reports for a known, unattached volume. The desired
@@ -1489,6 +1628,36 @@ pub struct OperationCreateInput {
     pub requested_unix_ms: i64,
 }
 
+/// Idempotency-key source for an operation whose generation is reserved by
+/// the store inside the INSERT transaction (#972).
+pub enum AutoOperationKey {
+    /// Known before allocation. Pre-checked inside the transaction, so an
+    /// idempotent replay neither reserves nor burns a generation. Used when
+    /// the caller supplied `meta.operation_id` (key `request:<id>`).
+    Fixed(String),
+    /// Built from the reserved generation (the per-request shape used when
+    /// the caller supplied no operation id). Every call reserves a fresh
+    /// number, so a duplicate key cannot occur.
+    PerGeneration(Box<dyn FnOnce(Generation) -> String + Send>),
+}
+
+/// An operation INSERT that reserves its desired generation in the same
+/// transaction (#972). Mirrors [`OperationCreateInput`] minus the key and
+/// generation, which the allocator owns.
+#[derive(Clone)]
+pub struct AutoOperationCreateInput {
+    pub operation_id: OperationId,
+    pub resource_kind: ResourceKind,
+    pub resource_id: Option<ResourceId>,
+    pub operation_type: String,
+    pub status: OperationStatus,
+    pub requested_by: Option<String>,
+    pub updated_by: Option<String>,
+    pub observed_generation: Option<Generation>,
+    pub correlation_id: Option<String>,
+    pub requested_unix_ms: i64,
+}
+
 #[derive(Clone)]
 pub struct OperationStatusUpdateInput {
     pub operation_id: OperationId,
@@ -1560,6 +1729,52 @@ fn generation_to_i64(generation: Generation) -> Result<i64, StoreError> {
     i64::try_from(generation.get()).map_err(|e| StoreError::InvalidConfiguration {
         reason: format!("generation out of range for bigint column: {e}"),
     })
+}
+
+/// Look up a recorded operation by idempotency key inside the allocator's
+/// transaction (#972).
+async fn select_operation_by_key(
+    conn: &mut SqliteConnection,
+    idempotency_key: &str,
+) -> Result<Option<(String, String, Option<i64>)>, StoreError> {
+    Ok(sqlx::query_as(
+        "SELECT operation_id, status, desired_generation FROM operations \
+         WHERE idempotency_key = $1",
+    )
+    .bind(idempotency_key)
+    .fetch_optional(conn)
+    .await?)
+}
+
+/// Description of an already-recorded auto-generation operation.
+fn auto_replay_receipt(
+    row: (String, String, Option<i64>),
+) -> Result<(OperationReceipt, Generation), StoreError> {
+    let (operation_id, status, desired_generation) = row;
+    let generation = desired_generation.ok_or_else(|| StoreError::InvalidConfiguration {
+        reason: format!(
+            "auto-generation replay for operation '{operation_id}' has no recorded generation"
+        ),
+    })?;
+    let generation = u64::try_from(generation).map_err(|_| StoreError::InvalidConfiguration {
+        reason: format!("recorded generation for operation '{operation_id}' is negative"),
+    })?;
+    Ok((
+        OperationReceipt {
+            operation_id: OperationId::new(operation_id).map_err(|e| {
+                StoreError::InvalidConfiguration {
+                    reason: e.to_string(),
+                }
+            })?,
+            status: status
+                .parse()
+                .map_err(|e: _| StoreError::InvalidConfiguration {
+                    reason: format!("invalid operation status in database: {e}"),
+                })?,
+            created: false,
+        },
+        Generation::new(generation),
+    ))
 }
 
 #[cfg(test)]
@@ -1641,6 +1856,16 @@ mod tests {
             .fetch_one(pool)
             .await
             .expect("read attachment")
+    }
+
+    async fn volume_desired_generation(pool: &StorePool, volume_id: &str) -> i64 {
+        sqlx::query_scalar(
+            "SELECT desired_generation FROM volume_desired_state WHERE volume_id = ?",
+        )
+        .bind(volume_id)
+        .fetch_one(pool)
+        .await
+        .expect("read volume desired generation")
     }
 
     async fn operation_status(pool: &StorePool) -> String {
@@ -1740,11 +1965,88 @@ mod tests {
             ("Deleted".to_string(), 42, None, None),
             "the tombstone's observed row is stamped and converged"
         );
+        let desired_generation = volume_desired_generation(&pool, "vol-delete-guard").await;
+        assert!(
+            desired_generation > 5,
+            "the detach must reserve above the volume's previous generation: {desired_generation}"
+        );
         assert_eq!(
             volume_observed_state(&pool).await,
-            ("Available".to_string(), 6, None),
+            ("Available".to_string(), desired_generation, None),
             "the retained volume's observed row is converged to the detach generation (#876)"
         );
+    }
+
+    /// #972: each retained volume gets its own allocated generation inside the
+    /// delete transaction, so a detach cannot land below a concurrent
+    /// acceptance and two volumes never share a number.
+    #[tokio::test]
+    async fn completion_reserves_a_unique_generation_per_retained_volume() {
+        let pool = create_test_pool().await;
+        sqlx::query("INSERT INTO vms (vm_id, display_name) VALUES ($1, $1)")
+            .bind(VM_ID)
+            .execute(&pool)
+            .await
+            .expect("seed vm");
+        for volume_id in ["vol-detach-a", "vol-detach-b"] {
+            sqlx::query(
+                "INSERT INTO volumes (volume_id, display_name, capacity_bytes) \
+                 VALUES ($1, $1, 1024)",
+            )
+            .bind(volume_id)
+            .execute(&pool)
+            .await
+            .expect("seed volume");
+            sqlx::query(
+                "INSERT INTO volume_desired_state \
+                 (volume_id, desired_generation, desired_status, attached_vm_id) \
+                 VALUES ($1, 5, 'Attached', $2)",
+            )
+            .bind(volume_id)
+            .bind(VM_ID)
+            .execute(&pool)
+            .await
+            .expect("seed attachment");
+        }
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, requested_by, desired_generation) \
+             VALUES ('op-delete-guard', 'op-delete-guard', 'vm', $1, 'DeleteVm', 'Running', 'tester', 1)",
+        )
+        .bind(VM_ID)
+        .execute(&pool)
+        .await
+        .expect("seed operation");
+
+        let repo = OperationRepository::new(pool.clone());
+        let cleared = repo
+            .complete_delete_vm_succeeded(&completion_input(), VM_ID)
+            .await
+            .expect("completion");
+        assert_eq!(cleared, 2, "both attached volumes are detached");
+
+        let a = volume_desired_generation(&pool, "vol-detach-a").await;
+        let b = volume_desired_generation(&pool, "vol-detach-b").await;
+        assert!(
+            a > 5 && b > 5,
+            "both generations must beat the previous 5: {a}, {b}"
+        );
+        assert_ne!(a, b, "each retained volume must get a unique generation");
+        for (volume_id, expected) in [("vol-detach-a", a), ("vol-detach-b", b)] {
+            let observed: (String, i64, Option<String>) = sqlx::query_as(
+                "SELECT runtime_status, observed_generation, health_status \
+                 FROM volume_observed_state WHERE volume_id = ?",
+            )
+            .bind(volume_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read volume observed state");
+            assert_eq!(
+                observed,
+                ("Available".to_string(), expected, None),
+                "{volume_id}: observed state must converge to the allocated detach generation"
+            );
+        }
     }
 
     /// #876: a pre-existing observed row for the retained volume is moved to
@@ -1767,9 +2069,14 @@ mod tests {
             .await
             .expect("completion");
 
+        let desired_generation = volume_desired_generation(&pool, "vol-delete-guard").await;
+        assert!(
+            desired_generation > 2,
+            "the detach must reserve above the stale observed generation: {desired_generation}"
+        );
         assert_eq!(
             volume_observed_state(&pool).await,
-            ("Available".to_string(), 6, None),
+            ("Available".to_string(), desired_generation, None),
             "the retained volume's stale observed row is converged"
         );
     }

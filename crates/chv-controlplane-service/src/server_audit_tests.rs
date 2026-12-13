@@ -4017,3 +4017,89 @@ async fn server_audit_reconcile_check_error_before_enqueue_falls_back_to_direct_
         "nothing was enqueued, so the outbox stays empty"
     );
 }
+
+/// #972: `DESIRED_GENERATION_AUTO` is an in-process BFF→lifecycle handoff,
+/// not a wire value. The server adapter rejects it with `INVALID_ARGUMENT`
+/// before the lifecycle service runs, so the gRPC surface journals nothing;
+/// the same sentinel on the in-process path still reserves a real generation.
+#[tokio::test]
+async fn lifecycle_wire_rejects_reserved_auto_generation_but_in_process_reserves() {
+    let db = TestDb::new().await;
+    seed_node(&db, "node-a", None).await;
+    sqlx::query("INSERT INTO vms (vm_id, display_name) VALUES ('vm-auto', 'vm-auto')")
+        .execute(&db.pool)
+        .await
+        .expect("seed vm");
+
+    let auto_meta = proto::RequestMeta {
+        operation_id: "op-wire-auto".into(),
+        requested_by: "test-user".into(),
+        target_node_id: "node-a".into(),
+        desired_state_version: chv_controlplane_store::DESIRED_GENERATION_AUTO.into(),
+        request_unix_ms: 1_000,
+    };
+
+    // Wire path: the adapter rejects before the service can divert the
+    // sentinel to the allocator.
+    let server = LifecycleServer::new(Arc::new(lifecycle_impl(&db)));
+    let mut request = peer_request(
+        proto::StartVmRequest {
+            meta: Some(auto_meta.clone()),
+            node_id: "node-a".into(),
+            vm_id: "vm-auto".into(),
+        },
+        "node-a",
+    );
+    request.metadata_mut().insert(
+        chv_common::OPERATION_ID_METADATA_KEY,
+        "op-wire-auto".parse().expect("metadata value"),
+    );
+    let status = server
+        .start_vm(request)
+        .await
+        .expect_err("the gRPC surface must reject the reserved sentinel");
+    assert_eq!(
+        status.code(),
+        Code::InvalidArgument,
+        "auto must be INVALID_ARGUMENT on the wire: {}",
+        status.message()
+    );
+    let operations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+        .fetch_one(&db.pool)
+        .await
+        .expect("count operations");
+    assert_eq!(
+        operations, 0,
+        "the refused wire request must journal no operation"
+    );
+
+    // In-process BFF path: the lifecycle service is called directly, so the
+    // sentinel reaches the allocator and the operation carries a real
+    // generation.
+    let service = lifecycle_impl(&db);
+    service
+        .start_vm(
+            proto::StartVmRequest {
+                meta: Some(proto::RequestMeta {
+                    operation_id: String::new(),
+                    ..auto_meta
+                }),
+                node_id: "node-a".into(),
+                vm_id: "vm-auto".into(),
+            },
+            None,
+        )
+        .await
+        .expect("the in-process auto handoff must reserve");
+    let generation: Option<i64> = sqlx::query_scalar(
+        "SELECT desired_generation FROM operations \
+         WHERE operation_type = 'StartVm' AND resource_id = 'vm-auto'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("read the auto operation");
+    assert!(
+        generation.unwrap_or(0) > 0,
+        "the in-process auto path must reserve a real generation"
+    );
+}

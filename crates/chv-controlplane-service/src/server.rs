@@ -10,7 +10,7 @@ use crate::volume_lease::VolumeLeaseService;
 use chv_controlplane_store::{
     AuditLogInsert, AuditLogRepository, AuditOutboxInsert, AuditOutboxRepository,
     AUDIT_ANONYMOUS_ACTOR_ID, AUDIT_ANONYMOUS_ROLE, AUDIT_ANONYMOUS_USERNAME, AUDIT_OUTCOME_DENIED,
-    AUDIT_OUTCOME_FAILED, AUDIT_OUTCOME_SUCCESS,
+    AUDIT_OUTCOME_FAILED, AUDIT_OUTCOME_SUCCESS, DESIRED_GENERATION_AUTO,
 };
 use chv_controlplane_types::domain::{NodeId, ResourceKind};
 use control_plane_node_api::control_plane_node_api as proto;
@@ -460,6 +460,7 @@ macro_rules! audited_service_call {
         );
         let op_id = extract_op_id(&$request).unwrap_or_default();
         let result = async {
+            reject_reserved_generation($request.get_ref().meta.as_ref(), $span)?;
             enforce_peer_node_id(&$request, &$request.get_ref().node_id, $span)?;
             let _span = tracing::info_span!($span, %op_id);
             let resp = $self
@@ -513,6 +514,7 @@ macro_rules! audited_adopted_lifecycle_call {
         let coupling = adopted_coupling(ticket.as_ref(), outbox_insert.as_ref());
         let op_id = extract_op_id(&$request).unwrap_or_default();
         let result = async {
+            reject_reserved_generation($request.get_ref().meta.as_ref(), $span)?;
             enforce_peer_node_id(&$request, &$request.get_ref().node_id, $span)?;
             let _span = tracing::info_span!($span, %op_id);
             let resp = $self
@@ -600,6 +602,25 @@ fn enforce_peer_node_id<T>(
     let node_id = NodeId::new(requested_node_id.to_string())
         .map_err(|e| Status::invalid_argument(format!("invalid node_id: {}", e)))?;
     verify_peer_matches(request.extensions(), &node_id, method).map_err(Status::from)
+}
+
+/// #972: [`DESIRED_GENERATION_AUTO`] is an in-process BFF→lifecycle handoff,
+/// not part of the wire contract. The lifecycle implementation diverts it to
+/// the durable allocator *before* the non-numeric rejection, so the
+/// server-side adapter must refuse it explicitly for every lifecycle RPC that
+/// carries `RequestMeta`. The in-process adapter (`bff_mutations.rs`) calls
+/// the lifecycle service directly and never passes through this check.
+fn reject_reserved_generation(
+    meta: Option<&proto::RequestMeta>,
+    method: &'static str,
+) -> Result<(), Status> {
+    if meta.is_some_and(|meta| meta.desired_state_version == DESIRED_GENERATION_AUTO) {
+        return Err(Status::invalid_argument(format!(
+            "{method}: desired_state_version '{DESIRED_GENERATION_AUTO}' is reserved for the \
+             in-process BFF handoff and is not valid on the gRPC surface"
+        )));
+    }
+    Ok(())
 }
 
 /// Resolve the authoritative sender node id for a report and pin any
