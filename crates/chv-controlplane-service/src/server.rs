@@ -1960,6 +1960,22 @@ impl proto::lifecycle_service_server::LifecycleService for LifecycleServer {
         .await;
         finish_audited(self.audit.as_ref(), &context, None, None, result).await
     }
+
+    /// #947: `GetOperationStatus` is an internal control-plane → agent
+    /// observation made by the orchestrator through its node client, not an
+    /// operator surface. The control-plane lifecycle therefore does not relay
+    /// it: operators read the same journal through the operations API, and a
+    /// relay here would duplicate the node-scoped read without its audit
+    /// identity.
+    async fn get_operation_status(
+        &self,
+        _request: Request<proto::GetOperationStatusRequest>,
+    ) -> Result<Response<proto::GetOperationStatusResponse>, Status> {
+        Err(Status::unimplemented(
+            "get_operation_status is an internal node observation and is not served by the \
+             control-plane lifecycle",
+        ))
+    }
 }
 
 pub struct ReconcileServer {

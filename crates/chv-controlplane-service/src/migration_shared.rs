@@ -3113,7 +3113,7 @@ mod tests {
 
         // The exact store clear the orchestrator's terminal arms call (#988).
         let cleared = chv_controlplane_store::OperationRepository::new(pool.clone())
-            .clear_volume_snapshot_intent("RestoreVolume", "vol-a", Some(1))
+            .clear_volume_snapshot_intent("RestoreVolume", "vol-a", Some(1), Some("snap-a"))
             .await
             .expect("clear the restore marker");
         assert!(cleared, "the generation-matching marker must be cleared");

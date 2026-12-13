@@ -2247,27 +2247,62 @@ async fn core_terminal_failure_details(
     accepted: &cellhv_core_operations::AcceptedOperation,
 ) -> (String, String) {
     match authority.operation(accepted.operation.id.clone()).await {
-        Ok(entry) => {
-            let code = entry
-                .error
-                .as_ref()
-                .and_then(|error| error.get("code"))
-                .and_then(|value| value.as_str())
-                .unwrap_or("CORE_OPERATION_FAILED")
-                .to_string();
-            let reason = entry
-                .error
-                .as_ref()
-                .and_then(|error| error.get("reason"))
-                .and_then(|value| value.as_str())
-                .map(str::to_string)
-                .unwrap_or_else(|| "core operation is terminal".to_string());
-            (code, reason)
-        }
+        Ok(entry) => core_terminal_failure_details_from_entry(&entry),
         Err(_) => (
             "CORE_OPERATION_FAILED".to_string(),
             "core operation is terminal".to_string(),
         ),
+    }
+}
+
+/// Extract the terminal failure code/reason from an already-read journal row.
+///
+/// This is the single extraction used by both the terminal ack path and the
+/// #947 status read, so a missing or malformed `error` body yields the same
+/// deterministic fallback on both surfaces (a terminal failure is never
+/// reported as success).
+fn core_terminal_failure_details_from_entry(
+    entry: &cellhv_core_operations::OperationJournalEntry,
+) -> (String, String) {
+    let code = entry
+        .error
+        .as_ref()
+        .and_then(|error| error.get("code"))
+        .and_then(|value| value.as_str())
+        .unwrap_or("CORE_OPERATION_FAILED")
+        .to_string();
+    let reason = entry
+        .error
+        .as_ref()
+        .and_then(|error| error.get("reason"))
+        .and_then(|value| value.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| "core operation is terminal".to_string());
+    (code, reason)
+}
+
+/// Map a stored Core journal status (plus the durable restart-interruption
+/// marker) to the #947 read-only observation state.
+///
+/// This is the single state mapping used by `GetOperationStatus`. It is total
+/// over [`cellhv_core_types::OperationStatus`], so the wire-only
+/// `CORE_OPERATION_STATE_UNSPECIFIED` value is never produced from a stored
+/// row — a defensive value the control plane must keep treating as
+/// non-terminal.
+fn core_operation_state_for(
+    status: cellhv_core_types::OperationStatus,
+    restart_interrupted: bool,
+) -> proto::CoreOperationState {
+    use cellhv_core_types::OperationStatus;
+    match status {
+        OperationStatus::Accepted => proto::CoreOperationState::Accepted,
+        OperationStatus::Running if restart_interrupted => {
+            proto::CoreOperationState::InspectRequired
+        }
+        OperationStatus::Running => proto::CoreOperationState::Running,
+        OperationStatus::Succeeded => proto::CoreOperationState::Succeeded,
+        OperationStatus::Failed => proto::CoreOperationState::Failed,
+        OperationStatus::Unsupported => proto::CoreOperationState::Unsupported,
     }
 }
 
@@ -6663,6 +6698,245 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 receiver_url: String::new(),
             }),
         }))
+    }
+
+    /// #947: read-only observation of a core-managed execution operation's
+    /// journal state (`SnapshotVolume`/`CloneVolume`/`SnapshotVm`).
+    ///
+    /// The control plane calls this from its execution poll so a terminal
+    /// journal row terminalises the CP operation even when the terminal ack
+    /// was lost. This handler is strictly read-only: the journal id is
+    /// re-derived with the same helpers the dispatch path uses, exactly one
+    /// row is read, and no completion, resolution, requeue, or event append
+    /// happens.
+    ///
+    /// The row is bound to the request (derived id, external operation id,
+    /// kind, subject, and legacy generation) before any state is reported; a
+    /// mismatch is `IDENTITY_MISMATCH` even for a terminal row. `NOT_FOUND`
+    /// and `IDENTITY_MISMATCH` are successful responses, so the caller can
+    /// distinguish "journal has no matching row" from "the read failed"; a
+    /// read failure is gRPC `UNAVAILABLE`, never a terminal observation.
+    ///
+    /// Legacy-only authority mode answers the typed
+    /// `OBSERVATION_UNSUPPORTED` (this agent implements the RPC but has no
+    /// Core journal), which stays distinct from gRPC `UNIMPLEMENTED` (an
+    /// agent that predates this RPC). This deliberately differs from
+    /// `resolve_inspect_required_operation`, which is a core-only mutation
+    /// and fails closed with `UNIMPLEMENTED`: for a read, "not observable
+    /// here" is a first-class answer the control plane must keep polling on,
+    /// not an RPC that does not exist.
+    async fn get_operation_status(
+        &self,
+        req: Request<proto::GetOperationStatusRequest>,
+    ) -> Result<Response<proto::GetOperationStatusResponse>, Status> {
+        let inner = req.into_inner();
+        let meta = inner
+            .meta
+            .as_ref()
+            .ok_or_else(|| Status::invalid_argument("missing meta"))?;
+        self.ensure_request_targets_this_node(&meta.target_node_id, "get_operation_status")
+            .await?;
+        // `meta.operation_id` is the caller's control-plane operation id (the
+        // journal's external identity), not the derived Core id. Validate it
+        // through the same admission the dispatch path uses; the identifier
+        // constructors only reject empty values.
+        cellhv_core_types::OperationId::new(&meta.operation_id)
+            .map_err(|e| Status::invalid_argument(format!("invalid operation_id: {e}")))?;
+        let kind = proto::CoreOperationKind::try_from(inner.kind).map_err(|_| {
+            Status::invalid_argument(format!("unknown core operation kind {}", inner.kind))
+        })?;
+        let (expected_kind, subject) = match kind {
+            proto::CoreOperationKind::SnapshotVolume => {
+                let volume_id = cellhv_core_types::VolumeId::new(&inner.subject_id)
+                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                (
+                    cellhv_core_types::OperationKind::SnapshotVolume,
+                    cellhv_core_types::OperationSubject::Volume(volume_id),
+                )
+            }
+            proto::CoreOperationKind::CloneVolume => {
+                // The journal subject is the clone TARGET volume (the same
+                // id the dispatch passes as `target_volume_id`); the source
+                // is never the subject.
+                let target_volume_id = cellhv_core_types::VolumeId::new(&inner.subject_id)
+                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                (
+                    cellhv_core_types::OperationKind::CloneVolume,
+                    cellhv_core_types::OperationSubject::Volume(target_volume_id),
+                )
+            }
+            proto::CoreOperationKind::SnapshotVm => {
+                let vm_id = cellhv_core_types::VmId::new(&inner.subject_id)
+                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                (
+                    cellhv_core_types::OperationKind::SnapshotVm,
+                    cellhv_core_types::OperationSubject::Vm(vm_id),
+                )
+            }
+            proto::CoreOperationKind::Unspecified => {
+                return Err(Status::invalid_argument(
+                    "kind is required (SNAPSHOT_VOLUME, CLONE_VOLUME, or SNAPSHOT_VM)",
+                ))
+            }
+        };
+        if inner.generation == 0 {
+            return Err(Status::invalid_argument(
+                "generation must be greater than zero",
+            ));
+        }
+        // Exactly one id-derivation implementation: the same helpers the
+        // dispatch path uses. The caller never supplies the Core id.
+        let derived = match &subject {
+            cellhv_core_types::OperationSubject::Volume(volume_id) => {
+                crate::legacy_core_adapter::legacy_volume_operation_id(
+                    &meta.target_node_id,
+                    volume_id,
+                    &meta.operation_id,
+                )
+            }
+            cellhv_core_types::OperationSubject::Vm(vm_id) => {
+                crate::legacy_core_adapter::legacy_operation_id(
+                    &meta.target_node_id,
+                    vm_id,
+                    &meta.operation_id,
+                )
+            }
+        }
+        .map_err(|e| Status::invalid_argument(e.to_string()))?;
+
+        let (node_id, observed_generation) = {
+            let cache = self.cache.lock().await;
+            (cache.node_id.clone(), cache.observed_generation.clone())
+        };
+        let response = |state: proto::CoreOperationState,
+                        error_code: String,
+                        error_message: String,
+                        recovery_assessment: String| {
+            proto::GetOperationStatusResponse {
+                result: Some(proto::ResultMeta {
+                    operation_id: meta.operation_id.clone(),
+                    status: "ok".to_string(),
+                    node_observed_generation: observed_generation.clone(),
+                    error_code: String::new(),
+                    human_summary: "core operation status observed".to_string(),
+                    receiver_url: String::new(),
+                }),
+                node_id: node_id.clone(),
+                operation: Some(proto::CoreOperationObservation {
+                    state: state as i32,
+                    core_operation_id: derived.as_str().to_string(),
+                    external_operation_id: meta.operation_id.clone(),
+                    kind: kind as i32,
+                    subject_id: inner.subject_id.clone(),
+                    generation: inner.generation,
+                    error_code,
+                    error_message,
+                    recovery_assessment,
+                }),
+            }
+        };
+
+        // Inverse of the legacy-effectors fail-closed rule: a Core journal
+        // observation only exists where a Core journal exists.
+        let Some(authority) = self.core_authority.as_ref() else {
+            return Ok(Response::new(response(
+                proto::CoreOperationState::ObservationUnsupported,
+                String::new(),
+                String::new(),
+                String::new(),
+            )));
+        };
+
+        let entry = match authority.operation(derived.clone()).await {
+            Ok(entry) => entry,
+            Err(cellhv_core_operations::AuthorityActorError::Service(err))
+                if err.class() == cellhv_core_operations::ErrorClass::NotFound =>
+            {
+                return Ok(Response::new(response(
+                    proto::CoreOperationState::NotFound,
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                )));
+            }
+            Err(error) => {
+                // A read failure says nothing about the operation. Never map
+                // it to a terminal observation.
+                return Err(Status::unavailable(format!(
+                    "core journal read failed: {error}"
+                )));
+            }
+        };
+
+        // Bind the row to the request before reporting any state. A row with
+        // a different external id, kind, subject, or generation must never
+        // terminalise the caller's operation, even when that row is terminal.
+        let identity_matches = entry.operation.id == derived
+            && entry.operation.kind == expected_kind
+            && entry.operation.subject == subject
+            && entry.request_metadata.as_ref().is_some_and(|request| {
+                request.external_operation_id == meta.operation_id
+                    && request.legacy_generation == Some(inner.generation)
+            });
+        if !identity_matches {
+            tracing::warn!(
+                core_operation_id = %derived.as_str().escape_debug(),
+                external_operation_id = %meta.operation_id.escape_debug(),
+                requested_kind = ?expected_kind,
+                requested_subject = %subject.as_str().escape_debug(),
+                requested_generation = inner.generation,
+                "core operation status read does not match the journal row identity"
+            );
+            return Ok(Response::new(response(
+                proto::CoreOperationState::IdentityMismatch,
+                String::new(),
+                String::new(),
+                String::new(),
+            )));
+        }
+
+        let state =
+            core_operation_state_for(entry.operation.status, entry.recovery_assessment.is_some());
+        let (error_code, error_message, recovery_assessment) = match state {
+            // A terminal failure is never reported as success: the same
+            // extraction/fallback as the terminal ack path supplies the code
+            // and reason, so a malformed body yields the deterministic
+            // `CORE_OPERATION_FAILED` / "core operation is terminal" pair.
+            proto::CoreOperationState::Failed | proto::CoreOperationState::Unsupported => {
+                let (code, reason) = core_terminal_failure_details_from_entry(&entry);
+                (code, reason, String::new())
+            }
+            // `running` plus the durable restart-interruption marker: the
+            // executor is gone. Diagnostic only; the control plane never
+            // terminalises on it.
+            proto::CoreOperationState::InspectRequired => (
+                String::new(),
+                String::new(),
+                entry
+                    .recovery_assessment
+                    .as_ref()
+                    .map(|record| {
+                        format!(
+                            "revision={} classification={:?} disposition={:?}",
+                            record.revision, record.classification, record.disposition
+                        )
+                    })
+                    .unwrap_or_default(),
+            ),
+            _ => (String::new(), String::new(), String::new()),
+        };
+        tracing::debug!(
+            core_operation_id = %derived.as_str().escape_debug(),
+            external_operation_id = %meta.operation_id.escape_debug(),
+            state = ?state,
+            "observed core operation status"
+        );
+        Ok(Response::new(response(
+            state,
+            error_code,
+            error_message,
+            recovery_assessment,
+        )))
     }
 }
 
@@ -15108,6 +15382,870 @@ mod tests {
         let mut server = test_server();
         server.core_authority = Some(authority.clone());
         (server, authority, dir, join)
+    }
+
+    // ---------------------------------------------------------------------
+    // #947: read-only Core journal status observation
+    // ---------------------------------------------------------------------
+
+    fn core_status_request(
+        operation_id: &str,
+        kind: proto::CoreOperationKind,
+        subject_id: &str,
+        generation: u64,
+    ) -> proto::GetOperationStatusRequest {
+        proto::GetOperationStatusRequest {
+            meta: Some(lifecycle_meta(operation_id, &generation.to_string())),
+            kind: kind as i32,
+            subject_id: subject_id.to_string(),
+            generation,
+        }
+    }
+
+    async fn observe_core_status(
+        server: &AgentServer,
+        request: proto::GetOperationStatusRequest,
+    ) -> Result<proto::GetOperationStatusResponse, Status> {
+        proto::lifecycle_service_server::LifecycleService::get_operation_status(
+            server,
+            Request::new(request),
+        )
+        .await
+        .map(tonic::Response::into_inner)
+    }
+
+    fn status_volume(volume_id: &str) -> cellhv_core_types::VolumeId {
+        cellhv_core_types::VolumeId::new(volume_id).unwrap()
+    }
+
+    /// Submit a journal row whose derived Core id, external operation id,
+    /// subject, and legacy generation are exactly the identity the status
+    /// read must bind to.
+    async fn submit_status_row(
+        authority: &cellhv_core_operations::AuthorityHandle,
+        node_id: &str,
+        kind: proto::CoreOperationKind,
+        subject_id: &str,
+        external_operation_id: &str,
+        generation: u64,
+    ) -> cellhv_core_types::OperationId {
+        let (operation_id, command) = match kind {
+            proto::CoreOperationKind::SnapshotVolume => {
+                let volume_id = status_volume(subject_id);
+                (
+                    crate::legacy_core_adapter::legacy_volume_operation_id(
+                        node_id,
+                        &volume_id,
+                        external_operation_id,
+                    )
+                    .unwrap(),
+                    cellhv_core_operations::MutationCommand::SnapshotVolume {
+                        volume_id,
+                        snapshot_name: "snap-status".to_owned(),
+                        source_generation: cellhv_core_types::ResourceVersion::new(1).unwrap(),
+                    },
+                )
+            }
+            proto::CoreOperationKind::CloneVolume => {
+                let target_volume_id = status_volume(subject_id);
+                (
+                    crate::legacy_core_adapter::legacy_volume_operation_id(
+                        node_id,
+                        &target_volume_id,
+                        external_operation_id,
+                    )
+                    .unwrap(),
+                    cellhv_core_operations::MutationCommand::CloneVolume {
+                        source_volume_id: status_volume("vol-status-clone-source"),
+                        target_volume_id,
+                        snapshot_name: "clone-status".to_owned(),
+                        source_generation: cellhv_core_types::ResourceVersion::new(1).unwrap(),
+                    },
+                )
+            }
+            proto::CoreOperationKind::SnapshotVm => {
+                let vm_id = cellhv_core_types::VmId::new(subject_id).unwrap();
+                (
+                    crate::legacy_core_adapter::legacy_operation_id(
+                        node_id,
+                        &vm_id,
+                        external_operation_id,
+                    )
+                    .unwrap(),
+                    cellhv_core_operations::MutationCommand::SnapshotVm {
+                        vm_id,
+                        snapshot_name: "vm-snap-status".to_owned(),
+                    },
+                )
+            }
+            proto::CoreOperationKind::Unspecified => {
+                panic!("the test helper needs a concrete core operation kind")
+            }
+        };
+        submit_status_row_raw(
+            authority,
+            operation_id.clone(),
+            command,
+            external_operation_id,
+            Some(generation),
+            external_operation_id,
+        )
+        .await;
+        operation_id
+    }
+
+    /// Submit a journal row with independently chosen identity inputs, so a
+    /// test can make one identity component disagree with the rest (the
+    /// anti-misattribution probes).
+    async fn submit_status_row_raw(
+        authority: &cellhv_core_operations::AuthorityHandle,
+        operation_id: cellhv_core_types::OperationId,
+        command: cellhv_core_operations::MutationCommand,
+        external_operation_id: &str,
+        legacy_generation: Option<u64>,
+        scope: &str,
+    ) {
+        authority
+            .submit(cellhv_core_operations::SubmitMutation {
+                operation_id,
+                idempotency_scope: format!("status-tests/{scope}"),
+                idempotency_key: cellhv_core_types::IdempotencyKey::new(format!(
+                    "status-tests-{scope}"
+                ))
+                .unwrap(),
+                expected_vm_version: None,
+                metadata: cellhv_core_types::OperationRequestMetadata {
+                    requested_by: "test-requester".to_owned(),
+                    external_operation_id: external_operation_id.to_owned(),
+                    request_unix_ms: 1,
+                    legacy_generation,
+                },
+                command,
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn claim_status_row(
+        authority: &cellhv_core_operations::AuthorityHandle,
+        operation_id: &cellhv_core_types::OperationId,
+        token: &str,
+    ) -> cellhv_core_operations::AttemptToken {
+        let token = cellhv_core_operations::AttemptToken::new(token).unwrap();
+        assert!(matches!(
+            authority
+                .execution_handle()
+                .claim_attempt(operation_id.clone(), token.clone())
+                .await
+                .unwrap(),
+            cellhv_core_operations::ClaimResult::Acquired(_)
+        ));
+        token
+    }
+
+    async fn finish_status_row(
+        authority: &cellhv_core_operations::AuthorityHandle,
+        operation_id: &cellhv_core_types::OperationId,
+        token: cellhv_core_operations::AttemptToken,
+        outcome: cellhv_core_operations::TerminalOutcome,
+    ) {
+        authority
+            .execution_handle()
+            .finish(operation_id.clone(), token, outcome)
+            .await
+            .unwrap();
+    }
+
+    fn observed_operation(
+        response: proto::GetOperationStatusResponse,
+    ) -> proto::CoreOperationObservation {
+        response
+            .operation
+            .expect("status response carries an observation")
+    }
+
+    /// #947: the read-only status RPC reports every reachable Core journal
+    /// state, with the journal identity echoed for the control plane to
+    /// re-bind. Terminal failure details use the same extraction/fallback as
+    /// the terminal ack path, so a malformed body still yields the
+    /// deterministic `CORE_OPERATION_FAILED` / "core operation is terminal".
+    ///
+    /// `Running` plus the durable restart-interruption marker is
+    /// `INSPECT_REQUIRED` (never terminal), while `Running` without it is in
+    /// flight. The handler must not mutate the journal: the full journal and
+    /// event stream are compared before and after every read below.
+    #[tokio::test]
+    async fn core_operation_status_maps_every_journal_state() {
+        let (server, authority, _dir, join) = shim_server().await;
+        let node = "node-1";
+
+        submit_status_row(
+            &authority,
+            node,
+            proto::CoreOperationKind::SnapshotVolume,
+            "vol-status-accepted",
+            "op-status-accepted",
+            3,
+        )
+        .await;
+
+        let running = submit_status_row(
+            &authority,
+            node,
+            proto::CoreOperationKind::SnapshotVolume,
+            "vol-status-running",
+            "op-status-running",
+            3,
+        )
+        .await;
+        claim_status_row(&authority, &running, "attempt-status-running").await;
+
+        let interrupted = submit_status_row(
+            &authority,
+            node,
+            proto::CoreOperationKind::SnapshotVolume,
+            "vol-status-interrupted",
+            "op-status-interrupted",
+            3,
+        )
+        .await;
+        claim_status_row(&authority, &interrupted, "attempt-status-interrupted").await;
+        authority
+            .execution_handle()
+            .mark_operation_abandoned(interrupted.clone(), "ambiguous".to_owned())
+            .await
+            .unwrap();
+
+        let succeeded = submit_status_row(
+            &authority,
+            node,
+            proto::CoreOperationKind::SnapshotVolume,
+            "vol-status-succeeded",
+            "op-status-succeeded",
+            3,
+        )
+        .await;
+        let token = claim_status_row(&authority, &succeeded, "attempt-status-succeeded").await;
+        finish_status_row(
+            &authority,
+            &succeeded,
+            token,
+            cellhv_core_operations::TerminalOutcome::Succeeded(None),
+        )
+        .await;
+
+        let failed = submit_status_row(
+            &authority,
+            node,
+            proto::CoreOperationKind::SnapshotVolume,
+            "vol-status-failed",
+            "op-status-failed",
+            3,
+        )
+        .await;
+        let token = claim_status_row(&authority, &failed, "attempt-status-failed").await;
+        finish_status_row(
+            &authority,
+            &failed,
+            token,
+            cellhv_core_operations::TerminalOutcome::Failed(serde_json::json!({
+                "code": "SNAPSHOT_IN_USE",
+                "reason": "source volume is attached to vm-live",
+            })),
+        )
+        .await;
+
+        let unsupported = submit_status_row(
+            &authority,
+            node,
+            proto::CoreOperationKind::SnapshotVolume,
+            "vol-status-unsupported",
+            "op-status-unsupported",
+            3,
+        )
+        .await;
+        let token = claim_status_row(&authority, &unsupported, "attempt-status-unsupported").await;
+        finish_status_row(
+            &authority,
+            &unsupported,
+            token,
+            cellhv_core_operations::TerminalOutcome::Unsupported(serde_json::json!({
+                "code": "SNAPSHOT_UNSUPPORTED",
+                "reason": "backend cannot snapshot this volume",
+            })),
+        )
+        .await;
+
+        let malformed = submit_status_row(
+            &authority,
+            node,
+            proto::CoreOperationKind::SnapshotVolume,
+            "vol-status-malformed",
+            "op-status-malformed",
+            3,
+        )
+        .await;
+        let token = claim_status_row(&authority, &malformed, "attempt-status-malformed").await;
+        finish_status_row(
+            &authority,
+            &malformed,
+            token,
+            cellhv_core_operations::TerminalOutcome::Failed(serde_json::json!({})),
+        )
+        .await;
+
+        // Read-only proof: capture the journal and its event stream only
+        // after every state has been produced, then compare after all reads.
+        let journal_before = authority.operations().await.unwrap();
+        let events_before = authority.events_after(0, 1_000).await.unwrap();
+
+        let accepted_obs = observed_operation(
+            observe_core_status(
+                &server,
+                core_status_request(
+                    "op-status-accepted",
+                    proto::CoreOperationKind::SnapshotVolume,
+                    "vol-status-accepted",
+                    3,
+                ),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(
+            accepted_obs.state,
+            proto::CoreOperationState::Accepted as i32,
+            "an unclaimed journal row is accepted"
+        );
+
+        let running_obs = observed_operation(
+            observe_core_status(
+                &server,
+                core_status_request(
+                    "op-status-running",
+                    proto::CoreOperationKind::SnapshotVolume,
+                    "vol-status-running",
+                    3,
+                ),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(
+            running_obs.state,
+            proto::CoreOperationState::Running as i32,
+            "a claimed row without the interruption marker is running"
+        );
+        assert!(
+            running_obs.recovery_assessment.is_empty(),
+            "a live executor has no recovery assessment"
+        );
+
+        let interrupted_response = observe_core_status(
+            &server,
+            core_status_request(
+                "op-status-interrupted",
+                proto::CoreOperationKind::SnapshotVolume,
+                "vol-status-interrupted",
+                3,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(interrupted_response.node_id, node);
+        let interrupted_obs = observed_operation(interrupted_response);
+        assert_eq!(
+            interrupted_obs.state,
+            proto::CoreOperationState::InspectRequired as i32,
+            "running plus the durable marker is inspect-required, never terminal"
+        );
+        assert!(
+            !interrupted_obs.recovery_assessment.is_empty(),
+            "the diagnostic recovery assessment is surfaced"
+        );
+
+        let succeeded_obs = observed_operation(
+            observe_core_status(
+                &server,
+                core_status_request(
+                    "op-status-succeeded",
+                    proto::CoreOperationKind::SnapshotVolume,
+                    "vol-status-succeeded",
+                    3,
+                ),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(
+            succeeded_obs.state,
+            proto::CoreOperationState::Succeeded as i32
+        );
+
+        let failed_obs = observed_operation(
+            observe_core_status(
+                &server,
+                core_status_request(
+                    "op-status-failed",
+                    proto::CoreOperationKind::SnapshotVolume,
+                    "vol-status-failed",
+                    3,
+                ),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(failed_obs.state, proto::CoreOperationState::Failed as i32);
+        assert_eq!(failed_obs.error_code, "SNAPSHOT_IN_USE");
+        assert_eq!(
+            failed_obs.error_message,
+            "source volume is attached to vm-live"
+        );
+
+        let unsupported_obs = observed_operation(
+            observe_core_status(
+                &server,
+                core_status_request(
+                    "op-status-unsupported",
+                    proto::CoreOperationKind::SnapshotVolume,
+                    "vol-status-unsupported",
+                    3,
+                ),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(
+            unsupported_obs.state,
+            proto::CoreOperationState::Unsupported as i32,
+            "a terminal Core refusal is distinct from an observation refusal"
+        );
+        assert_eq!(unsupported_obs.error_code, "SNAPSHOT_UNSUPPORTED");
+
+        let malformed_obs = observed_operation(
+            observe_core_status(
+                &server,
+                core_status_request(
+                    "op-status-malformed",
+                    proto::CoreOperationKind::SnapshotVolume,
+                    "vol-status-malformed",
+                    3,
+                ),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(
+            malformed_obs.state,
+            proto::CoreOperationState::Failed as i32
+        );
+        assert_eq!(
+            malformed_obs.error_code, "CORE_OPERATION_FAILED",
+            "a malformed error body yields the deterministic ack-path fallback"
+        );
+        assert_eq!(malformed_obs.error_message, "core operation is terminal");
+
+        // Echoed identity: the caller can re-bind the answer without ever
+        // supplying the Core operation id itself.
+        assert_eq!(accepted_obs.external_operation_id, "op-status-accepted");
+        assert!(!accepted_obs.core_operation_id.is_empty());
+        assert_eq!(
+            accepted_obs.kind,
+            proto::CoreOperationKind::SnapshotVolume as i32
+        );
+        assert_eq!(accepted_obs.subject_id, "vol-status-accepted");
+        assert_eq!(accepted_obs.generation, 3);
+
+        assert_eq!(
+            authority.operations().await.unwrap(),
+            journal_before,
+            "GetOperationStatus must not mutate the journal"
+        );
+        assert_eq!(
+            authority.events_after(0, 1_000).await.unwrap(),
+            events_before,
+            "GetOperationStatus must not append journal events"
+        );
+
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
+    /// #947: `UNSPECIFIED` is a defensive wire value, not a stored state. The
+    /// mapping is total over the Core status enum, so no journal row can
+    /// produce it, and only the three terminal Core outcomes are terminal.
+    #[test]
+    fn core_operation_state_mapping_is_total_and_never_unspecified() {
+        use cellhv_core_types::OperationStatus;
+        use proto::CoreOperationState;
+
+        assert_eq!(
+            core_operation_state_for(OperationStatus::Accepted, false),
+            CoreOperationState::Accepted
+        );
+        assert_eq!(
+            core_operation_state_for(OperationStatus::Running, false),
+            CoreOperationState::Running
+        );
+        assert_eq!(
+            core_operation_state_for(OperationStatus::Running, true),
+            CoreOperationState::InspectRequired
+        );
+        assert_eq!(
+            core_operation_state_for(OperationStatus::Succeeded, false),
+            CoreOperationState::Succeeded
+        );
+        assert_eq!(
+            core_operation_state_for(OperationStatus::Failed, false),
+            CoreOperationState::Failed
+        );
+        assert_eq!(
+            core_operation_state_for(OperationStatus::Unsupported, false),
+            CoreOperationState::Unsupported
+        );
+        for status in [
+            OperationStatus::Accepted,
+            OperationStatus::Running,
+            OperationStatus::Succeeded,
+            OperationStatus::Failed,
+            OperationStatus::Unsupported,
+        ] {
+            for interrupted in [false, true] {
+                assert_ne!(
+                    core_operation_state_for(status, interrupted),
+                    CoreOperationState::Unspecified,
+                    "a stored {status:?} row must never be reported as unspecified"
+                );
+            }
+        }
+    }
+
+    /// #947: the Core operation id is derived exactly as the dispatch derives
+    /// it, and a clone's journal subject is the TARGET volume. Reading a
+    /// clone against its source is therefore `NOT_FOUND`, never the target's
+    /// state.
+    #[tokio::test]
+    async fn core_operation_status_clone_derives_against_the_target_volume() {
+        let (server, authority, _dir, join) = shim_server().await;
+        let accepted = proto::lifecycle_service_server::LifecycleService::clone_volume(
+            &server,
+            Request::new(proto::CloneVolumeRequest {
+                meta: Some(lifecycle_meta("op-status-clone", "4")),
+                node_id: "node-1".to_string(),
+                source_volume_id: "vol-status-clone-source".to_string(),
+                target_volume_id: "vol-status-clone-target".to_string(),
+            }),
+        )
+        .await
+        .expect("a core-managed clone is accepted for journaling");
+        assert_eq!(
+            accepted.into_inner().result.unwrap().status,
+            chv_common::ACK_STATUS_IN_PROGRESS
+        );
+
+        let target_obs = observed_operation(
+            observe_core_status(
+                &server,
+                core_status_request(
+                    "op-status-clone",
+                    proto::CoreOperationKind::CloneVolume,
+                    "vol-status-clone-target",
+                    4,
+                ),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(
+            target_obs.state,
+            proto::CoreOperationState::Accepted as i32,
+            "the dispatch journals the clone against its target"
+        );
+
+        let source_obs = observed_operation(
+            observe_core_status(
+                &server,
+                core_status_request(
+                    "op-status-clone",
+                    proto::CoreOperationKind::CloneVolume,
+                    "vol-status-clone-source",
+                    4,
+                ),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(
+            source_obs.state,
+            proto::CoreOperationState::NotFound as i32,
+            "the clone source is never the journal subject"
+        );
+
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
+    /// #947: a row whose identity disagrees with the request — external
+    /// operation id, kind, subject, or generation — is `IDENTITY_MISMATCH`,
+    /// even when the row is terminal, so a stale or mis-journaled row can
+    /// never terminalise a different operation.
+    #[tokio::test]
+    async fn core_operation_status_binds_the_journal_identity() {
+        let (server, authority, _dir, join) = shim_server().await;
+        let node = "node-1";
+
+        // External operation id disagrees with the row's metadata.
+        let external_id = crate::legacy_core_adapter::legacy_volume_operation_id(
+            node,
+            &status_volume("vol-status-ext"),
+            "op-status-ext",
+        )
+        .unwrap();
+        submit_status_row_raw(
+            &authority,
+            external_id,
+            cellhv_core_operations::MutationCommand::SnapshotVolume {
+                volume_id: status_volume("vol-status-ext"),
+                snapshot_name: "snap-status-ext".to_owned(),
+                source_generation: cellhv_core_types::ResourceVersion::new(1).unwrap(),
+            },
+            "external-different",
+            Some(3),
+            "external",
+        )
+        .await;
+
+        // Kind disagrees: a SnapshotVolume row probed as a CloneVolume keeps
+        // the same volume-derived journal id.
+        let fixture_command =
+            |volume_id: &str| cellhv_core_operations::MutationCommand::SnapshotVolume {
+                volume_id: status_volume(volume_id),
+                snapshot_name: "snap-status-kind".to_owned(),
+                source_generation: cellhv_core_types::ResourceVersion::new(1).unwrap(),
+            };
+        let kind_id = crate::legacy_core_adapter::legacy_volume_operation_id(
+            node,
+            &status_volume("vol-status-kind"),
+            "op-status-kind",
+        )
+        .unwrap();
+        submit_status_row_raw(
+            &authority,
+            kind_id,
+            fixture_command("vol-status-kind"),
+            "op-status-kind",
+            Some(3),
+            "kind",
+        )
+        .await;
+
+        // Subject disagrees: the id is derived from volume A, the journaled
+        // subject is volume B.
+        let subject_id = crate::legacy_core_adapter::legacy_volume_operation_id(
+            node,
+            &status_volume("vol-status-subject-a"),
+            "op-status-subject",
+        )
+        .unwrap();
+        submit_status_row_raw(
+            &authority,
+            subject_id,
+            fixture_command("vol-status-subject-b"),
+            "op-status-subject",
+            Some(3),
+            "subject",
+        )
+        .await;
+
+        // Generation disagrees, and the row is TERMINAL: a terminal row at
+        // another generation must not terminalise this request.
+        let generation_row = submit_status_row(
+            &authority,
+            node,
+            proto::CoreOperationKind::SnapshotVolume,
+            "vol-status-generation",
+            "op-status-generation",
+            2,
+        )
+        .await;
+        let token =
+            claim_status_row(&authority, &generation_row, "attempt-status-generation").await;
+        finish_status_row(
+            &authority,
+            &generation_row,
+            token,
+            cellhv_core_operations::TerminalOutcome::Succeeded(None),
+        )
+        .await;
+
+        for (label, request) in [
+            (
+                "external operation id",
+                core_status_request(
+                    "op-status-ext",
+                    proto::CoreOperationKind::SnapshotVolume,
+                    "vol-status-ext",
+                    3,
+                ),
+            ),
+            (
+                "kind",
+                core_status_request(
+                    "op-status-kind",
+                    proto::CoreOperationKind::CloneVolume,
+                    "vol-status-kind",
+                    3,
+                ),
+            ),
+            (
+                "subject",
+                core_status_request(
+                    "op-status-subject",
+                    proto::CoreOperationKind::SnapshotVolume,
+                    "vol-status-subject-a",
+                    3,
+                ),
+            ),
+            (
+                "generation",
+                core_status_request(
+                    "op-status-generation",
+                    proto::CoreOperationKind::SnapshotVolume,
+                    "vol-status-generation",
+                    3,
+                ),
+            ),
+        ] {
+            let observation =
+                observed_operation(observe_core_status(&server, request).await.unwrap());
+            assert_eq!(
+                observation.state,
+                proto::CoreOperationState::IdentityMismatch as i32,
+                "{label} disagreement must be an identity mismatch, not a state"
+            );
+        }
+
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
+    /// #947: payload and targeting are validated before the authority is
+    /// touched. An unknown/unspecified kind, an empty subject, or a zero
+    /// generation is `INVALID_ARGUMENT`; a request addressed to another node
+    /// keeps the existing misrouting refusal (`PERMISSION_DENIED`).
+    #[tokio::test]
+    async fn core_operation_status_validates_payload_and_node_target() {
+        let mut server = test_server();
+        server.core_authority = Some(cellhv_core_operations::AuthorityHandle::disconnected());
+        let base = || {
+            core_status_request(
+                "op-status-validate",
+                proto::CoreOperationKind::SnapshotVolume,
+                "vol-status-validate",
+                3,
+            )
+        };
+
+        for (label, request) in [
+            (
+                "unknown kind",
+                proto::GetOperationStatusRequest { kind: 99, ..base() },
+            ),
+            (
+                "unspecified kind",
+                proto::GetOperationStatusRequest {
+                    kind: proto::CoreOperationKind::Unspecified as i32,
+                    ..base()
+                },
+            ),
+            (
+                "empty subject",
+                proto::GetOperationStatusRequest {
+                    subject_id: String::new(),
+                    ..base()
+                },
+            ),
+            (
+                "zero generation",
+                proto::GetOperationStatusRequest {
+                    generation: 0,
+                    ..base()
+                },
+            ),
+            (
+                "missing meta",
+                proto::GetOperationStatusRequest {
+                    meta: None,
+                    ..base()
+                },
+            ),
+        ] {
+            let status = observe_core_status(&server, request)
+                .await
+                .expect_err(label);
+            assert_eq!(status.code(), tonic::Code::InvalidArgument, "{label}");
+        }
+
+        let mut misrouted = base();
+        misrouted.meta.as_mut().unwrap().target_node_id = "node-2".to_string();
+        let status = observe_core_status(&server, misrouted)
+            .await
+            .expect_err("a misrouted status read must be refused");
+        assert_eq!(
+            status.code(),
+            tonic::Code::PermissionDenied,
+            "the node identity guard keeps its existing refusal"
+        );
+    }
+
+    /// #947: a journal read failure says nothing about the operation — it is
+    /// gRPC `UNAVAILABLE`, never a terminal observation, so the control plane
+    /// keeps polling.
+    #[tokio::test]
+    async fn core_operation_status_read_failure_is_unavailable_not_terminal() {
+        let mut server = test_server();
+        server.core_authority = Some(cellhv_core_operations::AuthorityHandle::disconnected());
+        let status = observe_core_status(
+            &server,
+            core_status_request(
+                "op-status-disconnected",
+                proto::CoreOperationKind::SnapshotVolume,
+                "vol-status-disconnected",
+                3,
+            ),
+        )
+        .await
+        .expect_err("a disconnected authority is a read failure");
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+    }
+
+    /// #947: a legacy-only agent implements the RPC but has no Core journal.
+    /// It answers the typed `OBSERVATION_UNSUPPORTED` (a successful response),
+    /// which stays distinct from gRPC `UNIMPLEMENTED` (an agent that predates
+    /// the RPC). This deliberately differs from the core-only resolve
+    /// mutation's fail-closed `UNIMPLEMENTED`; both are non-terminal to the
+    /// control plane.
+    #[tokio::test]
+    async fn core_operation_status_legacy_mode_reports_observation_unsupported() {
+        let server = test_server();
+        let response = observe_core_status(
+            &server,
+            core_status_request(
+                "op-status-legacy",
+                proto::CoreOperationKind::SnapshotVolume,
+                "vol-status-legacy",
+                3,
+            ),
+        )
+        .await
+        .expect("the RPC exists; only the journal is unavailable");
+        let observation = observed_operation(response);
+        assert_eq!(
+            observation.state,
+            proto::CoreOperationState::ObservationUnsupported as i32
+        );
+        assert!(observation.error_code.is_empty());
+        assert!(observation.recovery_assessment.is_empty());
     }
 
     fn desired_state_request(

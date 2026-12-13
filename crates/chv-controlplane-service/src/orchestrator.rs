@@ -6,9 +6,9 @@ use crate::node_endpoint::resolve_node_endpoint;
 use crate::overlay::OverlayManager;
 use chv_config::AgentTransportConfig;
 use chv_controlplane_store::{
-    destroy_lease_gate, CloneRetentionReason, CloneTargetDiscard, DestroyLeaseClearance,
-    DestroyLeaseRow, HypervisorSettingsRepository, HypervisorSettingsRow, NfsMountRecord,
-    NfsMountRepository, NodeRepository, OperationCreateInput, OperationRepository,
+    destroy_lease_gate, snapshot_name_from_correlation, CloneRetentionReason, CloneTargetDiscard,
+    DestroyLeaseClearance, DestroyLeaseRow, HypervisorSettingsRepository, HypervisorSettingsRow,
+    NfsMountRecord, NfsMountRepository, NodeRepository, OperationCreateInput, OperationRepository,
     OperationStatusUpdateInput, SnapshotIntentClear, StorePool, TerminalStatusGuard,
     VolumeLeaseRepository,
 };
@@ -52,6 +52,12 @@ const CORE_OPERATION_PENDING_RETRY_INTERVAL_SECONDS: i64 = 5;
 /// snapshot marker stays fail-closed.
 const CORE_OPERATION_LONG_RUNNING_MESSAGE: &str =
     "the node has not reported a terminal outcome for this operation within the expected window; continuing to poll at a reduced cadence";
+
+/// #947: public-safe poll cause when the node's Core journal reports the
+/// operation restart-interrupted (`inspect_required`). This is an observation,
+/// not a terminal state: only an explicit operator inspection may resolve the
+/// journal row, so the CP keeps polling and the snapshot intent stays set.
+const CORE_OPERATION_INSPECT_REQUIRED_MESSAGE: &str = "the node reports this operation requires operator inspection before it can complete; continuing to poll";
 
 /// Error code written when a lifecycle operation is abandoned because a
 /// newer mutation for the same VM was accepted while this one was still
@@ -198,6 +204,62 @@ fn agent_ack_terminal(
     let error_code = (!accepted && !agent_error_code.is_empty()).then_some(agent_error_code);
     let error_message = if accepted { None } else { Some(human_summary) };
     (final_status, error_code, error_message)
+}
+
+/// #947: the outcome of a `GetOperationStatus` read, as the execution poll
+/// may act on it.
+enum CoreOperationObservation {
+    /// A positively identified terminal journal row. The CP operation is
+    /// terminalised with the same semantics as a terminal agent ack.
+    Terminal {
+        succeeded: bool,
+        error_code: String,
+        error_message: String,
+    },
+    /// The journal reports a restart-interrupted (`InspectRequired`)
+    /// operation. Never terminal: only operator inspection resolves it.
+    InspectRequired { assessment: String },
+    /// Non-terminal, not found, identity mismatch, unsupported observation,
+    /// old agent, timeout, transport failure, or an unbuildable identity.
+    /// The existing fail-closed poll continues unchanged.
+    NonTerminal,
+}
+
+/// #947: build the Core-journal read identity for a core-managed execution
+/// operation from the same persisted row data the dispatch uses.
+///
+/// Returns `None` when the row cannot be bound (not one of the three
+/// execution kinds, no positive desired generation, empty subject), in which
+/// case the poll must not attempt a read.
+///
+/// The subject is exactly the dispatch's journal subject: the source volume
+/// for `SnapshotVolume`, the TARGET volume for `CloneVolume` (the target is
+/// `resource_id`; the source rides `correlation_id` and must never be the
+/// read subject), and the VM for `SnapshotVm`. The agent derives the Core
+/// operation id from this identity — the CP never sends it.
+fn core_operation_status_identity(
+    row: &AcceptedOperationRow,
+) -> Option<(
+    control_plane_node_api::control_plane_node_api::CoreOperationKind,
+    &str,
+    u64,
+)> {
+    use control_plane_node_api::control_plane_node_api::CoreOperationKind;
+    let kind = match row.operation_type.as_str() {
+        "SnapshotVolume" => CoreOperationKind::SnapshotVolume,
+        "CloneVolume" => CoreOperationKind::CloneVolume,
+        "SnapshotVm" => CoreOperationKind::SnapshotVm,
+        _ => return None,
+    };
+    let generation = row
+        .desired_generation
+        .and_then(|generation| u64::try_from(generation).ok())
+        .filter(|generation| *generation > 0)?;
+    let subject_id = row.resource_id.as_str();
+    if subject_id.is_empty() {
+        return None;
+    }
+    Some((kind, subject_id, generation))
 }
 
 /// Returns the id of a newer accepted VM mutation that supersedes `row`,
@@ -2166,7 +2228,8 @@ impl Orchestrator {
                     .await
             }
             "SnapshotVolume" => {
-                let snapshot_name = row.correlation_id.as_deref().unwrap_or("");
+                let snapshot_name =
+                    snapshot_name_from_correlation(row.correlation_id.as_deref()).unwrap_or("");
                 client
                     .snapshot_volume(
                         node_id,
@@ -2179,7 +2242,8 @@ impl Orchestrator {
                     .await
             }
             "RestoreVolume" => {
-                let snapshot_name = row.correlation_id.as_deref().unwrap_or("");
+                let snapshot_name =
+                    snapshot_name_from_correlation(row.correlation_id.as_deref()).unwrap_or("");
                 client
                     .restore_volume(
                         node_id,
@@ -2192,7 +2256,8 @@ impl Orchestrator {
                     .await
             }
             "DeleteVolumeSnapshot" => {
-                let snapshot_name = row.correlation_id.as_deref().unwrap_or("");
+                let snapshot_name =
+                    snapshot_name_from_correlation(row.correlation_id.as_deref()).unwrap_or("");
                 client
                     .delete_volume_snapshot(
                         node_id,
@@ -2786,7 +2851,6 @@ impl Orchestrator {
                 // collapsing to a generic `INTERNAL`/`DISPATCH_FAILED`.
                 let (final_status, error_code, error_message) =
                     agent_ack_terminal(result_meta.as_ref());
-                let accepted = final_status == OperationStatus::Succeeded;
                 let status_update = OperationStatusUpdateInput {
                     operation_id: OperationId::new(row.operation_id.clone()).map_err(|e| {
                         ChvError::Internal {
@@ -2801,264 +2865,7 @@ impl Orchestrator {
                     updated_unix_ms: now_unix_ms(),
                 };
 
-                // #792: a succeeded VM delete is the completion hook for the
-                // volume-retention contract — mark the operation terminal and
-                // detach (never delete) the VM's volumes in one transaction.
-                // A failed delete takes the ordinary status path and leaves
-                // attachments untouched, so the failure never lies.
-                if accepted
-                    && (row.operation_type == "DetachVolume"
-                        || row.operation_type == "DeleteVolume")
-                {
-                    // #876 review: a detached volume still exists and is
-                    // known to the agent, which reports it `Available` on the
-                    // next tick at the same generation. Converging to any
-                    // other steady state here (`Detached`) would be
-                    // immediately overwritten by that equal-generation
-                    // report. Deleted is different: the volume is gone and
-                    // its row is a tombstone.
-                    let runtime_status = if row.operation_type == "DeleteVolume" {
-                        "Deleted"
-                    } else {
-                        "Available"
-                    };
-                    // The detach/delete generation is the operation's desired
-                    // generation. A missing/non-positive value is not invented:
-                    // the operation still terminalizes, but no observed
-                    // generation is stamped.
-                    let observed_generation = row
-                        .desired_generation
-                        .and_then(|generation| u64::try_from(generation).ok())
-                        .filter(|generation| *generation > 0)
-                        .map(Generation::new);
-                    let converged = self
-                        .operation_repo
-                        .complete_volume_mutation_succeeded(
-                            &status_update,
-                            &row.operation_type,
-                            &row.resource_id,
-                            observed_generation,
-                            runtime_status,
-                        )
-                        .await
-                        .map_err(|e| ChvError::Internal {
-                            reason: format!(
-                                "failed to complete {} {} and stamp its observed state: {e}",
-                                row.operation_type, row.operation_id
-                            ),
-                        })?;
-                    if converged {
-                        debug!(
-                            operation_id = %row.operation_id,
-                            volume_id = %row.resource_id,
-                            operation_type = %row.operation_type,
-                            runtime_status,
-                            "volume mutation succeeded; observed row converged"
-                        );
-                    } else {
-                        debug!(
-                            operation_id = %row.operation_id,
-                            volume_id = %row.resource_id,
-                            operation_type = %row.operation_type,
-                            "volume mutation completion did not win the terminal transition"
-                        );
-                    }
-                } else if accepted && row.operation_type == "DeleteVm" {
-                    let cleared = self
-                        .operation_repo
-                        .complete_delete_vm_succeeded(&status_update, &row.resource_id)
-                        .await
-                        .map_err(|e| ChvError::Internal {
-                            reason: format!(
-                                "failed to complete DeleteVm {} and detach its volumes: {e}",
-                                row.operation_id
-                            ),
-                        })?;
-                    if cleared > 0 {
-                        info!(
-                            operation_id = %row.operation_id,
-                            vm_id = %row.resource_id,
-                            detached_volume_attachments = cleared,
-                            "VM delete succeeded; volumes detached and retained"
-                        );
-                    } else {
-                        // `Ok(0)` means the guarded status write matched no
-                        // row (already terminal, or another writer owns the
-                        // transition) OR the VM had no attached volumes; the
-                        // store returns only rows affected, so the message
-                        // must be true for both. Either way this completion
-                        // detached nothing.
-                        info!(
-                            operation_id = %row.operation_id,
-                            vm_id = %row.resource_id,
-                            detached_volume_attachments = cleared,
-                            "DeleteVm completion detached no volume attachments by this completion"
-                        );
-                    }
-                } else if !accepted
-                    && matches!(row.operation_type.as_str(), "AttachVolume" | "DetachVolume")
-                {
-                    // M2 + review major 4 + #988 round 2: a terminal
-                    // Attach/Detach failure means the agent never reached the
-                    // accept-time desired topology. Revert the optimistic
-                    // `attached_vm_id` (to the prior attachment for a failed
-                    // attach, or the still-live one for a failed detach) in
-                    // the SAME transaction as the terminal status write and
-                    // the snapshot-marker clear, so a failed status write can
-                    // never leave a redispatched row behind an already
-                    // reverted topology. The revert is generation-CAS'd, so a
-                    // newer intent is never clobbered. The failed operation
-                    // row (with the agent's typed code) remains the
-                    // operator-visible repair signal.
-                    let applied = self
-                        .complete_terminal_and_clear_snapshot_intent(
-                            row,
-                            &status_update,
-                            TerminalStatusGuard::Unconditional,
-                        )
-                        .await?;
-                    if !applied {
-                        debug!(
-                            operation_id = %row.operation_id,
-                            volume_id = %row.resource_id,
-                            operation_type = %row.operation_type,
-                            "volume mutation failure did not win the terminal transition"
-                        );
-                    }
-                } else if !accepted
-                    && row.operation_type == "CloneVolume"
-                    && clone_refusal_code_is_pre_publish(status_update.error_code.as_deref())
-                {
-                    // #979: only a refusal from the operation's single
-                    // dispatch is provably pre-publish (the store enforces
-                    // `dispatch_attempts = 1`). A re-dispatched operation may
-                    // have published `{target}.img` on an earlier attempt
-                    // (#959), so its target is retained. Terminalize the
-                    // operation in every case; the Failed row (with the
-                    // agent's typed code) remains the operator-visible
-                    // evidence. A row without the structural source/generation
-                    // falls back to the ordinary terminal write — never skip
-                    // the outcome.
-                    match clone_target_discard(row) {
-                        Some(discard) => {
-                            let completion = self
-                                .operation_repo
-                                .complete_clone_refusal_and_discard_target(
-                                    &status_update,
-                                    &discard,
-                                )
-                                .await
-                                .map_err(|e| ChvError::Internal {
-                                    reason: format!(
-                                        "failed to complete refused clone {} and discard its materialized target: {e}",
-                                        row.operation_id
-                                    ),
-                                })?;
-                            if completion.target_discarded {
-                                info!(
-                                    operation_id = %row.operation_id,
-                                    target_volume_id = %row.resource_id,
-                                    status_applied = completion.status_applied,
-                                    target_discarded = completion.target_discarded,
-                                    "first-dispatch clone refusal; unmaterialized target discarded"
-                                );
-                            } else if completion.status_applied {
-                                let detail = match completion.retention {
-                                    Some(CloneRetentionReason::UnknownDispatchHistory) => {
-                                        "target retained: the operation's dispatch history is missing or zero (pre-migration row), so an earlier publish cannot be excluded and the target is retained for operator repair (#959)"
-                                    }
-                                    Some(CloneRetentionReason::Redispatched) => {
-                                        "target retained: the operation was dispatched more than once, so an earlier attempt may have published its artifact (#959)"
-                                    }
-                                    Some(CloneRetentionReason::Dependent) => {
-                                        "target retained: a dependent clone intent or another volume operation still references it"
-                                    }
-                                    _ => "target retained: a structural discard guard refused",
-                                };
-                                warn!(
-                                    operation_id = %row.operation_id,
-                                    target_volume_id = %row.resource_id,
-                                    status_applied = completion.status_applied,
-                                    target_discarded = completion.target_discarded,
-                                    retention = ?completion.retention,
-                                    "{detail}"
-                                );
-                            } else {
-                                info!(
-                                    operation_id = %row.operation_id,
-                                    target_volume_id = %row.resource_id,
-                                    retention = ?completion.retention,
-                                    "clone refusal already recorded; this call discarded no target"
-                                );
-                            }
-                        }
-                        None => {
-                            warn!(
-                                operation_id = %row.operation_id,
-                                target_volume_id = %row.resource_id,
-                                correlation_id = ?row.correlation_id,
-                                "clone refusal lacks the source/generation needed to discard its target; recording the terminal failure only"
-                            );
-                            self.operation_repo
-                                .update_status(&status_update)
-                                .await
-                                .map_err(|e| ChvError::Internal {
-                                    reason: format!("failed to mark operation terminal: {e}"),
-                                })?;
-                        }
-                    }
-                } else {
-                    // #988 round 2: the terminal status write (success or the
-                    // agent's typed failure) and the snapshot-marker clear
-                    // commit in one transaction, so a crash cannot leave a
-                    // terminal snapshot-family operation with its in-flight
-                    // marker set. The generation CAS keeps an older
-                    // operation's completion from clearing a newer intent.
-                    self.complete_terminal_and_clear_snapshot_intent(
-                        row,
-                        &status_update,
-                        TerminalStatusGuard::Unconditional,
-                    )
-                    .await?;
-                }
-
-                // For successful resize, apply the new size to volumes.capacity_bytes
-                if accepted && row.operation_type == "ResizeVolume" {
-                    if let Some(new_size) =
-                        resize_payload_bytes(row.correlation_id.as_deref(), &row.idempotency_key)
-                    {
-                        let volume_id = &row.resource_id;
-                        if let Err(e) =
-                            sqlx::query("UPDATE volumes SET capacity_bytes = ? WHERE volume_id = ?")
-                                .bind(new_size)
-                                .bind(volume_id)
-                                .execute(&self.pool)
-                                .await
-                        {
-                            tracing::error!(
-                                operation_id = %row.operation_id,
-                                volume_id = %volume_id,
-                                new_size = new_size,
-                                error = %e,
-                                "failed to persist resized capacity after successful dispatch"
-                            );
-                        }
-                        if let Err(e) = sqlx::query(
-                            "UPDATE volume_desired_state SET resize_to_bytes = NULL WHERE volume_id = ?"
-                        )
-                        .bind(volume_id)
-                        .execute(&self.pool)
-                        .await
-                        {
-                            tracing::error!(
-                                operation_id = %row.operation_id,
-                                volume_id = %volume_id,
-                                error = %e,
-                                "failed to clear resize_to_bytes after successful dispatch"
-                            );
-                        }
-                    }
-                }
+                self.apply_terminal_ack_outcome(row, &status_update).await?;
 
                 info!(
                     operation_id = %row.operation_id,
@@ -3304,6 +3111,545 @@ impl Orchestrator {
         }
     }
 
+    /// Apply the terminal status write and its side effects for an operation
+    /// whose executor outcome is known (`Succeeded`/`Failed`).
+    ///
+    /// Shared by the agent-ack path (#936/#938) and the #947 Core-journal
+    /// status read: the terminal status write and every follow-up side effect
+    /// (volume topology, clone target discard/retention, the `snapshot_op`
+    /// intent, resized capacity) are identical for both observations, so they
+    /// live in exactly one place.
+    ///
+    /// Both callers use [`TerminalStatusGuard::ActiveOnly`], so a late ack can
+    /// never overwrite a terminal row (including `NODE_REMOVED`, `Stale`, or a
+    /// status this very observation already applied). Side effects run only
+    /// when THIS call applied the status write, so a racing writer (an ack and
+    /// a status read) can never apply them twice.
+    ///
+    /// The terminal status write and the generation-fenced `snapshot_op` clear
+    /// commit in ONE transaction (#988 round 2), so a crash or SQL error can
+    /// never leave a terminal operation with its in-flight marker set forever.
+    async fn apply_terminal_ack_outcome(
+        &self,
+        row: &AcceptedOperationRow,
+        status_update: &OperationStatusUpdateInput,
+    ) -> Result<bool, ChvError> {
+        let accepted = status_update.status == OperationStatus::Succeeded;
+        let mut applied = true;
+
+        // #792: a succeeded VM delete is the completion hook for the
+        // volume-retention contract — mark the operation terminal and
+        // detach (never delete) the VM's volumes in one transaction.
+        // A failed delete takes the ordinary status path and leaves
+        // attachments untouched, so the failure never lies.
+        if accepted
+            && (row.operation_type == "DetachVolume" || row.operation_type == "DeleteVolume")
+        {
+            // #876 review: a detached volume still exists and is
+            // known to the agent, which reports it `Available` on the
+            // next tick at the same generation. Converging to any
+            // other steady state here (`Detached`) would be
+            // immediately overwritten by that equal-generation
+            // report. Deleted is different: the volume is gone and
+            // its row is a tombstone.
+            let runtime_status = if row.operation_type == "DeleteVolume" {
+                "Deleted"
+            } else {
+                "Available"
+            };
+            // The detach/delete generation is the operation's desired
+            // generation. A missing/non-positive value is not invented:
+            // the operation still terminalizes, but no observed
+            // generation is stamped.
+            let observed_generation = row
+                .desired_generation
+                .and_then(|generation| u64::try_from(generation).ok())
+                .filter(|generation| *generation > 0)
+                .map(Generation::new);
+            let converged = self
+                .operation_repo
+                .complete_volume_mutation_succeeded(
+                    status_update,
+                    &row.operation_type,
+                    &row.resource_id,
+                    observed_generation,
+                    runtime_status,
+                )
+                .await
+                .map_err(|e| ChvError::Internal {
+                    reason: format!(
+                        "failed to complete {} {} and stamp its observed state: {e}",
+                        row.operation_type, row.operation_id
+                    ),
+                })?;
+            applied = converged;
+            if converged {
+                debug!(
+                    operation_id = %row.operation_id,
+                    volume_id = %row.resource_id,
+                    operation_type = %row.operation_type,
+                    runtime_status,
+                    "volume mutation succeeded; observed row converged"
+                );
+            } else {
+                debug!(
+                    operation_id = %row.operation_id,
+                    volume_id = %row.resource_id,
+                    operation_type = %row.operation_type,
+                    "volume mutation completion did not win the terminal transition"
+                );
+            }
+        } else if accepted && row.operation_type == "DeleteVm" {
+            let cleared = self
+                .operation_repo
+                .complete_delete_vm_succeeded(status_update, &row.resource_id)
+                .await
+                .map_err(|e| ChvError::Internal {
+                    reason: format!(
+                        "failed to complete DeleteVm {} and detach its volumes: {e}",
+                        row.operation_id
+                    ),
+                })?;
+            if cleared > 0 {
+                info!(
+                    operation_id = %row.operation_id,
+                    vm_id = %row.resource_id,
+                    detached_volume_attachments = cleared,
+                    "VM delete succeeded; volumes detached and retained"
+                );
+            } else {
+                // `Ok(0)` means the guarded status write matched no
+                // row (already terminal, or another writer owns the
+                // transition) OR the VM had no attached volumes; the
+                // store returns only rows affected, so the message
+                // must be true for both. Either way this completion
+                // detached nothing.
+                info!(
+                    operation_id = %row.operation_id,
+                    vm_id = %row.resource_id,
+                    detached_volume_attachments = cleared,
+                    "DeleteVm completion detached no volume attachments by this completion"
+                );
+            }
+        } else if !accepted
+            && matches!(row.operation_type.as_str(), "AttachVolume" | "DetachVolume")
+        {
+            // M2 + review major 4: a terminal Attach/Detach failure
+            // means the agent never reached the accept-time desired
+            // topology. Revert the optimistic `attached_vm_id` (to the
+            // prior attachment for a failed attach, or the still-live
+            // one for a failed detach) in the SAME transaction as the
+            // terminal status write and the snapshot-marker clear, so a
+            // failed status write can never leave a redispatched row
+            // behind an already reverted topology. The revert is
+            // generation-CAS'd, so a newer intent is never clobbered.
+            // The failed operation row (with the agent's typed code)
+            // remains the operator-visible repair signal.
+            let reverted = self
+                .complete_terminal_and_clear_snapshot_intent(
+                    row,
+                    status_update,
+                    TerminalStatusGuard::ActiveOnly,
+                )
+                .await?;
+            applied = reverted;
+            if !reverted {
+                debug!(
+                    operation_id = %row.operation_id,
+                    volume_id = %row.resource_id,
+                    operation_type = %row.operation_type,
+                    "volume mutation failure did not win the terminal transition"
+                );
+            }
+        } else if !accepted
+            && row.operation_type == "CloneVolume"
+            && clone_refusal_code_is_pre_publish(status_update.error_code.as_deref())
+        {
+            // #979: only a refusal from the operation's single
+            // dispatch is provably pre-publish (the store enforces
+            // `dispatch_attempts = 1`). A re-dispatched operation may
+            // have published `{target}.img` on an earlier attempt
+            // (#959), so its target is retained. Terminalize the
+            // operation in every case; the Failed row (with the
+            // agent's typed code) remains the operator-visible
+            // evidence. A row without the structural source/generation
+            // falls back to the ordinary terminal write — never skip
+            // the outcome.
+            match clone_target_discard(row) {
+                Some(discard) => {
+                    let completion = self
+                        .operation_repo
+                        .complete_clone_refusal_and_discard_target(
+                            status_update,
+                            &discard,
+                        )
+                        .await
+                        .map_err(|e| ChvError::Internal {
+                            reason: format!(
+                                "failed to complete refused clone {} and discard its materialized target: {e}",
+                                row.operation_id
+                            ),
+                        })?;
+                    applied = completion.status_applied;
+                    if completion.target_discarded {
+                        info!(
+                            operation_id = %row.operation_id,
+                            target_volume_id = %row.resource_id,
+                            status_applied = completion.status_applied,
+                            target_discarded = completion.target_discarded,
+                            "first-dispatch clone refusal; unmaterialized target discarded"
+                        );
+                    } else if completion.status_applied {
+                        let detail = match completion.retention {
+                            Some(CloneRetentionReason::UnknownDispatchHistory) => {
+                                "target retained: the operation's dispatch history is missing or zero (pre-migration row), so an earlier publish cannot be excluded and the target is retained for operator repair (#959)"
+                            }
+                            Some(CloneRetentionReason::Redispatched) => {
+                                "target retained: the operation was dispatched more than once, so an earlier attempt may have published its artifact (#959)"
+                            }
+                            Some(CloneRetentionReason::Dependent) => {
+                                "target retained: a dependent clone intent or another volume operation still references it"
+                            }
+                            _ => "target retained: a structural discard guard refused",
+                        };
+                        warn!(
+                            operation_id = %row.operation_id,
+                            target_volume_id = %row.resource_id,
+                            status_applied = completion.status_applied,
+                            target_discarded = completion.target_discarded,
+                            retention = ?completion.retention,
+                            "{detail}"
+                        );
+                    } else {
+                        info!(
+                            operation_id = %row.operation_id,
+                            target_volume_id = %row.resource_id,
+                            retention = ?completion.retention,
+                            "clone refusal already recorded; this call discarded no target"
+                        );
+                    }
+                }
+                None => {
+                    warn!(
+                        operation_id = %row.operation_id,
+                        target_volume_id = %row.resource_id,
+                        correlation_id = ?row.correlation_id,
+                        "clone refusal lacks the source/generation needed to discard its target; recording the terminal failure only"
+                    );
+                    applied = self
+                        .complete_terminal_and_clear_snapshot_intent(
+                            row,
+                            status_update,
+                            TerminalStatusGuard::ActiveOnly,
+                        )
+                        .await?;
+                }
+            }
+        } else {
+            // The terminal status and the generation-fenced `snapshot_op`
+            // clear commit together (#988). A guarded `ActiveOnly` transition
+            // never overwrites a row another writer already terminalised.
+            applied = self
+                .complete_terminal_and_clear_snapshot_intent(
+                    row,
+                    status_update,
+                    TerminalStatusGuard::ActiveOnly,
+                )
+                .await?;
+        }
+
+        if !applied {
+            // A racing writer (a terminal ack, another poll, node removal) won
+            // the terminal transition. Its call owns the side effects; this
+            // call must not repeat them.
+            return Ok(false);
+        }
+
+        // For successful resize, apply the new size to volumes.capacity_bytes
+        if accepted && row.operation_type == "ResizeVolume" {
+            if let Some(new_size) =
+                resize_payload_bytes(row.correlation_id.as_deref(), &row.idempotency_key)
+            {
+                let volume_id = &row.resource_id;
+                if let Err(e) =
+                    sqlx::query("UPDATE volumes SET capacity_bytes = ? WHERE volume_id = ?")
+                        .bind(new_size)
+                        .bind(volume_id)
+                        .execute(&self.pool)
+                        .await
+                {
+                    tracing::error!(
+                        operation_id = %row.operation_id,
+                        volume_id = %volume_id,
+                        new_size = new_size,
+                        error = %e,
+                        "failed to persist resized capacity after successful dispatch"
+                    );
+                }
+                if let Err(e) = sqlx::query(
+                    "UPDATE volume_desired_state SET resize_to_bytes = NULL WHERE volume_id = ?",
+                )
+                .bind(volume_id)
+                .execute(&self.pool)
+                .await
+                {
+                    tracing::error!(
+                        operation_id = %row.operation_id,
+                        volume_id = %volume_id,
+                        error = %e,
+                        "failed to clear resize_to_bytes after successful dispatch"
+                    );
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// #947: terminalise a CP operation from a positively identified terminal
+    /// Core journal observation.
+    ///
+    /// This is the same terminalisation a terminal agent ack performs: the
+    /// status write and every side effect go through
+    /// [`Self::apply_terminal_ack_outcome`] with the guarded transition, so a
+    /// concurrent writer wins once and only the winner applies side effects.
+    /// Returns `true` when this call applied the terminal write.
+    async fn terminalise_observed_core_operation(
+        &self,
+        row: &AcceptedOperationRow,
+        succeeded: bool,
+        error_code: String,
+        error_message: String,
+    ) -> Result<bool, ChvError> {
+        let status_update = OperationStatusUpdateInput {
+            operation_id: OperationId::new(row.operation_id.clone()).map_err(|e| {
+                ChvError::Internal {
+                    reason: format!("invalid operation_id: {e}"),
+                }
+            })?,
+            status: if succeeded {
+                OperationStatus::Succeeded
+            } else {
+                OperationStatus::Failed
+            },
+            error_code: (!succeeded && !error_code.is_empty()).then_some(error_code),
+            error_message: (!succeeded).then_some(error_message),
+            observed_generation: None,
+            updated_by: Some("orchestrator".into()),
+            updated_unix_ms: now_unix_ms(),
+        };
+        let applied = self.apply_terminal_ack_outcome(row, &status_update).await?;
+        metrics::counter!("orchestrator_core_operation_status_terminal_total").increment(1);
+        info!(
+            operation_id = %row.operation_id,
+            operation_type = %row.operation_type,
+            status = status_update.status.as_str(),
+            applied,
+            "terminal core operation observed in the node journal; reconciling the control-plane operation"
+        );
+        Ok(applied)
+    }
+
+    /// #947: read the node's Core journal for one execution operation and
+    /// classify the outcome for the poll.
+    ///
+    /// Returns [`CoreOperationObservation::NonTerminal`] for every outcome
+    /// that is not a positively identified terminal row: non-terminal states,
+    /// `NOT_FOUND`, `IDENTITY_MISMATCH`, `OBSERVATION_UNSUPPORTED`,
+    /// `UNSPECIFIED`, an old agent (`UNIMPLEMENTED`), timeout, transport
+    /// failure, and any control-plane-side identity disagreement. A read is an
+    /// observation aid; it terminalises nothing on its own. `None` means the
+    /// read could not be attempted (unbuildable identity), which is treated
+    /// identically.
+    async fn observe_core_operation_status(
+        &self,
+        row: &AcceptedOperationRow,
+    ) -> Option<CoreOperationObservation> {
+        use control_plane_node_api::control_plane_node_api::CoreOperationState;
+        let node_id = row.node_id.as_deref()?;
+        let (kind, subject_id, generation) = core_operation_status_identity(row)?;
+        let node_repo = NodeRepository::new(self.pool.clone());
+        let resolved = match resolve_node_endpoint(&node_repo, &self.agent_transport, node_id).await
+        {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                debug!(
+                    operation_id = %row.operation_id,
+                    node_id,
+                    error = %error,
+                    "cannot resolve the node endpoint for the core operation status read; keeping the fail-closed poll"
+                );
+                return Some(CoreOperationObservation::NonTerminal);
+            }
+        };
+        let mut client = match self
+            .node_client_pool
+            .get_or_connect(node_id, &resolved)
+            .await
+        {
+            Ok(client) => client,
+            Err(error) => {
+                debug!(
+                    operation_id = %row.operation_id,
+                    node_id,
+                    error = %error,
+                    "cannot connect to the node for the core operation status read; keeping the fail-closed poll"
+                );
+                return Some(CoreOperationObservation::NonTerminal);
+            }
+        };
+        let response = match client
+            .get_operation_status(
+                node_id,
+                &row.operation_id,
+                kind,
+                subject_id,
+                generation,
+                None,
+            )
+            .await
+        {
+            Ok(response) => response,
+            Err(ChvError::Unimplemented { .. }) => {
+                // An agent that predates #947. This must never reach the
+                // dispatch `Unimplemented` fast-fail path: it is only the
+                // observation that is unavailable.
+                debug!(
+                    operation_id = %row.operation_id,
+                    node_id,
+                    "agent does not implement GetOperationStatus; keeping the fail-closed poll"
+                );
+                return Some(CoreOperationObservation::NonTerminal);
+            }
+            Err(error) => {
+                if matches!(error, ChvError::BackendUnavailable { .. }) {
+                    self.node_client_pool.evict(node_id);
+                }
+                debug!(
+                    operation_id = %row.operation_id,
+                    node_id,
+                    error = %error,
+                    "core operation status read failed; keeping the fail-closed poll"
+                );
+                return Some(CoreOperationObservation::NonTerminal);
+            }
+        };
+
+        let Some(operation) = response.operation else {
+            warn!(
+                operation_id = %row.operation_id,
+                node_id,
+                "agent returned no core operation observation; keeping the fail-closed poll"
+            );
+            return Some(CoreOperationObservation::NonTerminal);
+        };
+        // Re-bind the echoed identity on the control-plane side. The agent
+        // already refused a mismatched row; this second check keeps a buggy or
+        // stale agent answer from terminalising a different operation (for
+        // example a replayed answer for a replaced row at another generation).
+        let identity_matches = response.node_id == node_id
+            && !operation.core_operation_id.is_empty()
+            && operation.external_operation_id == row.operation_id
+            && operation.kind == kind as i32
+            && operation.subject_id == subject_id
+            && operation.generation == generation
+            && response
+                .result
+                .as_ref()
+                .is_some_and(|result| result.operation_id == row.operation_id);
+        if !identity_matches {
+            warn!(
+                operation_id = %row.operation_id,
+                node_id,
+                core_operation_id = %operation.core_operation_id.escape_debug(),
+                echoed_kind = operation.kind,
+                echoed_subject = %operation.subject_id.escape_debug(),
+                echoed_generation = operation.generation,
+                "core operation status response does not match the requested identity; keeping the fail-closed poll"
+            );
+            return Some(CoreOperationObservation::NonTerminal);
+        }
+
+        let state = match CoreOperationState::try_from(operation.state) {
+            Ok(state) => state,
+            Err(_) => {
+                // A wire value this build does not know is never terminal.
+                warn!(
+                    operation_id = %row.operation_id,
+                    state = operation.state,
+                    "agent returned an unknown core operation state; keeping the fail-closed poll"
+                );
+                return Some(CoreOperationObservation::NonTerminal);
+            }
+        };
+        match state {
+            CoreOperationState::Succeeded => {
+                // Route the outcome through the ack translator so a status
+                // read and a terminal ack produce the identical operation
+                // representation.
+                let ack = control_plane_node_api::control_plane_node_api::ResultMeta {
+                    operation_id: row.operation_id.clone(),
+                    status: chv_common::ACK_STATUS_OK.to_string(),
+                    node_observed_generation: String::new(),
+                    error_code: String::new(),
+                    human_summary: format!(
+                        "core operation {} succeeded",
+                        operation.core_operation_id
+                    ),
+                    receiver_url: String::new(),
+                };
+                let (status, error_code, error_message) = agent_ack_terminal(Some(&ack));
+                Some(CoreOperationObservation::Terminal {
+                    succeeded: status == OperationStatus::Succeeded,
+                    error_code: error_code.unwrap_or_default(),
+                    error_message: error_message.unwrap_or_default(),
+                })
+            }
+            CoreOperationState::Failed | CoreOperationState::Unsupported => {
+                let reason = if operation.error_message.trim().is_empty() {
+                    "core operation is terminal".to_string()
+                } else {
+                    operation.error_message.clone()
+                };
+                let state_name = if state == CoreOperationState::Unsupported {
+                    "unsupported"
+                } else {
+                    "failed"
+                };
+                let ack = control_plane_node_api::control_plane_node_api::ResultMeta {
+                    operation_id: row.operation_id.clone(),
+                    status: chv_common::ACK_STATUS_FAILED.to_string(),
+                    node_observed_generation: String::new(),
+                    // The agent already applied the terminal-ack extraction
+                    // and fallback (`CORE_OPERATION_FAILED`), so the CP
+                    // preserves the code exactly as a terminal ack would.
+                    error_code: operation.error_code.clone(),
+                    human_summary: format!(
+                        "core operation {} is terminally {}: {}",
+                        operation.core_operation_id, state_name, reason
+                    ),
+                    receiver_url: String::new(),
+                };
+                let (status, error_code, error_message) = agent_ack_terminal(Some(&ack));
+                Some(CoreOperationObservation::Terminal {
+                    succeeded: status == OperationStatus::Succeeded,
+                    error_code: error_code.unwrap_or_default(),
+                    error_message: error_message.unwrap_or_default(),
+                })
+            }
+            CoreOperationState::InspectRequired => {
+                Some(CoreOperationObservation::InspectRequired {
+                    assessment: operation.recovery_assessment.clone(),
+                })
+            }
+            CoreOperationState::Accepted
+            | CoreOperationState::Running
+            | CoreOperationState::NotFound
+            | CoreOperationState::IdentityMismatch
+            | CoreOperationState::ObservationUnsupported
+            | CoreOperationState::Unspecified => Some(CoreOperationObservation::NonTerminal),
+        }
+    }
+
     /// #938: keep a core-managed async operation alive while the agent's Core
     /// executor is still working (or while its execution state is unknown).
     ///
@@ -3325,14 +3671,23 @@ impl Orchestrator {
     /// row keeps polling at the slower
     /// [`CORE_OPERATION_DEGRADED_POLL_INTERVAL_SECONDS`] cadence and records a
     /// public-safe long-running cause. It is deliberately NOT terminalised: a
-    /// CP timeout is not an executor terminal state, and clearing
-    /// `snapshot_op` here would leak the marker (there is no CP->Core
-    /// reconciliation). Only the agent's terminal ack (or the existing
-    /// deterministic terminal paths such as NODE_REMOVED / superseded intent)
-    /// may end these operations. Residual operator action: an operation that
-    /// stays long-running is visible via its `error_message`/log/metric and
-    /// must be resolved by the executor reaching a terminal state or by an
-    /// operator-driven node/volume repair.
+    /// CP timeout is not an executor terminal state.
+    ///
+    /// #947 adds a real observation: before scheduling the retry the poll
+    /// reads the node's Core journal through `GetOperationStatus`. A terminal
+    /// row that is positively bound to this operation and generation
+    /// terminalises the CP row exactly like a terminal ack (same guarded
+    /// transition, same side effects, `snapshot_op` cleared only at the
+    /// matching generation). A non-terminal row, `inspect_required` (surfaced
+    /// in the public-safe message and a metric, never terminal),
+    /// `not_found`, `identity_mismatch`, `observation_unsupported`, an old
+    /// agent (`UNIMPLEMENTED`), or any transport/timeout failure keeps this
+    /// poll: retry budget unchanged, marker retained, no terminal write.
+    /// `inspect_required` needs an operator resolution; an unavailable journal
+    /// stays fail-closed. Residual operator action: an operation that stays
+    /// long-running is visible via its `error_message`/log/metric and must be
+    /// resolved by the executor reaching a terminal state, an operator
+    /// inspection resolution, or an operator-driven node/volume repair.
     async fn poll_core_operation_execution(
         &self,
         row: &AcceptedOperationRow,
@@ -3381,6 +3736,37 @@ impl Orchestrator {
             CORE_OPERATION_POLL_INTERVAL_SECONDS
         };
 
+        // #947: turn the poll into a real observation. Read the node's Core
+        // journal before scheduling another retry:
+        //
+        // * a positively identified terminal row terminalises the operation
+        //   exactly like a terminal agent ack, through the same guarded
+        //   transition and side effects, and nothing is re-scheduled;
+        // * `inspect_required` is surfaced (public-safe message + metric) but
+        //   never terminalised;
+        // * every other outcome — non-terminal, not found, identity mismatch,
+        //   observation unsupported, old agent (UNIMPLEMENTED), timeout,
+        //   transport failure — falls through to the existing fail-closed poll
+        //   with `retry_count` unchanged, the marker retained, and no terminal
+        //   write. There is still no CP timeout and no terminalisation from
+        //   elapsed time or absence.
+        let mut inspect_required: Option<String> = None;
+        match self.observe_core_operation_status(row).await {
+            Some(CoreOperationObservation::Terminal {
+                succeeded,
+                error_code,
+                error_message,
+            }) => {
+                self.terminalise_observed_core_operation(row, succeeded, error_code, error_message)
+                    .await?;
+                return Ok(());
+            }
+            Some(CoreOperationObservation::InspectRequired { assessment }) => {
+                inspect_required = Some(assessment);
+            }
+            Some(CoreOperationObservation::NonTerminal) | None => {}
+        }
+
         // Poll without burning the failure budget: a still-running (or
         // unknown-state) executor is not a dispatch failure.
         let retry_count: i32 =
@@ -3391,7 +3777,9 @@ impl Orchestrator {
                 .unwrap_or(0);
         let next_retry_at =
             chv_common::datetime::format_rfc3339(now + time::Duration::seconds(interval));
-        let message = if degraded {
+        let message = if inspect_required.is_some() {
+            CORE_OPERATION_INSPECT_REQUIRED_MESSAGE
+        } else if degraded {
             CORE_OPERATION_LONG_RUNNING_MESSAGE
         } else {
             observation_message
@@ -3412,7 +3800,17 @@ impl Orchestrator {
                 ),
             })?;
 
-        if degraded {
+        if let Some(assessment) = inspect_required {
+            metrics::counter!("orchestrator_core_operation_inspect_required_total").increment(1);
+            warn!(
+                operation_id = %row.operation_id,
+                operation_type = %row.operation_type,
+                retry_count,
+                next_retry_at = %next_retry_at,
+                recovery_assessment = %assessment,
+                "core operation is restart-interrupted (inspect required) on the node; keeping the fail-closed poll and the snapshot intent until an operator resolves it"
+            );
+        } else if degraded {
             metrics::counter!("orchestrator_core_operation_long_running_total").increment(1);
             warn!(
                 operation_id = %row.operation_id,
@@ -3588,6 +3986,10 @@ impl Orchestrator {
         } else {
             volume_topology_revert(row)
         };
+        // The marker is owned by operation type + snapshot name + acceptance
+        // generation. The name comes from the same `correlation_id` the
+        // dispatch sends; a row without one fails closed and keeps the marker.
+        let snapshot_name = snapshot_name_from_correlation(row.correlation_id.as_deref());
         let completion = self
             .operation_repo
             .complete_terminal_and_clear_snapshot_intent(
@@ -3595,6 +3997,7 @@ impl Orchestrator {
                 &row.operation_type,
                 &row.resource_id,
                 row.desired_generation,
+                snapshot_name,
                 guard,
                 revert.as_ref(),
             )
@@ -3605,13 +4008,33 @@ impl Orchestrator {
                     row.operation_type, row.operation_id
                 ),
             })?;
-        if completion.snapshot_intent == SnapshotIntentClear::MissingGeneration {
-            warn!(
-                operation_id = %row.operation_id,
-                operation_type = %row.operation_type,
-                volume_id = %row.resource_id,
-                "terminal volume snapshot operation has no generation; leaving snapshot_op in place (fail-closed)"
-            );
+        match completion.snapshot_intent {
+            SnapshotIntentClear::MissingGeneration => {
+                warn!(
+                    operation_id = %row.operation_id,
+                    operation_type = %row.operation_type,
+                    volume_id = %row.resource_id,
+                    "terminal volume snapshot operation has no generation; leaving snapshot_op in place (fail-closed)"
+                );
+            }
+            SnapshotIntentClear::MissingSnapshotName => {
+                warn!(
+                    operation_id = %row.operation_id,
+                    operation_type = %row.operation_type,
+                    volume_id = %row.resource_id,
+                    "terminal volume snapshot operation has no snapshot name; leaving snapshot_op in place (fail-closed)"
+                );
+            }
+            SnapshotIntentClear::StatusNotApplied => {
+                debug!(
+                    operation_id = %row.operation_id,
+                    operation_type = %row.operation_type,
+                    "terminal transition was already won by another writer; its snapshot marker is untouched"
+                );
+            }
+            SnapshotIntentClear::Cleared
+            | SnapshotIntentClear::NotMatched
+            | SnapshotIntentClear::NotOwned => {}
         }
         Ok(completion.status_applied)
     }
@@ -8557,6 +8980,7 @@ mod tests {
             .to_string();
         let agent = MockLifecycleAgent {
             coredump_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            operation_status: Default::default(),
             ..MockLifecycleAgent::default()
         };
         spawn_mock_lifecycle_agent(&pattern, "node-core-935", agent.clone());
@@ -8963,6 +9387,7 @@ mod tests {
             .to_string();
         let agent = MockLifecycleAgent {
             coredump_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            operation_status: Default::default(),
             ..MockLifecycleAgent::default()
         };
         spawn_mock_lifecycle_agent(&pattern, "node-core-verbatim", agent.clone());
@@ -9053,6 +9478,7 @@ mod tests {
             .to_string();
         let agent = MockLifecycleAgent {
             coredump_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            operation_status: Default::default(),
             ..MockLifecycleAgent::default()
         };
         spawn_mock_lifecycle_agent(&pattern, "node-core-prefix", agent.clone());
@@ -9306,6 +9732,7 @@ mod tests {
             .to_string();
         let agent = MockLifecycleAgent {
             coredump_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            operation_status: Default::default(),
             ..MockLifecycleAgent::default()
         };
         spawn_mock_lifecycle_agent(&pattern, "node-core-replay", agent.clone());
@@ -9353,6 +9780,7 @@ mod tests {
             .to_string();
         let agent = MockLifecycleAgent {
             coredump_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            operation_status: Default::default(),
             ..MockLifecycleAgent::default()
         };
         spawn_mock_lifecycle_agent(&pattern, "node-core-colon", agent.clone());
@@ -9401,6 +9829,7 @@ mod tests {
             .to_string();
         let agent = MockLifecycleAgent {
             coredump_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            operation_status: Default::default(),
             ..MockLifecycleAgent::default()
         };
         spawn_mock_lifecycle_agent(&pattern, "node-core-resource-key", agent.clone());
@@ -9451,6 +9880,7 @@ mod tests {
             .to_string();
         let agent = MockLifecycleAgent {
             coredump_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            operation_status: Default::default(),
             ..MockLifecycleAgent::default()
         };
         spawn_mock_lifecycle_agent(&pattern, "node-core-request-key", agent.clone());
@@ -9505,6 +9935,7 @@ mod tests {
             .to_string();
         let agent = MockLifecycleAgent {
             coredump_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            operation_status: Default::default(),
             ..MockLifecycleAgent::default()
         };
         spawn_mock_lifecycle_agent(&pattern, "node-core-caller", agent.clone());
@@ -9566,6 +9997,7 @@ mod tests {
             .to_string();
         let agent = MockLifecycleAgent {
             coredump_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            operation_status: Default::default(),
             ..MockLifecycleAgent::default()
         };
         spawn_mock_lifecycle_agent(&pattern, "node-core-caller-abs", agent.clone());
@@ -9632,6 +10064,7 @@ mod tests {
             resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             reboot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             coredump_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            operation_status: Default::default(),
             ..MockLifecycleAgent::default()
         };
         spawn_mock_lifecycle_agent(&pattern, "node-payload-missing", agent.clone());
@@ -12842,6 +13275,28 @@ mod tests {
         /// #935: every `CoredumpVm` request, answered with OK, so tests can
         /// pin the destination the CP threaded.
         coredump_calls: std::sync::Arc<std::sync::Mutex<Vec<proto::CoredumpVmRequest>>>,
+        /// #947: programmable `GetOperationStatus` answer. `None` is the
+        /// pre-#947 agent (gRPC UNIMPLEMENTED); `Some(..)` reports the
+        /// configured observation, or the configured error status.
+        operation_status: std::sync::Arc<std::sync::Mutex<Option<MockOperationStatus>>>,
+    }
+
+    /// #947: one programmable `GetOperationStatus` answer.
+    #[derive(Clone, Default)]
+    struct MockOperationStatus {
+        state: proto::CoreOperationState,
+        /// When set, echo this external operation id instead of the
+        /// request's (an identity-mismatch probe).
+        external_operation_id: Option<String>,
+        error_code: String,
+        error_message: String,
+        recovery_assessment: String,
+        /// When set, echo this generation instead of the request's (a stale
+        /// answer for a replaced row at another generation).
+        generation: Option<u64>,
+        /// When set, the RPC fails with this status instead of answering
+        /// (for example UNAVAILABLE or UNIMPLEMENTED).
+        error: Option<tonic::Status>,
     }
 
     impl Default for MockLifecycleAgent {
@@ -12866,6 +13321,7 @@ mod tests {
                 reboot_calls: Default::default(),
                 resize_calls: Default::default(),
                 coredump_calls: Default::default(),
+                operation_status: Default::default(),
             }
         }
     }
@@ -12895,6 +13351,7 @@ mod tests {
             reboot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             coredump_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            operation_status: Default::default(),
         }
     }
 
@@ -12927,6 +13384,12 @@ mod tests {
 
         fn ack_override(&self, method: &str) -> Option<MockAck> {
             self.ack_overrides.lock().unwrap().get(method).cloned()
+        }
+
+        /// #947: configure the `GetOperationStatus` answer (absent = the
+        /// pre-#947 agent, which answers UNIMPLEMENTED).
+        fn set_operation_status(&self, status: MockOperationStatus) {
+            *self.operation_status.lock().unwrap() = Some(status);
         }
 
         /// #937: make a dispatch answer exactly as the agent's journaled-
@@ -12979,6 +13442,49 @@ mod tests {
 
     #[tonic::async_trait]
     impl proto::lifecycle_service_server::LifecycleService for MockLifecycleAgent {
+        /// #947: answer from the programmable status knob, echoing the
+        /// request identity (unless the test overrides it) the way the real
+        /// agent echoes its journal row.
+        async fn get_operation_status(
+            &self,
+            request: tonic::Request<proto::GetOperationStatusRequest>,
+        ) -> Result<tonic::Response<proto::GetOperationStatusResponse>, tonic::Status> {
+            let Some(configured) = self.operation_status.lock().unwrap().clone() else {
+                // The pre-#947 agent: the RPC does not exist.
+                return Err(tonic::Status::unimplemented(""));
+            };
+            if let Some(status) = configured.error {
+                return Err(status);
+            }
+            let inner = request.into_inner();
+            let meta = inner.meta.unwrap_or_default();
+            let external_operation_id = configured
+                .external_operation_id
+                .unwrap_or_else(|| meta.operation_id.clone());
+            Ok(tonic::Response::new(proto::GetOperationStatusResponse {
+                result: Some(proto::ResultMeta {
+                    operation_id: external_operation_id.clone(),
+                    status: "ok".to_string(),
+                    node_observed_generation: "1".to_string(),
+                    error_code: String::new(),
+                    human_summary: "core operation status observed".to_string(),
+                    receiver_url: String::new(),
+                }),
+                node_id: meta.target_node_id.clone(),
+                operation: Some(proto::CoreOperationObservation {
+                    state: configured.state as i32,
+                    core_operation_id: "core-op-mock".to_string(),
+                    external_operation_id,
+                    kind: inner.kind,
+                    subject_id: inner.subject_id.clone(),
+                    generation: configured.generation.unwrap_or(inner.generation),
+                    error_code: configured.error_code.clone(),
+                    error_message: configured.error_message.clone(),
+                    recovery_assessment: configured.recovery_assessment.clone(),
+                }),
+            }))
+        }
+
         async fn snapshot_volume(
             &self,
             request: tonic::Request<proto::SnapshotVolumeRequest>,
@@ -13606,6 +14112,19 @@ mod tests {
         .await;
     }
 
+    /// #947 review: seed the dispatch payload (`correlation_id`) that names
+    /// the snapshot an operation owns. The terminal marker clear is fenced on
+    /// operation type + name + generation, so tests that expect a clear must
+    /// carry the same name the accept would write.
+    async fn seed_snapshot_operation_name(pool: &StorePool, op_id: &str, snapshot_name: &str) {
+        sqlx::query("UPDATE operations SET correlation_id = ? WHERE operation_id = ?")
+            .bind(snapshot_name)
+            .bind(op_id)
+            .execute(pool)
+            .await
+            .expect("seed snapshot operation name");
+    }
+
     /// #938: seed the durable in-flight snapshot marker a `SnapshotVolume`
     /// dispatch is expected to keep (or clear) on a terminal ack.
     async fn seed_snapshot_intent(pool: &StorePool, volume_id: &str, snapshot_name: &str) {
@@ -13983,6 +14502,7 @@ mod tests {
         let pool = create_test_pool().await;
         seed_snapshot_op(&pool, "node-ff", "vol-ff", "op-ff-2").await;
         seed_snapshot_intent(&pool, "vol-ff", "snap-ff").await;
+        seed_snapshot_operation_name(&pool, "op-ff-2", "snap-ff").await;
 
         let dir = tempfile::tempdir().unwrap();
         let pattern = dir
@@ -14041,6 +14561,7 @@ mod tests {
         .execute(&pool)
         .await
         .expect("seed snapshot intent");
+        seed_snapshot_operation_name(&pool, "op-m11-1", "snap-m11").await;
 
         let dir = tempfile::tempdir().unwrap();
         let pattern = dir
@@ -14930,6 +15451,7 @@ mod tests {
         let pool = create_test_pool().await;
         seed_snapshot_op(&pool, "node-938-q", "vol-938-q", "op-938-q").await;
         seed_snapshot_intent(&pool, "vol-938-q", "snap-938-q").await;
+        seed_snapshot_operation_name(&pool, "op-938-q", "snap-938-q").await;
         sqlx::query(
             "UPDATE operations \
              SET created_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-31 minutes') \
@@ -14995,6 +15517,7 @@ mod tests {
         let pool = create_test_pool().await;
         seed_snapshot_op(&pool, "node-938-d", "vol-938-d", "op-938-d").await;
         seed_snapshot_intent(&pool, "vol-938-d", "snap-938-d").await;
+        seed_snapshot_operation_name(&pool, "op-938-d", "snap-938-d").await;
         sqlx::query(
             "UPDATE operations \
              SET started_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-31 minutes') \
@@ -15076,6 +15599,7 @@ mod tests {
         let pool = create_test_pool().await;
         seed_snapshot_op(&pool, "node-938-t", "vol-938-t", "op-938-t").await;
         seed_snapshot_intent(&pool, "vol-938-t", "snap-938-t").await;
+        seed_snapshot_operation_name(&pool, "op-938-t", "snap-938-t").await;
         sqlx::query(
             "UPDATE operations \
              SET started_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-31 minutes') \
@@ -15176,6 +15700,7 @@ mod tests {
         let pool = create_test_pool().await;
         seed_snapshot_op(&pool, "node-938-e", "vol-938-e", "op-938-e").await;
         seed_snapshot_intent(&pool, "vol-938-e", "snap-938-e").await;
+        seed_snapshot_operation_name(&pool, "op-938-e", "snap-938-e").await;
 
         let dir = tempfile::tempdir().unwrap();
         let pattern = dir
@@ -15263,6 +15788,7 @@ mod tests {
             }
             if case.snapshot_marker {
                 seed_snapshot_intent(&pool, case.resource, "snap-938-seq").await;
+                seed_snapshot_operation_name(&pool, case.op, "snap-938-seq").await;
             }
 
             let dir = tempfile::tempdir().unwrap();
@@ -15319,6 +15845,892 @@ mod tests {
                 assert_snapshot_intent(&pool, case.resource, None).await;
             }
         }
+    }
+
+    /// #947: the status-read identity is built from the persisted operation
+    /// row, and a clone is addressed by its TARGET volume. The dispatch
+    /// journals the target as `resource_id` and the source in
+    /// `correlation_id`, so the status read must never use the source.
+    #[test]
+    fn core_operation_status_identity_uses_the_clone_target_not_the_source() {
+        let mut row = claimed_lifecycle_row("op-id", "CloneVolume", "vol-target", 7);
+        row.resource_kind = "Volume".to_string();
+        row.correlation_id = Some("source=vol-source".to_string());
+        let (kind, subject, generation) =
+            core_operation_status_identity(&row).expect("clone identity is buildable");
+        assert_eq!(kind, proto::CoreOperationKind::CloneVolume);
+        assert_eq!(subject, "vol-target");
+        assert_eq!(generation, 7);
+
+        let snapshot = claimed_lifecycle_row("op-id", "SnapshotVolume", "vol-source", 4);
+        let (kind, subject, generation) =
+            core_operation_status_identity(&snapshot).expect("snapshot identity is buildable");
+        assert_eq!(kind, proto::CoreOperationKind::SnapshotVolume);
+        assert_eq!(subject, "vol-source");
+        assert_eq!(generation, 4);
+
+        let vm = claimed_lifecycle_row("op-id", "SnapshotVm", "vm-1", 2);
+        let (kind, subject, generation) =
+            core_operation_status_identity(&vm).expect("vm snapshot identity is buildable");
+        assert_eq!(kind, proto::CoreOperationKind::SnapshotVm);
+        assert_eq!(subject, "vm-1");
+        assert_eq!(generation, 2);
+
+        // Not an execution kind, no positive generation, or no subject: the
+        // poll must not attempt a read.
+        let mut other = claimed_lifecycle_row("op-id", "AttachVolume", "vol-1", 1);
+        assert!(core_operation_status_identity(&other).is_none());
+        other.operation_type = "SnapshotVolume".to_string();
+        other.desired_generation = None;
+        assert!(core_operation_status_identity(&other).is_none());
+        other.desired_generation = Some(0);
+        assert!(core_operation_status_identity(&other).is_none());
+        other.desired_generation = Some(1);
+        other.resource_id = String::new();
+        assert!(core_operation_status_identity(&other).is_none());
+    }
+
+    /// #947: a terminal ack that was lost (the agent is still acking
+    /// `in_progress`) no longer strands the operation. The poll reads the
+    /// node's Core journal and terminalises exactly like a terminal ack —
+    /// table-driven across the three async execution types and all three
+    /// terminal Core outcomes (`Succeeded`, `Failed`, `Unsupported`).
+    #[tokio::test]
+    async fn core_journal_terminal_observations_terminalise_the_async_family() {
+        struct Case {
+            operation_type: &'static str,
+            node: &'static str,
+            resource: &'static str,
+            op: &'static str,
+            rpc: &'static str,
+            snapshot_marker: bool,
+        }
+        let cases = [
+            Case {
+                operation_type: "SnapshotVolume",
+                node: "node-947-t-sv",
+                resource: "vol-947-t-sv",
+                op: "op-947-t-sv",
+                rpc: "snapshot_volume",
+                snapshot_marker: true,
+            },
+            Case {
+                operation_type: "CloneVolume",
+                node: "node-947-t-cl",
+                resource: "vol-947-t-cl",
+                op: "op-947-t-cl",
+                rpc: "clone_volume",
+                snapshot_marker: false,
+            },
+            Case {
+                operation_type: "SnapshotVm",
+                node: "node-947-t-vm",
+                resource: "vm-947-t-vm",
+                op: "op-947-t-vm",
+                rpc: "snapshot_vm",
+                snapshot_marker: false,
+            },
+        ];
+
+        enum Expected {
+            Succeeded,
+            Failed {
+                state: proto::CoreOperationState,
+                code: &'static str,
+                reason: &'static str,
+            },
+        }
+        let expected = [
+            Expected::Succeeded,
+            Expected::Failed {
+                state: proto::CoreOperationState::Failed,
+                code: "SNAPSHOT_IN_USE",
+                reason: "source volume is attached to vm-live",
+            },
+            Expected::Failed {
+                state: proto::CoreOperationState::Unsupported,
+                code: "SNAPSHOT_UNSUPPORTED",
+                reason: "backend cannot snapshot this volume",
+            },
+        ];
+
+        for case in cases {
+            for expected in &expected {
+                let pool = create_test_pool().await;
+                match case.operation_type {
+                    "SnapshotVm" => {
+                        seed_snapshot_vm_op(&pool, case.node, case.resource, case.op).await;
+                    }
+                    "CloneVolume" => {
+                        seed_node(&pool, case.node).await;
+                        seed_volume(&pool, case.resource, case.node).await;
+                        seed_accepted_op(
+                            &pool,
+                            case.op,
+                            "Volume",
+                            case.resource,
+                            "CloneVolume",
+                            "2026-01-01T00:00:00Z",
+                        )
+                        .await;
+                    }
+                    _ => seed_snapshot_op(&pool, case.node, case.resource, case.op).await,
+                }
+                if case.snapshot_marker {
+                    seed_snapshot_intent(&pool, case.resource, "snap-947-t").await;
+                    seed_snapshot_operation_name(&pool, case.op, "snap-947-t").await;
+                }
+
+                let dir = tempfile::tempdir().unwrap();
+                let pattern = dir
+                    .path()
+                    .join("agent-{node_id}.sock")
+                    .to_str()
+                    .unwrap()
+                    .to_string();
+                let agent = mock_lifecycle_agent();
+                // The terminal ack is lost: the agent still reports the
+                // executor as running.
+                agent.set_ack(
+                    case.rpc,
+                    chv_common::ACK_STATUS_IN_PROGRESS,
+                    "",
+                    "core operation is Running",
+                );
+                let (state, code, reason) = match expected {
+                    Expected::Succeeded => (proto::CoreOperationState::Succeeded, "", ""),
+                    Expected::Failed {
+                        state,
+                        code,
+                        reason,
+                    } => (*state, *code, *reason),
+                };
+                agent.set_operation_status(MockOperationStatus {
+                    state,
+                    error_code: code.to_string(),
+                    error_message: reason.to_string(),
+                    ..Default::default()
+                });
+                spawn_mock_lifecycle_agent(&pattern, case.node, agent);
+
+                let orchestrator = test_orchestrator(&pool, &pattern);
+                orchestrator.tick().await.expect("dispatch and poll tick");
+
+                let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+                    op_row(&pool, case.op).await;
+                match expected {
+                    Expected::Succeeded => {
+                        assert_eq!(
+                            status, "Succeeded",
+                            "{}: a terminal journal success must land",
+                            case.operation_type
+                        );
+                        assert_eq!(error_code, None);
+                        assert_eq!(error_message, None);
+                    }
+                    Expected::Failed { code, reason, .. } => {
+                        assert_eq!(
+                            status, "Failed",
+                            "{}: a terminal journal failure must land",
+                            case.operation_type
+                        );
+                        assert_eq!(
+                            error_code.as_deref(),
+                            Some(*code),
+                            "{}: the journaled code is preserved",
+                            case.operation_type
+                        );
+                        assert!(
+                            error_message
+                                .as_deref()
+                                .is_some_and(|message| message.contains(*reason)),
+                            "{}: the journaled reason is surfaced: {error_message:?}",
+                            case.operation_type
+                        );
+                    }
+                }
+                assert_eq!(retry_count, 0);
+                assert_eq!(
+                    next_retry_at, None,
+                    "{}: a terminal observation schedules no retry",
+                    case.operation_type
+                );
+                assert!(
+                    completed_at.is_some(),
+                    "{}: the operation must be completed",
+                    case.operation_type
+                );
+                if case.snapshot_marker {
+                    assert_snapshot_intent(&pool, case.resource, None).await;
+                }
+            }
+        }
+    }
+
+    /// #947: every observation that is not a positively identified terminal
+    /// row keeps the existing fail-closed poll: non-terminal states, not
+    /// found, identity mismatch (both the agent-typed state and a CP-side
+    /// re-bind failure), unsupported observation, the defensive
+    /// `UNSPECIFIED`, an unavailable journal, and a pre-#947 agent
+    /// (`UNIMPLEMENTED`, which must never reach the dispatch fast-fail).
+    /// `retry_count` is unchanged, the row is re-scheduled, `started_at` is
+    /// anchored, and the snapshot intent is retained.
+    #[tokio::test]
+    async fn core_journal_non_terminal_observations_keep_the_fail_closed_poll() {
+        struct Case {
+            label: &'static str,
+            /// `None` models a pre-#947 agent (gRPC UNIMPLEMENTED).
+            status: Option<MockOperationStatus>,
+        }
+        let cases = [
+            Case {
+                label: "accepted",
+                status: Some(MockOperationStatus {
+                    state: proto::CoreOperationState::Accepted,
+                    ..Default::default()
+                }),
+            },
+            Case {
+                label: "running",
+                status: Some(MockOperationStatus {
+                    state: proto::CoreOperationState::Running,
+                    ..Default::default()
+                }),
+            },
+            Case {
+                label: "inspect required",
+                status: Some(MockOperationStatus {
+                    state: proto::CoreOperationState::InspectRequired,
+                    recovery_assessment: "revision=1 classification=AmbiguousPreserve".into(),
+                    ..Default::default()
+                }),
+            },
+            Case {
+                label: "not found",
+                status: Some(MockOperationStatus {
+                    state: proto::CoreOperationState::NotFound,
+                    ..Default::default()
+                }),
+            },
+            Case {
+                label: "identity mismatch state",
+                status: Some(MockOperationStatus {
+                    state: proto::CoreOperationState::IdentityMismatch,
+                    ..Default::default()
+                }),
+            },
+            Case {
+                label: "observation unsupported",
+                status: Some(MockOperationStatus {
+                    state: proto::CoreOperationState::ObservationUnsupported,
+                    ..Default::default()
+                }),
+            },
+            Case {
+                label: "unspecified",
+                status: Some(MockOperationStatus {
+                    state: proto::CoreOperationState::Unspecified,
+                    ..Default::default()
+                }),
+            },
+            Case {
+                label: "unavailable journal",
+                status: Some(MockOperationStatus {
+                    error: Some(tonic::Status::unavailable("journal store is down")),
+                    ..Default::default()
+                }),
+            },
+            Case {
+                label: "pre-#947 agent",
+                status: None,
+            },
+            Case {
+                label: "echoed external id mismatch",
+                status: Some(MockOperationStatus {
+                    state: proto::CoreOperationState::Succeeded,
+                    external_operation_id: Some("op-different".into()),
+                    ..Default::default()
+                }),
+            },
+            Case {
+                label: "echoed generation mismatch",
+                status: Some(MockOperationStatus {
+                    state: proto::CoreOperationState::Succeeded,
+                    generation: Some(9),
+                    ..Default::default()
+                }),
+            },
+        ];
+
+        for case in cases {
+            let pool = create_test_pool().await;
+            let node = "node-947-n";
+            let volume = "vol-947-n";
+            let op = "op-947-n";
+            seed_snapshot_op(&pool, node, volume, op).await;
+            seed_snapshot_intent(&pool, volume, "snap-947-n").await;
+            seed_snapshot_operation_name(&pool, op, "snap-947-n").await;
+
+            let dir = tempfile::tempdir().unwrap();
+            let pattern = dir
+                .path()
+                .join("agent-{node_id}.sock")
+                .to_str()
+                .unwrap()
+                .to_string();
+            let agent = mock_lifecycle_agent();
+            agent.set_ack(
+                "snapshot_volume",
+                chv_common::ACK_STATUS_IN_PROGRESS,
+                "",
+                "core operation is Running",
+            );
+            if let Some(status) = case.status.clone() {
+                agent.set_operation_status(status);
+            }
+            spawn_mock_lifecycle_agent(&pattern, node, agent);
+
+            let orchestrator = test_orchestrator(&pool, &pattern);
+            orchestrator.tick().await.expect("dispatch and poll tick");
+
+            let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+                op_row(&pool, op).await;
+            assert_eq!(
+                status, "RetryPending",
+                "{}: a non-terminal observation must not terminalise",
+                case.label
+            );
+            assert_eq!(
+                error_code, None,
+                "{}: no terminal failure code is written",
+                case.label
+            );
+            assert_eq!(
+                retry_count, 0,
+                "{}: the dispatch retry budget is unchanged",
+                case.label
+            );
+            assert!(
+                next_retry_at.is_some(),
+                "{}: the fail-closed poll is rescheduled",
+                case.label
+            );
+            assert_eq!(
+                completed_at, None,
+                "{}: no completion timestamp is written",
+                case.label
+            );
+            assert_snapshot_intent(&pool, volume, Some("create")).await;
+            let started_at: Option<String> =
+                sqlx::query_scalar("SELECT started_at FROM operations WHERE operation_id = ?")
+                    .bind(op)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("read started_at");
+            assert!(
+                started_at.is_some(),
+                "{}: the execution observation is anchored",
+                case.label
+            );
+            if case.label == "inspect required" {
+                assert_eq!(
+                    error_message.as_deref(),
+                    Some(CORE_OPERATION_INSPECT_REQUIRED_MESSAGE),
+                    "inspect-required is surfaced in a public-safe cause"
+                );
+            } else {
+                assert_eq!(
+                    error_message.as_deref(),
+                    Some("core-managed operation is still executing on the node"),
+                    "{}: the ordinary observation cause is retained",
+                    case.label
+                );
+            }
+        }
+    }
+
+    /// #947: the guarded terminal transition is exactly-once. If a racing
+    /// writer already terminalised the row, the status read must not
+    /// overwrite it and must not run the terminal side effects (here the
+    /// `snapshot_op` clear).
+    #[tokio::test]
+    async fn core_journal_terminal_observation_does_not_overwrite_a_terminal_row() {
+        let pool = create_test_pool().await;
+        let node = "node-947-race";
+        let volume = "vol-947-race";
+        let op = "op-947-race";
+        // An AttachVolume row makes the destructive side effect observable:
+        // a failed attach would revert `attached_vm_id` to the prior VM.
+        seed_node(&pool, node).await;
+        seed_vm(&pool, "vm-947-race-prior", node).await;
+        seed_vm(&pool, "vm-947-race-target", node).await;
+        seed_volume(&pool, volume, node).await;
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id) \
+             VALUES (?, 1, 'Attached', 'vm-947-race-target')",
+        )
+        .bind(volume)
+        .execute(&pool)
+        .await
+        .expect("seed the optimistic attachment");
+        seed_accepted_op(
+            &pool,
+            op,
+            "Volume",
+            volume,
+            "AttachVolume",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        sqlx::query(
+            "UPDATE operations \
+             SET status = 'Failed', error_code = 'ORIGINAL', error_message = 'original cause', \
+                 completed_at = '2026-01-01T00:00:00Z', next_retry_at = NULL \
+             WHERE operation_id = ?",
+        )
+        .bind(op)
+        .execute(&pool)
+        .await
+        .expect("pre-terminalise the racing row");
+
+        let mut row = claimed_lifecycle_row(op, "AttachVolume", volume, 1);
+        row.node_id = Some(node.to_string());
+        row.resource_kind = "Volume".to_string();
+        row.correlation_id = Some("vm=vm-947-race-target:prev=vm-947-race-prior".to_string());
+        let orchestrator = test_orchestrator(&pool, "unused-{node_id}.sock");
+        let applied = orchestrator
+            .terminalise_observed_core_operation(
+                &row,
+                false,
+                "ATTACH_FAILED".into(),
+                "attach failed on the node".into(),
+            )
+            .await
+            .expect("the guarded transition is inert");
+        assert!(
+            !applied,
+            "an already-terminal row is not won by the observation"
+        );
+
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, op).await;
+        assert_eq!(
+            status, "Failed",
+            "the existing terminal row is not overwritten"
+        );
+        assert_eq!(error_code.as_deref(), Some("ORIGINAL"));
+        assert_eq!(error_message.as_deref(), Some("original cause"));
+        assert_eq!(retry_count, 0);
+        assert_eq!(next_retry_at, None);
+        assert_eq!(
+            completed_at.as_deref(),
+            Some("2026-01-01T00:00:00Z"),
+            "the original completion timestamp is preserved"
+        );
+        let attached: Option<String> = sqlx::query_scalar(
+            "SELECT attached_vm_id FROM volume_desired_state WHERE volume_id = ?",
+        )
+        .bind(volume)
+        .fetch_one(&pool)
+        .await
+        .expect("read the optimistic attachment");
+        assert_eq!(
+            attached.as_deref(),
+            Some("vm-947-race-target"),
+            "the losing observation must not run the topology revert"
+        );
+    }
+
+    /// #947: the snapshot intent clear stays generation-scoped. A terminal
+    /// observation whose operation generation no longer matches the in-flight
+    /// marker must not clear it (the marker belongs to a newer intent).
+    #[tokio::test]
+    async fn core_journal_terminal_observation_clears_the_intent_only_at_its_generation() {
+        let pool = create_test_pool().await;
+        let node = "node-947-gen";
+        let volume = "vol-947-gen";
+        let op = "op-947-gen";
+        seed_snapshot_op(&pool, node, volume, op).await;
+        seed_snapshot_intent(&pool, volume, "snap-947-gen").await;
+        seed_snapshot_operation_name(&pool, op, "snap-947-gen").await;
+        // The marker is generation 1; the operation now belongs to
+        // generation 2.
+        sqlx::query("UPDATE operations SET desired_generation = 2 WHERE operation_id = ?")
+            .bind(op)
+            .execute(&pool)
+            .await
+            .expect("advance the operation generation");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_ack(
+            "snapshot_volume",
+            chv_common::ACK_STATUS_IN_PROGRESS,
+            "",
+            "core operation is Running",
+        );
+        agent.set_operation_status(MockOperationStatus {
+            state: proto::CoreOperationState::Succeeded,
+            ..Default::default()
+        });
+        spawn_mock_lifecycle_agent(&pattern, node, agent);
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("dispatch and poll tick");
+
+        let (status, _, _, _, _, completed_at) = op_row(&pool, op).await;
+        assert_eq!(status, "Succeeded");
+        assert!(completed_at.is_some());
+        assert_snapshot_intent(&pool, volume, Some("create")).await;
+    }
+
+    /// #947: a terminal journal refusal reuses the ack path's clone
+    /// completion semantics — the same pre-publish discard runs, so a
+    /// lost-ack clone refusal does not leak its materialized target.
+    #[tokio::test]
+    async fn core_journal_terminal_refusal_discards_the_clone_target_like_the_ack_path() {
+        let pool = create_test_pool().await;
+        let node = "node-947-clone";
+        let source = "vol-947-clone-src";
+        let target = "vol-947-clone-dst";
+        let op = "op-947-clone";
+        seed_clone_refusal_op(&pool, node, source, target, op).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_ack(
+            "clone_volume",
+            chv_common::ACK_STATUS_IN_PROGRESS,
+            "",
+            "core operation is Running",
+        );
+        agent.set_operation_status(MockOperationStatus {
+            state: proto::CoreOperationState::Failed,
+            error_code: "RESOURCE_EXHAUSTED".into(),
+            error_message: "clone refused: target capacity exceeds the source pool".into(),
+            ..Default::default()
+        });
+        spawn_mock_lifecycle_agent(&pattern, node, agent);
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("dispatch and poll tick");
+
+        let (status, error_code, _, _, _, completed_at) = op_row(&pool, op).await;
+        assert_eq!(status, "Failed");
+        assert_eq!(error_code.as_deref(), Some("RESOURCE_EXHAUSTED"));
+        assert!(completed_at.is_some());
+        let (target_volumes, target_vds) = clone_target_row_counts(&pool, target).await;
+        assert_eq!(
+            (target_volumes, target_vds),
+            (0, 0),
+            "the pre-publish refusal discards the unmaterialized target"
+        );
+        let source_rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM volumes WHERE volume_id = ?")
+                .bind(source)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(source_rows, 1, "the source volume is untouched");
+    }
+
+    /// #947: an unreachable or removed node is not evidence about the
+    /// operation. The status read cannot even resolve the endpoint, so the
+    /// poll keeps the row non-terminal and fail-closed.
+    #[tokio::test]
+    async fn core_journal_status_cannot_terminalise_from_an_unreachable_node() {
+        let pool = create_test_pool().await;
+        let op = "op-947-unreachable";
+        seed_accepted_op(
+            &pool,
+            op,
+            "Volume",
+            "vol-947-unreachable",
+            "SnapshotVolume",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        // The node row is absent: the endpoint cannot be resolved.
+        let mut row = claimed_lifecycle_row(op, "SnapshotVolume", "vol-947-unreachable", 1);
+        row.node_id = Some("node-947-gone".to_string());
+        row.resource_kind = "Volume".to_string();
+        let orchestrator = test_orchestrator(&pool, "unused-{node_id}.sock");
+        orchestrator
+            .poll_core_operation_execution(&row, "poll attempt")
+            .await
+            .expect("an unreachable node keeps the fail-closed poll");
+
+        let (status, error_code, _, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, op).await;
+        assert_eq!(status, "RetryPending");
+        assert_eq!(error_code, None);
+        assert_eq!(retry_count, 0);
+        assert!(next_retry_at.is_some());
+        assert_eq!(completed_at, None);
+    }
+
+    /// #947 review blocking 1: the terminal status and the generation-fenced
+    /// `snapshot_op` clear are ONE transaction. If the marker-clear statement
+    /// fails after the status write, BOTH roll back, so a later poll still
+    /// sees the operation non-terminal and the marker set — the crash window
+    /// that used to leave a terminal operation permanently un-migratable is
+    /// gone. (A successful observation's clear is asserted by
+    /// `core_journal_terminal_observations_terminalise_the_async_family`.)
+    #[tokio::test]
+    async fn core_journal_terminal_observation_rolls_back_the_status_with_the_intent() {
+        let pool = create_test_pool().await;
+        let node = "node-947-atomic";
+        let volume = "vol-947-atomic";
+        let op = "op-947-atomic";
+        seed_snapshot_op(&pool, node, volume, op).await;
+        seed_snapshot_intent(&pool, volume, "snap-947-atomic").await;
+        seed_snapshot_operation_name(&pool, op, "snap-947-atomic").await;
+        // Deterministically fail the marker clear AFTER the status write ran.
+        sqlx::query(
+            "CREATE TRIGGER force_snapshot_clear_failure \
+             BEFORE UPDATE ON volume_desired_state \
+             WHEN OLD.snapshot_op = 'create' AND NEW.snapshot_op IS NULL \
+             BEGIN SELECT RAISE(ABORT, 'forced clear failure'); END",
+        )
+        .execute(&pool)
+        .await
+        .expect("install the forced marker-clear failure");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_operation_status(MockOperationStatus {
+            state: proto::CoreOperationState::Succeeded,
+            ..Default::default()
+        });
+        spawn_mock_lifecycle_agent(&pattern, node, agent);
+
+        let mut row = claimed_lifecycle_row(op, "SnapshotVolume", volume, 1);
+        row.node_id = Some(node.to_string());
+        row.resource_kind = "Volume".to_string();
+        // The marker clear is fenced by the operation's snapshot name, which
+        // the accept writes into `correlation_id`.
+        row.correlation_id = Some("snap-947-atomic".to_string());
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        let error = orchestrator
+            .poll_core_operation_execution(&row, "poll attempt")
+            .await
+            .expect_err("the forced marker-clear failure must surface");
+        assert!(
+            matches!(error, ChvError::Internal { .. }),
+            "the store failure is an internal error: {error:?}"
+        );
+
+        let (status, error_code, error_message, _, next_retry_at, completed_at) =
+            op_row(&pool, op).await;
+        assert_eq!(
+            status, "Accepted",
+            "the failed transaction must roll the terminal status back"
+        );
+        assert_eq!(error_code, None);
+        assert_eq!(
+            error_message, None,
+            "the failed poll writes no observation message"
+        );
+        assert_eq!(next_retry_at, None);
+        assert_eq!(
+            completed_at, None,
+            "no terminal completion survives the rolled-back transaction"
+        );
+        assert_snapshot_intent(&pool, volume, Some("create")).await;
+    }
+
+    /// #947 review: the terminal marker clear is owned by operation type +
+    /// snapshot name + acceptance generation. Two same-generation
+    /// `SnapshotVolume` accepts for one volume may legitimately carry
+    /// different names, so A terminalising must not clear the marker B
+    /// installed: that would let migration preflight run while B's snapshot
+    /// is still in flight.
+    #[tokio::test]
+    async fn core_journal_terminal_observation_clears_only_its_own_snapshot_name() {
+        let pool = create_test_pool().await;
+        let node = "node-947-name";
+        let volume = "vol-947-name";
+        seed_node(&pool, node).await;
+        seed_volume(&pool, volume, node).await;
+        for op in ["op-947-name-a", "op-947-name-b"] {
+            seed_accepted_op(
+                &pool,
+                op,
+                "Volume",
+                volume,
+                "SnapshotVolume",
+                "2026-01-01T00:00:00Z",
+            )
+            .await;
+        }
+        // B owns the in-flight marker; A carries a different name at the same
+        // generation.
+        seed_snapshot_intent(&pool, volume, "snap-b").await;
+        seed_snapshot_operation_name(&pool, "op-947-name-a", "snap-a").await;
+        seed_snapshot_operation_name(&pool, "op-947-name-b", "snap-b").await;
+
+        let orchestrator = test_orchestrator(&pool, "unused-{node_id}.sock");
+        let terminal_row = |op: &str, name: &str| {
+            let mut row = claimed_lifecycle_row(op, "SnapshotVolume", volume, 1);
+            row.node_id = Some(node.to_string());
+            row.resource_kind = "Volume".to_string();
+            row.correlation_id = Some(name.to_string());
+            row
+        };
+        assert!(
+            orchestrator
+                .terminalise_observed_core_operation(
+                    &terminal_row("op-947-name-a", "snap-a"),
+                    true,
+                    String::new(),
+                    String::new(),
+                )
+                .await
+                .expect("A terminalises"),
+            "A wins its own status transition"
+        );
+        let (status, _, _, _, _, _) = op_row(&pool, "op-947-name-a").await;
+        assert_eq!(status, "Succeeded");
+        assert_eq!(
+            snapshot_marker(&pool, volume).await,
+            (Some("create".to_string()), Some("snap-b".to_string())),
+            "A must not clear B's same-generation marker"
+        );
+
+        assert!(
+            orchestrator
+                .terminalise_observed_core_operation(
+                    &terminal_row("op-947-name-b", "snap-b"),
+                    true,
+                    String::new(),
+                    String::new(),
+                )
+                .await
+                .expect("B terminalises"),
+            "B wins its own status transition"
+        );
+        assert_eq!(
+            snapshot_marker(&pool, volume).await,
+            (None, None),
+            "B's matching name clears the marker"
+        );
+    }
+
+    /// #947 review low 2: the ack terminal path is guarded too. A late ack
+    /// for a row a concurrent writer already terminalised as
+    /// `Failed/NODE_REMOVED` must not overwrite that cause and must not apply
+    /// the ack's destructive side effects (here the Attach/Detach topology
+    /// revert). Only the winning writer applies them.
+    #[tokio::test]
+    async fn late_terminal_ack_does_not_overwrite_a_terminal_row() {
+        let pool = create_test_pool().await;
+        let node = "node-947-ack-guard";
+        let volume = "vol-947-ack-guard";
+        let op = "op-947-ack-guard";
+        seed_node(&pool, node).await;
+        seed_vm(&pool, "vm-947-prior", node).await;
+        seed_vm(&pool, "vm-947-target", node).await;
+        seed_volume(&pool, volume, node).await;
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id) \
+             VALUES (?, 1, 'Attached', 'vm-947-target')",
+        )
+        .bind(volume)
+        .execute(&pool)
+        .await
+        .expect("seed the optimistic attachment");
+        seed_accepted_op(
+            &pool,
+            op,
+            "Volume",
+            volume,
+            "AttachVolume",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        sqlx::query(
+            "UPDATE operations \
+             SET correlation_id = 'vm=vm-947-target:prev=vm-947-prior', \
+                 status = 'Failed', error_code = 'NODE_REMOVED', \
+                 error_message = 'node was removed while dispatching', \
+                 completed_at = '2026-01-01T00:00:00Z' \
+             WHERE operation_id = ?",
+        )
+        .bind(op)
+        .execute(&pool)
+        .await
+        .expect("simulate a concurrent node-removal terminalisation");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_ack(
+            "attach_volume",
+            chv_common::ACK_STATUS_FAILED,
+            "ATTACH_FAILED",
+            "attach failed",
+        );
+        spawn_mock_lifecycle_agent(&pattern, node, agent);
+
+        let mut row = claimed_lifecycle_row(op, "AttachVolume", volume, 1);
+        row.node_id = Some(node.to_string());
+        row.resource_kind = "Volume".to_string();
+        row.correlation_id = Some("vm=vm-947-target:prev=vm-947-prior".to_string());
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator
+            .dispatch_operation(&row)
+            .await
+            .expect("a late ack is a guarded no-op, not an error");
+
+        let (status, error_code, error_message, _, _, completed_at) = op_row(&pool, op).await;
+        assert_eq!(status, "Failed", "the terminal row is never overwritten");
+        assert_eq!(
+            error_code.as_deref(),
+            Some("NODE_REMOVED"),
+            "the authoritative removal cause survives the late ack"
+        );
+        assert_eq!(
+            error_message.as_deref(),
+            Some("node was removed while dispatching")
+        );
+        assert_eq!(completed_at.as_deref(), Some("2026-01-01T00:00:00Z"));
+        let attached: Option<String> = sqlx::query_scalar(
+            "SELECT attached_vm_id FROM volume_desired_state WHERE volume_id = ?",
+        )
+        .bind(volume)
+        .fetch_one(&pool)
+        .await
+        .expect("read the optimistic attachment");
+        assert_eq!(
+            attached.as_deref(),
+            Some("vm-947-target"),
+            "the losing ack must not revert the topology"
+        );
     }
 
     /// #979: seed the materialized clone target row, its VDS intent, and the

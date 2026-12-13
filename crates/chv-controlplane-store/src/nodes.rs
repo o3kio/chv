@@ -638,7 +638,7 @@ WHERE operation_id != $1
 /// the orchestrator's completion/failure arms; leaving the marker here would
 /// make the volume permanently un-migratable (#988).
 const FAILED_VOLUME_SNAPSHOT_OPS_ON_REMOVAL_SQL: &str = r#"
-SELECT operation_type, resource_id, desired_generation
+SELECT operation_type, resource_id, desired_generation, correlation_id
 FROM operations
 WHERE operation_id != $1
   AND operation_type IN ('SnapshotVolume', 'RestoreVolume', 'DeleteVolumeSnapshot')
@@ -1810,7 +1810,7 @@ impl NodeRepository {
         // Snapshot-family markers are per-operation intents. Capture the
         // rows removal is about to fail, then clear each operation's own
         // literal at its own generation in this same transaction.
-        let volume_snapshot_ops: Vec<(String, String, Option<i64>)> =
+        let volume_snapshot_ops: Vec<(String, String, Option<i64>, Option<String>)> =
             sqlx::query_as(FAILED_VOLUME_SNAPSHOT_OPS_ON_REMOVAL_SQL)
                 .bind(&input.operation_id)
                 .bind(input.node_id.as_str())
@@ -1824,7 +1824,7 @@ impl NodeRepository {
             .bind(input.removed_unix_ms)
             .execute(&mut *tx)
             .await?;
-        for (operation_type, volume_id, desired_generation) in volume_snapshot_ops {
+        for (operation_type, volume_id, desired_generation, correlation_id) in volume_snapshot_ops {
             let Some(marker) = crate::operations::snapshot_op_for_operation_type(&operation_type)
             else {
                 continue;
@@ -1834,10 +1834,19 @@ impl NodeRepository {
                 // fenced against a newer intent, so the marker is retained.
                 continue;
             };
+            let Some(snapshot_name) =
+                crate::operations::snapshot_name_from_correlation(correlation_id.as_deref())
+            else {
+                // Fail closed: without the operation's snapshot name the
+                // clear cannot prove it owns the marker (two same-generation
+                // accepts may carry different names), so it is retained.
+                continue;
+            };
             sqlx::query(crate::operations::CLEAR_VOLUME_SNAPSHOT_INTENT_SQL)
                 .bind(&volume_id)
                 .bind(marker)
                 .bind(generation)
+                .bind(snapshot_name)
                 .execute(&mut *tx)
                 .await?;
         }

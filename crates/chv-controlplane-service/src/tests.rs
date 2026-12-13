@@ -9312,6 +9312,146 @@ async fn assert_nothing_journaled(pool: &StorePool, volume_id: &str) {
     );
 }
 
+#[derive(Clone, Copy, Debug)]
+enum SnapshotFamilyRpc {
+    Snapshot,
+    Restore,
+    Delete,
+}
+
+/// #947 round 3: the accept persists the raw name into both the dispatch
+/// payload and the marker, while dispatch/terminal clear canonicalise it. A
+/// padded or `snapshot_name=`-prefixed request would execute as the canonical
+/// name but never match the raw marker, stranding `snapshot_op`. Reject it
+/// before journaling anything for all three volume-snapshot accepts.
+#[tokio::test]
+async fn snapshot_family_rejects_non_canonical_snapshot_names_before_journaling() {
+    for name in [" foo ", "snapshot_name=foo", "snapshot_name=", " ", ""] {
+        for rpc in [
+            SnapshotFamilyRpc::Snapshot,
+            SnapshotFamilyRpc::Restore,
+            SnapshotFamilyRpc::Delete,
+        ] {
+            let (service, pool) = snapshot_family_test_service().await;
+            seed_node_with_authority_mode(&pool, "node-leg", Some("legacy")).await;
+            seed_volume_on_node(&pool, "vol-leg-1", "node-leg").await;
+
+            let result = match rpc {
+                SnapshotFamilyRpc::Snapshot => {
+                    let mut request = snapshot_request("node-leg", "vol-leg-1");
+                    request.snapshot_name = name.into();
+                    service.snapshot_volume(request, None).await
+                }
+                SnapshotFamilyRpc::Restore => {
+                    let mut request = restore_request("node-leg", "vol-leg-1");
+                    request.snapshot_name = name.into();
+                    service.restore_volume(request, None).await
+                }
+                SnapshotFamilyRpc::Delete => {
+                    let mut request = delete_snapshot_request("node-leg", "vol-leg-1");
+                    request.snapshot_name = name.into();
+                    service.delete_volume_snapshot(request, None).await
+                }
+            };
+            match result {
+                Err(ControlPlaneServiceError::InvalidArgument(msg)) => {
+                    assert!(
+                        msg.contains("snapshot_name"),
+                        "{rpc:?} with {name:?} must name the offending field, got: {msg}"
+                    );
+                }
+                other => {
+                    panic!("expected INVALID_ARGUMENT for {rpc:?} with {name:?}, got {other:?}")
+                }
+            }
+            assert_nothing_journaled(&pool, "vol-leg-1").await;
+        }
+    }
+}
+
+/// #947 round 3: a canonical name still accepts, and the raw values the
+/// accept persisted (dispatch payload + marker) are identical, so the
+/// terminal clear's name fence matches and removes the marker.
+#[tokio::test]
+async fn canonical_snapshot_name_accepts_and_clears_its_marker_at_terminal() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_with_authority_mode(&pool, "node-leg", Some("legacy")).await;
+    seed_volume_on_node(&pool, "vol-leg-1", "node-leg").await;
+
+    let ack = service
+        .snapshot_volume(snapshot_request("node-leg", "vol-leg-1"), None)
+        .await
+        .expect("a canonical snapshot name must accept");
+    assert_eq!(ack.result.expect("ack result").status, "OK");
+
+    let (operation_id, correlation): (String, Option<String>) = sqlx::query_as(
+        "SELECT operation_id, correlation_id FROM operations \
+         WHERE operation_type = 'SnapshotVolume'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read the accepted operation");
+    assert_eq!(
+        correlation.as_deref(),
+        Some("snap-1"),
+        "the dispatch payload must be the canonical name verbatim"
+    );
+    let marker: (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT snapshot_op, snapshot_name FROM volume_desired_state \
+         WHERE volume_id = 'vol-leg-1'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read the accepted marker");
+    assert_eq!(
+        marker,
+        (Some("create".to_string()), Some("snap-1".to_string())),
+        "the marker must carry the same canonical name as the dispatch payload"
+    );
+    let dispatched = snapshot_name_from_correlation(correlation.as_deref());
+    assert_eq!(
+        dispatched,
+        Some("snap-1"),
+        "dispatch/clear canonicalisation must be a no-op for the accepted name"
+    );
+
+    let completion = OperationRepository::new(pool.clone())
+        .complete_terminal_and_clear_snapshot_intent(
+            &OperationStatusUpdateInput {
+                operation_id: chv_controlplane_types::domain::OperationId::new(operation_id)
+                    .unwrap(),
+                status: chv_controlplane_types::domain::OperationStatus::Succeeded,
+                error_code: None,
+                error_message: None,
+                observed_generation: None,
+                updated_by: Some("test".into()),
+                updated_unix_ms: 2000,
+            },
+            "SnapshotVolume",
+            "vol-leg-1",
+            Some(1),
+            dispatched,
+            TerminalStatusGuard::ActiveOnly,
+            None,
+        )
+        .await
+        .expect("terminal completion");
+    assert!(completion.status_applied);
+    assert_eq!(completion.snapshot_intent, SnapshotIntentClear::Cleared);
+    let marker: (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT snapshot_op, snapshot_name FROM volume_desired_state \
+         WHERE volume_id = 'vol-leg-1'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read the cleared marker");
+    assert_eq!(
+        marker,
+        (None, None),
+        "the accepted canonical name must clear its own marker"
+    );
+}
+
 #[tokio::test]
 async fn snapshot_volume_accepts_core_managed_node() {
     // E04: snapshot-create is a Core execution operation now, so the
