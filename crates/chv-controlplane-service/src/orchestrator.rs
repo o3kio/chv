@@ -68,6 +68,27 @@ const SUPERSEDED_ERROR_CODE: &str = "SUPERSEDED";
 /// intent can never apply but the evidence of what overtook it is missing.
 const STALE_GENERATION_ERROR_CODE: &str = "STALE_GENERATION";
 
+/// Failure codes the #368 create re-drive pass will retry (#969).
+///
+/// The pass exists for the transient backend/unavailable class the agent
+/// reports as `RUNTIME_UNAVAILABLE` (`RuntimeFailure::RuntimeUnavailable`).
+/// `OPERATOR_RESOLUTION` is included because resolving an inspect-required
+/// re-drive as failed is designed to re-arm the bounded loop
+/// (`redrive_rearms_after_operator_resolves_inspect_required`). Every other
+/// reported code — `INVALID_REQUEST`, `UNSUPPORTED`, `STALE_GENERATION`,
+/// `NOT_FOUND`, `CONFLICT`, `RESOURCE_EXHAUSTED`, `INTERNAL`, and unknowns —
+/// is deterministic or too broad to prove another attempt is safe, so it is
+/// terminal for this pass. A missing/empty code fails closed.
+const RETRYABLE_CREATE_FAILURE_CODES: &[&str] = &["RUNTIME_UNAVAILABLE", "OPERATOR_RESOLUTION"];
+
+/// Whether a terminally-failed create's reported code belongs to the #368
+/// transient class this pass is allowed to re-drive (#969).
+fn create_failure_is_retryable(reported_error: Option<&str>) -> bool {
+    reported_error
+        .map(str::trim)
+        .is_some_and(|code| RETRYABLE_CREATE_FAILURE_CODES.contains(&code))
+}
+
 /// VM lifecycle operations whose intent is strictly ordered per VM. A
 /// newer accepted mutation supersedes an older undelivered one, whichever
 /// operation type either side is (#798).
@@ -1298,6 +1319,10 @@ impl Orchestrator {
     ///
     /// Gates — every refusal arm just stops the loop for that VM
     /// (nothing is guessed; the agent-side requeue refuses independently):
+    /// - the reported failure code is in the #368 transient class
+    ///   (`RETRYABLE_CREATE_FAILURE_CODES`); a deterministic refusal
+    ///   (`INVALID_REQUEST`, `UNSUPPORTED`, ...) or an unknown/missing code
+    ///   is terminal and never consumes the re-drive budget (#969);
     /// - the desired state still demands the VM (a `vm_desired_state`
     ///   row that is not deleted — an operator delete stops the loop);
     /// - no incomplete create-family operation is in flight (this is
@@ -1361,6 +1386,48 @@ impl Orchestrator {
                 continue;
             };
 
+            // #969: re-drive only the #368 transient class. A deterministic
+            // agent refusal cannot succeed on another attempt; consuming the
+            // bounded budget and replacing the reason with
+            // `CREATE_REDRIVE_EXHAUSTED` hid the real failure. The reported
+            // code stays visible on `vm_observed_state.last_error`, and no
+            // synthetic exhausted marker is written for a class that was
+            // never retried.
+            if !create_failure_is_retryable(row.reported_error.as_deref()) {
+                let code = row
+                    .reported_error
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|code| !code.is_empty())
+                    .unwrap_or("CREATE_FAILED");
+                // Surface the real code on the create task before skipping:
+                // the submit-level ack was `Succeeded`, so without this the
+                // operator's `task get/watch` would keep reporting success.
+                if let Err(e) = self
+                    .mark_create_effect_failed(
+                        &row.vm_id,
+                        code,
+                        &format!(
+                            "create effect terminally failed: {code}; deterministic failures are \
+                             not re-driven"
+                        ),
+                    )
+                    .await
+                {
+                    warn!(
+                        vm_id = %row.vm_id,
+                        error = %e,
+                        "failed to record the terminal create failure on the create task"
+                    );
+                }
+                debug!(
+                    vm_id = %row.vm_id,
+                    failure_code = ?row.reported_error,
+                    "failed create is not in the retryable class; not re-driving"
+                );
+                continue;
+            }
+
             if row.redrive_count >= i64::from(MAX_DISPATCH_RETRIES) {
                 // Exhausted: mark a terminal Failed re-drive operation
                 // carrying the reported failure code, once (the fixed
@@ -1370,21 +1437,48 @@ impl Orchestrator {
                     .reported_error
                     .clone()
                     .unwrap_or_else(|| "CREATE_FAILED".to_owned());
+                let exhaustion_message = format!(
+                    "create re-drives exhausted after {} attempts; last reported failure: {}",
+                    MAX_DISPATCH_RETRIES, reported
+                );
                 match self
                     .mark_redrive_exhausted(&row.vm_id, &marker_key, &reported)
                     .await
                 {
-                    Ok(true) => {
-                        warn!(
-                            vm_id = %row.vm_id,
-                            attempts = MAX_DISPATCH_RETRIES,
-                            failure_code = %reported,
-                            "create re-drives exhausted; VM marked Failed"
-                        );
-                        metrics::counter!("orchestrator_create_redrive_exhausted_total")
-                            .increment(1);
+                    Ok(created) => {
+                        if created {
+                            warn!(
+                                vm_id = %row.vm_id,
+                                attempts = MAX_DISPATCH_RETRIES,
+                                failure_code = %reported,
+                                "create re-drives exhausted; VM marked Failed"
+                            );
+                            metrics::counter!("orchestrator_create_redrive_exhausted_total")
+                                .increment(1);
+                        }
+                        // The create task is corrected on EVERY exhausted pass,
+                        // including `Ok(false)`: the marker is fixed-key and may
+                        // already be terminal from a previous tick, a crash
+                        // between the two writes, or a failed correction. The
+                        // helper only rewrites a still-`Succeeded` create row,
+                        // so replays are harmless — and without this a crash
+                        // window would leave the advertised task `Succeeded`
+                        // forever.
+                        if let Err(e) = self
+                            .mark_create_effect_failed(
+                                &row.vm_id,
+                                "CREATE_REDRIVE_EXHAUSTED",
+                                &exhaustion_message,
+                            )
+                            .await
+                        {
+                            warn!(
+                                vm_id = %row.vm_id,
+                                error = %e,
+                                "failed to record the exhausted create failure on the create task"
+                            );
+                        }
                     }
-                    Ok(false) => {}
                     Err(e) => {
                         warn!(
                             vm_id = %row.vm_id,
@@ -1528,6 +1622,56 @@ impl Orchestrator {
                 reason: format!("failed to mark re-drive exhaustion terminal: {e}"),
             })?;
         Ok(true)
+    }
+
+    /// #969: make an asynchronous deterministic create failure visible on the
+    /// operation the operator was told to watch.
+    ///
+    /// `CreateVm` is marked `Succeeded` at submit-level ack, before the Core
+    /// effect runs (the #368 M4.7 lie). A deterministic effect failure used to
+    /// be hidden behind a synthetic `CREATE_REDRIVE_EXHAUSTED` operation that
+    /// no `task get/watch` on the create id ever reads. Correct the original
+    /// create row once, with the real code, so the task surface stops
+    /// reporting success for a VM that never materialized.
+    ///
+    /// Only a `Succeeded` create row is corrected: in-flight rows are the
+    /// dispatcher's to settle, and a repeat tick is a no-op.
+    async fn mark_create_effect_failed(
+        &self,
+        vm_id: &str,
+        error_code: &str,
+        error_message: &str,
+    ) -> Result<(), ChvError> {
+        let now = now_unix_ms();
+        sqlx::query(
+            r#"
+            UPDATE operations
+            SET status = 'Failed',
+                error_code = ?,
+                error_message = ?,
+                updated_by = 'orchestrator',
+                updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', ? / 1000.0, 'unixepoch'),
+                completed_at = strftime('%Y-%m-%dT%H:%M:%SZ', ? / 1000.0, 'unixepoch')
+            WHERE operation_id = (
+                SELECT operation_id FROM operations
+                WHERE resource_kind = 'vm' AND resource_id = ?
+                  AND operation_type IN ('create', 'CreateVm')
+                ORDER BY requested_at ASC LIMIT 1
+            )
+              AND status = 'Succeeded'
+            "#,
+        )
+        .bind(error_code)
+        .bind(error_message)
+        .bind(now)
+        .bind(now)
+        .bind(vm_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| ChvError::Internal {
+            reason: format!("failed to record terminal create failure for {vm_id}: {e}"),
+        })?;
+        Ok(())
     }
 
     /// Resolve the `nfs` dispatch spec for a node from fresh inventory
@@ -11408,8 +11552,8 @@ mod tests {
     async fn redrive_failed_create_issues_new_recreate_operation() {
         let pool = create_test_pool().await;
         seed_node(&pool, "node-a").await;
-        seed_failed_observed_state(&pool, "vm-zombie", "node-a", "BACKEND_IO_ERROR").await;
-        seed_journaled_create(&pool, "vm-zombie", 3, "Failed", "BACKEND_IO_ERROR").await;
+        seed_failed_observed_state(&pool, "vm-zombie", "node-a", "RUNTIME_UNAVAILABLE").await;
+        seed_journaled_create(&pool, "vm-zombie", 3, "Failed", "RUNTIME_UNAVAILABLE").await;
         // Control: a healthy VM must not be re-driven.
         seed_vm(&pool, "vm-healthy", "node-a").await;
         sqlx::query(
@@ -11460,8 +11604,8 @@ mod tests {
     async fn redrive_refuses_operator_deleted_vm() {
         let pool = create_test_pool().await;
         seed_node(&pool, "node-a").await;
-        seed_failed_observed_state(&pool, "vm-deleted", "node-a", "BACKEND_IO_ERROR").await;
-        seed_journaled_create(&pool, "vm-deleted", 1, "Failed", "BACKEND_IO_ERROR").await;
+        seed_failed_observed_state(&pool, "vm-deleted", "node-a", "RUNTIME_UNAVAILABLE").await;
+        seed_journaled_create(&pool, "vm-deleted", 1, "Failed", "RUNTIME_UNAVAILABLE").await;
         sqlx::query("UPDATE vm_desired_state SET desired_power_state = 'Deleted' WHERE vm_id = ?")
             .bind("vm-deleted")
             .execute(&pool)
@@ -11500,7 +11644,7 @@ mod tests {
         ];
         for (idx, (op_type, status)) in cases.iter().enumerate() {
             let vm_id = format!("vm-inflight-{idx}");
-            seed_failed_observed_state(&pool, &vm_id, "node-a", "BACKEND_IO_ERROR").await;
+            seed_failed_observed_state(&pool, &vm_id, "node-a", "RUNTIME_UNAVAILABLE").await;
             sqlx::query(
                 "INSERT INTO operations \
                  (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
@@ -11542,8 +11686,8 @@ mod tests {
     async fn redrive_backoff_spaces_attempts() {
         let pool = create_test_pool().await;
         seed_node(&pool, "node-a").await;
-        seed_failed_observed_state(&pool, "vm-backoff", "node-a", "BACKEND_IO_ERROR").await;
-        seed_journaled_create(&pool, "vm-backoff", 1, "Failed", "BACKEND_IO_ERROR").await;
+        seed_failed_observed_state(&pool, "vm-backoff", "node-a", "RUNTIME_UNAVAILABLE").await;
+        seed_journaled_create(&pool, "vm-backoff", 1, "Failed", "RUNTIME_UNAVAILABLE").await;
         // A prior re-drive updated "now" — inside the 10s window.
         seed_recreate_op(
             &pool,
@@ -11600,8 +11744,10 @@ mod tests {
     async fn redrive_exhaustion_marks_vm_failed_with_reason() {
         let pool = create_test_pool().await;
         seed_node(&pool, "node-a").await;
-        seed_failed_observed_state(&pool, "vm-exhausted", "node-a", "STORD_ATTACH_FAILED").await;
-        seed_journaled_create(&pool, "vm-exhausted", 2, "Failed", "STORD_ATTACH_FAILED").await;
+        seed_failed_observed_state(&pool, "vm-exhausted", "node-a", "RUNTIME_UNAVAILABLE").await;
+        // Production shape: the CP create op is `Succeeded` at submit-level
+        // ack; the Core effect is what failed.
+        seed_journaled_create(&pool, "vm-exhausted", 2, "Succeeded", "").await;
         for attempt in 1..=i64::from(MAX_DISPATCH_RETRIES) {
             seed_recreate_op(
                 &pool,
@@ -11642,8 +11788,21 @@ mod tests {
         .await
         .expect("marker error_message");
         assert!(
-            marker_message.contains("STORD_ATTACH_FAILED"),
+            marker_message.contains("RUNTIME_UNAVAILABLE"),
             "the marker reports the agent's failure code: {marker_message}"
+        );
+        // #969: the create task itself stops reporting submit-level success.
+        let (create_status, create_code): (String, Option<String>) = sqlx::query_as(
+            "SELECT status, error_code FROM operations WHERE operation_id = 'op-create-vm-exhausted'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read the create operation");
+        assert_eq!(create_status, "Failed");
+        assert_eq!(
+            create_code.as_deref(),
+            Some("CREATE_REDRIVE_EXHAUSTED"),
+            "the create task must carry the terminal exhaustion outcome"
         );
 
         // A repeat pass converges on the one marker row (no duplication,
@@ -11659,6 +11818,214 @@ mod tests {
         );
     }
 
+    /// #969 review round 2: the exhaustion marker and the create-task
+    /// correction are two writes. If the process dies (or the correction
+    /// fails) between them, a later pass finds a terminal fixed-key marker and
+    /// must STILL correct the advertised create task; otherwise it stays
+    /// falsely `Succeeded` forever.
+    #[tokio::test]
+    async fn redrive_exhaustion_replay_corrects_a_stale_succeeded_create_task() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+        seed_failed_observed_state(
+            &pool,
+            "vm-exhausted-replay",
+            "node-a",
+            "RUNTIME_UNAVAILABLE",
+        )
+        .await;
+        seed_journaled_create(&pool, "vm-exhausted-replay", 2, "Succeeded", "").await;
+        for attempt in 1..=i64::from(MAX_DISPATCH_RETRIES) {
+            seed_recreate_op(
+                &pool,
+                "vm-exhausted-replay",
+                2,
+                attempt,
+                "Failed",
+                "2026-01-01T00:00:00Z",
+            )
+            .await;
+        }
+        // The previous tick terminalized the marker but never reached the
+        // create-task correction.
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
+              error_code, requested_at, updated_at) \
+             VALUES ('op-marker-replay', 'recreate:vm-exhausted-replay:2:exhausted', 'vm', \
+                     'vm-exhausted-replay', 'RecreateVm', 'Failed', 'CREATE_REDRIVE_EXHAUSTED', \
+                     '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed the pre-existing exhaustion marker");
+
+        test_orchestrator(&pool, "")
+            .redrive_failed_creates()
+            .await
+            .expect("re-drive pass over a pre-existing marker");
+
+        let (status, code): (String, Option<String>) = sqlx::query_as(
+            "SELECT status, error_code FROM operations \
+             WHERE operation_id = 'op-create-vm-exhausted-replay'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read the create operation");
+        assert_eq!(
+            status, "Failed",
+            "a replayed exhaustion pass must correct the create task"
+        );
+        assert_eq!(code.as_deref(), Some("CREATE_REDRIVE_EXHAUSTED"));
+    }
+
+    /// #969: deterministic agent refusals are terminal for the #368
+    /// re-drive pass. They cannot succeed on another attempt, so the pass
+    /// must neither issue a `RecreateVm` nor spend the bounded budget on
+    /// them; replacing the real reason with `CREATE_REDRIVE_EXHAUSTED`
+    /// would hide the actionable failure. The table includes the seeded
+    /// three-attempt shape so a pre-fix pass would have written the
+    /// exhaustion marker.
+    #[tokio::test]
+    async fn redrive_refuses_deterministic_failure_codes() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+
+        let codes = [
+            "INVALID_REQUEST",
+            "UNSUPPORTED",
+            "SNAPSHOT_IN_USE",
+            "STALE_GENERATION",
+            "NOT_FOUND",
+            "CONFLICT",
+            "RESOURCE_EXHAUSTED",
+            "ATTACH_DISK_NOT_APPLIED",
+            "INTERNAL",
+            "VM_TOMBSTONED",
+            "SOMETHING_NEW",
+            "",
+        ];
+
+        for (index, code) in codes.iter().enumerate() {
+            let vm_id = format!("vm-deterministic-{index}");
+            seed_failed_observed_state(&pool, &vm_id, "node-a", code).await;
+            seed_journaled_create(&pool, &vm_id, 1, "Succeeded", "").await;
+            for attempt in 1..=i64::from(MAX_DISPATCH_RETRIES) {
+                seed_recreate_op(&pool, &vm_id, 1, attempt, "Failed", "2026-01-01T00:00:00Z").await;
+            }
+        }
+
+        test_orchestrator(&pool, "")
+            .redrive_failed_creates()
+            .await
+            .expect("re-drive pass");
+
+        for (index, code) in codes.iter().enumerate() {
+            let vm_id = format!("vm-deterministic-{index}");
+            let rows = recreate_op_rows(&pool, &vm_id).await;
+            assert_eq!(
+                rows.len(),
+                MAX_DISPATCH_RETRIES as usize,
+                "{code:?} must not be re-driven: {rows:?}"
+            );
+            assert!(
+                rows.iter()
+                    .all(|r| r.2.as_deref() != Some("CREATE_REDRIVE_EXHAUSTED")),
+                "{code:?} was never retried; it must not be reported exhausted: {rows:?}"
+            );
+            let reported: Option<String> =
+                sqlx::query_scalar("SELECT last_error FROM vm_observed_state WHERE vm_id = ?")
+                    .bind(&vm_id)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("read observed last_error");
+            assert_eq!(
+                reported.as_deref(),
+                Some(*code),
+                "{code:?} must stay visible on the observed row"
+            );
+            // #969 review: the submit-level ack had marked the create task
+            // `Succeeded`, so the operator's `task get/watch` reported success
+            // for a VM that never materialized. The pass must correct the
+            // create task with the real terminal code.
+            let (status, error_code): (String, Option<String>) = sqlx::query_as(
+                "SELECT status, error_code FROM operations \
+                 WHERE resource_kind = 'vm' AND resource_id = ? \
+                   AND operation_type IN ('create', 'CreateVm')",
+            )
+            .bind(&vm_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read the create operation");
+            assert_eq!(
+                status, "Failed",
+                "{code:?} create task must not stay Succeeded"
+            );
+            assert_eq!(
+                error_code.as_deref(),
+                Some(if code.is_empty() {
+                    "CREATE_FAILED"
+                } else {
+                    *code
+                }),
+                "{code:?} create task must carry the real terminal code"
+            );
+        }
+    }
+
+    /// #969: a missing failure code fails closed. `vm_observed_state.last_error`
+    /// is nullable; an absent code proves nothing about retry safety.
+    #[tokio::test]
+    async fn redrive_refuses_a_missing_failure_code() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+        seed_vm(&pool, "vm-no-code", "node-a").await;
+        sqlx::query(
+            "INSERT INTO vm_observed_state \
+             (vm_id, observed_generation, runtime_status, node_id, last_error) \
+             VALUES ('vm-no-code', 0, 'Failed', 'node-a', NULL)",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert observed state without a failure code");
+        seed_journaled_create(&pool, "vm-no-code", 1, "Failed", "").await;
+
+        test_orchestrator(&pool, "")
+            .redrive_failed_creates()
+            .await
+            .expect("re-drive pass");
+
+        assert!(
+            recreate_op_rows(&pool, "vm-no-code").await.is_empty(),
+            "a create with no reported failure code must not be re-driven"
+        );
+    }
+
+    /// #969: a transient failure that later reports a deterministic code
+    /// stops the loop immediately; the next tick must not consume the
+    /// remaining budget.
+    #[tokio::test]
+    async fn redrive_stops_when_transient_failure_becomes_deterministic() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+        seed_failed_observed_state(&pool, "vm-flip", "node-a", "INVALID_REQUEST").await;
+        seed_journaled_create(&pool, "vm-flip", 1, "Failed", "RUNTIME_UNAVAILABLE").await;
+        // The first (transient) re-drive was already issued and failed.
+        seed_recreate_op(&pool, "vm-flip", 1, 1, "Failed", "2026-01-01T00:00:00Z").await;
+
+        test_orchestrator(&pool, "")
+            .redrive_failed_creates()
+            .await
+            .expect("re-drive pass");
+
+        let rows = recreate_op_rows(&pool, "vm-flip").await;
+        assert_eq!(
+            rows.len(),
+            1,
+            "a deterministic follow-up failure must stop the loop: {rows:?}"
+        );
+    }
+
     /// §7 CP refusal arm: a failed VM with no journaled create
     /// operation has no generation to re-issue at — the pass refuses
     /// rather than guessing.
@@ -11666,7 +12033,7 @@ mod tests {
     async fn redrive_skips_failed_vm_without_journaled_create() {
         let pool = create_test_pool().await;
         seed_node(&pool, "node-a").await;
-        seed_failed_observed_state(&pool, "vm-nojournal", "node-a", "BACKEND_IO_ERROR").await;
+        seed_failed_observed_state(&pool, "vm-nojournal", "node-a", "RUNTIME_UNAVAILABLE").await;
 
         test_orchestrator(&pool, "")
             .redrive_failed_creates()
@@ -11887,8 +12254,8 @@ mod tests {
     async fn recreate_vm_dispatches_via_apply_vm_desired_state() {
         let pool = create_test_pool().await;
         seed_node(&pool, "node-redrive").await;
-        seed_failed_observed_state(&pool, "vm-e2e", "node-redrive", "BACKEND_IO_ERROR").await;
-        seed_journaled_create(&pool, "vm-e2e", 3, "Failed", "BACKEND_IO_ERROR").await;
+        seed_failed_observed_state(&pool, "vm-e2e", "node-redrive", "RUNTIME_UNAVAILABLE").await;
+        seed_journaled_create(&pool, "vm-e2e", 3, "Failed", "RUNTIME_UNAVAILABLE").await;
 
         let dir = tempfile::tempdir().unwrap();
         let pattern = dir

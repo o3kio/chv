@@ -158,7 +158,8 @@ Options:
 | Scenario | Behavior |
 |---|---|
 | Transient backend failure, then recovery (#368 class) | Create fails terminally → agent reports Failed → CP re-drive re-executes the residue-idempotent create → VM boots, observed flips to Running. No operator action. |
-| Permanent backend failure | Each re-drive is a new journaled op and fails again; CP bounds re-drives (backoff + max) → VM row marked Failed with the effector's failure code. Bounded, logged residue; never a silent zombie. |
+| Permanent / deterministic refusal (`INVALID_REQUEST`, `UNSUPPORTED`, ...) | Not re-driven (#969). The agent's refusal cannot succeed on another attempt, so the pass stops before consuming the budget; `vm_observed_state.last_error` keeps the real code and no synthetic `CREATE_REDRIVE_EXHAUSTED` marker is written. The create task (marked `Succeeded` at submit-level ack) is corrected once to `Failed` with the real code so `task get/watch` stops reporting success. |
+| Retryable-class failure that keeps failing (`RUNTIME_UNAVAILABLE`) | Each re-drive is a new journaled op and fails again; CP bounds re-drives (backoff + max) → VM row marked Failed with the effector's failure code. Bounded, logged residue; never a silent zombie. |
 | Crash during re-drive (agent dies mid-execution) | The requeued op is `running` with an attempt token → restart classification marks it `InspectRequired` (existing M2.4 machinery, unchanged). CP gates further re-drives on "no incomplete create op for the VM"; operator resolves via the existing resolve RPC; reconcile re-arms if still failed. |
 | Concurrent operator delete during re-drive | Delete accepted first (version CAS + tombstone-at-accept) → C1's claim/execute fence refuses to run the requeued create for a tombstoned VM → op terminal-fails with a conflict code; CP observes desired state gone and stops re-driving. No double-create, no resurrection. |
 
@@ -221,9 +222,21 @@ CP tier (`chv-controlplane-service`, orchestrator tests):
   dispatch-retry backoff curve.
 - `redrive_exhaustion_marks_vm_failed_with_reason` — exhaustion marks a
   terminal Failed `RecreateVm` op with `CREATE_REDRIVE_EXHAUSTED` and the
-  reported failure code; the fixed marker key converges repeat ticks.
+  reported failure code; the fixed marker key converges repeat ticks; the
+  create task (submit-ack `Succeeded`) is corrected to `Failed` with the
+  exhaustion code.
 - `redrive_skips_failed_vm_without_journaled_create` — no journaled create to
   derive a generation from → refuse rather than guess.
+- `redrive_refuses_deterministic_failure_codes` (#969) — every non-retryable
+  reported code (including an unknown code and the empty string) seeded at
+  the exhausted bound issues no attempt and writes no exhaustion marker; the
+  real code stays on the observed row, and the create task is corrected to
+  `Failed` with that code (`CREATE_FAILED` for an empty code) so the task
+  surface no longer reports submit-level success.
+- `redrive_refuses_a_missing_failure_code` (#969) — a `NULL`
+  `vm_observed_state.last_error` fails closed.
+- `redrive_stops_when_transient_failure_becomes_deterministic` (#969) — a
+  transient attempt followed by a deterministic report stops the loop.
 - `recreate_vm_dispatches_via_apply_vm_desired_state` — end-to-end at mock
   tier: the re-drive dispatches to the agent as `ApplyVmDesiredState` fenced
   on the original create's generation, and the agent's ok ack converges the
@@ -261,6 +274,18 @@ CP tier (`chv-controlplane-service`, orchestrator tests):
   (which precedes it) makes this true today, but a future "create at higher
   generation" change must revisit that gate or re-drive silently stops
   routing (noted at the routing block in `chv-agent-core/src/agent_server.rs`).
+- **The create-task correction is replayed on every exhausted pass** (#969
+  review round 2): terminalizing the fixed-key exhaustion marker and
+  correcting the `Succeeded` create row are two writes, so a crash or DB
+  failure between them would otherwise leave the advertised task falsely
+  `Succeeded` forever. The marker replay path (`Ok(false)`) now runs the same
+  correction, whose `status = 'Succeeded'` guard makes repeats harmless.
+- **Live push can miss a late correction** (#969 review round 2): the SSE
+  task stream selects rows by `requested_at` inside a 30 s window, so
+  rewriting an older create row does not re-emit it. `task get`, `task list`,
+  and `chvctl vm get` read the authoritative row, and `chvctl vm create` no
+  longer advertises `task watch` as proof of creation because the submit-level
+  ack is `Succeeded` before the effect runs.
 
 ## 9. Non-scope (unchanged from the issue)
 
@@ -314,3 +339,12 @@ pins.
   2^(attempt−1) from the previous re-drive's `updated_at`) and the same
   `MAX_DISPATCH_RETRIES = 3` bound; each re-drive is a new `RecreateVm`
   operation (the CP retry machinery's `mark_for_retry` is not used).
+- **Only the transient class is re-driven (#969).** The pass keys on
+  `vm_observed_state.last_error` before any attempt bookkeeping:
+  `RETRYABLE_CREATE_FAILURE_CODES` is `RUNTIME_UNAVAILABLE` (the
+  `RuntimeFailure::RuntimeUnavailable` report) plus `OPERATOR_RESOLUTION`
+  (the resolve-as-failed re-arm signal the crash-recovery test pins). Every
+  other code — including unknown and missing/empty — fails closed, so a
+  deterministic refusal never consumes the budget and never replaces its
+  actionable code with `CREATE_REDRIVE_EXHAUSTED`. A transient attempt
+  followed by a deterministic report stops on the next tick.
