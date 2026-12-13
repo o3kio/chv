@@ -325,6 +325,45 @@ async fn delete_vm(state: &AppState, token: &str, vm_id: &str) -> (StatusCode, s
     .await
 }
 
+async fn delete_vm_with_operation_id(
+    state: &AppState,
+    token: &str,
+    vm_id: &str,
+    operation_id: &str,
+) -> (StatusCode, serde_json::Value) {
+    let app = chv_webui_bff::bff_router(state.clone()).with_state(state.clone());
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/vms/delete")
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .header("x-operation-id", operation_id)
+        .body(Body::from(format!(r#"{{"vm_id":"{vm_id}"}}"#)))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body = if bytes.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)
+    };
+    (status, body)
+}
+
+async fn terminalize(state: &AppState, operation_id: &str) {
+    sqlx::query(
+        "UPDATE operations SET status = 'Stale', error_code = 'STALE_GENERATION', \
+         completed_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE operation_id = ?",
+    )
+    .bind(operation_id)
+    .execute(&state.pool)
+    .await
+    .expect("mark operation terminal");
+}
+
 async fn resize_vm(
     state: &AppState,
     token: &str,
@@ -786,5 +825,196 @@ async fn delete_of_unknown_vm_still_404_on_every_attempt() {
         operation_rows(&state, "delete-vm-vm-never-existed").await,
         0,
         "a rejected first delete must not record an idempotency key"
+    );
+}
+
+/// #970 defect 1: the delete generation must clear every generation the
+/// control plane has recorded, including per-volume attach/detach
+/// operations that the agent journals against the VM. The pre-fix
+/// `desired_generation + 1` stayed below that high-water, so the agent
+/// refused the delete `STALE_GENERATION` forever.
+#[tokio::test]
+async fn delete_generation_clears_attach_detach_high_water() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state).await;
+    let net_id = create_network(&state, &token, "net-floor", "10.89.0.0/24").await;
+    let vm_id = create_vm_on_network(&state, &token, &net_id).await;
+
+    // Larger than wall-clock milliseconds: `max(now, floor + 1)` must pick
+    // the floor, so the assertion is about the floor, not the clock.
+    const JOURNALED: i64 = 4_000_000_000_000_000;
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, desired_generation) \
+         VALUES ('DetachVolume-highwater', 'detach-volume-highwater', 'volume', 'vol-1', 'DetachVolume', 'Failed', ?)",
+    )
+    .bind(JOURNALED)
+    .execute(&state.pool)
+    .await
+    .expect("seed an attach/detach operation at the journaled high-water");
+
+    let (status, body) = delete_vm(&state, &token, &vm_id).await;
+    assert_eq!(status, StatusCode::OK, "delete body: {body}");
+    let task_id = body["task_id"].as_str().expect("task_id").to_string();
+
+    let recorded: i64 =
+        sqlx::query_scalar("SELECT desired_generation FROM operations WHERE operation_id = ?")
+            .bind(&task_id)
+            .fetch_one(&state.pool)
+            .await
+            .expect("read delete generation");
+    assert!(
+        recorded > JOURNALED,
+        "delete generation {recorded} must exceed the journaled high-water {JOURNALED}"
+    );
+    assert!(
+        desired_generation(&state, &vm_id).await > JOURNALED,
+        "vm_desired_state must carry the same floor-aware generation"
+    );
+}
+
+/// #970 defect 2: a recorded terminal-failed delete must not be replayed
+/// as `accepted: true` forever. The retry retires the per-VM key, keeps
+/// the failed row as history, and records a fresh DeleteVm; a later
+/// retry replays the in-flight fresh operation instead of minting again.
+#[tokio::test]
+async fn retried_terminal_failure_mints_a_fresh_delete() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state).await;
+    let net_id = create_network(&state, &token, "net-retry", "10.90.0.0/24").await;
+    let vm_id = create_vm_on_network(&state, &token, &net_id).await;
+
+    let (status, body) = delete_vm(&state, &token, &vm_id).await;
+    assert_eq!(status, StatusCode::OK, "first delete body: {body}");
+    let first_task = body["task_id"].as_str().expect("task_id").to_string();
+    let first_generation: i64 =
+        sqlx::query_scalar("SELECT desired_generation FROM operations WHERE operation_id = ?")
+            .bind(&first_task)
+            .fetch_one(&state.pool)
+            .await
+            .expect("read first generation");
+
+    // What the agent's stale-generation refusal leaves behind.
+    sqlx::query(
+        "UPDATE operations SET status = 'Stale', error_code = 'STALE_GENERATION', \
+         completed_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE operation_id = ?",
+    )
+    .bind(&first_task)
+    .execute(&state.pool)
+    .await
+    .expect("mark the delete terminal");
+
+    let (status, body) = delete_vm(&state, &token, &vm_id).await;
+    assert_eq!(status, StatusCode::OK, "retry body: {body}");
+    let second_task = body["task_id"].as_str().expect("task_id").to_string();
+    assert_ne!(
+        second_task, first_task,
+        "a terminal failure must be retried as a fresh operation, not replayed"
+    );
+    assert_eq!(
+        body["retried_after"].as_str(),
+        Some(first_task.as_str()),
+        "the response must disclose which failed operation it superseded: {body}"
+    );
+    assert!(
+        body.get("recorded_status").is_none(),
+        "a fresh live operation is not a recorded replay: {body}"
+    );
+
+    let (old_status, old_key): (String, String) =
+        sqlx::query_as("SELECT status, idempotency_key FROM operations WHERE operation_id = ?")
+            .bind(&first_task)
+            .fetch_one(&state.pool)
+            .await
+            .expect("read retired operation");
+    assert_eq!(old_status, "Stale", "the failed row stays as history");
+    assert_eq!(
+        old_key,
+        format!("delete-vm-{vm_id}:superseded:{first_task}"),
+        "the failed row must leave the per-VM key"
+    );
+
+    let (new_status, new_key): (String, String) =
+        sqlx::query_as("SELECT status, idempotency_key FROM operations WHERE operation_id = ?")
+            .bind(&second_task)
+            .fetch_one(&state.pool)
+            .await
+            .expect("read fresh operation");
+    assert_eq!(new_status, "Accepted");
+    assert_eq!(new_key, format!("delete-vm-{vm_id}"));
+    let second_generation: i64 =
+        sqlx::query_scalar("SELECT desired_generation FROM operations WHERE operation_id = ?")
+            .bind(&second_task)
+            .fetch_one(&state.pool)
+            .await
+            .expect("read fresh generation");
+    assert!(
+        second_generation > first_generation,
+        "the retry must mint above the failed generation ({second_generation} vs {first_generation})"
+    );
+
+    // The fresh operation is live: another retry replays it instead of
+    // creating a third row (idempotency is preserved for non-terminal rows).
+    let (status, body) = delete_vm(&state, &token, &vm_id).await;
+    assert_eq!(status, StatusCode::OK, "third delete body: {body}");
+    assert_eq!(body["task_id"].as_str(), Some(second_task.as_str()));
+    assert_eq!(body["recorded_status"].as_str(), Some("Accepted"));
+    assert_eq!(
+        operation_rows(&state, &format!("delete-vm-{vm_id}")).await,
+        1,
+        "exactly one live operation may hold the per-VM key"
+    );
+}
+
+/// #970 review finding: a caller that repeats one `x-operation-id` across
+/// repeated terminal failures must not collide on the retained operation
+/// primary key. Every terminal-failure retry mints a fresh operation id;
+/// the first attempt still honors the header.
+#[tokio::test]
+async fn repeated_terminal_failures_with_one_operation_id_do_not_collide() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state).await;
+    let net_id = create_network(&state, &token, "net-opid", "10.91.0.0/24").await;
+    let vm_id = create_vm_on_network(&state, &token, &net_id).await;
+    let header_id = "caller-supplied-operation-id";
+
+    let (status, body) = delete_vm_with_operation_id(&state, &token, &vm_id, header_id).await;
+    assert_eq!(status, StatusCode::OK, "first delete body: {body}");
+    assert_eq!(
+        body["task_id"].as_str(),
+        Some(header_id),
+        "a first attempt must honor the caller's operation id"
+    );
+    terminalize(&state, header_id).await;
+
+    // Retry 1: retires the header-owned row and mints a random op id.
+    let (status, body) = delete_vm_with_operation_id(&state, &token, &vm_id, header_id).await;
+    assert_eq!(status, StatusCode::OK, "retry 1 body: {body}");
+    let second = body["task_id"].as_str().expect("task_id").to_string();
+    assert_ne!(second, header_id);
+    assert_eq!(body["retried_after"].as_str(), Some(header_id));
+    terminalize(&state, &second).await;
+
+    // Retry 2: the header is repeated again, but the retired ids are still
+    // primary keys. This must not 500 on the operation-id collision.
+    let (status, body) = delete_vm_with_operation_id(&state, &token, &vm_id, header_id).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "retry 2 must not collide with a retained operation id: {body}"
+    );
+    let third = body["task_id"].as_str().expect("task_id").to_string();
+    assert_ne!(third, header_id);
+    assert_ne!(third, second);
+    assert_eq!(body["retried_after"].as_str(), Some(second.as_str()));
+
+    // All three rows are retained, exactly one still holds the live key.
+    assert_eq!(
+        operation_rows(&state, &format!("delete-vm-{vm_id}")).await,
+        1,
+        "only the live operation may hold the per-VM key"
     );
 }

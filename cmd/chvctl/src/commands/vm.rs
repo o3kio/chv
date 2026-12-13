@@ -263,8 +263,27 @@ pub async fn execute(
         }
         VmCommands::Delete { vm_id } => {
             let body = json!({ "vm_id": vm_id });
-            client.post("/v1/vms/delete", &body).await?;
-            println!("VM {vm_id} deleted.");
+            let resp = client.post("/v1/vms/delete", &body).await?;
+            // #970: delete is asynchronous and the endpoint may replay a
+            // recorded outcome. Never print "deleted" unless the response
+            // says the request was accepted; disclose a replayed status
+            // instead of claiming completion.
+            if resp.get("accepted").and_then(serde_json::Value::as_bool) != Some(true) {
+                return Err(CliError::Task(format!(
+                    "delete for VM {vm_id} was not accepted: {resp}"
+                )));
+            }
+            match resp
+                .get("recorded_status")
+                .and_then(serde_json::Value::as_str)
+            {
+                Some("Succeeded") => println!("VM {vm_id} already deleted."),
+                Some(status) => {
+                    println!("VM {vm_id} deletion already in progress ({status}).");
+                }
+                None => println!("VM {vm_id} deletion accepted."),
+            }
+            output::print_value(&resp, format);
         }
         VmCommands::Migrate {
             vm_id,

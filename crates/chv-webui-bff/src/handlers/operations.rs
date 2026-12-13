@@ -30,6 +30,58 @@
 
 use crate::BffError;
 
+/// Highest generation already durably recorded, across every table a
+/// generation can order (#664, #970).
+///
+/// The control plane mints wall-clock milliseconds, but a caller that
+/// bumps a resource's own generation by one (the pre-#970 delete path)
+/// can mint a value below an operation already accepted for a related
+/// subject. `AttachVolume`/`DetachVolume` journal their generation
+/// against the VM on the agent while writing only `volume_desired_state`
+/// in the control plane, so a delete that only reads
+/// `vm_desired_state.desired_generation` can be refused
+/// `STALE_GENERATION` forever. Any handler-side mint must start from
+/// this floor, which includes `operations`.
+///
+/// This is the single source for the query; the control-plane mutation
+/// adapter uses the same constant for its `build_meta` floor.
+pub const GENERATION_FLOOR_SQL: &str = r#"
+    SELECT MAX(generation) FROM (
+        SELECT MAX(desired_generation) AS generation FROM vm_desired_state
+        UNION ALL
+        SELECT MAX(desired_generation) FROM volume_desired_state
+        UNION ALL
+        SELECT MAX(desired_generation) FROM network_desired_state
+        UNION ALL
+        SELECT MAX(desired_generation) FROM node_desired_state
+        UNION ALL
+        SELECT MAX(desired_generation) FROM operations
+    ) WHERE generation IS NOT NULL
+"#;
+
+/// Read [`GENERATION_FLOOR_SQL`] through a handler transaction.
+pub async fn generation_floor(conn: &mut sqlx::SqliteConnection) -> Result<i64, BffError> {
+    let floor: Option<i64> = sqlx::query_scalar(GENERATION_FLOOR_SQL)
+        .fetch_one(conn)
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to read generation floor: {e}")))?;
+    Ok(floor.unwrap_or(0).max(0))
+}
+
+/// Terminal statuses that mean the recorded operation will never make
+/// progress on its own (#970).
+///
+/// A retry that finds one of these under a per-resource idempotency key
+/// must not replay it as an accepted operation: that reported success
+/// for a delete that had permanently failed. `Succeeded` is terminal but
+/// is a valid replay; it is deliberately excluded.
+pub fn is_terminal_failure(status: &str) -> bool {
+    matches!(
+        status,
+        "Failed" | "Rejected" | "Cancelled" | "Stale" | "Conflict"
+    )
+}
+
 /// An operation row previously recorded under a per-resource
 /// idempotency key.
 pub struct RecordedOperation {

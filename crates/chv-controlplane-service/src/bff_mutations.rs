@@ -104,24 +104,13 @@ impl ControlPlaneMutationService {
     /// produce a generation below an existing row and have the guarded
     /// desired-state upserts silently discard the write (#664).
     async fn generation_floor(&self) -> Result<u64, BffError> {
-        let floor: Option<i64> = sqlx::query_scalar(
-            r#"
-            SELECT MAX(generation) FROM (
-                SELECT MAX(desired_generation) AS generation FROM vm_desired_state
-                UNION ALL
-                SELECT MAX(desired_generation) FROM volume_desired_state
-                UNION ALL
-                SELECT MAX(desired_generation) FROM network_desired_state
-                UNION ALL
-                SELECT MAX(desired_generation) FROM node_desired_state
-                UNION ALL
-                SELECT MAX(desired_generation) FROM operations
-            ) WHERE generation IS NOT NULL
-            "#,
-        )
-        .fetch_one(&self.pool)
-        .await
-        .map_err(|e| BffError::Internal(format!("failed to read generation floor: {}", e)))?;
+        let floor: Option<i64> =
+            sqlx::query_scalar(chv_webui_bff::handlers::operations::GENERATION_FLOOR_SQL)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(|e| {
+                    BffError::Internal(format!("failed to read generation floor: {}", e))
+                })?;
         Ok(floor.unwrap_or(0).max(0) as u64)
     }
 

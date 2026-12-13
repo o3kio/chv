@@ -1379,24 +1379,63 @@ pub async fn delete_vm(
     // The BEGIN IMMEDIATE tx serializes this check-then-insert pair
     // against concurrent deletes of the same VM.
     let idempotency_key = format!("delete-vm-{}", vm_id);
-    if let Some(recorded) =
+    let retried_after = if let Some(recorded) =
         crate::handlers::operations::find_recorded_operation(&mut tx, &idempotency_key).await?
     {
-        tracing::info!(
+        if !crate::handlers::operations::is_terminal_failure(&recorded.status) {
+            tracing::info!(
+                %vm_id,
+                operation_id = %recorded.operation_id,
+                status = %recorded.status,
+                "delete_vm: idempotent retry of a recorded delete; replaying original outcome"
+            );
+            return Ok(Json(json!({
+                "accepted": true,
+                "task_id": recorded.operation_id,
+                "vm_id": vm_id,
+                "recorded_status": recorded.status,
+                "summary": format!("Deleting VM '{}'", vm_id),
+                "next_refresh_path": format!("/api/v1/tasks/{}", recorded.operation_id),
+            })));
+        }
+
+        // #970: a terminal failure is not a replayable success. The old
+        // behavior returned `accepted: true` for a `Stale`/`Failed`
+        // delete forever while the VM stayed alive. Retire the per-VM key
+        // (the failed row stays as history under a derived key) so this
+        // retry can record a fresh `DeleteVm` with a floor-aware
+        // generation, and the operator is not trapped in the failure.
+        sqlx::query(
+            r#"
+            UPDATE operations
+            SET idempotency_key = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
+            WHERE operation_id = ? AND idempotency_key = ?
+            "#,
+        )
+        .bind(format!(
+            "{idempotency_key}:superseded:{}",
+            recorded.operation_id
+        ))
+        .bind(&recorded.operation_id)
+        .bind(&idempotency_key)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| {
+            BffError::Internal(format!(
+                "failed to retire terminal delete operation {}: {e}",
+                recorded.operation_id
+            ))
+        })?;
+        tracing::warn!(
             %vm_id,
             operation_id = %recorded.operation_id,
             status = %recorded.status,
-            "delete_vm: idempotent retry of a recorded delete; replaying original outcome"
+            "delete_vm: recorded delete failed terminally; retiring it and retrying with a fresh generation"
         );
-        return Ok(Json(json!({
-            "accepted": true,
-            "task_id": recorded.operation_id,
-            "vm_id": vm_id,
-            "recorded_status": recorded.status,
-            "summary": format!("Deleting VM '{}'", vm_id),
-            "next_refresh_path": format!("/api/v1/tasks/{}", recorded.operation_id),
-        })));
-    }
+        Some(recorded.operation_id)
+    } else {
+        None
+    };
 
     // cluster-1.0 E02: a VM retained on a tombstoned node has no agent to
     // delete from. Route it through the lifecycle cleanup path so the
@@ -1488,27 +1527,43 @@ pub async fn delete_vm(
         .await
         .map_err(|e| BffError::Internal(format!("failed to delete vm_nic_desired_state: {}", e)))?;
 
-    sqlx::query(
+    // #970: mint above every generation already recorded, including the
+    // per-volume attach/detach operations the agent journals against this
+    // VM. `desired_generation + 1` could stay below that high-water and
+    // be refused `STALE_GENERATION` forever. The floor query and the
+    // UPDATE share this `BEGIN IMMEDIATE` transaction, so no newer
+    // operation can be recorded between the read and the write.
+    let floor = crate::handlers::operations::generation_floor(&mut tx).await?;
+    let new_generation = chv_common::now_unix_ms().max(floor.saturating_add(1));
+
+    let updated = sqlx::query(
         r#"
         UPDATE vm_desired_state
-        SET desired_status = 'Deleting', desired_generation = desired_generation + 1, updated_by = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
+        SET desired_status = 'Deleting', desired_generation = ?, updated_by = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
         WHERE vm_id = ?
         "#,
     )
+    .bind(new_generation)
     .bind(&requested_by)
     .bind(&vm_id)
     .execute(&mut *tx)
     .await
     .map_err(|e| BffError::Internal(format!("failed to update vm_desired_state: {}", e)))?;
+    if updated.rows_affected() == 0 {
+        return Err(BffError::Internal(format!(
+            "vm_desired_state row for {vm_id} disappeared during delete"
+        )));
+    }
 
-    let new_generation: i64 =
-        sqlx::query_scalar("SELECT desired_generation FROM vm_desired_state WHERE vm_id = ?")
-            .bind(&vm_id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| BffError::Internal(format!("failed to read generation: {}", e)))?;
-
-    let operation_id = correlation_id.unwrap_or_else(chv_common::gen_resource_id);
+    // A terminal-failure retry always mints a fresh operation id. The
+    // retired row keeps its primary key, so reusing a caller-supplied
+    // correlation id across repeated failures would collide (and a caller
+    // may repeat the same header). A first attempt still honors the header.
+    let operation_id = if retried_after.is_some() {
+        chv_common::gen_resource_id()
+    } else {
+        correlation_id.unwrap_or_else(chv_common::gen_resource_id)
+    };
     let operation_node_id: Option<String> = sqlx::query_scalar(
         r#"
         SELECT COALESCE(vds.target_node_id, v.node_id)
@@ -1574,13 +1629,17 @@ pub async fn delete_vm(
     // (#356) — the network list/detail cache must not serve them stale.
     state.cache.invalidate("networks:").await;
     state.cache.invalidate("overview").await;
-    Ok(Json(json!({
+    let mut response = json!({
         "accepted": true,
         "task_id": operation_id,
         "vm_id": vm_id,
         "summary": format!("Deleting VM '{}'", vm_id),
         "next_refresh_path": format!("/api/v1/tasks/{}", operation_id),
-    })))
+    });
+    if let Some(previous) = retried_after {
+        response["retried_after"] = json!(previous);
+    }
+    Ok(Json(response))
 }
 
 pub async fn resize_vm(
