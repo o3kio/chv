@@ -1776,7 +1776,10 @@ impl StorageBackend for LocalFileBackend {
         // — the relative name create/attach/destroy all navigate.
         // Target ids are fresh per clone transaction (the #384
         // strict-insert transaction refuses a target id that already
-        // has a volumes row, and rows are never deleted), so the name
+        // has a volumes row, and a *materialized* volume row is never
+        // deleted — #979 discards only a FIRST-dispatch clone refusal,
+        // which cannot follow a publish; a re-dispatch may have
+        // published on an earlier attempt and is retained), so the name
         // cannot collide with a live volume's carrier file.
         Self::require_safe_name(clone_name, "clone_name")?;
         let class = self.volume_class(volume_id).await;

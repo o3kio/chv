@@ -2341,8 +2341,9 @@ impl LifecycleService for LifecycleServiceImplementation {
         // the transactional core in the store decides (own earlier
         // materialization → idempotent success; anything else on the
         // target id → Conflict). The source pre-check always runs:
-        // volume rows are never deleted, so a replay's source is as
-        // present as it was the first time.
+        // materialized volume rows are never deleted (#979 discards only
+        // an unmaterialized clone target before any artifact exists), so
+        // a replay's source is as present as it was the first time.
         let replay_eligible = !meta.operation_id.trim().is_empty();
         if !replay_eligible
             && self
@@ -2426,6 +2427,7 @@ impl LifecycleService for LifecycleServiceImplementation {
         let requested_by = Self::normalize_requested_by(&meta);
         let spec = chv_controlplane_store::CloneTargetSpec {
             target_volume_id: target_volume_id.clone(),
+            operation_id: operation_id.clone(),
             placement_node_id: Some(placement_node_id.clone()),
             display_name: target_volume_id.as_str().to_string(),
             desired_generation,

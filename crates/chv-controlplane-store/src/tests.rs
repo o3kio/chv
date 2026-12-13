@@ -1,5 +1,5 @@
 use crate::*;
-use chv_controlplane_types::domain::{Generation, NodeId, NodeState, ResourceId};
+use chv_controlplane_types::domain::{Generation, NodeId, NodeState, OperationId, ResourceId};
 use chv_controlplane_types::transport::NodeTransport;
 
 // NOTE: These tests run against the in-memory SQLite pool created by
@@ -3005,7 +3005,7 @@ async fn test_materialize_clone_target_audit_commits_with_a_fresh_target_only() 
     let outcome = repo
         .materialize_clone_target(
             &ResourceId::new("vol-clone-audit-src").unwrap(),
-            &clone_target_spec("vol-clone-audit-dst"),
+            &clone_target_spec("vol-clone-audit-dst", "op-clone-audit"),
             false,
             Some(&test_audit_insert(
                 "ob-clone-audit",
@@ -3026,7 +3026,7 @@ async fn test_materialize_clone_target_audit_commits_with_a_fresh_target_only() 
     let replay = repo
         .materialize_clone_target(
             &ResourceId::new("vol-clone-audit-src").unwrap(),
-            &clone_target_spec("vol-clone-audit-dst"),
+            &clone_target_spec("vol-clone-audit-dst", "op-clone-audit"),
             true,
             Some(&test_audit_insert(
                 "ob-clone-replay",
@@ -3757,9 +3757,10 @@ async fn seed_clone_source_volume(pool: &StorePool, volume_id: &str, capacity_by
     .unwrap();
 }
 
-fn clone_target_spec(target: &str) -> CloneTargetSpec {
+fn clone_target_spec(target: &str, operation_id: &str) -> CloneTargetSpec {
     CloneTargetSpec {
         target_volume_id: ResourceId::new(target).unwrap(),
+        operation_id: chv_controlplane_types::domain::OperationId::new(operation_id).unwrap(),
         placement_node_id: Some(NodeId::new("node-clone-a").unwrap()),
         display_name: target.to_string(),
         desired_generation: Generation::new(7),
@@ -3778,7 +3779,7 @@ async fn test_materialize_clone_target_inserts_rows_in_one_tx() {
     let outcome = repo
         .materialize_clone_target(
             &ResourceId::new("vol-ct-src").unwrap(),
-            &clone_target_spec("vol-ct-dst"),
+            &clone_target_spec("vol-ct-dst", "op-ct-create"),
             false,
             None,
         )
@@ -3827,7 +3828,7 @@ async fn test_materialize_clone_target_fails_closed_on_existing_target() {
     match repo
         .materialize_clone_target(
             &ResourceId::new("vol-ct-src").unwrap(),
-            &clone_target_spec("vol-ct-dst"),
+            &clone_target_spec("vol-ct-dst", "op-ct-existing"),
             false,
             None,
         )
@@ -3859,7 +3860,7 @@ async fn test_materialize_clone_target_replay_is_idempotent() {
     let first = repo
         .materialize_clone_target(
             &ResourceId::new("vol-ct-src").unwrap(),
-            &clone_target_spec("vol-ct-dst"),
+            &clone_target_spec("vol-ct-dst", "op-ct-replay"),
             false,
             None,
         )
@@ -3882,7 +3883,7 @@ async fn test_materialize_clone_target_replay_is_idempotent() {
     let replay = repo
         .materialize_clone_target(
             &ResourceId::new("vol-ct-src").unwrap(),
-            &clone_target_spec("vol-ct-dst"),
+            &clone_target_spec("vol-ct-dst", "op-ct-replay"),
             true,
             None,
         )
@@ -3915,7 +3916,7 @@ async fn test_materialize_clone_target_replay_with_reshaped_target_fails_closed(
 
     repo.materialize_clone_target(
         &ResourceId::new("vol-ct-src").unwrap(),
-        &clone_target_spec("vol-ct-dst"),
+        &clone_target_spec("vol-ct-dst", "op-ct-reshaped"),
         false,
         None,
     )
@@ -3933,7 +3934,7 @@ async fn test_materialize_clone_target_replay_with_reshaped_target_fails_closed(
     match repo
         .materialize_clone_target(
             &ResourceId::new("vol-ct-src").unwrap(),
-            &clone_target_spec("vol-ct-dst"),
+            &clone_target_spec("vol-ct-dst", "op-ct-reshaped"),
             true,
             None,
         )
@@ -3942,6 +3943,214 @@ async fn test_materialize_clone_target_replay_with_reshaped_target_fails_closed(
         Err(StoreError::Conflict { .. }) => {}
         other => panic!("expected Conflict, got {:?}", other.map(|_| ())),
     }
+}
+
+/// #979 finding 2: a shape-identical target is only this operation's own
+/// earlier materialization when its VDS row names this operation. Another
+/// operation that materialized the same source -> target (for example after
+/// the first operation's target was refused and discarded) must never be
+/// adopted by a replay, or that replay could later delete the other
+/// operation's target.
+#[tokio::test]
+async fn test_materialize_clone_target_replay_requires_operation_ownership() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let repo = DesiredStateRepository::new(pool.clone());
+    seed_clone_source_volume(&pool, "vol-ct-src", 2048).await;
+
+    let first = repo
+        .materialize_clone_target(
+            &ResourceId::new("vol-ct-src").unwrap(),
+            &clone_target_spec("vol-ct-dst", "op-owner-a"),
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(first.created);
+
+    // A different operation with the same shape must fail closed.
+    match repo
+        .materialize_clone_target(
+            &ResourceId::new("vol-ct-src").unwrap(),
+            &clone_target_spec("vol-ct-dst", "op-owner-b"),
+            true,
+            None,
+        )
+        .await
+    {
+        Err(StoreError::Conflict { reason, .. }) => {
+            assert!(
+                reason.contains("not owned by this operation"),
+                "the refusal must name ownership: {reason}"
+            );
+        }
+        other => panic!("expected ownership Conflict, got {:?}", other.map(|_| ())),
+    }
+    let owner: Option<String> = sqlx::query_scalar(
+        "SELECT clone_operation_id FROM volume_desired_state WHERE volume_id = 'vol-ct-dst'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(owner.as_deref(), Some("op-owner-a"));
+
+    // The same operation's replay is still an idempotent success.
+    let replay = repo
+        .materialize_clone_target(
+            &ResourceId::new("vol-ct-src").unwrap(),
+            &clone_target_spec("vol-ct-dst", "op-owner-a"),
+            true,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!replay.created);
+
+    // A pre-0091 row with no recorded owner is deliberately not adoptable.
+    sqlx::query(
+        "UPDATE volume_desired_state SET clone_operation_id = NULL \
+         WHERE volume_id = 'vol-ct-dst'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    match repo
+        .materialize_clone_target(
+            &ResourceId::new("vol-ct-src").unwrap(),
+            &clone_target_spec("vol-ct-dst", "op-owner-a"),
+            true,
+            None,
+        )
+        .await
+    {
+        Err(StoreError::Conflict { reason, .. }) => {
+            assert!(reason.contains("not owned by this operation"), "{reason}");
+        }
+        other => panic!(
+            "expected legacy ownership Conflict, got {:?}",
+            other.map(|_| ())
+        ),
+    }
+}
+
+/// #979: 0091 and 0093 are additive. Stage the real migrations through 0090,
+/// seed a clone target and an operation the way the pre-change code did, then
+/// let the full migrator apply 0091/0093 on top. Both columns must appear and
+/// every existing row must take the fail-closed defaults (NULL owner, 0
+/// dispatch attempts).
+#[tokio::test]
+async fn migrations_0091_and_0093_apply_to_an_existing_database() {
+    use crate::ControlPlaneStoreConfig;
+    use std::str::FromStr;
+
+    const PRE_0091_CEILING: u64 = 90;
+
+    fn migration_version(entry: &std::fs::DirEntry) -> Option<u64> {
+        entry
+            .file_name()
+            .to_string_lossy()
+            .split('_')
+            .next()
+            .and_then(|prefix| prefix.parse().ok())
+    }
+
+    let source_dir = crate::migrations_path(None).into_owned();
+    let staging = tempfile::tempdir().expect("staging dir");
+    for entry in std::fs::read_dir(&source_dir).expect("read migrations") {
+        let entry = entry.expect("migration entry");
+        let Some(version) = migration_version(&entry) else {
+            continue;
+        };
+        if version > PRE_0091_CEILING {
+            continue;
+        }
+        std::fs::copy(entry.path(), staging.path().join(entry.file_name()))
+            .expect("copy migration");
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let url = format!(
+        "sqlite://{}",
+        dir.path().join("clone-identity.db").display()
+    );
+    let options = sqlx::sqlite::SqliteConnectOptions::from_str(&url)
+        .expect("sqlite options")
+        .create_if_missing(true)
+        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+        .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
+        .busy_timeout(std::time::Duration::from_secs(5));
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(8)
+        .acquire_timeout(std::time::Duration::from_secs(5))
+        .connect_with(options)
+        .await
+        .expect("pool");
+
+    let old_config = ControlPlaneStoreConfig {
+        database_url: url,
+        migrations_dir: staging.path().to_path_buf(),
+        max_connections: 8,
+        acquire_timeout_secs: 5,
+    };
+    crate::migrator(Some(&old_config))
+        .await
+        .expect("build pre-0091 migrator")
+        .run(&pool)
+        .await
+        .expect("apply migrations through 0090");
+
+    let applied: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
+        .fetch_one(&pool)
+        .await
+        .expect("max applied version");
+    assert_eq!(
+        applied, PRE_0091_CEILING as i64,
+        "the fixture must stop at the pre-0091 ceiling (0090)"
+    );
+
+    seed_clone_source_volume(&pool, "vol-legacy-src", 2048).await;
+    seed_clone_source_volume(&pool, "vol-legacy-dst", 2048).await;
+    sqlx::query(
+        "INSERT INTO volume_desired_state \
+         (volume_id, desired_generation, clone_source_volume_id) \
+         VALUES ('vol-legacy-dst', 7, 'vol-legacy-src')",
+    )
+    .execute(&pool)
+    .await
+    .expect("seed a pre-0091 clone target");
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status) \
+         VALUES ('op-legacy-clone', 'idem-op-legacy-clone', 'volume', 'vol-legacy-dst', \
+                 'CloneVolume', 'Failed')",
+    )
+    .execute(&pool)
+    .await
+    .expect("seed a pre-0093 operation");
+
+    crate::migrator(None)
+        .await
+        .expect("build full migrator")
+        .run(&pool)
+        .await
+        .expect("apply 0091/0093 to a populated 0090 database");
+
+    let owner: Option<String> = sqlx::query_scalar(
+        "SELECT clone_operation_id FROM volume_desired_state WHERE volume_id = 'vol-legacy-dst'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("the cloned column must exist and existing rows read NULL");
+    assert_eq!(owner, None, "existing rows keep a NULL owner");
+
+    let attempts: i64 = sqlx::query_scalar(
+        "SELECT dispatch_attempts FROM operations WHERE operation_id = 'op-legacy-clone'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("0093 must add dispatch_attempts with a fail-closed default");
+    assert_eq!(attempts, 0, "pre-0093 operations keep 0 attempts");
 }
 
 /// Build a temp-file SQLite pool with the same pragma profile as prod
@@ -3988,7 +4197,7 @@ async fn test_concurrent_materialize_clone_target_exactly_one_wins() {
     let a = {
         let repo = repo.clone();
         let source = ResourceId::new("vol-ct-src").unwrap();
-        let spec = clone_target_spec("vol-ct-dst");
+        let spec = clone_target_spec("vol-ct-dst", "op-ct-race-a");
         tokio::spawn(async move {
             repo.materialize_clone_target(&source, &spec, false, None)
                 .await
@@ -3997,7 +4206,7 @@ async fn test_concurrent_materialize_clone_target_exactly_one_wins() {
     let b = {
         let repo = repo.clone();
         let source = ResourceId::new("vol-ct-src").unwrap();
-        let spec = clone_target_spec("vol-ct-dst");
+        let spec = clone_target_spec("vol-ct-dst", "op-ct-race-b");
         tokio::spawn(async move {
             repo.materialize_clone_target(&source, &spec, false, None)
                 .await
@@ -4060,7 +4269,7 @@ async fn test_materialize_clone_target_reads_source_under_write_lock() {
     let clone = {
         let repo = repo.clone();
         let source = ResourceId::new("vol-ct-src").unwrap();
-        let spec = clone_target_spec("vol-ct-dst");
+        let spec = clone_target_spec("vol-ct-dst", "op-ct-lock");
         tokio::spawn(async move {
             repo.materialize_clone_target(&source, &spec, false, None)
                 .await
@@ -4084,6 +4293,532 @@ async fn test_materialize_clone_target_reads_source_under_write_lock() {
         capacity, 8192,
         "the target must be shaped from the post-resize source capacity"
     );
+}
+
+// ── #979: discard an unmaterialized clone target on a deterministic refusal ─
+
+/// Materialize the clone target and journal the `CloneVolume` operation the
+/// orchestrator would terminalize.
+async fn seed_clone_refusal(
+    pool: &StorePool,
+    operation_id: &str,
+    source: &str,
+    target: &str,
+) -> OperationRepository {
+    seed_clone_source_volume(pool, source, 10_737_418_240).await;
+    DesiredStateRepository::new(pool.clone())
+        .materialize_clone_target(
+            &ResourceId::new(source).unwrap(),
+            &clone_target_spec(target, operation_id),
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let operation_repo = OperationRepository::new(pool.clone());
+    operation_repo
+        .create_or_get(&OperationCreateInput {
+            operation_id: chv_controlplane_types::domain::OperationId::new(operation_id).unwrap(),
+            idempotency_key: format!("CloneVolume:node-clone-a:{target}:7:source={source}"),
+            resource_kind: chv_controlplane_types::domain::ResourceKind::Volume,
+            resource_id: Some(ResourceId::new(target).unwrap()),
+            operation_type: "CloneVolume".into(),
+            status: chv_controlplane_types::domain::OperationStatus::Pending,
+            requested_by: None,
+            updated_by: None,
+            desired_generation: Some(Generation::new(7)),
+            observed_generation: None,
+            correlation_id: Some(format!("source={source}")),
+            requested_unix_ms: 1000,
+        })
+        .await
+        .unwrap();
+    // The orchestrator increments this before every agent RPC; a
+    // first-dispatch refusal is the case the discard is allowed to act on.
+    sqlx::query("UPDATE operations SET dispatch_attempts = 1 WHERE operation_id = ?")
+        .bind(operation_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    operation_repo
+}
+
+fn clone_refusal_update(operation_id: &str, code: &str) -> OperationStatusUpdateInput {
+    OperationStatusUpdateInput {
+        operation_id: chv_controlplane_types::domain::OperationId::new(operation_id).unwrap(),
+        status: chv_controlplane_types::domain::OperationStatus::Failed,
+        error_code: Some(code.into()),
+        error_message: Some("clone refused before publish".into()),
+        observed_generation: None,
+        updated_by: Some("orchestrator".into()),
+        updated_unix_ms: 2000,
+    }
+}
+
+#[tokio::test]
+async fn test_complete_clone_refusal_discards_unmaterialized_target() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let operation_repo = seed_clone_refusal(&pool, "op-979", "vol-979-src", "vol-979-dst").await;
+    let discard = CloneTargetDiscard {
+        volume_id: "vol-979-dst",
+        source_volume_id: "vol-979-src",
+        desired_generation: 7,
+    };
+    let update = clone_refusal_update("op-979", "RESOURCE_EXHAUSTED");
+
+    let owner: Option<String> = sqlx::query_scalar(
+        "SELECT clone_operation_id FROM volume_desired_state WHERE volume_id = 'vol-979-dst'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        owner.as_deref(),
+        Some("op-979"),
+        "the target must record its creating operation"
+    );
+
+    let completion = operation_repo
+        .complete_clone_refusal_and_discard_target(&update, &discard)
+        .await
+        .unwrap();
+    assert!(completion.status_applied, "the terminal write must land");
+    assert!(completion.target_discarded, "the target row must be gone");
+    assert_eq!(
+        completion.retention, None,
+        "a discarded target has no retention reason"
+    );
+
+    let target: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM volumes WHERE volume_id = 'vol-979-dst'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let vds: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM volume_desired_state WHERE volume_id = 'vol-979-dst'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        target, 0,
+        "the unmaterialized target volumes row must be gone"
+    );
+    assert_eq!(vds, 0, "its desired-state intent must cascade away");
+
+    let source: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM volumes WHERE volume_id = 'vol-979-src'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(source, 1, "the source volume must be untouched");
+
+    let (status, code, completed_at): (String, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT status, error_code, completed_at FROM operations WHERE operation_id = 'op-979'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(status, "Failed");
+    assert_eq!(code.as_deref(), Some("RESOURCE_EXHAUSTED"));
+    assert!(completed_at.is_some(), "the operation must be terminal");
+
+    // Idempotent replay: nothing applies and nothing errors.
+    let replay = operation_repo
+        .complete_clone_refusal_and_discard_target(&update, &discard)
+        .await
+        .unwrap();
+    assert!(!replay.status_applied);
+    assert!(!replay.target_discarded);
+
+    // The discarded id is reusable by the same target materialization.
+    let retry = DesiredStateRepository::new(pool.clone())
+        .materialize_clone_target(
+            &ResourceId::new("vol-979-src").unwrap(),
+            &clone_target_spec("vol-979-dst", "op-979-retry"),
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(retry.created, "a same-id retry must materialize the target");
+}
+
+#[tokio::test]
+async fn test_complete_clone_refusal_keeps_a_guarded_target() {
+    let cases = [
+        "vds-points-at-another-source",
+        "vds-owned-by-another-operation",
+        "child-clone-intent-exists",
+        "live-dependent-clone-operation",
+        "other-volume-operation-running",
+        "other-volume-operation-succeeded",
+        "operation-redispatched",
+        "operation-dispatch-history-unknown",
+        "target-has-observed-state",
+        "vds-generation-differs",
+        "operation-code-mismatch",
+        "operation-already-succeeded",
+    ];
+
+    for case in cases {
+        let test_db = TestDb::new().await;
+        let pool = test_db.pool.clone();
+        let operation_id = format!("op-979-{case}");
+        let operation_repo =
+            seed_clone_refusal(&pool, &operation_id, "vol-ct-src", "vol-ct-dst").await;
+        let discard = CloneTargetDiscard {
+            volume_id: "vol-ct-dst",
+            source_volume_id: "vol-ct-src",
+            desired_generation: 7,
+        };
+
+        match case {
+            "vds-points-at-another-source" => {
+                sqlx::query(
+                    "UPDATE volume_desired_state SET clone_source_volume_id = 'vol-ct-other' \
+                     WHERE volume_id = 'vol-ct-dst'",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            "vds-owned-by-another-operation" => {
+                sqlx::query(
+                    "UPDATE volume_desired_state SET clone_operation_id = 'op-ct-other' \
+                     WHERE volume_id = 'vol-ct-dst'",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            "child-clone-intent-exists" => {
+                seed_clone_source_volume(&pool, "vol-ct-child", 1024).await;
+                sqlx::query(
+                    "INSERT INTO volume_desired_state \
+                     (volume_id, desired_generation, clone_source_volume_id) \
+                     VALUES ('vol-ct-child', 1, 'vol-ct-dst')",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            "live-dependent-clone-operation" => {
+                sqlx::query(
+                    "INSERT INTO operations \
+                     (operation_id, idempotency_key, resource_kind, resource_id, \
+                      operation_type, status, correlation_id) \
+                     VALUES ('op-ct-dependent', 'idem-op-ct-dependent', 'volume', 'vol-ct-grandchild', \
+                             'CloneVolume', 'Accepted', 'source=vol-ct-dst')",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            "other-volume-operation-running" => {
+                sqlx::query(
+                    "INSERT INTO operations \
+                     (operation_id, idempotency_key, resource_kind, resource_id, \
+                      operation_type, status) \
+                     VALUES ('op-ct-other-running', 'idem-op-ct-other-running', 'volume', 'vol-ct-dst', \
+                             'SnapshotVolume', 'Running')",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            "other-volume-operation-succeeded" => {
+                sqlx::query(
+                    "INSERT INTO operations \
+                     (operation_id, idempotency_key, resource_kind, resource_id, \
+                      operation_type, status) \
+                     VALUES ('op-ct-other-succeeded', 'idem-op-ct-other-succeeded', 'volume', 'vol-ct-dst', \
+                             'ResizeVolume', 'Succeeded')",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            "operation-redispatched" => {
+                sqlx::query("UPDATE operations SET dispatch_attempts = 2 WHERE operation_id = ?")
+                    .bind(&operation_id)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            "operation-dispatch-history-unknown" => {
+                sqlx::query("UPDATE operations SET dispatch_attempts = 0 WHERE operation_id = ?")
+                    .bind(&operation_id)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            "target-has-observed-state" => {
+                sqlx::query(
+                    "INSERT INTO volume_observed_state \
+                     (volume_id, observed_generation, runtime_status) \
+                     VALUES ('vol-ct-dst', 7, 'Available')",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            "vds-generation-differs" => {
+                sqlx::query(
+                    "UPDATE volume_desired_state SET desired_generation = 8 \
+                     WHERE volume_id = 'vol-ct-dst'",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            "operation-code-mismatch" => {
+                sqlx::query(
+                    "UPDATE operations SET status = 'Failed', error_code = 'INTERNAL' \
+                     WHERE operation_id = ?",
+                )
+                .bind(&operation_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            "operation-already-succeeded" => {
+                sqlx::query("UPDATE operations SET status = 'Succeeded' WHERE operation_id = ?")
+                    .bind(&operation_id)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            other => panic!("unhandled case {other}"),
+        }
+
+        let update = clone_refusal_update(&operation_id, "RESOURCE_EXHAUSTED");
+        let completion = operation_repo
+            .complete_clone_refusal_and_discard_target(&update, &discard)
+            .await
+            .unwrap();
+
+        assert!(
+            !completion.target_discarded,
+            "{case}: every guard must keep the target row"
+        );
+        let expected_retention = match case {
+            "operation-redispatched" => CloneRetentionReason::Redispatched,
+            "operation-dispatch-history-unknown" => CloneRetentionReason::UnknownDispatchHistory,
+            "child-clone-intent-exists"
+            | "live-dependent-clone-operation"
+            | "other-volume-operation-running"
+            | "other-volume-operation-succeeded" => CloneRetentionReason::Dependent,
+            _ => CloneRetentionReason::Guarded,
+        };
+        assert_eq!(
+            completion.retention,
+            Some(expected_retention),
+            "{case}: the retention reason must name the blocking guard"
+        );
+        if !matches!(
+            case,
+            "operation-code-mismatch" | "operation-already-succeeded"
+        ) {
+            assert!(
+                completion.status_applied,
+                "{case}: the operation must still become terminal"
+            );
+        }
+        let (operation_status,): (String,) =
+            sqlx::query_as("SELECT status FROM operations WHERE operation_id = ?")
+                .bind(&operation_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(
+            matches!(operation_status.as_str(), "Failed" | "Succeeded"),
+            "{case}: the operation must be terminal, got {operation_status}"
+        );
+        let target: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM volumes WHERE volume_id = 'vol-ct-dst'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let vds: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM volume_desired_state WHERE volume_id = 'vol-ct-dst'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(target, 1, "{case}: the target row must be retained");
+        assert_eq!(vds, 1, "{case}: the VDS row must be retained");
+    }
+}
+
+/// #979 round 2: only the operation's FIRST dispatch can prove the refusal
+/// preceded any publish. `CLONE_CAPACITY` on a single dispatch discards; the
+/// same code after a re-dispatch retains (a prior attempt may have published
+/// the artifact, which is exactly what consumed the capacity — #959). A
+/// terminal unsuccessful sibling operation on the target does not fence the
+/// discard.
+#[tokio::test]
+async fn test_complete_clone_refusal_requires_a_single_dispatch() {
+    // First dispatch: discard is safe even for the legacy capacity code,
+    // and an older Failed operation on the target does not block it.
+    {
+        let test_db = TestDb::new().await;
+        let pool = test_db.pool.clone();
+        let operation_repo =
+            seed_clone_refusal(&pool, "op-979-once", "vol-979-src", "vol-979-dst").await;
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status) \
+             VALUES ('op-979-old-failure', 'idem-op-979-old-failure', 'volume', 'vol-979-dst', \
+                     'SnapshotVolume', 'Failed')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let discard = CloneTargetDiscard {
+            volume_id: "vol-979-dst",
+            source_volume_id: "vol-979-src",
+            desired_generation: 7,
+        };
+
+        let completion = operation_repo
+            .complete_clone_refusal_and_discard_target(
+                &clone_refusal_update("op-979-once", "CLONE_CAPACITY"),
+                &discard,
+            )
+            .await
+            .unwrap();
+        assert!(completion.status_applied);
+        assert!(
+            completion.target_discarded,
+            "a first-dispatch capacity refusal is provably pre-publish"
+        );
+        assert_eq!(completion.retention, None);
+        let target: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM volumes WHERE volume_id = 'vol-979-dst'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(target, 0);
+    }
+
+    // Re-dispatch: the same refusal code is ambiguous and must retain.
+    {
+        let test_db = TestDb::new().await;
+        let pool = test_db.pool.clone();
+        let operation_repo =
+            seed_clone_refusal(&pool, "op-979-twice", "vol-979-src", "vol-979-dst").await;
+        sqlx::query(
+            "UPDATE operations SET dispatch_attempts = 2 WHERE operation_id = 'op-979-twice'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let discard = CloneTargetDiscard {
+            volume_id: "vol-979-dst",
+            source_volume_id: "vol-979-src",
+            desired_generation: 7,
+        };
+
+        let completion = operation_repo
+            .complete_clone_refusal_and_discard_target(
+                &clone_refusal_update("op-979-twice", "CLONE_CAPACITY"),
+                &discard,
+            )
+            .await
+            .unwrap();
+        assert!(
+            completion.status_applied,
+            "the operation must still terminalise"
+        );
+        assert!(
+            !completion.target_discarded,
+            "a re-dispatched refusal may follow a publish"
+        );
+        assert_eq!(
+            completion.retention,
+            Some(CloneRetentionReason::Redispatched)
+        );
+        let (status, attempts): (String, i64) = sqlx::query_as(
+            "SELECT status, dispatch_attempts FROM operations WHERE operation_id = 'op-979-twice'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(status, "Failed");
+        assert_eq!(attempts, 2);
+        let target: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM volumes WHERE volume_id = 'vol-979-dst'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(target, 1, "the ambiguous target must be retained");
+    }
+}
+
+/// #979 round 2: the dispatch counter increments per attempt and retry
+/// scheduling never resets it.
+#[tokio::test]
+async fn test_record_dispatch_attempt_increments_and_retry_preserves_it() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let repo = OperationRepository::new(pool.clone());
+    let operation_id = OperationId::new("op-979-attempts").unwrap();
+    repo.create_or_get(&OperationCreateInput {
+        operation_id: operation_id.clone(),
+        idempotency_key: "idem-op-979-attempts".into(),
+        resource_kind: chv_controlplane_types::domain::ResourceKind::Volume,
+        resource_id: Some(ResourceId::new("vol-979-attempts").unwrap()),
+        operation_type: "CloneVolume".into(),
+        status: chv_controlplane_types::domain::OperationStatus::Accepted,
+        requested_by: None,
+        updated_by: None,
+        desired_generation: Some(Generation::new(1)),
+        observed_generation: None,
+        correlation_id: Some("source=vol-979-src".into()),
+        requested_unix_ms: 1000,
+    })
+    .await
+    .unwrap();
+
+    async fn attempts(pool: &StorePool) -> i64 {
+        sqlx::query_scalar("SELECT dispatch_attempts FROM operations WHERE operation_id = $1")
+            .bind("op-979-attempts")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    assert_eq!(attempts(&pool).await, 0);
+    repo.record_dispatch_attempt(&operation_id).await.unwrap();
+    assert_eq!(attempts(&pool).await, 1);
+
+    repo.mark_for_retry(
+        &operation_id,
+        0,
+        "2026-01-01T00:00:01Z",
+        "core-managed operation is still executing on the node",
+        2000,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        attempts(&pool).await,
+        1,
+        "retry scheduling must not reset the dispatch counter"
+    );
+
+    repo.record_dispatch_attempt(&operation_id).await.unwrap();
+    let (status, attempts): (String, i64) =
+        sqlx::query_as("SELECT status, dispatch_attempts FROM operations WHERE operation_id = $1")
+            .bind("op-979-attempts")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "RetryPending");
+    assert_eq!(attempts, 2);
 }
 
 #[tokio::test]
