@@ -6,10 +6,10 @@ use crate::node_endpoint::resolve_node_endpoint;
 use crate::overlay::OverlayManager;
 use chv_config::AgentTransportConfig;
 use chv_controlplane_store::{
-    destroy_lease_gate, DestroyLeaseClearance, DestroyLeaseRow, HypervisorSettingsRepository,
-    HypervisorSettingsRow, NfsMountRecord, NfsMountRepository, NodeRepository,
-    OperationCreateInput, OperationRepository, OperationStatusUpdateInput, StorePool,
-    VolumeLeaseRepository,
+    destroy_lease_gate, CloneRetentionReason, CloneTargetDiscard, DestroyLeaseClearance,
+    DestroyLeaseRow, HypervisorSettingsRepository, HypervisorSettingsRow, NfsMountRecord,
+    NfsMountRepository, NodeRepository, OperationCreateInput, OperationRepository,
+    OperationStatusUpdateInput, StorePool, VolumeLeaseRepository,
 };
 use chv_controlplane_types::domain::{
     Generation, NodeId, OperationId, OperationStatus, ResourceId, ResourceKind,
@@ -87,6 +87,55 @@ fn create_failure_is_retryable(reported_error: Option<&str>) -> bool {
     reported_error
         .map(str::trim)
         .is_some_and(|code| RETRYABLE_CREATE_FAILURE_CODES.contains(&code))
+}
+
+/// #979: clone refusal codes that a clone's FIRST dispatch can raise before
+/// stord publishes `{target}.img` (copy_volume refuses NFS-source, qcow2 and
+/// capacity before copy_to_part; the Core runtime refuses unsafe ids and
+/// running attachments before prepare_volume_clone). This list alone is NOT
+/// proof the artifact is absent: the legacy path re-dispatches the same
+/// operation, and a later attempt can raise the same code after an earlier
+/// attempt already published the artifact (#959). The store therefore also
+/// requires `operations.dispatch_attempts = 1`; any re-dispatch retains the
+/// target for operator repair.
+const CLONE_REFUSAL_PRE_PUBLISH_CODES: &[&str] = &[
+    // core-managed ack codes
+    "UNSUPPORTED",
+    "RESOURCE_EXHAUSTED",
+    "SNAPSHOT_IN_USE",
+    "INVALID_REQUEST",
+    "NOT_FOUND",
+    "CONFLICT",
+    // legacy-agent ack codes (same refusals, ChvError spelling)
+    "SNAPSHOT_UNSUPPORTED_BACKEND",
+    "CLONE_CAPACITY",
+    "INVALID_ARGUMENT",
+    // dispatch-time deterministic refusal
+    "UNSUPPORTED_BY_AGENT",
+];
+
+fn clone_refusal_code_is_pre_publish(reported_error: Option<&str>) -> bool {
+    reported_error
+        .map(str::trim)
+        .is_some_and(|code| CLONE_REFUSAL_PRE_PUBLISH_CODES.contains(&code))
+}
+
+/// #979: build the discard descriptor for a refused clone. Returns `None`
+/// when the row lacks the generation or the `source=` dispatch payload —
+/// without both there is no structural proof of which target row a delete
+/// would be removing, so the caller must fall back to the terminal write.
+fn clone_target_discard(row: &AcceptedOperationRow) -> Option<CloneTargetDiscard<'_>> {
+    let desired_generation = row.desired_generation?;
+    let source = row.correlation_id.as_deref()?;
+    let source_volume_id = source.strip_prefix("source=").unwrap_or(source);
+    if source_volume_id.is_empty() {
+        return None;
+    }
+    Some(CloneTargetDiscard {
+        volume_id: &row.resource_id,
+        source_volume_id,
+        desired_generation,
+    })
 }
 
 /// VM lifecycle operations whose intent is strictly ordered per VM. A
@@ -1893,6 +1942,26 @@ impl Orchestrator {
 
         // Status already set to Running by the atomic claim in tick()
 
+        // #979 round 2: durably record this agent dispatch before the RPC.
+        // A refusal from the operation's only dispatch is provably
+        // pre-publish; a re-dispatch may follow an earlier attempt that
+        // already published `{target}.img` (#959). Counted for every
+        // operation type (the column is inert outside clone discard) and
+        // never reset by retry scheduling.
+        self.operation_repo
+            .record_dispatch_attempt(&OperationId::new(row.operation_id.clone()).map_err(|e| {
+                ChvError::Internal {
+                    reason: format!("invalid operation_id: {e}"),
+                }
+            })?)
+            .await
+            .map_err(|e| ChvError::Internal {
+                reason: format!(
+                    "failed to record the dispatch attempt for {}: {e}",
+                    row.operation_id
+                ),
+            })?;
+
         let ack = match row.operation_type.as_str() {
             // "RecreateVm" is the #368 P2 re-drive: dispatched exactly like
             // a create (same desired-state path, the original create's
@@ -2856,6 +2925,88 @@ impl Orchestrator {
                             "volume mutation failure did not win the terminal transition"
                         );
                     }
+                } else if !accepted
+                    && row.operation_type == "CloneVolume"
+                    && clone_refusal_code_is_pre_publish(status_update.error_code.as_deref())
+                {
+                    // #979: only a refusal from the operation's single
+                    // dispatch is provably pre-publish (the store enforces
+                    // `dispatch_attempts = 1`). A re-dispatched operation may
+                    // have published `{target}.img` on an earlier attempt
+                    // (#959), so its target is retained. Terminalize the
+                    // operation in every case; the Failed row (with the
+                    // agent's typed code) remains the operator-visible
+                    // evidence. A row without the structural source/generation
+                    // falls back to the ordinary terminal write — never skip
+                    // the outcome.
+                    match clone_target_discard(row) {
+                        Some(discard) => {
+                            let completion = self
+                                .operation_repo
+                                .complete_clone_refusal_and_discard_target(
+                                    &status_update,
+                                    &discard,
+                                )
+                                .await
+                                .map_err(|e| ChvError::Internal {
+                                    reason: format!(
+                                        "failed to complete refused clone {} and discard its materialized target: {e}",
+                                        row.operation_id
+                                    ),
+                                })?;
+                            if completion.target_discarded {
+                                info!(
+                                    operation_id = %row.operation_id,
+                                    target_volume_id = %row.resource_id,
+                                    status_applied = completion.status_applied,
+                                    target_discarded = completion.target_discarded,
+                                    "first-dispatch clone refusal; unmaterialized target discarded"
+                                );
+                            } else if completion.status_applied {
+                                let detail = match completion.retention {
+                                    Some(CloneRetentionReason::UnknownDispatchHistory) => {
+                                        "target retained: the operation's dispatch history is missing or zero (pre-migration row), so an earlier publish cannot be excluded and the target is retained for operator repair (#959)"
+                                    }
+                                    Some(CloneRetentionReason::Redispatched) => {
+                                        "target retained: the operation was dispatched more than once, so an earlier attempt may have published its artifact (#959)"
+                                    }
+                                    Some(CloneRetentionReason::Dependent) => {
+                                        "target retained: a dependent clone intent or another volume operation still references it"
+                                    }
+                                    _ => "target retained: a structural discard guard refused",
+                                };
+                                warn!(
+                                    operation_id = %row.operation_id,
+                                    target_volume_id = %row.resource_id,
+                                    status_applied = completion.status_applied,
+                                    target_discarded = completion.target_discarded,
+                                    retention = ?completion.retention,
+                                    "{detail}"
+                                );
+                            } else {
+                                info!(
+                                    operation_id = %row.operation_id,
+                                    target_volume_id = %row.resource_id,
+                                    retention = ?completion.retention,
+                                    "clone refusal already recorded; this call discarded no target"
+                                );
+                            }
+                        }
+                        None => {
+                            warn!(
+                                operation_id = %row.operation_id,
+                                target_volume_id = %row.resource_id,
+                                correlation_id = ?row.correlation_id,
+                                "clone refusal lacks the source/generation needed to discard its target; recording the terminal failure only"
+                            );
+                            self.operation_repo
+                                .update_status(&status_update)
+                                .await
+                                .map_err(|e| ChvError::Internal {
+                                    reason: format!("failed to mark operation terminal: {e}"),
+                                })?;
+                        }
+                    }
                 } else {
                     self.operation_repo
                         .update_status(&status_update)
@@ -3073,6 +3224,87 @@ impl Orchestrator {
                     self.complete_volume_topology_failure(row, &status_update, false)
                         .await
                         .map(|_| ())
+                } else if matches!(e, ChvError::Unimplemented { .. })
+                    && row.operation_type == "CloneVolume"
+                {
+                    // #979: a legacy-only or otherwise absent clone RPC is a
+                    // deterministic refusal. On the operation's single
+                    // dispatch it precedes any publish; on a re-dispatch the
+                    // earlier attempt may have published the target artifact
+                    // (#959), so the store's `dispatch_attempts = 1` guard
+                    // retains it. Discard (or retain) in the same transaction
+                    // as the terminal write; a row without the structural
+                    // source/generation falls back to the ordinary write
+                    // below.
+                    match clone_target_discard(row) {
+                        Some(discard) => self
+                            .operation_repo
+                            .complete_clone_refusal_and_discard_target(
+                                &status_update,
+                                &discard,
+                            )
+                            .await
+                            .map(|completion| {
+                                if completion.target_discarded {
+                                    info!(
+                                        operation_id = %row.operation_id,
+                                        target_volume_id = %row.resource_id,
+                                        status_applied = completion.status_applied,
+                                        target_discarded = completion.target_discarded,
+                                        "first-dispatch clone refusal; unmaterialized target discarded"
+                                    );
+                                } else if completion.status_applied {
+                                    let detail = match completion.retention {
+                                        Some(CloneRetentionReason::UnknownDispatchHistory) => {
+                                            "target retained: the operation's dispatch history is missing or zero (pre-migration row), so an earlier publish cannot be excluded and the target is retained for operator repair (#959)"
+                                        }
+                                        Some(CloneRetentionReason::Redispatched) => {
+                                            "target retained: the operation was dispatched more than once, so an earlier attempt may have published its artifact (#959)"
+                                        }
+                                        Some(CloneRetentionReason::Dependent) => {
+                                            "target retained: a dependent clone intent or another volume operation still references it"
+                                        }
+                                        _ => "target retained: a structural discard guard refused",
+                                    };
+                                    warn!(
+                                        operation_id = %row.operation_id,
+                                        target_volume_id = %row.resource_id,
+                                        status_applied = completion.status_applied,
+                                        target_discarded = completion.target_discarded,
+                                        retention = ?completion.retention,
+                                        "{detail}"
+                                    );
+                                } else {
+                                    info!(
+                                        operation_id = %row.operation_id,
+                                        target_volume_id = %row.resource_id,
+                                        retention = ?completion.retention,
+                                        "clone dispatch refusal already recorded; this call discarded no target"
+                                    );
+                                }
+                            })
+                            .map_err(|e2| ChvError::Internal {
+                                reason: format!(
+                                    "agent rejected clone operation and its status update failed: {e2}"
+                                ),
+                            }),
+                        None => {
+                            warn!(
+                                operation_id = %row.operation_id,
+                                target_volume_id = %row.resource_id,
+                                correlation_id = ?row.correlation_id,
+                                "clone dispatch refusal lacks the source/generation needed to discard its target; recording the terminal failure only"
+                            );
+                            self.operation_repo
+                                .update_status(&status_update)
+                                .await
+                                .map_err(|e2| ChvError::Internal {
+                                    reason: format!(
+                                        "agent rejected operation and status update failed: {e2}"
+                                    ),
+                                })
+                        }
+                    }
                 } else {
                     self.operation_repo
                         .update_status(&status_update)
@@ -14259,6 +14491,251 @@ mod tests {
                 assert_snapshot_intent(&pool, case.resource, None).await;
             }
         }
+    }
+
+    /// #979: seed the materialized clone target row, its VDS intent, and the
+    /// Accepted `CloneVolume` operation carrying `source=` in
+    /// `correlation_id` — the shape the clone accept leaves behind.
+    async fn seed_clone_refusal_op(
+        pool: &StorePool,
+        node: &str,
+        source: &str,
+        target: &str,
+        operation_id: &str,
+    ) {
+        seed_node(pool, node).await;
+        seed_volume(pool, source, node).await;
+        seed_volume(pool, target, node).await;
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, clone_source_volume_id, clone_operation_id) \
+             VALUES (?, 1, ?, ?)",
+        )
+        .bind(target)
+        .bind(source)
+        .bind(operation_id)
+        .execute(pool)
+        .await
+        .expect("insert target VDS intent");
+        seed_accepted_op(
+            pool,
+            operation_id,
+            "Volume",
+            target,
+            "CloneVolume",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        sqlx::query("UPDATE operations SET correlation_id = ? WHERE operation_id = ?")
+            .bind(format!("source={source}"))
+            .bind(operation_id)
+            .execute(pool)
+            .await
+            .expect("seed clone dispatch payload");
+    }
+
+    async fn clone_target_row_counts(pool: &StorePool, target: &str) -> (i64, i64) {
+        let volumes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM volumes WHERE volume_id = ?")
+            .bind(target)
+            .fetch_one(pool)
+            .await
+            .expect("count target volumes");
+        let vds: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM volume_desired_state WHERE volume_id = ?")
+                .bind(target)
+                .fetch_one(pool)
+                .await
+                .expect("count target VDS");
+        (volumes, vds)
+    }
+
+    /// #979: a deterministic clone refusal (here capacity) is raised before
+    /// the backend publishes `{target}.img`, so the target the accept
+    /// materialized must be discarded with the terminal failure.
+    #[tokio::test]
+    async fn terminal_clone_refusal_discards_the_unmaterialized_target() {
+        let pool = create_test_pool().await;
+        seed_clone_refusal_op(
+            &pool,
+            "node-979-drop",
+            "vol-979-src",
+            "vol-979-dst",
+            "op-979-drop",
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_ack(
+            "clone_volume",
+            chv_common::ACK_STATUS_FAILED,
+            "RESOURCE_EXHAUSTED",
+            "clone refused: target capacity exceeds the source pool",
+        );
+        spawn_mock_lifecycle_agent(&pattern, "node-979-drop", agent);
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("dispatch tick");
+
+        let (status, error_code, _, _, _, completed_at) = op_row(&pool, "op-979-drop").await;
+        assert_eq!(status, "Failed");
+        assert_eq!(error_code.as_deref(), Some("RESOURCE_EXHAUSTED"));
+        assert!(completed_at.is_some(), "the refusal must be terminal");
+
+        let (target_volumes, target_vds) = clone_target_row_counts(&pool, "vol-979-dst").await;
+        assert_eq!(target_volumes, 0, "the target volumes row must be gone");
+        assert_eq!(target_vds, 0, "the target VDS intent must be gone");
+        let source: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM volumes WHERE volume_id = 'vol-979-src'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(source, 1, "the source volume must be untouched");
+
+        // A second tick must change nothing: the terminal row is not
+        // re-dispatched and there is no target left to discard again.
+        let operations_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        orchestrator.tick().await.expect("second tick");
+        let operations_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(operations_after, operations_before);
+        let (target_volumes, target_vds) = clone_target_row_counts(&pool, "vol-979-dst").await;
+        assert_eq!((target_volumes, target_vds), (0, 0));
+    }
+
+    /// #979 boundary: an unknown/transient code cannot prove the backend
+    /// never wrote an artifact, so the target row is retained verbatim and
+    /// only the terminal failure is recorded.
+    #[tokio::test]
+    async fn terminal_clone_failure_with_unknown_code_keeps_the_target() {
+        let pool = create_test_pool().await;
+        seed_clone_refusal_op(
+            &pool,
+            "node-979-keep",
+            "vol-979-src",
+            "vol-979-dst",
+            "op-979-keep",
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_ack(
+            "clone_volume",
+            chv_common::ACK_STATUS_FAILED,
+            "RUNTIME_UNAVAILABLE",
+            "clone backend became unavailable mid-copy",
+        );
+        spawn_mock_lifecycle_agent(&pattern, "node-979-keep", agent);
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("dispatch tick");
+
+        let (status, error_code, _, _, _, completed_at) = op_row(&pool, "op-979-keep").await;
+        assert_eq!(status, "Failed");
+        assert_eq!(error_code.as_deref(), Some("RUNTIME_UNAVAILABLE"));
+        assert!(completed_at.is_some());
+
+        let (target_volumes, target_vds) = clone_target_row_counts(&pool, "vol-979-dst").await;
+        assert_eq!(
+            (target_volumes, target_vds),
+            (1, 1),
+            "an unclassified failure must not delete the target"
+        );
+    }
+
+    /// #979 round 2: a re-dispatched clone refusal must retain the target.
+    /// The first ack is `in_progress` (the polling path replays the same
+    /// operation), so the second attempt may follow a publish from the first.
+    /// Even a normally pre-publish code (`CLONE_CAPACITY`) is ambiguous then.
+    #[tokio::test]
+    async fn redispatched_clone_refusal_keeps_the_target() {
+        let pool = create_test_pool().await;
+        seed_clone_refusal_op(
+            &pool,
+            "node-979-retry",
+            "vol-979-src",
+            "vol-979-dst",
+            "op-979-retry",
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_ack(
+            "clone_volume",
+            chv_common::ACK_STATUS_IN_PROGRESS,
+            "",
+            "core operation is Running",
+        );
+        spawn_mock_lifecycle_agent(&pattern, "node-979-retry", agent.clone());
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("poll tick");
+
+        let attempts: i64 = sqlx::query_scalar(
+            "SELECT dispatch_attempts FROM operations WHERE operation_id = 'op-979-retry'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(attempts, 1, "the first dispatch must be counted");
+        let (status, _, _, _, _, _) = op_row(&pool, "op-979-retry").await;
+        assert_eq!(status, "RetryPending");
+        assert_eq!(
+            clone_target_row_counts(&pool, "vol-979-dst").await,
+            (1, 1),
+            "the still-running target must be retained"
+        );
+
+        agent.set_ack(
+            "clone_volume",
+            chv_common::ACK_STATUS_FAILED,
+            "CLONE_CAPACITY",
+            "clone refused: the published artifact consumed the pool",
+        );
+        backdate_next_retry_at(&pool, "op-979-retry").await;
+        orchestrator.tick().await.expect("retry tick");
+
+        let (status, error_code, _, _, _, completed_at) = op_row(&pool, "op-979-retry").await;
+        assert_eq!(status, "Failed");
+        assert_eq!(error_code.as_deref(), Some("CLONE_CAPACITY"));
+        assert!(completed_at.is_some(), "the refusal must be terminal");
+        let attempts: i64 = sqlx::query_scalar(
+            "SELECT dispatch_attempts FROM operations WHERE operation_id = 'op-979-retry'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(attempts, 2, "the re-dispatch must be counted");
+        assert_eq!(
+            clone_target_row_counts(&pool, "vol-979-dst").await,
+            (1, 1),
+            "a re-dispatched refusal may follow a publish and must retain the target"
+        );
     }
 
     /// Control for the fast-fail, transport class: an unreachable agent

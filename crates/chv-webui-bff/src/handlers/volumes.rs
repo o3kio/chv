@@ -913,12 +913,13 @@ pub async fn clone_volume(
 /// volume-shaped) — plus an `Accepted` `DeleteVolume` operation
 /// (idempotency key `delete-volume-{volume_id}`) that the PR 1
 /// orchestrator arm claims and dispatches as the agent's
-/// close→destroy→evict. **The `volumes` row is NOT deleted** — three
-/// tree facts force the tombstone (the design's DP1): the
-/// orchestrator's claim query resolves the dispatch class from the
-/// `volumes` row, clone replay assumes "volume rows are never deleted",
-/// and the task surfaces join `operations.resource_id` against living
-/// rows.
+/// close→destroy→evict. **The `volumes` row is NOT deleted** — two
+/// tree facts force the tombstone (the design's DP1): the orchestrator's
+/// claim query resolves the dispatch class from the `volumes` row, and
+/// clone replay assumes "materialized volume rows are never deleted"
+/// (the #979 exception discards only an unmaterialized clone target
+/// before any artifact exists). The task surfaces read `operations`
+/// directly, so they do not depend on a living `volumes` row.
 ///
 /// Guard order, every rejection journaling zero rows: operator tier;
 /// `volume_id` required; existence → 404; DP10 core-managed rejection

@@ -263,6 +263,75 @@ WHERE operation_id = $1
   AND status IN ('Pending', 'Accepted', 'Running', 'RetryPending')
 "#;
 
+/// #979: a clone target is materialized in `volumes`/`volume_desired_state`
+/// before the backend copy runs. A refusal from the operation's FIRST and
+/// only dispatch is provably pre-publish, so the row describes no artifact.
+/// Any later dispatch may follow an earlier attempt that already published
+/// `{target}.img` (#959: legacy copies are not idempotent), so
+/// `dispatch_attempts` must be exactly 1 — rows from before migration 0093
+/// read 0 and fail closed.
+///
+/// The DELETE is additionally guarded by every fact that proves the row is
+/// that unmaterialized target: the VDS intent still names this operation's
+/// source at its generation with no desired status and no attachment, the
+/// operation itself is the Failed `CloneVolume` for this id carrying the
+/// refusal code, and no observed row or lease exists (either would mean the
+/// volume escaped the pre-publish window). Incarnation identity fences a
+/// later operation's replacement target. Dependents fence the id from being
+/// reused: a child clone intent, a live clone operation sourced from this
+/// volume, or any other volume operation on the target that is still
+/// non-terminal or Succeeded (a succeeded snapshot/attach/restore proves the
+/// target was touched). Deleting the parent cascades the VDS/observed/lease
+/// rows (migrations 0001, 0031, 0082); nothing is deleted when any guard
+/// fails.
+const DISCARD_UNMATERIALIZED_CLONE_TARGET_SQL: &str = r#"
+DELETE FROM volumes
+WHERE volume_id = $1
+  AND EXISTS (
+      SELECT 1 FROM volume_desired_state vds
+      WHERE vds.volume_id = volumes.volume_id
+        AND vds.clone_source_volume_id = $2
+        AND vds.desired_generation = $3
+        AND vds.clone_operation_id = $4
+        AND vds.desired_status IS NULL
+        AND vds.attached_vm_id IS NULL
+  )
+  AND EXISTS (
+      SELECT 1 FROM operations o
+      WHERE o.operation_id = $4
+        AND o.operation_type = 'CloneVolume'
+        AND o.resource_id = volumes.volume_id
+        AND o.status = 'Failed'
+        AND COALESCE(o.error_code, '') = $5
+        AND o.dispatch_attempts = 1
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM volume_desired_state d
+      WHERE d.clone_source_volume_id = volumes.volume_id
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM operations o
+      WHERE o.resource_kind = 'volume'
+        AND COALESCE(o.correlation_id, '') = 'source=' || volumes.volume_id
+        AND o.status IN ('Pending', 'Accepted', 'Running', 'RetryPending')
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM operations o
+      WHERE o.resource_kind = 'volume'
+        AND o.resource_id = volumes.volume_id
+        AND o.operation_id <> $4
+        AND o.status NOT IN ('Failed', 'Rejected', 'Cancelled', 'Stale', 'Conflict')
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM volume_observed_state vos
+      WHERE vos.volume_id = volumes.volume_id
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM volume_lease l
+      WHERE l.volume_id = volumes.volume_id
+  )
+"#;
+
 /// #855: a succeeded `DeleteVm` leaves the `vms` row as an internal
 /// tombstone, so its `vm_observed_state` row must not stay `Running` at the
 /// pre-delete generation. Stamp it `Deleted` and converge the observed
@@ -295,6 +364,56 @@ WHERE vm_id = $1
 pub struct AdoptedAcceptance {
     pub accepted: bool,
     pub enqueued: bool,
+}
+
+/// #979: descriptor for a clone target that was materialized but never
+/// received an artifact because the clone was refused before publish.
+///
+/// `volume_id` is `operations.resource_id` (the target), `source_volume_id`
+/// is the `source=`-stripped `operations.correlation_id`, and
+/// `desired_generation` is the acceptance-time generation the target VDS
+/// intent was written at.
+#[derive(Debug, Clone, Copy)]
+pub struct CloneTargetDiscard<'a> {
+    pub volume_id: &'a str,
+    pub source_volume_id: &'a str,
+    pub desired_generation: i64,
+}
+
+/// Why [`OperationRepository::complete_clone_refusal_and_discard_target`]
+/// retained a refused clone's target row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloneRetentionReason {
+    /// The operation's durable dispatch history is missing or zero (a row
+    /// from before migration 0093, or otherwise unknown). The refusal cannot
+    /// be attributed to the operation's only dispatch, and an artifact may
+    /// predate the counter, so the row is retained (fail-closed).
+    UnknownDispatchHistory,
+    /// The operation was dispatched more than once, so an earlier attempt
+    /// may already have published the target artifact (#959). Artifact
+    /// state is unknown; the row is retained for operator repair.
+    Redispatched,
+    /// A child clone intent, a live clone operation sourced from the
+    /// target, or another volume operation on the target still references
+    /// it (or proves it was touched). Freeing the id could rebind a
+    /// delayed attempt to a replacement.
+    Dependent,
+    /// Another structural guard refused the delete (shape, generation,
+    /// observed state, lease, an already-terminal different outcome, or the
+    /// target row no longer existed because an earlier call discarded it).
+    Guarded,
+}
+
+/// Outcome of
+/// [`OperationRepository::complete_clone_refusal_and_discard_target`]:
+/// whether this call won the guarded terminal write, whether it deleted
+/// the unmaterialized target row, and — when it did not — why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CloneRefusalCompletion {
+    pub status_applied: bool,
+    pub target_discarded: bool,
+    /// `None` exactly when `target_discarded` is true.
+    pub retention: Option<CloneRetentionReason>,
 }
 
 #[derive(Clone)]
@@ -426,6 +545,27 @@ impl OperationRepository {
             .bind(input.updated_unix_ms)
             .execute(&self.pool)
             .await?;
+        Ok(())
+    }
+
+    /// #979 round 2: durably record one actual agent dispatch attempt.
+    ///
+    /// Incremented exactly once per dispatch, immediately before the agent
+    /// RPC, so a terminal refusal can distinguish "the operation's only
+    /// dispatch" (provably pre-publish) from a re-dispatch whose earlier
+    /// attempt may already have published the artifact (#959). Never reset:
+    /// `mark_for_retry` preserves the counter.
+    pub async fn record_dispatch_attempt(
+        &self,
+        operation_id: &OperationId,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "UPDATE operations SET dispatch_attempts = dispatch_attempts + 1 \
+             WHERE operation_id = $1",
+        )
+        .bind(operation_id.as_str())
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
@@ -597,6 +737,132 @@ impl OperationRepository {
         }
         tx.commit().await?;
         Ok(applied)
+    }
+
+    /// #979: Terminalize a deterministic `CloneVolume` refusal and discard the
+    /// materialized-but-never-published target row in one transaction.
+    ///
+    /// The target is materialized before the agent copies the source
+    /// (#384), so a refusal raised before stord publishes `{target}.img`
+    /// leaves a `volumes`/`volume_desired_state` row that describes no
+    /// volume. Retrying the same target id was rejected with "target volume
+    /// id already exists", burning the id permanently.
+    ///
+    /// Idempotency is structural: the DELETE's predicate is the operation
+    /// id + target + source + generation + error code, so a replay either
+    /// finds nothing to delete or deletes the same row once. The call writes
+    /// no extra operation, event or audit row: the Failed operation row is
+    /// the durable, operator-visible evidence of the refusal.
+    ///
+    /// No `DeleteVolume` is journaled: a Succeeded `DeleteVolume` tombstones
+    /// the id forever through the `live_volumes` view, which would make the
+    /// id unusable even after the discard. A VDS tombstone is likewise
+    /// wrong: nothing was ever materialized, so there is no volume to
+    /// retain or later destroy.
+    ///
+    /// The status write is the same guarded terminal transition as
+    /// [`Self::complete_volume_mutation_succeeded`]. When it matches no row
+    /// the transaction does NOT roll back: a replay may still be finishing
+    /// a discard whose status write committed. The DELETE's own operation
+    /// guard (status `Failed` + matching code) keeps an already-terminal
+    /// different outcome safe.
+    ///
+    /// The DELETE additionally requires `operations.dispatch_attempts = 1`
+    /// (migration 0093). A refusal from the operation's only dispatch is
+    /// provably pre-publish; any re-dispatch may follow an earlier attempt
+    /// that already published `{target}.img` (#959), so the target is
+    /// retained and `retention` names the reason.
+    pub async fn complete_clone_refusal_and_discard_target(
+        &self,
+        input: &OperationStatusUpdateInput,
+        discard: &CloneTargetDiscard<'_>,
+    ) -> Result<CloneRefusalCompletion, StoreError> {
+        if input.status != OperationStatus::Failed {
+            return Err(StoreError::InvalidConfiguration {
+                reason: format!(
+                    "complete_clone_refusal_and_discard_target requires Failed, got {}",
+                    input.status.as_str()
+                ),
+            });
+        }
+
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
+        let updated = sqlx::query(COMPLETE_VOLUME_OPERATION_STATUS_SQL)
+            .bind(input.operation_id.as_str())
+            .bind("CloneVolume")
+            .bind(discard.volume_id)
+            .bind(input.status.as_str())
+            .bind(&input.error_code)
+            .bind(&input.error_message)
+            .bind(
+                input
+                    .observed_generation
+                    .map(generation_to_i64)
+                    .transpose()?,
+            )
+            .bind(&input.updated_by)
+            .bind(input.updated_unix_ms)
+            .execute(&mut *tx)
+            .await?;
+        let status_applied = updated.rows_affected() > 0;
+
+        let discarded = sqlx::query(DISCARD_UNMATERIALIZED_CLONE_TARGET_SQL)
+            .bind(discard.volume_id)
+            .bind(discard.source_volume_id)
+            .bind(discard.desired_generation)
+            .bind(input.operation_id.as_str())
+            .bind(input.error_code.as_deref().unwrap_or_default())
+            .execute(&mut *tx)
+            .await?;
+        let target_discarded = discarded.rows_affected() > 0;
+
+        let retention = if target_discarded {
+            None
+        } else {
+            let attempts: Option<i64> = sqlx::query_scalar(
+                "SELECT dispatch_attempts FROM operations WHERE operation_id = $1",
+            )
+            .bind(input.operation_id.as_str())
+            .fetch_optional(&mut *tx)
+            .await?;
+            match attempts {
+                Some(1) => {
+                    let dependent: i64 = sqlx::query_scalar(
+                        "SELECT CASE WHEN \
+                             EXISTS (SELECT 1 FROM volume_desired_state d \
+                                     WHERE d.clone_source_volume_id = $1) \
+                          OR EXISTS (SELECT 1 FROM operations o \
+                                     WHERE o.resource_kind = 'volume' \
+                                       AND COALESCE(o.correlation_id, '') = 'source=' || $1 \
+                                       AND o.status IN ('Pending', 'Accepted', 'Running', 'RetryPending')) \
+                          OR EXISTS (SELECT 1 FROM operations o \
+                                     WHERE o.resource_kind = 'volume' \
+                                       AND o.resource_id = $1 \
+                                       AND o.operation_id <> $2 \
+                                       AND o.status NOT IN ('Failed', 'Rejected', 'Cancelled', 'Stale', 'Conflict')) \
+                         THEN 1 ELSE 0 END",
+                    )
+                    .bind(discard.volume_id)
+                    .bind(input.operation_id.as_str())
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    if dependent != 0 {
+                        Some(CloneRetentionReason::Dependent)
+                    } else {
+                        Some(CloneRetentionReason::Guarded)
+                    }
+                }
+                Some(attempts) if attempts >= 2 => Some(CloneRetentionReason::Redispatched),
+                _ => Some(CloneRetentionReason::UnknownDispatchHistory),
+            }
+        };
+
+        tx.commit().await?;
+        Ok(CloneRefusalCompletion {
+            status_applied,
+            target_discarded,
+            retention,
+        })
     }
 
     /// Terminal-complete a cleanup operation that removal may have failed

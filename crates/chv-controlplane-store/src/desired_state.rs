@@ -1,6 +1,6 @@
 use crate::audit_outbox::{enqueue_adopted_row, AuditOutboxInsert};
 use crate::{NetworkExposureInput, StoreError, StorePool};
-use chv_controlplane_types::domain::{Generation, NodeId, ResourceId};
+use chv_controlplane_types::domain::{Generation, NodeId, OperationId, ResourceId};
 
 const UPSERT_VM_SQL: &str = r#"
 INSERT INTO vms (
@@ -556,6 +556,13 @@ pub struct VolumeSummaryRow {
 #[derive(Clone)]
 pub struct CloneTargetSpec {
     pub target_volume_id: ResourceId,
+    /// #979: the `CloneVolume` operation that creates this target. It is
+    /// the durable incarnation identity: a replay may only adopt a target
+    /// whose VDS row names this same operation, and the refusal discard may
+    /// only delete it. Shape equality alone cannot distinguish this
+    /// operation's earlier attempt from another operation that materialized
+    /// the same source -> target afterwards.
+    pub operation_id: OperationId,
     /// The node the target materializes on (the source's node; the
     /// operation record journals this same node — #381 placement).
     pub placement_node_id: Option<NodeId>,
@@ -1136,9 +1143,12 @@ impl DesiredStateRepository {
     ///   last-writer-wins overwriting the winner's shape;
     /// - an idempotent replay of the same `meta.operation_id`
     ///   (`own_replay = true`) whose conflicting row is exactly the
-    ///   shape this operation materialized earlier is an idempotent
+    ///   shape this operation materialized earlier AND whose VDS
+    ///   `clone_operation_id` names this operation is an idempotent
     ///   success (`created = false`, nothing written) — anything else
-    ///   that collides is a racing different request and fails closed.
+    ///   that collides is a racing different request (or another
+    ///   operation's later incarnation of the same target) and fails
+    ///   closed.
     ///
     /// The general [`Self::upsert_volume`] path (agent fragment
     /// reconcile) is deliberately untouched: clone is the only writer
@@ -1223,9 +1233,30 @@ impl DesiredStateRepository {
                         && row.migratable == source.migratable
                 });
                 if matches {
-                    return Ok(CloneTargetMaterialization {
-                        source,
-                        created: false,
+                    // #979: shape equality is not ownership. Another
+                    // operation can materialize the same source -> target
+                    // at the same generation after this operation's target
+                    // was refused and discarded, so the VDS row must name
+                    // THIS operation. A NULL owner (a pre-0091 row) is
+                    // deliberately not adoptable.
+                    let owner: Option<String> = sqlx::query_scalar(
+                        "SELECT clone_operation_id FROM volume_desired_state \
+                         WHERE volume_id = ?",
+                    )
+                    .bind(spec.target_volume_id.as_str())
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .flatten();
+                    if owner.as_deref() == Some(spec.operation_id.as_str()) {
+                        return Ok(CloneTargetMaterialization {
+                            source,
+                            created: false,
+                        });
+                    }
+                    return Err(StoreError::Conflict {
+                        entity: "volume",
+                        id: spec.target_volume_id.to_string(),
+                        reason: "target volume id is not owned by this operation",
                     });
                 }
             }
@@ -1264,6 +1295,16 @@ impl DesiredStateRepository {
                 incoming: generation,
             });
         }
+
+        // #979: stamp the creating operation on the target intent. This is
+        // a targeted UPDATE rather than another bind on the shared
+        // `UPSERT_VOLUME_DESIRED_STATE_SQL`: the fragment-reconcile path
+        // must not clear (or claim) clone ownership.
+        sqlx::query("UPDATE volume_desired_state SET clone_operation_id = ?2 WHERE volume_id = ?1")
+            .bind(spec.target_volume_id.as_str())
+            .bind(spec.operation_id.as_str())
+            .execute(&mut *tx)
+            .await?;
 
         // #706: enqueue is the last fallible statement, so `Ok` from this
         // call means the clone target and its evidence committed together.

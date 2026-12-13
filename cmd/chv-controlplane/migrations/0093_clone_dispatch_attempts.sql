@@ -1,0 +1,22 @@
+-- #979 round 2: a clone target may only be discarded when the refusal
+-- comes from the operation's FIRST dispatch.
+--
+-- The legacy clone path re-dispatches the same operation when an ack is
+-- lost or the executor is still running. An earlier attempt can publish
+-- `{target}.img` and a later attempt can still refuse (CLONE_CAPACITY when
+-- the published artifact fills the pool, or NOT_FOUND/SNAPSHOT_IN_USE/
+-- CONFLICT after the source changed). A refusal from a single dispatch is
+-- provably pre-publish; any later attempt is ambiguous, so the target row
+-- must be retained for operator repair until #959 makes legacy copies
+-- idempotent.
+--
+-- Additive and durable: the counter increments once per actual agent
+-- dispatch and is never reset (retry scheduling preserves it). Rows from
+-- before this migration read 0, which fails the `= 1` discard guard closed.
+-- That fail-closed reasoning does not rest on the counter alone: for a
+-- pre-migration operation a later dispatch can advance the count to 1, but
+-- 0091 gives every target a `clone_operation_id` owner and the discard also
+-- requires the VDS to name this operation. A legacy NULL-owner target is
+-- therefore ineligible for discard regardless of its pointer value.
+
+ALTER TABLE operations ADD COLUMN dispatch_attempts integer NOT NULL DEFAULT 0;

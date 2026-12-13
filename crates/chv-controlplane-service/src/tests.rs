@@ -8131,7 +8131,7 @@ async fn resolve_relay_validates_payload_before_egress() {
 }
 
 // ── #380: clone_volume must materialize the target volume row ──────────────
-use chv_controlplane_types::domain::{Generation, ResourceId};
+use chv_controlplane_types::domain::{Generation, OperationId, OperationStatus, ResourceId};
 // The clone intent used to PATCH a `volume_desired_state` row for a target
 // volume that nothing ever created — the FK violation surfaced as a bare
 // `volume with id {target} not found` and `chvctl volume clone` always
@@ -8174,6 +8174,14 @@ fn clone_request(node: &str, source: &str, target: &str) -> proto::CloneVolumeRe
         source_volume_id: source.into(),
         target_volume_id: target.into(),
     }
+}
+
+/// #979 round 2: model the orchestrator's durable pre-RPC dispatch count.
+async fn record_one_dispatch(pool: &StorePool, operation_id: &str) {
+    OperationRepository::new(pool.clone())
+        .record_dispatch_attempt(&OperationId::new(operation_id).unwrap())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -8631,6 +8639,246 @@ async fn clone_volume_replayed_operation_id_is_idempotent() {
     assert_eq!(
         requested_at, requested_at_2,
         "replay must not rewrite the VDS intent row"
+    );
+}
+
+/// #979: a deterministic clone refusal discards the materialized target, so
+/// the same target id (with a newer desired-state version, i.e. a fresh
+/// operation) passes the existing-target pre-check and is accepted again.
+#[tokio::test]
+async fn clone_volume_same_target_id_retries_after_a_refused_clone() {
+    let (service, pool) = clone_test_service().await;
+    seed_clone_source(&pool, "vol-src-1", 10_737_418_240).await;
+
+    let first = service
+        .clone_volume(
+            clone_request("node-clone-1", "vol-src-1", "vol-dst-1"),
+            None,
+        )
+        .await
+        .unwrap()
+        .result
+        .expect("ack must carry result meta");
+    assert_eq!(first.status, "OK");
+
+    record_one_dispatch(&pool, &first.operation_id).await;
+    let completion = OperationRepository::new(pool.clone())
+        .complete_clone_refusal_and_discard_target(
+            &OperationStatusUpdateInput {
+                operation_id: OperationId::new(first.operation_id.clone()).unwrap(),
+                status: OperationStatus::Failed,
+                error_code: Some("RESOURCE_EXHAUSTED".into()),
+                error_message: Some("clone refused before publish".into()),
+                observed_generation: None,
+                updated_by: Some("orchestrator".into()),
+                updated_unix_ms: 2000,
+            },
+            &CloneTargetDiscard {
+                volume_id: "vol-dst-1",
+                source_volume_id: "vol-src-1",
+                desired_generation: 1,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(completion.status_applied);
+    assert!(completion.target_discarded);
+
+    let target: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM volumes WHERE volume_id = 'vol-dst-1'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(target, 0, "the refused target row must be gone");
+
+    let mut retry = clone_request("node-clone-1", "vol-src-1", "vol-dst-1");
+    retry
+        .meta
+        .as_mut()
+        .expect("clone request meta")
+        .desired_state_version = "2".into();
+    let retried = service
+        .clone_volume(retry, None)
+        .await
+        .expect("the discarded id must be reusable")
+        .result
+        .expect("ack must carry result meta");
+    assert_eq!(retried.status, "OK");
+
+    let (rows, generation): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*), MAX(desired_generation) FROM volume_desired_state \
+         WHERE volume_id = 'vol-dst-1'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rows, 1, "the retry must materialize the target");
+    assert_eq!(generation, 2, "the retry carries the newer generation");
+}
+
+/// #979: replaying the same refused clone (same generation, so the same
+/// idempotency key) re-materializes the discarded target and re-accepts the
+/// operation instead of failing the target pre-check.
+#[tokio::test]
+async fn clone_volume_replay_of_a_refused_clone_rematerializes_and_reaccepts() {
+    let (service, pool) = clone_test_service().await;
+    seed_clone_source(&pool, "vol-src-1", 10_737_418_240).await;
+
+    let request = clone_request("node-clone-1", "vol-src-1", "vol-dst-1");
+    let first = service
+        .clone_volume(request.clone(), None)
+        .await
+        .unwrap()
+        .result
+        .expect("ack must carry result meta");
+
+    record_one_dispatch(&pool, &first.operation_id).await;
+    OperationRepository::new(pool.clone())
+        .complete_clone_refusal_and_discard_target(
+            &OperationStatusUpdateInput {
+                operation_id: OperationId::new(first.operation_id.clone()).unwrap(),
+                status: OperationStatus::Failed,
+                error_code: Some("RESOURCE_EXHAUSTED".into()),
+                error_message: Some("clone refused before publish".into()),
+                observed_generation: None,
+                updated_by: Some("orchestrator".into()),
+                updated_unix_ms: 2000,
+            },
+            &CloneTargetDiscard {
+                volume_id: "vol-dst-1",
+                source_volume_id: "vol-src-1",
+                desired_generation: 1,
+            },
+        )
+        .await
+        .unwrap();
+
+    let replay = service
+        .clone_volume(request, None)
+        .await
+        .unwrap()
+        .result
+        .expect("ack must carry result meta");
+    assert_eq!(replay.status, "OK");
+    assert_eq!(
+        replay.operation_id, first.operation_id,
+        "the same request must replay the same operation"
+    );
+
+    let (rows, generation, clone_source): (i64, i64, Option<String>) = sqlx::query_as(
+        "SELECT COUNT(*), MAX(desired_generation), MAX(clone_source_volume_id) \
+         FROM volume_desired_state WHERE volume_id = 'vol-dst-1'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rows, 1, "the replay must re-materialize the target");
+    assert_eq!(generation, 1);
+    assert_eq!(clone_source.as_deref(), Some("vol-src-1"));
+
+    let status: String = sqlx::query_scalar("SELECT status FROM operations WHERE operation_id = ?")
+        .bind(&first.operation_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "Accepted", "the replay must re-arm the operation");
+}
+
+/// #979 finding 2: a replay may only adopt a target its OWN operation
+/// materialized. After X is refused and discarded, a different operation Y
+/// can materialize the same source -> target at the same generation; X's
+/// replay must fail closed rather than adopt Y's row (which it would later
+/// be entitled to discard).
+#[tokio::test]
+async fn clone_volume_replay_does_not_adopt_another_operations_target() {
+    let (service, pool) = clone_test_service().await;
+    seed_clone_source(&pool, "vol-src-1", 10_737_418_240).await;
+
+    let mut request_x = clone_request("node-clone-1", "vol-src-1", "vol-dst-1");
+    request_x
+        .meta
+        .as_mut()
+        .expect("clone request meta")
+        .operation_id = "client-op-x".into();
+    let first = service
+        .clone_volume(request_x.clone(), None)
+        .await
+        .unwrap()
+        .result
+        .expect("ack must carry result meta");
+    assert_eq!(first.status, "OK");
+
+    record_one_dispatch(&pool, &first.operation_id).await;
+    let discarded = OperationRepository::new(pool.clone())
+        .complete_clone_refusal_and_discard_target(
+            &OperationStatusUpdateInput {
+                operation_id: OperationId::new(first.operation_id.clone()).unwrap(),
+                status: OperationStatus::Failed,
+                error_code: Some("RESOURCE_EXHAUSTED".into()),
+                error_message: Some("clone refused before publish".into()),
+                observed_generation: None,
+                updated_by: Some("orchestrator".into()),
+                updated_unix_ms: 2000,
+            },
+            &CloneTargetDiscard {
+                volume_id: "vol-dst-1",
+                source_volume_id: "vol-src-1",
+                desired_generation: 1,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(discarded.target_discarded);
+
+    let mut request_y = clone_request("node-clone-1", "vol-src-1", "vol-dst-1");
+    request_y
+        .meta
+        .as_mut()
+        .expect("clone request meta")
+        .operation_id = "client-op-y".into();
+    let second = service
+        .clone_volume(request_y, None)
+        .await
+        .unwrap()
+        .result
+        .expect("ack must carry result meta");
+    assert_eq!(second.status, "OK");
+    assert_ne!(
+        second.operation_id, first.operation_id,
+        "Y must be a distinct operation"
+    );
+
+    let owner: Option<String> = sqlx::query_scalar(
+        "SELECT clone_operation_id FROM volume_desired_state WHERE volume_id = 'vol-dst-1'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(owner.as_deref(), Some(second.operation_id.as_str()));
+
+    match service.clone_volume(request_x, None).await {
+        Err(ControlPlaneServiceError::Conflict(message)) => assert!(
+            message.contains("not owned by this operation"),
+            "the replay refusal must name ownership: {message}"
+        ),
+        other => panic!(
+            "expected an ownership Conflict, got {:?}",
+            other.map(|ack| ack.result).map_err(|e| e.to_string())
+        ),
+    }
+
+    let (rows, owner): (i64, Option<String>) = sqlx::query_as(
+        "SELECT COUNT(*), MAX(clone_operation_id) FROM volume_desired_state \
+         WHERE volume_id = 'vol-dst-1'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rows, 1, "Y's target must survive X's replay");
+    assert_eq!(
+        owner.as_deref(),
+        Some(second.operation_id.as_str()),
+        "Y must still own the target"
     );
 }
 
