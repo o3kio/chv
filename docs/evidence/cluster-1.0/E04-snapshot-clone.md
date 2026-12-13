@@ -485,11 +485,18 @@ observed.
 - A stopped-VM snapshot of the 3.5 GiB boot disk (`bd198655…`, name
   `recheck955`) was `Succeeded` in ~19.3 s with a 3.5 GiB artifact and no
   `.part`, i.e. below the old 30 s bound.
-- The 8 GiB `nfs` volume snapshot (`c5397081…`) could not complete: the copy was
-  written under the local `runtime_dir` (`/var/lib/chv/storage/localdisk`), not
-  the NFS export, and hit `RESOURCE_EXHAUSTED` on node3's local root. The
-  `.part` was removed. Filed as #968; this also prevents a >30 s snapshot from
-  being observed on this host's free space.
+- The 8 GiB `nfs` volume snapshot (`c5397081…`) was attempted twice, and both
+  attempts wrote the copy under the local `runtime_dir`
+  (`/var/lib/chv/storage/localdisk`), not the NFS export. The first hit
+  `RESOURCE_EXHAUSTED` at 5.4 GiB local free and removed its `.part`; the
+  second produced an 8,589,934,592-byte artifact at
+  `/var/lib/chv/storage/localdisk/c5397081…-recheck955long.img` and left no
+  `.part`. That is #968 live. The second CP row was accepted at 00:34:19 and
+  completed at 00:37:13, but execution was blocked behind the unresolved #947
+  operation for ~2.5 min, so the copy window itself is not directly measurable
+  from the CP timestamps (stord logged `prepared` at 00:37:12; the `.part` was
+  at 6.0 GiB at ~00:37:00). The copy is at the 30 s boundary; no measured
+  >30 s snapshot completion is claimed.
 
 ### 8.4 #956 cancellation cleanup
 
@@ -518,7 +525,7 @@ the Core operation `Running` after restart (the operation stayed
 | A seed larger than the requested capacity is refused before any artifact | **lab-observed (#953)** |
 | A seeded volume's artifact length equals the requested capacity | **lab-observed (#953)** |
 | A >30 s byte copy (seed) completes after the #955 deadline split | **lab-observed (44 s `OpenVolume`)** |
-| A >30 s snapshot copy completes | **not run — local-dest space blocker (#968)** |
+| A >30 s snapshot copy completes | **not measured — the 8 GiB NFS copy is at the 30 s boundary and was blocked behind #947** |
 | Cancelling a copy by dropping the request future removes the `.part` and publishes no artifact | **lab-observed (#956) for stord SIGTERM; unit test covers the generic drop** |
 | Agent SIGKILL mid-copy resolves the Core operation automatically | **no — #947** |
 | Detached standalone volume snapshot | **no — #967** |
@@ -529,3 +536,16 @@ New findings filed from this re-check: #967 (detached standalone volume snapshot
 needs a session), #968 (NFS snapshot destination lands on the local runtime
 dir), #969 (deterministic create failure is re-driven), #970 (delete generation
 and idempotency replay after attach/detach).
+
+### 8.6 Lab resolution notes
+
+The first 8 GiB attempt was killed with the agent (SIGKILL) mid-copy. After
+restart the Core operation stayed `Running` (restart classification
+`InspectRequired`) and kept the volume's later work blocked; the CP showed it as
+`RetryPending`. That is #947. It was resolved **lab-only** by editing the agent's
+Core DB (operation failed, recovery assessment/event removed, event sequence
+renumbered); the operator resolve RPC was not reachable with the lab's tooling,
+which is itself part of the #947 gap. The `vm delete` cleanup was completed with
+`POST /v1/vms/mutate` (fresh generation) because `POST /v1/vms/delete` kept
+replaying the stale operation; that workaround and the evidence are recorded in
+#970. No product state was changed outside this lab.
