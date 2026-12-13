@@ -1075,9 +1075,16 @@ impl LifecycleServiceImplementation {
     /// by another RPC, volume, or snapshot payload. The same-owner marker
     /// rewrite would then persist a name the terminal clear (derived from the
     /// original `correlation_id`) can never match, stranding the marker.
+    ///
     /// A NULL `correlation_id` is the documented pre-E04 legacy row and stays
-    /// backfillable; status is deliberately not checked so retryable `Failed`
-    /// accepts still re-accept.
+    /// backfillable, but the caller key does not bind the name: `request:<id>`
+    /// carries no `snapshot_name=` discriminator. The volume marker does prove
+    /// the name when it is owned by this operation, so a NULL-correlation
+    /// replay is backfilled only when the marker records the same name for
+    /// this operation id or records no name at all. Otherwise the replay is
+    /// refused, because backfilling it would rewrite the same-owner marker to
+    /// a name the terminal clear can never match. Status is deliberately not
+    /// checked so retryable `Failed` accepts still re-accept.
     async fn ensure_snapshot_replay_matches(
         &self,
         operation_id: &OperationId,
@@ -1121,14 +1128,64 @@ impl LifecycleServiceImplementation {
             )));
         }
         if let Some(correlation_id) = correlation_id.as_deref() {
-            if snapshot_name_from_correlation(Some(correlation_id)) != Some(snapshot_name) {
-                return Err(ControlPlaneServiceError::Conflict(format!(
-                    "operation {} already exists with a different snapshot payload",
-                    operation_id
-                )));
+            let recorded = snapshot_name_from_correlation(Some(correlation_id));
+            if recorded != Some(snapshot_name) {
+                return Err(Self::snapshot_replay_name_conflict(
+                    operation_id,
+                    expected_operation_type,
+                    volume_id,
+                    recorded.unwrap_or(correlation_id),
+                    snapshot_name,
+                ));
+            }
+            return Ok(());
+        }
+        // The operation row cannot prove the name, but a marker owned by this
+        // operation can. Fail closed when it does; a marker with a NULL name, a
+        // different owner, or no marker row keeps the legacy backfill path (the
+        // per-volume serialisation and marker-ownership rules still apply).
+        let marker: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT snapshot_name, snapshot_operation_id \
+             FROM volume_desired_state WHERE volume_id = ?",
+        )
+        .bind(volume_id.as_str())
+        .fetch_optional(self.operation_repo.pool())
+        .await
+        .map_err(|e| {
+            ControlPlaneServiceError::Internal(format!(
+                "failed to read the volume marker for replayed {expected_operation_type} \
+                 operation {operation_id}: {e}"
+            ))
+        })?;
+        if let Some((Some(recorded_name), Some(owner))) = marker {
+            if owner == operation_id.as_str() {
+                let recorded = snapshot_name_from_correlation(Some(&recorded_name))
+                    .unwrap_or(recorded_name.as_str());
+                if recorded != snapshot_name {
+                    return Err(Self::snapshot_replay_name_conflict(
+                        operation_id,
+                        expected_operation_type,
+                        volume_id,
+                        recorded,
+                        snapshot_name,
+                    ));
+                }
             }
         }
         Ok(())
+    }
+
+    fn snapshot_replay_name_conflict(
+        operation_id: &OperationId,
+        operation_type: &str,
+        volume_id: &ResourceId,
+        recorded: &str,
+        requested: &str,
+    ) -> ControlPlaneServiceError {
+        ControlPlaneServiceError::Conflict(format!(
+            "operation {} already exists for {} on volume {} with snapshot_name '{}', not '{}'",
+            operation_id, operation_type, volume_id, recorded, requested
+        ))
     }
 
     /// Backfill a pre-fix dispatch payload onto a replayed operation (#933).
@@ -1145,7 +1202,10 @@ impl LifecycleServiceImplementation {
     /// the latter case a same-key replay can carry a *different* request, so
     /// overwriting would silently redirect the operation. That is the same
     /// hazard `MigrateVm`'s replay guard rejects, and this helper is not used
-    /// there.
+    /// there. [`Self::ensure_snapshot_replay_matches`] runs first and refuses
+    /// a NULL-correlation snapshot replay that a same-owner marker proves
+    /// carries a different name, so the backfill can only write the value the
+    /// marker already records (or the one for a name-less legacy marker).
     ///
     /// Called before the accept, so a dispatcher that already claimed the row
     /// may still read the NULL value and fail as it did before. That is the

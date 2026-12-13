@@ -562,10 +562,21 @@ exactly one statement pair: the intent upsert (with its
   exactly **one direct failed row** (`status_code = 409`, gRPC
   `ALREADY_EXISTS`), a `Failed` operation journal with its
   `OperationFailed` event, **no outbox row**, and the volume row
-  byte-for-byte unchanged. Replaying a caller-supplied operation id with a
-  different snapshot payload, snapshot-family RPC, or volume is also refused
-  with 409/`ALREADY_EXISTS` before any marker write, instead of redirecting
-  the original operation.
+  byte-for-byte unchanged. Replaying a caller-supplied operation id (set by
+  direct gRPC callers; the BFF and `chvctl` do not set it) with a different
+  snapshot-family RPC, volume id, or canonical `snapshot_name` is also
+  refused with 409/`ALREADY_EXISTS` before any marker write, naming the
+  journaled operation type, volume id, and recorded vs requested
+  `snapshot_name`; the original operation row is unchanged and no outbox row
+  is enqueued. A **non-retryable terminal** accept replay
+  (`Succeeded`/`Rejected`/`Cancelled`/`Stale`/`Conflict`, or
+  `Failed/NODE_REMOVED`) is a pure no-op that writes no marker and enqueues no
+  evidence, whereas a retryable `Failed` (e.g.
+  `INTENT_PERSISTENCE_FAILED`) is re-accepted only when its operation
+  type/volume/name match and persists its intent, re-conflicting while
+  another live owner holds the marker. A legacy NULL `correlation_id` row is
+  backfilled only when the requested name matches the volume marker's
+  recorded name for that operation (or the marker records no name).
 - A crash after the intent + outbox commit but before the operation's
   `Accepted` status update leaves the **applied snapshot intent plus a
   `success` audit row** and a possibly **stale operation status** — the

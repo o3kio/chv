@@ -9400,9 +9400,21 @@ async fn operation_id_for_request_key(pool: &StorePool, request_key: &str) -> St
         .unwrap()
 }
 
+async fn operation_row_count_for_request_key(pool: &StorePool, request_key: &str) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM operations WHERE idempotency_key = ?1")
+        .bind(format!("request:{request_key}"))
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// Assert the replay was refused, and that the message proves *this* replay
+/// guard refused it (naming the journaled type/volume/name) rather than a
+/// #996 per-volume owner conflict that could return the same error code.
 fn assert_replay_conflict(
     result: Result<proto::AckResponse, ControlPlaneServiceError>,
     context: &str,
+    expected: &[&str],
 ) {
     match result {
         Err(ControlPlaneServiceError::Conflict(message)) => {
@@ -9410,6 +9422,13 @@ fn assert_replay_conflict(
                 !message.is_empty(),
                 "{context}: the conflict must explain why the replay was refused"
             );
+            for needle in expected {
+                assert!(
+                    message.contains(needle),
+                    "{context}: the conflict must identify the replay mismatch ({needle:?}), \
+                     got: {message}"
+                );
+            }
         }
         other => panic!("{context}: expected Conflict, got {other:?}"),
     }
@@ -9645,6 +9664,12 @@ async fn snapshot_family_replay_with_a_different_snapshot_name_is_refused() {
             )
             .await,
             &format!("{rpc:?}: a different snapshot name on the same key"),
+            &[rpc.operation_type(), "vol-leg-1", "snap-a", "snap-b"],
+        );
+        assert_eq!(
+            operation_row_count_for_request_key(&pool, "req-replay-name").await,
+            1,
+            "{rpc:?}: the refused replay must not journal a second operation"
         );
         assert_eq!(
             snapshot_marker_columns(&pool, "vol-leg-1").await,
@@ -9696,6 +9721,12 @@ async fn snapshot_family_replay_with_a_different_snapshot_name_is_refused() {
             )
             .await,
             &format!("{rpc:?}: a different snapshot name after the marker cleared"),
+            &[rpc.operation_type(), "vol-leg-1", "snap-a", "snap-b"],
+        );
+        assert_eq!(
+            operation_row_count_for_request_key(&pool, "req-replay-name").await,
+            1,
+            "{rpc:?}: the refused replay must not journal a second operation"
         );
         assert_eq!(
             snapshot_marker_columns(&pool, "vol-leg-1").await,
@@ -9762,6 +9793,12 @@ async fn snapshot_family_replay_as_a_different_rpc_is_refused() {
                 )
                 .await,
                 &format!("{first:?} replayed as {second:?}"),
+                &[first.operation_type(), second.operation_type(), "vol-leg-1"],
+            );
+            assert_eq!(
+                operation_row_count_for_request_key(&pool, "req-replay-rpc").await,
+                1,
+                "{first:?} replayed as {second:?}: the refused replay must not journal a second operation"
             );
             assert_eq!(
                 snapshot_marker_columns(&pool, "vol-leg-1").await,
@@ -9825,6 +9862,12 @@ async fn snapshot_family_replay_on_a_different_volume_is_refused() {
             )
             .await,
             &format!("{rpc:?}: a different volume on the same key"),
+            &[rpc.operation_type(), "vol-leg-1", "vol-leg-2"],
+        );
+        assert_eq!(
+            operation_row_count_for_request_key(&pool, "req-replay-vol").await,
+            1,
+            "{rpc:?}: the refused replay must not journal a second operation"
         );
         assert_eq!(
             snapshot_marker_columns(&pool, "vol-leg-1").await,
@@ -9912,6 +9955,162 @@ async fn snapshot_family_legacy_null_correlation_replay_backfills_and_accepts() 
             "{rpc:?}: the accepted replay keeps the marker it owns"
         );
     }
+}
+
+/// A caller-supplied key does not bind the snapshot name (`request:<id>` has
+/// no `snapshot_name=` discriminator), so a NULL-correlation legacy row must
+/// not be backfilled from a replay whose name differs from the one the volume
+/// marker records for that same operation: the backfill would rewrite the
+/// same-owner marker and redirect the operation onto a name its terminal clear
+/// can never match.
+#[tokio::test]
+async fn snapshot_family_legacy_null_correlation_replay_with_a_different_name_is_refused() {
+    for rpc in [
+        SnapshotFamilyRpc::Snapshot,
+        SnapshotFamilyRpc::Restore,
+        SnapshotFamilyRpc::Delete,
+    ] {
+        let (service, pool) = snapshot_family_test_service().await;
+        seed_node_with_authority_mode(&pool, "node-leg", Some("legacy")).await;
+        seed_volume_on_node(&pool, "vol-leg-1", "node-leg").await;
+
+        call_snapshot_family(
+            &service,
+            rpc,
+            "node-leg",
+            "vol-leg-1",
+            "snap-a",
+            "req-replay-legacy-name",
+        )
+        .await
+        .expect("the first accept succeeds");
+        let operation_id = operation_id_for_request_key(&pool, "req-replay-legacy-name").await;
+        sqlx::query("UPDATE operations SET correlation_id = NULL WHERE operation_id = ?1")
+            .bind(&operation_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let marker_before = (
+            Some(rpc.snapshot_op().to_string()),
+            Some("snap-a".to_string()),
+            Some(operation_id.clone()),
+        );
+        let operation_before = (
+            rpc.operation_type().to_string(),
+            Some("vol-leg-1".to_string()),
+            None,
+            "Accepted".to_string(),
+        );
+        assert_eq!(
+            snapshot_marker_columns(&pool, "vol-leg-1").await,
+            marker_before,
+            "{rpc:?}: the marker proves the operation's accepted name"
+        );
+        assert_eq!(
+            operation_replay_fields(&pool, "req-replay-legacy-name").await,
+            operation_before,
+            "{rpc:?}: the legacy row starts with a NULL correlation"
+        );
+
+        assert_replay_conflict(
+            call_snapshot_family(
+                &service,
+                rpc,
+                "node-leg",
+                "vol-leg-1",
+                "snap-b",
+                "req-replay-legacy-name",
+            )
+            .await,
+            &format!("{rpc:?}: a different name on a NULL-correlation legacy row"),
+            &[rpc.operation_type(), "vol-leg-1", "snap-a", "snap-b"],
+        );
+        assert_eq!(
+            snapshot_marker_columns(&pool, "vol-leg-1").await,
+            marker_before,
+            "{rpc:?}: the refused replay must not rewrite the same-owner marker"
+        );
+        assert_eq!(
+            operation_replay_fields(&pool, "req-replay-legacy-name").await,
+            operation_before,
+            "{rpc:?}: the refused replay must not backfill the NULL correlation"
+        );
+        assert_eq!(
+            operation_row_count_for_request_key(&pool, "req-replay-legacy-name").await,
+            1,
+            "{rpc:?}: the refused replay must not journal a second operation"
+        );
+    }
+}
+
+/// A mismatched replay is refused before the intent write, so its adopted
+/// audit ticket must stay uncommitted and no outbox row may be enqueued; the
+/// direct path records the refused request.
+#[tokio::test]
+async fn mismatched_snapshot_replay_leaves_the_adopted_audit_uncommitted() {
+    use crate::audit_coupling::AdoptedAudit;
+    use chv_controlplane_store::{AuditLogInsert, AuditOutboxInsert};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_with_authority_mode(&pool, "node-leg", Some("legacy")).await;
+    seed_volume_on_node(&pool, "vol-leg-1", "node-leg").await;
+
+    let mut first = snapshot_request("node-leg", "vol-leg-1");
+    first.meta.as_mut().unwrap().operation_id = "req-replay-audit".into();
+    first.snapshot_name = "snap-a".into();
+    service
+        .snapshot_volume(first, None)
+        .await
+        .expect("the first accept succeeds");
+
+    let mut replay = snapshot_request("node-leg", "vol-leg-1");
+    replay.meta.as_mut().unwrap().operation_id = "req-replay-audit".into();
+    replay.snapshot_name = "snap-b".into();
+
+    let insert = AuditOutboxInsert {
+        outbox_id: "ob-replay-audit".into(),
+        audit_id: "audit-replay-audit".into(),
+        payload: AuditLogInsert {
+            occurred_at_ms: chv_common::now_unix_ms(),
+            actor_id: "node-leg".into(),
+            actor_username: "node-leg".into(),
+            actor_role: "node".into(),
+            action: "SnapshotVolume".into(),
+            method: "gRPC".into(),
+            path: "chv.controlplane.node.v1.LifecycleService/SnapshotVolume".into(),
+            resource_kind: Some("volume".into()),
+            resource_id: Some("vol-leg-1".into()),
+            outcome: "success".into(),
+            status_code: 200,
+            correlation_id: None,
+            operation_id: Some("req-replay-audit".into()),
+            source_ip: None,
+            metadata: r#"{"transport":"grpc","auth_source":"mtls"}"#.into(),
+        },
+        created_at_ms: chv_common::now_unix_ms(),
+    };
+    let committed = AtomicBool::new(false);
+    let audit = AdoptedAudit::new(&insert, &committed);
+
+    assert_replay_conflict(
+        service.snapshot_volume(replay, Some(&audit)).await,
+        "a mismatched replay carrying an adopted audit row",
+        &["SnapshotVolume", "vol-leg-1", "snap-a", "snap-b"],
+    );
+    assert!(
+        !committed.load(Ordering::SeqCst),
+        "a refused replay must not mark its audit ticket committed"
+    );
+    let outbox: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_outbox")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        outbox, 0,
+        "a refused replay must enqueue no audit-outbox row"
+    );
 }
 
 /// #993: replaying a snapshot accept whose operation already reached a

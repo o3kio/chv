@@ -30,12 +30,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   live `SnapshotVolume`/`RestoreVolume`/`DeleteVolumeSnapshot` accept now fails
   with 409/`ALREADY_EXISTS`; the in-flight marker records the accepting
   operation id and can only be cleared by that operation's terminal
-  transition; a terminal accept replay is a no-op that writes no marker state
-  (while `Failed/INTENT_PERSISTENCE_FAILED` accepts remain retryable and
-  re-conflict until the live owner clears). Replaying a caller-supplied
-  operation id with a different snapshot payload, snapshot-family RPC, or
-  volume is refused with 409 instead of being redirected onto the existing
-  operation.
+  transition; a non-retryable terminal accept replay is a no-op that writes no
+  marker state (while `Failed/INTENT_PERSISTENCE_FAILED` accepts remain
+  retryable, are re-accepted only when the operation type, volume, and
+  canonical `snapshot_name` match, and re-conflict until the live owner
+  clears). Replaying a caller-supplied `meta.operation_id` (set by direct gRPC
+  callers; the BFF/`chvctl` do not set it) with a different snapshot-family
+  RPC, volume id, or canonical `snapshot_name` is refused with 409, naming the
+  journaled operation type, volume, and recorded vs requested name, instead of
+  redirecting the existing operation. A legacy NULL `correlation_id` row is
+  backfilled and re-accepted only when the requested name matches the volume
+  marker's recorded name for that operation (or no name is recorded).
 - **Buffered-I/O shared-storage preflight fails closed (#869).** An absent,
   non-UTF-8, or malformed applied disk fragment is refused
   (`MIGRATION_DISK_SPEC_UNRESOLVED`) instead of being treated as "all disks

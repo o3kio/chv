@@ -1186,9 +1186,17 @@ forever. The execution poll now reads the node's journal through the read-only
   `Failed/NODE_REMOVED`) writes no marker state, while a retryable `Failed`
   (e.g. `INTENT_PERSISTENCE_FAILED`) is re-accepted, persists its intent, and
   re-conflicts if another live owner holds the marker. A caller-supplied
-  operation id replayed with a different snapshot payload, snapshot-family
-  RPC, or volume is refused with 409/`ALREADY_EXISTS` instead of being
-  redirected onto the original operation.
+  `meta.operation_id` (set by direct gRPC callers; the BFF and `chvctl` do not
+  set it) replayed with a different snapshot-family RPC, volume id, or
+  canonical `snapshot_name` is refused with 409/`ALREADY_EXISTS` instead of
+  being redirected onto the original operation. The refusal names the
+  journaled operation type (e.g. `SnapshotVolume`), the volume id, and the
+  recorded vs requested `snapshot_name`, writes no marker or audit row, and
+  leaves the original operation row unchanged. A legacy NULL `correlation_id`
+  row is backfilled with the requested `snapshot_name` and re-accepted only
+  when the volume's live marker either records the same name for this
+  operation id or records no name at all; if the marker proves this operation
+  owns a different name, the replay is refused rather than rewriting it.
 - **Non-terminal** (`accepted`/`running`), **not found**, **identity
   mismatch**, **observation unsupported**, an **old agent** that predates the
   RPC (gRPC `UNIMPLEMENTED`), or any timeout/transport failure: the row keeps

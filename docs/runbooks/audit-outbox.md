@@ -99,8 +99,15 @@ operation's marker is live is refused (409/ALREADY_EXISTS) and writes
 nothing, and a replay of a non-retryable terminal operation
 (`Succeeded`/`Rejected`/`Cancelled`/`Stale`/`Conflict`, or
 `Failed/NODE_REMOVED`) writes no marker state; a retryable `Failed` (e.g.
-`INTENT_PERSISTENCE_FAILED`) is re-accepted and must persist its intent,
-re-conflicting while another live owner holds the marker. A pending row here
+`INTENT_PERSISTENCE_FAILED`) is re-accepted only when the operation type,
+volume, and canonical `snapshot_name` match, and must persist its intent,
+re-conflicting while another live owner holds the marker. Replaying a
+caller-supplied `meta.operation_id` (set by direct gRPC callers; the BFF and
+`chvctl` do not set it) with a different RPC, volume id, or canonical
+`snapshot_name` is refused before any write, naming the journaled operation
+type, volume, and recorded vs requested name; a legacy NULL `correlation_id`
+row is backfilled only when the requested name matches the volume marker's
+recorded name for that operation (or no name is recorded). A pending row here
 means the snapshot intent
 **committed** and its evidence is queued. Their `operations` row and
 `OperationStarted` event commit **earlier** and are not coupled: a crash
@@ -436,10 +443,15 @@ window), and `chv_grpc_audit_write_failures_total` / the
 `AUDIT LOG WRITE FAILED` error log for a failed direct insert. If the
 intent *is* present but the row missing, check `audit_outbox` for a
 pending row before concluding evidence was lost. A direct failed 409
-row means a `Deleting` tombstone refused the patch (the volume row is
-unchanged), or that another snapshot-family operation still owns the
-volume's in-flight marker (the accept is refused with ALREADY_EXISTS
-and writes nothing).
+row has three causes: a `Deleting` tombstone refused the patch (the volume
+row is unchanged); another snapshot-family operation still owns the
+volume's in-flight marker (the accept is refused with ALREADY_EXISTS and
+writes nothing); or a caller-supplied `meta.operation_id` replay whose
+snapshot-family RPC, volume id, or canonical `snapshot_name` does not match
+the journaled operation (also ALREADY_EXISTS, nothing written, original
+operation unchanged). A legacy NULL `correlation_id` row is backfilled and
+re-accepted only when the requested name matches the volume marker's
+recorded name for that operation (or no name is recorded).
 
 A dispatched row is indistinguishable from a direct one in `audit_log`;
 for `outbox_retention_days` (default 7) you can join
