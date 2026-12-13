@@ -3,7 +3,105 @@ use crate::{StoreError, StorePool};
 use chv_controlplane_types::domain::{
     Generation, OperationId, OperationStatus, ResourceId, ResourceKind,
 };
-use sqlx::Row;
+use sqlx::{Row, SqliteConnection};
+
+/// The exact `volume_desired_state.snapshot_op` literal a volume
+/// snapshot-family operation owns.
+///
+/// The in-flight marker is not a per-volume boolean: each operation type
+/// writes its own literal, and a terminal operation may clear only that
+/// literal. `None` means the operation type never owns a marker (every
+/// other operation is a no-op here).
+pub fn snapshot_op_for_operation_type(operation_type: &str) -> Option<&'static str> {
+    match operation_type {
+        "SnapshotVolume" => Some("create"),
+        "RestoreVolume" => Some("restore"),
+        "DeleteVolumeSnapshot" => Some("delete"),
+        _ => None,
+    }
+}
+
+/// Clear one operation's exact in-flight volume-snapshot marker.
+///
+/// Two predicates make this safe to invoke from a late terminal path:
+/// `snapshot_op` must still be the literal the operation owns (so a newer
+/// snapshot-family operation's marker is never erased), and
+/// `desired_generation` must still equal the operation's acceptance-time
+/// generation (so an older operation cannot clear a newer intent for the
+/// same literal). A NULL/non-positive generation is handled by the caller
+/// as fail-closed; the SQL itself would not match a `NULL` generation.
+pub(crate) const CLEAR_VOLUME_SNAPSHOT_INTENT_SQL: &str = r#"
+UPDATE volume_desired_state
+SET snapshot_op = NULL,
+    snapshot_name = NULL
+WHERE volume_id = $1
+  AND snapshot_op = $2
+  AND desired_generation = $3
+"#;
+
+/// How a terminal status write is fenced against concurrent writers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalStatusGuard {
+    /// Only a non-terminal row transitions (the guarded
+    /// `COMPLETE_OPERATION_IF_ACTIVE_SQL` update); a concurrent terminal
+    /// outcome is never overwritten.
+    ActiveOnly,
+    /// The plain terminal update contract (`UPDATE_OPERATION_STATUS_SQL`):
+    /// the caller owns the transition.
+    Unconditional,
+}
+
+/// What happened to the operation's own volume snapshot marker during an
+/// atomic terminal transition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotIntentClear {
+    /// The operation type never owns a `volume_desired_state.snapshot_op`
+    /// literal, so there was nothing to clear.
+    NotOwned,
+    /// Fail-closed: the operation carries no usable generation, so no clear
+    /// was attempted and any marker is retained.
+    MissingGeneration,
+    /// The generation-CAS clear removed the marker.
+    Cleared,
+    /// The CAS matched no row: a newer intent (or another literal) owns the
+    /// marker, so it was deliberately left in place.
+    NotMatched,
+}
+
+/// Result of an atomic terminal status write plus snapshot-marker clear.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalCompletion {
+    /// Whether the caller's status transition matched a row.
+    pub status_applied: bool,
+    /// What happened to the operation's own snapshot marker.
+    pub snapshot_intent: SnapshotIntentClear,
+}
+
+/// #988 round 2: a retryable dispatch failure moves an active row straight to
+/// `RetryPending` in one durable write.
+///
+/// There is deliberately no intermediate terminal `Failed/AGENT_REJECTED`
+/// row: a crash between that write and [`Self::mark_for_retry`] would strand a
+/// terminal row that the orchestrator never claims again (its claim predicates
+/// only select `Accepted`/`RetryPending`), leaving the snapshot marker set
+/// forever. The predicate permits the same source states the retry contract
+/// always allowed, including a legacy stranded `Failed/AGENT_REJECTED` row;
+/// only `Failed/NODE_REMOVED` stays terminal.
+const MARK_DISPATCH_FAILURE_FOR_RETRY_SQL: &str = r#"
+UPDATE operations SET
+    status = 'RetryPending',
+    retry_count = $2,
+    next_retry_at = $3,
+    error_code = $4,
+    error_message = $5,
+    updated_by = 'orchestrator',
+    updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', $6 / 1000.0, 'unixepoch')
+WHERE operation_id = $1
+  AND (
+      status IN ('Accepted', 'Running', 'RetryPending')
+      OR (status = 'Failed' AND COALESCE(error_code, '') != 'NODE_REMOVED')
+  )
+"#;
 
 const INSERT_OPERATION_SQL: &str = r#"
 INSERT INTO operations (
@@ -548,6 +646,40 @@ impl OperationRepository {
         Ok(())
     }
 
+    /// Clear the durable in-flight marker owned by a terminal volume
+    /// snapshot-family operation.
+    ///
+    /// `SnapshotVolume`, `RestoreVolume` and `DeleteVolumeSnapshot` each write
+    /// their own `volume_desired_state.snapshot_op` literal (`create`,
+    /// `restore`, `delete`). Terminal completion and failure must clear the
+    /// exact literal the operation owns, or migration preflight refuses the
+    /// volume forever. The generation equality is the fence that stops an
+    /// older operation from clearing a newer intent of the same type.
+    ///
+    /// Returns `true` when this call cleared the marker, `false` when the
+    /// operation type owns no marker, the generation is missing/non-positive
+    /// (fail-closed), or the CAS matched nothing.
+    pub async fn clear_volume_snapshot_intent(
+        &self,
+        operation_type: &str,
+        volume_id: &str,
+        desired_generation: Option<i64>,
+    ) -> Result<bool, StoreError> {
+        let Some(marker) = snapshot_op_for_operation_type(operation_type) else {
+            return Ok(false);
+        };
+        let Some(generation) = desired_generation.filter(|generation| *generation > 0) else {
+            return Ok(false);
+        };
+        let result = sqlx::query(CLEAR_VOLUME_SNAPSHOT_INTENT_SQL)
+            .bind(volume_id)
+            .bind(marker)
+            .bind(generation)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     /// #979 round 2: durably record one actual agent dispatch attempt.
     ///
     /// Incremented exactly once per dispatch, immediately before the agent
@@ -685,58 +817,117 @@ impl OperationRepository {
         Ok(result.rows_affected() > 0)
     }
 
-    /// Atomically write a terminal operation status and, when it applied,
-    /// revert the optimistic volume desired topology.
+    /// #988 round 2: write a terminal operation status and clear the volume
+    /// snapshot marker that operation owns in ONE `BEGIN IMMEDIATE`
+    /// transaction.
     ///
-    /// The status write and the revert commit together so a failed status
-    /// write can never leave a redispatched row behind an already-reverted
-    /// topology (review major 4). `guarded` selects the active-only transition
-    /// (a terminal row is never overwritten); the revert itself is
-    /// generation-CAS'd, so a newer intent is never clobbered.
-    pub async fn complete_volume_topology_failure(
+    /// The terminal status write and the marker clear used to be separate
+    /// autocommit statements. A crash or DB error between them left a
+    /// terminal operation whose `snapshot_op` marker survived forever: the
+    /// orchestrator only claims `Accepted`/`RetryPending` rows, so nothing
+    /// re-drove the clear, and migration preflight refused the volume
+    /// permanently. Committing both in one transaction removes that window.
+    ///
+    /// `guard` selects the same status semantics the call site used before:
+    /// [`TerminalStatusGuard::ActiveOnly`] for a guarded transition, and
+    /// [`TerminalStatusGuard::Unconditional`] for the plain terminal update.
+    /// `revert`, when present, applies the Attach/Detach optimistic-topology
+    /// revert inside the same transaction and only when the status write
+    /// actually applied **and** the terminal status is not
+    /// [`OperationStatus::Succeeded`]. The revert is failure-only: a
+    /// successful attach/detach already leaves `attached_vm_id` at the
+    /// intended topology, so reverting it on success would undo a real
+    /// attach (or re-attach a detached volume). The store enforces this
+    /// independently of the caller as defence in depth.
+    ///
+    /// The marker clear is deliberate about two edge cases:
+    ///
+    /// - A 0-row clear (a newer intent or another literal owns the marker) is
+    ///   not an error and must NOT roll back a legitimate terminal status: it
+    ///   simply means the marker belongs to someone else.
+    /// - A missing/non-positive generation is fail-closed: the status still
+    ///   terminalises, the marker is retained, and the caller is told via
+    ///   [`SnapshotIntentClear::MissingGeneration`] so it can warn.
+    ///
+    /// The clear is attempted regardless of whether the status write applied.
+    /// It is generation-CAS'd and idempotent, so a concurrent terminal writer
+    /// (for example node removal) that won the transition does not make this
+    /// call's own marker clear unsafe or redundant.
+    pub async fn complete_terminal_and_clear_snapshot_intent(
         &self,
         input: &OperationStatusUpdateInput,
+        operation_type: &str,
+        volume_id: &str,
+        desired_generation: Option<i64>,
+        guard: TerminalStatusGuard,
         revert: Option<&VolumeTopologyRevert<'_>>,
-        guarded: bool,
-    ) -> Result<bool, StoreError> {
-        let mut tx = self.pool.begin().await?;
-        let sql = if guarded {
-            COMPLETE_OPERATION_IF_ACTIVE_SQL
-        } else {
-            UPDATE_OPERATION_STATUS_SQL
-        };
-        let applied = sqlx::query(sql)
-            .bind(input.operation_id.as_str())
-            .bind(input.status.as_str())
-            .bind(&input.error_code)
-            .bind(&input.error_message)
-            .bind(
-                input
-                    .observed_generation
-                    .map(generation_to_i64)
-                    .transpose()?,
-            )
-            .bind(&input.updated_by)
-            .bind(input.updated_unix_ms)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected()
-            > 0;
-        if applied {
-            if let Some(revert) = revert {
-                sqlx::query(
-                    "UPDATE volume_desired_state SET attached_vm_id = ?1 \
-                     WHERE volume_id = ?2 AND desired_generation = ?3",
-                )
-                .bind(revert.attached_vm_id)
-                .bind(revert.volume_id)
-                .bind(revert.desired_generation)
-                .execute(&mut *tx)
-                .await?;
-            }
-        }
+    ) -> Result<TerminalCompletion, StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
+        let completion = complete_terminal_and_clear_snapshot_intent_in(
+            &mut tx,
+            input,
+            operation_type,
+            Some(volume_id),
+            desired_generation,
+            guard,
+            revert,
+        )
+        .await?;
         tx.commit().await?;
-        Ok(applied)
+        Ok(completion)
+    }
+
+    /// [`Self::complete_terminal_and_clear_snapshot_intent`] for an
+    /// accept-failure path that only carries the operation id.
+    ///
+    /// The operation row supplies the type, volume and acceptance-time
+    /// generation the marker CAS needs. The read, the status write and the
+    /// clear share one transaction, so a `Pending` row can never be left
+    /// behind holding a live marker.
+    ///
+    /// This variant takes a pool connection and opens its own
+    /// `BEGIN IMMEDIATE`; it must not be called while the caller already
+    /// holds a transaction. Every current caller (`fail_operation` and
+    /// `fail_operation_if_active`) runs after the store call that failed has
+    /// returned and released its transaction, so no transaction is open here.
+    pub async fn complete_terminal_and_clear_snapshot_intent_for_operation(
+        &self,
+        input: &OperationStatusUpdateInput,
+        guard: TerminalStatusGuard,
+    ) -> Result<TerminalCompletion, StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
+        let row: Option<(String, Option<String>, Option<i64>, String)> = sqlx::query_as(
+            "SELECT operation_type, resource_id, desired_generation, LOWER(resource_kind) \
+             FROM operations WHERE operation_id = $1",
+        )
+        .bind(input.operation_id.as_str())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let completion = match row {
+            Some((operation_type, resource_id, desired_generation, resource_kind)) => {
+                let volume_id = resource_id.as_deref().filter(|_| resource_kind == "volume");
+                complete_terminal_and_clear_snapshot_intent_in(
+                    &mut tx,
+                    input,
+                    &operation_type,
+                    volume_id,
+                    desired_generation,
+                    guard,
+                    None,
+                )
+                .await?
+            }
+            None => {
+                // No operation row: keep the historical outcome (the status
+                // update matches nothing) without inventing a marker owner.
+                complete_terminal_and_clear_snapshot_intent_in(
+                    &mut tx, input, "", None, None, guard, None,
+                )
+                .await?
+            }
+        };
+        tx.commit().await?;
+        Ok(completion)
     }
 
     /// #979: Terminalize a deterministic `CloneVolume` refusal and discard the
@@ -1167,6 +1358,119 @@ impl OperationRepository {
         .await?;
         Ok(())
     }
+
+    /// #988 round 2: record a retryable dispatch failure as a single
+    /// `RetryPending` transition.
+    ///
+    /// This replaces the old two-step `Failed/AGENT_REJECTED` then
+    /// `mark_for_retry` sequence. Only one durable write exists, so no crash
+    /// window can leave a terminal row that the claim predicates never select
+    /// again with its snapshot marker still set. Returns whether an active (or
+    /// legacy stranded `Failed`) row transitioned.
+    pub async fn mark_dispatch_failure_for_retry(
+        &self,
+        operation_id: &OperationId,
+        retry_count: i32,
+        next_retry_at: &str,
+        error_code: &str,
+        error_message: &str,
+        updated_unix_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let result = sqlx::query(MARK_DISPATCH_FAILURE_FOR_RETRY_SQL)
+            .bind(operation_id.as_str())
+            .bind(retry_count)
+            .bind(next_retry_at)
+            .bind(error_code)
+            .bind(error_message)
+            .bind(updated_unix_ms)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+}
+
+/// Shared body of the atomic terminal-status + snapshot-marker clear.
+///
+/// Runs on the caller's connection so the public wrappers can choose a
+/// one-shot `BEGIN IMMEDIATE` transaction (pool paths) or an already-open
+/// transaction without acquiring a second connection.
+async fn complete_terminal_and_clear_snapshot_intent_in(
+    conn: &mut SqliteConnection,
+    input: &OperationStatusUpdateInput,
+    operation_type: &str,
+    volume_id: Option<&str>,
+    desired_generation: Option<i64>,
+    guard: TerminalStatusGuard,
+    revert: Option<&VolumeTopologyRevert<'_>>,
+) -> Result<TerminalCompletion, StoreError> {
+    let sql = match guard {
+        TerminalStatusGuard::ActiveOnly => COMPLETE_OPERATION_IF_ACTIVE_SQL,
+        TerminalStatusGuard::Unconditional => UPDATE_OPERATION_STATUS_SQL,
+    };
+    let status_applied = sqlx::query(sql)
+        .bind(input.operation_id.as_str())
+        .bind(input.status.as_str())
+        .bind(&input.error_code)
+        .bind(&input.error_message)
+        .bind(
+            input
+                .observed_generation
+                .map(generation_to_i64)
+                .transpose()?,
+        )
+        .bind(&input.updated_by)
+        .bind(input.updated_unix_ms)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected()
+        > 0;
+    if status_applied {
+        // Failure-only: a successful Attach/Detach already persisted the
+        // intended `attached_vm_id` at accept time, so applying the revert on
+        // `Succeeded` would undo the real topology (clear a fresh attach or
+        // re-attach a detached volume). The orchestrator also stops passing a
+        // revert for success; enforcing it here keeps the invariant local to
+        // the store.
+        if input.status != OperationStatus::Succeeded {
+            if let Some(revert) = revert {
+                sqlx::query(
+                    "UPDATE volume_desired_state SET attached_vm_id = ?1 \
+                     WHERE volume_id = ?2 AND desired_generation = ?3",
+                )
+                .bind(revert.attached_vm_id)
+                .bind(revert.volume_id)
+                .bind(revert.desired_generation)
+                .execute(&mut *conn)
+                .await?;
+            }
+        }
+    }
+
+    // Conditional clear: a 0-row CAS means a newer intent owns the marker and
+    // must never roll back a legitimate terminal status write.
+    let snapshot_intent = match (snapshot_op_for_operation_type(operation_type), volume_id) {
+        (Some(marker), Some(volume_id)) => match desired_generation.filter(|g| *g > 0) {
+            None => SnapshotIntentClear::MissingGeneration,
+            Some(generation) => {
+                let cleared = sqlx::query(CLEAR_VOLUME_SNAPSHOT_INTENT_SQL)
+                    .bind(volume_id)
+                    .bind(marker)
+                    .bind(generation)
+                    .execute(&mut *conn)
+                    .await?;
+                if cleared.rows_affected() > 0 {
+                    SnapshotIntentClear::Cleared
+                } else {
+                    SnapshotIntentClear::NotMatched
+                }
+            }
+        },
+        _ => SnapshotIntentClear::NotOwned,
+    };
+    Ok(TerminalCompletion {
+        status_applied,
+        snapshot_intent,
+    })
 }
 
 #[derive(Clone)]

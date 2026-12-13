@@ -631,6 +631,22 @@ WHERE operation_id != $1
   AND resource_id IN (SELECT volume_id FROM volumes WHERE node_id = $2)
 "#;
 
+/// The queued volume snapshot-family operations that removal will fail,
+/// captured before the mass terminal write so each one's own
+/// `volume_desired_state.snapshot_op` marker can be cleared in the same
+/// transaction. Node removal is a terminalisation path that never reaches
+/// the orchestrator's completion/failure arms; leaving the marker here would
+/// make the volume permanently un-migratable (#988).
+const FAILED_VOLUME_SNAPSHOT_OPS_ON_REMOVAL_SQL: &str = r#"
+SELECT operation_type, resource_id, desired_generation
+FROM operations
+WHERE operation_id != $1
+  AND operation_type IN ('SnapshotVolume', 'RestoreVolume', 'DeleteVolumeSnapshot')
+  AND status NOT IN ('Succeeded', 'Failed', 'Rejected', 'Cancelled', 'Stale', 'Conflict')
+  AND LOWER(resource_kind) = 'volume'
+  AND resource_id IN (SELECT volume_id FROM volumes WHERE node_id = $2)
+"#;
+
 const RUNNING_NODE_OPERATIONS_ON_REMOVAL_SQL: &str = r#"
 SELECT operation_id
 FROM operations
@@ -1791,6 +1807,15 @@ impl NodeRepository {
                 .bind(input.node_id.as_str())
                 .fetch_all(&mut *tx)
                 .await?;
+        // Snapshot-family markers are per-operation intents. Capture the
+        // rows removal is about to fail, then clear each operation's own
+        // literal at its own generation in this same transaction.
+        let volume_snapshot_ops: Vec<(String, String, Option<i64>)> =
+            sqlx::query_as(FAILED_VOLUME_SNAPSHOT_OPS_ON_REMOVAL_SQL)
+                .bind(&input.operation_id)
+                .bind(input.node_id.as_str())
+                .fetch_all(&mut *tx)
+                .await?;
         let error_message = format!("node {} was removed", input.node_id);
         sqlx::query(FAIL_NODE_OPERATIONS_ON_REMOVAL_SQL)
             .bind(&input.operation_id)
@@ -1799,6 +1824,23 @@ impl NodeRepository {
             .bind(input.removed_unix_ms)
             .execute(&mut *tx)
             .await?;
+        for (operation_type, volume_id, desired_generation) in volume_snapshot_ops {
+            let Some(marker) = crate::operations::snapshot_op_for_operation_type(&operation_type)
+            else {
+                continue;
+            };
+            let Some(generation) = desired_generation.filter(|generation| *generation > 0) else {
+                // Fail closed: without a generation the clear cannot be
+                // fenced against a newer intent, so the marker is retained.
+                continue;
+            };
+            sqlx::query(crate::operations::CLEAR_VOLUME_SNAPSHOT_INTENT_SQL)
+                .bind(&volume_id)
+                .bind(marker)
+                .bind(generation)
+                .execute(&mut *tx)
+                .await?;
+        }
         for (operation_type, volume_id, desired_generation, correlation_id) in volume_topology_ops {
             let Some(desired_generation) = desired_generation else {
                 continue;

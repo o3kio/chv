@@ -2727,6 +2727,134 @@ async fn server_audit_snapshot_restore_capability_denial_writes_one_direct_row_a
     );
 }
 
+/// #988 round 2 (medium 3): the intent write commits the `snapshot_op` marker,
+/// then the guarded `Pending -> Accepted` transition errors. The operation must
+/// not be left `Pending` (unclaimable) with a live marker: the failure cleanup
+/// terminalises it and clears the marker atomically.
+#[tokio::test]
+async fn accept_failure_terminalises_the_operation_and_clears_its_snapshot_marker() {
+    let db = TestDb::new().await;
+    seed_node(&db, "node-a", None).await;
+    seed_snapshot_volume(&db.pool, "vol-a", "node-a", 1, None, None, None).await;
+    let service = lifecycle_impl(&db);
+
+    // Deterministically fail only the `Accepted` transition, after the intent
+    // (marker + operation row) committed.
+    sqlx::query(
+        "CREATE TRIGGER force_accept_failure \
+         BEFORE UPDATE ON operations \
+         WHEN NEW.status = 'Accepted' \
+         BEGIN SELECT RAISE(ABORT, 'forced accept failure'); END",
+    )
+    .execute(&db.pool)
+    .await
+    .expect("install accept-failure trigger");
+
+    let result = service
+        .restore_volume(
+            proto::RestoreVolumeRequest {
+                meta: Some(node_transition_meta("node-a", "op-988-accept-fail")),
+                node_id: "node-a".into(),
+                volume_id: "vol-a".into(),
+                snapshot_name: "snap-1".into(),
+            },
+            None,
+        )
+        .await;
+    assert!(result.is_err(), "the accept error must propagate");
+
+    // The operation id is derived from the request's idempotency key; there is
+    // exactly one row in this database.
+    let (operation_id, status, code): (String, String, Option<String>) =
+        sqlx::query_as("SELECT operation_id, status, error_code FROM operations")
+            .fetch_one(&db.pool)
+            .await
+            .expect("read operation");
+    assert_eq!(
+        status, "Failed",
+        "an accept failure must not leave an unclaimable Pending row ({operation_id})"
+    );
+    assert_eq!(code.as_deref(), Some("INTENT_PERSISTENCE_FAILED"));
+
+    let (snapshot_op, snapshot_name, _status, _generation) =
+        snapshot_state(&db.pool, "vol-a").await;
+    assert_eq!(
+        (snapshot_op, snapshot_name),
+        (None, None),
+        "the terminal failure must clear the marker the intent write committed"
+    );
+}
+
+/// #988 round 3 (medium 2): a tombstone can commit a terminal
+/// `Failed/NODE_REMOVED` row between the intent write and the accept
+/// transition. The accept-failure cleanup is active-only, so it must leave
+/// that outcome (and its error code) authoritative instead of overwriting it
+/// with `INTENT_PERSISTENCE_FAILED`; the marker is still cleared. `RAISE(FAIL)`
+/// keeps the trigger's own update while failing the outer statement, which
+/// deterministically models "removal committed first, accept then errored".
+#[tokio::test]
+async fn accept_failure_does_not_overwrite_a_concurrent_node_removal() {
+    let db = TestDb::new().await;
+    seed_node(&db, "node-a", None).await;
+    seed_snapshot_volume(&db.pool, "vol-a", "node-a", 1, None, None, None).await;
+    let service = lifecycle_impl(&db);
+
+    sqlx::query(
+        "CREATE TRIGGER force_accept_failure_after_removal \
+         BEFORE UPDATE ON operations \
+         WHEN NEW.status = 'Accepted' \
+         BEGIN \
+           UPDATE operations \
+           SET status = 'Failed', \
+               error_code = 'NODE_REMOVED', \
+               error_message = 'node removed', \
+               completed_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') \
+           WHERE operation_id = NEW.operation_id; \
+           SELECT RAISE(FAIL, 'forced accept failure after removal'); \
+         END",
+    )
+    .execute(&db.pool)
+    .await
+    .expect("install removal-race trigger");
+
+    let result = service
+        .restore_volume(
+            proto::RestoreVolumeRequest {
+                meta: Some(node_transition_meta("node-a", "op-988-accept-removed")),
+                node_id: "node-a".into(),
+                volume_id: "vol-a".into(),
+                snapshot_name: "snap-1".into(),
+            },
+            None,
+        )
+        .await;
+    assert!(result.is_err(), "the accept error must propagate unchanged");
+
+    let (status, code, completed_at): (String, Option<String>, Option<String>) =
+        sqlx::query_as("SELECT status, error_code, completed_at FROM operations")
+            .fetch_one(&db.pool)
+            .await
+            .expect("read operation");
+    assert_eq!(status, "Failed");
+    assert_eq!(
+        code.as_deref(),
+        Some("NODE_REMOVED"),
+        "the accept-failure cleanup must not overwrite the removal outcome"
+    );
+    assert!(
+        completed_at.is_some(),
+        "the removal's terminal stamp must be kept"
+    );
+
+    let (snapshot_op, snapshot_name, _status, _generation) =
+        snapshot_state(&db.pool, "vol-a").await;
+    assert_eq!(
+        (snapshot_op, snapshot_name),
+        (None, None),
+        "the cleanup still clears the marker its intent write committed"
+    );
+}
+
 #[tokio::test]
 async fn server_audit_volume_snapshot_crash_replay_writes_exactly_one_row() {
     for rpc in [
