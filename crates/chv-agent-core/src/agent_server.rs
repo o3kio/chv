@@ -2328,6 +2328,41 @@ fn stord_session_already_gone(error: &ChvError) -> bool {
     )
 }
 
+/// #978: map a typed stord copy refusal to the legacy ack's non-ok
+/// `ResultMeta`.
+///
+/// The legacy `prepare_*` wrappers now surface an in-band refusal as a typed
+/// [`ChvError`]. The legacy snapshot/clone handlers must report that refusal
+/// instead of hardcoding `ok`, or the control plane ends the operation
+/// `Succeeded` while the copy never happened. The non-ok status is the
+/// agent-ack contract's [`chv_common::ACK_STATUS_FAILED`]; `"error"` is the
+/// generic `ChvError` status and is not part of that vocabulary.
+/// `BackendUnavailable` and `Internal` return `None` and keep today's gRPC
+/// status: they are transport/RPC failures (or an unknown in-band code),
+/// where retrying on the dispatch curve is right and there is no trustworthy
+/// typed refusal to report.
+fn typed_refusal_meta(
+    operation_id: &str,
+    observed_generation: String,
+    error: &ChvError,
+) -> Option<proto::ResultMeta> {
+    if matches!(
+        error,
+        ChvError::BackendUnavailable { .. } | ChvError::Internal { .. }
+    ) {
+        return None;
+    }
+    let (_, error_code, human_summary) = error.to_result_fields();
+    Some(proto::ResultMeta {
+        operation_id: operation_id.to_string(),
+        status: chv_common::ACK_STATUS_FAILED.to_string(),
+        node_observed_generation: observed_generation,
+        error_code: error_code.to_string(),
+        human_summary,
+        receiver_url: String::new(),
+    })
+}
+
 /// Maps a control-plane `FabricPlan` (chv.controlplane.node.v1) to the nwd
 /// `FabricPlan` (chv.node.nwd.v1) for the update_overlay relay, field by
 /// field including every peer (ADR-021 plan carriage).
@@ -4718,14 +4753,24 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .await
             .map_err(|e| Status::unavailable(format!("stord unavailable: {}", e)))?;
 
-        stord
+        if let Err(e) = stord
             .prepare_snapshot(
                 &inner.volume_id,
                 &inner.snapshot_name,
                 Some(&meta.operation_id),
             )
             .await
-            .map_err(|e| Status::internal(format!("prepare_snapshot failed: {}", e)))?;
+        {
+            let observed_generation = self.cache.lock().await.observed_generation.clone();
+            return match typed_refusal_meta(&meta.operation_id, observed_generation, &e) {
+                Some(result) => Ok(Response::new(proto::AckResponse {
+                    result: Some(result),
+                })),
+                // Transport/internal failures stay gRPC statuses; the CP
+                // retries them instead of recording a terminal refusal.
+                None => Err(Status::internal(format!("prepare_snapshot failed: {}", e))),
+            };
+        }
 
         let observed_generation = {
             let mut cache = self.cache.lock().await;
@@ -4925,14 +4970,24 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .await
             .map_err(|e| Status::unavailable(format!("stord unavailable: {}", e)))?;
 
-        stord
+        if let Err(e) = stord
             .prepare_clone(
                 &inner.source_volume_id,
                 &inner.target_volume_id,
                 Some(&meta.operation_id),
             )
             .await
-            .map_err(|e| Status::internal(format!("prepare_clone failed: {}", e)))?;
+        {
+            let observed_generation = self.cache.lock().await.observed_generation.clone();
+            return match typed_refusal_meta(&meta.operation_id, observed_generation, &e) {
+                Some(result) => Ok(Response::new(proto::AckResponse {
+                    result: Some(result),
+                })),
+                // Transport/internal failures stay gRPC statuses; the CP
+                // retries them instead of recording a terminal refusal.
+                None => Err(Status::internal(format!("prepare_clone failed: {}", e))),
+            };
+        }
 
         let observed_generation = {
             let mut cache = self.cache.lock().await;
@@ -7827,6 +7882,13 @@ mod tests {
         /// this code and leaves the session row in place. Consumed on use, so
         /// a retry sees stord's normal success.
         fail_next_close: Arc<std::sync::Mutex<Option<String>>>,
+        /// #978: when set, the next `prepare_snapshot` answers RPC-OK with
+        /// this in-band `(error_code, human_summary)` refusal instead of
+        /// success. Consumed on use, so one test can play a refusal then the
+        /// normal success.
+        prepare_snapshot_refusal: Arc<std::sync::Mutex<Option<(String, String)>>>,
+        /// #978: same shape for `prepare_clone`.
+        prepare_clone_refusal: Arc<std::sync::Mutex<Option<(String, String)>>>,
     }
 
     #[derive(Default)]
@@ -8099,13 +8161,35 @@ mod tests {
             &self,
             _req: Request<chv_stord_api::chv_stord_api::PrepareSnapshotRequest>,
         ) -> Result<Response<chv_stord_api::chv_stord_api::Result>, Status> {
-            Err(Status::unimplemented(""))
+            if let Some((error_code, human_summary)) =
+                self.opens.prepare_snapshot_refusal.lock().unwrap().take()
+            {
+                return Ok(Response::new(chv_stord_api::chv_stord_api::Result {
+                    status: "error".to_string(),
+                    error_code,
+                    human_summary,
+                }));
+            }
+            Ok(Response::new(chv_stord_api::chv_stord_api::Result {
+                status: "ok".to_string(),
+                error_code: "".to_string(),
+                human_summary: "".to_string(),
+            }))
         }
 
         async fn prepare_clone(
             &self,
             req: Request<chv_stord_api::chv_stord_api::PrepareCloneRequest>,
         ) -> Result<Response<chv_stord_api::chv_stord_api::Result>, Status> {
+            if let Some((error_code, human_summary)) =
+                self.opens.prepare_clone_refusal.lock().unwrap().take()
+            {
+                return Ok(Response::new(chv_stord_api::chv_stord_api::Result {
+                    status: "error".to_string(),
+                    error_code,
+                    human_summary,
+                }));
+            }
             // #540: record the clone so the clone lifecycle test can pin
             // the (source, target) pair the agent threaded — the target
             // id IS the clone name stord materializes the carrier
@@ -9129,6 +9213,109 @@ mod tests {
             dir.path().to_path_buf(),
         );
         (server, opens, dir)
+    }
+
+    /// #978: the legacy snapshot/clone handlers must not ack `ok` when stord
+    /// refused the copy in-band. The mock answers RPC-OK with a typed refusal
+    /// (as stord does), so this pins the handler's refusal→`ResultMeta`
+    /// mapping end to end: a non-ok status and the contract error code, not a
+    /// hardcoded success.
+    #[tokio::test]
+    async fn legacy_snapshot_and_clone_acks_report_stord_refusal() {
+        let (server, opens, _dir) = create_volume_test_server().await;
+
+        *opens.prepare_snapshot_refusal.lock().unwrap() = Some((
+            chv_errors::ErrorCode::SNAPSHOT_UNSUPPORTED_BACKEND.to_string(),
+            "qcow2 source is not supported".to_string(),
+        ));
+        let snapshot = proto::lifecycle_service_server::LifecycleService::snapshot_volume(
+            &server,
+            Request::new(proto::SnapshotVolumeRequest {
+                meta: Some(test_meta("1")),
+                node_id: "node-1".to_string(),
+                volume_id: "vol-snap-refused".to_string(),
+                snapshot_name: "snap-refused".to_string(),
+            }),
+        )
+        .await
+        .expect("an in-band refusal is an ack, not a gRPC transport error")
+        .into_inner()
+        .result
+        .expect("ack must carry result meta");
+        assert_eq!(
+            snapshot.status,
+            chv_common::ACK_STATUS_FAILED,
+            "a refused snapshot must never be acked ok"
+        );
+        assert_eq!(
+            snapshot.error_code,
+            chv_errors::ErrorCode::SNAPSHOT_UNSUPPORTED_BACKEND
+        );
+        assert!(
+            snapshot.human_summary.contains("snapshot"),
+            "the summary must name the failure: {}",
+            snapshot.human_summary
+        );
+
+        *opens.prepare_clone_refusal.lock().unwrap() = Some((
+            chv_errors::ErrorCode::CLONE_CAPACITY.to_string(),
+            "destination is full".to_string(),
+        ));
+        let clone = proto::lifecycle_service_server::LifecycleService::clone_volume(
+            &server,
+            Request::new(proto::CloneVolumeRequest {
+                meta: Some(test_meta("1")),
+                node_id: "node-1".to_string(),
+                source_volume_id: "vol-clone-src".to_string(),
+                target_volume_id: "vol-clone-refused".to_string(),
+            }),
+        )
+        .await
+        .expect("an in-band refusal is an ack, not a gRPC transport error")
+        .into_inner()
+        .result
+        .expect("ack must carry result meta");
+        assert_eq!(
+            clone.status,
+            chv_common::ACK_STATUS_FAILED,
+            "a refused clone must never be acked ok"
+        );
+        assert_eq!(clone.error_code, chv_errors::ErrorCode::CLONE_CAPACITY);
+        assert!(
+            clone.human_summary.contains("clone"),
+            "the summary must name the failure: {}",
+            clone.human_summary
+        );
+    }
+
+    /// #978: only a typed refusal becomes an in-band ack. A transport/RPC
+    /// failure has no trustworthy typed refusal to report, so the handler
+    /// keeps today's gRPC status for the control plane to retry.
+    #[test]
+    fn typed_refusal_meta_keeps_transport_failures_as_statuses() {
+        let refusal = ChvError::SnapshotUnsupportedBackend {
+            volume_id: "vol-a".to_string(),
+            backend: "stord".to_string(),
+            reason: "qcow2 source is not supported".to_string(),
+        };
+        let meta = typed_refusal_meta("op-1", "7".to_string(), &refusal)
+            .expect("a typed refusal is an in-band ack");
+        assert_eq!(meta.status, chv_common::ACK_STATUS_FAILED);
+        assert_eq!(
+            meta.error_code,
+            chv_errors::ErrorCode::SNAPSHOT_UNSUPPORTED_BACKEND
+        );
+        assert_eq!(meta.operation_id, "op-1");
+        assert_eq!(meta.node_observed_generation, "7");
+
+        let transport = ChvError::BackendUnavailable {
+            backend: "stord".to_string(),
+            reason: "transport error".to_string(),
+        };
+        assert!(
+            typed_refusal_meta("op-1", "7".to_string(), &transport).is_none(),
+            "a transport failure must stay a gRPC status"
+        );
     }
 
     /// E07.3: test CP authority for the agent-level lease wiring. The real

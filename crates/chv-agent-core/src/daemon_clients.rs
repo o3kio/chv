@@ -785,20 +785,19 @@ impl StordClient {
         Ok(resp)
     }
 
-    /// Prepare a snapshot (legacy path). The in-band result is not inspected
-    /// here: the legacy handler has always treated transport success as the
-    /// outcome. The Core executor path uses
-    /// [`Self::prepare_snapshot_checked`], which fails closed on a non-OK
-    /// in-band result.
+    /// Prepare a snapshot (legacy authority path). The in-band stord result
+    /// is inspected exactly like [`Self::prepare_snapshot_checked`]: a
+    /// refusal is a typed error, never a silent success (#978). The legacy
+    /// handler must not ack `ok` for a copy stord refused, or the control
+    /// plane records the operation as `Succeeded` while no artifact exists.
     pub async fn prepare_snapshot(
         &mut self,
         volume_id: &str,
         snapshot_name: &str,
         operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
-        self.prepare_snapshot_response(volume_id, snapshot_name, operation_id)
-            .await?;
-        Ok(())
+        self.prepare_snapshot_checked(volume_id, snapshot_name, operation_id)
+            .await
     }
 
     /// Prepare a snapshot for the Core executor: a non-OK in-band stord
@@ -847,17 +846,17 @@ impl StordClient {
             })
     }
 
-    /// Prepare a clone (legacy path). See [`Self::prepare_snapshot`] for why
-    /// the in-band result is not inspected here.
+    /// Prepare a clone (legacy authority path). See
+    /// [`Self::prepare_snapshot`]: the in-band result is inspected, so a
+    /// stord refusal surfaces as a typed error instead of a false success.
     pub async fn prepare_clone(
         &mut self,
         volume_id: &str,
         clone_name: &str,
         operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
-        self.prepare_clone_response(volume_id, clone_name, operation_id)
-            .await?;
-        Ok(())
+        self.prepare_clone_checked(volume_id, clone_name, operation_id)
+            .await
     }
 
     /// Prepare a clone for the Core executor: a non-OK in-band stord result
@@ -2109,6 +2108,66 @@ mod tests {
         ));
     }
 
+    /// #978: the legacy authority's `prepare_snapshot`/`prepare_clone`
+    /// wrappers must inspect stord's in-band result. Before this, a refused
+    /// copy returned `Ok(())`, so the legacy handler acked `ok` and the
+    /// control plane recorded the operation as `Succeeded` while no artifact
+    /// existed.
+    #[tokio::test]
+    async fn legacy_prepare_wrappers_surface_in_band_refusals() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("stord.sock");
+        let mock = MockStord {
+            prepare_snapshot_refusal: Some((
+                ErrorCode::SNAPSHOT_UNSUPPORTED_BACKEND.to_string(),
+                "qcow2 source is not supported".to_string(),
+            )),
+            prepare_clone_refusal: Some((
+                ErrorCode::CLONE_CAPACITY.to_string(),
+                "destination is full".to_string(),
+            )),
+            ..Default::default()
+        };
+        let uds = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(
+                    chv_stord_api::chv_stord_api::storage_service_server::StorageServiceServer::new(
+                        mock,
+                    ),
+                )
+                .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
+                .await
+                .ok();
+        });
+
+        let mut client = StordClient::connect(&socket).await.unwrap();
+
+        let snapshot = client
+            .prepare_snapshot("vol-1", "snap-1", Some("op-snapshot"))
+            .await;
+        assert!(
+            matches!(snapshot, Err(ChvError::SnapshotUnsupportedBackend { .. })),
+            "a stord snapshot refusal must not be a success: {snapshot:?}"
+        );
+        assert_eq!(
+            snapshot.as_ref().unwrap_err().error_code(),
+            ErrorCode::SNAPSHOT_UNSUPPORTED_BACKEND
+        );
+
+        let clone = client
+            .prepare_clone("vol-1", "clone-1", Some("op-clone"))
+            .await;
+        assert!(
+            matches!(clone, Err(ChvError::CloneCapacity { .. })),
+            "a stord clone refusal must not be a success: {clone:?}"
+        );
+        assert_eq!(
+            clone.as_ref().unwrap_err().error_code(),
+            ErrorCode::CLONE_CAPACITY
+        );
+    }
+
     /// In-band `(error_code, human_summary)` the mock answers `open_volume`
     /// with. Shared so one test can play more than one stord code.
     type SharedOpenError = std::sync::Arc<std::sync::Mutex<Option<(String, String)>>>;
@@ -2148,6 +2207,13 @@ mod tests {
         /// historical success/unimplemented behaviour. Shared so one test can
         /// exercise more than one stord code against the same server.
         open_error: Option<SharedOpenError>,
+        /// #978 regression: when set, `prepare_snapshot` answers RPC-OK with
+        /// this in-band `(error_code, human_summary)` refusal instead of
+        /// success, modelling stord refusing the copy (e.g. an unsupported
+        /// source backend).
+        prepare_snapshot_refusal: Option<(String, String)>,
+        /// #978 regression: same shape for `prepare_clone`.
+        prepare_clone_refusal: Option<(String, String)>,
         /// #955 regression: when set, `prepare_snapshot` sleeps this long
         /// before answering OK, modelling a copy whose duration scales with
         /// volume size.
@@ -2273,6 +2339,13 @@ mod tests {
             &self,
             _req: Request<chv_stord_api::chv_stord_api::PrepareSnapshotRequest>,
         ) -> Result<Response<chv_stord_api::chv_stord_api::Result>, Status> {
+            if let Some((error_code, human_summary)) = self.prepare_snapshot_refusal.clone() {
+                return Ok(Response::new(chv_stord_api::chv_stord_api::Result {
+                    status: "error".to_string(),
+                    error_code,
+                    human_summary,
+                }));
+            }
             if let Some(delay) = self.prepare_snapshot_delay {
                 tokio::time::sleep(delay).await;
             } else {
@@ -2288,6 +2361,13 @@ mod tests {
             &self,
             _req: Request<chv_stord_api::chv_stord_api::PrepareCloneRequest>,
         ) -> Result<Response<chv_stord_api::chv_stord_api::Result>, Status> {
+            if let Some((error_code, human_summary)) = self.prepare_clone_refusal.clone() {
+                return Ok(Response::new(chv_stord_api::chv_stord_api::Result {
+                    status: "error".to_string(),
+                    error_code,
+                    human_summary,
+                }));
+            }
             Err(Status::unimplemented(""))
         }
         async fn restore_snapshot(
@@ -2870,6 +2950,8 @@ mod tests {
             resource_exhausted_first: std::sync::atomic::AtomicU32::new(0),
             capture_open: None,
             open_error: None,
+            prepare_snapshot_refusal: None,
+            prepare_clone_refusal: None,
             prepare_snapshot_delay: None,
             list_sessions_delay: None,
         };
@@ -2947,6 +3029,8 @@ mod tests {
             resource_exhausted_first: std::sync::atomic::AtomicU32::new(0),
             capture_open: None,
             open_error: None,
+            prepare_snapshot_refusal: None,
+            prepare_clone_refusal: None,
             prepare_snapshot_delay: None,
             list_sessions_delay: None,
         };
@@ -3041,6 +3125,8 @@ mod tests {
             resource_exhausted_first: std::sync::atomic::AtomicU32::new(resource_exhausted_first),
             capture_open: None,
             open_error: None,
+            prepare_snapshot_refusal: None,
+            prepare_clone_refusal: None,
             prepare_snapshot_delay: None,
             list_sessions_delay: None,
         };
