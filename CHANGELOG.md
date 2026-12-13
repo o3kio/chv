@@ -36,9 +36,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   numeric identity remain compatible.
 - **Unmapped stord in-band codes now fail closed, while transient `IO_ERROR`
   stays retryable (#981).** The agent's snapshot/clone/restore/delete seam
-  maps only `BACKEND_UNAVAILABLE` and `IO_ERROR` to the transport/retry class;
-  every other code, including an unknown one, is an in-band terminal
-  `Failed`/`INVALID_ARGUMENT` ack carrying the raw stord code. A deterministic
+  maps only `BACKEND_UNAVAILABLE` and `IO_ERROR` to the transport/retry class.
+  Every other code is an in-band terminal `Failed` ack with its own typed code
+  (`SNAPSHOT_UNSUPPORTED_BACKEND`, `SNAPSHOT_IN_USE`, `CLONE_CAPACITY`/
+  `RESOURCE_EXHAUSTED`, `NOT_FOUND`, `INVALID_ARGUMENT`); an unrecognised code
+  becomes `INVALID_ARGUMENT` carrying the raw stord code. A deterministic
   backend refusal can no longer re-dispatch without consuming the control
   plane's retry budget, and a transient LVM/Ceph spawn failure is no longer
   terminalised.

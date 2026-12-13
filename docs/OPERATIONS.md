@@ -498,11 +498,13 @@ agent's snapshot/clone/restore/delete seam classifies that code as follows:
   gRPC status and the control plane observes/re-dispatches under the normal
   bounded retry policy. `IO_ERROR` covers transient LVM/Ceph spawn/read/write
   failures and must not be terminalised.
-- **Terminal:** every other code, including a code this agent does not know,
-  is a deterministic caller error. It is acked in-band
-  `Failed`/`INVALID_ARGUMENT`; the operation row ends terminal on that
-  dispatch (`retry_count` unchanged) and the message carries the raw stord
-  code (`unmapped stord code <CODE>: <summary>`). To make a new stord code
+- **Terminal:** every other code is a deterministic caller refusal, acked
+  in-band `Failed` with its own typed code — `SNAPSHOT_UNSUPPORTED_BACKEND`,
+  `SNAPSHOT_IN_USE`, `CLONE_CAPACITY`/`RESOURCE_EXHAUSTED`, `NOT_FOUND`, or
+  `INVALID_ARGUMENT` — so the operation row ends terminal on that dispatch
+  (`retry_count` unchanged). An unrecognised code joins them as
+  `INVALID_ARGUMENT` carrying the raw stord code
+  (`unmapped stord code <CODE>: <summary>`). To make a new stord code
   retryable, extend the allowlist rather than guessing at runtime.
 
 A spec-level attach refusal follows the same terminal in-band ack path. An
