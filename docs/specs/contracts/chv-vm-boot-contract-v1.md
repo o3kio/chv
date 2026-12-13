@@ -191,13 +191,17 @@ MUST be at least the length the seed will occupy once materialized:
 - a qcow2 seed's **virtual** size (the conversion output), not its smaller
   container length.
 
-A smaller request MUST be refused before the create is accepted: on the
-`legacy` authority path the agent's generation-1 preflight returns an in-band
-`Failed` / `INVALID_ARGUMENT` ack naming the requested and seed sizes; the
-core-managed path already refuses deterministically at create. The VM MUST NOT
-be advertised as `Running` when the seed cannot be materialized, and a
-terminal create failure MUST release only boot volumes that were never
-materialized (see the #792 retention contract).
+A smaller request MUST be refused before the agent journals the create (the API
+has already accepted the operation): on the `legacy` authority path the agent's
+generation-1 preflight returns an in-band `Failed` / `INVALID_ARGUMENT` ack
+naming the requested and seed sizes; the core-managed path already refuses
+deterministically at create. The VM MUST NOT be advertised as `Running` when the
+seed cannot be materialized, and a terminal create failure MUST release only
+boot volumes that were never materialized (see the #792 retention contract).
+
+The preflight applies only when the destination artifact does not exist yet —
+the same condition under which stord seeds a volume. An already-materialized
+volume is left untouched and is not compared against the seed.
 
 The preflight and the stord materialization guard MUST use the same shared
 sizing rule so they cannot drift. A qcow2 seed requires `qemu-img`

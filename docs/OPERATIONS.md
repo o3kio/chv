@@ -584,16 +584,22 @@ serial is revoked.
 ### VM Create Refused: Disk Smaller Than the Image Seed (#1005)
 
 On a `legacy`-authority node `chvctl vm create ... --disk-size-gb <n>` is
-validated synchronously against the selected image's **materialized** size:
-the raw length for a raw seed, and the qcow2 virtual size for a qcow2 seed.
-The minimum `--disk-size-gb` is the seed image's virtual size rounded up to
-whole GiB. An undersized request is refused at accept with
-`CreateVm Failed` / `INVALID_REQUEST`; the VM never becomes `Running` and the
-optimistic boot volume is released.
+range-checked synchronously (1..65536 GiB) and the control plane accepts and
+journals the create; the **agent** preflights the boot seed before it journals
+the fragment. The agent compares `size_bytes` (`disk_size_gb × 1024^3`)
+against the selected image's **materialized** size: the raw on-disk length for
+a raw seed, and the qcow2 virtual size for a qcow2 seed. The minimum
+`--disk-size-gb` is `ceil(seed_materialized_bytes / 1024^3)`. An undersized
+request is refused at agent dispatch with an in-band `CreateVm Failed` /
+`INVALID_ARGUMENT` (the task is accepted first, then terminalises on that
+dispatch); the VM never becomes `Running`, no reconcile tick is armed, and a
+boot volume that was never materialized is released. The guard applies only to
+a volume whose artifact does not exist yet — exactly the case where stord would
+seed it; an already-populated volume is left untouched.
 
 ```text
 $ chvctl task list
-CreateVm  Failed  INVALID_REQUEST
+CreateVm  Failed  INVALID_ARGUMENT
   invalid argument: size_bytes — requested size_bytes 2147483648 is smaller
   than the materialized seed image 3758096384 bytes (/var/lib/chv/images/noble-lab.raw)
 ```
@@ -671,10 +677,14 @@ and free space with `chvctl volume delete <volume_id>` once the data is no
 longer needed.
 
 Deleting a VM that was never materialised (a refused/failed `CreateVm`, or a
-runtime entry already force-stopped or removed) now converges: the agent
-treats its own `vm not found` during delete as idempotent success, clears the
-cached desired state, and acks `ok`, so `DeleteVm` reaches terminal
-`Succeeded` instead of retrying `AGENT_REJECTED` forever. A terminal `CreateVm`
+runtime entry already force-stopped or removed) now converges: when this node
+has local evidence it accepted the VM (a journaled VM fragment or the runtime
+directory), the agent treats its own `vm not found` during delete as idempotent
+success, clears the cached desired state, and acks `ok`, so `DeleteVm` reaches
+terminal `Succeeded` instead of retrying `AGENT_REJECTED` forever. The same
+`NotFound` on a node with neither kind of evidence is left to fail: that is a
+misrouted delete and must surface rather than ack success while the guest runs
+elsewhere. A terminal `CreateVm`
 failure also releases boot volumes that are still `Pending` and have never
 been observed; volumes that have an observed state or are no longer `Pending`
 are real storage and stay attached under the #792 retention contract.

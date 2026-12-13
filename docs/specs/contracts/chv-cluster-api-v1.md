@@ -165,11 +165,16 @@ Rules:
 6. Placement MUST NOT select a node that is `Draining`, `Maintenance`,
    `Degraded`, `Failed`, or `Unreachable`, even if inventory looks free.
 
-VM create's `disk_size_gb` is a capacity request, not a hint: it MUST be at
-least the selected image's materialized (raw on-disk or qcow2 virtual) size.
-An undersized value is refused at accept with `INVALID_ARGUMENT` and MUST NOT
-leave the VM advertised as `Running` or leave a never-materialized boot volume
-attached.
+VM create's `disk_size_gb` is a capacity request, not a hint: `size_bytes` is
+`disk_size_gb × 1024^3` and MUST be at least the selected image's materialized
+(raw on-disk or qcow2 virtual) size, so the minimum whole-GiB value is
+`ceil(materialized_bytes / 1024^3)`. Only the `1..=65536` GiB range is rejected
+synchronously; an undersized value is accepted and then refused by the agent
+during dispatch with an in-band `CreateVm` `Failed` / `INVALID_ARGUMENT`. The
+VM MUST NOT be advertised as `Running`, and a boot volume that was never
+materialized MUST NOT remain attached. The guard applies only while the volume's
+artifact does not exist yet; an already-materialized volume is not compared
+against the seed.
 
 ### 3.7 Status and health endpoints
 

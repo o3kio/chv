@@ -1662,7 +1662,18 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
         };
         if let Some(ref frag) = inner.fragment {
             if frag.generation == "1" {
-                if let Err(error) = preflight_legacy_create_seed_capacity(&frag.spec_json) {
+                // The qcow2 branch shells out to `qemu-img`; keep it off the
+                // async worker (stord runs the same helper under
+                // `spawn_blocking`).
+                let spec_json = frag.spec_json.clone();
+                let runtime_dir = self.runtime_dir.clone();
+                let vm_id = inner.vm_id.clone();
+                let preflight = tokio::task::spawn_blocking(move || {
+                    preflight_legacy_create_seed_capacity(&spec_json, &runtime_dir, &vm_id)
+                })
+                .await
+                .map_err(|e| Status::internal(format!("seed preflight join error: {e}")))?;
+                if let Err(error) = preflight {
                     // A spec-level refusal is terminal: ack it in-band so the
                     // CP records `Failed/INVALID_ARGUMENT` on this dispatch
                     // instead of retrying a deterministic caller error. The
@@ -2577,16 +2588,32 @@ fn typed_refusal_meta(
 /// plus the comparison in `LocalFileBackend::open`), so the accept-time
 /// preflight and the reconcile-time guard cannot drift. A qcow2 seed needs
 /// `qemu-img` (`qemu-utils`, already a stord dependency); a raw seed is
-/// stat-only.
+/// stat-only. Callers run this under `spawn_blocking`.
+///
+/// The check mirrors the backend's **destination** condition as well: stord
+/// only applies the seed guard when the volume's artifact does not exist yet
+/// (`LocalFileBackend::open` seeds only `!path_exists`). An already-populated
+/// volume attached while a retrying create awaits dispatch must therefore not
+/// be compared against the VM seed — the backend would leave it untouched.
+/// Locators are resolved with the same helper reconcile uses; only the local
+/// carrier and the nfs class seed at all (lvm rejects `seed_from` outright).
+/// A destination created between this check and the reconciler's open is
+/// caught by the backend guard itself, so the residual race degrades to the
+/// pre-fix reconcile behaviour rather than a false refusal.
 ///
 /// The check is narrow by design: no seed path, no disk that declares
 /// `size_bytes`, or a missing seed file returns `Ok(())` and leaves today's
 /// behaviour unchanged (`seed_missing` remains a reconcile-time `NotFound`).
-/// A malformed fragment is likewise left to the reconciler rather than
-/// turning this preflight into a new refusal class. An unreadable or
-/// unparseable seed image is `BackendUnavailable`, which the caller keeps as
-/// a gRPC status so the dispatch stays on its existing retry class.
-fn preflight_legacy_create_seed_capacity(spec_json: &[u8]) -> Result<(), ChvError> {
+/// A malformed fragment, or one whose locators do not resolve, is likewise
+/// left to the reconciler rather than turning this preflight into a new
+/// refusal class. An unreadable or unparseable seed image is
+/// `BackendUnavailable`, which the caller keeps as a gRPC status so the
+/// dispatch stays on its existing retry class.
+fn preflight_legacy_create_seed_capacity(
+    spec_json: &[u8],
+    runtime_dir: &std::path::Path,
+    vm_id: &str,
+) -> Result<(), ChvError> {
     let Ok(spec) = crate::spec::VmSpec::from_json(std::str::from_utf8(spec_json).unwrap_or(""))
     else {
         return Ok(());
@@ -2605,13 +2632,30 @@ fn preflight_legacy_create_seed_capacity(spec_json: &[u8]) -> Result<(), ChvErro
     if !seed_path.exists() {
         return Ok(());
     }
-    // Resolve the materialised length once: every declared disk is compared
-    // against the same seed, exactly like the backend's per-open guard.
+    // Resolve the destinations exactly like reconcile's open plans. If any
+    // locator is invalid, leave the refusal to the reconciler (today's
+    // behaviour) instead of introducing an accept-time error class here.
+    let vm_dir = crate::reconcile::vm_runtime_dir(runtime_dir, vm_id);
+    let Ok(plans) = crate::spec::preflight_disk_opens(&spec.disks, "", |volume_id| {
+        vm_dir
+            .join(format!("{}.img", volume_id))
+            .to_string_lossy()
+            .into_owned()
+    }) else {
+        return Ok(());
+    };
     let seed_len = chv_hypervisor_api::seed::seed_materialized_len(seed_path)?;
-    for disk in &spec.disks {
+    for (disk, plan) in spec.disks.iter().zip(plans.iter()) {
         let Some(size_bytes) = disk.size_bytes else {
             continue;
         };
+        // Only carriers that seed a fresh destination apply the guard.
+        if plan.backend_class != "local" && plan.backend_class != "nfs" {
+            continue;
+        }
+        if std::path::Path::new(&plan.locator).exists() {
+            continue;
+        }
         if seed_len > size_bytes {
             return Err(ChvError::InvalidArgument {
                 field: "size_bytes".to_string(),
@@ -4575,6 +4619,16 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 .map_err(|e| Status::failed_precondition(e.to_string()))?;
             cache.observed_generation.clone()
         };
+        // #1005 review: absorbing NotFound is only safe when this node has
+        // local evidence that it accepted/created this VM. A delete misrouted
+        // to a node that never heard of the VM must keep surfacing instead of
+        // acking `ok` while the guest runs elsewhere (the Core authority path
+        // uses the same rule via its runtime-dir evidence).
+        let locally_known = {
+            let cache = self.cache.lock().await;
+            cache.get_fragment("vm", &inner.vm_id).is_some()
+        } || crate::reconcile::vm_runtime_dir(&self.runtime_dir, &inner.vm_id)
+            .is_dir();
         cleanup_vm_resources(
             &self.cache,
             &self.stord_socket,
@@ -4601,7 +4655,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .await
         {
             Ok(()) => {}
-            Err(ChvError::NotFound { resource, .. }) if resource == "vm" => {
+            Err(ChvError::NotFound { resource, .. }) if resource == "vm" && locally_known => {
                 info!(
                     vm_id = %inner.vm_id,
                     operation_id = %meta.operation_id,
@@ -8412,6 +8466,87 @@ mod tests {
         assert!(cache.get_fragment("vm", "vm-1").is_some());
     }
 
+    /// #1005 review: stord applies its seed guard only when the destination
+    /// artifact is absent (`LocalFileBackend::open` seeds only `!path_exists`).
+    /// An already-materialized volume — for example a data disk attached while
+    /// a retrying create awaits dispatch — must not be compared against the VM
+    /// seed, or a create the backend would complete is refused.
+    #[tokio::test]
+    async fn apply_vm_desired_state_skips_the_seed_guard_for_an_existing_artifact() {
+        let dir = tempfile::tempdir().unwrap();
+        let seed = dir.path().join("seed.img");
+        std::fs::write(&seed, vec![7u8; 8192]).unwrap();
+        let spec_json = format!(
+            r#"{{"name":"vm-1","cpus":2,"memory_bytes":1024,"kernel_path":"/dev/null","disk_seed_path":{},"disks":[{{"volume_id":"vol-boot","size_bytes":16384}},{{"volume_id":"vol-data","size_bytes":1024}}],"nics":[]}}"#,
+            serde_json::to_string(&seed.to_string_lossy()).unwrap()
+        );
+        let mut cache = NodeCache::new("node-1");
+        cache.node_state = crate::state_machine::NodeState::TenantReady
+            .as_str()
+            .to_string();
+        cache.connectivity_state = crate::connectivity::ConnectivityState::Connected;
+        let server = AgentServer::new(
+            Arc::new(tokio::sync::Mutex::new(cache)),
+            VmRuntime::new(Arc::new(MockCloudHypervisorAdapter::default())),
+            std::path::PathBuf::from("/run/chv/stord/api.sock"),
+            std::path::PathBuf::from("/run/chv/nwd/api.sock"),
+            None,
+            dir.path().to_path_buf(),
+        );
+        let request = || proto::ApplyVmDesiredStateRequest {
+            meta: Some(test_meta("1")),
+            node_id: "node-1".to_string(),
+            vm_id: "vm-1".to_string(),
+            fragment: Some(proto::DesiredStateFragment {
+                id: "vm-1".to_string(),
+                kind: "vm".to_string(),
+                generation: "1".to_string(),
+                spec_json: spec_json.clone().into_bytes(),
+                policy_json: vec![],
+                updated_at: "".to_string(),
+                updated_by: "".to_string(),
+            }),
+        };
+
+        // The data artifact is absent, so stord would seed it: 1 KiB < 8 KiB
+        // seed is a real future materialisation failure and is refused.
+        let resp = proto::reconcile_service_server::ReconcileService::apply_vm_desired_state(
+            &server,
+            Request::new(request()),
+        )
+        .await
+        .expect("a deterministic refusal is an in-band ack");
+        let meta = resp.into_inner().result.expect("result meta");
+        assert_eq!(meta.status, chv_common::ACK_STATUS_FAILED);
+        assert_eq!(meta.error_code, "INVALID_ARGUMENT");
+        assert!(meta.human_summary.contains("1024") && meta.human_summary.contains("8192"));
+        assert!(
+            server
+                .cache
+                .lock()
+                .await
+                .get_fragment("vm", "vm-1")
+                .is_none(),
+            "a refused create must not journal the fragment"
+        );
+
+        // The same data volume now has an artifact: stord leaves it untouched,
+        // so the create must be accepted even though 1 KiB < seed.
+        let vm_dir = dir.path().join("vms").join("vm-1");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        std::fs::write(vm_dir.join("vol-data.img"), b"existing-data").unwrap();
+        let resp = proto::reconcile_service_server::ReconcileService::apply_vm_desired_state(
+            &server,
+            Request::new(request()),
+        )
+        .await
+        .expect("an existing artifact keeps the seed guard out of the way");
+        assert_eq!(resp.into_inner().result.expect("result meta").status, "ok");
+        let cache = server.cache.lock().await;
+        assert_eq!(cache.get_generation("vm", "vm-1"), Some(&"1".to_string()));
+        assert!(cache.get_fragment("vm", "vm-1").is_some());
+    }
+
     /// #1005: deleting a VM the runtime never created is the idempotent end
     /// state, not a retryable rejection. Cleanup tolerates the absent
     /// artifacts and the cache row is still removed.
@@ -8459,6 +8594,51 @@ mod tests {
             "the absent-runtime success must still clear the cache row"
         );
         assert!(cache.get_fragment("vm", "vm-1").is_none());
+    }
+
+    /// #1005 review: absorbing `NotFound` is only safe when this node has
+    /// local evidence it accepted the VM. A delete misrouted to a node with
+    /// neither a journaled fragment nor a runtime dir must surface, never ack
+    /// `ok` while the guest runs elsewhere.
+    #[tokio::test]
+    async fn delete_vm_does_not_absorb_not_found_without_local_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cache = NodeCache::new("node-1");
+        cache.node_state = crate::state_machine::NodeState::TenantReady
+            .as_str()
+            .to_string();
+        cache.connectivity_state = crate::connectivity::ConnectivityState::Connected;
+        let server = AgentServer::new(
+            Arc::new(tokio::sync::Mutex::new(cache)),
+            VmRuntime::new(Arc::new(MockCloudHypervisorAdapter::default())),
+            std::path::PathBuf::from("/run/chv/stord/api.sock"),
+            std::path::PathBuf::from("/run/chv/nwd/api.sock"),
+            None,
+            dir.path().to_path_buf(),
+        );
+        assert!(
+            !dir.path().join("vms").join("vm-1").exists(),
+            "this node has no runtime dir for the VM"
+        );
+
+        let req = proto::DeleteVmRequest {
+            meta: Some(test_meta("1")),
+            node_id: "node-1".to_string(),
+            vm_id: "vm-1".to_string(),
+            force: false,
+        };
+        let err = proto::lifecycle_service_server::LifecycleService::delete_vm(
+            &server,
+            Request::new(req),
+        )
+        .await
+        .expect_err("a delete for an unknown VM must not silently succeed");
+        assert_eq!(err.code(), tonic::Code::NotFound);
+        assert!(
+            err.message().contains("not found"),
+            "the runtime NotFound must ride the status: {}",
+            err.message()
+        );
     }
 
     /// #1005 companion: every other runtime delete error keeps failing (only
