@@ -1519,8 +1519,12 @@ impl Reconciler {
                 let op_id = format!("reconcile-volume-snapshot-{}-{}", volume_id, snapshot_op);
                 let result = match snapshot_op {
                     "create" => {
+                        // The checked variant: a stord refusal would
+                        // otherwise re-enter the success arm, clear the
+                        // retry marker, and report a snapshot that does not
+                        // exist (#978).
                         stord
-                            .prepare_snapshot(volume_id, snapshot_name, Some(&op_id))
+                            .prepare_snapshot_checked(volume_id, snapshot_name, Some(&op_id))
                             .await
                     }
                     "restore" => {
@@ -1568,7 +1572,11 @@ impl Reconciler {
                     volume_id, source_volume_id
                 );
                 if let Err(e) = stord
-                    .prepare_clone(source_volume_id, volume_id, Some(&op_id))
+                    // Checked: a refused clone must keep this fragment's
+                    // `clone_source_volume_id` retry marker and log the
+                    // failure instead of clearing it on a false success
+                    // (#978).
+                    .prepare_clone_checked(source_volume_id, volume_id, Some(&op_id))
                     .await
                 {
                     warn!(volume_id = %volume_id, source_volume_id = %source_volume_id, error = %e, "clone operation failed");
@@ -3825,6 +3833,10 @@ mod tests {
         /// When true, `close_volume` answers an in-band error, so a test can
         /// pin that authority is not released without a confirmed close.
         fail_close: Arc<std::sync::atomic::AtomicBool>,
+        /// #978: when set, `prepare_clone` answers RPC-OK with this in-band
+        /// `(error_code, human_summary)` refusal, so a test can pin that the
+        /// fragment's `clone_source_volume_id` retry marker survives.
+        clone_refusal: Arc<std::sync::Mutex<Option<(String, String)>>>,
     }
 
     struct MockStordOk {
@@ -4074,6 +4086,15 @@ mod tests {
             &self,
             _req: Request<chv_stord_api::chv_stord_api::PrepareCloneRequest>,
         ) -> Result<Response<chv_stord_api::chv_stord_api::Result>, Status> {
+            if let Some((error_code, human_summary)) =
+                self.opens.clone_refusal.lock().unwrap().take()
+            {
+                return Ok(Response::new(chv_stord_api::chv_stord_api::Result {
+                    status: "error".to_string(),
+                    error_code,
+                    human_summary,
+                }));
+            }
             Ok(Response::new(chv_stord_api::chv_stord_api::Result {
                 status: "ok".to_string(),
                 error_code: "".to_string(),
@@ -4533,6 +4554,90 @@ mod tests {
         // G5: a spec without the opt-in creates device-less — the
         // legacy path never silently attaches vsock.
         assert!(config.vsock.is_none());
+    }
+
+    /// #978: a clone that stord refuses in-band must keep the fragment's
+    /// `clone_source_volume_id` retry marker. Before the checked call, the
+    /// refusal returned `Ok(())`, the success arm cleared the marker, and the
+    /// next tick never retried the copy.
+    #[tokio::test]
+    async fn reconcile_clone_refusal_keeps_retry_marker() {
+        use crate::cache::DesiredStateFragment;
+
+        let dir = tempfile::tempdir().unwrap();
+        let stord_socket = dir.path().join("stord.sock");
+        let nwd_socket = dir.path().join("nwd.sock");
+
+        // Inline the mock so the refusal is installed on the shared log
+        // before the server task owns its clone.
+        let opens = StordOpenLog::default();
+        *opens.clone_refusal.lock().unwrap() = Some((
+            chv_errors::ErrorCode::CLONE_CAPACITY.to_string(),
+            "destination is full".to_string(),
+        ));
+        let uds = tokio::net::UnixListener::bind(&stord_socket).unwrap();
+        let mock = MockStordOk {
+            opens: opens.clone(),
+        };
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(
+                    chv_stord_api::chv_stord_api::storage_service_server::StorageServiceServer::new(
+                        mock,
+                    ),
+                )
+                .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
+                .await
+                .ok();
+        });
+        for _ in 0..10 {
+            if StordClient::connect(&stord_socket).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let mut cache = empty_cache();
+        cache.volume_fragments.insert(
+            "vol-clone".to_string(),
+            DesiredStateFragment {
+                id: "vol-clone".to_string(),
+                kind: "volume".to_string(),
+                generation: "1".to_string(),
+                spec_json: br#"{"clone_source_volume_id":"vol-src"}"#.to_vec(),
+                policy_json: vec![],
+                updated_at: "2024-01-01T00:00:00Z".to_string(),
+                updated_by: "cp".to_string(),
+            },
+        );
+        let cache = Arc::new(tokio::sync::Mutex::new(cache));
+
+        let mut rec = Reconciler::new_legacy(
+            cache.clone(),
+            VmRuntime::new(Arc::new(
+                chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default(),
+            )),
+            stord_socket,
+            nwd_socket,
+            dir.path().to_path_buf(),
+            Arc::new(MigrationTaskRegistry::new()),
+        )
+        .await;
+
+        rec.reconcile_volumes().await.unwrap();
+
+        assert!(
+            opens.clone_refusal.lock().unwrap().is_none(),
+            "the mock refusal must have been consumed, proving the clone was attempted"
+        );
+        let cache = cache.lock().await;
+        let spec: serde_json::Value =
+            serde_json::from_slice(&cache.volume_fragments["vol-clone"].spec_json).unwrap();
+        assert_eq!(
+            spec.get("clone_source_volume_id").and_then(|v| v.as_str()),
+            Some("vol-src"),
+            "a refused clone must keep its retry marker"
+        );
     }
 
     /// Like [`test_cache`] but vm-1 opts into the vsock monitoring
