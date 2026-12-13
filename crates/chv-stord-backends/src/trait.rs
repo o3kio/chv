@@ -153,6 +153,20 @@ pub trait StorageBackend: Send + Sync + 'static {
         snapshot_name: &str,
     ) -> Result<(), ChvError>;
 
+    /// #967: whether this backend keeps a canonical local carrier
+    /// `{volume_id}.img` under stord's runtime dir even when no session is
+    /// open.
+    ///
+    /// A standalone volume that was created but never attached has no
+    /// session row, yet the executor contract says detached volumes may be
+    /// snapshotted. Only a backend that answers `true` can resolve such a
+    /// volume from its carrier; the default is `false` so the generic handler
+    /// never fabricates a backend-specific handle for classes it does not
+    /// serve (LVM/Ceph/iSCSI locators are device identifiers, not files).
+    fn serves_detached_local_carrier(&self) -> bool {
+        false
+    }
+
     async fn prepare_clone(
         &self,
         volume_id: &str,
@@ -495,6 +509,14 @@ impl StorageBackend for Box<dyn StorageBackend> {
         handle: &str,
     ) -> Result<WriteCanaryFingerprint, ChvError> {
         (**self).write_canary_probe(volume_id, handle).await
+    }
+
+    fn serves_detached_local_carrier(&self) -> bool {
+        // #967: must be forwarded. Production erases the selected backend to
+        // `Box<dyn StorageBackend>` in `chv-stord`, so a default `false` here
+        // would silently disable the detached-carrier fallback in the field
+        // while direct-construction tests kept passing.
+        (**self).serves_detached_local_carrier()
     }
 }
 

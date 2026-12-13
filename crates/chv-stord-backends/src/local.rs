@@ -1610,6 +1610,13 @@ impl StorageBackend for LocalFileBackend {
         Ok(())
     }
 
+    fn serves_detached_local_carrier(&self) -> bool {
+        // `local`/`local-file`/`localdisk` carriers are `{volume_id}.img`
+        // under `runtime_dir`, so a detached standalone volume is resolvable
+        // without a session.
+        true
+    }
+
     async fn prepare_snapshot(
         &self,
         volume_id: &str,
@@ -2730,6 +2737,19 @@ mod tests {
             std::fs::read_dir(runtime.path()).unwrap().count(),
             1,
             "only the published artifact may exist (no .part residue)"
+        );
+    }
+
+    /// #967 review: `chv-stord` selects the backend at runtime and erases it
+    /// to `Box<dyn StorageBackend>`; the capability must survive that.
+    #[test]
+    fn boxed_local_backend_forwards_the_detached_carrier_capability() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend: Box<dyn StorageBackend> =
+            Box::new(LocalFileBackend::new(dir.path().to_path_buf()));
+        assert!(
+            backend.serves_detached_local_carrier(),
+            "the boxed production shape must keep the local carrier capability"
         );
     }
 
