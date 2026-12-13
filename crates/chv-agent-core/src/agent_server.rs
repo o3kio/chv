@@ -780,29 +780,68 @@ impl AgentServer {
         };
         let handoff_prepare = crate::spec::lease_purpose_is_handoff_prepare(lease_purpose)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
-        // #379 DP5: an LVM-class open carries a /dev/mapper/{vg}-{vid}
-        // dm-path locator (VG from the same stord-config source as DP4)
-        // so the standard device_allowlist admits it — the backend itself
-        // ignores the locator and derives /dev/{vg}/{vid}. Every other
-        // class keeps the historical bare-volume-id default.
-        let locator = match spec.get("locator").and_then(|v| v.as_str()) {
-            Some(explicit) => explicit.to_string(),
-            None if backend_class == "lvm" => chv_hypervisor_api::resources::lvm_locator(
-                self.stord_backend.volume_group(),
-                volume_id,
+        // #1004: a spec carrying an `nfs` export block is an `nfs`-class
+        // attach. The legacy carrier's `locator` is the create path's
+        // relative `{volume_id}.img`, which (a) stord's nfs open refuses to
+        // resolve and (b) the lease witness records verbatim, so the release
+        // logs `must be an absolute path` and the export stays fenced.
+        // Derive the one absolute locator the Core-managed path uses and
+        // thread the export options into the open. A malformed block is a
+        // caller error, never a silent local-options fallback.
+        let nfs_spec = match spec.get("nfs") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(value) => Some(
+                serde_json::from_value::<crate::spec::NfsVolumeSpec>(value.clone()).map_err(
+                    |e| {
+                        Status::invalid_argument(format!(
+                            "nfs: invalid nfs export block in volume spec_json: {e}"
+                        ))
+                    },
+                )?,
             ),
-            None => volume_id.to_string(),
         };
-        // The CP attach carrier does not yet send the `nfs` export identity
-        // (attach is owned by E09's standby-create handoff). Honour it when a
-        // caller supplies it so the lease hint records the witness location.
-        let nfs_options = spec
-            .get("nfs")
-            .and_then(|value| {
-                serde_json::from_value::<crate::spec::NfsVolumeSpec>(value.clone()).ok()
-            })
-            .and_then(|nfs| nfs.locator_options().ok())
-            .unwrap_or_default();
+        let (locator, nfs_options) = match nfs_spec.as_ref() {
+            Some(nfs) => {
+                let locator = nfs.volume_locator(volume_id).map_err(|reason| {
+                    Status::invalid_argument(format!("nfs.mount_path: {reason}"))
+                })?;
+                let options = nfs
+                    .locator_options()
+                    .map_err(|reason| Status::invalid_argument(format!("nfs: {reason}")))?;
+                (locator.to_string_lossy().into_owned(), options)
+            }
+            None => {
+                // #1004: a class-`nfs` attach without the export block can
+                // never open. Refuse it terminally here instead of letting
+                // stord return an in-band failure the CP retries. The CP
+                // attach carrier does send the block
+                // (`node_client::volume_attach_spec_json`).
+                if backend_class == "nfs" {
+                    return Err(Status::invalid_argument(
+                        "class nfs attach requires the nfs export block (nfs.mount_path, \
+                         nfs.fsid, nfs.image_type, nfs.migratable)",
+                    ));
+                }
+                // Non-nfs specs stay byte-identical: the historical locator
+                // shape and the empty options map.
+                //
+                // #379 DP5: an LVM-class open carries a
+                // /dev/mapper/{vg}-{vid} dm-path locator (VG from the same
+                // stord-config source as DP4) so the standard
+                // device_allowlist admits it — the backend itself ignores the
+                // locator and derives /dev/{vg}/{vid}. Every other class
+                // keeps the historical bare-volume-id default.
+                let locator = match spec.get("locator").and_then(|v| v.as_str()) {
+                    Some(explicit) => explicit.to_string(),
+                    None if backend_class == "lvm" => chv_hypervisor_api::resources::lvm_locator(
+                        self.stord_backend.volume_group(),
+                        volume_id,
+                    ),
+                    None => volume_id.to_string(),
+                };
+                (locator, std::collections::HashMap::new())
+            }
+        };
 
         let lease = if handoff_prepare {
             // E09: acquire the destination ticket first. It grants nothing;
@@ -845,17 +884,33 @@ impl AgentServer {
                 return Err(Status::unavailable(format!("stord unavailable: {}", e)));
             }
         };
-        let (_, handle, _) = match stord
-            .open_volume(
-                volume_id,
-                backend_class,
-                &locator,
-                lease,
-                handoff_prepare,
-                Some(operation_id),
-            )
-            .await
-        {
+        // #1004: the nfs open carries the export identity; every other class
+        // keeps the historical option-less call byte-identically.
+        let opened = if nfs_spec.is_some() {
+            stord
+                .open_volume_with_options(
+                    volume_id,
+                    backend_class,
+                    &locator,
+                    nfs_options,
+                    lease,
+                    handoff_prepare,
+                    Some(operation_id),
+                )
+                .await
+        } else {
+            stord
+                .open_volume(
+                    volume_id,
+                    backend_class,
+                    &locator,
+                    lease,
+                    handoff_prepare,
+                    Some(operation_id),
+                )
+                .await
+        };
+        let (_, handle, _) = match opened {
             Ok(opened) => {
                 if handoff_prepare {
                     if let Some(manager) = self.volume_leases.as_ref() {
@@ -9505,39 +9560,13 @@ mod tests {
         // behavior: with no `locator` key the parser's default (the
         // bare volume id) applies, the same default the fragment path
         // has always exercised.
-        let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("stord.sock");
-        let opens = StordOpenLog::default();
-
-        {
-            let opens = opens.clone();
-            let uds = tokio::net::UnixListener::bind(&socket).unwrap();
-            tokio::spawn(async move {
-                tonic::transport::Server::builder()
-                    .add_service(
-                        chv_stord_api::chv_stord_api::storage_service_server::StorageServiceServer::new(
-                            MockStord { opens },
-                        ),
-                    )
-                    .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
-                    .await
-                    .ok();
-            });
-        }
-
-        let mut cache = NodeCache::new("node-1");
-        cache.node_state = crate::state_machine::NodeState::TenantReady
-            .as_str()
-            .to_string();
-        cache.connectivity_state = crate::connectivity::ConnectivityState::Connected;
-        let server = AgentServer::new(
-            Arc::new(tokio::sync::Mutex::new(cache)),
-            VmRuntime::new(Arc::new(MockCloudHypervisorAdapter::default())),
-            socket,
-            std::path::PathBuf::from("/run/chv/nwd/api.sock"),
-            None,
-            dir.path().to_path_buf(),
-        );
+        //
+        // #1004: the same test now covers a standalone nfs attach, which
+        // requires a lease authority, so use the lease-backed harness. Every
+        // non-nfs leg below still opens with no lease and no locator options
+        // (pinned after the legs).
+        let (server, opens, _dir) =
+            create_volume_test_server_with_leases(MockLeaseAuthority::granting(3)).await;
 
         let attach = |volume_id: &str, spec_json: &[u8]| proto::AttachVolumeRequest {
             meta: Some(test_meta("1")),
@@ -9678,6 +9707,159 @@ mod tests {
                 ),
             ],
             "a standalone volume's attach must open at the create carrier's `{{volume_id}}.img` locator, never the bare-id default"
+        );
+
+        // #1004 scope pin: every non-nfs attach above keeps the historical
+        // option-less open. The client always stamps `volume_id`, so "empty"
+        // means that key alone — no nfs export identity.
+        assert!(
+            opens
+                .open_options
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|options| { options.len() == 1 && options.contains_key("volume_id") }),
+            "a non-nfs attach must never gain locator options: {:?}",
+            opens.open_options.lock().unwrap()
+        );
+
+        // #1004: the CP attach carrier's exact bytes for a standalone nfs
+        // volume. Before the fix the agent parsed the `nfs` block but opened
+        // with empty options and the carrier's relative `{volume_id}.img`
+        // locator, so stord refused the class-nfs open and the release
+        // witness logged a relative path.
+        let nfs_spec = br#"{"backend_class":"nfs","locator":"vol-att-nfs.img","nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"raw","migratable":true},"direct":true}"#;
+        let resp = proto::lifecycle_service_server::LifecycleService::attach_volume(
+            &server,
+            Request::new(attach("vol-att-nfs", nfs_spec)),
+        )
+        .await;
+        assert!(
+            resp.is_ok(),
+            "a CP-produced nfs attach spec must open: {:?}",
+            resp.err()
+        );
+        assert_eq!(
+            opens.opens.lock().unwrap().last().cloned(),
+            Some((
+                "vol-att-nfs".to_string(),
+                "nfs".to_string(),
+                "/mnt/chv-shared/vol-att-nfs.img".to_string(),
+            )),
+            "an nfs attach must open at the absolute export locator, not the carrier's relative one"
+        );
+        let options = opens.open_options.lock().unwrap();
+        let options = options.last().expect("one nfs attach open");
+        assert_eq!(
+            options.get("nfs_mount_path").map(String::as_str),
+            Some("/mnt/chv-shared")
+        );
+        assert_eq!(
+            options.get("nfs_fsid").map(String::as_str),
+            Some("00000000000000ab")
+        );
+        assert_eq!(options.get("image_type").map(String::as_str), Some("raw"));
+        assert_eq!(options.get("migratable").map(String::as_str), Some("true"));
+    }
+
+    /// #1004: a malformed or missing nfs export block must be a typed
+    /// request refusal, never a silent local-options fallback (which leaves
+    /// stord to fail in-band and the CP to retry).
+    #[tokio::test]
+    async fn attach_volume_refuses_invalid_or_missing_nfs_export_blocks() {
+        let (server, opens, _dir) =
+            create_volume_test_server_with_leases(MockLeaseAuthority::granting(3)).await;
+
+        let attach = |volume_id: &str, spec_json: &[u8]| proto::AttachVolumeRequest {
+            meta: Some(test_meta("1")),
+            node_id: "node-1".to_string(),
+            volume: Some(proto::VolumeMutationSpec {
+                volume_id: volume_id.to_string(),
+                vm_id: "vm-1".to_string(),
+                volume_spec_json: spec_json.to_vec(),
+            }),
+        };
+
+        for (label, volume_id, spec_json) in [
+            ("missing block", "vol-nfs-none", br#"{"backend_class":"nfs"}"# as &[u8]),
+            (
+                "missing fields",
+                "vol-nfs-partial",
+                br#"{"backend_class":"nfs","nfs":{"mount_path":"/mnt/chv-shared"}}"#,
+            ),
+            (
+                "empty mount_path",
+                "vol-nfs-empty",
+                br#"{"backend_class":"nfs","nfs":{"mount_path":"","fsid":"00000000000000ab","image_type":"raw","migratable":true}}"#,
+            ),
+        ] {
+            let error = proto::lifecycle_service_server::LifecycleService::attach_volume(
+                &server,
+                Request::new(attach(volume_id, spec_json)),
+            )
+            .await
+            .expect_err(label);
+            assert_eq!(
+                error.code(),
+                tonic::Code::InvalidArgument,
+                "{label} must be an invalid_argument: {error}"
+            );
+        }
+        assert!(
+            opens.opens.lock().unwrap().is_empty(),
+            "an invalid nfs attach must be refused before any stord open"
+        );
+        assert!(
+            opens.lease_releases.lock().unwrap().is_empty(),
+            "an invalid nfs attach must not acquire (or release) a lease"
+        );
+    }
+
+    /// #1004: when stord refuses an nfs open after the CP grant committed,
+    /// the unwind must release the lease with the same absolute locator it
+    /// opened with — otherwise the export witness is left behind a refusal
+    /// naming a relative path.
+    #[tokio::test]
+    async fn attach_volume_failed_nfs_open_releases_the_absolute_locator() {
+        let authority = MockLeaseAuthority::granting(3);
+        let (server, opens, _dir) = create_volume_test_server_with_leases(authority.clone()).await;
+        *opens.fail_open.lock().unwrap() = Some("vol-nfs-fail".to_string());
+
+        let resp = proto::lifecycle_service_server::LifecycleService::attach_volume(
+            &server,
+            Request::new(proto::AttachVolumeRequest {
+                meta: Some(test_meta("1")),
+                node_id: "node-1".to_string(),
+                volume: Some(proto::VolumeMutationSpec {
+                    volume_id: "vol-nfs-fail".to_string(),
+                    vm_id: "vm-1".to_string(),
+                    volume_spec_json: br#"{"backend_class":"nfs","locator":"vol-nfs-fail.img","nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"raw","migratable":true}}"#.to_vec(),
+                }),
+            }),
+        )
+        .await;
+        assert!(resp.is_err(), "the failed nfs open must surface");
+
+        assert_eq!(
+            authority
+                .releases
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(volume, _epoch, reason)| (volume.as_str(), reason.as_str()))
+                .collect::<Vec<_>>(),
+            [("vol-nfs-fail", REASON_VM_DELETE)],
+            "the committed grant is released after the failed open"
+        );
+        let releases = opens.lease_releases.lock().unwrap();
+        let release = releases.first().expect("one witness release");
+        assert_eq!(
+            release
+                .backend
+                .as_ref()
+                .map(|backend| backend.locator.as_str()),
+            Some("/mnt/chv-shared/vol-nfs-fail.img"),
+            "the witness release must use the absolute locator, not the carrier's relative one"
         );
     }
 
@@ -10483,6 +10665,24 @@ mod tests {
         assert!(
             typed_refusal_meta("op-1", "7".to_string(), &transport).is_none(),
             "a transport failure must stay a gRPC status"
+        );
+
+        // #981: an unmapped stord code is mapped to a typed InvalidArgument
+        // (fail closed toward terminal). This must become an in-band Failed
+        // ack carrying the raw code, so the CP writes a terminal row instead
+        // of re-dispatching forever.
+        let unmapped = ChvError::InvalidArgument {
+            field: "stord prepare_clone".to_string(),
+            reason: "unmapped stord code NEW_CODE: backend said no".to_string(),
+        };
+        let meta = typed_refusal_meta("op-1", "7".to_string(), &unmapped)
+            .expect("an unmapped-code refusal is an in-band ack");
+        assert_eq!(meta.status, chv_common::ACK_STATUS_FAILED);
+        assert_eq!(meta.error_code, chv_errors::ErrorCode::INVALID_ARGUMENT);
+        assert!(
+            meta.human_summary.contains("NEW_CODE"),
+            "the in-band ack must carry the raw stord code: {}",
+            meta.human_summary
         );
     }
 

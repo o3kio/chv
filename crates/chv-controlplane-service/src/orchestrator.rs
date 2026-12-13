@@ -16986,6 +16986,59 @@ mod tests {
         assert_eq!(agent.snapshot_calls.lock().unwrap().len(), 1);
     }
 
+    /// #981: the agent classifies an unmapped stord in-band code as a typed
+    /// `InvalidArgument`, which it acks in-band `Failed/INVALID_ARGUMENT`.
+    /// The CP must take the terminal-ack path (one dispatch, terminal row,
+    /// no retry budget), never the core-managed poll/redispatch path that
+    /// leaves the operation `RetryPending` forever. The poll path is only
+    /// reachable from `handle_dispatch_error`, so a single successful
+    /// dispatch and a completed terminal row prove it was not entered.
+    #[tokio::test]
+    async fn unmapped_stord_code_ack_terminalises_as_invalid_argument() {
+        let pool = create_test_pool().await;
+        seed_snapshot_op(&pool, "node-981-map", "vol-981-map", "op-981-map").await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_ack(
+            "snapshot_volume",
+            chv_common::ACK_STATUS_FAILED,
+            "INVALID_ARGUMENT",
+            "invalid argument: stord prepare_snapshot — unmapped stord code NEW_CODE: backend said no",
+        );
+        spawn_mock_lifecycle_agent(&pattern, "node-981-map", agent.clone());
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("dispatch tick");
+
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, "op-981-map").await;
+        assert_eq!(
+            status, "Failed",
+            "an unmapped stord code must terminalise, never stay RetryPending"
+        );
+        assert_eq!(error_code.as_deref(), Some("INVALID_ARGUMENT"));
+        let message = error_message.as_deref().unwrap_or_default();
+        assert!(
+            message.contains("unmapped stord code") && message.contains("NEW_CODE"),
+            "the journaled reason must carry the raw unmapped code: {error_message:?}"
+        );
+        assert_eq!(retry_count, 0, "a terminal failure does not retry");
+        assert_eq!(next_retry_at, None);
+        assert!(completed_at.is_some());
+        assert_eq!(
+            agent.snapshot_calls.lock().unwrap().len(),
+            1,
+            "a terminal ack must not be dispatched or polled again"
+        );
+    }
+
     /// #938: `in_progress` is only meaningful for the three core-managed
     /// async execution types. An ack of `in_progress` for any other operation
     /// is a contract violation and must fail (never silently succeed).
