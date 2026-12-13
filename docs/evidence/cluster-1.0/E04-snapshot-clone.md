@@ -422,3 +422,110 @@ change what an operator can rely on for larger volumes / E11.
 | Guest I/O, export/backup (E11), 5-node lane, qualification | **not run** |
 
 Raw operator logs for §7 (lab operator host): `/tmp/opencode/e04-lane3/logs/`.
+
+## 8. Wave-2 re-check at `f14cf974` (2026-12-13)
+
+Status: **partial / lab only**. Packages were built from `f14cf974` (merge of
+#966; includes #949, #953, #955, #956, #957) and installed on all three nodes;
+`chv-controlplane`, `chv-agent`, `chv-stord`, and `chv-nwd` all reported
+`commit f14cf974`. The topology is the same nested lab as §7 (CP on node2;
+node1/node3 agents; node3 `core-managed`). No guest boot, guest I/O, export, or
+qualification claim is made.
+
+### 8.1 #949 idempotent detach on a dead guest
+
+Volume `cad9014d…` (`recheck949`, `nfs` class) was attached to the stopped
+`e04vm4` (`76fcd68c…`) and its guest was dead (VMM alive, `vm.info` not
+answering). Observed CP operations:
+
+| Time (UTC) | Operation | Result |
+|---|---|---|
+| 00:12:29 | `DetachVolume-7d03d41b…` | `Succeeded` |
+| 00:13:00 | `DetachVolume-39aa2a59…` | `Failed / INTERNAL` |
+| 00:13:28 | `AttachVolume-6b4628c9…` | `Failed / ATTACH_DISK_NOT_APPLIED` |
+| 00:14:59 | `DetachVolume-cd366b5d…` | `Succeeded` (after VMM kill/re-spawn) |
+| 00:15:53 | `DeleteVolume-3208d07f…` | `Succeeded` (after the legacy mode flip) |
+
+The first detach reported success while the VMM's `device_tree` still carried
+the in-flight ACPI-eject entry, and `config.disks` no longer listed the disk.
+The retry did **not** treat that shape as absent: it failed closed with
+`INTERNAL` (both layers are required; `config.disks` absent, `device_tree`
+present), and re-attach refused `ATTACH_DISK_NOT_APPLIED`. Killing the VMM and
+re-spawning the runtime cleared the tree; the next detach succeeded. This is the
+fail-closed half of #949 live, including the stop/start remediation; the
+successful fast path (both layers provably absent on the first call) was not
+observed.
+
+### 8.2 #953 seed larger than the recorded capacity
+
+- A 1 GiB request against the 3.5 GiB `noble-lab.raw` seed was refused before
+  any artifact with the exact `size_bytes` `InvalidArgument`:
+
+  ```
+  requested size_bytes 1073741824 is smaller than the materialized seed image
+  3758096384 bytes (/var/lib/chv/images/noble-lab.raw); refusing to materialize
+  more than the recorded capacity
+  ```
+
+- A 4 GiB request succeeded; the VM reached `Running`, and
+  `volumes.capacity_bytes` == the artifact length == `4294967296` bytes.
+- The seed copy took ~44 s (00:17:21 → 00:18:02), which is live coverage for the
+  #955 `OpenVolume` no-deadline path (the copy crossed 30 s, the RPC completed,
+  and the VM was created).
+- The same 1 GiB refusal exposed a control-plane reaction defect: the create was
+  re-driven as `CreateVm` + three `RecreateVm` operations (all `Succeeded`),
+  ended `Failed / INVALID_REQUEST`, and left the boot-volume row `Available`
+  after `vm delete`; `chvctl vm create` still printed "VM created successfully."
+  Filed as #969.
+
+### 8.3 #955 snapshot deadlines
+
+- A snapshot of the running `e04vm4` disk was refused `SNAPSHOT_IN_USE`, as
+  designed.
+- A stopped-VM snapshot of the 3.5 GiB boot disk (`bd198655…`, name
+  `recheck955`) was `Succeeded` in ~19.3 s with a 3.5 GiB artifact and no
+  `.part`, i.e. below the old 30 s bound.
+- The 8 GiB `nfs` volume snapshot (`c5397081…`) could not complete: the copy was
+  written under the local `runtime_dir` (`/var/lib/chv/storage/localdisk`), not
+  the NFS export, and hit `RESOURCE_EXHAUSTED` on node3's local root. The
+  `.part` was removed. Filed as #968; this also prevents a >30 s snapshot from
+  being observed on this host's free space.
+
+### 8.4 #956 cancellation cleanup
+
+With the stopped `e04vm4` boot disk as the source, `volume snapshot bd198655…
+--name recheck956d` was started and `chv-stord` was restarted (SIGTERM) once
+the `.part` had reached 2,016,411,648 bytes:
+
+```
+.bd19865523ac6159c02cb8080c826938-recheck956d.img.64670.part  (2.0 GiB)
+```
+
+Within 2 s of the restart the `.part` was gone, no final-named artifact existed,
+and the CP operation was `Failed / RUNTIME_UNAVAILABLE` (not `RetryPending` or
+`InspectRequired`). This is the #956 guard live for a dropped request future on
+graceful stord shutdown. A SIGKILL of the *agent* is a different path: it left
+the Core operation `Running` after restart (the operation stayed
+`RetryPending` at the CP and blocked the volume's later work), which is the
+#947 class; no artifact or `.part` was left in that case either.
+
+### 8.5 What §8 does and does not prove
+
+| Statement | Status |
+|---|---|
+| Detach replay is fail-closed when `config.disks` and `device_tree` disagree | **lab-observed (#949)** |
+| The detach fast path with both layers absent on the first call | **not observed** |
+| A seed larger than the requested capacity is refused before any artifact | **lab-observed (#953)** |
+| A seeded volume's artifact length equals the requested capacity | **lab-observed (#953)** |
+| A >30 s byte copy (seed) completes after the #955 deadline split | **lab-observed (44 s `OpenVolume`)** |
+| A >30 s snapshot copy completes | **not run — local-dest space blocker (#968)** |
+| Cancelling a copy by dropping the request future removes the `.part` and publishes no artifact | **lab-observed (#956) for stord SIGTERM; unit test covers the generic drop** |
+| Agent SIGKILL mid-copy resolves the Core operation automatically | **no — #947** |
+| Detached standalone volume snapshot | **no — #967** |
+| `vm delete` after an attach/detach | **no — #970 (STALE_GENERATION replay)** |
+| Running-VM snapshot, guest I/O, E11 export/backup, 5-node lane, qualification | **not run** |
+
+New findings filed from this re-check: #967 (detached standalone volume snapshot
+needs a session), #968 (NFS snapshot destination lands on the local runtime
+dir), #969 (deterministic create failure is re-driven), #970 (delete generation
+and idempotency replay after attach/detach).
