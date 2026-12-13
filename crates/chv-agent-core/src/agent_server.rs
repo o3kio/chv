@@ -2331,16 +2331,17 @@ fn stord_session_already_gone(error: &ChvError) -> bool {
 /// #978: map a typed stord copy refusal to the legacy ack's non-ok
 /// `ResultMeta`.
 ///
-/// The legacy `prepare_*` wrappers now surface an in-band refusal as a typed
-/// [`ChvError`]. The legacy snapshot/clone handlers must report that refusal
-/// instead of hardcoding `ok`, or the control plane ends the operation
-/// `Succeeded` while the copy never happened. The non-ok status is the
-/// agent-ack contract's [`chv_common::ACK_STATUS_FAILED`]; `"error"` is the
-/// generic `ChvError` status and is not part of that vocabulary.
-/// `BackendUnavailable` and `Internal` return `None` and keep today's gRPC
-/// status: they are transport/RPC failures (or an unknown in-band code),
-/// where retrying on the dispatch curve is right and there is no trustworthy
-/// typed refusal to report.
+/// The legacy `prepare_*`/`restore_snapshot`/`delete_snapshot` wrappers now
+/// surface an in-band refusal as a typed [`ChvError`]. The legacy
+/// snapshot/clone/restore/delete handlers must report that refusal instead of
+/// hardcoding `ok`, or the control plane ends the operation `Succeeded` while
+/// the copy never happened. The non-ok status is the agent-ack contract's
+/// [`chv_common::ACK_STATUS_FAILED`]; `"error"` is the generic `ChvError`
+/// status and is not part of that vocabulary. `BackendUnavailable` and
+/// `Internal` return `None` and keep today's gRPC status: they are
+/// transport/RPC failures (or an unknown in-band code), where retrying on the
+/// dispatch curve is right and there is no trustworthy typed refusal to
+/// report.
 fn typed_refusal_meta(
     operation_id: &str,
     observed_generation: String,
@@ -4824,14 +4825,24 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .await
             .map_err(|e| Status::unavailable(format!("stord unavailable: {}", e)))?;
 
-        stord
+        if let Err(e) = stord
             .restore_snapshot(
                 &inner.volume_id,
                 &inner.snapshot_name,
                 Some(&meta.operation_id),
             )
             .await
-            .map_err(|e| Status::internal(format!("restore_snapshot failed: {}", e)))?;
+        {
+            let observed_generation = self.cache.lock().await.observed_generation.clone();
+            return match typed_refusal_meta(&meta.operation_id, observed_generation, &e) {
+                Some(result) => Ok(Response::new(proto::AckResponse {
+                    result: Some(result),
+                })),
+                // Transport/internal failures stay gRPC statuses; the CP
+                // retries them instead of recording a terminal refusal.
+                None => Err(Status::internal(format!("restore_snapshot failed: {}", e))),
+            };
+        }
 
         let observed_generation = {
             let mut cache = self.cache.lock().await;
@@ -4880,14 +4891,24 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             .await
             .map_err(|e| Status::unavailable(format!("stord unavailable: {}", e)))?;
 
-        stord
+        if let Err(e) = stord
             .delete_snapshot(
                 &inner.volume_id,
                 &inner.snapshot_name,
                 Some(&meta.operation_id),
             )
             .await
-            .map_err(|e| Status::internal(format!("delete_snapshot failed: {}", e)))?;
+        {
+            let observed_generation = self.cache.lock().await.observed_generation.clone();
+            return match typed_refusal_meta(&meta.operation_id, observed_generation, &e) {
+                Some(result) => Ok(Response::new(proto::AckResponse {
+                    result: Some(result),
+                })),
+                // Transport/internal failures stay gRPC statuses; the CP
+                // retries them instead of recording a terminal refusal.
+                None => Err(Status::internal(format!("delete_snapshot failed: {}", e))),
+            };
+        }
 
         let observed_generation = {
             let mut cache = self.cache.lock().await;
@@ -7897,6 +7918,11 @@ mod tests {
         prepare_snapshot_refusal: Arc<std::sync::Mutex<Option<(String, String)>>>,
         /// #978: same shape for `prepare_clone`.
         prepare_clone_refusal: Arc<std::sync::Mutex<Option<(String, String)>>>,
+        /// #980: same shape for `restore_snapshot`, so a test can pin that a
+        /// refused rollback is not acked `ok`.
+        restore_snapshot_refusal: Arc<std::sync::Mutex<Option<(String, String)>>>,
+        /// #980: same shape for `delete_snapshot`.
+        delete_snapshot_refusal: Arc<std::sync::Mutex<Option<(String, String)>>>,
     }
 
     #[derive(Default)]
@@ -8224,14 +8250,40 @@ mod tests {
             &self,
             _req: Request<chv_stord_api::chv_stord_api::RestoreSnapshotRequest>,
         ) -> Result<Response<chv_stord_api::chv_stord_api::Result>, Status> {
-            Err(Status::unimplemented(""))
+            if let Some((error_code, human_summary)) =
+                self.opens.restore_snapshot_refusal.lock().unwrap().take()
+            {
+                return Ok(Response::new(chv_stord_api::chv_stord_api::Result {
+                    status: "error".to_string(),
+                    error_code,
+                    human_summary,
+                }));
+            }
+            Ok(Response::new(chv_stord_api::chv_stord_api::Result {
+                status: "ok".to_string(),
+                error_code: "".to_string(),
+                human_summary: "".to_string(),
+            }))
         }
 
         async fn delete_snapshot(
             &self,
             _req: Request<chv_stord_api::chv_stord_api::DeleteSnapshotRequest>,
         ) -> Result<Response<chv_stord_api::chv_stord_api::Result>, Status> {
-            Err(Status::unimplemented(""))
+            if let Some((error_code, human_summary)) =
+                self.opens.delete_snapshot_refusal.lock().unwrap().take()
+            {
+                return Ok(Response::new(chv_stord_api::chv_stord_api::Result {
+                    status: "error".to_string(),
+                    error_code,
+                    human_summary,
+                }));
+            }
+            Ok(Response::new(chv_stord_api::chv_stord_api::Result {
+                status: "ok".to_string(),
+                error_code: "".to_string(),
+                human_summary: "".to_string(),
+            }))
         }
 
         async fn set_device_policy(
@@ -9293,6 +9345,82 @@ mod tests {
             clone.human_summary.contains("clone"),
             "the summary must name the failure: {}",
             clone.human_summary
+        );
+    }
+
+    /// #980: the legacy restore/delete handlers must not ack `ok` when stord
+    /// refused in-band (same defect class #978 fixed for snapshot/clone). The
+    /// mock answers RPC-OK with a typed refusal, so this pins the handler's
+    /// refusal→`ResultMeta` mapping end to end.
+    #[tokio::test]
+    async fn legacy_restore_and_delete_acks_report_stord_refusal() {
+        let (server, opens, _dir) = create_volume_test_server().await;
+
+        *opens.restore_snapshot_refusal.lock().unwrap() = Some((
+            chv_errors::ErrorCode::RESOURCE_EXHAUSTED.to_string(),
+            "snapshot rollback ran out of space".to_string(),
+        ));
+        let restore = proto::lifecycle_service_server::LifecycleService::restore_volume(
+            &server,
+            Request::new(proto::RestoreVolumeRequest {
+                meta: Some(test_meta("1")),
+                node_id: "node-1".to_string(),
+                volume_id: "vol-restore-refused".to_string(),
+                snapshot_name: "snap-restore-refused".to_string(),
+            }),
+        )
+        .await
+        .expect("an in-band refusal is an ack, not a gRPC transport error")
+        .into_inner()
+        .result
+        .expect("ack must carry result meta");
+        assert_eq!(
+            restore.status,
+            chv_common::ACK_STATUS_FAILED,
+            "a refused restore must never be acked ok"
+        );
+        assert_eq!(
+            restore.error_code,
+            chv_errors::ErrorCode::RESOURCE_EXHAUSTED
+        );
+        assert!(
+            restore.human_summary.contains("restore_snapshot"),
+            "the summary must name the failure: {}",
+            restore.human_summary
+        );
+
+        let delete_refusal = chv_errors::ChvError::NotFound {
+            resource: "session".to_string(),
+            id: "vol-delete-refused".to_string(),
+        };
+        *opens.delete_snapshot_refusal.lock().unwrap() = Some((
+            chv_errors::ErrorCode::NOT_FOUND.to_string(),
+            delete_refusal.to_string(),
+        ));
+        let delete = proto::lifecycle_service_server::LifecycleService::delete_volume_snapshot(
+            &server,
+            Request::new(proto::DeleteVolumeSnapshotRequest {
+                meta: Some(test_meta("1")),
+                node_id: "node-1".to_string(),
+                volume_id: "vol-delete-refused".to_string(),
+                snapshot_name: "snap-delete-refused".to_string(),
+            }),
+        )
+        .await
+        .expect("an in-band refusal is an ack, not a gRPC transport error")
+        .into_inner()
+        .result
+        .expect("ack must carry result meta");
+        assert_eq!(
+            delete.status,
+            chv_common::ACK_STATUS_FAILED,
+            "a refused delete must never be acked ok"
+        );
+        assert_eq!(delete.error_code, chv_errors::ErrorCode::NOT_FOUND);
+        assert_eq!(
+            delete.human_summary,
+            delete_refusal.to_string(),
+            "the ack must carry exactly the missing-session identity, not the volume"
         );
     }
 
