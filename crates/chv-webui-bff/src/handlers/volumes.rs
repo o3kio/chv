@@ -592,6 +592,11 @@ pub async fn create_volume(
     // `attached_vm_id` NULL, no device name. The orchestrator's
     // `CreateVolume` arm claims this row's volume by resource_id and
     // dispatches the provisioning open at generation 1.
+    //
+    // #972: initial resource creation writes generation 1. The volume_id is
+    // new, so there is no prior intent to order against; generations are
+    // scoped per resource and later mutations reserve from the durable
+    // sequence.
     sqlx::query(
         r#"
         INSERT INTO volume_desired_state (volume_id, desired_generation, desired_status, requested_by, attached_vm_id, device_name, read_only, requested_at, updated_at)
@@ -909,8 +914,9 @@ pub async fn clone_volume(
 /// Journaling is BFF-direct, mirroring `POST /v1/vms/delete` (DP1): one
 /// `BEGIN IMMEDIATE` transaction writing the TOMBSTONE — `UPDATE
 /// volume_desired_state SET desired_status = 'Deleting',
-/// desired_generation + 1` (the `vms.rs` delete statement,
-/// volume-shaped) — plus an `Accepted` `DeleteVolume` operation
+/// desired_generation = <reserved>` (the `vms.rs` delete statement,
+/// volume-shaped; the generation comes from the #972 durable sequence,
+/// not a row-local `+ 1`) — plus an `Accepted` `DeleteVolume` operation
 /// (idempotency key `delete-volume-{volume_id}`) that the PR 1
 /// orchestrator arm claims and dispatches as the agent's
 /// close→destroy→evict. **The `volumes` row is NOT deleted** — two
@@ -1402,26 +1408,26 @@ pub async fn delete_volume(
     // DP1: the tombstone — the `vms.rs` delete statement, volume-
     // shaped. The `volumes` row is deliberately untouched (claim-time
     // class resolution and clone replay depend on living rows).
+    //
+    // #972: reserve the acceptance generation from the durable sequence
+    // inside this `BEGIN IMMEDIATE` transaction. A row-local `+ 1` could
+    // read the pre-attach value and land at or below a generation the
+    // control plane already reserved for an attach, inverting acceptance
+    // order at the agent's #801 fence.
+    let new_generation = crate::handlers::operations::reserve_generation(&mut tx).await?;
     sqlx::query(
         r#"
         UPDATE volume_desired_state
-        SET desired_status = 'Deleting', desired_generation = desired_generation + 1, updated_by = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
+        SET desired_status = 'Deleting', desired_generation = ?, updated_by = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
         WHERE volume_id = ?
         "#,
     )
+    .bind(new_generation)
     .bind(&requested_by)
     .bind(&volume_id)
     .execute(&mut *tx)
     .await
     .map_err(|e| BffError::Internal(format!("failed to update volume_desired_state: {}", e)))?;
-
-    let new_generation: i64 = sqlx::query_scalar(
-        "SELECT desired_generation FROM volume_desired_state WHERE volume_id = ?",
-    )
-    .bind(&volume_id)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(|e| BffError::Internal(format!("failed to read generation: {}", e)))?;
 
     let operation_id = correlation_id.unwrap_or_else(chv_common::gen_resource_id);
     // The Accepted operation the PR 1 arm dispatches. resource_kind

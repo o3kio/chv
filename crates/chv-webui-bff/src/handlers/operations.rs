@@ -30,42 +30,20 @@
 
 use crate::BffError;
 
-/// Highest generation already durably recorded, across every table a
-/// generation can order (#664, #970).
+/// Reserve the next durable generation for a handler-side mint (#972).
 ///
-/// The control plane mints wall-clock milliseconds, but a caller that
-/// bumps a resource's own generation by one (the pre-#970 delete path)
-/// can mint a value below an operation already accepted for a related
-/// subject. `AttachVolume`/`DetachVolume` journal their generation
-/// against the VM on the agent while writing only `volume_desired_state`
-/// in the control plane, so a delete that only reads
-/// `vm_desired_state.desired_generation` can be refused
-/// `STALE_GENERATION` forever. Any handler-side mint must start from
-/// this floor, which includes `operations`.
-///
-/// This is the single source for the query; the control-plane mutation
-/// adapter uses the same constant for its `build_meta` floor.
-pub const GENERATION_FLOOR_SQL: &str = r#"
-    SELECT MAX(generation) FROM (
-        SELECT MAX(desired_generation) AS generation FROM vm_desired_state
-        UNION ALL
-        SELECT MAX(desired_generation) FROM volume_desired_state
-        UNION ALL
-        SELECT MAX(desired_generation) FROM network_desired_state
-        UNION ALL
-        SELECT MAX(desired_generation) FROM node_desired_state
-        UNION ALL
-        SELECT MAX(desired_generation) FROM operations
-    ) WHERE generation IS NOT NULL
-"#;
-
-/// Read [`GENERATION_FLOOR_SQL`] through a handler transaction.
-pub async fn generation_floor(conn: &mut sqlx::SqliteConnection) -> Result<i64, BffError> {
-    let floor: Option<i64> = sqlx::query_scalar(GENERATION_FLOOR_SQL)
-        .fetch_one(conn)
+/// The caller must already hold the write transaction (`BEGIN IMMEDIATE`)
+/// that consumes the number. The reservation, the desired-state UPDATE and
+/// the operation INSERT commit together, so no concurrent mint — the BFF
+/// handler or the control-plane `build_meta`/operation-insert path — can
+/// commit between the reservation and the write that uses it. A rolled-back
+/// handler burns nothing: the reservation is part of the same transaction.
+pub async fn reserve_generation(conn: &mut sqlx::SqliteConnection) -> Result<i64, BffError> {
+    let generation = chv_controlplane_store::allocate_generation(conn)
         .await
-        .map_err(|e| BffError::Internal(format!("failed to read generation floor: {e}")))?;
-    Ok(floor.unwrap_or(0).max(0))
+        .map_err(|e| BffError::Internal(format!("failed to reserve generation: {e}")))?;
+    i64::try_from(generation.get())
+        .map_err(|e| BffError::Internal(format!("reserved generation out of range: {e}")))
 }
 
 /// Terminal statuses that mean the recorded operation will never make

@@ -94,6 +94,14 @@ Cons:
 - user, console, agent, and credential-encryption keys are distinct and may
   not be reused for another purpose
 - desired-state generations are monotonic decimal strings
+- the control plane reserves generations from a durable sequence inside the
+  operation-INSERT transaction for every accepted mutation of an existing
+  resource (control-plane accept, BFF VM/volume/network mutation handlers, and
+  the VM-delete detach completion); concurrent mutation acceptances therefore
+  never share a number. Initial resource creation is outside the sequence: the
+  create handlers write generation `1` for a newly generated resource id,
+  which is safe because generations are scoped per resource and later
+  mutations reserve above the durable floor
 - stale desired-state generations must be rejected cleanly
 - non-numeric generation values must be rejected as invalid contract input
 - retries should be safe and idempotent where possible

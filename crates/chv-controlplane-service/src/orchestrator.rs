@@ -205,9 +205,9 @@ fn agent_ack_terminal(
 /// power operation at all).
 ///
 /// Ordering uses `operations.desired_generation`, the acceptance-time
-/// generation the BFF stamps monotonically per mutation (`fresh_generation`
-/// is seeded from the durable floor, so a newer acceptance always has a
-/// strictly greater generation). A newer row in `Accepted`, `Running`,
+/// generation reserved from the durable `generation_sequence` inside the
+/// operation-insert transaction (#972), so a newer acceptance always has a
+/// strictly greater generation. A newer row in `Accepted`, `Running`,
 /// `RetryPending`, or `Succeeded` already wrote `vm_desired_state` when it
 /// was accepted, so it defines the current desired state and must win. A
 /// newer `Failed` row supersedes only when its intent write landed (the
@@ -6399,7 +6399,10 @@ mod tests {
             attached, None,
             "the deleted VM's volume attachment must be cleared"
         );
-        assert_eq!(generation, 6, "the detach bumps desired_generation once");
+        assert!(
+            generation > 5,
+            "the detach must reserve above the volume's previous generation: {generation}"
+        );
 
         let retained: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM volumes WHERE volume_id = 'vol-792'")

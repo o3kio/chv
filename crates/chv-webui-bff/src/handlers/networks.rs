@@ -402,6 +402,10 @@ pub async fn create_network(
     .await
     .map_err(|e| BffError::Internal(format!("failed to insert network: {}", e)))?;
 
+    // #972: initial resource creation writes generation 1. The network_id is
+    // new, so there is no prior intent to order against; generations are
+    // scoped per resource and later mutations reserve from the durable
+    // sequence.
     sqlx::query(
         r#"
         INSERT INTO network_desired_state (
@@ -614,21 +618,28 @@ pub async fn delete_network(
     // bump dominates every fragment the agent can still deliver for
     // this network (fragments echo the generation of the intent they
     // applied, which is at most the pre-delete generation).
+    // #972: reserve the tombstone's acceptance generation from the durable
+    // sequence inside this `BEGIN IMMEDIATE` transaction. The shared
+    // allocator already dominates every fragment generation and every
+    // concurrent attach/update acceptance; a row-local `+ 1` could otherwise
+    // land below a generation another acceptance just reserved.
+    let new_generation = crate::handlers::operations::reserve_generation(&mut tx).await?;
     sqlx::query(
         r#"
         INSERT INTO network_desired_state (
             network_id, desired_generation, desired_status, updated_by,
             requested_at, updated_at
         )
-        VALUES (?, 1, 'Deleting', ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+        VALUES (?, ?, 'Deleting', ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now'))
         ON CONFLICT (network_id) DO UPDATE SET
             desired_status = 'Deleting',
-            desired_generation = network_desired_state.desired_generation + 1,
+            desired_generation = EXCLUDED.desired_generation,
             updated_by = EXCLUDED.updated_by,
             updated_at = EXCLUDED.updated_at
         "#,
     )
     .bind(&network_id)
+    .bind(new_generation)
     .bind(&claims.sub)
     .execute(&mut *tx)
     .await
@@ -947,10 +958,13 @@ pub async fn update_network(
     }
 
     if has_network_update {
-        // RETURNING the bumped generation: the #355 policy operation's
-        // idempotency key is per-generation (DP1), and the DP7 fence
-        // rides it when PR 3 lands.
-        let new_generation: i64 = sqlx::query_scalar(
+        // #972: reserve the update's acceptance generation from the durable
+        // sequence inside this `BEGIN IMMEDIATE` transaction. The #355 policy
+        // operation's per-generation idempotency key and the desired-state
+        // row must carry the same number, and a row-local `+ 1` could land
+        // below a generation another acceptance already reserved.
+        let new_generation = crate::handlers::operations::reserve_generation(&mut tx).await?;
+        let updated = sqlx::query(
             r#"
             UPDATE network_desired_state
             SET
@@ -964,10 +978,9 @@ pub async fn update_network(
                 dhcp_scope_json = COALESCE(?, dhcp_scope_json),
                 dns_enabled = COALESCE(?, dns_enabled),
                 dns_scope_json = COALESCE(?, dns_scope_json),
-                desired_generation = desired_generation + 1,
+                desired_generation = ?,
                 updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
             WHERE network_id = ?
-            RETURNING desired_generation
             "#,
         )
         .bind(cidr)
@@ -980,24 +993,25 @@ pub async fn update_network(
         .bind(&dhcp_scope_json)
         .bind(dns_enabled)
         .bind(&dns_scope_json)
+        .bind(new_generation)
         .bind(&network_id)
-        .fetch_optional(&mut *tx)
+        .execute(&mut *tx)
         .await
         .map_err(|e| {
             BffError::Internal(format!("failed to update network desired state: {}", e))
-        })?
-        .ok_or_else(|| {
+        })?;
+        if updated.rows_affected() == 0 {
             // The existence check above passed (the networks row exists
             // and is not tombstoned), but its desired-state row does not
             // — legacy residue a pre-migration install could carry.
             // The pre-#355 route silently no-opped this UPDATE (execute
             // on 0 rows); fail loud and clear instead of minting a
             // generation-less policy operation downstream.
-            BffError::Internal(format!(
+            return Err(BffError::Internal(format!(
                 "network {} has no desired-state row to update (legacy residue; re-create the network)",
                 network_id
-            ))
-        })?;
+            )));
+        }
 
         // E03 M7: a DHCP/DNS scope is owned by CHV's dnsmasq child only in
         // `dhcp_mode = chv`. Switching to external/none must CLEAR a stored
@@ -1059,11 +1073,11 @@ pub async fn update_network(
                 // idempotency-key collision must never surface as an
                 // opaque 500 — fail closed with a 409 naming the
                 // recorded operation (and the tx rolls back, so the
-                // generation bump is not re-executed). Unreachable
+                // generation reservation is not consumed). Unreachable
                 // defense-in-depth here: BEGIN IMMEDIATE serializes
-                // writers and the key's generation is read inside the
-                // serialized UPDATE...RETURNING, so a collision cannot
-                // be constructed by two concurrent updates.
+                // writers and the key's generation is reserved inside the
+                // serialized transaction, so a collision cannot be
+                // constructed by two concurrent updates.
                 return Err(crate::handlers::operations::map_operation_insert_error(
                     &mut tx,
                     &idempotency_key,

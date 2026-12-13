@@ -650,7 +650,9 @@ mod tests {
         seed_placement(&pool, "vm-a", "node-a", "net-dead").await;
         seed_placement(&pool, "vm-b", "node-b", "net-dead").await;
 
-        // The tombstone the BFF delete route writes.
+        // The tombstone the BFF delete route writes. Production reserves the
+        // generation from the #972 durable sequence; this isolated test only
+        // needs a value above the seeded one, so it stands in with `+ 1`.
         sqlx::query(
             "UPDATE network_desired_state SET desired_status = 'Deleting', \
              desired_generation = desired_generation + 1 WHERE network_id = 'net-dead'",

@@ -511,9 +511,9 @@ async fn network_delete_succeeds_after_vm_delete() {
     .fetch_one(&state.pool)
     .await
     .expect("fetch nds tombstone");
-    assert_eq!(
-        generation, 2,
-        "the tombstone must bump the create's generation 1"
+    assert!(
+        generation > 1,
+        "the tombstone must reserve above the create's generation 1, got {generation}"
     );
     assert_eq!(
         status_col.as_deref(),
@@ -767,9 +767,9 @@ async fn network_delete_tombstone_lands_and_reads_exclude_it() {
         .fetch_one(&state.pool)
         .await
         .expect("fetch nds tombstone");
-    assert_eq!(
-        generation, 2,
-        "the tombstone must bump the create's generation 1"
+    assert!(
+        generation > 1,
+        "the tombstone must reserve above the create's generation 1, got {generation}"
     );
     assert_eq!(status_col.as_deref(), Some("Deleting"));
     assert_eq!(
@@ -834,7 +834,7 @@ async fn network_delete_tombstone_lands_and_reads_exclude_it() {
         StatusCode::NOT_FOUND,
         "a repeat delete must keep the NotFound contract, body: {body}"
     );
-    let (generation, status_col): (i64, Option<String>) = sqlx::query_as(
+    let (repeat_generation, status_col): (i64, Option<String>) = sqlx::query_as(
         "SELECT desired_generation, desired_status FROM network_desired_state WHERE network_id = ?",
     )
     .bind(&net_id)
@@ -842,8 +842,8 @@ async fn network_delete_tombstone_lands_and_reads_exclude_it() {
     .await
     .expect("fetch nds tombstone");
     assert_eq!(
-        (generation, status_col.as_deref()),
-        (2, Some("Deleting")),
+        (repeat_generation, status_col.as_deref()),
+        (generation, Some("Deleting")),
         "the refused repeat delete must not re-stamp the tombstone"
     );
 }
@@ -974,7 +974,11 @@ async fn late_fragment_upsert_cannot_resurrect_a_deleted_network() {
     .fetch_one(&state.pool)
     .await
     .expect("fetch nds tombstone");
-    assert_eq!((generation, status_col.as_deref()), (2, Some("Deleting")));
+    assert_eq!(status_col.as_deref(), Some("Deleting"));
+    assert!(
+        generation > 1,
+        "the tombstone generation must dominate the create's 1, got {generation}"
+    );
     let name: String = sqlx::query_scalar("SELECT display_name FROM networks WHERE network_id = ?")
         .bind(&net_id)
         .fetch_one(&state.pool)
@@ -988,6 +992,132 @@ async fn late_fragment_upsert_cannot_resurrect_a_deleted_network() {
             .await
             .expect("count exposures");
     assert_eq!(exposures, 0, "no exposure row may land for a tombstone");
+}
+
+/// #972: the same reservation/persist split the volume attach path has. The
+/// control plane's start-network accept reserves a generation inside its
+/// operation INSERT transaction, then persists `desired_status` later. A
+/// delete accepted in that gap reserves a strictly higher number and wins;
+/// the deferred status patch is refused rather than resurrecting or rewinding
+/// the tombstone (#801 arrival order: the later acceptance takes the higher
+/// generation).
+#[tokio::test]
+async fn a_network_delete_accepted_between_start_reservation_and_persist_wins() {
+    use chv_controlplane_store::{
+        AutoOperationCreateInput, AutoOperationKey, NetworkStatusPatchInput, StoreError,
+    };
+    use chv_controlplane_types::domain::{
+        Generation, OperationId, OperationStatus, ResourceId, ResourceKind,
+    };
+
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state).await;
+    let net_id = create_network(&state, &token, "tenant-split", "10.99.6.0/24").await;
+
+    // (1) The CP accept path reserves the start generation in its operation
+    // INSERT transaction. `Pending` does not trip a delete guard.
+    let key_net = net_id.clone();
+    let (_receipt, start_generation) = state
+        .operation_repo
+        .create_or_get_auto_generation(
+            &AutoOperationCreateInput {
+                operation_id: OperationId::new("op-split-start").unwrap(),
+                resource_kind: ResourceKind::Network,
+                resource_id: Some(ResourceId::new(&net_id).unwrap()),
+                operation_type: "StartNetwork".into(),
+                status: OperationStatus::Pending,
+                requested_by: Some("u-operator".into()),
+                updated_by: None,
+                observed_generation: None,
+                correlation_id: None,
+                requested_unix_ms: 1000,
+            },
+            AutoOperationKey::PerGeneration(Box::new(move |generation: Generation| {
+                format!("start-network-{key_net}-{generation}")
+            })),
+        )
+        .await
+        .expect("start reservation");
+
+    // (2) A delete accepted in the reservation/persist gap.
+    let (status, body) = delete_network(&state, &token, &net_id).await;
+    assert_eq!(status, StatusCode::OK, "delete body: {body}");
+
+    let (tombstone_generation, tombstone_status): (i64, Option<String>) = sqlx::query_as(
+        "SELECT desired_generation, desired_status FROM network_desired_state WHERE network_id = ?",
+    )
+    .bind(&net_id)
+    .fetch_one(&state.pool)
+    .await
+    .expect("fetch nds tombstone");
+    assert_eq!(tombstone_status.as_deref(), Some("Deleting"));
+    let start_generation = i64::try_from(start_generation.get()).unwrap();
+    assert!(
+        tombstone_generation > start_generation,
+        "the later delete must reserve above the already-reserved start generation \
+         ({tombstone_generation} <= {start_generation})"
+    );
+
+    // (3) The start's deferred status patch arrives with its lower
+    // generation. The later acceptance wins; the tombstone stays put.
+    let refused = state
+        .desired_state_repo
+        .set_network_status(&NetworkStatusPatchInput {
+            network_id: ResourceId::new(&net_id).unwrap(),
+            desired_generation: Generation::new(u64::try_from(start_generation).unwrap()),
+            desired_status: Some("Active".into()),
+            requested_by: Some("u-operator".into()),
+            updated_by: None,
+            requested_unix_ms: 2000,
+        })
+        .await;
+    assert!(
+        matches!(refused, Err(StoreError::Conflict { .. })),
+        "the earlier intent's persist must be refused, not resurrect the network: {refused:?}"
+    );
+
+    let (after_generation, after_status): (i64, Option<String>) = sqlx::query_as(
+        "SELECT desired_generation, desired_status FROM network_desired_state WHERE network_id = ?",
+    )
+    .bind(&net_id)
+    .fetch_one(&state.pool)
+    .await
+    .expect("re-fetch nds tombstone");
+    assert_eq!(
+        after_generation, tombstone_generation,
+        "the refused persist must not rewind the later acceptance"
+    );
+    assert_eq!(after_status.as_deref(), Some("Deleting"));
+
+    // (4) A CP acceptance after the delete reserves strictly above the
+    // tombstone: the sequence is the single ordering authority in both
+    // directions, so nothing is fenced stale.
+    let (_receipt, later) = state
+        .operation_repo
+        .create_or_get_auto_generation(
+            &AutoOperationCreateInput {
+                operation_id: OperationId::new("op-split-later").unwrap(),
+                resource_kind: ResourceKind::Network,
+                resource_id: Some(ResourceId::new(&net_id).unwrap()),
+                operation_type: "StopNetwork".into(),
+                status: OperationStatus::Pending,
+                requested_by: Some("u-operator".into()),
+                updated_by: None,
+                observed_generation: None,
+                correlation_id: None,
+                requested_unix_ms: 3000,
+            },
+            AutoOperationKey::PerGeneration(Box::new(|generation: Generation| {
+                format!("stop-network-{generation}")
+            })),
+        )
+        .await
+        .expect("later CP reservation");
+    assert!(
+        i64::try_from(later.get()).unwrap() > after_generation,
+        "a later control-plane acceptance must reserve above the earlier delete"
+    );
 }
 
 // ---------------------------------------------------------------------------

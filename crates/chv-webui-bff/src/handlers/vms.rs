@@ -989,6 +989,9 @@ pub async fn create_vm(
     .await
     .map_err(placement_error)?;
 
+    // #972: initial resource creation writes generation 1. The vm_id is new,
+    // so there is no prior intent to order against; generations are scoped
+    // per resource and later mutations reserve from the durable sequence.
     // Insert VM desired state
     sqlx::query(
         r#"
@@ -1527,14 +1530,14 @@ pub async fn delete_vm(
         .await
         .map_err(|e| BffError::Internal(format!("failed to delete vm_nic_desired_state: {}", e)))?;
 
-    // #970: mint above every generation already recorded, including the
-    // per-volume attach/detach operations the agent journals against this
-    // VM. `desired_generation + 1` could stay below that high-water and
-    // be refused `STALE_GENERATION` forever. The floor query and the
-    // UPDATE share this `BEGIN IMMEDIATE` transaction, so no newer
-    // operation can be recorded between the read and the write.
-    let floor = crate::handlers::operations::generation_floor(&mut tx).await?;
-    let new_generation = chv_common::now_unix_ms().max(floor.saturating_add(1));
+    // #970/#972: reserve above every generation already recorded, including
+    // the per-volume attach/detach operations the agent journals against this
+    // VM. `desired_generation + 1` could stay below that high-water and be
+    // refused `STALE_GENERATION` forever. The reservation and the UPDATE/INSERT
+    // below share this `BEGIN IMMEDIATE` transaction, so no concurrent mint
+    // (another handler or the control-plane accept path) can interleave
+    // between them and land a newer acceptance below this one.
+    let new_generation = crate::handlers::operations::reserve_generation(&mut tx).await?;
 
     let updated = sqlx::query(
         r#"
@@ -1787,27 +1790,27 @@ pub async fn resize_vm(
     )
     .await?;
 
+    // #972: a VM-side resize is a lifecycle mint like delete, so it must
+    // reserve from the same durable sequence. A row-local `+ 1` could stay
+    // below a generation the agent already journaled for this VM (for
+    // example an attach/detach) and be refused `STALE_GENERATION`.
+    let new_generation = crate::handlers::operations::reserve_generation(&mut tx).await?;
+
     sqlx::query(
         r#"
         UPDATE vm_desired_state
-        SET cpu_count = ?, memory_bytes = ?, desired_generation = desired_generation + 1, updated_by = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
+        SET cpu_count = ?, memory_bytes = ?, desired_generation = ?, updated_by = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
         WHERE vm_id = ?
         "#,
     )
     .bind(cpu_count)
     .bind(memory_bytes)
+    .bind(new_generation)
     .bind(&requested_by)
     .bind(&vm_id)
     .execute(&mut *tx)
     .await
     .map_err(|e| BffError::Internal(format!("failed to update vm_desired_state: {}", e)))?;
-
-    let new_generation: i64 =
-        sqlx::query_scalar("SELECT desired_generation FROM vm_desired_state WHERE vm_id = ?")
-            .bind(&vm_id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| BffError::Internal(format!("failed to read generation: {}", e)))?;
 
     let insert_operation = sqlx::query(
         r#"
@@ -2825,6 +2828,9 @@ mod quota_race_tests {
         sqlx::query(
             r#"UPDATE vm_desired_state
                SET cpu_count = ?, memory_bytes = ?,
+                   -- Test scaffolding only: this helper simulates a raw
+                   -- resize bump to exercise quota serialization. Production
+                   -- resize reserves from the #972 sequence.
                    desired_generation = desired_generation + 1,
                    updated_by = ?,
                    updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')

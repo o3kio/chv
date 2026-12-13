@@ -8653,3 +8653,300 @@ async fn additive_network_fragments_preserve_class_and_normalize_identity() {
     assert_eq!(row.2, Some(100));
     assert_eq!(row.3.as_deref(), Some("rack-a/leaf1"));
 }
+
+// ---------------------------------------------------------------------------
+// #972: durable generation reservation
+// ---------------------------------------------------------------------------
+
+use chv_controlplane_types::domain::{OperationStatus, ResourceKind};
+
+fn auto_operation_input(operation_id: &str, vm_id: &str) -> AutoOperationCreateInput {
+    AutoOperationCreateInput {
+        operation_id: OperationId::new(operation_id).unwrap(),
+        resource_kind: ResourceKind::Vm,
+        resource_id: Some(ResourceId::new(vm_id).unwrap()),
+        operation_type: "StartVm".into(),
+        status: OperationStatus::Pending,
+        requested_by: Some("test-operator".into()),
+        updated_by: None,
+        observed_generation: None,
+        correlation_id: None,
+        requested_unix_ms: 1000,
+    }
+}
+
+async fn sequence_value(pool: &StorePool) -> i64 {
+    sqlx::query_scalar("SELECT last_generation FROM generation_sequence WHERE singleton = 1")
+        .fetch_one(pool)
+        .await
+        .expect("read generation sequence")
+}
+
+async fn seed_vm_at_generation(pool: &StorePool, vm_id: &str, node_id: &str, generation: i64) {
+    sqlx::query("INSERT INTO nodes (node_id, hostname, display_name) VALUES (?, ?, ?)")
+        .bind(node_id)
+        .bind(node_id)
+        .bind(node_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO vms (vm_id, display_name, node_id) VALUES (?, ?, ?)")
+        .bind(vm_id)
+        .bind(vm_id)
+        .bind(node_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO vm_desired_state (vm_id, desired_generation) VALUES (?, ?)")
+        .bind(vm_id)
+        .bind(generation)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// Concurrent reservations from real (temp-file, WAL) connections are unique
+/// and strictly ordered. Every task holds `BEGIN IMMEDIATE` across the
+/// reservation, the same contract the handler and control-plane inserts use.
+#[tokio::test]
+async fn test_allocate_generation_is_unique_and_ordered_under_concurrency() {
+    let (_dir, pool) = clone_race_test_pool().await;
+
+    let attempts = 64usize;
+    let mut handles = Vec::with_capacity(attempts);
+    for _ in 0..attempts {
+        let pool = pool.clone();
+        handles.push(tokio::spawn(async move {
+            let mut tx = pool.begin_with("BEGIN IMMEDIATE;").await.unwrap();
+            let generation = allocate_generation(&mut tx).await.unwrap();
+            tx.commit().await.unwrap();
+            generation.get()
+        }));
+    }
+
+    let mut generations = Vec::with_capacity(attempts);
+    for handle in handles {
+        generations.push(handle.await.unwrap());
+    }
+    generations.sort_unstable();
+    let unique = generations.len();
+    generations.dedup();
+    assert_eq!(
+        generations.len(),
+        unique,
+        "every reserved generation must be unique: {generations:?}"
+    );
+    assert!(
+        generations.len() == attempts,
+        "all reservations must succeed"
+    );
+
+    // The sequence keeps marching above the highest concurrent reservation.
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE;").await.unwrap();
+    let next = allocate_generation(&mut tx).await.unwrap();
+    tx.commit().await.unwrap();
+    assert!(
+        next.get() > *generations.last().unwrap(),
+        "the next reservation {} must exceed the concurrent maximum {}",
+        next.get(),
+        generations.last().unwrap()
+    );
+}
+
+/// The `auto` sentinel reserves exactly once in the INSERT transaction and a
+/// replay under a fixed key neither burns nor changes the generation.
+#[tokio::test]
+async fn test_auto_generation_reserves_once_and_replay_does_not_burn() {
+    let (_dir, pool) = clone_race_test_pool().await;
+    let repo = OperationRepository::new(pool.clone());
+
+    let (receipt, generation) = repo
+        .create_or_get_auto_generation(
+            &auto_operation_input("op-auto-1", "vm-auto"),
+            AutoOperationKey::PerGeneration(Box::new(|generation| {
+                format!("auto-test:{}", generation)
+            })),
+        )
+        .await
+        .expect("auto insert");
+    assert!(receipt.created);
+    assert_eq!(receipt.operation_id.as_str(), "op-auto-1");
+
+    let recorded: Option<i64> = sqlx::query_scalar(
+        "SELECT desired_generation FROM operations WHERE operation_id = 'op-auto-1'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        recorded,
+        Some(i64::try_from(generation.get()).unwrap()),
+        "the operation row must carry the reserved generation"
+    );
+    let recorded_key: String = sqlx::query_scalar(
+        "SELECT idempotency_key FROM operations WHERE operation_id = 'op-auto-1'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        recorded_key,
+        format!("auto-test:{}", generation.get()),
+        "the PerGeneration key and the row must carry the same single reservation"
+    );
+    assert_eq!(
+        sequence_value(&pool).await,
+        i64::try_from(generation.get()).unwrap(),
+        "the auto insert must reserve exactly one number"
+    );
+
+    // A duplicate under the same fixed key returns the recorded row and
+    // generation; it must not reserve (and burn) a second number.
+    let (first, first_generation) = repo
+        .create_or_get_auto_generation(
+            &auto_operation_input("op-auto-fixed-1", "vm-auto"),
+            AutoOperationKey::Fixed("auto-fixed".into()),
+        )
+        .await
+        .expect("first fixed-key insert");
+    assert!(first.created);
+    let sequence_after_first = sequence_value(&pool).await;
+
+    let (second, second_generation) = repo
+        .create_or_get_auto_generation(
+            &auto_operation_input("op-auto-fixed-2", "vm-auto"),
+            AutoOperationKey::Fixed("auto-fixed".into()),
+        )
+        .await
+        .expect("replayed fixed-key insert");
+    assert!(!second.created);
+    assert_eq!(second.operation_id, first.operation_id);
+    assert_eq!(second_generation.get(), first_generation.get());
+    assert_eq!(
+        sequence_value(&pool).await,
+        sequence_after_first,
+        "an idempotent replay must not burn or change a generation"
+    );
+}
+
+/// A refused node admission rolls the reservation back with the INSERT: the
+/// failed operation neither exists nor burns a number.
+#[tokio::test]
+async fn test_auto_generation_refusal_rolls_back_the_reservation() {
+    let (_dir, pool) = clone_race_test_pool().await;
+    let repo = OperationRepository::new(pool.clone());
+    let before = sequence_value(&pool).await;
+
+    let error = match repo
+        .create_or_get_auto_generation_for_node(
+            &auto_operation_input("op-auto-gone", "vm-auto"),
+            AutoOperationKey::PerGeneration(Box::new(|generation| {
+                format!("auto-gone:{}", generation)
+            })),
+            "node-does-not-exist",
+        )
+        .await
+    {
+        Ok(_) => panic!("a tombstoned/missing node must not admit the operation"),
+        Err(error) => error,
+    };
+    assert!(matches!(error, StoreError::NotFound { entity: "node", .. }));
+    assert_eq!(
+        sequence_value(&pool).await,
+        before,
+        "the rolled-back transaction must not burn a generation"
+    );
+    let rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM operations WHERE operation_id = 'op-auto-gone'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(rows, 0);
+}
+
+/// Even after a direct (out-of-band) write at a future-dated generation — a
+/// pre-#972 process or an older restored row — the next reservation is
+/// strictly above the durable floor.
+#[tokio::test]
+async fn test_allocate_generation_never_falls_below_the_durable_floor() {
+    let (_dir, pool) = clone_race_test_pool().await;
+    const FLOOR: i64 = 4_000_000_000_000_000;
+    seed_vm_at_generation(&pool, "vm-floor", "node-floor", FLOOR).await;
+
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE;").await.unwrap();
+    let generation = allocate_generation(&mut tx).await.unwrap();
+    tx.commit().await.unwrap();
+    assert!(
+        i64::try_from(generation.get()).unwrap() > FLOOR,
+        "reservation {} must exceed the durable floor {FLOOR}",
+        generation.get()
+    );
+}
+
+/// An upgraded database (pre-0092 schema with existing desired-state and
+/// operation rows) seeds the sequence from the floor, so the first post-
+/// upgrade reservation does not reuse a generation.
+#[tokio::test]
+async fn test_generation_sequence_migration_seeds_from_an_upgraded_database() {
+    use sqlx::sqlite::SqlitePoolOptions;
+
+    const VM_FLOOR: i64 = 4_000_000_000_000_001;
+    const OP_FLOOR: i64 = 4_000_000_000_000_007;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let source = crate::migrations_path(None);
+    for entry in std::fs::read_dir(source.as_ref()).expect("read migrations") {
+        let entry = entry.expect("migration entry");
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.ends_with(".sql") && name.as_ref() < "0092" {
+            std::fs::copy(entry.path(), dir.path().join(name.as_ref()))
+                .expect("copy pre-0092 migration");
+        }
+    }
+
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .expect("in-memory pool");
+    sqlx::migrate::Migrator::new(dir.path())
+        .await
+        .expect("pre-0092 migrator")
+        .run(&pool)
+        .await
+        .expect("apply pre-0092 migrations");
+
+    seed_vm_at_generation(&pool, "vm-upgrade", "node-upgrade", VM_FLOOR).await;
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, desired_generation) \
+         VALUES ('op-upgrade', 'op-upgrade', 'vm', 'vm-upgrade', 'StartVm', 'Succeeded', ?)",
+    )
+    .bind(OP_FLOOR)
+    .execute(&pool)
+    .await
+    .expect("seed a pre-upgrade operation");
+
+    crate::migrator(None)
+        .await
+        .expect("full migrator")
+        .run(&pool)
+        .await
+        .expect("apply 0092");
+
+    assert_eq!(
+        sequence_value(&pool).await,
+        OP_FLOOR,
+        "0092 must seed from the durable floor, not from zero"
+    );
+
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE;").await.unwrap();
+    let generation = allocate_generation(&mut tx).await.unwrap();
+    tx.commit().await.unwrap();
+    assert!(
+        i64::try_from(generation.get()).unwrap() > OP_FLOOR,
+        "the first post-upgrade reservation {} must exceed the seeded floor {OP_FLOOR}",
+        generation.get()
+    );
+}

@@ -468,11 +468,14 @@ async fn update_network_journals_and_returns_the_policy_task() {
     assert_eq!(op_status, "Accepted");
     assert_eq!(
         key,
-        format!("update-network-policy-{}-2", net_id),
-        "the idempotency key is per-generation (create seeded 1, this update bumped to 2)"
+        format!("update-network-policy-{}-{}", net_id, generation),
+        "the idempotency key carries the reserved per-generation value"
     );
     assert_eq!(requested_by, "u-operator", "the owner is stamped (#386)");
-    assert_eq!(generation, 2);
+    assert!(
+        generation > 1,
+        "the update reserves above the create's generation 1, got {generation}"
+    );
 
     // The snapshot is persisted (the attach-time mechanism reads it).
     let stored: Option<String> = sqlx::query_scalar(
@@ -559,8 +562,8 @@ async fn update_network_clearing_rules_journals_the_baseline_task() {
         "the summary states the dispatch semantics: {summary}"
     );
     // The clear journaled its own per-generation task.
-    let ops: Vec<(String, String)> = sqlx::query_as(
-        "SELECT operation_type, idempotency_key FROM operations \
+    let ops: Vec<(String, String, i64)> = sqlx::query_as(
+        "SELECT operation_type, idempotency_key, desired_generation FROM operations \
          WHERE resource_id = ? ORDER BY desired_generation",
     )
     .bind(&net_id)
@@ -569,11 +572,20 @@ async fn update_network_clearing_rules_journals_the_baseline_task() {
     .expect("query network ops");
     assert_eq!(ops.len(), 2, "apply + clear each mint a task: {ops:?}");
     assert!(
-        ops.iter().all(|(t, _)| t == "UpdateNetworkPolicy"),
+        ops.iter().all(|(t, _, _)| t == "UpdateNetworkPolicy"),
         "both tasks are policy operations: {ops:?}"
     );
-    assert_eq!(ops[0].1, format!("update-network-policy-{}-2", net_id));
-    assert_eq!(ops[1].1, format!("update-network-policy-{}-3", net_id));
+    assert!(
+        ops[1].2 > ops[0].2,
+        "the clear's generation must exceed the apply's: {ops:?}"
+    );
+    for (_, key, generation) in &ops {
+        assert_eq!(
+            key,
+            &format!("update-network-policy-{}-{}", net_id, generation),
+            "each task key must carry its own reserved generation"
+        );
+    }
 }
 
 #[tokio::test]
@@ -630,9 +642,9 @@ async fn update_network_without_firewall_fields_journals_nothing() {
     .await
     .expect("query ops and generation");
     assert_eq!(ops, 0, "no operations journaled by non-firewall updates");
-    assert_eq!(
-        generation, 2,
-        "the cidr update bumped the generation without minting a task"
+    assert!(
+        generation > 1,
+        "the cidr update reserved above the create's generation 1, got {generation}"
     );
 }
 
@@ -961,22 +973,29 @@ async fn concurrent_policy_updates_journal_distinct_per_generation_tasks() {
         "every mutation mints its own operation id"
     );
 
-    // The observable contract: N ops with per-generation keys -2..-N+1,
-    // no UNIQUE(idempotency_key) collision (the silent-duplication
-    // backstop), generation advanced exactly N times.
-    let keys: Vec<String> = sqlx::query_scalar(
-        "SELECT idempotency_key FROM operations WHERE resource_id = ? ORDER BY desired_generation",
+    // The observable contract: N ops with per-generation keys carrying
+    // their reserved generation, no UNIQUE(idempotency_key) collision (the
+    // silent-duplication backstop), generation advanced exactly N times.
+    let keys: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT idempotency_key, desired_generation FROM operations \
+         WHERE resource_id = ? ORDER BY desired_generation",
     )
     .bind(&net_id)
     .fetch_all(&state.pool)
     .await
     .expect("query race ops");
     assert_eq!(keys.len(), ATTEMPTS, "all concurrent updates journaled");
-    for (i, key) in keys.iter().enumerate() {
+    for (key, generation) in &keys {
         assert_eq!(
             key,
-            &format!("update-network-policy-{}-{}", net_id, i + 2),
-            "the serialized writers mint consecutive per-generation keys"
+            &format!("update-network-policy-{}-{}", net_id, generation),
+            "the serialized writers mint per-generation keys with their own reservation"
+        );
+    }
+    for pair in keys.windows(2) {
+        assert!(
+            pair[1].1 > pair[0].1,
+            "every serialized update reserves a strictly higher generation: {keys:?}"
         );
     }
     let generation: i64 = sqlx::query_scalar(
@@ -988,7 +1007,95 @@ async fn concurrent_policy_updates_journal_distinct_per_generation_tasks() {
     .expect("query generation");
     assert_eq!(
         generation,
-        ATTEMPTS as i64 + 1,
-        "the generation advanced exactly once per serialized update (create seeded 1)"
+        keys.last().expect("at least one update").1,
+        "the network row carries the last reserved generation"
+    );
+}
+
+/// #972: the network update handler reserves from the same durable sequence
+/// as the control plane. A CP acceptance before the update is outranked, and
+/// a CP acceptance after it outranks the update — the conversion closes the
+/// read-then-mint inversion in both directions.
+#[tokio::test]
+async fn update_network_and_control_plane_reservations_share_one_sequence() {
+    use chv_controlplane_store::{AutoOperationCreateInput, AutoOperationKey};
+    use chv_controlplane_types::domain::{
+        Generation, OperationId, OperationStatus, ResourceId, ResourceKind,
+    };
+
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state).await;
+    let net_id = create_network(&state, &token, "tenant-mono", "10.99.7.0/24").await;
+
+    let (_receipt, before) = state
+        .operation_repo
+        .create_or_get_auto_generation(
+            &AutoOperationCreateInput {
+                operation_id: OperationId::new("op-mono-before").unwrap(),
+                resource_kind: ResourceKind::Network,
+                resource_id: Some(ResourceId::new(&net_id).unwrap()),
+                operation_type: "StartNetwork".into(),
+                status: OperationStatus::Pending,
+                requested_by: Some("u-operator".into()),
+                updated_by: None,
+                observed_generation: None,
+                correlation_id: None,
+                requested_unix_ms: 1000,
+            },
+            AutoOperationKey::PerGeneration(Box::new(|generation: Generation| {
+                format!("start-network-{generation}")
+            })),
+        )
+        .await
+        .expect("prior CP reservation");
+    let before = i64::try_from(before.get()).unwrap();
+
+    let (status, body) = post_with_token(
+        state.clone(),
+        "/v1/networks/update",
+        &token,
+        &format!(
+            r#"{{"network_id":"{net_id}","firewall_rules":[{{"direction":"inbound","action":"accept","protocol":"icmp"}}]}}"#
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "update body: {body}");
+    let task_id = body["task_id"].as_str().expect("task_id");
+    let update_generation: i64 =
+        sqlx::query_scalar("SELECT desired_generation FROM operations WHERE operation_id = ?")
+            .bind(task_id)
+            .fetch_one(&state.pool)
+            .await
+            .expect("update operation generation");
+    assert!(
+        update_generation > before,
+        "the update must reserve above the prior CP acceptance ({update_generation} <= {before})"
+    );
+
+    let (_receipt, later) = state
+        .operation_repo
+        .create_or_get_auto_generation(
+            &AutoOperationCreateInput {
+                operation_id: OperationId::new("op-mono-after").unwrap(),
+                resource_kind: ResourceKind::Network,
+                resource_id: Some(ResourceId::new(&net_id).unwrap()),
+                operation_type: "StopNetwork".into(),
+                status: OperationStatus::Pending,
+                requested_by: Some("u-operator".into()),
+                updated_by: None,
+                observed_generation: None,
+                correlation_id: None,
+                requested_unix_ms: 2000,
+            },
+            AutoOperationKey::PerGeneration(Box::new(|generation: Generation| {
+                format!("stop-network-{generation}")
+            })),
+        )
+        .await
+        .expect("later CP reservation");
+    assert!(
+        i64::try_from(later.get()).unwrap() > update_generation,
+        "a later CP acceptance must reserve above the update"
     );
 }
