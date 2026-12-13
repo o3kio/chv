@@ -115,6 +115,6 @@ chv-netbox-sim = { path = "../chv-netbox-sim" }
 wiremock = "0.6"
 async-trait = { workspace = true }
 rcgen = { version = "0.14", features = ["pem", "x509-parser"] }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 tonic = { workspace = true }
 tokio-stream = { workspace = true }

@@ -281,3 +281,34 @@ enabled = false
 # name = "bond0"
 # roles = ["tenant"]
 # mtu = 9000
+
+# Dispatch scheduling and the legacy-copy budget (#959). This section is
+# parsed and validated at startup; the supervised copy lane that consumes
+# it ships later (PR 3 of #959), so today it pins policy only — it does
+# not change any dispatch, and the control plane keeps its historical
+# fixed 30 s bound for every administrative RPC.
+#
+# Legacy-authority nodes copy synchronously inside the agent for
+# SnapshotVolume / RestoreVolume / CloneVolume, so those three verbs
+# (and only those) will get a capacity-scaled deadline instead of the
+# 30 s one (activated in a follow-up change; this release only parses
+# and validates the policy and keeps the fixed 30 s bound everywhere):
+#
+#   deadline = min(timeout_max_seconds,
+#                  timeout_base_seconds
+#                    + ceil(capacity_bytes / 1 GiB) * timeout_seconds_per_gib)
+#
+# Unknown, zero or negative capacity uses timeout_max_seconds (the
+# widest budget the operator allowed), never the base.
+#
+# max_concurrent = 0, max_concurrent_per_node = 0 or > max_concurrent,
+# max_queued = 0, queue_timeout_seconds = 0, timeout_base_seconds = 0,
+# and timeout_max_seconds < timeout_base_seconds all fail startup.
+[orchestrator.legacy_copy]
+max_concurrent = 4
+max_concurrent_per_node = 1
+max_queued = 64
+queue_timeout_seconds = 3600
+timeout_base_seconds = 300
+timeout_seconds_per_gib = 120
+timeout_max_seconds = 604800

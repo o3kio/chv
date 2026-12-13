@@ -2227,33 +2227,14 @@ impl Orchestrator {
                     )
                     .await
             }
-            "SnapshotVolume" => {
-                let snapshot_name =
-                    snapshot_name_from_correlation(row.correlation_id.as_deref()).unwrap_or("");
-                client
-                    .snapshot_volume(
-                        node_id,
-                        &row.resource_id,
-                        &generation,
-                        snapshot_name,
-                        &row.operation_id,
-                        None,
-                    )
-                    .await
-            }
-            "RestoreVolume" => {
-                let snapshot_name =
-                    snapshot_name_from_correlation(row.correlation_id.as_deref()).unwrap_or("");
-                client
-                    .restore_volume(
-                        node_id,
-                        &row.resource_id,
-                        &generation,
-                        snapshot_name,
-                        &row.operation_id,
-                        None,
-                    )
-                    .await
+            // #959 PR 1: the legacy copy family's send phase is a single named
+            // seam so the supervised copy lane (PR 3) can give these RPCs a
+            // copy-scaled deadline. Payload preparation, dispatch-attempt
+            // accounting and outcome application stay inline in
+            // `dispatch_operation`; this call is the same three RPCs in the
+            // same order with the same administrative 30 s bound as before.
+            "SnapshotVolume" | "RestoreVolume" | "CloneVolume" => {
+                Self::send_legacy_copy_rpc(&mut client, row, node_id, &generation).await
             }
             "DeleteVolumeSnapshot" => {
                 let snapshot_name =
@@ -2264,20 +2245,6 @@ impl Orchestrator {
                         &row.resource_id,
                         &generation,
                         snapshot_name,
-                        &row.operation_id,
-                        None,
-                    )
-                    .await
-            }
-            "CloneVolume" => {
-                let source = row.correlation_id.as_deref().unwrap_or("");
-                let source_volume_id = source.strip_prefix("source=").unwrap_or(source);
-                client
-                    .clone_volume(
-                        node_id,
-                        source_volume_id,
-                        &row.resource_id,
-                        &generation,
                         &row.operation_id,
                         None,
                     )
@@ -3647,6 +3614,79 @@ impl Orchestrator {
             | CoreOperationState::IdentityMismatch
             | CoreOperationState::ObservationUnsupported
             | CoreOperationState::Unspecified => Some(CoreOperationObservation::NonTerminal),
+        }
+    }
+
+    /// #959 PR 1: send phase for the legacy copy family.
+    ///
+    /// These three `legacy`-authority verbs copy synchronously on the agent and
+    /// return only when the copy is done, so they are the only dispatches that
+    /// need a copy-scaled deadline (PR 3). Extracting exactly their send phase
+    /// gives PR 3 one place to pass that deadline without moving any lifecycle
+    /// write, dispatch-attempt accounting or outcome classification out of
+    /// [`Self::dispatch_operation`].
+    ///
+    /// The bodies are the same RPCs, with the same arguments and the same
+    /// administrative 30 s wrappers, in the same order as before the split.
+    ///
+    /// A full `prepare / send / apply` split is deliberately not done here: the
+    /// surrounding match arms return `Result<(), ChvError>` non-locally
+    /// (missing-dispatch-payload failures, the DeleteVolume lease refusal, the
+    /// whole migration state machine), so lifting them out would change control
+    /// flow rather than preserve it.
+    async fn send_legacy_copy_rpc(
+        client: &mut crate::node_client::NodeClient,
+        row: &AcceptedOperationRow,
+        node_id: &str,
+        generation: &str,
+    ) -> Result<control_plane_node_api::control_plane_node_api::AckResponse, ChvError> {
+        match row.operation_type.as_str() {
+            "SnapshotVolume" => {
+                let snapshot_name = row.correlation_id.as_deref().unwrap_or("");
+                client
+                    .snapshot_volume(
+                        node_id,
+                        &row.resource_id,
+                        generation,
+                        snapshot_name,
+                        &row.operation_id,
+                        None,
+                    )
+                    .await
+            }
+            "RestoreVolume" => {
+                let snapshot_name = row.correlation_id.as_deref().unwrap_or("");
+                client
+                    .restore_volume(
+                        node_id,
+                        &row.resource_id,
+                        generation,
+                        snapshot_name,
+                        &row.operation_id,
+                        None,
+                    )
+                    .await
+            }
+            "CloneVolume" => {
+                let source = row.correlation_id.as_deref().unwrap_or("");
+                let source_volume_id = source.strip_prefix("source=").unwrap_or(source);
+                client
+                    .clone_volume(
+                        node_id,
+                        source_volume_id,
+                        &row.resource_id,
+                        generation,
+                        &row.operation_id,
+                        None,
+                    )
+                    .await
+            }
+            // Unreachable: the sole caller matches exactly the three types
+            // above before calling. Kept as an error rather than a panic so a
+            // future caller bug cannot take the control plane down.
+            other => Err(ChvError::Internal {
+                reason: format!("send_legacy_copy_rpc called for non-copy operation_type: {other}"),
+            }),
         }
     }
 

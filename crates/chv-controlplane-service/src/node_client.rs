@@ -152,15 +152,33 @@ impl CircuitBreaker {
     }
 }
 
-async fn with_timeout<F, T>(future: F, backend: &str, method: &str) -> Result<T, ChvError>
+/// Fixed deadline for every administrative dispatch RPC (every method except
+/// the legacy copy family, which #959 will bound by target capacity).
+///
+/// This is the historical 30 s bound, named so a caller can state — and a test
+/// can assert — which deadline a request used instead of hard-coding a number
+/// in several places.
+pub(crate) const ADMINISTRATIVE_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Run one agent RPC under an explicit deadline.
+///
+/// The tonic status → [`ChvError`] mapping is shared by every deadline so a
+/// shorter or longer bound can never change *how* a failure is classified —
+/// only when the RPC gives up. `method` also names the timeout's reason text.
+async fn with_deadline<F, T>(
+    future: F,
+    backend: &str,
+    method: &str,
+    deadline: Duration,
+) -> Result<T, ChvError>
 where
     F: std::future::Future<Output = Result<tonic::Response<T>, tonic::Status>>,
 {
-    timeout(Duration::from_secs(30), future)
+    timeout(deadline, future)
         .await
         .map_err(|_| ChvError::BackendUnavailable {
             backend: backend.to_string(),
-            reason: format!("{method} timed out after 30s"),
+            reason: format!("{method} timed out after {}s", deadline.as_secs()),
         })?
         .map_err(|e| {
             // Preserve the error's identity for gRPC UNIMPLEMENTED (#378
@@ -233,6 +251,15 @@ where
             }
         })
         .map(|r| r.into_inner())
+}
+
+/// [`with_deadline`] with the administrative 30 s bound. Every pre-#959 caller
+/// uses this unchanged.
+async fn with_timeout<F, T>(future: F, backend: &str, method: &str) -> Result<T, ChvError>
+where
+    F: std::future::Future<Output = Result<tonic::Response<T>, tonic::Status>>,
+{
+    with_deadline(future, backend, method, ADMINISTRATIVE_RPC_TIMEOUT).await
 }
 
 #[derive(Clone)]
@@ -1457,6 +1484,37 @@ impl NodeClient {
         operation_id: &str,
         requested_by: Option<&str>,
     ) -> Result<proto::AckResponse, ChvError> {
+        self.snapshot_volume_with_deadline(
+            node_id,
+            volume_id,
+            generation,
+            snapshot_name,
+            operation_id,
+            requested_by,
+            ADMINISTRATIVE_RPC_TIMEOUT,
+        )
+        .await
+    }
+
+    /// #959 copy-budget variant: the same request and error mapping as
+    /// [`Self::snapshot_volume`], bounded by an explicit deadline instead of
+    /// the fixed 30 s administrative one.
+    ///
+    /// PR 3 wires this into the supervised legacy-copy lane; no dispatch path
+    /// calls it yet, so it is intentionally dead here.
+    // The request fields mirror the administrative wrapper exactly; the
+    // explicit deadline is the deliberate eighth argument (#959).
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub async fn snapshot_volume_with_deadline(
+        &mut self,
+        node_id: &str,
+        volume_id: &str,
+        generation: &str,
+        snapshot_name: &str,
+        operation_id: &str,
+        requested_by: Option<&str>,
+        deadline: Duration,
+    ) -> Result<proto::AckResponse, ChvError> {
         let req = proto::SnapshotVolumeRequest {
             meta: Some(proto::RequestMeta {
                 operation_id: operation_id.to_string(),
@@ -1472,7 +1530,7 @@ impl NodeClient {
         let method = "snapshot_volume";
         let span = tracing::info_span!("snapshot_volume", operation_id);
         self.circuit_breaker.check(method)?;
-        let result = with_timeout(
+        let result = with_deadline(
             self.lifecycle
                 .snapshot_volume(with_operation_id_metadata(
                     req,
@@ -1482,6 +1540,7 @@ impl NodeClient {
                 .instrument(span),
             "agent",
             method,
+            deadline,
         )
         .await;
         match &result {
@@ -1501,6 +1560,37 @@ impl NodeClient {
         operation_id: &str,
         requested_by: Option<&str>,
     ) -> Result<proto::AckResponse, ChvError> {
+        self.restore_volume_with_deadline(
+            node_id,
+            volume_id,
+            generation,
+            snapshot_name,
+            operation_id,
+            requested_by,
+            ADMINISTRATIVE_RPC_TIMEOUT,
+        )
+        .await
+    }
+
+    /// #959 copy-budget variant: the same request and error mapping as
+    /// [`Self::restore_volume`], bounded by an explicit deadline instead of
+    /// the fixed 30 s administrative one.
+    ///
+    /// PR 3 wires this into the supervised legacy-copy lane; no dispatch path
+    /// calls it yet, so it is intentionally dead here.
+    // The request fields mirror the administrative wrapper exactly; the
+    // explicit deadline is the deliberate eighth argument (#959).
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub async fn restore_volume_with_deadline(
+        &mut self,
+        node_id: &str,
+        volume_id: &str,
+        generation: &str,
+        snapshot_name: &str,
+        operation_id: &str,
+        requested_by: Option<&str>,
+        deadline: Duration,
+    ) -> Result<proto::AckResponse, ChvError> {
         let req = proto::RestoreVolumeRequest {
             meta: Some(proto::RequestMeta {
                 operation_id: operation_id.to_string(),
@@ -1516,7 +1606,7 @@ impl NodeClient {
         let method = "restore_volume";
         let span = tracing::info_span!("restore_volume", operation_id);
         self.circuit_breaker.check(method)?;
-        let result = with_timeout(
+        let result = with_deadline(
             self.lifecycle
                 .restore_volume(with_operation_id_metadata(
                     req,
@@ -1526,6 +1616,7 @@ impl NodeClient {
                 .instrument(span),
             "agent",
             method,
+            deadline,
         )
         .await;
         match &result {
@@ -1589,6 +1680,37 @@ impl NodeClient {
         operation_id: &str,
         requested_by: Option<&str>,
     ) -> Result<proto::AckResponse, ChvError> {
+        self.clone_volume_with_deadline(
+            node_id,
+            source_volume_id,
+            target_volume_id,
+            generation,
+            operation_id,
+            requested_by,
+            ADMINISTRATIVE_RPC_TIMEOUT,
+        )
+        .await
+    }
+
+    /// #959 copy-budget variant: the same request and error mapping as
+    /// [`Self::clone_volume`], bounded by an explicit deadline instead of the
+    /// fixed 30 s administrative one.
+    ///
+    /// PR 3 wires this into the supervised legacy-copy lane; no dispatch path
+    /// calls it yet, so it is intentionally dead here.
+    // The request fields mirror the administrative wrapper exactly; the
+    // explicit deadline is the deliberate eighth argument (#959).
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub async fn clone_volume_with_deadline(
+        &mut self,
+        node_id: &str,
+        source_volume_id: &str,
+        target_volume_id: &str,
+        generation: &str,
+        operation_id: &str,
+        requested_by: Option<&str>,
+        deadline: Duration,
+    ) -> Result<proto::AckResponse, ChvError> {
         let req = proto::CloneVolumeRequest {
             meta: Some(proto::RequestMeta {
                 operation_id: operation_id.to_string(),
@@ -1604,7 +1726,7 @@ impl NodeClient {
         let method = "clone_volume";
         let span = tracing::info_span!("clone_volume", operation_id);
         self.circuit_breaker.check(method)?;
-        let result = with_timeout(
+        let result = with_deadline(
             self.lifecycle
                 .clone_volume(with_operation_id_metadata(
                     req,
@@ -1614,6 +1736,7 @@ impl NodeClient {
                 .instrument(span),
             "agent",
             method,
+            deadline,
         )
         .await;
         match &result {
@@ -2555,7 +2678,8 @@ fn now_iso() -> String {
 mod tests {
     use super::{
         ensure_serial_not_revoked, volume_attach_spec_json, volume_create_spec_json,
-        volume_delete_spec_json, with_operation_id_metadata, with_timeout, NfsSpec, NodeClient,
+        volume_delete_spec_json, with_deadline, with_operation_id_metadata, with_timeout, NfsSpec,
+        NodeClient, ADMINISTRATIVE_RPC_TIMEOUT,
     };
     use chv_controlplane_store::{
         test_util::TestDb, CertificateRevocationRepository, NodeRepository, NodeUpsertInput,
@@ -2567,6 +2691,267 @@ mod tests {
     };
     use rustls::pki_types::pem::PemObject;
     use std::sync::Arc;
+    use std::time::Duration;
+
+    /// #959 PR 1: the administrative dispatch bound is still exactly the
+    /// historical 30 s, and every pre-existing caller reaches it through the
+    /// same `with_timeout` shim. A 31 s RPC is cancelled at 30 s; the copy
+    /// wrappers delegate here with the same constant.
+    #[tokio::test(start_paused = true)]
+    async fn administrative_rpcs_still_use_30s() {
+        assert_eq!(ADMINISTRATIVE_RPC_TIMEOUT, Duration::from_secs(30));
+
+        let err = with_timeout(
+            async {
+                tokio::time::sleep(Duration::from_secs(31)).await;
+                Ok::<_, tonic::Status>(tonic::Response::new(7u8))
+            },
+            "agent",
+            "start_vm",
+        )
+        .await
+        .expect_err("31 s of work must exceed the 30 s administrative bound");
+        match err {
+            ChvError::BackendUnavailable { backend, reason } => {
+                assert_eq!(backend, "agent");
+                assert!(
+                    reason.contains("start_vm timed out after 30s"),
+                    "the administrative reason text must still name 30s: {reason}"
+                );
+            }
+            other => panic!("expected a timeout, got {other:?}"),
+        }
+    }
+
+    /// #959 PR 1: the copy seams accept a deadline past the administrative
+    /// 30 s. A 45 s `snapshot_volume` response under a 2-minute deadline is a
+    /// success, proving the send phase can outlive the fixed bound.
+    #[tokio::test(start_paused = true)]
+    async fn copy_rpc_accepts_a_deadline_past_30s() {
+        use control_plane_node_api::control_plane_node_api as proto;
+
+        let response = with_deadline(
+            async {
+                tokio::time::sleep(Duration::from_secs(45)).await;
+                Ok::<_, tonic::Status>(tonic::Response::new(proto::AckResponse {
+                    result: Some(proto::ResultMeta {
+                        operation_id: "op-959".to_string(),
+                        status: chv_common::ACK_STATUS_OK.to_string(),
+                        node_observed_generation: "1".to_string(),
+                        error_code: String::new(),
+                        human_summary: "copy complete".to_string(),
+                        receiver_url: String::new(),
+                    }),
+                }))
+            },
+            "agent",
+            "snapshot_volume",
+            Duration::from_secs(120),
+        )
+        .await
+        .expect("a 2-minute copy deadline must survive a 45 s mock delay");
+        assert_eq!(
+            response.result.expect("ack meta").status,
+            chv_common::ACK_STATUS_OK
+        );
+    }
+
+    /// Round-1 review of #959 PR 1: the three copy wrappers must forward the
+    /// caller's deadline. The mock agent delays every copy past the
+    /// administrative 30 s bound but inside the supplied 2-minute deadline, so
+    /// a wrapper that dropped `deadline` (falling back to the 30 s shim) would
+    /// time out here.
+    #[tokio::test(start_paused = true)]
+    async fn legacy_copy_wrappers_forward_their_deadline_past_30s() {
+        use control_plane_node_api::control_plane_node_api as proto;
+        use tonic::transport::Server;
+
+        const COPY_DELAY: Duration = Duration::from_secs(45);
+        const COPY_DEADLINE: Duration = Duration::from_secs(120);
+
+        fn copy_ack(meta: Option<proto::RequestMeta>) -> proto::AckResponse {
+            proto::AckResponse {
+                result: Some(proto::ResultMeta {
+                    operation_id: meta.map(|meta| meta.operation_id).unwrap_or_default(),
+                    status: chv_common::ACK_STATUS_OK.to_string(),
+                    node_observed_generation: "1".to_string(),
+                    error_code: String::new(),
+                    human_summary: "copy complete".to_string(),
+                    receiver_url: String::new(),
+                }),
+            }
+        }
+
+        // A full-trait impl is macro-generated so `#[tonic::async_trait]` runs
+        // on the expanded methods (an inner `macro_rules!` invocation is not
+        // rewritten by the attribute). Only the three copy verbs answer; every
+        // other RPC fails closed as unimplemented.
+        macro_rules! slow_copy_agent_impl {
+            ($($stub:ident($request:ty)),* $(,)?) => {
+                #[tonic::async_trait]
+                impl proto::lifecycle_service_server::LifecycleService for SlowCopyAgent {
+                    async fn snapshot_volume(
+                        &self,
+                        request: tonic::Request<proto::SnapshotVolumeRequest>,
+                    ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                        tokio::time::sleep(COPY_DELAY).await;
+                        Ok(tonic::Response::new(copy_ack(request.into_inner().meta)))
+                    }
+
+                    async fn restore_volume(
+                        &self,
+                        request: tonic::Request<proto::RestoreVolumeRequest>,
+                    ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                        tokio::time::sleep(COPY_DELAY).await;
+                        Ok(tonic::Response::new(copy_ack(request.into_inner().meta)))
+                    }
+
+                    async fn clone_volume(
+                        &self,
+                        request: tonic::Request<proto::CloneVolumeRequest>,
+                    ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                        tokio::time::sleep(COPY_DELAY).await;
+                        Ok(tonic::Response::new(copy_ack(request.into_inner().meta)))
+                    }
+
+                    async fn ping_vmm(
+                        &self,
+                        _request: tonic::Request<proto::PingVmmRequest>,
+                    ) -> Result<tonic::Response<proto::PingVmmResponse>, tonic::Status> {
+                        Err(tonic::Status::unimplemented("not exercised by this test"))
+                    }
+
+                    async fn get_operation_status(
+                        &self,
+                        _request: tonic::Request<proto::GetOperationStatusRequest>,
+                    ) -> Result<tonic::Response<proto::GetOperationStatusResponse>, tonic::Status>
+                    {
+                        Err(tonic::Status::unimplemented("not exercised by this test"))
+                    }
+
+                    $(
+                        async fn $stub(
+                            &self,
+                            _request: tonic::Request<$request>,
+                        ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
+                            Err(tonic::Status::unimplemented("not exercised by this test"))
+                        }
+                    )*
+                }
+            };
+        }
+
+        struct SlowCopyAgent;
+
+        slow_copy_agent_impl!(
+            create_vm(proto::CreateVmRequest),
+            create_volume(proto::CreateVolumeRequest),
+            delete_volume(proto::DeleteVolumeRequest),
+            apply_network_policy(proto::ApplyNetworkPolicyRequest),
+            start_vm(proto::StartVmRequest),
+            stop_vm(proto::StopVmRequest),
+            reboot_vm(proto::RebootVmRequest),
+            delete_vm(proto::DeleteVmRequest),
+            resize_vm(proto::ResizeVmRequest),
+            pause_vm(proto::PauseVmRequest),
+            resume_vm(proto::ResumeVmRequest),
+            power_button_vm(proto::PowerButtonVmRequest),
+            attach_volume(proto::AttachVolumeRequest),
+            detach_volume(proto::DetachVolumeRequest),
+            resize_volume(proto::ResizeVolumeRequest),
+            delete_volume_snapshot(proto::DeleteVolumeSnapshotRequest),
+            add_disk(proto::AddDiskRequest),
+            remove_device(proto::RemoveDeviceRequest),
+            add_net(proto::AddNetRequest),
+            resize_disk(proto::ResizeDiskRequest),
+            snapshot_vm(proto::SnapshotVmRequest),
+            restore_snapshot(proto::RestoreSnapshotRequest),
+            coredump_vm(proto::CoredumpVmRequest),
+            pause_node_scheduling(proto::PauseNodeSchedulingRequest),
+            resume_node_scheduling(proto::ResumeNodeSchedulingRequest),
+            drain_node(proto::DrainNodeRequest),
+            enter_maintenance(proto::EnterMaintenanceRequest),
+            exit_maintenance(proto::ExitMaintenanceRequest),
+            remove_node(proto::RemoveNodeRequest),
+            start_network(proto::StartNetworkRequest),
+            stop_network(proto::StopNetworkRequest),
+            restart_network(proto::RestartNetworkRequest),
+            migrate_vm(proto::MigrateVmRequest),
+            update_overlay(proto::UpdateOverlayRequest),
+            send_gratuitous_arp(proto::SendGratuitousArpRequest),
+            resolve_inspect_required_operation(proto::ResolveInspectRequiredOperationRequest),
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("agent.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("bind agent uds");
+        tokio::spawn(async move {
+            let _ = Server::builder()
+                .add_service(
+                    proto::lifecycle_service_server::LifecycleServiceServer::new(SlowCopyAgent),
+                )
+                .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(listener))
+                .await;
+        });
+
+        let mut client = NodeClient::connect(&socket)
+            .await
+            .expect("connect to mock agent");
+
+        let ack = client
+            .snapshot_volume_with_deadline(
+                "node-1",
+                "vol-1",
+                "7",
+                "snap-1",
+                "op-snap",
+                None,
+                COPY_DEADLINE,
+            )
+            .await
+            .expect("snapshot_volume_with_deadline must honour its 2-minute deadline");
+        assert_eq!(
+            ack.result.expect("snapshot ack").operation_id,
+            "op-snap",
+            "the mock's snapshot ack must come back"
+        );
+
+        let ack = client
+            .restore_volume_with_deadline(
+                "node-1",
+                "vol-1",
+                "8",
+                "snap-1",
+                "op-restore",
+                None,
+                COPY_DEADLINE,
+            )
+            .await
+            .expect("restore_volume_with_deadline must honour its 2-minute deadline");
+        assert_eq!(
+            ack.result.expect("restore ack").operation_id,
+            "op-restore",
+            "the mock's restore ack must come back"
+        );
+
+        let ack = client
+            .clone_volume_with_deadline(
+                "node-1",
+                "vol-source",
+                "vol-target",
+                "9",
+                "op-clone",
+                None,
+                COPY_DEADLINE,
+            )
+            .await
+            .expect("clone_volume_with_deadline must honour its 2-minute deadline");
+        assert_eq!(
+            ack.result.expect("clone ack").operation_id,
+            "op-clone",
+            "the mock's clone ack must come back"
+        );
+    }
 
     /// #662: every dispatch request carries both the operation id and the
     /// control-plane agent token, so no RPC can be sent unauthenticated once
