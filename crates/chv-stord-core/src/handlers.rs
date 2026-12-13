@@ -369,6 +369,42 @@ impl<B: StorageBackend> StorageServiceImpl<B> {
         }
         Ok(())
     }
+
+    /// #967: resolve the source handle for a snapshot/clone of a detached
+    /// standalone volume.
+    ///
+    /// An attached or stopped-VM volume has a session row and uses its
+    /// recorded handle. A standalone volume that was created but never
+    /// attached has no session, yet its canonical local carrier is
+    /// `{volume_id}.img` under this runtime dir — the same relative locator
+    /// the create/attach/destroy paths use. Only that EXISTING regular file
+    /// is eligible: nothing is guessed, and a shared-storage volume (whose
+    /// absolute locator is not recorded without a session) keeps the prior
+    /// `NotFound` behavior.
+    ///
+    /// Gates (review round 1): only a backend whose carriers are local files
+    /// answers `serves_detached_local_carrier`; the candidate goes through the
+    /// same `path_allowlist` policy as the open path; and a symlink is refused
+    /// (`symlink_metadata`, not `metadata`) so this fallback cannot copy a
+    /// target outside the allowlisted runtime dir.
+    ///
+    /// The executor already holds the volume's single-writer lock for the
+    /// operation, so there is no competing writer to fence here.
+    async fn detached_local_volume_handle(&self, volume_id: &str) -> Option<String> {
+        if !self.backend.serves_detached_local_carrier() {
+            return None;
+        }
+        Self::validate_snapshot_or_clone_name(volume_id, "volume_id").ok()?;
+        let locator = format!("{volume_id}.img");
+        let candidate = self.runtime_dir.join(&locator);
+        // Pass the relative locator, not the joined path: `check_path_allowlist`
+        // performs the runtime_dir join itself for relative locators.
+        self.check_path_allowlist(&locator).ok()?;
+        match tokio::fs::symlink_metadata(&candidate).await {
+            Ok(meta) if meta.file_type().is_file() => Some(format!("local-{volume_id}-{locator}")),
+            _ => None,
+        }
+    }
 }
 
 /// E07.3: acquire the export witness for an `nfs` open before the backend can
@@ -1070,13 +1106,22 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
 
         let sessions = self.sessions.list();
         let session = sessions.into_iter().find(|s| s.volume_id == req.volume_id);
-
-        let Some(s) = session else {
-            let e = ChvError::NotFound {
-                resource: "session".to_string(),
-                id: req.volume_id.clone(),
-            };
-            return Ok(Response::new(e.to_proto_result()));
+        let (source_volume_id, source_handle, source_vm_id) = match session {
+            Some(s) => (
+                s.volume_id,
+                s.attachment_handle,
+                s.vm_id.unwrap_or_default(),
+            ),
+            None => match self.detached_local_volume_handle(&req.volume_id).await {
+                Some(handle) => (req.volume_id.clone(), handle, String::new()),
+                None => {
+                    let e = ChvError::NotFound {
+                        resource: "session".to_string(),
+                        id: req.volume_id.clone(),
+                    };
+                    return Ok(Response::new(e.to_proto_result()));
+                }
+            },
         };
 
         if let Err(e) = Self::validate_snapshot_or_clone_name(&req.snapshot_name, "snapshot_name") {
@@ -1086,10 +1131,10 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
         if let Err(e) = self
             .backend
             .prepare_snapshot(
-                &s.volume_id,
-                &s.attachment_handle,
+                &source_volume_id,
+                &source_handle,
                 chv_common::AttachmentOwnership {
-                    vm_id: s.vm_id.clone().unwrap_or_default(),
+                    vm_id: source_vm_id,
                     operation_id: req.meta.as_ref().map(|m| m.operation_id.clone()),
                     requester: None,
                 },
@@ -1117,13 +1162,22 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
 
         let sessions = self.sessions.list();
         let session = sessions.into_iter().find(|s| s.volume_id == req.volume_id);
-
-        let Some(s) = session else {
-            let e = ChvError::NotFound {
-                resource: "session".to_string(),
-                id: req.volume_id.clone(),
-            };
-            return Ok(Response::new(e.to_proto_result()));
+        let (source_volume_id, source_handle, source_vm_id) = match session {
+            Some(s) => (
+                s.volume_id,
+                s.attachment_handle,
+                s.vm_id.unwrap_or_default(),
+            ),
+            None => match self.detached_local_volume_handle(&req.volume_id).await {
+                Some(handle) => (req.volume_id.clone(), handle, String::new()),
+                None => {
+                    let e = ChvError::NotFound {
+                        resource: "session".to_string(),
+                        id: req.volume_id.clone(),
+                    };
+                    return Ok(Response::new(e.to_proto_result()));
+                }
+            },
         };
 
         if let Err(e) = Self::validate_snapshot_or_clone_name(&req.clone_name, "clone_name") {
@@ -1133,10 +1187,10 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
         if let Err(e) = self
             .backend
             .prepare_clone(
-                &s.volume_id,
-                &s.attachment_handle,
+                &source_volume_id,
+                &source_handle,
                 chv_common::AttachmentOwnership {
-                    vm_id: s.vm_id.clone().unwrap_or_default(),
+                    vm_id: source_vm_id,
                     operation_id: req.meta.as_ref().map(|m| m.operation_id.clone()),
                     requester: None,
                 },
@@ -1893,6 +1947,29 @@ mod tests {
         )
     }
 
+    /// #967 review: production erases the selected backend to
+    /// `Box<dyn StorageBackend>` before building the service. Direct
+    /// construction would hide a missing forwarding impl, so this exercises
+    /// the real `chv-stord` shape.
+    fn make_boxed_service(
+        runtime_dir: &std::path::Path,
+        allowlist: Vec<PathBuf>,
+    ) -> StorageServiceImpl<Box<dyn StorageBackend>> {
+        let backend: Box<dyn StorageBackend> =
+            Box::new(LocalFileBackend::new(runtime_dir.to_path_buf()));
+        StorageServiceImpl::new(
+            Arc::new(backend),
+            Arc::new(SessionTable::new()),
+            Arc::new(Metrics::new()),
+            runtime_dir.to_path_buf(),
+            vec!["local".to_string()],
+            allowlist,
+            vec![],
+            vec![],
+            None,
+        )
+    }
+
     #[test]
     fn empty_allowlist_passes_everything() {
         let dir = tempfile::tempdir().unwrap();
@@ -2034,6 +2111,31 @@ mod tests {
         }
     }
 
+    fn prepare_snapshot_request(
+        volume_id: &str,
+        snapshot_name: &str,
+    ) -> proto::PrepareSnapshotRequest {
+        proto::PrepareSnapshotRequest {
+            meta: Some(proto::Meta {
+                operation_id: "op-snapshot".to_string(),
+                request_unix_ms: 0,
+            }),
+            volume_id: volume_id.to_string(),
+            snapshot_name: snapshot_name.to_string(),
+        }
+    }
+
+    fn prepare_clone_request(volume_id: &str, clone_name: &str) -> proto::PrepareCloneRequest {
+        proto::PrepareCloneRequest {
+            meta: Some(proto::Meta {
+                operation_id: "op-clone".to_string(),
+                request_unix_ms: 0,
+            }),
+            volume_id: volume_id.to_string(),
+            clone_name: clone_name.to_string(),
+        }
+    }
+
     fn result_fields(res: &proto::Result) -> (String, String, String) {
         (
             res.status.clone(),
@@ -2078,6 +2180,192 @@ mod tests {
             "replayed destroy must succeed: {status} {code} {summary}"
         );
         assert!(!img.exists());
+    }
+
+    /// #967: a detached standalone LOCAL volume has no stord session; its
+    /// canonical carrier `{volume_id}.img` is still the artifact the create
+    /// and destroy paths use. Snapshotting it must proceed (the executor
+    /// contract says detached volumes do), not fail `NOT_FOUND`.
+    #[tokio::test]
+    async fn detached_local_volume_snapshot_without_session_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = make_service(dir.path(), vec![dir.path().to_path_buf()]);
+        let img = dir.path().join("vol-detached.img");
+        std::fs::write(&img, vec![0u8; 4096]).unwrap();
+
+        let resp = proto::storage_service_server::StorageService::prepare_snapshot(
+            &svc,
+            Request::new(prepare_snapshot_request("vol-detached", "snap1")),
+        )
+        .await
+        .unwrap();
+        let (status, code, summary) = result_fields(&resp.into_inner());
+        assert!(
+            status.eq_ignore_ascii_case("ok"),
+            "detached local snapshot must succeed: {status} {code} {summary}"
+        );
+        let snap = dir.path().join("vol-detached-snap1.img");
+        assert!(snap.exists(), "the snapshot artifact must be published");
+        assert_eq!(std::fs::metadata(&snap).unwrap().len(), 4096);
+    }
+
+    /// #967 review: the same flow through production's boxed-backend shape.
+    /// `chv-stord` erases the selected backend to `Box<dyn StorageBackend>`,
+    /// so a missing forwarding impl would disable the fallback in the field
+    /// while direct construction kept passing.
+    #[tokio::test]
+    async fn detached_local_volume_snapshot_succeeds_through_a_boxed_backend() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = make_boxed_service(dir.path(), vec![dir.path().to_path_buf()]);
+        std::fs::write(dir.path().join("vol-boxed.img"), vec![0u8; 4096]).unwrap();
+
+        let resp = proto::storage_service_server::StorageService::prepare_snapshot(
+            &svc,
+            Request::new(prepare_snapshot_request("vol-boxed", "snap1")),
+        )
+        .await
+        .unwrap();
+        let (status, code, summary) = result_fields(&resp.into_inner());
+        assert!(
+            status.eq_ignore_ascii_case("ok"),
+            "the boxed production shape must resolve a detached local carrier: \
+             {status} {code} {summary}"
+        );
+        assert!(dir.path().join("vol-boxed-snap1.img").exists());
+    }
+
+    /// #967: the fallback is not a guess. Without a session AND without the
+    /// canonical local carrier, the prior `NotFound` stays.
+    #[tokio::test]
+    async fn snapshot_without_session_or_carrier_stays_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = make_service(dir.path(), vec![dir.path().to_path_buf()]);
+
+        let resp = proto::storage_service_server::StorageService::prepare_snapshot(
+            &svc,
+            Request::new(prepare_snapshot_request("vol-missing", "snap1")),
+        )
+        .await
+        .unwrap();
+        let (status, code, summary) = result_fields(&resp.into_inner());
+        assert!(!status.eq_ignore_ascii_case("ok"), "{summary}");
+        assert_eq!(code, "NOT_FOUND", "{summary}");
+        assert!(
+            !dir.path().join("vol-missing-snap1.img").exists(),
+            "no artifact may be created for an unknown volume"
+        );
+    }
+
+    /// #967: the fallback is not a symlink primitive. A carrier that is a
+    /// symlink (for example pointing outside the runtime dir) is refused,
+    /// exactly as the open-path allowlist would refuse it.
+    #[tokio::test]
+    async fn snapshot_without_session_refuses_a_symlinked_carrier() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("vol.img");
+        std::fs::write(&target, b"payload").unwrap();
+        std::os::unix::fs::symlink(&target, dir.path().join("vol-link.img")).unwrap();
+
+        let svc = make_service(dir.path(), vec![dir.path().to_path_buf()]);
+        let resp = proto::storage_service_server::StorageService::prepare_snapshot(
+            &svc,
+            Request::new(prepare_snapshot_request("vol-link", "snap1")),
+        )
+        .await
+        .unwrap();
+        let (status, code, summary) = result_fields(&resp.into_inner());
+        assert!(!status.eq_ignore_ascii_case("ok"), "{summary}");
+        assert_eq!(code, "NOT_FOUND", "{summary}");
+        assert!(
+            !dir.path().join("vol-link-snap1.img").exists(),
+            "no artifact may be created from a symlinked carrier"
+        );
+    }
+
+    /// #967 review: the fallback enforces the same `path_allowlist` policy as
+    /// the open path. A carrier inside a runtime dir the allowlist does not
+    /// cover is not eligible.
+    #[tokio::test]
+    async fn snapshot_without_session_refuses_a_carrier_outside_the_allowlist() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("vol-1.img"), b"payload").unwrap();
+        let allowed = tempfile::tempdir().unwrap();
+
+        let svc = make_service(dir.path(), vec![allowed.path().to_path_buf()]);
+        let resp = proto::storage_service_server::StorageService::prepare_snapshot(
+            &svc,
+            Request::new(prepare_snapshot_request("vol-1", "snap1")),
+        )
+        .await
+        .unwrap();
+        let (status, code, summary) = result_fields(&resp.into_inner());
+        assert!(!status.eq_ignore_ascii_case("ok"), "{summary}");
+        assert_eq!(code, "NOT_FOUND", "{summary}");
+        assert!(!dir.path().join("vol-1-snap1.img").exists());
+    }
+
+    /// #967 review: only a regular file is a carrier. A directory named like
+    /// one must not be copied.
+    #[tokio::test]
+    async fn snapshot_without_session_refuses_a_directory_carrier() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("vol-dir.img")).unwrap();
+
+        let svc = make_service(dir.path(), vec![dir.path().to_path_buf()]);
+        let resp = proto::storage_service_server::StorageService::prepare_snapshot(
+            &svc,
+            Request::new(prepare_snapshot_request("vol-dir", "snap1")),
+        )
+        .await
+        .unwrap();
+        let (status, code, summary) = result_fields(&resp.into_inner());
+        assert!(!status.eq_ignore_ascii_case("ok"), "{summary}");
+        assert_eq!(code, "NOT_FOUND", "{summary}");
+        assert!(!dir.path().join("vol-dir-snap1.img").exists());
+    }
+
+    /// #967 review: the volume id must stay a single safe path component even
+    /// on the no-session fallback.
+    #[tokio::test]
+    async fn snapshot_without_session_refuses_an_unsafe_volume_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("vol.img"), b"payload").unwrap();
+
+        let svc = make_service(dir.path(), vec![dir.path().to_path_buf()]);
+        let resp = proto::storage_service_server::StorageService::prepare_snapshot(
+            &svc,
+            Request::new(prepare_snapshot_request("../vol", "snap1")),
+        )
+        .await
+        .unwrap();
+        let (status, code, summary) = result_fields(&resp.into_inner());
+        assert!(!status.eq_ignore_ascii_case("ok"), "{summary}");
+        assert_eq!(code, "NOT_FOUND", "{summary}");
+    }
+
+    /// #967: clone uses the same detached-local source resolution.
+    #[tokio::test]
+    async fn detached_local_volume_clone_without_session_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = make_service(dir.path(), vec![dir.path().to_path_buf()]);
+        std::fs::write(dir.path().join("vol-source.img"), vec![0u8; 8192]).unwrap();
+
+        let resp = proto::storage_service_server::StorageService::prepare_clone(
+            &svc,
+            Request::new(prepare_clone_request("vol-source", "vol-clone")),
+        )
+        .await
+        .unwrap();
+        let (status, code, summary) = result_fields(&resp.into_inner());
+        assert!(
+            status.eq_ignore_ascii_case("ok"),
+            "detached local clone must succeed: {status} {code} {summary}"
+        );
+        let clone = dir.path().join("vol-clone.img");
+        assert!(clone.exists(), "the clone artifact must be published");
+        assert_eq!(std::fs::metadata(&clone).unwrap().len(), 8192);
     }
 
     #[tokio::test]
