@@ -1528,11 +1528,18 @@ impl Reconciler {
                             .await
                     }
                     "restore" => {
+                        // Checked like the create arm (#980): a refusal must
+                        // keep `snapshot_op`/`snapshot_name` for the next
+                        // tick, not look like a completed rollback.
                         stord
                             .restore_snapshot(volume_id, snapshot_name, Some(&op_id))
                             .await
                     }
                     "delete" => {
+                        // Checked like the create arm (#980). `NOT_FOUND` is
+                        // NOT idempotent success here: at the stord level it
+                        // means the session is missing (no backend delete
+                        // path returns it), an inconsistency worth retrying.
                         stord
                             .delete_snapshot(volume_id, snapshot_name, Some(&op_id))
                             .await
@@ -3839,6 +3846,11 @@ mod tests {
         /// `(error_code, human_summary)` refusal, so a test can pin that the
         /// fragment's `clone_source_volume_id` retry marker survives.
         clone_refusal: Arc<std::sync::Mutex<Option<(String, String)>>>,
+        /// #980: same shape for `restore_snapshot`, so a test can pin that a
+        /// refused rollback keeps `snapshot_op`/`snapshot_name`.
+        restore_snapshot_refusal: Arc<std::sync::Mutex<Option<(String, String)>>>,
+        /// #980: same shape for `delete_snapshot`.
+        delete_snapshot_refusal: Arc<std::sync::Mutex<Option<(String, String)>>>,
     }
 
     struct MockStordOk {
@@ -4107,6 +4119,15 @@ mod tests {
             &self,
             _req: Request<chv_stord_api::chv_stord_api::RestoreSnapshotRequest>,
         ) -> Result<Response<chv_stord_api::chv_stord_api::Result>, Status> {
+            if let Some((error_code, human_summary)) =
+                self.opens.restore_snapshot_refusal.lock().unwrap().take()
+            {
+                return Ok(Response::new(chv_stord_api::chv_stord_api::Result {
+                    status: "error".to_string(),
+                    error_code,
+                    human_summary,
+                }));
+            }
             Ok(Response::new(chv_stord_api::chv_stord_api::Result {
                 status: "ok".to_string(),
                 error_code: "".to_string(),
@@ -4117,6 +4138,15 @@ mod tests {
             &self,
             _req: Request<chv_stord_api::chv_stord_api::DeleteSnapshotRequest>,
         ) -> Result<Response<chv_stord_api::chv_stord_api::Result>, Status> {
+            if let Some((error_code, human_summary)) =
+                self.opens.delete_snapshot_refusal.lock().unwrap().take()
+            {
+                return Ok(Response::new(chv_stord_api::chv_stord_api::Result {
+                    status: "error".to_string(),
+                    error_code,
+                    human_summary,
+                }));
+            }
             Ok(Response::new(chv_stord_api::chv_stord_api::Result {
                 status: "ok".to_string(),
                 error_code: "".to_string(),
@@ -4640,6 +4670,123 @@ mod tests {
             Some("vol-src"),
             "a refused clone must keep its retry marker"
         );
+    }
+
+    /// #980: a restore/delete that stord refuses in-band must keep the
+    /// fragment's `snapshot_op`/`snapshot_name` retry marker. Before the
+    /// checked wrappers, the refusal returned `Ok(())`, the success arm
+    /// cleared both keys, and the control plane believed the snapshot intent
+    /// was satisfied.
+    ///
+    /// The delete case pins the idempotency rule chosen here: `NOT_FOUND` is
+    /// NOT treated as success. At the stord level `DeleteSnapshot` only
+    /// answers `NOT_FOUND` when the *volume* has no session (no backend
+    /// delete path returns it), so there is no documented "already gone"
+    /// code to exempt and any non-`ok` result keeps the retry marker.
+    #[tokio::test]
+    async fn reconcile_snapshot_restore_and_delete_refusals_keep_retry_markers() {
+        use crate::cache::DesiredStateFragment;
+
+        let dir = tempfile::tempdir().unwrap();
+        let stord_socket = dir.path().join("stord.sock");
+        let nwd_socket = dir.path().join("nwd.sock");
+
+        let opens = StordOpenLog::default();
+        *opens.restore_snapshot_refusal.lock().unwrap() = Some((
+            chv_errors::ErrorCode::RESOURCE_EXHAUSTED.to_string(),
+            "snapshot rollback ran out of space".to_string(),
+        ));
+        *opens.delete_snapshot_refusal.lock().unwrap() = Some((
+            chv_errors::ErrorCode::NOT_FOUND.to_string(),
+            chv_errors::ChvError::NotFound {
+                resource: "session".to_string(),
+                id: "vol-delete".to_string(),
+            }
+            .to_string(),
+        ));
+        let uds = tokio::net::UnixListener::bind(&stord_socket).unwrap();
+        let mock = MockStordOk {
+            opens: opens.clone(),
+        };
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(
+                    chv_stord_api::chv_stord_api::storage_service_server::StorageServiceServer::new(
+                        mock,
+                    ),
+                )
+                .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
+                .await
+                .ok();
+        });
+        for _ in 0..10 {
+            if StordClient::connect(&stord_socket).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let mut cache = empty_cache();
+        for (volume_id, snapshot_op) in [("vol-restore", "restore"), ("vol-delete", "delete")] {
+            cache.volume_fragments.insert(
+                volume_id.to_string(),
+                DesiredStateFragment {
+                    id: volume_id.to_string(),
+                    kind: "volume".to_string(),
+                    generation: "1".to_string(),
+                    spec_json: format!(
+                        r#"{{"snapshot_op":"{snapshot_op}","snapshot_name":"snap-1"}}"#
+                    )
+                    .into_bytes(),
+                    policy_json: vec![],
+                    updated_at: "2024-01-01T00:00:00Z".to_string(),
+                    updated_by: "cp".to_string(),
+                },
+            );
+        }
+        let cache = Arc::new(tokio::sync::Mutex::new(cache));
+
+        let mut rec = Reconciler::new_legacy(
+            cache.clone(),
+            VmRuntime::new(Arc::new(
+                chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default(),
+            )),
+            stord_socket,
+            nwd_socket,
+            dir.path().to_path_buf(),
+            Arc::new(MigrationTaskRegistry::new()),
+        )
+        .await;
+
+        rec.reconcile_volumes().await.unwrap();
+
+        assert!(
+            opens.restore_snapshot_refusal.lock().unwrap().is_none(),
+            "the mock restore refusal must have been consumed, proving the restore was attempted"
+        );
+        assert!(
+            opens.delete_snapshot_refusal.lock().unwrap().is_none(),
+            "the mock delete refusal must have been consumed, proving the delete was attempted"
+        );
+        let cache = cache.lock().await;
+        for volume_id in ["vol-restore", "vol-delete"] {
+            let spec: serde_json::Value =
+                serde_json::from_slice(&cache.volume_fragments[volume_id].spec_json).unwrap();
+            assert_eq!(
+                spec.get("snapshot_op").and_then(|v| v.as_str()),
+                Some(if volume_id == "vol-restore" {
+                    "restore"
+                } else {
+                    "delete"
+                }),
+                "a refused snapshot operation must keep its retry marker ({volume_id})"
+            );
+            assert_eq!(
+                spec.get("snapshot_name").and_then(|v| v.as_str()),
+                Some("snap-1"),
+                "a refused snapshot operation must keep the snapshot name ({volume_id})"
+            );
+        }
     }
 
     /// Like [`test_cache`] but vm-1 opts into the vsock monitoring

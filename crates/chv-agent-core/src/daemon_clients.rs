@@ -50,11 +50,12 @@ fn check_stord_result(
     Ok(())
 }
 
-/// Map an in-band stord `Result` for a snapshot/clone prepare call to the
-/// matching typed error. The executor journals only a public-safe code, but
-/// the runtime's `Unsupported`/`Conflict` mapping depends on the typed
-/// variant, so preserving the contract code here keeps an unsupported
-/// backend a fail-closed refusal (never a silent success).
+/// Map an in-band stord `Result` for a snapshot/clone prepare or a volume
+/// snapshot restore/delete call to the matching typed error. The executor
+/// journals only a public-safe code, but the runtime's
+/// `Unsupported`/`Conflict` mapping depends on the typed variant, so
+/// preserving the contract code here keeps an unsupported backend a
+/// fail-closed refusal (never a silent success).
 fn map_prepare_result(
     result: &chv_stord_api::chv_stord_api::Result,
     operation: &str,
@@ -90,10 +91,11 @@ fn map_prepare_result(
         // `RESOURCE_EXHAUSTED` instead of flattening it to
         // `RUNTIME_UNAVAILABLE`.
         ErrorCode::RESOURCE_EXHAUSTED => Err(ChvError::ResourceExhausted { reason }),
-        ErrorCode::NOT_FOUND => Err(ChvError::NotFound {
-            resource: "volume".to_string(),
-            id: volume_id.to_string(),
-        }),
+        // stord ships its own `ChvError::NotFound` Display text, which names
+        // the real missing resource (a stord session, a local snapshot
+        // artifact). Preserve that identity instead of stamping every miss
+        // as a missing volume (#980 review).
+        ErrorCode::NOT_FOUND => Err(stord_not_found_error(&result.human_summary, volume_id)),
         // stord validates the artifact name (single safe path component)
         // before any backend effect; surface that as a caller error rather
         // than a transport/backend outage.
@@ -102,6 +104,36 @@ fn map_prepare_result(
             reason,
         }),
         _ => Err(ChvError::BackendUnavailable { backend, reason }),
+    }
+}
+
+/// Rebuild stord's in-band `NOT_FOUND` as a typed [`ChvError::NotFound`].
+///
+/// stord renders its own `ChvError::NotFound` through thiserror's `Display` as
+/// `not found: {resource} {id}` and ships that text as `human_summary` (a
+/// missing session, a missing local snapshot artifact). Relaying it keeps the
+/// real missing identity instead of stamping every miss as a missing volume
+/// (#980 review). `ChvError::NotFound` has no reason field, and widening it
+/// would touch every constructor, so the summary's identity is recovered here.
+fn stord_not_found_error(human_summary: &str, volume_id: &str) -> ChvError {
+    let detail = human_summary.strip_prefix("not found: ");
+    if let Some((resource, id)) = detail.and_then(|detail| detail.split_once(' ')) {
+        if !resource.is_empty() && !id.trim().is_empty() {
+            return ChvError::NotFound {
+                resource: resource.to_string(),
+                id: id.to_string(),
+            };
+        }
+    }
+    // Not the summary shape stord emits today: name the source rather than
+    // fabricate a missing volume.
+    ChvError::NotFound {
+        resource: "stord".to_string(),
+        id: if human_summary.is_empty() {
+            volume_id.to_string()
+        } else {
+            human_summary.to_string()
+        },
     }
 }
 
@@ -902,6 +934,11 @@ impl StordClient {
             })
     }
 
+    /// Restore a volume snapshot (legacy authority path). The in-band stord
+    /// result is inspected like [`Self::prepare_snapshot`]: a refusal is a
+    /// typed error, never a silent success (#980). The legacy handler must
+    /// not ack `ok` for a restore stord refused, or the control plane records
+    /// the operation as `Succeeded` while the volume was never rolled back.
     pub async fn restore_snapshot(
         &mut self,
         volume_id: &str,
@@ -923,17 +960,26 @@ impl StordClient {
             "restore_snapshot",
             operation_id = operation_id.unwrap_or("")
         );
-        self.client_for(StordMethod::RestoreSnapshot)
+        let result = self
+            .client_for(StordMethod::RestoreSnapshot)
             .restore_snapshot(with_operation_id(req, operation_id))
             .instrument(span)
             .await
+            .map(tonic::Response::into_inner)
             .map_err(|e| ChvError::BackendUnavailable {
                 backend: "stord".to_string(),
                 reason: e.to_string(),
             })?;
-        Ok(())
+        map_prepare_result(&result, "restore_snapshot", volume_id)
     }
 
+    /// Delete a volume snapshot (legacy authority path). The in-band stord
+    /// result is inspected like [`Self::restore_snapshot`] (#980): a refusal
+    /// must not be acked `ok`, or the control plane hides a snapshot that
+    /// still exists. `NOT_FOUND` is a failure too, not idempotent success:
+    /// at the stord level it means the session is missing (no backend delete
+    /// path returns `NOT_FOUND`), so keeping the retry marker on any non-`ok`
+    /// result is correct.
     pub async fn delete_snapshot(
         &mut self,
         volume_id: &str,
@@ -953,15 +999,17 @@ impl StordClient {
         };
         let span =
             tracing::info_span!("delete_snapshot", operation_id = operation_id.unwrap_or(""));
-        self.client_for(StordMethod::DeleteSnapshot)
+        let result = self
+            .client_for(StordMethod::DeleteSnapshot)
             .delete_snapshot(with_operation_id(req, operation_id))
             .instrument(span)
             .await
+            .map(tonic::Response::into_inner)
             .map_err(|e| ChvError::BackendUnavailable {
                 backend: "stord".to_string(),
                 reason: e.to_string(),
             })?;
-        Ok(())
+        map_prepare_result(&result, "delete_snapshot", volume_id)
     }
 
     /// Trigger disk pre-copy migration for a volume to a remote stord peer.
@@ -2086,14 +2134,35 @@ mod tests {
             ),
             Err(ChvError::ResourceExhausted { .. })
         ));
-        assert!(matches!(
-            map_prepare_result(
-                &result("error", ErrorCode::NOT_FOUND),
-                "prepare_clone",
-                "vol-a"
-            ),
-            Err(ChvError::NotFound { .. })
-        ));
+        // #980 review: stord's in-band `NOT_FOUND` carries its own Display
+        // text, which names the real missing resource. Relaying it must not
+        // degrade to "not found: volume <id>" for a missing session or a
+        // missing snapshot artifact. The summary is built through the
+        // producer's own Display so a `chv-errors` change fails this suite.
+        for (resource, id) in [
+            ("session", "vol-a"),
+            ("snapshot", "/run/chv/vol-a-snap-1.img"),
+        ] {
+            let not_found = chv_stord_api::chv_stord_api::Result {
+                status: "error".to_string(),
+                error_code: ErrorCode::NOT_FOUND.to_string(),
+                human_summary: ChvError::NotFound {
+                    resource: resource.to_string(),
+                    id: id.to_string(),
+                }
+                .to_string(),
+            };
+            match map_prepare_result(&not_found, "delete_snapshot", "vol-a") {
+                Err(ChvError::NotFound {
+                    resource: got_resource,
+                    id: got_id,
+                }) => {
+                    assert_eq!(got_resource, resource);
+                    assert_eq!(got_id, id);
+                }
+                other => panic!("expected NotFound, got {other:?}"),
+            }
+        }
         assert!(matches!(
             map_prepare_result(
                 &result("error", ErrorCode::INVALID_ARGUMENT),
@@ -2106,6 +2175,69 @@ mod tests {
             map_prepare_result(&result("error", "SOMETHING_NEW"), "prepare_clone", "vol-a"),
             Err(ChvError::BackendUnavailable { .. })
         ));
+    }
+
+    /// #980 review: `stord_not_found_error` only trusts the summary shape
+    /// stord actually emits (`ChvError::NotFound`'s Display). Anything else
+    /// names `stord` as the source rather than inventing a missing volume.
+    #[test]
+    fn stord_not_found_error_preserves_identity_and_never_fabricates_volume() {
+        // The parser is pinned to the producer's own Display, not a copied
+        // literal: a `chv-errors` format change fails here.
+        let session = ChvError::NotFound {
+            resource: "session".to_string(),
+            id: "vol-a".to_string(),
+        };
+        let snapshot = ChvError::NotFound {
+            resource: "snapshot".to_string(),
+            id: "/run/chv/vol-1-snap.img".to_string(),
+        };
+        for (error, resource, id) in [
+            (&session, "session", "vol-a"),
+            (&snapshot, "snapshot", "/run/chv/vol-1-snap.img"),
+        ] {
+            match stord_not_found_error(&error.to_string(), "vol-fallback") {
+                ChvError::NotFound {
+                    resource: got_resource,
+                    id: got_id,
+                } => {
+                    assert_eq!(got_resource, resource);
+                    assert_eq!(got_id, id);
+                }
+                other => panic!("expected NotFound, got {other:?}"),
+            }
+        }
+
+        // Fallbacks: the summary is not the shape stord emits, so the error
+        // must not claim a missing volume.
+        for (summary, expected_id) in [
+            ("", "vol-fallback"),
+            ("session not found", "session not found"),
+            // No id part after the resource.
+            ("not found: session", "not found: session"),
+            // Empty id part.
+            ("not found: session ", "not found: session "),
+        ] {
+            match stord_not_found_error(summary, "vol-fallback") {
+                ChvError::NotFound { resource, id } => {
+                    assert_eq!(
+                        resource, "stord",
+                        "fallback must not fabricate a volume identity: {summary:?}"
+                    );
+                    assert_eq!(id, expected_id);
+                }
+                other => panic!("expected NotFound, got {other:?}"),
+            }
+        }
+
+        // An id with spaces keeps everything after the first separator.
+        match stord_not_found_error("not found: session vol a", "vol-fallback") {
+            ChvError::NotFound { resource, id } => {
+                assert_eq!(resource, "session");
+                assert_eq!(id, "vol a");
+            }
+            other => panic!("expected NotFound, got {other:?}"),
+        }
     }
 
     /// #978: the legacy authority's `prepare_snapshot`/`prepare_clone`
@@ -2168,6 +2300,77 @@ mod tests {
         );
     }
 
+    /// #980: the legacy authority's `restore_snapshot`/`delete_snapshot`
+    /// wrappers must inspect stord's in-band result too. Before this, a
+    /// refused restore/delete returned `Ok(())`, so the legacy handler acked
+    /// `ok`, the control plane recorded the operation as `Succeeded`, and
+    /// reconcile cleared the snapshot retry marker for work stord never did.
+    #[tokio::test]
+    async fn legacy_restore_and_delete_wrappers_surface_in_band_refusals() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("stord.sock");
+        let delete_refusal = ChvError::NotFound {
+            resource: "session".to_string(),
+            id: "vol-1".to_string(),
+        };
+        let mock = MockStord {
+            restore_snapshot_refusal: Some((
+                ErrorCode::RESOURCE_EXHAUSTED.to_string(),
+                "snapshot rollback ran out of space".to_string(),
+            )),
+            delete_snapshot_refusal: Some((
+                ErrorCode::NOT_FOUND.to_string(),
+                delete_refusal.to_string(),
+            )),
+            ..Default::default()
+        };
+        let uds = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(
+                    chv_stord_api::chv_stord_api::storage_service_server::StorageServiceServer::new(
+                        mock,
+                    ),
+                )
+                .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
+                .await
+                .ok();
+        });
+
+        let mut client = StordClient::connect(&socket).await.unwrap();
+
+        let restore = client
+            .restore_snapshot("vol-1", "snap-1", Some("op-restore"))
+            .await;
+        assert!(
+            matches!(restore, Err(ChvError::ResourceExhausted { .. })),
+            "a stord restore refusal must not be a success: {restore:?}"
+        );
+        assert_eq!(
+            restore.as_ref().unwrap_err().error_code(),
+            ErrorCode::RESOURCE_EXHAUSTED
+        );
+
+        // #980: NOT_FOUND from `delete_snapshot` is a real refusal (stord
+        // answers it when the volume has no session), not idempotent success.
+        // Its identity must survive: a missing stord session is not a missing
+        // volume.
+        let delete = client
+            .delete_snapshot("vol-1", "snap-1", Some("op-delete"))
+            .await;
+        match &delete {
+            Err(ChvError::NotFound { resource, id }) => {
+                assert_eq!(resource, "session");
+                assert_eq!(id, "vol-1");
+            }
+            other => panic!("a stord delete refusal must not be a success: {other:?}"),
+        }
+        assert_eq!(
+            delete.as_ref().unwrap_err().error_code(),
+            ErrorCode::NOT_FOUND
+        );
+    }
+
     /// In-band `(error_code, human_summary)` the mock answers `open_volume`
     /// with. Shared so one test can play more than one stord code.
     type SharedOpenError = std::sync::Arc<std::sync::Mutex<Option<(String, String)>>>;
@@ -2214,6 +2417,11 @@ mod tests {
         prepare_snapshot_refusal: Option<(String, String)>,
         /// #978 regression: same shape for `prepare_clone`.
         prepare_clone_refusal: Option<(String, String)>,
+        /// #980 regression: same shape for `restore_snapshot`, modelling
+        /// stord refusing the rollback (e.g. a data-path failure).
+        restore_snapshot_refusal: Option<(String, String)>,
+        /// #980 regression: same shape for `delete_snapshot`.
+        delete_snapshot_refusal: Option<(String, String)>,
         /// #955 regression: when set, `prepare_snapshot` sleeps this long
         /// before answering OK, modelling a copy whose duration scales with
         /// volume size.
@@ -2374,12 +2582,26 @@ mod tests {
             &self,
             _req: Request<chv_stord_api::chv_stord_api::RestoreSnapshotRequest>,
         ) -> Result<Response<chv_stord_api::chv_stord_api::Result>, Status> {
+            if let Some((error_code, human_summary)) = self.restore_snapshot_refusal.clone() {
+                return Ok(Response::new(chv_stord_api::chv_stord_api::Result {
+                    status: "error".to_string(),
+                    error_code,
+                    human_summary,
+                }));
+            }
             Err(Status::unimplemented(""))
         }
         async fn delete_snapshot(
             &self,
             _req: Request<chv_stord_api::chv_stord_api::DeleteSnapshotRequest>,
         ) -> Result<Response<chv_stord_api::chv_stord_api::Result>, Status> {
+            if let Some((error_code, human_summary)) = self.delete_snapshot_refusal.clone() {
+                return Ok(Response::new(chv_stord_api::chv_stord_api::Result {
+                    status: "error".to_string(),
+                    error_code,
+                    human_summary,
+                }));
+            }
             Err(Status::unimplemented(""))
         }
         async fn set_device_policy(
@@ -2952,6 +3174,8 @@ mod tests {
             open_error: None,
             prepare_snapshot_refusal: None,
             prepare_clone_refusal: None,
+            restore_snapshot_refusal: None,
+            delete_snapshot_refusal: None,
             prepare_snapshot_delay: None,
             list_sessions_delay: None,
         };
@@ -3031,6 +3255,8 @@ mod tests {
             open_error: None,
             prepare_snapshot_refusal: None,
             prepare_clone_refusal: None,
+            restore_snapshot_refusal: None,
+            delete_snapshot_refusal: None,
             prepare_snapshot_delay: None,
             list_sessions_delay: None,
         };
@@ -3127,6 +3353,8 @@ mod tests {
             open_error: None,
             prepare_snapshot_refusal: None,
             prepare_clone_refusal: None,
+            restore_snapshot_refusal: None,
+            delete_snapshot_refusal: None,
             prepare_snapshot_delay: None,
             list_sessions_delay: None,
         };
