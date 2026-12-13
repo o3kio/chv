@@ -282,17 +282,17 @@ enabled = false
 # roles = ["tenant"]
 # mtu = 9000
 
-# Dispatch scheduling and the legacy-copy budget (#959). This section is
-# parsed and validated at startup; the supervised copy lane that consumes
-# it ships later (PR 3 of #959), so today it pins policy only — it does
-# not change any dispatch, and the control plane keeps its historical
-# fixed 30 s bound for every administrative RPC.
+# Dispatch scheduling and the legacy-copy budget (#959). The orchestrator
+# keeps legacy-authority SnapshotVolume / RestoreVolume / CloneVolume
+# dispatches off its tick: those three verbs (and only those) run in a
+# bounded, supervised lane, while every administrative RPC keeps the fixed
+# 30 s bound.
 #
-# Legacy-authority nodes copy synchronously inside the agent for
-# SnapshotVolume / RestoreVolume / CloneVolume, so those three verbs
-# (and only those) will get a capacity-scaled deadline instead of the
-# 30 s one (activated in a follow-up change; this release only parses
-# and validates the policy and keeps the fixed 30 s bound everywhere):
+# The lane admits at most max_concurrent copies control-plane-wide and
+# max_concurrent_per_node per node, with up to max_queued waiting. A copy
+# that cannot be admitted within queue_timeout_seconds is handed back for a
+# later retry without consuming its dispatch retry budget. A supervised copy
+# gets a capacity-scaled deadline instead of the 30 s one:
 #
 #   deadline = min(timeout_max_seconds,
 #                  timeout_base_seconds
@@ -300,6 +300,16 @@ enabled = false
 #
 # Unknown, zero or negative capacity uses timeout_max_seconds (the
 # widest budget the operator allowed), never the base.
+#
+# Eligibility is per node: only a legacy-authority node that advertises the
+# `legacy_copy_replay_v1` capability is offloaded. Core-managed snapshot and
+# clone stay on the journal path, and core-managed restore keeps its
+# terminal UNIMPLEMENTED refusal.
+#
+# The supervision state is in memory in one control-plane process. It is not
+# an exactly-once guarantee across a restart: a row orphaned by a crash is
+# reclaimed by the existing 600 s stuck-operation grace and replayed under
+# the agent's replay fence.
 #
 # max_concurrent = 0, max_concurrent_per_node = 0 or > max_concurrent,
 # max_queued = 0, queue_timeout_seconds = 0, timeout_base_seconds = 0,

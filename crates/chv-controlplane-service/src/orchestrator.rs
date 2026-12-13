@@ -4,7 +4,7 @@ use crate::node_client::NfsSpec as AgentNfsSpec;
 use crate::node_client_pool::NodeClientPool;
 use crate::node_endpoint::resolve_node_endpoint;
 use crate::overlay::OverlayManager;
-use chv_config::AgentTransportConfig;
+use chv_config::{AgentTransportConfig, LegacyCopyConfig};
 use chv_controlplane_store::{
     destroy_lease_gate, snapshot_name_from_correlation, CloneRetentionReason, CloneTargetDiscard,
     DestroyLeaseClearance, DestroyLeaseRow, HypervisorSettingsRepository, HypervisorSettingsRow,
@@ -17,7 +17,11 @@ use chv_controlplane_types::domain::{
 };
 use chv_errors::ChvError;
 use chv_observability::{CHV_NODES_READY, CHV_OPERATION_DURATION_SECONDS, CHV_VMS_TOTAL};
-use std::time::Duration;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
 use chv_common::hypervisor::HypervisorOverrides;
@@ -578,6 +582,363 @@ pub(crate) async fn resolve_nfs_mount_record(
         })
 }
 
+/// How often a supervised legacy copy refreshes its operation row's
+/// `updated_at` so the stuck-operation reaper's age predicates cannot reset a
+/// healthy multi-hour copy (#959 PR 3).
+const LEGACY_COPY_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Re-dispatch cadence while a supervised legacy copy is genuinely still
+/// running (`in_progress` ack) or its post-send state is unknown. The tick
+/// replays the same operation id; PR 2's agent fence turns that into an
+/// observation rather than a second copy.
+const LEGACY_COPY_OBSERVE_RETRY_SECONDS: i64 = 10;
+
+/// Backoff before retrying a copy that was deferred because the lane was full
+/// or its queue wait expired. No dispatch attempt was recorded, so this is a
+/// scheduling deferral, not a dispatch failure.
+const LEGACY_COPY_QUEUE_DEFER_SECONDS: i64 = 10;
+
+/// Age at which a live supervised copy is logged/counted as long-running.
+const LEGACY_COPY_LONG_RUNNING_SECONDS: u64 = 30 * 60;
+
+/// Which dispatch lane produced an ack/error. The supervision lane changes
+/// only the ambiguous-copy classification; terminal writes still go through
+/// the same helpers as the inline path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DispatchLane {
+    Inline,
+    /// `send_started` distinguishes a pre-send failure (resolve/connect/
+    /// attempt-record) from a post-send one whose copy may already be live.
+    SupervisedLegacyCopy {
+        send_started: bool,
+    },
+}
+
+impl DispatchLane {
+    fn is_supervised(self) -> bool {
+        matches!(self, Self::SupervisedLegacyCopy { .. })
+    }
+
+    fn send_started(self) -> bool {
+        matches!(self, Self::SupervisedLegacyCopy { send_started: true })
+    }
+}
+
+/// Why applying an ack did not complete.
+///
+/// The agent's error is borrowed, not consumed, so a supervised copy can keep
+/// its complete [`CopyOutcome`] for a retry when a lifecycle write fails; the
+/// inline caller still owns the ack and can return the original error.
+enum DispatchAckError<'a> {
+    /// The peer refused or the call failed; the caller applies the shared
+    /// dispatch-error policy.
+    Agent(&'a ChvError),
+    /// A lifecycle/store write failed. Re-applying the same outcome may
+    /// succeed, so the caller must not discard it.
+    Store(ChvError),
+}
+
+/// A claimed legacy copy waiting for a scheduler slot.
+struct QueuedCopy {
+    row: AcceptedOperationRow,
+    node_id: String,
+    enqueued_at: Instant,
+    /// When the tick last refreshed this row's `updated_at`. A queued copy is
+    /// owner-held (the registry protects it from the reaper), so its
+    /// `queue_timeout` may exceed the reaper's 600 s copy grace.
+    last_heartbeat: Instant,
+    attempt_id: u64,
+}
+
+/// A legacy copy the tick has started. The join handle is kept only so
+/// shutdown can abort it; the tick never awaits it.
+///
+/// The claimed row is retained so a task that ends without posting an
+/// outcome (panic or unexpected abort) can still be routed through the
+/// non-terminal observation path.
+struct RunningCopy {
+    attempt_id: u64,
+    row: AcceptedOperationRow,
+    node_id: String,
+    started_at: Instant,
+    last_heartbeat: Instant,
+    join: JoinHandle<()>,
+}
+
+/// The result a supervised copy task sends back to the tick. The task writes
+/// no lifecycle state; the tick owns every operation-row transition.
+struct CopyOutcome {
+    operation_id: String,
+    attempt_id: u64,
+    row: AcceptedOperationRow,
+    node_id: String,
+    outcome: Result<control_plane_node_api::control_plane_node_api::AckResponse, ChvError>,
+    /// `true` once the task has invoked the RPC after recording the dispatch
+    /// attempt. A `false`/`Err` pair is a pre-send failure (bounded retry); a
+    /// `true`/`Err` pair is ambiguous (the copy may be live: observe, never
+    /// terminalise).
+    send_started: bool,
+}
+
+/// Disposition of a failed [`CopyOutcome`] that the tick tried to retain.
+enum RequeueOutcome {
+    /// Retained in `retry_outcomes` for a later tick.
+    Queued,
+    /// The bounded retry queue is full; the caller must observe the copy
+    /// through the replay fence instead of holding its lane slot.
+    Overflow(Box<CopyOutcome>),
+    /// The `RunningCopy` that produced the outcome is already gone.
+    /// Unreachable from the single-threaded tick (an application failure
+    /// keeps the entry registered), but a vanished entry must be surfaced
+    /// rather than silently dropping the outcome.
+    Vanished,
+}
+
+/// Tick-owned scheduler state for legacy volume copies (#959 PR 3).
+///
+/// Deliberately a plain `std::sync::Mutex`: every critical section below is
+/// synchronous (queue edits, metric reads, spawning a task); the lock is
+/// never held across an `.await`.
+struct LegacyCopyRegistry {
+    queued: VecDeque<QueuedCopy>,
+    running: HashMap<String, RunningCopy>,
+    /// Outcomes whose lifecycle write failed. Bounded by `max_concurrent`
+    /// because every entry still owns a running slot; retried on later ticks
+    /// so a transient store failure cannot wedge the lane.
+    retry_outcomes: VecDeque<CopyOutcome>,
+    attempt_seq: u64,
+    shutting_down: bool,
+    config: LegacyCopyConfig,
+    outcomes_tx: mpsc::UnboundedSender<CopyOutcome>,
+    outcomes_rx: mpsc::UnboundedReceiver<CopyOutcome>,
+}
+
+impl LegacyCopyRegistry {
+    fn new(config: LegacyCopyConfig) -> Self {
+        let (outcomes_tx, outcomes_rx) = mpsc::unbounded_channel();
+        Self {
+            queued: VecDeque::new(),
+            running: HashMap::new(),
+            retry_outcomes: VecDeque::new(),
+            attempt_seq: 0,
+            shutting_down: false,
+            config,
+            outcomes_tx,
+            outcomes_rx,
+        }
+    }
+
+    fn next_attempt_id(&mut self) -> u64 {
+        self.attempt_seq = self.attempt_seq.saturating_add(1);
+        self.attempt_seq
+    }
+
+    fn node_running(&self, node_id: &str) -> usize {
+        self.running
+            .values()
+            .filter(|copy| copy.node_id == node_id)
+            .count()
+    }
+
+    fn has_node_slot(&self, node_id: &str) -> bool {
+        self.running.len() < self.config.max_concurrent as usize
+            && self.node_running(node_id) < self.config.max_concurrent_per_node as usize
+    }
+
+    fn has_global_slot(&self) -> bool {
+        self.running.len() < self.config.max_concurrent as usize
+    }
+}
+
+/// Everything a supervised copy task needs, cloned once when it starts so the
+/// task never borrows the orchestrator.
+#[derive(Clone)]
+struct LegacyCopyTaskContext {
+    pool: StorePool,
+    operation_repo: OperationRepository,
+    agent_transport: AgentTransportConfig,
+    node_client_pool: NodeClientPool,
+    config: LegacyCopyConfig,
+}
+
+/// What the scheduler decided for one claimed copy. Only `Queued`/`Started`
+/// keep the row in the lane; every `Deferred*` hands it back to the ordinary
+/// retry claim without recording a dispatch attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LegacyCopyAdmission {
+    Started,
+    Queued,
+    DeferredQueueFull,
+    DeferredShuttingDown,
+}
+
+impl LegacyCopyTaskContext {
+    /// Resolve, connect, record the dispatch attempt and send the copy RPC.
+    ///
+    /// Returns `(result, send_started)`. `send_started` is `false` until the
+    /// dispatch attempt is durably recorded, so the tick can treat a
+    /// resolve/connect/attempt-record failure as a provably pre-send failure
+    /// (bounded retry) rather than an ambiguous live copy. Once the attempt
+    /// row exists, the RPC is attempted and every outcome — including a
+    /// timeout or transport loss — is ambiguous: the copy may be live.
+    ///
+    /// The task performs no lifecycle write. It only increments the dispatch
+    /// counter (immediately before the RPC) and reports the raw result.
+    async fn dispatch(
+        &self,
+        row: &AcceptedOperationRow,
+        node_id: &str,
+    ) -> (
+        Result<control_plane_node_api::control_plane_node_api::AckResponse, ChvError>,
+        bool,
+    ) {
+        // Defense in depth: a node may be tombstoned between the claim and
+        // this task. Never send a copy to a removed host. Returning an error
+        // with `send_started = false` lets the tick's shared pre-send policy
+        // terminalise a node-removal failure (it re-checks the tombstone).
+        match sqlx::query_scalar::<_, Option<String>>(
+            "SELECT removed_at FROM nodes WHERE node_id = ?",
+        )
+        .bind(node_id)
+        .fetch_optional(&self.pool)
+        .await
+        {
+            Ok(Some(Some(_))) => {
+                return (
+                    Err(ChvError::InvalidArgument {
+                        field: "node_id".to_string(),
+                        reason: format!("node {node_id} was removed"),
+                    }),
+                    false,
+                );
+            }
+            Ok(_) => {}
+            Err(error) => {
+                return (
+                    Err(ChvError::Internal {
+                        reason: format!("failed to check node tombstone: {error}"),
+                    }),
+                    false,
+                );
+            }
+        }
+
+        let node_repo = NodeRepository::new(self.pool.clone());
+        let resolved = match resolve_node_endpoint(&node_repo, &self.agent_transport, node_id).await
+        {
+            Ok(resolved) => resolved,
+            Err(error) => return (Err(error), false),
+        };
+        let mut client = match self
+            .node_client_pool
+            .get_or_connect(node_id, &resolved)
+            .await
+        {
+            Ok(client) => client,
+            Err(error) => return (Err(error), false),
+        };
+        let generation = match Orchestrator::resolve_dispatch_generation(&self.pool, row).await {
+            Ok(generation) => generation,
+            Err(error) => return (Err(error), false),
+        };
+        let operation_id = match OperationId::new(row.operation_id.clone()) {
+            Ok(operation_id) => operation_id,
+            Err(error) => {
+                return (
+                    Err(ChvError::Internal {
+                        reason: format!("invalid operation_id: {error}"),
+                    }),
+                    false,
+                );
+            }
+        };
+        // #979 round 2: record the dispatch attempt immediately before the
+        // RPC. The increment is what distinguishes this operation's only
+        // provably pre-publish refusal from a re-dispatch, so the clone
+        // target may only be discarded on the former.
+        if let Err(error) = self
+            .operation_repo
+            .record_dispatch_attempt(&operation_id)
+            .await
+        {
+            return (
+                Err(ChvError::Internal {
+                    reason: format!(
+                        "failed to record dispatch attempt for {}: {error}",
+                        row.operation_id
+                    ),
+                }),
+                false,
+            );
+        }
+
+        let deadline = self.config.copy_deadline(row.volume_capacity_bytes);
+        let result = Self::send_copy_rpc(&mut client, row, node_id, &generation, deadline).await;
+        (result, true)
+    }
+
+    /// The copy RPC with the copy-scaled deadline and the PR 2 replay marker.
+    /// The marker is what lets a re-dispatch observe the live copy instead of
+    /// starting a second one (and, for restore, what keeps a duplicate from
+    /// overwriting a volume mid-restore).
+    async fn send_copy_rpc(
+        client: &mut crate::node_client::NodeClient,
+        row: &AcceptedOperationRow,
+        node_id: &str,
+        generation: &str,
+        deadline: Duration,
+    ) -> Result<control_plane_node_api::control_plane_node_api::AckResponse, ChvError> {
+        match row.operation_type.as_str() {
+            "SnapshotVolume" => {
+                let snapshot_name = row.correlation_id.as_deref().unwrap_or("");
+                client
+                    .snapshot_volume_with_deadline_and_replay(
+                        node_id,
+                        &row.resource_id,
+                        generation,
+                        snapshot_name,
+                        &row.operation_id,
+                        None,
+                        deadline,
+                    )
+                    .await
+            }
+            "RestoreVolume" => {
+                let snapshot_name = row.correlation_id.as_deref().unwrap_or("");
+                client
+                    .restore_volume_with_deadline_and_replay(
+                        node_id,
+                        &row.resource_id,
+                        generation,
+                        snapshot_name,
+                        &row.operation_id,
+                        None,
+                        deadline,
+                    )
+                    .await
+            }
+            "CloneVolume" => {
+                let source = row.correlation_id.as_deref().unwrap_or("");
+                let source_volume_id = source.strip_prefix("source=").unwrap_or(source);
+                client
+                    .clone_volume_with_deadline_and_replay(
+                        node_id,
+                        source_volume_id,
+                        &row.resource_id,
+                        generation,
+                        &row.operation_id,
+                        None,
+                        deadline,
+                    )
+                    .await
+            }
+            other => Err(ChvError::Internal {
+                reason: format!("supervised copy called for non-copy operation_type: {other}"),
+            }),
+        }
+    }
+}
+
 /// Background task that polls for accepted operations and dispatches them to node agents.
 pub struct Orchestrator {
     pool: StorePool,
@@ -605,6 +966,11 @@ pub struct Orchestrator {
     /// every shared-storage migration is refused with
     /// `MIGRATION_NETWORK_UNISOLATED` (fail closed, no default).
     migration_network_cidr: Option<chv_config::Ipv4Cidr>,
+    /// #959 PR 3: the supervised legacy-copy lane's budget/deadline policy.
+    legacy_copy: LegacyCopyConfig,
+    /// #959 PR 3: tick-owned queue/running registry. The tick is the only
+    /// lifecycle writer; tasks dispatch and return an outcome.
+    legacy_copy_registry: Mutex<LegacyCopyRegistry>,
 }
 
 impl Orchestrator {
@@ -618,6 +984,7 @@ impl Orchestrator {
         convergence_metrics: SharedConvergenceMetrics,
     ) -> Self {
         let fabric_planner = FabricPlanner::new(pool.clone());
+        let legacy_copy = LegacyCopyConfig::default();
         Self {
             pool,
             operation_repo,
@@ -634,7 +1001,20 @@ impl Orchestrator {
             migration_token_ttl: chv_common::migration_auth::DEFAULT_MIGRATION_TOKEN_TTL,
             allow_insecure_migration_authorization: false,
             migration_network_cidr: None,
+            legacy_copy: legacy_copy.clone(),
+            legacy_copy_registry: Mutex::new(LegacyCopyRegistry::new(legacy_copy)),
         }
+    }
+
+    /// #959 PR 3: install the `[orchestrator.legacy_copy]` policy from the
+    /// loaded control-plane config. Defaults (the `new` value) apply in every
+    /// test harness that does not care about the lane.
+    pub fn with_legacy_copy_config(mut self, config: LegacyCopyConfig) -> Self {
+        self.legacy_copy = config.clone();
+        if let Ok(registry) = self.legacy_copy_registry.get_mut() {
+            registry.config = config;
+        }
+        self
     }
 
     /// Declare the E09 migration-network segment. Unset refuses every
@@ -692,6 +1072,11 @@ impl Orchestrator {
                 _ = interval.tick() => {}
                 _ = shutdown_rx.changed() => {
                     info!("orchestrator shutting down");
+                    // #959 PR 3: cancel queued copies without sending them and
+                    // abort running tasks without writing terminal state. The
+                    // claimed rows stay `Running` and recover through the
+                    // reaper's orphan path (the existing 600 s grace).
+                    self.shutdown_legacy_copy_lane();
                     break;
                 }
             }
@@ -815,6 +1200,12 @@ impl Orchestrator {
             cm.record_pending_operations(pending_ops as u32);
         }
 
+        // #959 PR 3: apply results the supervised copy tasks posted since the
+        // last tick, then heartbeat live copies before the reaper runs. Both
+        // steps are tick-owned and bounded; neither awaits a copy, and an
+        // outcome-application failure never aborts the tick.
+        self.drain_legacy_copy_outcomes().await;
+        self.heartbeat_legacy_copies().await;
         self.reap_stuck_operations().await?;
         self.check_node_liveness().await?;
 
@@ -932,6 +1323,25 @@ impl Orchestrator {
         // `orchestrator_operations_superseded_total` instead.
         metrics::gauge!("orchestrator_operations_accepted").set(rows.len() as f64);
 
+        // #959 PR 3: split the claim into the supervised legacy-copy lane and
+        // everything else. Eligibility is decided here, at claim time, from
+        // one bounded capability lookup for the whole batch — never a
+        // per-row query. Ineligible copies keep the inline dispatch path.
+        let offloadable = self.legacy_copy_operation_ids(&rows).await;
+        let mut inline_rows = Vec::with_capacity(rows.len());
+        for row in rows {
+            if offloadable.contains(&row.operation_id) {
+                self.admit_legacy_copy(row).await?;
+            } else {
+                inline_rows.push(row);
+            }
+        }
+        // Start as many admitted copies as the global/per-node budgets allow
+        // before the inline join, so a busy lane never delays an
+        // administrative dispatch on another node.
+        self.pump_legacy_copy_lane().await?;
+        let rows = inline_rows;
+
         type DispatchFut<'a> = std::pin::Pin<
             Box<dyn std::future::Future<Output = (usize, Result<(), ChvError>, f64)> + Send + 'a>,
         >;
@@ -973,240 +1383,8 @@ impl Orchestrator {
             .record(duration);
 
             if let Err(e) = dispatch_result {
-                warn!(
-                    operation_id = %row.operation_id,
-                    operation_type = %row.operation_type,
-                    error = %e,
-                    "dispatch failed"
-                );
-
-                // #378 §7 fast-fail: gRPC UNIMPLEMENTED is terminal-class
-                // for this method on this peer — a verbatim retry can never
-                // succeed — so the operation must NOT enter the shared
-                // retry arm. This bypass is load-bearing: the retry arm
-                // below calls `mark_dispatch_failure_for_retry`, whose
-                // predicate would RESURRECT the terminal `Failed` row
-                // `dispatch_operation` writes for this class back to
-                // `RetryPending`. The terminal row (Failed /
-                // UNSUPPORTED_BY_AGENT, carrying the agent's refusal
-                // message) is written in `dispatch_operation`'s error arm
-                // before the error propagates here.
-                if matches!(e, ChvError::Unimplemented { .. }) {
-                    info!(
-                        operation_id = %row.operation_id,
-                        operation_type = %row.operation_type,
-                        "dispatch refused with Unimplemented: operation failed terminally without retry"
-                    );
-                    // The terminal `Failed/UNSUPPORTED_BY_AGENT` status and the
-                    // snapshot-marker clear were committed together in
-                    // `dispatch_operation`'s non-retryable arm (#988 round 2).
-                    continue;
-                }
-
-                // #801: a dispatch the agent refused because a newer
-                // mutation already reached its journal must not consume the
-                // retry budget either. Re-evaluate the ordering predicate
-                // first: it is the same authoritative check the
-                // pre-dispatch discard applies, so a row that a newer
-                // accepted/succeeded lifecycle intent replaced is
-                // terminalised as `Stale` now (naming that intent). Rows
-                // that are still the newest intent (for example a
-                // transient transport failure) fall through to the arm
-                // below unchanged.
-                if self.terminalise_if_superseded(row).await {
-                    continue;
-                }
-
-                // #801: the agent's journaled-generation fence is
-                // deterministic for the offered intent, and the agent
-                // tags that refusal in status metadata (so this does not
-                // depend on message text). If no newer intent is on
-                // record here, this control plane's view is below the
-                // agent's journal high-water — for example after a
-                // database restore — and the row can never apply.
-                // Terminalise it `Stale` with its own cause instead of
-                // retrying a refused intent until the retry budget runs
-                // out.
-                if let ChvError::StaleGenerationRefused { reason } = &e {
-                    info!(
-                        operation_id = %row.operation_id,
-                        operation_type = %row.operation_type,
-                        reason = %reason,
-                        "dispatch refused on the journaled-generation fence with no newer intent on record; marking Stale without retry"
-                    );
-                    if let Err(err) = self.mark_stale_generation(row, reason, now_unix_ms()).await {
-                        error!(
-                            operation_id = %row.operation_id,
-                            error = %err,
-                            "failed to mark a fenced operation Stale after a dispatch failure"
-                        );
-                    }
-                    continue;
-                }
-
-                // MigrateVm has its own durable retry classification. A
-                // post-send row must not re-enter the retry arm (the generic
-                // arm has no status guard and would resurrect the Failed
-                // operation), and an in-flight row belongs to recovery or
-                // the reaper, not to a second state machine.
-                if row.operation_type == "MigrateVm" {
-                    let migration_id = format!("mig-{}", row.operation_id);
-                    match crate::migration::migration_retry_disposition(&self.pool, &migration_id)
-                        .await
-                    {
-                        Ok(crate::migration::MigrationRetryDisposition::RestartPreSend) => {}
-                        Ok(disposition) => {
-                            info!(
-                                operation_id = %row.operation_id,
-                                ?disposition,
-                                "migration dispatch is not retryable; leaving the terminal operation"
-                            );
-                            continue;
-                        }
-                        Err(err) => {
-                            warn!(
-                                operation_id = %row.operation_id,
-                                error = %err,
-                                "failed to classify migration retry; falling back to the generic arm"
-                            );
-                        }
-                    }
-                }
-
-                // #938 review: a remaining dispatch error for a core-managed
-                // async execution operation leaves its execution state
-                // UNKNOWN (the agent may have journaled and started the copy
-                // before the ack or connection was lost). Do not let the
-                // generic arm consume the retry budget and then terminalise
-                // Failed + clear the snapshot marker. Keep observing instead;
-                // `poll_core_operation_execution` schedules normal backoff and
-                // switches to the degraded cadence once the execution window
-                // is exceeded. The deterministic arms above (Unimplemented,
-                // StaleGenerationRefused, superseded intent) still terminalise.
-                if matches!(
-                    row.operation_type.as_str(),
-                    "SnapshotVolume" | "CloneVolume" | "SnapshotVm"
-                ) {
-                    if let Err(poll_err) = self
-                        .poll_core_operation_execution(
-                            row,
-                            "core-managed operation dispatch failed; execution state is unknown",
-                        )
-                        .await
-                    {
-                        error!(
-                            operation_id = %row.operation_id,
-                            operation_type = %row.operation_type,
-                            error = %poll_err,
-                            "failed to keep observing a core-managed operation after a dispatch error"
-                        );
-                    }
-                    continue;
-                }
-
-                // Check current retry count
-                let retry_count: i32 =
-                    sqlx::query_scalar("SELECT retry_count FROM operations WHERE operation_id = ?")
-                        .bind(&row.operation_id)
-                        .fetch_one(&self.pool)
-                        .await
-                        .unwrap_or(0);
-
-                let new_retry_count = retry_count + 1;
-                if new_retry_count <= MAX_DISPATCH_RETRIES {
-                    // Schedule retry with exponential backoff: 10s, 20s, 40s.
-                    // #988 round 2: this is the ONLY write for a retryable
-                    // dispatch failure — no intermediate terminal
-                    // `Failed/AGENT_REJECTED` row exists, so a crash cannot
-                    // strand a terminal row the claim predicates never select
-                    // again while its snapshot marker stays set.
-                    let backoff_secs = 10i64 * (1 << (new_retry_count - 1));
-                    let next_retry =
-                        time::OffsetDateTime::now_utc() + time::Duration::seconds(backoff_secs);
-                    let op_id = OperationId::new(row.operation_id.clone()).map_err(|e| {
-                        ChvError::Internal {
-                            reason: format!("invalid operation_id: {e}"),
-                        }
-                    })?;
-                    let retry_error_code = if matches!(e, ChvError::Unimplemented { .. }) {
-                        UNSUPPORTED_BY_AGENT_ERROR_CODE
-                    } else {
-                        "AGENT_REJECTED"
-                    };
-                    match self
-                        .operation_repo
-                        .mark_dispatch_failure_for_retry(
-                            &op_id,
-                            new_retry_count,
-                            &chv_common::datetime::format_rfc3339(next_retry),
-                            retry_error_code,
-                            &e.to_string(),
-                            now_unix_ms(),
-                        )
-                        .await
-                    {
-                        Err(retry_err) => {
-                            error!(
-                                operation_id = %row.operation_id,
-                                error = %retry_err,
-                                "failed to mark operation for retry"
-                            );
-                        }
-                        Ok(false) => {
-                            // A concurrent writer terminalised the row (for
-                            // example node removal). Its outcome and marker
-                            // clear stand; do not resurrect it.
-                            info!(
-                                operation_id = %row.operation_id,
-                                "operation is no longer retryable; leaving its terminal state"
-                            );
-                        }
-                        Ok(true) => {
-                            info!(
-                                operation_id = %row.operation_id,
-                                retry = new_retry_count,
-                                next_retry_at = %chv_common::datetime::format_rfc3339(next_retry),
-                                "operation scheduled for retry"
-                            );
-                        }
-                    }
-                } else {
-                    // Permanently failed after exhausting retries. #988 round
-                    // 2: the terminal status and the snapshot-marker clear
-                    // (plus the Attach/Detach topology revert, when present)
-                    // commit in one transaction, so no crash window can leave
-                    // a terminal row with a live marker.
-                    let status_update = OperationStatusUpdateInput {
-                        operation_id: OperationId::new(row.operation_id.clone()).map_err(|e| {
-                            ChvError::Internal {
-                                reason: format!("invalid operation_id: {e}"),
-                            }
-                        })?,
-                        status: OperationStatus::Failed,
-                        error_code: Some("DISPATCH_FAILED".into()),
-                        error_message: Some(format!(
-                            "permanently failed after {} retries: {}",
-                            MAX_DISPATCH_RETRIES, e
-                        )),
-                        observed_generation: None,
-                        updated_by: Some("orchestrator".into()),
-                        updated_unix_ms: now_unix_ms(),
-                    };
-                    if let Err(update_err) = self
-                        .complete_terminal_and_clear_snapshot_intent(
-                            row,
-                            &status_update,
-                            TerminalStatusGuard::Unconditional,
-                        )
-                        .await
-                    {
-                        error!(
-                            operation_id = %row.operation_id,
-                            error = %update_err,
-                            "failed to update operation status after exhausting retries"
-                        );
-                    }
-                }
+                self.handle_dispatch_error(row, &e, DispatchLane::Inline)
+                    .await?;
             }
         }
 
@@ -1223,6 +1401,1227 @@ impl Orchestrator {
         self.redrive_failed_creates().await?;
 
         Ok(())
+    }
+
+    /// Shared dispatch-failure classification for the inline and supervised
+    /// legacy-copy lanes (#959 PR 3). The body is the tick's historical
+    /// post-dispatch error handling, moved here verbatim so a pre-send copy
+    /// failure follows the ordinary bounded-retry/exhaustion policy instead of
+    /// a second copy of it. `lane` only suppresses the core-managed execution
+    /// observation for the legacy-copy lane: a pre-send copy failure was never
+    /// journaled on a Core executor.
+    async fn handle_dispatch_error(
+        &self,
+        row: &AcceptedOperationRow,
+        e: &ChvError,
+        lane: DispatchLane,
+    ) -> Result<(), ChvError> {
+        warn!(
+            operation_id = %row.operation_id,
+            operation_type = %row.operation_type,
+            error = %e,
+            "dispatch failed"
+        );
+
+        // #378 §7 fast-fail: gRPC UNIMPLEMENTED is terminal-class
+        // for this method on this peer — a verbatim retry can never
+        // succeed — so the operation must NOT enter the shared
+        // retry arm. This bypass is load-bearing: the retry arm
+        // below calls `mark_dispatch_failure_for_retry`, whose
+        // predicate would RESURRECT the terminal `Failed` row
+        // `dispatch_operation` writes for this class back to
+        // `RetryPending`. The terminal row (Failed /
+        // UNSUPPORTED_BY_AGENT, carrying the agent's refusal
+        // message) is written in `dispatch_operation`'s error arm
+        // before the error propagates here.
+        if matches!(e, ChvError::Unimplemented { .. }) {
+            info!(
+                operation_id = %row.operation_id,
+                operation_type = %row.operation_type,
+                "dispatch refused with Unimplemented: operation failed terminally without retry"
+            );
+            // The terminal `Failed/UNSUPPORTED_BY_AGENT` status and the
+            // snapshot-marker clear were committed together in
+            // `dispatch_operation`'s non-retryable arm (#988 round 2).
+            return Ok(());
+        }
+
+        // #801: a dispatch the agent refused because a newer
+        // mutation already reached its journal must not consume the
+        // retry budget either. Re-evaluate the ordering predicate
+        // first: it is the same authoritative check the
+        // pre-dispatch discard applies, so a row that a newer
+        // accepted/succeeded lifecycle intent replaced is
+        // terminalised as `Stale` now (naming that intent). Rows
+        // that are still the newest intent (for example a
+        // transient transport failure) fall through to the arm
+        // below unchanged.
+        if self.terminalise_if_superseded(row).await {
+            return Ok(());
+        }
+
+        // #801: the agent's journaled-generation fence is
+        // deterministic for the offered intent, and the agent
+        // tags that refusal in status metadata (so this does not
+        // depend on message text). If no newer intent is on
+        // record here, this control plane's view is below the
+        // agent's journal high-water — for example after a
+        // database restore — and the row can never apply.
+        // Terminalise it `Stale` with its own cause instead of
+        // retrying a refused intent until the retry budget runs
+        // out.
+        if let ChvError::StaleGenerationRefused { reason } = e {
+            info!(
+                operation_id = %row.operation_id,
+                operation_type = %row.operation_type,
+                reason = %reason,
+                "dispatch refused on the journaled-generation fence with no newer intent on record; marking Stale without retry"
+            );
+            if let Err(err) = self.mark_stale_generation(row, reason, now_unix_ms()).await {
+                error!(
+                    operation_id = %row.operation_id,
+                    error = %err,
+                    "failed to mark a fenced operation Stale after a dispatch failure"
+                );
+            }
+            return Ok(());
+        }
+
+        // MigrateVm has its own durable retry classification. A
+        // post-send row must not re-enter the retry arm (the generic
+        // arm has no status guard and would resurrect the Failed
+        // operation), and an in-flight row belongs to recovery or
+        // the reaper, not to a second state machine.
+        if row.operation_type == "MigrateVm" {
+            let migration_id = format!("mig-{}", row.operation_id);
+            match crate::migration::migration_retry_disposition(&self.pool, &migration_id).await {
+                Ok(crate::migration::MigrationRetryDisposition::RestartPreSend) => {}
+                Ok(disposition) => {
+                    info!(
+                        operation_id = %row.operation_id,
+                        ?disposition,
+                        "migration dispatch is not retryable; leaving the terminal operation"
+                    );
+                    return Ok(());
+                }
+                Err(err) => {
+                    warn!(
+                        operation_id = %row.operation_id,
+                        error = %err,
+                        "failed to classify migration retry; falling back to the generic arm"
+                    );
+                }
+            }
+        }
+
+        // #938 review: a remaining dispatch error for a core-managed
+        // async execution operation leaves its execution state
+        // UNKNOWN (the agent may have journaled and started the copy
+        // before the ack or connection was lost). Do not let the
+        // generic arm consume the retry budget and then terminalise
+        // Failed + clear the snapshot marker. Keep observing instead;
+        // `poll_core_operation_execution` schedules normal backoff and
+        // switches to the degraded cadence once the execution window
+        // is exceeded. The deterministic arms above (Unimplemented,
+        // StaleGenerationRefused, superseded intent) still terminalise.
+        if !lane.is_supervised()
+            && matches!(
+                row.operation_type.as_str(),
+                "SnapshotVolume" | "CloneVolume" | "SnapshotVm"
+            )
+        {
+            if let Err(poll_err) = self
+                .poll_core_operation_execution(
+                    row,
+                    "core-managed operation dispatch failed; execution state is unknown",
+                )
+                .await
+            {
+                error!(
+                    operation_id = %row.operation_id,
+                    operation_type = %row.operation_type,
+                    error = %poll_err,
+                    "failed to keep observing a core-managed operation after a dispatch error"
+                );
+            }
+            return Ok(());
+        }
+
+        // Check current retry count
+        let retry_count: i32 =
+            sqlx::query_scalar("SELECT retry_count FROM operations WHERE operation_id = ?")
+                .bind(&row.operation_id)
+                .fetch_one(&self.pool)
+                .await
+                .unwrap_or(0);
+
+        let new_retry_count = retry_count + 1;
+        if new_retry_count <= MAX_DISPATCH_RETRIES {
+            // Schedule retry with exponential backoff: 10s, 20s, 40s.
+            // #988 round 2: this is the ONLY write for a retryable
+            // dispatch failure — no intermediate terminal
+            // `Failed/AGENT_REJECTED` row exists, so a crash cannot
+            // strand a terminal row the claim predicates never select
+            // again while its snapshot marker stays set.
+            let backoff_secs = 10i64 * (1 << (new_retry_count - 1));
+            let next_retry =
+                time::OffsetDateTime::now_utc() + time::Duration::seconds(backoff_secs);
+            let op_id =
+                OperationId::new(row.operation_id.clone()).map_err(|e| ChvError::Internal {
+                    reason: format!("invalid operation_id: {e}"),
+                })?;
+            let retry_error_code = if matches!(e, ChvError::Unimplemented { .. }) {
+                UNSUPPORTED_BY_AGENT_ERROR_CODE
+            } else {
+                "AGENT_REJECTED"
+            };
+            match self
+                .operation_repo
+                .mark_dispatch_failure_for_retry(
+                    &op_id,
+                    new_retry_count,
+                    &chv_common::datetime::format_rfc3339(next_retry),
+                    retry_error_code,
+                    &e.to_string(),
+                    now_unix_ms(),
+                )
+                .await
+            {
+                Err(retry_err) => {
+                    error!(
+                        operation_id = %row.operation_id,
+                        error = %retry_err,
+                        "failed to mark operation for retry"
+                    );
+                }
+                Ok(false) => {
+                    // A concurrent writer terminalised the row (for
+                    // example node removal). Its outcome and marker
+                    // clear stand; do not resurrect it.
+                    info!(
+                        operation_id = %row.operation_id,
+                        "operation is no longer retryable; leaving its terminal state"
+                    );
+                }
+                Ok(true) => {
+                    info!(
+                        operation_id = %row.operation_id,
+                        retry = new_retry_count,
+                        next_retry_at = %chv_common::datetime::format_rfc3339(next_retry),
+                        "operation scheduled for retry"
+                    );
+                }
+            }
+        } else {
+            // Permanently failed after exhausting retries. #988 round
+            // 2: the terminal status and the snapshot-marker clear
+            // (plus the Attach/Detach topology revert, when present)
+            // commit in one transaction, so no crash window can leave
+            // a terminal row with a live marker.
+            let status_update = OperationStatusUpdateInput {
+                operation_id: OperationId::new(row.operation_id.clone()).map_err(|e| {
+                    ChvError::Internal {
+                        reason: format!("invalid operation_id: {e}"),
+                    }
+                })?,
+                status: OperationStatus::Failed,
+                error_code: Some("DISPATCH_FAILED".into()),
+                error_message: Some(format!(
+                    "permanently failed after {} retries: {}",
+                    MAX_DISPATCH_RETRIES, e
+                )),
+                observed_generation: None,
+                updated_by: Some("orchestrator".into()),
+                updated_unix_ms: now_unix_ms(),
+            };
+            if let Err(update_err) = self
+                .complete_terminal_and_clear_snapshot_intent(
+                    row,
+                    &status_update,
+                    TerminalStatusGuard::Unconditional,
+                )
+                .await
+            {
+                error!(
+                    operation_id = %row.operation_id,
+                    error = %update_err,
+                    "failed to update operation status after exhausting retries"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// #959 PR 3: operation types the supervised legacy-copy lane may own.
+    fn is_legacy_copy_operation(operation_type: &str) -> bool {
+        matches!(
+            operation_type,
+            "SnapshotVolume" | "CloneVolume" | "RestoreVolume"
+        )
+    }
+
+    /// #959 PR 3: one bounded capability lookup for the whole claim batch.
+    ///
+    /// Returns the operation ids that may be offloaded: a legacy-authority
+    /// node that advertised the PR 2 replay fence. Everything else keeps the
+    /// inline path. A lookup failure fails closed (inline dispatch), never
+    /// guessed.
+    async fn legacy_copy_operation_ids(&self, rows: &[AcceptedOperationRow]) -> HashSet<String> {
+        let node_ids: Vec<String> = rows
+            .iter()
+            .filter(|row| {
+                Self::is_legacy_copy_operation(&row.operation_type) && row.node_id.is_some()
+            })
+            .filter_map(|row| row.node_id.clone())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        if node_ids.is_empty() {
+            return HashSet::new();
+        }
+        let placeholders = std::iter::repeat_n("?", node_ids.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT node_id FROM node_inventory \
+             WHERE node_id IN ({placeholders}) \
+               AND authority_mode = ? \
+               AND legacy_copy_replay_v1 <> 0"
+        );
+        let mut query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql));
+        for node_id in &node_ids {
+            query = query.bind(node_id);
+        }
+        let eligible_nodes: HashSet<String> = match query
+            .bind(chv_controlplane_store::AUTHORITY_MODE_LEGACY)
+            .fetch_all(&self.pool)
+            .await
+        {
+            Ok(nodes) => nodes.into_iter().collect(),
+            Err(error) => {
+                warn!(
+                    error = %error,
+                    "failed to resolve legacy-copy capability for the claim batch; keeping every copy inline"
+                );
+                return HashSet::new();
+            }
+        };
+        rows.iter()
+            .filter(|row| {
+                Self::is_legacy_copy_operation(&row.operation_type)
+                    && row
+                        .node_id
+                        .as_ref()
+                        .is_some_and(|node_id| eligible_nodes.contains(node_id))
+            })
+            .map(|row| row.operation_id.clone())
+            .collect()
+    }
+
+    /// The copy-scaled deadline for a claimed row. Exposed to the crate so the
+    /// supervision tests can pin target-capacity scaling and the unknown-size
+    /// ceiling without sleeping for minutes.
+    fn legacy_copy_deadline(&self, row: &AcceptedOperationRow) -> Duration {
+        self.legacy_copy.copy_deadline(row.volume_capacity_bytes)
+    }
+
+    fn legacy_copy_task_context(&self) -> LegacyCopyTaskContext {
+        LegacyCopyTaskContext {
+            pool: self.pool.clone(),
+            operation_repo: self.operation_repo.clone(),
+            agent_transport: self.agent_transport.clone(),
+            node_client_pool: self.node_client_pool.clone(),
+            config: self.legacy_copy.clone(),
+        }
+    }
+
+    fn set_legacy_copy_gauges(registry: &LegacyCopyRegistry) {
+        metrics::gauge!("orchestrator_legacy_copy_queue_depth").set(registry.queued.len() as f64);
+        metrics::gauge!("orchestrator_legacy_copy_running").set(registry.running.len() as f64);
+    }
+
+    /// Spawn one copy task and register it as running. The caller holds the
+    /// registry lock; `tokio::spawn` and the map insert are synchronous, so no
+    /// lock is held across an `.await`.
+    fn spawn_legacy_copy_locked(
+        registry: &mut LegacyCopyRegistry,
+        context: &LegacyCopyTaskContext,
+        row: AcceptedOperationRow,
+        node_id: String,
+        attempt_id: u64,
+    ) {
+        let started_at = Instant::now();
+        let operation_id = row.operation_id.clone();
+        let task_context = context.clone();
+        let task_row = row.clone();
+        let task_node_id = node_id.clone();
+        let outcomes_tx = registry.outcomes_tx.clone();
+        let join = tokio::spawn(async move {
+            let (outcome, send_started) = task_context.dispatch(&task_row, &task_node_id).await;
+            let _ = outcomes_tx.send(CopyOutcome {
+                operation_id: task_row.operation_id.clone(),
+                attempt_id,
+                row: task_row,
+                node_id: task_node_id,
+                outcome,
+                send_started,
+            });
+        });
+        registry.running.insert(
+            operation_id,
+            RunningCopy {
+                attempt_id,
+                row: row.clone(),
+                node_id,
+                started_at,
+                last_heartbeat: started_at,
+                join,
+            },
+        );
+    }
+
+    /// Admit one claimed copy: start it now, queue it within `max_queued`, or
+    /// defer the row without recording a dispatch attempt.
+    async fn admit_legacy_copy(&self, row: AcceptedOperationRow) -> Result<(), ChvError> {
+        let Some(node_id) = row.node_id.clone() else {
+            return self
+                .defer_legacy_copy(&row, "legacy copy has no target node", "deferred_no_node")
+                .await;
+        };
+        let context = self.legacy_copy_task_context();
+        let admission = {
+            let mut registry = self
+                .legacy_copy_registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if registry.shutting_down {
+                LegacyCopyAdmission::DeferredShuttingDown
+            } else if registry.has_node_slot(&node_id) {
+                let attempt_id = registry.next_attempt_id();
+                Self::spawn_legacy_copy_locked(
+                    &mut registry,
+                    &context,
+                    row.clone(),
+                    node_id,
+                    attempt_id,
+                );
+                LegacyCopyAdmission::Started
+            } else if registry.queued.len() < registry.config.max_queued as usize {
+                let attempt_id = registry.next_attempt_id();
+                let now = Instant::now();
+                registry.queued.push_back(QueuedCopy {
+                    row: row.clone(),
+                    node_id,
+                    enqueued_at: now,
+                    last_heartbeat: now,
+                    attempt_id,
+                });
+                LegacyCopyAdmission::Queued
+            } else {
+                LegacyCopyAdmission::DeferredQueueFull
+            }
+        };
+        metrics::counter!(
+            "orchestrator_legacy_copy_admissions_total",
+            "result" => match admission {
+                LegacyCopyAdmission::Started => "started",
+                LegacyCopyAdmission::Queued => "queued",
+                LegacyCopyAdmission::DeferredQueueFull => "deferred_queue_full",
+                LegacyCopyAdmission::DeferredShuttingDown => "deferred_shutdown",
+            },
+        )
+        .increment(1);
+        match admission {
+            LegacyCopyAdmission::Started | LegacyCopyAdmission::Queued => {
+                let registry = self
+                    .legacy_copy_registry
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                Self::set_legacy_copy_gauges(&registry);
+                Ok(())
+            }
+            LegacyCopyAdmission::DeferredQueueFull => {
+                self.defer_legacy_copy(
+                    &row,
+                    "legacy copy queue is full; deferring without dispatching",
+                    "deferred_queue_full",
+                )
+                .await
+            }
+            LegacyCopyAdmission::DeferredShuttingDown => {
+                self.defer_legacy_copy(
+                    &row,
+                    "orchestrator is shutting down; not admitting legacy copies",
+                    "deferred_shutdown",
+                )
+                .await
+            }
+        }
+    }
+
+    /// Start queued copies while a global and that node's slot are free,
+    /// scanning past a saturated node, and defer queue waits that expired.
+    async fn pump_legacy_copy_lane(&self) -> Result<(), ChvError> {
+        let context = self.legacy_copy_task_context();
+        let mut deferrals: Vec<(AcceptedOperationRow, &'static str)> = Vec::new();
+        {
+            let mut registry = self
+                .legacy_copy_registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let queue_timeout = Duration::from_secs(registry.config.queue_timeout_seconds);
+            let mut index = 0;
+            while index < registry.queued.len() {
+                if !registry.has_global_slot() {
+                    break;
+                }
+                if registry.queued[index].enqueued_at.elapsed() >= queue_timeout {
+                    let queued = registry
+                        .queued
+                        .remove(index)
+                        .expect("queue index is in bounds");
+                    metrics::counter!(
+                        "orchestrator_legacy_copy_admissions_total",
+                        "result" => "deferred_queue_timeout",
+                    )
+                    .increment(1);
+                    metrics::counter!("orchestrator_legacy_copy_queue_timeouts_total").increment(1);
+                    deferrals.push((
+                        queued.row,
+                        "legacy copy queue wait expired; deferring without dispatching",
+                    ));
+                    continue;
+                }
+                let node_id = registry.queued[index].node_id.clone();
+                if !registry.has_node_slot(&node_id) {
+                    // This node is saturated; a later queued copy may belong
+                    // to a node with a free slot.
+                    index += 1;
+                    continue;
+                }
+                let queued = registry
+                    .queued
+                    .remove(index)
+                    .expect("queue index is in bounds");
+                let queue_wait_seconds = queued.enqueued_at.elapsed().as_secs_f64();
+                metrics::histogram!("orchestrator_legacy_copy_queue_wait_seconds")
+                    .record(queue_wait_seconds);
+                info!(
+                    operation_id = %queued.row.operation_id,
+                    operation_type = %queued.row.operation_type,
+                    resource_id = %queued.row.resource_id,
+                    node_id = %queued.node_id,
+                    attempt_id = queued.attempt_id,
+                    capacity_bytes = ?queued.row.volume_capacity_bytes,
+                    queue_wait_seconds,
+                    "supervised legacy copy left the queue for a free slot"
+                );
+                metrics::counter!(
+                    "orchestrator_legacy_copy_admissions_total",
+                    "result" => "started_from_queue",
+                )
+                .increment(1);
+                Self::spawn_legacy_copy_locked(
+                    &mut registry,
+                    &context,
+                    queued.row,
+                    queued.node_id,
+                    queued.attempt_id,
+                );
+            }
+            Self::set_legacy_copy_gauges(&registry);
+        }
+        for (row, reason) in deferrals {
+            self.defer_legacy_copy(&row, reason, "deferred_queue_timeout")
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Hand a claimed copy row back to the retry claim with `retry_count`
+    /// unchanged. No dispatch attempt was recorded: the RPC was never sent.
+    async fn defer_legacy_copy(
+        &self,
+        row: &AcceptedOperationRow,
+        reason: &str,
+        result_label: &'static str,
+    ) -> Result<(), ChvError> {
+        let operation_id =
+            OperationId::new(row.operation_id.clone()).map_err(|e| ChvError::Internal {
+                reason: format!("invalid operation_id: {e}"),
+            })?;
+        let retry_count: i32 =
+            sqlx::query_scalar("SELECT retry_count FROM operations WHERE operation_id = ?")
+                .bind(&row.operation_id)
+                .fetch_one(&self.pool)
+                .await
+                .unwrap_or(0);
+        let next_retry_at = chv_common::datetime::format_rfc3339(
+            time::OffsetDateTime::now_utc()
+                + time::Duration::seconds(LEGACY_COPY_QUEUE_DEFER_SECONDS),
+        );
+        self.operation_repo
+            .mark_for_retry(
+                &operation_id,
+                retry_count,
+                &next_retry_at,
+                reason,
+                now_unix_ms(),
+            )
+            .await
+            .map_err(|e| ChvError::Internal {
+                reason: format!(
+                    "failed to defer legacy copy {} ({result_label}): {e}",
+                    row.operation_id
+                ),
+            })?;
+        info!(
+            operation_id = %row.operation_id,
+            operation_type = %row.operation_type,
+            resource_id = %row.resource_id,
+            node_id = ?row.node_id,
+            retry_count,
+            retry_count_preserved = true,
+            dispatch_attempt_recorded = false,
+            result = result_label,
+            "{reason}"
+        );
+        Ok(())
+    }
+
+    /// #959 PR 3: leave a genuinely-executing copy non-terminal and schedule
+    /// the same operation id for a re-dispatch. PR 2's fence turns that
+    /// re-dispatch into an observation (or replays the cached terminal ack).
+    /// `retry_count` is read and written back unchanged; the `snapshot_op`
+    /// marker is never touched.
+    async fn observe_legacy_copy(
+        &self,
+        row: &AcceptedOperationRow,
+        observation_message: &str,
+    ) -> Result<(), ChvError> {
+        let operation_id =
+            OperationId::new(row.operation_id.clone()).map_err(|e| ChvError::Internal {
+                reason: format!("invalid operation_id: {e}"),
+            })?;
+        let retry_count: i32 =
+            sqlx::query_scalar("SELECT retry_count FROM operations WHERE operation_id = ?")
+                .bind(&row.operation_id)
+                .fetch_one(&self.pool)
+                .await
+                .unwrap_or(0);
+        let next_retry_at = chv_common::datetime::format_rfc3339(
+            time::OffsetDateTime::now_utc()
+                + time::Duration::seconds(LEGACY_COPY_OBSERVE_RETRY_SECONDS),
+        );
+        self.operation_repo
+            .mark_for_retry(
+                &operation_id,
+                retry_count,
+                &next_retry_at,
+                observation_message,
+                now_unix_ms(),
+            )
+            .await
+            .map_err(|e| ChvError::Internal {
+                reason: format!(
+                    "failed to schedule the legacy-copy observation for {}: {e}",
+                    row.operation_id
+                ),
+            })?;
+        metrics::counter!(
+            "orchestrator_legacy_copy_observations_total",
+            "operation" => row.operation_type.clone(),
+        )
+        .increment(1);
+        info!(
+            operation_id = %row.operation_id,
+            operation_type = %row.operation_type,
+            resource_id = %row.resource_id,
+            node_id = ?row.node_id,
+            retry_count,
+            retry_count_preserved = true,
+            next_retry_at = %next_retry_at,
+            "{observation_message}"
+        );
+        Ok(())
+    }
+
+    /// Drain ready outcomes and apply each result individually. No failure
+    /// escapes into the tick: an application failure is counted, logged and
+    /// retained in `retry_outcomes` for a later tick. Afterwards, finished
+    /// tasks that never posted an outcome are routed through the ambiguous
+    /// observation path.
+    async fn drain_legacy_copy_outcomes(&self) {
+        // Retry older application failures first, then this tick's results.
+        let retries = self.take_retry_outcomes();
+        for outcome in retries {
+            self.apply_legacy_copy_outcome_or_requeue(outcome).await;
+        }
+        let ready = self.take_ready_outcomes();
+        for outcome in ready {
+            self.apply_legacy_copy_outcome_or_requeue(outcome).await;
+        }
+        self.reap_abandoned_legacy_copy_tasks().await;
+    }
+
+    fn take_ready_outcomes(&self) -> Vec<CopyOutcome> {
+        let mut registry = self
+            .legacy_copy_registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut outcomes = Vec::new();
+        while let Ok(outcome) = registry.outcomes_rx.try_recv() {
+            outcomes.push(outcome);
+        }
+        outcomes
+    }
+
+    fn take_retry_outcomes(&self) -> Vec<CopyOutcome> {
+        let mut registry = self
+            .legacy_copy_registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        registry.retry_outcomes.drain(..).collect()
+    }
+
+    /// Apply one outcome; on failure keep it for the next tick. Retry-queue
+    /// overflow is itself handled as an ambiguous copy rather than dropped,
+    /// so no completed task can permanently hold a lane slot.
+    async fn apply_legacy_copy_outcome_or_requeue(&self, outcome: CopyOutcome) {
+        let operation_id = outcome.operation_id.clone();
+        let attempt_id = outcome.attempt_id;
+        let node_id = outcome.node_id.clone();
+        match self.apply_legacy_copy_outcome(outcome).await {
+            Ok(()) => {}
+            Err(boxed) => {
+                let (outcome, error) = *boxed;
+                metrics::counter!("orchestrator_legacy_copy_outcome_apply_failures_total")
+                    .increment(1);
+                warn!(
+                    operation_id = %operation_id,
+                    attempt_id,
+                    node_id = %node_id,
+                    error = %error,
+                    "failed to apply a supervised legacy-copy outcome; retaining it for the next tick"
+                );
+                match self.requeue_failed_outcome(outcome) {
+                    RequeueOutcome::Queued => {}
+                    RequeueOutcome::Vanished => {
+                        metrics::counter!("orchestrator_legacy_copy_requeue_vanished_total")
+                            .increment(1);
+                        warn!(
+                            operation_id = %operation_id,
+                            attempt_id,
+                            node_id = %node_id,
+                            "failed to requeue a supervised legacy-copy outcome: its running entry vanished; dropping the outcome"
+                        );
+                    }
+                    RequeueOutcome::Overflow(overflow) => {
+                        let overflow = *overflow;
+                        warn!(
+                            operation_id = %operation_id,
+                            attempt_id,
+                            node_id = %node_id,
+                            "legacy-copy outcome retry queue is full; observing the copy through the replay fence"
+                        );
+                        self.abandon_legacy_copy_outcome(
+                            overflow,
+                            "outcome application failed and the retry queue is full; observing the copy through the replay fence",
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Retain a failed outcome while its `RunningCopy` still owns the slot.
+    /// The retry queue is bounded by the lane width; a full queue hands the
+    /// outcome back so the caller can observe it, and a vanished owner is
+    /// reported distinctly instead of being treated as a successful queue.
+    fn requeue_failed_outcome(&self, outcome: CopyOutcome) -> RequeueOutcome {
+        let mut registry = self
+            .legacy_copy_registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let still_running = registry
+            .running
+            .get(&outcome.operation_id)
+            .is_some_and(|running| {
+                running.attempt_id == outcome.attempt_id && running.node_id == outcome.node_id
+            });
+        if !still_running {
+            return RequeueOutcome::Vanished;
+        }
+        if registry.retry_outcomes.len() < registry.config.max_concurrent.max(1) as usize {
+            registry.retry_outcomes.push_back(outcome);
+            RequeueOutcome::Queued
+        } else {
+            RequeueOutcome::Overflow(Box::new(outcome))
+        }
+    }
+
+    async fn abandon_legacy_copy_outcome(&self, outcome: CopyOutcome, reason: &str) {
+        self.abandon_legacy_copy(&outcome.row, outcome.attempt_id, &outcome.node_id, reason)
+            .await;
+    }
+
+    /// Release a registry-owned entry and route the row through the
+    /// non-terminal observation path. Used for a task that ended without
+    /// posting an outcome (panic/unexpected abort) and for retry-queue
+    /// overflow: the copy may be live, so a later re-dispatch must be
+    /// answered by the PR 2 replay fence, never by a terminal write.
+    async fn abandon_legacy_copy(
+        &self,
+        row: &AcceptedOperationRow,
+        attempt_id: u64,
+        node_id: &str,
+        reason: &str,
+    ) {
+        let removed = {
+            let mut registry = self
+                .legacy_copy_registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let matches = registry
+                .running
+                .get(&row.operation_id)
+                .is_some_and(|running| {
+                    running.attempt_id == attempt_id && running.node_id == node_id
+                });
+            let removed = matches.then(|| {
+                registry
+                    .running
+                    .remove(&row.operation_id)
+                    .expect("checked above")
+            });
+            Self::set_legacy_copy_gauges(&registry);
+            removed
+        };
+        if removed.is_none() {
+            return;
+        }
+        metrics::counter!("orchestrator_legacy_copy_abandoned_tasks_total").increment(1);
+        warn!(
+            operation_id = %row.operation_id,
+            operation_type = %row.operation_type,
+            node_id,
+            attempt_id,
+            "{reason}"
+        );
+        if let Err(error) = self.observe_legacy_copy(row, reason).await {
+            error!(
+                operation_id = %row.operation_id,
+                node_id,
+                attempt_id,
+                error = %error,
+                "failed to schedule observation for an abandoned legacy-copy task; the orphan reaper will recover the row"
+            );
+        }
+    }
+
+    /// A task sends its outcome before it returns, and the outcome channel is
+    /// unbounded. Therefore a finished task that still has no outcome after
+    /// the channel has been drained (again, after observing the finish) has
+    /// panicked or aborted without reporting. Release its slot and observe
+    /// the copy instead of letting the entry be protected forever.
+    async fn reap_abandoned_legacy_copy_tasks(&self) {
+        let candidates = {
+            let registry = self
+                .legacy_copy_registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if registry.shutting_down || registry.running.is_empty() {
+                return;
+            }
+            let retry_ids: HashSet<&str> = registry
+                .retry_outcomes
+                .iter()
+                .map(|outcome| outcome.operation_id.as_str())
+                .collect();
+            registry
+                .running
+                .iter()
+                .filter(|(operation_id, running)| {
+                    running.join.is_finished() && !retry_ids.contains(operation_id.as_str())
+                })
+                .map(|(operation_id, running)| {
+                    (
+                        operation_id.clone(),
+                        running.attempt_id,
+                        running.node_id.clone(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        if candidates.is_empty() {
+            return;
+        }
+
+        // A finished task has already sent by the time `is_finished()` is
+        // true; take anything that raced the first drain before deciding it
+        // never reported.
+        let ready = self.take_ready_outcomes();
+        for outcome in ready {
+            self.apply_legacy_copy_outcome_or_requeue(outcome).await;
+        }
+
+        for (operation_id, attempt_id, node_id) in candidates {
+            let running = {
+                let mut registry = self
+                    .legacy_copy_registry
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let retried = registry
+                    .retry_outcomes
+                    .iter()
+                    .any(|outcome| outcome.operation_id == operation_id);
+                let matches = !retried
+                    && registry.running.get(&operation_id).is_some_and(|running| {
+                        running.attempt_id == attempt_id
+                            && running.node_id == node_id
+                            && running.join.is_finished()
+                    });
+                let running = matches.then(|| {
+                    registry
+                        .running
+                        .remove(&operation_id)
+                        .expect("checked above")
+                });
+                Self::set_legacy_copy_gauges(&registry);
+                running
+            };
+            let Some(running) = running else {
+                continue;
+            };
+            metrics::counter!("orchestrator_legacy_copy_abandoned_tasks_total").increment(1);
+            warn!(
+                operation_id = %operation_id,
+                operation_type = %running.row.operation_type,
+                node_id = %node_id,
+                attempt_id,
+                "supervised legacy-copy task ended without reporting an outcome; observing the copy through the replay fence"
+            );
+            if let Err(error) = self
+                .observe_legacy_copy(
+                    &running.row,
+                    "supervised legacy-copy task ended without reporting an outcome; observing the copy through the replay fence",
+                )
+                .await
+            {
+                error!(
+                    operation_id = %operation_id,
+                    node_id = %node_id,
+                    attempt_id,
+                    error = %error,
+                    "failed to schedule observation for an abandoned legacy-copy task; the orphan reaper will recover the row"
+                );
+            }
+        }
+    }
+
+    fn copy_outcome_label(
+        outcome: &Result<control_plane_node_api::control_plane_node_api::AckResponse, ChvError>,
+    ) -> &'static str {
+        match outcome {
+            Ok(ack) => match ack.result.as_ref().map(|meta| meta.status.as_str()) {
+                Some(status) if status.eq_ignore_ascii_case(chv_common::ACK_STATUS_IN_PROGRESS) => {
+                    "in_progress"
+                }
+                Some(status) if status.eq_ignore_ascii_case(chv_common::ACK_STATUS_OK) => "ok",
+                _ => "failed",
+            },
+            Err(ChvError::Unimplemented { .. }) => "unimplemented",
+            Err(ChvError::StaleGenerationRefused { .. }) => "stale_generation",
+            Err(ChvError::InvalidArgument { .. }) => "invalid_argument",
+            Err(ChvError::BackendUnavailable { .. }) => "ambiguous_transport",
+            Err(_) => "error",
+        }
+    }
+
+    /// Apply one task outcome. A result is accepted only if its `attempt_id`
+    /// still matches the running entry; duplicates and results from a
+    /// superseded attempt are counted and dropped.
+    ///
+    /// The running entry is removed only after the lifecycle write succeeds.
+    /// On failure the complete outcome is handed back to the caller, which
+    /// retains it for a later tick; keeping the entry registered (and
+    /// heartbeating) is what stops the reaper from stealing the row while the
+    /// application is retried.
+    async fn apply_legacy_copy_outcome(
+        &self,
+        outcome: CopyOutcome,
+    ) -> Result<(), Box<(CopyOutcome, ChvError)>> {
+        let running = {
+            let registry = self
+                .legacy_copy_registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            registry
+                .running
+                .get(&outcome.operation_id)
+                .filter(|running| {
+                    running.attempt_id == outcome.attempt_id && running.node_id == outcome.node_id
+                })
+                .map(|running| (running.started_at, running.attempt_id))
+        };
+        let Some((started_at, _attempt_id)) = running else {
+            metrics::counter!("orchestrator_legacy_copy_stale_results_total").increment(1);
+            warn!(
+                operation_id = %outcome.operation_id,
+                attempt_id = outcome.attempt_id,
+                node_id = %outcome.node_id,
+                "dropping a stale or duplicate legacy-copy result"
+            );
+            return Ok(());
+        };
+
+        let operation_id = match OperationId::new(outcome.operation_id.clone()) {
+            Ok(operation_id) => operation_id,
+            Err(error) => {
+                return Err(Box::new((
+                    outcome,
+                    ChvError::Internal {
+                        reason: format!("invalid operation_id: {error}"),
+                    },
+                )));
+            }
+        };
+
+        let mut ack_handled = false;
+        if !outcome.send_started {
+            if let Err(error) = &outcome.outcome {
+                match self.node_is_removed(&outcome.node_id).await {
+                    Ok(true) => {
+                        let status_update = OperationStatusUpdateInput {
+                            operation_id: operation_id.clone(),
+                            status: OperationStatus::Failed,
+                            error_code: Some("NODE_REMOVED".into()),
+                            error_message: Some(format!("node {} was removed", outcome.node_id)),
+                            observed_generation: None,
+                            updated_by: Some("orchestrator".into()),
+                            updated_unix_ms: now_unix_ms(),
+                        };
+                        if let Err(write_error) = self
+                            .complete_terminal_and_clear_snapshot_intent(
+                                &outcome.row,
+                                &status_update,
+                                TerminalStatusGuard::ActiveOnly,
+                            )
+                            .await
+                        {
+                            return Err(Box::new((outcome, write_error)));
+                        }
+                        warn!(
+                            operation_id = %outcome.operation_id,
+                            node_id = %outcome.node_id,
+                            error = %error,
+                            "supervised legacy copy failed pre-send because its node was removed"
+                        );
+                        ack_handled = true;
+                    }
+                    Ok(false) => {}
+                    Err(error) => return Err(Box::new((outcome, error))),
+                }
+            }
+        }
+
+        if !ack_handled {
+            let lane = DispatchLane::SupervisedLegacyCopy {
+                send_started: outcome.send_started,
+            };
+            match self
+                .apply_dispatch_ack(&outcome.row, &outcome.node_id, &outcome.outcome, lane)
+                .await
+            {
+                Ok(()) => {}
+                Err(DispatchAckError::Agent(error)) => {
+                    if let Err(handler_error) =
+                        self.handle_dispatch_error(&outcome.row, error, lane).await
+                    {
+                        return Err(Box::new((outcome, handler_error)));
+                    }
+                }
+                Err(DispatchAckError::Store(error)) => {
+                    return Err(Box::new((outcome, error)));
+                }
+            }
+        }
+
+        // The lifecycle write landed; only now release the lane slot.
+        let removed = {
+            let mut registry = self
+                .legacy_copy_registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let matches = registry
+                .running
+                .get(&outcome.operation_id)
+                .is_some_and(|running| {
+                    running.attempt_id == outcome.attempt_id && running.node_id == outcome.node_id
+                });
+            let removed = matches.then(|| {
+                registry
+                    .running
+                    .remove(&outcome.operation_id)
+                    .expect("checked above")
+            });
+            Self::set_legacy_copy_gauges(&registry);
+            removed
+        };
+        if removed.is_none() {
+            warn!(
+                operation_id = %outcome.operation_id,
+                attempt_id = outcome.attempt_id,
+                "legacy-copy running entry disappeared after its outcome applied"
+            );
+        }
+
+        let elapsed = started_at.elapsed();
+        let outcome_label = Self::copy_outcome_label(&outcome.outcome);
+        metrics::histogram!(
+            "orchestrator_legacy_copy_duration_seconds",
+            "operation" => outcome.row.operation_type.clone(),
+        )
+        .record(elapsed.as_secs_f64());
+        metrics::counter!(
+            "orchestrator_legacy_copy_attempts_total",
+            "operation" => outcome.row.operation_type.clone(),
+            "outcome" => outcome_label,
+        )
+        .increment(1);
+        if elapsed >= Duration::from_secs(LEGACY_COPY_LONG_RUNNING_SECONDS) {
+            metrics::counter!("orchestrator_legacy_copy_long_running_total").increment(1);
+            warn!(
+                operation_id = %outcome.operation_id,
+                operation_type = %outcome.row.operation_type,
+                node_id = %outcome.node_id,
+                attempt_id = outcome.attempt_id,
+                elapsed_seconds = elapsed.as_secs(),
+                "supervised legacy copy completed after a long run"
+            );
+        }
+        info!(
+            operation_id = %outcome.operation_id,
+            operation_type = %outcome.row.operation_type,
+            resource_id = %outcome.row.resource_id,
+            node_id = %outcome.node_id,
+            attempt_id = outcome.attempt_id,
+            capacity_bytes = ?outcome.row.volume_capacity_bytes,
+            deadline_seconds = self.legacy_copy_deadline(&outcome.row).as_secs(),
+            elapsed_seconds = elapsed.as_secs_f64(),
+            outcome = outcome_label,
+            send_started = outcome.send_started,
+            "supervised legacy-copy attempt completed"
+        );
+        Ok(())
+    }
+
+    /// Refresh `updated_at` for live copies at most once per minute so the
+    /// reaper's 600 s age predicates never reset a healthy multi-hour copy.
+    async fn heartbeat_legacy_copies(&self) {
+        let due: Vec<String> = {
+            let mut registry = self
+                .legacy_copy_registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let now = Instant::now();
+            let mut due: Vec<String> = registry
+                .running
+                .iter_mut()
+                .filter_map(|(operation_id, running)| {
+                    if now.duration_since(running.last_heartbeat) >= LEGACY_COPY_HEARTBEAT_INTERVAL
+                    {
+                        running.last_heartbeat = now;
+                        Some(operation_id.clone())
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for queued in &mut registry.queued {
+                if now.duration_since(queued.last_heartbeat) >= LEGACY_COPY_HEARTBEAT_INTERVAL {
+                    queued.last_heartbeat = now;
+                    due.push(queued.row.operation_id.clone());
+                }
+            }
+            due
+        };
+        for operation_id in due {
+            if let Err(error) = sqlx::query(
+                "UPDATE operations SET updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') \
+                 WHERE operation_id = ? AND status = 'Running'",
+            )
+            .bind(&operation_id)
+            .execute(&self.pool)
+            .await
+            {
+                warn!(
+                    operation_id = %operation_id,
+                    error = %error,
+                    "failed to heartbeat a live legacy copy"
+                );
+            }
+        }
+    }
+
+    /// #959 PR 3 shutdown: stop admitting, drop queued rows without sending,
+    /// and abort running tasks. No lifecycle state is written; the claimed
+    /// rows stay `Running` and recover through the reaper's orphan path.
+    fn shutdown_legacy_copy_lane(&self) {
+        let (queued, running) = {
+            let mut registry = self
+                .legacy_copy_registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            registry.shutting_down = true;
+            let queued = registry.queued.len();
+            registry.queued.clear();
+            let mut running = 0;
+            for (_, copy) in registry.running.drain() {
+                copy.join.abort();
+                running += 1;
+            }
+            Self::set_legacy_copy_gauges(&registry);
+            (queued, running)
+        };
+        if queued + running > 0 {
+            warn!(
+                queued,
+                running,
+                "cancelled supervised legacy copies without terminal writes; claimed rows recover through the orphan reaper path"
+            );
+        }
+    }
+
+    /// The generation a dispatch sends for a claimed row. Shared by the inline
+    /// path and the supervised copy task so both resolve `NULL` the same way.
+    async fn resolve_dispatch_generation(
+        pool: &StorePool,
+        row: &AcceptedOperationRow,
+    ) -> Result<String, ChvError> {
+        match row.desired_generation {
+            Some(generation) => Ok(generation.to_string()),
+            None => {
+                // Fetch the node's current observed_generation from the DB
+                // rather than defaulting to "1" which could cause stale
+                // operations.
+                let observed: Option<i64> = sqlx::query_scalar(
+                    "SELECT observed_generation FROM vm_observed_state WHERE vm_id = ?",
+                )
+                .bind(&row.resource_id)
+                .fetch_optional(pool)
+                .await
+                .map_err(|e| ChvError::Internal {
+                    reason: format!(
+                        "failed to fetch observed_generation for {}: {e}",
+                        row.resource_id
+                    ),
+                })?
+                .flatten();
+                Ok(observed.unwrap_or(1).to_string())
+            }
+        }
     }
 
     /// #798: drop — and terminalise as `Stale` — every claimed lifecycle
@@ -1339,7 +2738,31 @@ impl Orchestrator {
     }
 
     async fn reap_stuck_operations(&self) -> Result<u64, ChvError> {
-        let result = sqlx::query(
+        // #959 PR 3: the registry owns the queue/running rows in this
+        // process. A queued copy may legitimately wait longer than the 600 s
+        // copy grace, and a running copy refreshes `updated_at` every 60 s.
+        // Exclude owned rows so a healthy long copy is never reset to
+        // `Accepted` under the task's feet; a row orphaned by a crash is no
+        // longer in the (in-memory) registry and falls back to the normal
+        // 600 s grace.
+        let protected: Vec<String> = {
+            let registry = self
+                .legacy_copy_registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            registry
+                .running
+                .keys()
+                .cloned()
+                .chain(
+                    registry
+                        .queued
+                        .iter()
+                        .map(|queued| queued.row.operation_id.clone()),
+                )
+                .collect()
+        };
+        let mut sql = String::from(
             r#"
             UPDATE operations SET status = 'Accepted', updated_by = 'reaper'
             WHERE status = 'Running'
@@ -1353,12 +2776,23 @@ impl Orchestrator {
                 (operation_type NOT IN ('MigrateVm', 'SnapshotVm', 'RestoreSnapshot', 'SnapshotVolume', 'RestoreVolume', 'CloneVolume', 'StartVm') AND updated_at < strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-120 seconds'))
               )
             "#,
-        )
-        .execute(&self.pool)
-        .await
-        .map_err(|e| ChvError::Internal {
-            reason: format!("failed to reap stuck operations: {e}"),
-        })?;
+        );
+        if !protected.is_empty() {
+            let placeholders = std::iter::repeat_n("?", protected.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            sql.push_str(&format!(" AND operation_id NOT IN ({placeholders})"));
+        }
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+        for operation_id in &protected {
+            query = query.bind(operation_id);
+        }
+        let result = query
+            .execute(&self.pool)
+            .await
+            .map_err(|e| ChvError::Internal {
+                reason: format!("failed to reap stuck operations: {e}"),
+            })?;
 
         let reaped = result.rows_affected();
         if reaped > 0 {
@@ -2752,6 +4186,39 @@ impl Orchestrator {
             }
         };
 
+        match self
+            .apply_dispatch_ack(row, node_id, &ack, DispatchLane::Inline)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(DispatchAckError::Agent(_)) => match ack {
+                Err(error) => Err(error),
+                Ok(_) => Err(ChvError::Internal {
+                    reason: "inline dispatch ack unexpectedly reported an agent error".to_string(),
+                }),
+            },
+            Err(DispatchAckError::Store(error)) => Err(error),
+        }
+    }
+
+    /// Apply one dispatch result (ack or error) to the operation row.
+    ///
+    /// Shared verbatim by the inline dispatch path and the supervised
+    /// legacy-copy lane (#959 PR 3). Terminal writes defer to
+    /// [`Self::apply_terminal_ack_outcome`], so both lanes use the same
+    /// `ActiveOnly`/generation-fenced transition and an ack can never
+    /// double-apply a side effect against an observation.
+    ///
+    /// `lane` changes only ambiguous-copy classification: a supervised copy
+    /// that may already be live is observed rather than terminalised, and a
+    /// pre-send failure falls back to the ordinary bounded retry.
+    async fn apply_dispatch_ack<'a>(
+        &self,
+        row: &AcceptedOperationRow,
+        node_id: &str,
+        ack: &'a Result<control_plane_node_api::control_plane_node_api::AckResponse, ChvError>,
+        lane: DispatchLane,
+    ) -> Result<(), DispatchAckError<'a>> {
         match ack {
             Ok(result) => {
                 // B1: the ack status is a SUBMIT result for the synchronous
@@ -2764,34 +4231,56 @@ impl Orchestrator {
                 // code in `error_code`; carry it through to the operation row
                 // instead of discarding it, so the operator surface keeps the
                 // machine-readable cause.
-                let result_meta = result.result;
+                let result_meta = result.result.clone();
                 let async_execution = matches!(
                     row.operation_type.as_str(),
                     "SnapshotVolume" | "CloneVolume" | "SnapshotVm"
                 );
-                if result_meta.is_none() && async_execution {
+                if result_meta.is_none() && (async_execution || lane.is_supervised()) {
                     // #938 review: an empty ack for an execution operation is
                     // not evidence of success. It is a retryable contract
                     // violation: the tick routes it through the non-terminal
                     // observation path (re-dispatch, budget unchanged), so the
-                    // row can never become Succeeded.
+                    // row can never become Succeeded. A supervised legacy copy
+                    // is observed directly (there is no Core journal to read).
                     warn!(
                         operation_id = %row.operation_id,
                         operation_type = %row.operation_type,
                         "agent ack for a core-managed async operation omitted ResultMeta; treating as a retryable dispatch failure"
                     );
-                    return Err(ChvError::Internal {
+                    if lane.is_supervised() {
+                        metrics::counter!("orchestrator_legacy_copy_missing_result_meta_total")
+                            .increment(1);
+                        return self
+                            .observe_legacy_copy(
+                                row,
+                                "legacy copy ack omitted ResultMeta; execution state is unknown",
+                            )
+                            .await
+                            .map_err(DispatchAckError::Store);
+                    }
+                    return Err(DispatchAckError::Store(ChvError::Internal {
                         reason: format!(
                             "agent ack for async operation {} omitted ResultMeta",
                             row.operation_id
                         ),
-                    });
+                    }));
                 }
                 let status = result_meta
                     .as_ref()
                     .map(|meta| meta.status.clone())
                     .unwrap_or_else(|| chv_common::ACK_STATUS_OK.to_string());
                 if status.eq_ignore_ascii_case(chv_common::ACK_STATUS_IN_PROGRESS) {
+                    if lane.is_supervised() {
+                        // #959 PR 3: a legacy copy is still copying. Never
+                        // terminalise it and never consume the retry budget;
+                        // re-dispatch the same operation id so PR 2's fence
+                        // observes the live copy (or replays its terminal ack).
+                        return self
+                            .observe_legacy_copy(row, "legacy copy is still executing on the node")
+                            .await
+                            .map_err(DispatchAckError::Store);
+                    }
                     if async_execution {
                         // The executor is still running. Leave the row
                         // non-terminal (no status write, no topology revert,
@@ -2802,7 +4291,8 @@ impl Orchestrator {
                                 row,
                                 "core-managed operation is still executing on the node",
                             )
-                            .await;
+                            .await
+                            .map_err(DispatchAckError::Store);
                     }
                     // Outside the three async execution types `in_progress`
                     // is a contract violation. Never silently succeed: fall
@@ -2820,9 +4310,9 @@ impl Orchestrator {
                     agent_ack_terminal(result_meta.as_ref());
                 let status_update = OperationStatusUpdateInput {
                     operation_id: OperationId::new(row.operation_id.clone()).map_err(|e| {
-                        ChvError::Internal {
+                        DispatchAckError::Store(ChvError::Internal {
                             reason: format!("invalid operation_id: {e}"),
-                        }
+                        })
                     })?,
                     status: final_status,
                     error_code,
@@ -2832,7 +4322,9 @@ impl Orchestrator {
                     updated_unix_ms: now_unix_ms(),
                 };
 
-                self.apply_terminal_ack_outcome(row, &status_update).await?;
+                self.apply_terminal_ack_outcome(row, &status_update)
+                    .await
+                    .map_err(DispatchAckError::Store)?;
 
                 info!(
                     operation_id = %row.operation_id,
@@ -2864,12 +4356,12 @@ impl Orchestrator {
                 // existing arms below, which apply their normal terminal or
                 // retry policy to the error.
                 if matches!(row.operation_type.as_str(), "AttachVolume" | "DetachVolume") {
-                    if let ChvError::CoreOperationPending { operation_id, .. } = &e {
+                    if let ChvError::CoreOperationPending { operation_id, .. } = e {
                         let pending_id =
                             OperationId::new(row.operation_id.clone()).map_err(|e| {
-                                ChvError::Internal {
+                                DispatchAckError::Store(ChvError::Internal {
                                     reason: format!("invalid operation_id: {e}"),
-                                }
+                                })
                             })?;
                         let retry_count: i32 = sqlx::query_scalar(
                             "SELECT retry_count FROM operations WHERE operation_id = ?",
@@ -2897,11 +4389,13 @@ impl Orchestrator {
                                 now_unix_ms(),
                             )
                             .await
-                            .map_err(|e| ChvError::Internal {
-                                reason: format!(
+                            .map_err(|e| {
+                                DispatchAckError::Store(ChvError::Internal {
+                                    reason: format!(
                                 "failed to schedule the pending-core-operation retry for {}: {e}",
                                 row.operation_id
                             ),
+                                })
                             })?;
                         info!(
                             operation_id = %row.operation_id,
@@ -2922,7 +4416,63 @@ impl Orchestrator {
                 // unguarded overwrite that could clobber a concurrent
                 // terminal writer such as node removal.
                 if matches!(e, ChvError::StaleGenerationRefused { .. }) {
-                    return Err(e);
+                    return Err(DispatchAckError::Agent(e));
+                }
+                if lane.is_supervised() {
+                    // A deterministic refusal (INVALID_ARGUMENT) never started
+                    // a copy. Terminalise it through the same ack outcome
+                    // helper, which applies the #979 clone disposition (the
+                    // store's `dispatch_attempts = 1` guard decides whether the
+                    // target may be discarded).
+                    if matches!(e, ChvError::InvalidArgument { .. }) {
+                        let status_update = OperationStatusUpdateInput {
+                            operation_id: OperationId::new(row.operation_id.clone()).map_err(
+                                |e| {
+                                    DispatchAckError::Store(ChvError::Internal {
+                                        reason: format!("invalid operation_id: {e}"),
+                                    })
+                                },
+                            )?,
+                            status: OperationStatus::Failed,
+                            error_code: Some("INVALID_ARGUMENT".into()),
+                            error_message: Some(e.to_string()),
+                            observed_generation: None,
+                            updated_by: Some("orchestrator".into()),
+                            updated_unix_ms: now_unix_ms(),
+                        };
+                        self.apply_terminal_ack_outcome(row, &status_update)
+                            .await
+                            .map_err(DispatchAckError::Store)?;
+                        return Ok(());
+                    }
+                    // `Unimplemented` deliberately falls through to the
+                    // historical terminal fast-fail below.
+                    if !matches!(e, ChvError::Unimplemented { .. }) {
+                        if lane.send_started() {
+                            // The RPC was invoked: the copy may be live even
+                            // though its result was lost. Observe, never
+                            // terminalise, and never charge the retry budget.
+                            metrics::counter!(
+                                "orchestrator_legacy_copy_ambiguous_outcomes_total",
+                                "operation" => row.operation_type.clone(),
+                            )
+                            .increment(1);
+                            if self.terminalise_if_superseded(row).await {
+                                return Ok(());
+                            }
+                            return self
+                                .observe_legacy_copy(
+                                    row,
+                                    "legacy copy execution state is unknown after its RPC was sent",
+                                )
+                                .await
+                                .map_err(DispatchAckError::Store);
+                        }
+                        // Pre-send failure (resolve/connect/attempt record):
+                        // the copy provably never started. Use the ordinary
+                        // bounded retry and truthful exhaustion.
+                        return Err(DispatchAckError::Agent(e));
+                    }
                 }
                 // #938 review: for the core-managed async execution family a
                 // retryable dispatch error leaves the execution state UNKNOWN
@@ -2951,7 +4501,8 @@ impl Orchestrator {
                             row,
                             "core-managed operation execution state is unknown after a dispatch error",
                         )
-                        .await;
+                        .await
+                        .map_err(DispatchAckError::Store);
                 }
                 // #988 round 2: only a non-retryable refusal writes a
                 // terminal row here. Every other dispatch error returns to
@@ -2962,7 +4513,7 @@ impl Orchestrator {
                 // terminal row (never claimed again) with its snapshot marker
                 // still set.
                 if !matches!(e, ChvError::Unimplemented { .. }) {
-                    return Err(e);
+                    return Err(DispatchAckError::Agent(e));
                 }
                 // #378 §7 fast-fail: an UNIMPLEMENTED answer names the
                 // cause (the agent does not implement this RPC — e.g. a
@@ -2972,9 +4523,9 @@ impl Orchestrator {
                 // message text is the agent's own refusal explanation.
                 let status_update = OperationStatusUpdateInput {
                     operation_id: OperationId::new(row.operation_id.clone()).map_err(|e| {
-                        ChvError::Internal {
+                        DispatchAckError::Store(ChvError::Internal {
                             reason: format!("invalid operation_id: {e}"),
-                        }
+                        })
                     })?,
                     status: OperationStatus::Failed,
                     error_code: Some(UNSUPPORTED_BY_AGENT_ERROR_CODE.into()),
@@ -3061,7 +4612,8 @@ impl Orchestrator {
                                     ),
                                 })
                         }
-                    }?;
+                    }
+                    .map_err(DispatchAckError::Store)?;
                 } else {
                     // The terminal status write, the Attach/Detach topology
                     // revert (when present) and the snapshot-marker clear all
@@ -3071,9 +4623,10 @@ impl Orchestrator {
                         &status_update,
                         TerminalStatusGuard::Unconditional,
                     )
-                    .await?;
+                    .await
+                    .map_err(DispatchAckError::Store)?;
                 }
-                Err(e)
+                Err(DispatchAckError::Agent(e))
             }
         }
     }
@@ -5190,7 +6743,7 @@ fn validate_merged_overrides(overrides: &HypervisorOverrides) -> Result<(), Stri
     Ok(())
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(Clone, sqlx::FromRow)]
 struct AcceptedOperationRow {
     operation_id: String,
     /// #935: the last `:`-separated segment is the accept discriminator. A
@@ -13258,6 +14811,10 @@ mod tests {
     struct MockLifecycleAgent {
         snapshot_calls: std::sync::Arc<std::sync::Mutex<Vec<proto::SnapshotVolumeRequest>>>,
         snapshot_status: tonic::Status,
+        /// #959 PR 3: hold every `snapshot_volume` response for this long, so
+        /// the supervision tests can model a copy that outlives the tick and
+        /// prove the tick never awaits it. `None` answers immediately.
+        snapshot_delay: Option<Duration>,
         /// #938: per-method ack overrides keyed by the lifecycle RPC name.
         /// An absent entry preserves the mock's historical behavior
         /// (`snapshot_volume` acks ok, `create_vm` is unimplemented).
@@ -13344,6 +14901,7 @@ mod tests {
             Self {
                 snapshot_calls: Default::default(),
                 snapshot_status: tonic::Status::ok(""),
+                snapshot_delay: None,
                 ack_overrides: Default::default(),
                 snapshot_vm_calls: Default::default(),
                 snapshot_vm_status: tonic::Status::ok(""),
@@ -13372,6 +14930,7 @@ mod tests {
         MockLifecycleAgent {
             snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             snapshot_status: tonic::Status::ok(""),
+            snapshot_delay: None,
             ack_overrides: std::sync::Arc::default(),
             snapshot_vm_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             snapshot_vm_status: tonic::Status::unimplemented(""),
@@ -13538,6 +15097,9 @@ mod tests {
             self.snapshot_calls.lock().unwrap().push(inner);
             if self.snapshot_status.code() != tonic::Code::Ok {
                 return Err(self.snapshot_status.clone());
+            }
+            if let Some(delay) = self.snapshot_delay {
+                tokio::time::sleep(delay).await;
             }
             let ack = self
                 .ack_override("snapshot_volume")
@@ -18173,5 +19735,974 @@ mod tests {
                 .await
                 .expect("count observed rows");
         assert_eq!(count, 0, "the ack must not create a tombstone row");
+    }
+
+    // ------------------------------------------------------------------
+    // #959 PR 3: supervised legacy-copy lane
+    // ------------------------------------------------------------------
+
+    /// Seed a node plus the inventory facts the copy eligibility predicate
+    /// reads (`authority_mode` and the PR 2 replay capability).
+    async fn seed_copy_node(
+        pool: &StorePool,
+        node_id: &str,
+        authority_mode: &str,
+        replay_capable: bool,
+    ) {
+        sqlx::query(
+            "INSERT OR IGNORE INTO nodes (node_id, hostname, display_name) VALUES (?, ?, ?)",
+        )
+        .bind(node_id)
+        .bind(format!("host-{node_id}"))
+        .bind(format!("Node {node_id}"))
+        .execute(pool)
+        .await
+        .expect("ensure copy node");
+        sqlx::query(
+            "INSERT INTO node_inventory \
+             (node_id, architecture, cpu_count, memory_bytes, last_reported_at, \
+              authority_mode, legacy_copy_replay_v1) \
+             VALUES (?, 'x86_64', 8, 8589934592, \
+              strftime('%Y-%m-%dT%H:%M:%SZ','now'), ?, ?) \
+             ON CONFLICT(node_id) DO UPDATE SET \
+              authority_mode = excluded.authority_mode, \
+              legacy_copy_replay_v1 = excluded.legacy_copy_replay_v1",
+        )
+        .bind(node_id)
+        .bind(authority_mode)
+        .bind(i64::from(replay_capable))
+        .execute(pool)
+        .await
+        .expect("upsert copy node inventory");
+    }
+
+    async fn mark_node_legacy_copy_capable(pool: &StorePool, node_id: &str) {
+        seed_copy_node(pool, node_id, "legacy", true).await;
+    }
+
+    async fn seed_copy_op(
+        pool: &StorePool,
+        node_id: &str,
+        volume_id: &str,
+        operation_id: &str,
+        operation_type: &str,
+        requested_at: &str,
+    ) {
+        seed_copy_node(pool, node_id, "legacy", true).await;
+        seed_volume(pool, volume_id, node_id).await;
+        seed_accepted_op(
+            pool,
+            operation_id,
+            "Volume",
+            volume_id,
+            operation_type,
+            requested_at,
+        )
+        .await;
+    }
+
+    fn supervised_orchestrator(
+        pool: &StorePool,
+        socket_pattern: &str,
+        config: LegacyCopyConfig,
+    ) -> Orchestrator {
+        test_orchestrator(pool, socket_pattern).with_legacy_copy_config(config)
+    }
+
+    fn copy_config(
+        max_concurrent: u32,
+        max_concurrent_per_node: u32,
+        max_queued: u32,
+    ) -> LegacyCopyConfig {
+        LegacyCopyConfig {
+            max_concurrent,
+            max_concurrent_per_node,
+            max_queued,
+            queue_timeout_seconds: 3600,
+            timeout_base_seconds: 300,
+            timeout_seconds_per_gib: 120,
+            timeout_max_seconds: 604_800,
+        }
+    }
+
+    /// Wait until at least one supervised copy task has posted a result. The
+    /// tick owns outcome application, so the test then calls `tick` once to
+    /// drain it. Bounded so a lost result fails instead of hanging the suite.
+    async fn wait_for_supervised_outcome(orchestrator: &Orchestrator) {
+        wait_for_supervised_outcomes(orchestrator, 1).await;
+    }
+
+    async fn wait_for_supervised_outcomes(orchestrator: &Orchestrator, expected: usize) {
+        for _ in 0..400 {
+            let ready = {
+                let registry = orchestrator
+                    .legacy_copy_registry
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                registry.outcomes_rx.len() >= expected
+            };
+            if ready {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("supervised legacy copy posted fewer than {expected} results within 2 s");
+    }
+
+    fn copy_claim_row(
+        operation_id: &str,
+        operation_type: &str,
+        node_id: &str,
+    ) -> AcceptedOperationRow {
+        let mut row = claimed_lifecycle_row(operation_id, operation_type, "vol-959", 1);
+        row.resource_kind = "Volume".to_string();
+        row.resource_id = "vol-959".to_string();
+        row.node_id = Some(node_id.to_string());
+        row
+    }
+
+    async fn dispatch_attempts(pool: &StorePool, operation_id: &str) -> i64 {
+        sqlx::query_scalar("SELECT dispatch_attempts FROM operations WHERE operation_id = ?")
+            .bind(operation_id)
+            .fetch_one(pool)
+            .await
+            .expect("read dispatch_attempts")
+    }
+
+    /// Eligibility is decided from the node's authority + advertised
+    /// capability, only for the three copy types. Everything else keeps the
+    /// inline/journal path.
+    #[tokio::test]
+    async fn only_eligible_legacy_copies_are_offloaded() {
+        let pool = create_test_pool().await;
+        seed_copy_node(&pool, "node-legacy", "legacy", true).await;
+        seed_copy_node(&pool, "node-core", "core", true).await;
+        seed_copy_node(&pool, "node-no-cap", "legacy", false).await;
+
+        let rows = vec![
+            copy_claim_row("op-legacy-snap", "SnapshotVolume", "node-legacy"),
+            copy_claim_row("op-legacy-restore", "RestoreVolume", "node-legacy"),
+            copy_claim_row("op-core-snap", "SnapshotVolume", "node-core"),
+            copy_claim_row("op-no-cap-clone", "CloneVolume", "node-no-cap"),
+            copy_claim_row(
+                "op-legacy-delete-snapshot",
+                "DeleteVolumeSnapshot",
+                "node-legacy",
+            ),
+        ];
+        let orchestrator = test_orchestrator(&pool, "/tmp/unused-{node_id}.sock");
+        let eligible = orchestrator.legacy_copy_operation_ids(&rows).await;
+
+        assert!(eligible.contains("op-legacy-snap"));
+        assert!(eligible.contains("op-legacy-restore"));
+        assert!(!eligible.contains("op-core-snap"));
+        assert!(!eligible.contains("op-no-cap-clone"));
+        assert!(
+            !eligible.contains("op-legacy-delete-snapshot"),
+            "DeleteVolumeSnapshot is not a supervised copy"
+        );
+    }
+
+    /// A copy whose RPC outlives the tick must not delay the tick or the
+    /// dispatch of another node's copy.
+    #[tokio::test]
+    async fn slow_legacy_copy_does_not_block_the_tick_or_other_nodes() {
+        let pool = create_test_pool().await;
+        seed_copy_op(
+            &pool,
+            "node-slow",
+            "vol-slow",
+            "op-slow",
+            "SnapshotVolume",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        seed_copy_op(
+            &pool,
+            "node-fast",
+            "vol-fast",
+            "op-fast",
+            "SnapshotVolume",
+            "2026-01-01T00:00:01Z",
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let slow_agent = MockLifecycleAgent {
+            snapshot_delay: Some(Duration::from_secs(30)),
+            ..MockLifecycleAgent::default()
+        };
+        spawn_mock_lifecycle_agent(&pattern, "node-slow", slow_agent);
+        let fast_agent = MockLifecycleAgent::default();
+        spawn_mock_lifecycle_agent(&pattern, "node-fast", fast_agent.clone());
+
+        let orchestrator = supervised_orchestrator(&pool, &pattern, copy_config(4, 1, 8));
+
+        let started = Instant::now();
+        orchestrator.tick().await.expect("tick 1");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "tick must not await the slow copy: {:?}",
+            started.elapsed()
+        );
+
+        // The fast node's copy must converge while the slow one is still held
+        // by the agent. Outcome application is tick-owned, so wait for the
+        // result and drain it on the next tick.
+        wait_for_supervised_outcome(&orchestrator).await;
+        orchestrator.tick().await.expect("tick 2");
+        let (fast_status, _, _, _, _, fast_completed) = op_row(&pool, "op-fast").await;
+        assert_eq!(fast_status, "Succeeded");
+        assert!(fast_completed.is_some());
+        let (slow_status, _, _, _, _, slow_completed) = op_row(&pool, "op-slow").await;
+        assert_eq!(
+            slow_status, "Running",
+            "the in-flight copy stays owned by the lane"
+        );
+        assert!(slow_completed.is_none());
+        assert_eq!(fast_agent.snapshot_calls.lock().unwrap().len(), 1);
+
+        orchestrator.shutdown_legacy_copy_lane();
+    }
+
+    /// A full queue defers the claimed row without recording a dispatch
+    /// attempt and without consuming the retry budget.
+    #[tokio::test]
+    async fn bounded_queue_defers_without_recording_a_dispatch_attempt() {
+        let pool = create_test_pool().await;
+        seed_copy_op(
+            &pool,
+            "node-q",
+            "vol-q",
+            "op-q1",
+            "SnapshotVolume",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        // The volumes are already seeded; add the other two operations on the
+        // same volume/node with distinct accept order.
+        seed_accepted_op(
+            &pool,
+            "op-q2",
+            "Volume",
+            "vol-q",
+            "SnapshotVolume",
+            "2026-01-01T00:00:01Z",
+        )
+        .await;
+        seed_accepted_op(
+            &pool,
+            "op-q3",
+            "Volume",
+            "vol-q",
+            "SnapshotVolume",
+            "2026-01-01T00:00:02Z",
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            snapshot_delay: Some(Duration::from_secs(30)),
+            ..MockLifecycleAgent::default()
+        };
+        spawn_mock_lifecycle_agent(&pattern, "node-q", agent);
+
+        // One running slot on the only node, one queued slot, so the third
+        // claimed row is deferred for lack of queue capacity.
+        let orchestrator = supervised_orchestrator(&pool, &pattern, copy_config(4, 1, 1));
+        orchestrator.tick().await.expect("tick 1");
+
+        let (running, queued) = {
+            let registry = orchestrator
+                .legacy_copy_registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (registry.running.len(), registry.queued.len())
+        };
+        assert_eq!(running, 1, "one copy started");
+        assert_eq!(queued, 1, "one copy waits in the bounded queue");
+
+        let (deferred_status, _, _, deferred_retry, _, _) = op_row(&pool, "op-q3").await;
+        assert_eq!(deferred_status, "RetryPending");
+        assert_eq!(deferred_retry, 0, "queue deferral preserves retry_count");
+        assert_eq!(
+            dispatch_attempts(&pool, "op-q3").await,
+            0,
+            "a deferred copy records no dispatch attempt"
+        );
+        assert_eq!(
+            dispatch_attempts(&pool, "op-q2").await,
+            0,
+            "a queued copy records no dispatch attempt either"
+        );
+
+        orchestrator.shutdown_legacy_copy_lane();
+    }
+
+    /// A result whose attempt no longer matches the running entry is a stale
+    /// duplicate: it is dropped and cannot write lifecycle state.
+    #[tokio::test]
+    async fn stale_copy_result_is_dropped() {
+        let pool = create_test_pool().await;
+        seed_copy_op(
+            &pool,
+            "node-stale",
+            "vol-stale",
+            "op-stale",
+            "SnapshotVolume",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        sqlx::query("UPDATE operations SET status = 'Running' WHERE operation_id = 'op-stale'")
+            .execute(&pool)
+            .await
+            .expect("claim the row");
+        let orchestrator = test_orchestrator(&pool, "/tmp/unused-{node_id}.sock");
+        {
+            let mut registry = orchestrator
+                .legacy_copy_registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            registry.running.insert(
+                "op-stale".to_string(),
+                RunningCopy {
+                    attempt_id: 7,
+                    row: copy_claim_row("op-stale", "SnapshotVolume", "node-stale"),
+                    node_id: "node-stale".to_string(),
+                    started_at: Instant::now(),
+                    last_heartbeat: Instant::now(),
+                    join: tokio::spawn(async {}),
+                },
+            );
+        }
+
+        let outcome = CopyOutcome {
+            operation_id: "op-stale".to_string(),
+            attempt_id: 8,
+            row: copy_claim_row("op-stale", "SnapshotVolume", "node-stale"),
+            node_id: "node-stale".to_string(),
+            outcome: Ok(proto::AckResponse {
+                result: Some(proto::ResultMeta {
+                    operation_id: "op-stale".to_string(),
+                    status: chv_common::ACK_STATUS_OK.to_string(),
+                    node_observed_generation: "1".to_string(),
+                    error_code: String::new(),
+                    human_summary: "stale success".to_string(),
+                    receiver_url: String::new(),
+                }),
+            }),
+            send_started: true,
+        };
+        orchestrator
+            .apply_legacy_copy_outcome(outcome)
+            .await
+            .unwrap_or_else(|boxed| {
+                let (_, error) = *boxed;
+                panic!("a stale result is a no-op: {error}");
+            });
+
+        let (status, _, _, _, _, completed_at) = op_row(&pool, "op-stale").await;
+        assert_eq!(status, "Running", "the stale result wrote no terminal row");
+        assert!(completed_at.is_none());
+        let registry = orchestrator
+            .legacy_copy_registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(
+            registry.running.get("op-stale").map(|copy| copy.attempt_id),
+            Some(7),
+            "the live attempt remains registered"
+        );
+    }
+
+    /// One failed lifecycle write must not drop the rest of the batch or the
+    /// failing outcome. Completed siblings apply, the failing entry stays
+    /// registered and is retried on a later tick, and then succeeds once the
+    /// injected store failure is removed.
+    #[tokio::test]
+    async fn outcome_application_failure_does_not_drop_the_batch() {
+        let pool = create_test_pool().await;
+        for index in 1..=3 {
+            seed_copy_op(
+                &pool,
+                &format!("node-apply-{index}"),
+                &format!("vol-apply-{index}"),
+                &format!("op-apply-{index}"),
+                "SnapshotVolume",
+                &format!("2026-01-01T00:00:0{index}Z"),
+            )
+            .await;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        for index in 1..=3 {
+            spawn_mock_lifecycle_agent(
+                &pattern,
+                &format!("node-apply-{index}"),
+                MockLifecycleAgent::default(),
+            );
+        }
+        let orchestrator = supervised_orchestrator(&pool, &pattern, copy_config(4, 1, 8));
+        orchestrator.tick().await.expect("start the copies");
+        wait_for_supervised_outcomes(&orchestrator, 3).await;
+
+        // Abort only the terminal update for one operation, leaving the other
+        // two applicable in the same batch.
+        sqlx::query(
+            "CREATE TRIGGER fail_legacy_copy_outcome_apply \
+             BEFORE UPDATE ON operations \
+             WHEN NEW.operation_id = 'op-apply-2' \
+              AND NEW.status IN ('Succeeded', 'Failed') \
+             BEGIN SELECT RAISE(ABORT, 'injected legacy-copy outcome failure'); END",
+        )
+        .execute(&pool)
+        .await
+        .expect("install failure trigger");
+
+        orchestrator.tick().await.expect("apply the batch");
+
+        for index in [1, 3] {
+            let (status, _, _, _, _, completed_at) =
+                op_row(&pool, &format!("op-apply-{index}")).await;
+            assert_eq!(status, "Succeeded", "op-apply-{index}");
+            assert!(completed_at.is_some(), "op-apply-{index}");
+        }
+        let (status, _, _, retry_count, _, completed_at) = op_row(&pool, "op-apply-2").await;
+        assert_eq!(status, "Running", "the failing outcome stays unapplied");
+        assert_eq!(retry_count, 0);
+        assert!(completed_at.is_none());
+        {
+            let registry = orchestrator
+                .legacy_copy_registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert!(
+                registry.running.contains_key("op-apply-2"),
+                "the failing entry keeps its lane slot and heartbeat protection"
+            );
+            assert_eq!(registry.retry_outcomes.len(), 1);
+            assert_eq!(registry.retry_outcomes[0].operation_id, "op-apply-2");
+        }
+
+        sqlx::query("DROP TRIGGER fail_legacy_copy_outcome_apply")
+            .execute(&pool)
+            .await
+            .expect("remove failure trigger");
+        orchestrator.tick().await.expect("retry the failed outcome");
+        let (status, _, _, _, _, completed_at) = op_row(&pool, "op-apply-2").await;
+        assert_eq!(status, "Succeeded");
+        assert!(completed_at.is_some());
+        let registry = orchestrator
+            .legacy_copy_registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(registry.running.is_empty());
+        assert!(registry.retry_outcomes.is_empty());
+    }
+
+    /// A task that exits without sending an outcome (a panic) must not keep
+    /// its slot protected forever. The entry is released, the row is
+    /// re-scheduled non-terminally with its retry budget and marker intact,
+    /// and shutdown-aborted tasks take no lifecycle write at all.
+    #[tokio::test]
+    async fn panicked_copy_task_frees_the_lane_and_observes() {
+        let pool = create_test_pool().await;
+        seed_copy_op(
+            &pool,
+            "node-panic",
+            "vol-panic",
+            "op-panic",
+            "SnapshotVolume",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        seed_snapshot_intent(&pool, "vol-panic", "snap-panic").await;
+        sqlx::query("UPDATE operations SET status = 'Running' WHERE operation_id = 'op-panic'")
+            .execute(&pool)
+            .await
+            .expect("claim the row");
+        let orchestrator = test_orchestrator(&pool, "/tmp/unused-{node_id}.sock");
+
+        let join = tokio::spawn(async {});
+        while !join.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let mut row = copy_claim_row("op-panic", "SnapshotVolume", "node-panic");
+        row.resource_id = "vol-panic".to_string();
+        {
+            let mut registry = orchestrator
+                .legacy_copy_registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            registry.running.insert(
+                "op-panic".to_string(),
+                RunningCopy {
+                    attempt_id: 9,
+                    row: row.clone(),
+                    node_id: "node-panic".to_string(),
+                    started_at: Instant::now(),
+                    last_heartbeat: Instant::now(),
+                    join,
+                },
+            );
+        }
+
+        orchestrator.tick().await.expect("sweep the abandoned task");
+
+        let (status, error_code, _, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, "op-panic").await;
+        assert_eq!(status, "RetryPending");
+        assert_eq!(
+            retry_count, 0,
+            "an abandoned task preserves the retry budget"
+        );
+        assert!(next_retry_at.is_some());
+        assert!(completed_at.is_none());
+        assert_ne!(error_code.as_deref(), Some("DISPATCH_FAILED"));
+        assert_snapshot_intent(&pool, "vol-panic", Some("create")).await;
+        {
+            let registry = orchestrator
+                .legacy_copy_registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert!(registry.running.is_empty(), "the lane slot is released");
+        }
+
+        // Shutdown-aborted tasks are not converted: the registry entry is
+        // dropped without any lifecycle write and the sweep is a no-op.
+        seed_copy_op(
+            &pool,
+            "node-panic-shutdown",
+            "vol-panic-shutdown",
+            "op-panic-shutdown",
+            "SnapshotVolume",
+            "2026-01-01T00:00:01Z",
+        )
+        .await;
+        seed_snapshot_intent(&pool, "vol-panic-shutdown", "snap-panic-shutdown").await;
+        sqlx::query(
+            "UPDATE operations SET status = 'Running' WHERE operation_id = 'op-panic-shutdown'",
+        )
+        .execute(&pool)
+        .await
+        .expect("claim the shutdown row");
+        let mut shutdown_row =
+            copy_claim_row("op-panic-shutdown", "SnapshotVolume", "node-panic-shutdown");
+        shutdown_row.resource_id = "vol-panic-shutdown".to_string();
+        {
+            let mut registry = orchestrator
+                .legacy_copy_registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            registry.running.insert(
+                "op-panic-shutdown".to_string(),
+                RunningCopy {
+                    attempt_id: 10,
+                    row: shutdown_row,
+                    node_id: "node-panic-shutdown".to_string(),
+                    started_at: Instant::now(),
+                    last_heartbeat: Instant::now(),
+                    join: tokio::spawn(async {
+                        tokio::time::sleep(Duration::from_secs(3600)).await;
+                    }),
+                },
+            );
+        }
+        orchestrator.shutdown_legacy_copy_lane();
+        orchestrator.reap_abandoned_legacy_copy_tasks().await;
+        let (status, _, _, retry_count, _, completed_at) = op_row(&pool, "op-panic-shutdown").await;
+        assert_eq!(status, "Running", "shutdown writes no lifecycle state");
+        assert_eq!(retry_count, 0);
+        assert!(completed_at.is_none());
+        assert_snapshot_intent(&pool, "vol-panic-shutdown", Some("create")).await;
+    }
+
+    /// The reaper must not reclaim a live, registry-owned copy even when its
+    /// row looks old; once the registry no longer owns it (crash/restart), the
+    /// ordinary 600 s copy grace reclaims it.
+    #[tokio::test]
+    async fn live_copy_is_not_reaped_and_orphan_is_reclaimed_after_grace() {
+        let pool = create_test_pool().await;
+        seed_copy_op(
+            &pool,
+            "node-reap",
+            "vol-reap",
+            "op-reap",
+            "SnapshotVolume",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            snapshot_delay: Some(Duration::from_secs(30)),
+            ..MockLifecycleAgent::default()
+        };
+        spawn_mock_lifecycle_agent(&pattern, "node-reap", agent);
+        let orchestrator = supervised_orchestrator(&pool, &pattern, copy_config(4, 1, 8));
+        orchestrator.tick().await.expect("start the live copy");
+
+        sqlx::query(
+            "UPDATE operations SET updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now','-700 seconds') \
+             WHERE operation_id = 'op-reap'",
+        )
+        .execute(&pool)
+        .await
+        .expect("age the live operation row");
+        assert_eq!(
+            orchestrator.reap_stuck_operations().await.expect("reap"),
+            0,
+            "a registry-owned copy is never reaped"
+        );
+        let (status, _, _, _, _, _) = op_row(&pool, "op-reap").await;
+        assert_eq!(status, "Running");
+
+        // Model a process restart/orphan: the in-memory registry is gone but
+        // the row is still `Running` and old. The existing 600 s grace now
+        // applies.
+        orchestrator.shutdown_legacy_copy_lane();
+        assert_eq!(
+            orchestrator.reap_stuck_operations().await.expect("reap"),
+            1,
+            "an orphaned copy is reclaimed after the grace"
+        );
+        let (status, _, _, _, _, _) = op_row(&pool, "op-reap").await;
+        assert_eq!(status, "Accepted");
+    }
+
+    /// A legacy restore that reports `in_progress` is observed indefinitely:
+    /// `retry_count` never advances, the marker is retained, and the row never
+    /// becomes a terminal DISPATCH_FAILED.
+    #[tokio::test]
+    async fn restore_observation_never_exhausts_the_retry_budget() {
+        let pool = create_test_pool().await;
+        seed_volume_snapshot_family_op(
+            &pool,
+            "node-restore",
+            "vol-restore",
+            "op-restore",
+            "RestoreVolume",
+            "restore",
+            1,
+        )
+        .await;
+        mark_node_legacy_copy_capable(&pool, "node-restore").await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent::default();
+        agent.set_ack("restore_volume", "in_progress", "", "restoring");
+        spawn_mock_lifecycle_agent(&pattern, "node-restore", agent);
+        let orchestrator = supervised_orchestrator(&pool, &pattern, copy_config(4, 1, 8));
+
+        for round in 0..3 {
+            if round > 0 {
+                backdate_next_retry_at(&pool, "op-restore").await;
+            }
+            orchestrator.tick().await.expect("start/retry the restore");
+            wait_for_supervised_outcome(&orchestrator).await;
+            orchestrator.tick().await.expect("apply the observation");
+
+            let (status, error_code, _, retry_count, next_retry_at, completed_at) =
+                op_row(&pool, "op-restore").await;
+            assert_eq!(status, "RetryPending", "round {round}");
+            assert_eq!(retry_count, 0, "observation preserves retry_count");
+            assert!(next_retry_at.is_some());
+            assert!(completed_at.is_none());
+            assert_ne!(error_code.as_deref(), Some("DISPATCH_FAILED"));
+            assert_snapshot_intent(&pool, "vol-restore", Some("restore")).await;
+        }
+        assert_eq!(
+            dispatch_attempts(&pool, "op-restore").await,
+            3,
+            "each observation is a real replays-fenced dispatch"
+        );
+    }
+
+    /// A post-send timeout means the copy may be live. It must be observed,
+    /// never terminalised as DISPATCH_FAILED, and must not consume retries.
+    #[tokio::test]
+    async fn post_send_timeout_never_terminalises_a_legacy_copy() {
+        let pool = create_test_pool().await;
+        seed_copy_op(
+            &pool,
+            "node-timeout",
+            "vol-timeout",
+            "op-timeout",
+            "SnapshotVolume",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            snapshot_delay: Some(Duration::from_secs(30)),
+            ..MockLifecycleAgent::default()
+        };
+        spawn_mock_lifecycle_agent(&pattern, "node-timeout", agent);
+        let orchestrator = supervised_orchestrator(
+            &pool,
+            &pattern,
+            LegacyCopyConfig {
+                timeout_base_seconds: 1,
+                timeout_seconds_per_gib: 0,
+                timeout_max_seconds: 1,
+                ..copy_config(4, 1, 8)
+            },
+        );
+        orchestrator.tick().await.expect("start the copy");
+        wait_for_supervised_outcome(&orchestrator).await;
+        orchestrator.tick().await.expect("apply the timeout");
+
+        let (status, error_code, _, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, "op-timeout").await;
+        assert_eq!(status, "RetryPending");
+        assert_ne!(error_code.as_deref(), Some("DISPATCH_FAILED"));
+        assert_eq!(
+            retry_count, 0,
+            "a post-send timeout is not a dispatch failure"
+        );
+        assert!(next_retry_at.is_some());
+        assert!(completed_at.is_none());
+        assert_eq!(
+            dispatch_attempts(&pool, "op-timeout").await,
+            1,
+            "the attempt was recorded immediately before the send"
+        );
+    }
+
+    /// A core-managed restore is ineligible for the lane and keeps the
+    /// existing terminal UNIMPLEMENTED fast-fail.
+    #[tokio::test]
+    async fn core_managed_restore_stays_terminal_unimplemented() {
+        let pool = create_test_pool().await;
+        seed_volume_snapshot_family_op(
+            &pool,
+            "node-core-restore",
+            "vol-core-restore",
+            "op-core-restore",
+            "RestoreVolume",
+            "restore",
+            1,
+        )
+        .await;
+        seed_copy_node(&pool, "node-core-restore", "core", true).await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        // The mock's historical restore posture is UNIMPLEMENTED.
+        spawn_mock_lifecycle_agent(&pattern, "node-core-restore", MockLifecycleAgent::default());
+        let orchestrator = supervised_orchestrator(&pool, &pattern, copy_config(4, 1, 8));
+        orchestrator
+            .tick()
+            .await
+            .expect("dispatch the restore inline");
+
+        let (status, error_code, _, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, "op-core-restore").await;
+        assert_eq!(status, "Failed");
+        assert_eq!(error_code.as_deref(), Some("UNSUPPORTED_BY_AGENT"));
+        assert_eq!(retry_count, 0);
+        assert!(next_retry_at.is_none());
+        assert!(completed_at.is_some());
+        let registry = orchestrator
+            .legacy_copy_registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(registry.running.is_empty());
+        assert!(registry.queued.is_empty());
+    }
+
+    /// The #979 clone disposition still applies to a supervised refusal: the
+    /// single recorded dispatch may discard the unmaterialized target.
+    #[tokio::test]
+    async fn supervised_clone_refusal_keeps_the_clone_disposition() {
+        let pool = create_test_pool().await;
+        seed_clone_refusal_op(
+            &pool,
+            "node-959-clone",
+            "vol-959-clone-src",
+            "vol-959-clone-dst",
+            "op-959-clone",
+        )
+        .await;
+        mark_node_legacy_copy_capable(&pool, "node-959-clone").await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent::default();
+        agent.set_ack(
+            "clone_volume",
+            "failed",
+            "CLONE_CAPACITY",
+            "not enough capacity",
+        );
+        spawn_mock_lifecycle_agent(&pattern, "node-959-clone", agent);
+        let orchestrator = supervised_orchestrator(&pool, &pattern, copy_config(4, 1, 8));
+        orchestrator.tick().await.expect("start the clone");
+        wait_for_supervised_outcome(&orchestrator).await;
+        orchestrator.tick().await.expect("apply the refusal");
+
+        let (status, error_code, _, retry_count, _, _) = op_row(&pool, "op-959-clone").await;
+        assert_eq!(status, "Failed");
+        assert_eq!(error_code.as_deref(), Some("CLONE_CAPACITY"));
+        assert_eq!(retry_count, 0);
+        assert_eq!(
+            dispatch_attempts(&pool, "op-959-clone").await,
+            1,
+            "the first-dispatch proof is the attempt count"
+        );
+        assert_eq!(
+            clone_target_row_counts(&pool, "vol-959-clone-dst").await,
+            (0, 0),
+            "a first-dispatch refusal discards the unmaterialized target"
+        );
+    }
+
+    /// Shutdown cancels queued copies without sending them and aborts running
+    /// tasks without any lifecycle write. The claimed rows recover through the
+    /// orphan reaper path.
+    #[tokio::test]
+    async fn shutdown_cancels_copies_without_terminal_writes() {
+        let pool = create_test_pool().await;
+        seed_copy_op(
+            &pool,
+            "node-shutdown",
+            "vol-shutdown",
+            "op-shutdown-1",
+            "SnapshotVolume",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        seed_accepted_op(
+            &pool,
+            "op-shutdown-2",
+            "Volume",
+            "vol-shutdown",
+            "SnapshotVolume",
+            "2026-01-01T00:00:01Z",
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            snapshot_delay: Some(Duration::from_secs(30)),
+            ..MockLifecycleAgent::default()
+        };
+        spawn_mock_lifecycle_agent(&pattern, "node-shutdown", agent);
+        let orchestrator = supervised_orchestrator(&pool, &pattern, copy_config(4, 1, 8));
+        orchestrator.tick().await.expect("admit the copies");
+        {
+            let registry = orchestrator
+                .legacy_copy_registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert_eq!(registry.running.len(), 1);
+            assert_eq!(registry.queued.len(), 1);
+        }
+
+        orchestrator.shutdown_legacy_copy_lane();
+        {
+            let registry = orchestrator
+                .legacy_copy_registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert!(registry.running.is_empty(), "running tasks are aborted");
+            assert!(
+                registry.queued.is_empty(),
+                "queued copies are dropped unsent"
+            );
+        }
+
+        for op_id in ["op-shutdown-1", "op-shutdown-2"] {
+            let (status, error_code, _, retry_count, _, completed_at) = op_row(&pool, op_id).await;
+            assert_eq!(
+                status, "Running",
+                "{op_id}: shutdown writes no lifecycle transition"
+            );
+            assert!(completed_at.is_none());
+            assert_eq!(retry_count, 0);
+            assert!(error_code.is_none());
+        }
+        assert_eq!(dispatch_attempts(&pool, "op-shutdown-2").await, 0);
+    }
+
+    /// The supervised deadline is derived from the claimed target capacity,
+    /// not a flat administrative timeout.
+    #[tokio::test]
+    async fn copy_deadline_uses_the_target_capacity() {
+        const GIB: i64 = 1024 * 1024 * 1024;
+        let pool = create_test_pool().await;
+        let orchestrator = test_orchestrator(&pool, "/tmp/unused-{node_id}.sock");
+
+        let mut row = copy_claim_row("op-deadline", "SnapshotVolume", "node-deadline");
+        row.volume_capacity_bytes = Some(10 * GIB);
+        assert_eq!(
+            orchestrator.legacy_copy_deadline(&row),
+            Duration::from_secs(300 + 10 * 120),
+            "10 GiB uses ten per-GiB units plus the base"
+        );
+        row.volume_capacity_bytes = Some(1);
+        assert_eq!(
+            orchestrator.legacy_copy_deadline(&row),
+            Duration::from_secs(300 + 120),
+            "a partial GiB rounds up"
+        );
+        row.volume_capacity_bytes = None;
+        assert_eq!(
+            orchestrator.legacy_copy_deadline(&row),
+            Duration::from_secs(604_800),
+            "unknown size uses the ceiling, never the base"
+        );
     }
 }

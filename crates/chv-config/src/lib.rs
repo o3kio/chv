@@ -2977,9 +2977,11 @@ impl std::fmt::Display for Ipv4Cidr {
 
 /// `[orchestrator]`: control-plane dispatch scheduling.
 ///
-/// Only the legacy-copy lane is configurable today. The section is parsed and
-/// validated now (PR 1 of #959) so an operator can pin the copy budget before
-/// the supervised lane consumes it (PR 3); nothing reads it for dispatch yet.
+/// Only the legacy-copy lane is configurable today. The orchestrator's
+/// supervised copy lane reads `[orchestrator.legacy_copy]` at startup (#959):
+/// it bounds the number of in-flight and queued legacy `SnapshotVolume` /
+/// `RestoreVolume` / `CloneVolume` dispatches and supplies their
+/// capacity-scaled deadline. Administrative RPCs keep the fixed 30 s bound.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 pub struct OrchestratorConfig {
     #[serde(default)]
@@ -3246,9 +3248,9 @@ pub struct ControlPlaneConfig {
     /// `[backup] enabled = true`: backup/restore v1 (E11).
     #[serde(default)]
     pub backup: FeatureGate,
-    /// Dispatch scheduling (`[orchestrator]`). Parsed and validated in PR 1
-    /// of #959; the supervised legacy-copy lane that consumes it lands in
-    /// PR 3.
+    /// Dispatch scheduling (`[orchestrator]`). The supervised legacy-copy
+    /// lane (#959) reads `legacy_copy` for its queue/concurrency budget and
+    /// its capacity-scaled copy deadline.
     #[serde(default)]
     pub orchestrator: OrchestratorConfig,
 }
@@ -3549,8 +3551,9 @@ mod tests {
     }
 
     /// The section is absent-safe (defaults), parses an explicit table
-    /// verbatim, and the loader validates it. `[orchestrator.legacy_copy]` is
-    /// policy-only in PR 1 of #959: nothing reads it for dispatch yet.
+    /// verbatim, and the loader validates it. The supervised legacy-copy
+    /// lane (#959) reads `[orchestrator.legacy_copy]` for its queue and
+    /// concurrency budget and for the capacity-scaled copy deadline.
     #[test]
     fn legacy_copy_config_parses_defaults_and_round_trips() {
         let absent: ControlPlaneConfig =
