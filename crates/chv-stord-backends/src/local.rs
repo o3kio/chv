@@ -799,6 +799,10 @@ impl LocalFileBackend {
     /// The snapshot caller keeps the legacy
     /// `{volume_id}-{snapshot_name}.img` (the name `restore_snapshot`
     /// and `delete_snapshot` navigate); only the clone dest changed.
+    // The statfs hook is injected so the shared-storage refusal can be pinned
+    // without an NFS server (same seam as `verify_nfs_export_with`); one more
+    // argument than clippy's default budget is deliberate.
+    #[allow(clippy::too_many_arguments)]
     async fn copy_volume(
         &self,
         volume_id: &str,
@@ -807,6 +811,7 @@ impl LocalFileBackend {
         op_label: &str,
         qcow2_reason: &str,
         require_capacity: bool,
+        statfs: fn(&Path) -> std::io::Result<(i64, u64)>,
     ) -> Result<(), ChvError> {
         Self::require_safe_name(dest_file, "dest_file")?;
         let prefix = format!("local-{}-", volume_id);
@@ -846,6 +851,43 @@ impl LocalFileBackend {
             return Err(ChvError::NotFound {
                 resource: "path".to_string(),
                 id: path.to_string_lossy().to_string(),
+            });
+        }
+
+        // #968: `copy_to_part` resolves the destination under this
+        // backend's `runtime_dir`, so copying a volume that lives on a
+        // shared-storage filesystem (the `nfs` class — an export mount)
+        // would publish the artifact on the node's local root, starving VM
+        // disks and leaving the artifact unreachable from another node.
+        //
+        // The class fact is the filesystem identity, not the path shape:
+        // Core-managed local VM disks legitimately live at an absolute
+        // `{vm_dir}/{volume_id}.img` outside `runtime_dir` (on a local
+        // filesystem), while an NFS export may even be mounted *beneath*
+        // `runtime_dir`. Shared-storage snapshot/clone destinations land
+        // with E11; until then refuse deterministically before any copy
+        // rather than consuming local capacity.
+        let statfs_path = path.clone();
+        let (f_type, _fsid) = tokio::task::spawn_blocking(move || statfs(&statfs_path))
+            .await
+            .map_err(|error| ChvError::BackendUnavailable {
+                backend: "local".to_string(),
+                reason: format!("failed to inspect the source filesystem for {op_label}: {error}"),
+            })?
+            .map_err(|error| ChvError::BackendUnavailable {
+                backend: "local".to_string(),
+                reason: format!("failed to inspect the source filesystem for {op_label}: {error}"),
+            })?;
+        if f_type as u32 == NFS_SUPER_MAGIC {
+            return Err(ChvError::SnapshotUnsupportedBackend {
+                volume_id: volume_id.to_string(),
+                backend: "local".to_string(),
+                reason: format!(
+                    "{op_label} of a shared-storage volume (source is on an NFS export) is not \
+                     supported: the artifact destination would be written under {}; \
+                     shared-storage {op_label} destinations land with E11",
+                    self.runtime_dir.display()
+                ),
             });
         }
 
@@ -1585,6 +1627,7 @@ impl StorageBackend for LocalFileBackend {
             "snapshot",
             "qcow2 snapshot not supported",
             false,
+            statfs_export,
         )
         .await
     }
@@ -1612,6 +1655,7 @@ impl StorageBackend for LocalFileBackend {
             "clone",
             "qcow2 clone not supported",
             true,
+            statfs_export,
         )
         .await
     }
@@ -2516,6 +2560,177 @@ mod tests {
             .await
             .expect_err("qcow2 clone must fail closed");
         assert!(matches!(error, ChvError::SnapshotUnsupportedBackend { .. }));
+    }
+
+    /// #968: a shared-storage source must not be copied into the local
+    /// runtime dir. The class fact is the filesystem identity: an NFS export
+    /// source is refused typed before any artifact exists anywhere, even when
+    /// its path is spelled inside the runtime dir (an export mounted beneath
+    /// it) and even though Core-managed local VM disks legitimately use
+    /// absolute paths outside the runtime dir.
+    #[tokio::test]
+    async fn local_backend_snapshot_of_nfs_source_refuses_before_copy() {
+        let runtime = tempfile::tempdir().unwrap();
+        let shared = tempfile::tempdir().unwrap();
+        let source = shared.path().join("vol.img");
+        std::fs::write(&source, vec![0u8; 4096]).unwrap();
+
+        let backend = LocalFileBackend::new(runtime.path().to_path_buf());
+        let error = backend
+            .copy_volume(
+                "vol-1",
+                &format!("local-vol-1-{}", source.display()),
+                "vol-1-snap1.img",
+                "snapshot",
+                "qcow2 snapshot not supported",
+                false,
+                |_| Ok((i64::from(NFS_SUPER_MAGIC), 0)),
+            )
+            .await
+            .expect_err("an NFS-source snapshot must fail closed");
+        assert!(matches!(error, ChvError::SnapshotUnsupportedBackend { .. }));
+        assert_eq!(
+            error.error_code(),
+            chv_errors::ErrorCode::SNAPSHOT_UNSUPPORTED_BACKEND
+        );
+        assert!(
+            error.to_string().contains("E11"),
+            "the refusal must name the missing work: {error}"
+        );
+        assert_eq!(
+            std::fs::read_dir(runtime.path()).unwrap().count(),
+            0,
+            "no artifact (including a .part) may be written under the runtime dir"
+        );
+        assert!(
+            !shared.path().join("vol-1-snap1.img").exists(),
+            "this fix does not publish beside the source"
+        );
+    }
+
+    /// #968: clone has the same destination rule as snapshot.
+    #[tokio::test]
+    async fn local_backend_clone_of_nfs_source_refuses_before_copy() {
+        let runtime = tempfile::tempdir().unwrap();
+        let shared = tempfile::tempdir().unwrap();
+        std::fs::write(shared.path().join("vol.img"), vec![0u8; 4096]).unwrap();
+
+        let backend = LocalFileBackend::new(runtime.path().to_path_buf());
+        let error = backend
+            .copy_volume(
+                "vol-1",
+                &format!("local-vol-1-{}", shared.path().join("vol.img").display()),
+                "clone1.img",
+                "clone",
+                "qcow2 clone not supported",
+                true,
+                |_| Ok((i64::from(NFS_SUPER_MAGIC), 0)),
+            )
+            .await
+            .expect_err("an NFS-source clone must fail closed");
+        assert!(matches!(error, ChvError::SnapshotUnsupportedBackend { .. }));
+        assert_eq!(
+            std::fs::read_dir(runtime.path()).unwrap().count(),
+            0,
+            "no artifact (including a .part) may be written under the runtime dir"
+        );
+        assert!(!shared.path().join("clone1.img").exists());
+    }
+
+    /// #968 review: an NFS export mounted *beneath* the runtime dir is still
+    /// shared storage. A lexical `starts_with(runtime_dir)` test would let it
+    /// through and fill the local filesystem, so the decision uses statfs.
+    #[tokio::test]
+    async fn local_backend_snapshot_refuses_an_nfs_export_mounted_under_runtime_dir() {
+        let runtime = tempfile::tempdir().unwrap();
+        let mount = runtime.path().join("chv-shared");
+        std::fs::create_dir_all(&mount).unwrap();
+        let source = mount.join("vol.img");
+        std::fs::write(&source, vec![0u8; 4096]).unwrap();
+
+        let backend = LocalFileBackend::new(runtime.path().to_path_buf());
+        let error = backend
+            .copy_volume(
+                "vol-1",
+                &format!("local-vol-1-{}", source.display()),
+                "vol-1-snap1.img",
+                "snapshot",
+                "qcow2 snapshot not supported",
+                false,
+                |_| Ok((i64::from(NFS_SUPER_MAGIC), 0)),
+            )
+            .await
+            .expect_err("an NFS export under the runtime dir must fail closed");
+        assert!(matches!(error, ChvError::SnapshotUnsupportedBackend { .. }));
+        assert!(
+            !runtime.path().join("vol-1-snap1.img").exists(),
+            "no artifact may be written"
+        );
+        assert!(source.exists(), "the source must be untouched");
+    }
+
+    /// #968 review round 2: if the filesystem class cannot be established,
+    /// the copy fails closed rather than assuming local storage.
+    #[tokio::test]
+    async fn local_backend_snapshot_fails_closed_when_statfs_fails() {
+        let runtime = tempfile::tempdir().unwrap();
+        let source_dir = tempfile::tempdir().unwrap();
+        let source = source_dir.path().join("vol.img");
+        std::fs::write(&source, vec![0u8; 4096]).unwrap();
+
+        let backend = LocalFileBackend::new(runtime.path().to_path_buf());
+        let error = backend
+            .copy_volume(
+                "vol-1",
+                &format!("local-vol-1-{}", source.display()),
+                "vol-1-snap1.img",
+                "snapshot",
+                "qcow2 snapshot not supported",
+                false,
+                |_| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+            )
+            .await
+            .expect_err("an unclassifiable source must not be copied");
+        assert!(matches!(error, ChvError::BackendUnavailable { .. }));
+        assert_eq!(
+            std::fs::read_dir(runtime.path()).unwrap().count(),
+            0,
+            "no artifact (including a .part) may be written when statfs fails"
+        );
+    }
+
+    /// #968 review: Core-managed local VM disks live at an absolute
+    /// `{vm_dir}/{volume_id}.img` outside stord's runtime dir on a LOCAL
+    /// filesystem. Those are the E04 primary flow and must keep working; the
+    /// refusal keys on the filesystem, never on the path shape.
+    #[tokio::test]
+    async fn local_backend_snapshots_a_local_disk_at_an_absolute_path_outside_runtime_dir() {
+        let runtime = tempfile::tempdir().unwrap();
+        let vm_dir = tempfile::tempdir().unwrap();
+        let source = vm_dir.path().join("vol-1.img");
+        std::fs::write(&source, vec![7u8; 8192]).unwrap();
+
+        let backend = LocalFileBackend::new(runtime.path().to_path_buf());
+        backend
+            .prepare_snapshot(
+                "vol-1",
+                &format!("local-vol-1-{}", source.display()),
+                chv_common::AttachmentOwnership {
+                    vm_id: String::new(),
+                    operation_id: Some("op-snapshot".to_string()),
+                    requester: None,
+                },
+                "snap1",
+            )
+            .await
+            .expect("a local VM disk snapshot must not be classified as shared storage");
+        let dest = runtime.path().join("vol-1-snap1.img");
+        assert_eq!(std::fs::metadata(&dest).unwrap().len(), 8192);
+        assert_eq!(
+            std::fs::read_dir(runtime.path()).unwrap().count(),
+            1,
+            "only the published artifact may exist (no .part residue)"
+        );
     }
 
     /// M3: the clone capacity producer refuses when the source is larger than
