@@ -241,7 +241,7 @@ pub async fn execute(
                 body["cloud_init_userdata"] = json!(resolve_cloud_init_userdata(&userdata)?);
             }
             let resp = client.post("/v1/vms/create", &body).await?;
-            println!("VM created successfully.");
+            println!("{}", create_acceptance_line(&name, &resp)?);
             output::print_value(&resp, format);
         }
         VmCommands::Start { vm_id } => {
@@ -264,25 +264,7 @@ pub async fn execute(
         VmCommands::Delete { vm_id } => {
             let body = json!({ "vm_id": vm_id });
             let resp = client.post("/v1/vms/delete", &body).await?;
-            // #970: delete is asynchronous and the endpoint may replay a
-            // recorded outcome. Never print "deleted" unless the response
-            // says the request was accepted; disclose a replayed status
-            // instead of claiming completion.
-            if resp.get("accepted").and_then(serde_json::Value::as_bool) != Some(true) {
-                return Err(CliError::Task(format!(
-                    "delete for VM {vm_id} was not accepted: {resp}"
-                )));
-            }
-            match resp
-                .get("recorded_status")
-                .and_then(serde_json::Value::as_str)
-            {
-                Some("Succeeded") => println!("VM {vm_id} already deleted."),
-                Some(status) => {
-                    println!("VM {vm_id} deletion already in progress ({status}).");
-                }
-                None => println!("VM {vm_id} deletion accepted."),
-            }
+            println!("{}", delete_acceptance_line(&vm_id, &resp)?);
             output::print_value(&resp, format);
         }
         VmCommands::Migrate {
@@ -437,10 +419,51 @@ pub(crate) fn parse_size_bytes(input: &str) -> Result<i64, CliError> {
     Ok(bytes as i64)
 }
 
+/// #969: `POST /v1/vms/create` answers 2xx with an acceptance receipt for
+/// an asynchronous create, not proof that the VM ever materialized. A
+/// deterministic agent refusal (for example an undersized boot disk) turns the
+/// create task `Failed` and lands on the observed VM state, so this line must
+/// never claim creation.
+fn create_acceptance_line(name: &str, resp: &Value) -> Result<String, CliError> {
+    if resp.get("accepted").and_then(Value::as_bool) != Some(true) {
+        return Err(CliError::Task(format!(
+            "create for VM '{name}' was not accepted: {resp}"
+        )));
+    }
+    let vm_id = resp
+        .get("vm_id")
+        .and_then(Value::as_str)
+        .unwrap_or("<pending>");
+    Ok(match resp.get("task_id").and_then(Value::as_str) {
+        Some(task_id) => format!(
+            "VM creation accepted (vm_id {vm_id}, task {task_id}); acceptance is not proof it \
+             materialized — run `chvctl vm get {vm_id}` to confirm it came up."
+        ),
+        None => format!("VM creation accepted (vm_id {vm_id})."),
+    })
+}
+
+/// #970: delete is asynchronous and the endpoint may replay a recorded
+/// outcome. Only claim success when the response says the request was
+/// accepted; disclose a replayed status instead of claiming completion.
+fn delete_acceptance_line(vm_id: &str, resp: &Value) -> Result<String, CliError> {
+    if resp.get("accepted").and_then(Value::as_bool) != Some(true) {
+        return Err(CliError::Task(format!(
+            "delete for VM {vm_id} was not accepted: {resp}"
+        )));
+    }
+    Ok(match resp.get("recorded_status").and_then(Value::as_str) {
+        Some("Succeeded") => format!("VM {vm_id} already deleted."),
+        Some(status) => format!("VM {vm_id} deletion already in progress ({status})."),
+        None => format!("VM {vm_id} deletion accepted."),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        parse_size_bytes, read_import_file, resolve_cloud_init_userdata, validate_storage_class,
+        create_acceptance_line, delete_acceptance_line, parse_size_bytes, read_import_file,
+        resolve_cloud_init_userdata, validate_storage_class,
     };
 
     #[test]
@@ -571,6 +594,80 @@ mod tests {
         assert!(
             err.to_string().contains("not a regular file"),
             "the non-regular refusal must name it: {err}"
+        );
+    }
+
+    // #969: the create receipt must never claim the VM was created.
+    #[test]
+    fn create_acceptance_names_the_task_and_never_claims_creation() {
+        let line = create_acceptance_line(
+            "contract-vm",
+            &serde_json::json!({
+                "accepted": true,
+                "vm_id": "vm-1",
+                "task_id": "op-1",
+            }),
+        )
+        .expect("an accepted create has a line");
+        assert!(line.contains("VM creation accepted"), "{line}");
+        assert!(line.contains("vm-1") && line.contains("op-1"), "{line}");
+        // #969 review round 2: `task watch` can still see the submit-level
+        // `Succeeded` before the effect fails, so do not advertise it as the
+        // way to confirm creation.
+        assert!(line.contains("chvctl vm get vm-1"), "{line}");
+        assert!(!line.contains("task watch"), "{line}");
+        assert!(!line.contains("created successfully"), "{line}");
+    }
+
+    #[test]
+    fn create_not_accepted_is_an_error() {
+        let err = create_acceptance_line(
+            "contract-vm",
+            &serde_json::json!({ "accepted": false, "reason": "quota" }),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("was not accepted"),
+            "an unaccepted create must fail loudly: {err}"
+        );
+    }
+
+    // #970: delete wording distinguishes a fresh acceptance, an
+    // in-progress replay, and an already-deleted replay.
+    #[test]
+    fn delete_acceptance_distinguishes_fresh_replay_and_completed() {
+        let fresh = delete_acceptance_line("vm-1", &serde_json::json!({ "accepted": true }))
+            .expect("fresh delete line");
+        assert_eq!(fresh, "VM vm-1 deletion accepted.");
+
+        let replay = delete_acceptance_line(
+            "vm-1",
+            &serde_json::json!({ "accepted": true, "recorded_status": "Accepted" }),
+        )
+        .expect("in-flight replay line");
+        assert!(
+            replay.contains("already in progress (Accepted)"),
+            "{replay}"
+        );
+
+        let done = delete_acceptance_line(
+            "vm-1",
+            &serde_json::json!({ "accepted": true, "recorded_status": "Succeeded" }),
+        )
+        .expect("completed replay line");
+        assert_eq!(done, "VM vm-1 already deleted.");
+    }
+
+    #[test]
+    fn delete_not_accepted_is_an_error() {
+        let err = delete_acceptance_line(
+            "vm-1",
+            &serde_json::json!({ "accepted": false, "code": "STALE_GENERATION" }),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("was not accepted"),
+            "an unaccepted delete must fail loudly: {err}"
         );
     }
 }
