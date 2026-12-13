@@ -1936,6 +1936,7 @@ async fn test_enrollment_extended_inventory_persistence() {
             agent_grpc_port: 0,
             nfs_mount: None,
             migration_advertise_addr: String::new(),
+            legacy_copy_replay_v1: false,
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-new-1".into(),
@@ -2120,6 +2121,7 @@ async fn test_enrollment_registers_fabric_identity() {
             agent_grpc_port: 0,
             nfs_mount: None,
             migration_advertise_addr: String::new(),
+            legacy_copy_replay_v1: false,
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-fab-1".into(),
@@ -2190,6 +2192,7 @@ async fn test_enrollment_registers_fabric_identity() {
                 agent_grpc_port: 0,
                 nfs_mount: None,
                 migration_advertise_addr: String::new(),
+                legacy_copy_replay_v1: false,
             }),
         },
         // The transport-level peer address observed by tonic: the periodic
@@ -2262,6 +2265,7 @@ async fn test_enrollment_with_peer_addr_derives_underlay_endpoint() {
             agent_grpc_port: 0,
             nfs_mount: None,
             migration_advertise_addr: String::new(),
+            legacy_copy_replay_v1: false,
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-fab-ep".into(),
@@ -2362,6 +2366,7 @@ async fn test_enrollment_with_ipv6_peer_addr_stores_bracketed_endpoint() {
             agent_grpc_port: 0,
             nfs_mount: None,
             migration_advertise_addr: String::new(),
+            legacy_copy_replay_v1: false,
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-fab-v6".into(),
@@ -2434,6 +2439,7 @@ async fn test_inventory_re_report_does_not_rotate_pinned_underlay_endpoint() {
             agent_grpc_port: 0,
             nfs_mount: None,
             migration_advertise_addr: String::new(),
+            legacy_copy_replay_v1: false,
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-fab-pin".into(),
@@ -2489,6 +2495,7 @@ async fn test_inventory_re_report_does_not_rotate_pinned_underlay_endpoint() {
                 agent_grpc_port: 0,
                 nfs_mount: None,
                 migration_advertise_addr: String::new(),
+                legacy_copy_replay_v1: false,
             }),
         },
         Some("203.0.113.77:9999".parse().unwrap()),
@@ -4194,6 +4201,7 @@ async fn test_enrollment_rejects_invalid_bootstrap_token() {
             agent_grpc_port: 0,
             nfs_mount: None,
             migration_advertise_addr: String::new(),
+            legacy_copy_replay_v1: false,
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-invalid".into(),
@@ -10275,6 +10283,7 @@ async fn report_node_inventory_persists_authority_mode() {
             agent_grpc_port: 0,
             nfs_mount: None,
             migration_advertise_addr: String::new(),
+            legacy_copy_replay_v1: false,
         }),
     };
 
@@ -10369,6 +10378,60 @@ async fn report_node_inventory_persists_authority_mode() {
     );
 }
 
+#[tokio::test]
+async fn report_node_inventory_persists_legacy_copy_replay_capability() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let inventory_service = crate::inventory::InventoryServiceImplementation::new(
+        NodeRepository::new(pool.clone()),
+        VtepRepository::new(pool.clone()),
+        NfsMountRepository::new(pool.clone()),
+    );
+    let node_repo = NodeRepository::new(pool.clone());
+    let node_id = NodeId::new("node-inv-replay").unwrap();
+
+    let report = |capability: bool| proto::ReportNodeInventoryRequest {
+        meta: Some(proto::RequestMeta {
+            operation_id: "op-inv-replay".into(),
+            requested_by: "test".into(),
+            target_node_id: node_id.to_string(),
+            desired_state_version: "1".into(),
+            request_unix_ms: 1000,
+        }),
+        inventory: Some(proto::NodeInventory {
+            node_id: node_id.to_string(),
+            hostname: "host".into(),
+            legacy_copy_replay_v1: capability,
+            ..Default::default()
+        }),
+    };
+
+    // A post-#959 agent advertises the capability; it is persisted and
+    // exposed to the (future) dispatch-side negotiation.
+    crate::inventory::InventoryService::report_node_inventory(
+        &inventory_service,
+        report(true),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(node_repo.get_legacy_copy_replay_v1(&node_id).await.unwrap());
+
+    // An old agent omits the field (proto default false). The report must
+    // withdraw the claim rather than inherit it.
+    crate::inventory::InventoryService::report_node_inventory(
+        &inventory_service,
+        report(false),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !node_repo.get_legacy_copy_replay_v1(&node_id).await.unwrap(),
+        "absent/false capability must not leave a stale true in the store"
+    );
+}
+
 // ── E07.1b: inventory reports persist NFS mount facts ─────────────────
 
 fn nfs_test_now_ms() -> i64 {
@@ -10429,6 +10492,7 @@ fn nfs_inventory_report(
             agent_grpc_port: 0,
             nfs_mount,
             migration_advertise_addr: String::new(),
+            legacy_copy_replay_v1: false,
         }),
     }
 }
@@ -12705,6 +12769,7 @@ fn endpoint_inventory_report(
             agent_grpc_port: port,
             nfs_mount: None,
             migration_advertise_addr: String::new(),
+            legacy_copy_replay_v1: false,
         }),
     }
 }
@@ -12885,6 +12950,7 @@ async fn enrollment_persists_tcp_advertisement_through_upsert_node() {
             agent_grpc_port: 9443,
             nfs_mount: None,
             migration_advertise_addr: String::new(),
+            legacy_copy_replay_v1: false,
         }),
         versions: Some(proto::ServiceVersions {
             node_id: "node-advert-enroll".into(),
@@ -13144,6 +13210,7 @@ async fn invalid_tcp_advertisement_is_refused_without_writing_inventory() {
             labels: None,
             hypervisor_capabilities: None,
             authority_mode: None,
+            legacy_copy_replay_v1: false,
             agent_transport: None,
             agent_grpc_address: None,
             agent_grpc_port: None,

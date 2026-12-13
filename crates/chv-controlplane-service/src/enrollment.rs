@@ -554,6 +554,7 @@ impl EnrollmentService for EnrollmentServiceImplementation {
                 // (first contact) and is re-reported on every periodic
                 // inventory cycle.
                 authority_mode: crate::inventory::authority_mode_text(inventory.authority_mode),
+                legacy_copy_replay_v1: inventory.legacy_copy_replay_v1,
                 agent_transport: endpoint.transport,
                 agent_grpc_address: endpoint.address,
                 agent_grpc_port: endpoint.port,

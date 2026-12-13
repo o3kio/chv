@@ -77,6 +77,17 @@ message NodeInventory {
   // `MIGRATION_NETWORK_UNISOLATED` — the control plane must never default
   // to a management address.
   string migration_advertise_addr = 18;
+  // #959: the agent enforces a bounded, per-process replay fence on the
+  // legacy (non-Core-authority) volume snapshot/clone/restore copies and can
+  // replay a cached terminal ack for a re-dispatched `operation_id`.
+  //
+  // True means the control plane may set the
+  // `x-chv-legacy-copy-replay: 1` request-metadata marker on those dispatches
+  // and treat an `in_progress` ack as a retryable observation. Absent/false
+  // (pre-#959 agents) means the control plane MUST keep the old dispatch
+  // behaviour: no marker, and an `in_progress` ack carries no replay
+  // guarantee. Additive field; older control planes ignore it.
+  bool legacy_copy_replay_v1 = 19;
 }
 
 // Agent gRPC transport advertised in inventory (ADR-029 §1/§4).

@@ -173,6 +173,7 @@ INSERT INTO node_inventory (
     labels,
     hypervisor_capabilities,
     authority_mode,
+    legacy_copy_replay_v1,
     last_reported_at,
     updated_at
 )
@@ -195,8 +196,9 @@ VALUES (
     $16,
     $17,
     $18,
-    strftime('%Y-%m-%dT%H:%M:%SZ', $19 / 1000.0, 'unixepoch'),
-    strftime('%Y-%m-%dT%H:%M:%SZ', $19 / 1000.0, 'unixepoch')
+    $19,
+    strftime('%Y-%m-%dT%H:%M:%SZ', $20 / 1000.0, 'unixepoch'),
+    strftime('%Y-%m-%dT%H:%M:%SZ', $20 / 1000.0, 'unixepoch')
 )
 ON CONFLICT (node_id) DO UPDATE SET
     architecture = EXCLUDED.architecture,
@@ -220,6 +222,10 @@ ON CONFLICT (node_id) DO UPDATE SET
     -- report established. A mode flip always reports a non-NULL value and
     -- overwrites.
     authority_mode = COALESCE(EXCLUDED.authority_mode, node_inventory.authority_mode),
+    -- #959: unlike authority_mode this is NOT COALESCEd. An absent field
+    -- (pre-#959 agent) decodes to false and must withdraw a previously
+    -- advertised capability, so a downgraded node is never trusted to replay.
+    legacy_copy_replay_v1 = EXCLUDED.legacy_copy_replay_v1,
     last_reported_at = EXCLUDED.last_reported_at,
     updated_at = EXCLUDED.updated_at
 "#;
@@ -1006,6 +1012,7 @@ impl NodeRepository {
             .bind(&input.labels)
             .bind(&input.hypervisor_capabilities)
             .bind(&input.authority_mode)
+            .bind(input.legacy_copy_replay_v1)
             .bind(input.reported_unix_ms)
             .execute(&mut *conn)
             .await?;
@@ -1025,6 +1032,22 @@ impl NodeRepository {
         .fetch_optional(&self.pool)
         .await?;
         Ok(mode.flatten())
+    }
+
+    /// The node's last reported legacy-copy replay capability (#959).
+    ///
+    /// `false` when the node has no inventory row or reported the field as
+    /// absent/false. This is the capability half of the negotiation; the
+    /// dispatch side (setting `x-chv-legacy-copy-replay: 1`) is gated on it
+    /// in a later change, so an old agent is never opted in.
+    pub async fn get_legacy_copy_replay_v1(&self, node_id: &NodeId) -> Result<bool, StoreError> {
+        let reported = sqlx::query_scalar::<_, Option<i64>>(
+            "SELECT legacy_copy_replay_v1 FROM node_inventory WHERE node_id = ?",
+        )
+        .bind(node_id.as_str())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(reported.flatten().unwrap_or(0) != 0)
     }
 
     /// The node's last reported storage classes (#379 DP4): parsed from
@@ -2096,6 +2119,11 @@ pub struct NodeInventoryInput {
     /// kebab-case spellings ([`AUTHORITY_MODE_LEGACY`] and friends).
     /// `None` = not reported (fail-open).
     pub authority_mode: Option<String>,
+    /// #959: the agent advertised `NodeInventory.legacy_copy_replay_v1`.
+    /// `false` for a pre-#959 agent, a node with no inventory row, and any
+    /// report whose field is absent — the replay marker must stay off unless
+    /// the node affirmatively claims the fence.
+    pub legacy_copy_replay_v1: bool,
     /// Learned agent endpoint advertisement (ADR-029 §4). `None` leaves the
     /// persisted endpoint and generation unchanged.
     pub agent_transport: Option<NodeTransport>,

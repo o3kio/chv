@@ -12,6 +12,7 @@ pub mod enrollment;
 pub mod health;
 pub mod inventory;
 pub mod lease_fence_oracle;
+pub mod legacy_copy_replay;
 pub mod legacy_core_adapter;
 pub mod metrics_server;
 pub mod migration;

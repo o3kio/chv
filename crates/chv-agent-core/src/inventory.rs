@@ -252,6 +252,10 @@ impl InventoryReporter {
                 .migration_advertise_addr
                 .map(|addr| addr.to_string())
                 .unwrap_or_default(),
+            // #959: this agent enforces the bounded legacy-copy replay fence
+            // and can replay a cached terminal ack, so a control plane may opt
+            // in with the `x-chv-legacy-copy-replay: 1` dispatch marker.
+            legacy_copy_replay_v1: true,
         }
     }
 
@@ -354,6 +358,19 @@ mod tests {
         assert_eq!(
             reporter.build_inventory().migration_advertise_addr,
             "10.44.0.11"
+        );
+    }
+
+    #[test]
+    fn inventory_reports_legacy_copy_replay_capability() {
+        // #959: this agent version enforces the legacy-copy replay fence and
+        // can replay a cached terminal ack, so it advertises the capability on
+        // every inventory report. Pre-#959 agents omit the field (proto
+        // default false).
+        assert!(
+            InventoryReporter::new("n", "h")
+                .build_inventory()
+                .legacy_copy_replay_v1
         );
     }
 

@@ -333,6 +333,7 @@ impl InventoryService for InventoryServiceImplementation {
                 labels,
                 hypervisor_capabilities,
                 authority_mode: authority_mode_text(inventory.authority_mode),
+                legacy_copy_replay_v1: inventory.legacy_copy_replay_v1,
                 agent_transport: endpoint.transport,
                 agent_grpc_address: endpoint.address,
                 agent_grpc_port: endpoint.port,
