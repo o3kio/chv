@@ -2875,8 +2875,13 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     path: std::path::PathBuf::from(export_path),
                     read_only: disk.read_only,
                     id: Some(disk.volume_id.clone()),
-                    // E07.2d: the spec decides the open mode.
-                    image_type: None,
+                    // E07.2d: the spec decides the open mode. #961: the
+                    // declared nfs type must reach Cloud Hypervisor too —
+                    // stord already opened the volume as that type.
+                    image_type: disk
+                        .declared_image_type()
+                        .map_err(|e| Status::invalid_argument(e.to_string()))?
+                        .map(str::to_string),
                     direct: disk.direct_io(),
                 });
                 {
@@ -5342,6 +5347,9 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             } else {
                 Some(inner.disk_id.clone())
             },
+            // #961: this RPC carries no declared image type; absence must
+            // keep autodetect (control-plane AddDisk is not dispatchable
+            // today).
             image_type: None,
             direct: false,
         };
@@ -12329,9 +12337,10 @@ mod tests {
             cache.clone(),
             None,
         );
+        let mock = Arc::new(MockCloudHypervisorAdapter::default());
         let server = AgentServer::new(
             cache,
-            VmRuntime::new(Arc::new(MockCloudHypervisorAdapter::default())),
+            VmRuntime::new(mock.clone()),
             socket,
             std::path::PathBuf::from("/run/chv/nwd/api.sock"),
             None,
@@ -12375,6 +12384,148 @@ mod tests {
         );
         assert_eq!(options.get("image_type").map(String::as_str), Some("raw"));
         assert_eq!(options.get("migratable").map(String::as_str), Some("true"));
+
+        // #961: the declared type must reach Cloud Hypervisor, not be
+        // re-inferred from the `.img` locator.
+        let vms = mock.vms.lock().unwrap();
+        let config = vms.get("vm-nfs").expect("created VM config");
+        assert_eq!(
+            config.disks[0].image_type.as_deref(),
+            Some("raw"),
+            "the declared raw type must ride into the VM disk config: {:?}",
+            config.disks[0]
+        );
+    }
+
+    /// Retained-mock variant of [`create_volume_test_server_with_leases`]
+    /// for the #961 create tests, which must inspect the `VmConfig` Cloud
+    /// Hypervisor received. `with_leases = false` leaves the server without
+    /// a class-`nfs` lease authority (local disks only).
+    async fn create_vm_test_server(
+        with_leases: bool,
+    ) -> (
+        AgentServer,
+        StordOpenLog,
+        Arc<MockCloudHypervisorAdapter>,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("stord.sock");
+        let opens = StordOpenLog::default();
+
+        {
+            let opens = opens.clone();
+            let uds = tokio::net::UnixListener::bind(&socket).unwrap();
+            tokio::spawn(async move {
+                tonic::transport::Server::builder()
+                    .add_service(
+                        chv_stord_api::chv_stord_api::storage_service_server::StorageServiceServer::new(
+                            MockStord { opens },
+                        ),
+                    )
+                    .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
+                    .await
+                    .ok();
+            });
+        }
+
+        let mut cache = NodeCache::new("node-1");
+        cache.node_state = crate::state_machine::NodeState::TenantReady
+            .as_str()
+            .to_string();
+        cache.connectivity_state = crate::connectivity::ConnectivityState::Connected;
+        let cache = Arc::new(tokio::sync::Mutex::new(cache));
+        let mock = Arc::new(MockCloudHypervisorAdapter::default());
+        let server = AgentServer::new(
+            cache.clone(),
+            VmRuntime::new(mock.clone()),
+            socket.clone(),
+            std::path::PathBuf::from("/run/chv/nwd/api.sock"),
+            None,
+            dir.path().to_path_buf(),
+        );
+        let server = if with_leases {
+            let manager = crate::volume_lease_client::VolumeLeaseManager::new(
+                MockLeaseAuthority::granting(3),
+                Arc::new(crate::volume_lease_client::StordLeaseWitness::new(socket)),
+                "node-1",
+                cache,
+                None,
+            );
+            server.with_volume_leases(manager)
+        } else {
+            server
+        };
+        (server, opens, mock, dir)
+    }
+
+    /// #961: a legacy create of a declared qcow2 `nfs` volume must open
+    /// stord as qcow2 AND hand Cloud Hypervisor `qcow2`; the `.img` locator
+    /// must not re-infer `Raw` and corrupt the guest view.
+    #[tokio::test]
+    async fn create_vm_nfs_qcow2_carries_declared_image_type_into_vm_config() {
+        let (server, opens, mock, _dir) = create_vm_test_server(true).await;
+
+        let spec_json = r#"{"name":"vm-qcow2","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[{"volume_id":"vol-qcow2","backend_class":"nfs","nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"qcow2","migratable":false}}],"nics":[]}"#;
+        let resp = proto::lifecycle_service_server::LifecycleService::create_vm(
+            &server,
+            Request::new(proto::CreateVmRequest {
+                meta: Some(test_meta("1")),
+                node_id: "node-1".to_string(),
+                vm: Some(proto::VmMutationSpec {
+                    vm_id: "vm-qcow2".to_string(),
+                    vm_spec_json: spec_json.as_bytes().to_vec(),
+                }),
+            }),
+        )
+        .await;
+        assert!(resp.is_ok(), "create_vm must succeed: {:?}", resp.err());
+
+        let options = opens.open_options.lock().unwrap();
+        let options = options.first().expect("one open");
+        assert_eq!(
+            options.get("image_type").map(String::as_str),
+            Some("qcow2"),
+            "stord must open the volume as its declared type: {options:?}"
+        );
+
+        let vms = mock.vms.lock().unwrap();
+        let config = vms.get("vm-qcow2").expect("created VM config");
+        assert_eq!(
+            config.disks[0].image_type.as_deref(),
+            Some("qcow2"),
+            "the declared qcow2 type must reach Cloud Hypervisor, got {:?}",
+            config.disks[0].image_type
+        );
+    }
+
+    /// #961: a local disk has no declared type, so Cloud Hypervisor keeps
+    /// the historical extension autodetect (`None`, not an inferred `raw`).
+    #[tokio::test]
+    async fn create_vm_without_declared_image_type_keeps_none_in_vm_config() {
+        let (server, _opens, mock, _dir) = create_vm_test_server(false).await;
+
+        let spec_json = r#"{"name":"vm-local","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[{"volume_id":"vol-local"}],"nics":[]}"#;
+        let resp = proto::lifecycle_service_server::LifecycleService::create_vm(
+            &server,
+            Request::new(proto::CreateVmRequest {
+                meta: Some(test_meta("1")),
+                node_id: "node-1".to_string(),
+                vm: Some(proto::VmMutationSpec {
+                    vm_id: "vm-local".to_string(),
+                    vm_spec_json: spec_json.as_bytes().to_vec(),
+                }),
+            }),
+        )
+        .await;
+        assert!(resp.is_ok(), "create_vm must succeed: {:?}", resp.err());
+
+        let vms = mock.vms.lock().unwrap();
+        let config = vms.get("vm-local").expect("created VM config");
+        assert_eq!(
+            config.disks[0].image_type, None,
+            "an undeclared local disk must keep the historical autodetect"
+        );
     }
 
     /// Finding 2 (legacy create): when a later disk's open fails, the disk

@@ -1914,8 +1914,10 @@ async fn prepare_vm_resources(
             id: Some(disk.volume_id.clone()),
             // E07.2d: the cached spec is the authority — a reconcile
             // re-attach must not silently switch a migratable nfs disk
-            // back to buffered I/O.
-            image_type: None,
+            // back to buffered I/O. #961: the declared nfs image type
+            // must ride the re-attach too, or stord's qcow2 open is
+            // handed to Cloud Hypervisor as Raw.
+            image_type: disk.declared_image_type()?.map(str::to_string),
             direct: disk.direct_io(),
         });
         volume_ids.push(disk.volume_id.clone());
@@ -5290,6 +5292,19 @@ mod tests {
         assert!(
             !static_disk.direct,
             "an absent direct flag must stay buffered (no inferred O_DIRECT)"
+        );
+        // #961: the cached spec's declared image type must ride the
+        // re-attach, or a qcow2 volume stord opened as qcow2 is handed to
+        // Cloud Hypervisor as Raw (the locator is always `.img`).
+        assert_eq!(
+            direct.image_type.as_deref(),
+            Some("raw"),
+            "the declared raw type must reach the re-attach config"
+        );
+        assert_eq!(
+            static_disk.image_type.as_deref(),
+            Some("qcow2"),
+            "a declared qcow2 nfs volume must not be re-inferred as Raw on reconcile"
         );
     }
 

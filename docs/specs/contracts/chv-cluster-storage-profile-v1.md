@@ -345,6 +345,9 @@ node/epoch and `NFS_LEASE_FENCED` when no live row exists.
    over by a local open.
 5. The class is labelled **interim** in the support matrix until the sunset
    condition is met.
+6. A declared `qcow2` volume requires a pre-existing qcow2 file: stord only
+   materialises a raw file for a missing path, so a declared qcow2 without one
+   fails loudly at the Cloud Hypervisor open instead of silently booting raw.
 
 ### Sunset clause
 

@@ -256,18 +256,25 @@ fn nfs_attachment_identity(
 /// tokens the stord locator options and Cloud Hypervisor accept.
 ///
 /// `None` stays `None` so the historical path-extension fallback is kept.
-/// Both types are matched case-insensitively; any other value is refused
-/// instead of silently becoming `Raw` or falling back to autodetect.
+/// The accept set and error text come from
+/// [`chv_hypervisor_api::resources::normalize_declared_image_type`], the
+/// same authority the legacy `DiskSpec` config builder uses, so the two
+/// paths cannot drift. The Core path keeps its historical
+/// case-insensitive read (then normalizes to the canonical token); any
+/// other value is refused instead of silently becoming `Raw` or falling
+/// back to autodetect.
 fn declared_image_type(value: Option<&str>) -> Result<Option<&'static str>, ChvError> {
-    match value {
-        None => Ok(None),
-        Some(declared) if declared.eq_ignore_ascii_case("raw") => Ok(Some("raw")),
-        Some(declared) if declared.eq_ignore_ascii_case("qcow2") => Ok(Some("qcow2")),
-        Some(declared) => Err(ChvError::InvalidArgument {
-            field: "storage.image_type".to_string(),
-            reason: format!("must be raw or qcow2, got '{declared}'"),
-        }),
-    }
+    value
+        .map(|declared| {
+            let normalized = declared.to_ascii_lowercase();
+            chv_hypervisor_api::resources::normalize_declared_image_type(&normalized).map_err(
+                |reason| ChvError::InvalidArgument {
+                    field: "storage.image_type".to_string(),
+                    reason,
+                },
+            )
+        })
+        .transpose()
 }
 
 /// Belt-and-braces canonicalization: require the VM runtime dir to be a strict

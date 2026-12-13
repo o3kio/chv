@@ -106,6 +106,22 @@ pub const NFS_IMAGE_TYPE_OPTION: &str = "image_type";
 /// Locator option key for whether the volume may be live-migrated.
 pub const NFS_MIGRATABLE_OPTION: &str = "migratable";
 
+/// Normalize a declared volume image type to the canonical `raw`/`qcow2`
+/// tokens the stord locator options and Cloud Hypervisor accept.
+///
+/// The accept set is exactly the one [`nfs_locator_options`] enforces:
+/// case-sensitive `"raw"` or `"qcow2"`. Any other value is refused, never
+/// guessed at; callers that own a field name add it to the returned
+/// reason. `chv-agent-runtime-ch`'s declared-type check and the legacy
+/// `DiskSpec` config builder both delegate here so they cannot drift.
+pub fn normalize_declared_image_type(value: &str) -> Result<&'static str, String> {
+    match value {
+        "raw" => Ok("raw"),
+        "qcow2" => Ok("qcow2"),
+        other => Err(format!("must be raw or qcow2, got '{other}'")),
+    }
+}
+
 /// The one producer of the class-`nfs` locator option map (ADR-031,
 /// E07.2a).
 ///
@@ -132,11 +148,8 @@ pub fn nfs_locator_options(
     if fsid.trim().is_empty() {
         return Err("nfs.fsid must not be empty".to_string());
     }
-    if image_type != "raw" && image_type != "qcow2" {
-        return Err(format!(
-            "nfs.image_type must be raw or qcow2, got '{image_type}'"
-        ));
-    }
+    let image_type = normalize_declared_image_type(image_type)
+        .map_err(|reason| format!("nfs.image_type {reason}"))?;
     let mut options = HashMap::new();
     options.insert(NFS_MOUNT_PATH_OPTION.to_string(), mount_path.to_string());
     options.insert(NFS_FSID_OPTION.to_string(), fsid.to_string());

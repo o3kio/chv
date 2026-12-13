@@ -265,6 +265,38 @@ Proved by:
 | `chv-agent-core::resources::tests::nfs_read_only_open_through_the_core_seam_is_refused_before_any_grant_or_stord_call` | the Core seam refuses a read-only `nfs` disk with `NFS_READ_ONLY_UNSUPPORTED:` with zero CP acquisitions and no stord contact |
 | `cellhv-nodecache-migration::tests::disk_nfs_identity_and_direct_translate_and_absent_stays_absent` | the legacy-cache import carries the identity/direct instead of rejecting or dropping them |
 
+## 2f. Legacy declared image type (#961)
+
+The legacy create and reconcile disk-config builders used to write
+`image_type: None`, so a declared qcow2 `nfs` volume was opened by stord as
+qcow2 but handed to Cloud Hypervisor as `Raw` by extension inference on the
+always-`.img` locator. `DiskSpec::declared_image_type` now reads the validated
+`nfs.image_type` block and both builders carry it into `VmDiskConfig`; a disk
+without an `nfs` block stays `None` so local/lvm autodetect is unchanged. The
+accept set is the shared
+`chv_hypervisor_api::resources::normalize_declared_image_type` (case-sensitive
+`raw`/`qcow2`), also used by the Core-managed runtime's declared-type check.
+
+| Test | Proves |
+|---|---|
+| `chv-agent-core::spec::tests::declared_image_type_is_read_from_the_nfs_block_only` | no `nfs` block is `None`; `raw`/`qcow2` pass; `vmdk`/`QCOW2`/`Raw`/empty are `InvalidArgument` on `nfs.image_type` |
+| `chv-agent-core::agent_server::tests::create_vm_threads_the_nfs_export_identity_into_locator_options` | a declared raw type reaches the mock hypervisor's `VmDiskConfig` as well as stord's open options |
+| `chv-agent-core::agent_server::tests::create_vm_nfs_qcow2_carries_declared_image_type_into_vm_config` | a declared qcow2 type reaches stord's options and `VmDiskConfig` as `qcow2` |
+| `chv-agent-core::agent_server::tests::create_vm_without_declared_image_type_keeps_none_in_vm_config` | an undeclared local disk keeps `None` (autodetect) |
+| `chv-agent-core::reconcile::tests::prepare_vm_threads_disk_direct_flag_to_hypervisor_config` | a reconcile re-attach carries `raw` and `qcow2` per cached volume into `VmDiskConfig` |
+
+Disclosures:
+
+- This fix is **preventive**. It does not repair a volume that a pre-fix agent
+  already opened raw; an already-corrupted image needs guest-level recovery.
+- Mixed-fleet: an old agent keeps the bug until it is upgraded. The control
+  plane cannot compensate from its side.
+- stord still materialises a raw file for a missing path. A declared `qcow2`
+  volume without a pre-existing qcow2 file therefore now fails loudly at the
+  Cloud Hypervisor open instead of silently booting a raw file. This lane makes
+  no qcow2 snapshot/clone claim and does not change the (undispatchable)
+  `AddDisk` surface.
+
 ## Lease authority (E07.3/E07.4)
 
 **Scope of this slice.** The control-plane database is now the durable
