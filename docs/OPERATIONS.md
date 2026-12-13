@@ -1172,15 +1172,17 @@ forever. The execution poll now reads the node's journal through the read-only
   effects. The terminal status and the `snapshot_op` clear commit in one
   transaction, so a crash between them cannot strand the marker.
 
-  The clear is fenced by operation type + snapshot name + acceptance
-  generation, and a losing terminal writer (one whose guarded status write
+  The clear is fenced by operation type + the owning operation id +
+  snapshot name, and a losing terminal writer (one whose guarded status write
   changed no row) does not touch the marker at all. The name is the one the
   accept wrote into `operations.correlation_id` and the dispatch sent; a row
   without a usable name fails closed and leaves the marker for operator
-  repair. Without the name fence, two direct same-generation `SnapshotVolume`
-  accepts for one volume with different names could erase each other's
-  in-flight marker, letting migration preflight admit a migration while a
-  snapshot was still running.
+  repair. Snapshot-family accepts are serialised per volume: a second
+  `SnapshotVolume`/`RestoreVolume`/`DeleteVolumeSnapshot` accept while another
+  operation's marker is live is refused with 409/ALREADY_EXISTS instead of
+  replacing the owner, so a live snapshot's marker can never be removed by a
+  sibling's terminal transition. A replay of an already-terminal operation
+  writes no marker state.
 - **Non-terminal** (`accepted`/`running`), **not found**, **identity
   mismatch**, **observation unsupported**, an **old agent** that predates the
   RPC (gRPC `UNIMPLEMENTED`), or any timeout/transport failure: the row keeps

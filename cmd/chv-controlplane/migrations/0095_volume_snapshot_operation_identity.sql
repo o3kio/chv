@@ -16,6 +16,13 @@
 -- marker, and a later owner of the same literal/name is never erased by
 -- an earlier operation's late terminal write.
 --
+-- Snapshot-family accepts are serialised per volume: a second
+-- `SnapshotVolume`/`RestoreVolume`/`DeleteVolumeSnapshot` accept while
+-- another operation's marker is live is refused (409/ALREADY_EXISTS)
+-- instead of replacing the owner. Replaying an accept whose operation is
+-- already terminal writes no marker state at all, so a terminal operation
+-- can never re-stamp a marker it cannot clear.
+--
 -- Additive and nullable: attach/resize and the agent-fragment reconcile do
 -- not touch it. Rows written before this migration keep NULL, which is
 -- deliberately NOT clearable (a clear with an unknown owner matches no

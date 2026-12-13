@@ -93,7 +93,11 @@ direct failed row; no pending row appears.
 **Volume snapshot specifics.** `SnapshotVolume`, `RestoreVolume`, and
 `DeleteVolumeSnapshot` commit the row with the **intent write**
 (`set_volume_snapshot`: `snapshot_op = create`/`restore`/`delete` plus
-`snapshot_name`). A pending row here means the snapshot intent
+`snapshot_name` and the owning `snapshot_operation_id`). Snapshot-family
+accepts are serialised per volume: a second accept while another
+operation's marker is live is refused (409/ALREADY_EXISTS) and writes
+nothing, and a replay of an already-terminal operation is a no-op that
+writes no marker state. A pending row here means the snapshot intent
 **committed** and its evidence is queued. Their `operations` row and
 `OperationStarted` event commit **earlier** and are not coupled: a crash
 between them and the intent leaves no state change and **no row**

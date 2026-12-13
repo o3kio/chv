@@ -311,8 +311,8 @@ not at all.
 | gRPC `ReconcileService` | `ApplyNodeDesiredState`, `ApplyVmDesiredState`, `ApplyVolumeDesiredState`, `ApplyNetworkDesiredState`, `AcknowledgeDesiredStateVersion` | `set_state_preserving_policy` (`nodes.rs`); `upsert_vm`, `upsert_volume`, `upsert_network_with_exposures` (`desired_state.rs`); `acknowledge_{node,vm,volume,network}_generation` (`observed_state.rs`) |
 | gRPC `LifecycleService` | `PauseNodeScheduling`, `ResumeNodeScheduling`, `DrainNode`, `EnterMaintenance`, `ExitMaintenance`, `RemoveNode` | `set_scheduling_paused`, `set_drain_intent`, `set_state_preserving_policy` in `crates/chv-controlplane-store/src/nodes.rs` |
 | HTTP/BFF | `POST /v1/nodes/mutate` (`node.mutate`) for the same five transitions | `ControlPlaneMutationService::mutate_node`/`remove_node`/`drain_node`/`enter_maintenance` call those lifecycle methods in-process with the request's ticket; the intent write and the enqueue share one transaction |
-| gRPC `LifecycleService` | `SnapshotVolume`, `RestoreVolume`, `DeleteVolumeSnapshot` | `set_volume_snapshot` in `crates/chv-controlplane-store/src/desired_state.rs` |
-| HTTP/BFF | `POST /v1/volumes/snapshot`, `/v1/volumes/restore-snapshot`, `/v1/volumes/delete-snapshot` | the same three lifecycle methods, called in-process with the request's ticket; the `volume_desired_state.snapshot_op` write and the enqueue share one transaction |
+| gRPC `LifecycleService` | `SnapshotVolume`, `RestoreVolume`, `DeleteVolumeSnapshot` | `set_volume_snapshot` in `crates/chv-controlplane-store/src/desired_state.rs`; writes `snapshot_op`, `snapshot_name`, and the owning `snapshot_operation_id` |
+| HTTP/BFF | `POST /v1/volumes/snapshot`, `/v1/volumes/restore-snapshot`, `/v1/volumes/delete-snapshot` | the same three lifecycle methods, called in-process with the request's ticket; the `volume_desired_state.snapshot_op` / `snapshot_name` / `snapshot_operation_id` write and the enqueue share one transaction |
 | gRPC `LifecycleService` | `AttachVolume`, `DetachVolume`, `ResizeVolume` | `set_volume_attachment` / `set_volume_resize` in `crates/chv-controlplane-store/src/desired_state.rs` |
 | HTTP/BFF | `POST /v1/volumes/mutate` (`attach`, `detach`, `resize`) | `ControlPlaneMutationService::mutate_volume` threads the ticket into those lifecycle methods; the attachment/resize intent write and the enqueue share one transaction |
 | gRPC `LifecycleService` | `CloneVolume` | `materialize_clone_target` in `crates/chv-controlplane-store/src/desired_state.rs`; a pure no-op replay writes no state and enqueues nothing; a replay that materializes a crashed attempt's target commits its row |
@@ -532,9 +532,9 @@ below).
 
 | RPC | Action | Coupled intent write |
 |---|---|---|
-| `SnapshotVolume` | `SnapshotVolume` | `set_volume_snapshot` (`snapshot_op = create` plus `snapshot_name`) and the outbox row are one transaction |
-| `RestoreVolume` | `RestoreVolume` | `set_volume_snapshot` (`snapshot_op = restore` plus `snapshot_name`) and the outbox row are one transaction |
-| `DeleteVolumeSnapshot` | `DeleteVolumeSnapshot` | `set_volume_snapshot` (`snapshot_op = delete` plus `snapshot_name`) and the outbox row are one transaction |
+| `SnapshotVolume` | `SnapshotVolume` | `set_volume_snapshot` (`snapshot_op = create`, `snapshot_name`, and owning `snapshot_operation_id`) and the outbox row are one transaction |
+| `RestoreVolume` | `RestoreVolume` | `set_volume_snapshot` (`snapshot_op = restore`, `snapshot_name`, and owning `snapshot_operation_id`) and the outbox row are one transaction |
+| `DeleteVolumeSnapshot` | `DeleteVolumeSnapshot` | `set_volume_snapshot` (`snapshot_op = delete`, `snapshot_name`, and owning `snapshot_operation_id`) and the outbox row are one transaction |
 
 The accept-time `ensure_volume_snapshot_family_supported` capability
 read runs **before** journaling, exactly as before: a core-managed
@@ -1033,8 +1033,8 @@ path on `PauseNodeScheduling`, and an oversized payload that rolls the
 intent back (state unchanged, zero outbox rows).
 The PR 4 volume-snapshot slice adds, per adopted RPC, an applied-intent
 read-back from `volume_desired_state` (`snapshot_op` =
-`create`/`restore`/`delete` and the request's `snapshot_name`, seeded
-with a **different** op/name so the assertion cannot echo the seed) plus
+`create`/`restore`/`delete`, the request's `snapshot_name`, and the
+owning `snapshot_operation_id`) plus
 the same one-dispatched-row proof (pre-minted `audit_id` reused, second
 pass a no-op); a `Deleting` tombstone (one direct 409 row, no outbox
 row, tombstone byte-for-byte unchanged, `Failed` journal with

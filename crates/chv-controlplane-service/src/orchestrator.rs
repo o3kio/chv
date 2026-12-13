@@ -4206,7 +4206,7 @@ impl Orchestrator {
     /// Shared verbatim by the inline dispatch path and the supervised
     /// legacy-copy lane (#959 PR 3). Terminal writes defer to
     /// [`Self::apply_terminal_ack_outcome`], so both lanes use the same
-    /// `ActiveOnly`/generation-fenced transition and an ack can never
+    /// `ActiveOnly` status transition and an ack can never
     /// double-apply a side effect against an observation.
     ///
     /// `lane` changes only ambiguous-copy classification: a supervised copy
@@ -18097,8 +18097,8 @@ mod tests {
         assert_eq!(completed_at, None);
     }
 
-    /// #947 review blocking 1: the terminal status and the generation-fenced
-    /// `snapshot_op` clear are ONE transaction. If the marker-clear statement
+    /// #947 review blocking 1: the terminal status and the
+    /// owning-operation-id-fenced `snapshot_op` clear are ONE transaction. If the marker-clear statement
     /// fails after the status write, BOTH roll back, so a later poll still
     /// sees the operation non-terminal and the marker set — the crash window
     /// that used to leave a terminal operation permanently un-migratable is
@@ -18173,14 +18173,14 @@ mod tests {
         assert_snapshot_intent(&pool, volume, Some("create")).await;
     }
 
-    /// #947 review: the terminal marker clear is owned by operation type +
-    /// snapshot name + acceptance generation. Two same-generation
-    /// `SnapshotVolume` accepts for one volume may legitimately carry
-    /// different names, so A terminalising must not clear the marker B
-    /// installed: that would let migration preflight run while B's snapshot
-    /// is still in flight.
+    /// #947/#996 review: the terminal marker clear is owned by operation
+    /// type + the owning `snapshot_operation_id` + snapshot name. Accepts
+    /// are serialised per volume, but a replay or a legacy row can still
+    /// carry a different operation's name, so A terminalising must not
+    /// clear the marker B installed: that would let migration preflight run
+    /// while B's snapshot is still in flight.
     #[tokio::test]
-    async fn core_journal_terminal_observation_clears_only_its_own_snapshot_name() {
+    async fn core_journal_terminal_observation_clears_only_its_own_marker() {
         let pool = create_test_pool().await;
         let node = "node-947-name";
         let volume = "vol-947-name";
@@ -18228,7 +18228,7 @@ mod tests {
         assert_eq!(
             snapshot_marker(&pool, volume).await,
             (Some("create".to_string()), Some("snap-b".to_string())),
-            "A must not clear B's same-generation marker"
+            "A must not clear B's marker"
         );
 
         assert!(

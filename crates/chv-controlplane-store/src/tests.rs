@@ -5467,6 +5467,7 @@ async fn seed_snapshot_vds(
     status: Option<&str>,
     snapshot_op: Option<&str>,
     snapshot_name: Option<&str>,
+    snapshot_operation_id: Option<&str>,
 ) {
     sqlx::query(
         "INSERT INTO volumes (volume_id, display_name, capacity_bytes) VALUES ($1, $1, 1024)",
@@ -5477,14 +5478,16 @@ async fn seed_snapshot_vds(
     .unwrap();
     sqlx::query(
         "INSERT INTO volume_desired_state \
-         (volume_id, desired_generation, desired_status, snapshot_op, snapshot_name) \
-         VALUES ($1, $2, $3, $4, $5)",
+         (volume_id, desired_generation, desired_status, snapshot_op, snapshot_name, \
+          snapshot_operation_id) \
+         VALUES ($1, $2, $3, $4, $5, $6)",
     )
     .bind(volume_id)
     .bind(generation)
     .bind(status)
     .bind(snapshot_op)
     .bind(snapshot_name)
+    .bind(snapshot_operation_id)
     .execute(pool)
     .await
     .unwrap();
@@ -5522,6 +5525,7 @@ async fn test_set_volume_snapshot_audit_is_atomic_with_the_intent() {
         None,
         Some("seed"),
         Some("seed-name"),
+        Some("op-patch-test"),
     )
     .await;
 
@@ -5604,6 +5608,7 @@ async fn test_set_volume_snapshot_audit_is_atomic_with_the_intent() {
         Some("Deleting"),
         Some("seed"),
         Some("seed-name"),
+        Some("op-patch-test"),
     )
     .await;
     let refused = repo
@@ -5679,6 +5684,7 @@ async fn test_set_volume_snapshot_audit_is_atomic_with_the_intent() {
         None,
         Some("seed"),
         Some("seed-name"),
+        Some("op-patch-test"),
     )
     .await;
     let stale = repo
@@ -5754,6 +5760,7 @@ async fn test_set_volume_snapshot_audit_commit_failure_rolls_back_the_intent() {
         None,
         Some("seed"),
         Some("seed-name"),
+        Some("op-patch-test"),
     )
     .await;
 
@@ -5932,6 +5939,89 @@ async fn volume_upsert_round_trips_and_preserves_image_type_and_migratability() 
         .expect("vol-img-default summary");
     assert_eq!(row.image_type, "raw");
     assert!(!row.migratable);
+}
+
+/// #993/#996: the generic volume-fragment upsert must never own marker
+/// state. A reconcile fragment that still carries `snapshot_op` /
+/// `snapshot_name` must not create an ownerless marker on insert nor
+/// overwrite the live owner's marker on conflict; only lifecycle-owned
+/// snapshot patches mutate those columns.
+#[tokio::test]
+async fn volume_fragment_upsert_never_writes_snapshot_markers() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let repo = DesiredStateRepository::new(pool.clone());
+    seed_snapshot_vds(
+        &pool,
+        "vol-frag",
+        1,
+        None,
+        Some("create"),
+        Some("snap-a"),
+        Some("op-frag-owner"),
+    )
+    .await;
+
+    let input = |volume_id: &str, snapshot_op: &str, snapshot_name: &str| VolumeDesiredStateInput {
+        volume_id: ResourceId::new(volume_id).unwrap(),
+        node_id: None,
+        display_name: volume_id.into(),
+        capacity_bytes: 1024,
+        volume_kind: Some("data".into()),
+        storage_class: Some("nfs".into()),
+        owner_id: None,
+        image_type: None,
+        migratable: None,
+        desired_generation: Generation::new(2),
+        desired_status: None,
+        requested_by: Some("agent".into()),
+        updated_by: None,
+        attached_vm_id: None,
+        attachment_mode: None,
+        device_name: None,
+        read_only: false,
+        resize_to_bytes: None,
+        snapshot_op: Some(snapshot_op.into()),
+        snapshot_name: Some(snapshot_name.into()),
+        clone_source_volume_id: None,
+        requested_unix_ms: 2000,
+    };
+
+    repo.upsert_volume(&input("vol-frag", "delete", "snap-b"), None)
+        .await
+        .unwrap();
+    let marker: (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT snapshot_op, snapshot_name, snapshot_operation_id \
+         FROM volume_desired_state WHERE volume_id = 'vol-frag'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        marker,
+        (
+            Some("create".into()),
+            Some("snap-a".into()),
+            Some("op-frag-owner".into())
+        ),
+        "an agent fragment must not overwrite the live owner's marker"
+    );
+
+    repo.upsert_volume(&input("vol-frag-new", "restore", "snap-c"), None)
+        .await
+        .unwrap();
+    let marker: (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT snapshot_op, snapshot_name, snapshot_operation_id \
+         FROM volume_desired_state WHERE volume_id = 'vol-frag-new'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        marker,
+        (None, None, None),
+        "an agent fragment must not create an ownerless marker"
+    );
 }
 
 /// #792 review: the service's accept-time `live_vms` check is not
@@ -7192,10 +7282,10 @@ async fn tombstone_node_clears_snapshot_family_markers_at_their_own_operation() 
 }
 
 /// #947 review: node removal clears a volume snapshot marker only for the
-/// operation whose `correlation_id` names it. Two same-generation
-/// `SnapshotVolume` accepts with different names are indistinguishable by
-/// literal + generation alone, so the name is the ownership discriminator.
-/// A row without a usable name fails closed.
+/// operation whose `correlation_id` names it. A legacy/replayed row with a
+/// different name is indistinguishable by literal + owner alone, so the
+/// name is an additional ownership discriminator. A row without a usable
+/// name fails closed.
 #[tokio::test]
 async fn tombstone_node_clears_snapshot_marker_only_for_the_owning_name() {
     use chv_controlplane_types::domain::{OperationStatus, ResourceKind};
@@ -7621,11 +7711,37 @@ async fn sibling_volume_verbs_do_not_strand_or_clear_a_live_snapshot_marker() {
     assert_eq!(resized, Some(4096), "the sibling intents are untouched");
 }
 
-/// #996: two direct accepts with distinct operation ids but the same volume,
-/// snapshot name and desired generation share one literal marker. The first
-/// terminal writer must not clear the second's marker; the second clears it.
+/// Accept one live snapshot-family intent for a test volume.
+async fn accept_snapshot_for_test(
+    repo: &DesiredStateRepository,
+    volume_id: &str,
+    op_id: &str,
+    snapshot_name: &str,
+) -> Result<bool, StoreError> {
+    repo.set_volume_snapshot(
+        &VolumeSnapshotPatchInput {
+            volume_id: ResourceId::new(volume_id).unwrap(),
+            desired_generation: Generation::new(1),
+            desired_status: None,
+            requested_by: Some("test".into()),
+            updated_by: None,
+            snapshot_op: Some("create".into()),
+            snapshot_name: Some(snapshot_name.into()),
+            snapshot_operation_id: Some(op_id.into()),
+            requested_unix_ms: 1000,
+        },
+        None,
+    )
+    .await
+}
+
+/// #996: snapshot-family accepts are serialised per volume. While A's marker
+/// is live, a different operation B is refused and A's marker is untouched;
+/// a replay of A's live intent is an idempotent rewrite. After A terminalises,
+/// a replay of the terminal operation writes nothing and a new accept
+/// succeeds.
 #[tokio::test]
-async fn same_generation_direct_accepts_are_owned_by_operation_id() {
+async fn snapshot_accepts_are_serialised_per_volume_owner() {
     use chv_controlplane_types::domain::{OperationStatus, ResourceKind};
 
     let test_db = TestDb::new().await;
@@ -7633,7 +7749,7 @@ async fn same_generation_direct_accepts_are_owned_by_operation_id() {
     seed_atomic_snapshot_fixture(&pool, "vol-direct").await;
     let desired_repo = DesiredStateRepository::new(pool.clone());
     let op_repo = OperationRepository::new(pool.clone());
-    for op_id in ["op-direct-a", "op-direct-b"] {
+    for op_id in ["op-direct-a", "op-direct-b", "op-direct-c"] {
         op_repo
             .create_or_get(&OperationCreateInput {
                 operation_id: OperationId::new(op_id).unwrap(),
@@ -7651,43 +7767,67 @@ async fn same_generation_direct_accepts_are_owned_by_operation_id() {
             })
             .await
             .unwrap();
-        // Both accepts land at generation 1 with the identical canonical
-        // name; only the operation id distinguishes them.
-        desired_repo
-            .set_volume_snapshot(
-                &VolumeSnapshotPatchInput {
-                    volume_id: ResourceId::new("vol-direct").unwrap(),
-                    desired_generation: Generation::new(1),
-                    desired_status: None,
-                    requested_by: Some("test".into()),
-                    updated_by: None,
-                    snapshot_op: Some("create".into()),
-                    snapshot_name: Some("snap".into()),
-                    snapshot_operation_id: Some(op_id.into()),
-                    requested_unix_ms: 1000,
-                },
-                None,
-            )
-            .await
-            .expect("equal-generation accept");
     }
-    let owner: Option<String> = sqlx::query_scalar(
-        "SELECT snapshot_operation_id FROM volume_desired_state WHERE volume_id = 'vol-direct'",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+
+    assert!(
+        accept_snapshot_for_test(&desired_repo, "vol-direct", "op-direct-a", "snap")
+            .await
+            .expect("A accepts"),
+        "A writes the marker"
+    );
+    let marker = |pool: StorePool| async move {
+        sqlx::query_as::<_, (Option<String>, Option<String>, Option<String>)>(
+            "SELECT snapshot_op, snapshot_name, snapshot_operation_id \
+             FROM volume_desired_state WHERE volume_id = 'vol-direct'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
     assert_eq!(
-        owner.as_deref(),
-        Some("op-direct-b"),
-        "the last equal-generation accept owns the marker"
+        marker(pool.clone()).await,
+        (
+            Some("create".into()),
+            Some("snap".into()),
+            Some("op-direct-a".into())
+        )
+    );
+
+    // B is a different owner while A is live: refused, A's marker intact.
+    let conflict = accept_snapshot_for_test(&desired_repo, "vol-direct", "op-direct-b", "snap")
+        .await
+        .expect_err("a second owner must be refused");
+    assert!(
+        matches!(
+            conflict,
+            StoreError::Conflict { entity, ref id, .. }
+                if entity == "volume" && id == "vol-direct"
+        ),
+        "the refusal is the loud per-volume Conflict, got: {conflict:?}"
+    );
+    assert_eq!(
+        marker(pool.clone()).await,
+        (
+            Some("create".into()),
+            Some("snap".into()),
+            Some("op-direct-a".into())
+        ),
+        "the refused accept leaves A's marker untouched"
+    );
+
+    // A's own live replay is an idempotent rewrite.
+    assert!(
+        accept_snapshot_for_test(&desired_repo, "vol-direct", "op-direct-a", "snap")
+            .await
+            .expect("A replays"),
+        "the same live owner may rewrite its marker"
     );
 
     let update = |op_id: &str| OperationStatusUpdateInput {
         operation_id: OperationId::new(op_id).unwrap(),
-        status: OperationStatus::Failed,
-        error_code: Some("SNAPSHOT_IN_USE".into()),
-        error_message: Some("source attached".into()),
+        status: OperationStatus::Succeeded,
+        error_code: None,
+        error_message: None,
         observed_generation: None,
         updated_by: Some("orchestrator".into()),
         updated_unix_ms: 2000,
@@ -7703,41 +7843,49 @@ async fn same_generation_direct_accepts_are_owned_by_operation_id() {
         )
         .await
         .unwrap();
-    assert!(a.status_applied);
-    assert_eq!(
-        a.snapshot_intent,
-        SnapshotIntentClear::NotMatched,
-        "the first accept cannot clear the second's marker"
-    );
-    let marker: (Option<String>, Option<String>) = sqlx::query_as(
-        "SELECT snapshot_op, snapshot_operation_id FROM volume_desired_state \
-         WHERE volume_id = 'vol-direct'",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(marker, (Some("create".into()), Some("op-direct-b".into())));
+    assert_eq!(a.snapshot_intent, SnapshotIntentClear::Cleared);
+    assert_eq!(marker(pool.clone()).await, (None, None, None));
 
-    let b = op_repo
-        .complete_terminal_and_clear_snapshot_intent(
-            &update("op-direct-b"),
-            "SnapshotVolume",
-            "vol-direct",
-            Some("snap"),
-            TerminalStatusGuard::ActiveOnly,
-            None,
+    // A is terminal now: replaying it writes no marker state.
+    assert!(
+        !accept_snapshot_for_test(&desired_repo, "vol-direct", "op-direct-a", "snap")
+            .await
+            .expect("a terminal replay is a no-op"),
+        "the terminal replay must not report a write"
+    );
+    assert_eq!(marker(pool.clone()).await, (None, None, None));
+
+    // A new operation accepts after A cleared.
+    assert!(
+        accept_snapshot_for_test(&desired_repo, "vol-direct", "op-direct-c", "snap")
+            .await
+            .expect("C accepts after A terminalises"),
+        "C writes the marker"
+    );
+    assert_eq!(
+        marker(pool.clone()).await,
+        (
+            Some("create".into()),
+            Some("snap".into()),
+            Some("op-direct-c".into())
         )
-        .await
-        .unwrap();
-    assert_eq!(b.snapshot_intent, SnapshotIntentClear::Cleared);
-    let marker: (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
-        "SELECT snapshot_op, snapshot_name, snapshot_operation_id \
-         FROM volume_desired_state WHERE volume_id = 'vol-direct'",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(marker, (None, None, None));
+    );
+
+    // And a late replay of A still cannot disturb C.
+    assert!(
+        !accept_snapshot_for_test(&desired_repo, "vol-direct", "op-direct-a", "snap")
+            .await
+            .expect("the terminal replay stays a no-op"),
+    );
+    assert_eq!(
+        marker(pool.clone()).await,
+        (
+            Some("create".into()),
+            Some("snap".into()),
+            Some("op-direct-c".into())
+        ),
+        "the terminal replay leaves the newer owner untouched"
+    );
 }
 
 /// #993/#996: a terminal clear replayed on behalf of an already-terminal
@@ -7919,10 +8067,11 @@ async fn complete_terminal_and_clear_snapshot_intent_keeps_status_when_clear_mis
     );
 }
 
-/// #947 review: two same-generation `SnapshotVolume` accepts may legitimately
-/// carry different names. Operation A terminalising must not clear the marker
-/// operation B owns: the clear is fenced by the operation's snapshot name as
-/// well as its literal and generation, and A still terminalises normally.
+/// #947 review: accepts are serialised per volume, but a legacy or replayed
+/// row may still carry a different snapshot name. Operation A terminalising
+/// must not clear the marker operation B owns: the clear is fenced by the
+/// operation's snapshot name as well as its literal and owner, and A still
+/// terminalises normally.
 #[tokio::test]
 async fn complete_terminal_clear_is_fenced_by_snapshot_name() {
     use chv_controlplane_types::domain::{OperationStatus, ResourceKind};

@@ -9459,6 +9459,204 @@ async fn canonical_snapshot_name_accepts_and_clears_its_marker_at_terminal() {
     );
 }
 
+/// #993: replaying a snapshot accept whose operation already reached a
+/// terminal state is a pure no-op. It must not re-stamp the cleared marker
+/// (which would strand the volume for migration) nor overwrite a newer
+/// live owner's marker, and it must leave both operations' outcomes
+/// unchanged.
+#[tokio::test]
+async fn terminal_snapshot_accept_replay_writes_no_marker_and_spares_the_new_owner() {
+    use chv_controlplane_types::domain::{OperationId, OperationStatus};
+
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_with_authority_mode(&pool, "node-leg", Some("legacy")).await;
+    seed_volume_on_node(&pool, "vol-leg-1", "node-leg").await;
+
+    let mut first = snapshot_request("node-leg", "vol-leg-1");
+    first.meta.as_mut().unwrap().operation_id = "req-993-replay".into();
+    let ack = service
+        .snapshot_volume(first.clone(), None)
+        .await
+        .expect("the first snapshot accept succeeds");
+    let first_op = ack.result.expect("ack result").operation_id;
+    assert!(!first_op.is_empty());
+
+    let op_repo = OperationRepository::new(pool.clone());
+    let completion = op_repo
+        .complete_terminal_and_clear_snapshot_intent(
+            &OperationStatusUpdateInput {
+                operation_id: OperationId::new(first_op.clone()).unwrap(),
+                status: OperationStatus::Succeeded,
+                error_code: None,
+                error_message: None,
+                observed_generation: None,
+                updated_by: Some("orchestrator".into()),
+                updated_unix_ms: 2000,
+            },
+            "SnapshotVolume",
+            "vol-leg-1",
+            Some("snap-1"),
+            TerminalStatusGuard::ActiveOnly,
+            None,
+        )
+        .await
+        .expect("the first operation terminalises and clears its marker");
+    assert_eq!(completion.snapshot_intent, SnapshotIntentClear::Cleared);
+    let first_outcome: (String, Option<String>) =
+        sqlx::query_as("SELECT status, completed_at FROM operations WHERE operation_id = ?1")
+            .bind(&first_op)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(first_outcome.0, "Succeeded");
+
+    let marker = || {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_as::<_, (Option<String>, Option<String>, Option<String>)>(
+                "SELECT snapshot_op, snapshot_name, snapshot_operation_id \
+                 FROM volume_desired_state WHERE volume_id = 'vol-leg-1'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+
+    // Replay right after the terminal clear: the marker stays NULL.
+    let cleared_replay = service
+        .snapshot_volume(first.clone(), None)
+        .await
+        .expect("the terminal replay acknowledges");
+    assert_eq!(
+        cleared_replay.result.expect("ack result").operation_id,
+        first_op
+    );
+    assert_eq!(
+        marker().await,
+        (None, None, None),
+        "the terminal replay must not re-stamp a cleared marker"
+    );
+
+    // A newer operation takes the (now free) marker.
+    let mut newer = snapshot_request("node-leg", "vol-leg-1");
+    newer.meta.as_mut().unwrap().operation_id = "req-993-newer".into();
+    newer.snapshot_name = "snap-2".into();
+    let newer_ack = service
+        .snapshot_volume(newer, None)
+        .await
+        .expect("a new owner accepts after the first terminalises");
+    let newer_op = newer_ack.result.expect("ack result").operation_id;
+    assert_eq!(
+        marker().await,
+        (
+            Some("create".into()),
+            Some("snap-2".into()),
+            Some(newer_op.clone())
+        ),
+        "the newer owner holds the marker"
+    );
+
+    // The terminal replay: same caller key, same request.
+    let replay = service
+        .snapshot_volume(first, None)
+        .await
+        .expect("a terminal replay still acknowledges");
+    assert_eq!(replay.result.expect("ack result").operation_id, first_op);
+    assert_eq!(
+        marker().await,
+        (
+            Some("create".into()),
+            Some("snap-2".into()),
+            Some(newer_op.clone())
+        ),
+        "the terminal replay must not re-stamp the marker or disturb the new owner"
+    );
+    let replay_outcome: (String, Option<String>) =
+        sqlx::query_as("SELECT status, completed_at FROM operations WHERE operation_id = ?1")
+            .bind(&first_op)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        replay_outcome, first_outcome,
+        "the terminal replay leaves the recorded outcome unchanged"
+    );
+    let newer_status: String =
+        sqlx::query_scalar("SELECT status FROM operations WHERE operation_id = ?1")
+            .bind(&newer_op)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(newer_status, "Accepted");
+}
+
+/// #996: while one operation's snapshot marker is live, a second
+/// snapshot-family accept for the same volume is refused at accept time
+/// (ALREADY_EXISTS / 409), the live owner's marker is untouched, and the
+/// refused operation row is terminalised instead of left `Pending`.
+#[tokio::test]
+async fn second_live_snapshot_accept_is_refused_without_disturbing_the_first() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_with_authority_mode(&pool, "node-leg", Some("legacy")).await;
+    seed_volume_on_node(&pool, "vol-leg-1", "node-leg").await;
+
+    let mut first = snapshot_request("node-leg", "vol-leg-1");
+    first.meta.as_mut().unwrap().operation_id = "req-996-first".into();
+    service
+        .snapshot_volume(first, None)
+        .await
+        .expect("the first accept succeeds");
+    let first_op: String = sqlx::query_scalar(
+        "SELECT operation_id FROM operations WHERE idempotency_key = 'request:req-996-first'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    let mut second = snapshot_request("node-leg", "vol-leg-1");
+    second.meta.as_mut().unwrap().operation_id = "req-996-second".into();
+    second.snapshot_name = "snap-2".into();
+    let error = service
+        .snapshot_volume(second, None)
+        .await
+        .expect_err("a second live owner must be refused");
+    let status: tonic::Status = error.into();
+    assert_eq!(status.code(), tonic::Code::AlreadyExists);
+    assert!(
+        status
+            .message()
+            .contains("a snapshot-family operation is already in flight for this volume"),
+        "got: {}",
+        status.message()
+    );
+
+    let marker: (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT snapshot_op, snapshot_name, snapshot_operation_id \
+         FROM volume_desired_state WHERE volume_id = 'vol-leg-1'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        marker,
+        (Some("create".into()), Some("snap-1".into()), Some(first_op)),
+        "the refused accept leaves the first owner's marker untouched"
+    );
+    let refused: (String, Option<String>) = sqlx::query_as(
+        "SELECT status, completed_at FROM operations \
+         WHERE idempotency_key = 'request:req-996-second'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_ne!(
+        refused.0, "Pending",
+        "the refused accept must not leave a Pending operation"
+    );
+    assert_eq!(refused.0, "Failed");
+}
+
 #[tokio::test]
 async fn snapshot_volume_accepts_core_managed_node() {
     // E04: snapshot-create is a Core execution operation now, so the

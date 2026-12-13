@@ -174,8 +174,6 @@ INSERT INTO volume_desired_state (
     device_name,
     read_only,
     resize_to_bytes,
-    snapshot_op,
-    snapshot_name,
     clone_source_volume_id,
     requested_at,
     updated_at
@@ -192,10 +190,8 @@ VALUES (
     $9,
     $10,
     $11,
-    $12,
-    $13,
-    strftime('%Y-%m-%dT%H:%M:%SZ', $14 / 1000.0, 'unixepoch'),
-    strftime('%Y-%m-%dT%H:%M:%SZ', $14 / 1000.0, 'unixepoch')
+    strftime('%Y-%m-%dT%H:%M:%SZ', $12 / 1000.0, 'unixepoch'),
+    strftime('%Y-%m-%dT%H:%M:%SZ', $12 / 1000.0, 'unixepoch')
 )
 ON CONFLICT (volume_id) DO UPDATE SET
     desired_generation = EXCLUDED.desired_generation,
@@ -207,8 +203,6 @@ ON CONFLICT (volume_id) DO UPDATE SET
     device_name = EXCLUDED.device_name,
     read_only = EXCLUDED.read_only,
     resize_to_bytes = EXCLUDED.resize_to_bytes,
-    snapshot_op = EXCLUDED.snapshot_op,
-    snapshot_name = EXCLUDED.snapshot_name,
     clone_source_volume_id = EXCLUDED.clone_source_volume_id,
     requested_at = EXCLUDED.requested_at,
     updated_at = EXCLUDED.updated_at
@@ -766,6 +760,12 @@ impl DesiredStateRepository {
 
     /// Persist a volume desired-state fragment.
     ///
+    /// Marker columns (`snapshot_op`, `snapshot_name`,
+    /// `snapshot_operation_id`) are deliberately ignored: marker mutation is
+    /// owned exclusively by lifecycle snapshot-family patches (#993/#996), so
+    /// an agent fragment can neither create an ownerless marker nor overwrite
+    /// a live operation's marker.
+    ///
     /// `audit` follows [`Self::upsert_vm`]: when present the row is
     /// enqueued inside the desired-state transaction, so a stale
     /// generation commits neither the fragment nor its evidence.
@@ -802,8 +802,6 @@ impl DesiredStateRepository {
             .bind(&input.device_name)
             .bind(input.read_only)
             .bind(input.resize_to_bytes)
-            .bind(&input.snapshot_op)
-            .bind(&input.snapshot_name)
             .bind(
                 input
                     .clone_source_volume_id
@@ -1040,43 +1038,99 @@ impl DesiredStateRepository {
     /// Persist a volume snapshot-family intent fragment (create, restore,
     /// or delete).
     ///
-    /// The patch stamps `snapshot_operation_id` with the accepting
-    /// operation's id (#993/#996). The marker is last-writer-owned: an
-    /// equal-or-newer accept replaces the owner, so the terminal clear is
-    /// fenced on that identity rather than the mutable `desired_generation`.
+    /// Snapshot-family accepts are serialised per volume (#996): inside one
+    /// `BEGIN IMMEDIATE` transaction this method reads the volume's live
+    /// marker and refuses with [`StoreError::Conflict`]
+    /// (ALREADY_EXISTS / 409) when a different operation still owns it. A
+    /// same-owner replay of a live accepted operation is an idempotent
+    /// rewrite; a replay of an already-terminal operation writes nothing.
     /// Sibling attach/resize patches do not touch any marker column.
+    ///
+    /// The marker is owned by `snapshot_operation_id` (#993/#996), not the
+    /// mutable `desired_generation`, so the terminal clear is fenced on the
+    /// owning operation identity. The operation-status read, the marker read
+    /// and the patch share that one `BEGIN IMMEDIATE` transaction, so a
+    /// terminal writer cannot interleave between the check and the write.
+    ///
+    /// Returns `true` when the patch was written (including an idempotent
+    /// same-owner rewrite) and `false` for a terminal-operation replay, which
+    /// is a pure no-op.
     ///
     /// `audit` is the request's pre-minted audit-outbox row (#706 PR 4).
     /// When present, the intent patch, its `'Deleting'`-tombstone check,
-    /// and the outbox enqueue share one `BEGIN IMMEDIATE` transaction, so
-    /// the evidence commits with the snapshot/restore/delete intent or
-    /// not at all. Every other caller passes `None` and keeps the
-    /// original autocommit statement byte-for-byte.
+    /// and the outbox enqueue share the transaction, so the evidence commits
+    /// with the snapshot/restore/delete intent or not at all. A no-op replay
+    /// enqueues nothing: the adapter records it on the direct audit path.
     pub async fn set_volume_snapshot(
         &self,
         input: &VolumeSnapshotPatchInput,
         audit: Option<&AuditOutboxInsert>,
-    ) -> Result<(), StoreError> {
-        match audit {
-            None => {
-                let mut conn = self.pool.acquire().await?;
-                Self::set_volume_snapshot_on(&mut conn, input).await
-            }
-            Some(audit) => {
-                let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
-                Self::set_volume_snapshot_on(&mut tx, input).await?;
+    ) -> Result<bool, StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
+        let written = Self::set_volume_snapshot_on(&mut tx, input).await?;
+        if written {
+            if let Some(audit) = audit {
                 enqueue_adopted_row(&mut tx, audit).await?;
-                tx.commit().await?;
-                Ok(())
             }
         }
+        tx.commit().await?;
+        Ok(written)
     }
 
     async fn set_volume_snapshot_on(
         conn: &mut sqlx::SqliteConnection,
         input: &VolumeSnapshotPatchInput,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         let generation = generation_to_i64(input.desired_generation)?;
+
+        // #993: a replay of an already-terminal operation must not write
+        // marker state. Its terminal transition has already run, so a marker
+        // re-stamped with that operation's id could never be cleared and
+        // migration preflight would refuse the volume forever. It could also
+        // overwrite a newer live owner's marker at an equal/lower generation.
+        if let Some(owner) = input.snapshot_operation_id.as_deref() {
+            let status: Option<String> =
+                sqlx::query_scalar("SELECT status FROM operations WHERE operation_id = ?1")
+                    .bind(owner)
+                    .fetch_optional(&mut *conn)
+                    .await?;
+            if matches!(
+                status.as_deref(),
+                Some("Succeeded" | "Failed" | "Rejected" | "Cancelled" | "Stale" | "Conflict")
+            ) {
+                return Ok(false);
+            }
+        }
+
+        // #996: only one live snapshot-family owner per volume. Last-writer
+        // wins on a single owner column still lets owner B's terminal clear
+        // remove the marker while owner A is live, so a second accept is
+        // refused at accept time instead. A legacy NULL owner is not this
+        // operation and is likewise refused (it is retained for operator
+        // repair rather than silently re-owned).
+        let marker: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT snapshot_op, snapshot_operation_id \
+             FROM volume_desired_state WHERE volume_id = ?1",
+        )
+        .bind(input.volume_id.as_str())
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some((snapshot_op, existing_owner)) = marker {
+            if snapshot_op.is_some() {
+                let same_owner = matches!(
+                    (existing_owner.as_deref(), input.snapshot_operation_id.as_deref()),
+                    (Some(existing), Some(incoming)) if existing == incoming
+                );
+                if !same_owner {
+                    return Err(StoreError::Conflict {
+                        entity: "volume",
+                        id: input.volume_id.to_string(),
+                        reason: "a snapshot-family operation is already in flight for this volume",
+                    });
+                }
+            }
+        }
+
         let result = sqlx::query(PATCH_VOLUME_SNAPSHOT_SQL)
             .bind(input.volume_id.as_str())
             .bind(generation)
@@ -1112,9 +1166,10 @@ impl DesiredStateRepository {
             // write lock. Running it here needs no extra connection and
             // observes exactly the row state the patch saw.
             return Self::refuse_volume_patch_if_deleting_on(conn, &input.volume_id, generation)
-                .await;
+                .await
+                .map(|()| true);
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Read a volume's `volumes`-table summary (node, size, class). Used by
@@ -1291,8 +1346,6 @@ impl DesiredStateRepository {
             .bind(None::<String>) // device_name
             .bind(false) // read_only
             .bind(None::<i64>) // resize_to_bytes
-            .bind(None::<String>) // snapshot_op
-            .bind(None::<String>) // snapshot_name
             .bind(source_volume_id.as_str()) // clone_source_volume_id
             .bind(spec.requested_unix_ms)
             .execute(&mut *tx)
@@ -1682,8 +1735,8 @@ pub struct VolumeSnapshotPatchInput {
     ///
     /// The terminal clear CASes on this identity, not on the mutable
     /// `desired_generation`, so a sibling attach/resize generation bump (or
-    /// a second same-generation same-name accept) cannot strand or steal the
-    /// marker. `None`/legacy rows are never cleared by an operation.
+    /// a stale replay of an older accept) cannot strand or steal the marker.
+    /// `None`/legacy rows are never cleared by an operation.
     pub snapshot_operation_id: Option<String>,
     pub requested_unix_ms: i64,
 }

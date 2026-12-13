@@ -1857,8 +1857,9 @@ impl NodeRepository {
                 crate::operations::snapshot_name_from_correlation(correlation_id.as_deref())
             else {
                 // Fail closed: without the operation's snapshot name the
-                // clear cannot prove it owns the marker (two same-generation
-                // accepts may carry different names), so it is retained.
+                // clear cannot prove it owns the marker (a legacy or
+                // replayed row may carry a different name), so it is
+                // retained.
                 continue;
             };
             sqlx::query(crate::operations::CLEAR_VOLUME_SNAPSHOT_INTENT_SQL)

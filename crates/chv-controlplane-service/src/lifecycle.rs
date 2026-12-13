@@ -2316,7 +2316,7 @@ impl LifecycleService for LifecycleServiceImplementation {
         self.backfill_dispatch_payload(&operation_id, operation_created, &request.snapshot_name)
             .await?;
 
-        self.persist_intent_and_accept_adopted(&operation_id, audit, || async {
+        self.persist_intent_and_accept_adopted_when_written(&operation_id, audit, || async {
             self.desired_state_repo
                 .set_volume_snapshot(
                     &chv_controlplane_store::VolumeSnapshotPatchInput {
@@ -2370,7 +2370,7 @@ impl LifecycleService for LifecycleServiceImplementation {
         self.backfill_dispatch_payload(&operation_id, operation_created, &request.snapshot_name)
             .await?;
 
-        self.persist_intent_and_accept_adopted(&operation_id, audit, || async {
+        self.persist_intent_and_accept_adopted_when_written(&operation_id, audit, || async {
             self.desired_state_repo
                 .set_volume_snapshot(
                     &chv_controlplane_store::VolumeSnapshotPatchInput {
@@ -2424,7 +2424,7 @@ impl LifecycleService for LifecycleServiceImplementation {
         self.backfill_dispatch_payload(&operation_id, operation_created, &request.snapshot_name)
             .await?;
 
-        self.persist_intent_and_accept_adopted(&operation_id, audit, || async {
+        self.persist_intent_and_accept_adopted_when_written(&operation_id, audit, || async {
             self.desired_state_repo
                 .set_volume_snapshot(
                     &chv_controlplane_store::VolumeSnapshotPatchInput {

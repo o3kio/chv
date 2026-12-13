@@ -45,8 +45,8 @@ pub fn snapshot_name_from_correlation(correlation_id: Option<&str>) -> Option<&s
 /// Four predicates make this safe to invoke from a late terminal path:
 /// `snapshot_op` must still be the literal the operation owns (so a newer
 /// snapshot-family operation's marker is never erased), `snapshot_name`
-/// must equal the name this operation carried (so two same-generation
-/// accepts with different names cannot clear each other's marker),
+/// must equal the name this operation carried (so a legacy or replayed
+/// row with a different name cannot be cleared),
 /// `snapshot_operation_id` must still be the operation that wrote the
 /// marker (#993/#996: identity, not the mutable `desired_generation`, so a
 /// sibling attach/resize generation bump cannot strand it and an earlier
@@ -831,7 +831,7 @@ impl OperationRepository {
         };
         let Some(snapshot_name) = snapshot_name else {
             // Fail closed: without the operation's snapshot name the clear
-            // cannot prove ownership (same-generation intents may differ).
+            // cannot prove ownership (legacy intents may differ).
             return Ok(false);
         };
         let result = sqlx::query(CLEAR_VOLUME_SNAPSHOT_INTENT_SQL)
