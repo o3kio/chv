@@ -230,6 +230,27 @@ impl DiskSpec {
         }
     }
 
+    /// The image type Cloud Hypervisor must use for this disk, when the
+    /// `nfs` export identity declares one (#961).
+    ///
+    /// No `nfs` block keeps `None`, so the historical path-extension
+    /// autodetect applies unchanged to local/lvm disks. A declared type is
+    /// validated through the same shared normaliser stord's locator
+    /// options use: a qcow2 volume that stord opened as qcow2 must not be
+    /// handed to Cloud Hypervisor as `Raw` just because its locator ends in
+    /// `.img`.
+    pub fn declared_image_type(&self) -> Result<Option<&'static str>, ChvError> {
+        let Some(nfs) = self.nfs.as_ref() else {
+            return Ok(None);
+        };
+        chv_hypervisor_api::resources::normalize_declared_image_type(&nfs.image_type)
+            .map(Some)
+            .map_err(|reason| ChvError::InvalidArgument {
+                field: "nfs.image_type".to_string(),
+                reason,
+            })
+    }
+
     /// Absolute locator for an `nfs` disk: `{nfs.mount_path}/{volume_id}.img`.
     ///
     /// E07.2a refuses a relative `nfs` locator (it would silently resolve
@@ -843,6 +864,47 @@ mod tests {
             assert!(
                 error.contains("not a safe id"),
                 "volume_id {volume_id:?} must be refused: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn declared_image_type_is_read_from_the_nfs_block_only() {
+        // #961: local/lvm disks have no declaration, so the historical
+        // path-extension autodetect must stay in force for them.
+        assert_eq!(nfs_disk(None, None).declared_image_type().unwrap(), None);
+        assert_eq!(
+            nfs_disk(Some("local"), None).declared_image_type().unwrap(),
+            None
+        );
+
+        for declared in ["raw", "qcow2"] {
+            let disk = nfs_disk(
+                Some("nfs"),
+                Some(nfs_spec(
+                    "/mnt/chv-shared",
+                    "00000000000000ab",
+                    declared,
+                    false,
+                )),
+            );
+            assert_eq!(disk.declared_image_type().unwrap(), Some(declared));
+        }
+
+        for declared in ["vmdk", "QCOW2", "Raw", ""] {
+            let disk = nfs_disk(
+                Some("nfs"),
+                Some(nfs_spec(
+                    "/mnt/chv-shared",
+                    "00000000000000ab",
+                    declared,
+                    false,
+                )),
+            );
+            let error = disk.declared_image_type().unwrap_err();
+            assert!(
+                matches!(&error, ChvError::InvalidArgument { field, .. } if field == "nfs.image_type"),
+                "declared type {declared:?} must be refused on nfs.image_type, got {error:?}"
             );
         }
     }
