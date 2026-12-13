@@ -569,9 +569,11 @@ exactly one statement pair: the intent upsert (with its
   same audit-correct/journal-incomplete shape as PR 3c.
 - A **non-crash failure of the later `Accepted` status update** returns
   an error and patches the already-committed row to `failed`/500; the
-  applied intent and its evidence stay (evidence is not retracted); the
-  operation row itself is left `Pending`, the same stale state as the
-  crash case — the same shape as PR 3c.
+  applied intent and its evidence stay (evidence is not retracted). The
+  operation row is terminalised by `fail_operation_if_active` as
+  `Failed/INTENT_PERSISTENCE_FAILED`, with the failure reason in
+  `error_message` (for an in-flight owner conflict, the
+  409/`ALREADY_EXISTS` reason), not left `Pending`.
 - Adoption is **per-RPC**. At the time of PR 4, the BFF twin routes and
   every other lifecycle RPC (including `CloneVolume`) remained post-hoc;
   a later slice adopts both. `PowerButtonVm` and the disk/device/network
@@ -947,11 +949,12 @@ branch keeps the original autocommit statement). Because
 `BEGIN IMMEDIATE` applies to that reconcile RPC too: it stays a
 single-statement mutation in one transaction under WAL with the 5s
 `busy_timeout`, with identical atomicity and no lock-ordering change.
-For the PR 4 volume snapshots `set_volume_snapshot` wraps the single
-intent UPSERT plus the outbox INSERT in `BEGIN IMMEDIATE` when a row is
-present (`None` keeps the autocommit statement). Its `'Deleting'`
-tombstone check now runs on the **same connection inside that
-transaction**: the pool-level helper would acquire a **second**
+For the PR 4 volume snapshots `set_volume_snapshot` always wraps the
+single intent UPSERT in `BEGIN IMMEDIATE`, and enqueues the outbox INSERT
+inside the same transaction when a row is present; the `None` branch uses
+the same transaction with no enqueue so the owner/status checks, the
+marker read, and the patch stay atomic. Its `'Deleting'` tombstone check
+now runs on the **same connection inside that transaction**: the pool-level helper would acquire a **second**
 connection while the first still holds the `BEGIN IMMEDIATE` write
 lock. That costs a connection per in-flight adopted mutation — the
 shipped configs allow four, so concurrent mutations can stall waiting

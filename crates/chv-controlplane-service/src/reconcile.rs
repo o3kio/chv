@@ -761,8 +761,11 @@ impl ReconcileService for ReconcileServiceImplementation {
                     device_name: spec.device_name,
                     read_only: spec.read_only,
                     resize_to_bytes: None,
-                    snapshot_op: spec.snapshot_op,
-                    snapshot_name: spec.snapshot_name,
+                    // Marker ownership is lifecycle-only (#993/#996). An
+                    // agent fragment may still carry these for wire
+                    // compatibility, but the CP never applies them.
+                    snapshot_op: None,
+                    snapshot_name: None,
                     clone_source_volume_id,
                     image_type: None,
                     migratable: None,

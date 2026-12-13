@@ -5508,10 +5508,10 @@ async fn snapshot_vds_shape(
 }
 
 /// #706 PR 4: a volume snapshot-family intent and its audit-outbox row are
-/// one commit. The `None` branch keeps the original autocommit statement;
-/// the `Some` branch enqueues the pre-minted row last, inside the same
-/// `BEGIN IMMEDIATE` transaction as the intent upsert — including the
-/// `'Deleting'` tombstone refusal, which must run on that same connection.
+/// one commit. Every branch runs under `BEGIN IMMEDIATE` (the owner/status
+/// checks and marker read share it); the `Some` branch additionally enqueues
+/// the pre-minted row last in that transaction — including the `'Deleting'`
+/// tombstone refusal, which must run on that same connection.
 #[tokio::test]
 async fn test_set_volume_snapshot_audit_is_atomic_with_the_intent() {
     let test_db = TestDb::new().await;
@@ -5580,8 +5580,8 @@ async fn test_set_volume_snapshot_audit_is_atomic_with_the_intent() {
     assert_eq!(outbox_id, "ob-snap-atomic");
     assert_eq!(audit_id, "audit-ob-snap-atomic");
 
-    // The `None` branch is the pre-#706 shape: the intent still commits in
-    // its own autocommit statement and no outbox row is written.
+    // The `None` branch uses the same `BEGIN IMMEDIATE` transaction but
+    // writes no outbox row.
     let mut plain = input.clone();
     plain.desired_generation = Generation::new(4);
     plain.snapshot_op = Some("restore".into());
@@ -7885,6 +7885,93 @@ async fn snapshot_accepts_are_serialised_per_volume_owner() {
             Some("op-direct-c".into())
         ),
         "the terminal replay leaves the newer owner untouched"
+    );
+}
+
+/// #993 follow-up: the snapshot-accept no-op guard must mirror the accept
+/// SQL's retry rule. `Failed/INTENT_PERSISTENCE_FAILED` is retryable, so it
+/// reaches the per-volume conflict instead of silently writing nothing;
+/// `Failed/NODE_REMOVED` is not re-acceptable and stays a pure no-op.
+#[tokio::test]
+async fn snapshot_accept_guard_matches_the_retryable_operation_set() {
+    use chv_controlplane_types::domain::{OperationStatus, ResourceKind};
+
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_atomic_snapshot_fixture(&pool, "vol-guard").await;
+    let desired_repo = DesiredStateRepository::new(pool.clone());
+    let op_repo = OperationRepository::new(pool.clone());
+    for op_id in ["op-guard-a", "op-guard-b", "op-guard-removed"] {
+        op_repo
+            .create_or_get(&OperationCreateInput {
+                operation_id: OperationId::new(op_id).unwrap(),
+                idempotency_key: format!("request:{op_id}"),
+                resource_kind: ResourceKind::Volume,
+                resource_id: Some(ResourceId::new("vol-guard").unwrap()),
+                operation_type: "SnapshotVolume".into(),
+                status: OperationStatus::Accepted,
+                requested_by: None,
+                updated_by: None,
+                desired_generation: Some(Generation::new(1)),
+                observed_generation: None,
+                correlation_id: Some("snap".into()),
+                requested_unix_ms: 1000,
+            })
+            .await
+            .unwrap();
+    }
+    for (op_id, code) in [
+        ("op-guard-b", "INTENT_PERSISTENCE_FAILED"),
+        ("op-guard-removed", "NODE_REMOVED"),
+    ] {
+        op_repo
+            .update_status(&OperationStatusUpdateInput {
+                operation_id: OperationId::new(op_id).unwrap(),
+                status: OperationStatus::Failed,
+                error_code: Some(code.into()),
+                error_message: None,
+                observed_generation: None,
+                updated_by: Some("test".into()),
+                updated_unix_ms: 2000,
+            })
+            .await
+            .unwrap();
+    }
+
+    assert!(
+        accept_snapshot_for_test(&desired_repo, "vol-guard", "op-guard-a", "snap")
+            .await
+            .expect("A accepts"),
+        "A writes the marker"
+    );
+    let conflict = accept_snapshot_for_test(&desired_repo, "vol-guard", "op-guard-b", "snap")
+        .await
+        .expect_err("the retryable failure must still hit the live-owner conflict");
+    assert!(
+        matches!(conflict, StoreError::Conflict { entity, .. } if entity == "volume"),
+        "the retryable failure is not a silent no-op, got: {conflict:?}"
+    );
+    assert!(
+        !accept_snapshot_for_test(&desired_repo, "vol-guard", "op-guard-removed", "snap")
+            .await
+            .expect("NODE_REMOVED stays a no-op"),
+        "a removed node's operation writes no marker"
+    );
+    let marker: (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT snapshot_op, snapshot_name, snapshot_operation_id \
+         FROM volume_desired_state WHERE volume_id = 'vol-guard'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        marker,
+        (
+            Some("create".into()),
+            Some("snap".into()),
+            Some("op-guard-a".into())
+        ),
+        "neither failure clears or replaces A's marker"
     );
 }
 

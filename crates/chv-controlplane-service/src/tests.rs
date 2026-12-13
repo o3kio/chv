@@ -9657,6 +9657,173 @@ async fn second_live_snapshot_accept_is_refused_without_disturbing_the_first() {
     assert_eq!(refused.0, "Failed");
 }
 
+/// #993/#996 regression: a `Failed/INTENT_PERSISTENCE_FAILED` snapshot
+/// accept is retryable by design, so the terminal-replay no-op must not
+/// cover it. While A still owns the marker, retrying B stays refused and B
+/// stays failed; after A clears, the same retry writes B's marker and
+/// re-accepts B. B's own terminal transition then clears it.
+#[tokio::test]
+async fn failed_snapshot_accept_retry_reconflicts_until_the_live_owner_clears() {
+    use chv_controlplane_types::domain::{OperationId, OperationStatus};
+
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_with_authority_mode(&pool, "node-leg", Some("legacy")).await;
+    seed_volume_on_node(&pool, "vol-leg-1", "node-leg").await;
+
+    let mut first = snapshot_request("node-leg", "vol-leg-1");
+    first.meta.as_mut().unwrap().operation_id = "req-996-retry-a".into();
+    let first_ack = service
+        .snapshot_volume(first, None)
+        .await
+        .expect("A accepts and owns the marker");
+    let first_op = first_ack.result.expect("ack result").operation_id;
+
+    let mut second = snapshot_request("node-leg", "vol-leg-1");
+    second.meta.as_mut().unwrap().operation_id = "req-996-retry-b".into();
+    second.snapshot_name = "snap-b".into();
+    let refused = service
+        .snapshot_volume(second.clone(), None)
+        .await
+        .expect_err("B is refused while A owns the marker");
+    let refused_status: tonic::Status = refused.into();
+    assert_eq!(refused_status.code(), tonic::Code::AlreadyExists);
+
+    let (second_op, second_state, second_code): (String, String, Option<String>) = sqlx::query_as(
+        "SELECT operation_id, status, error_code FROM operations \
+             WHERE idempotency_key = 'request:req-996-retry-b'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(second_state, "Failed");
+    assert_eq!(
+        second_code.as_deref(),
+        Some("INTENT_PERSISTENCE_FAILED"),
+        "the refused accept records its persist failure"
+    );
+
+    let marker = || {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_as::<_, (Option<String>, Option<String>, Option<String>)>(
+                "SELECT snapshot_op, snapshot_name, snapshot_operation_id \
+                 FROM volume_desired_state WHERE volume_id = 'vol-leg-1'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(
+        marker().await,
+        (
+            Some("create".into()),
+            Some("snap-1".into()),
+            Some(first_op.clone())
+        ),
+        "the refused B leaves A's marker untouched"
+    );
+
+    // B is retryable, but the live owner still refuses it: it must not flip
+    // to Accepted with no durable intent or marker.
+    let retry_refused = service
+        .snapshot_volume(second.clone(), None)
+        .await
+        .expect_err("the retry is refused while A is still live");
+    let retry_status: tonic::Status = retry_refused.into();
+    assert_eq!(retry_status.code(), tonic::Code::AlreadyExists);
+    let (retry_state, retry_code): (String, Option<String>) =
+        sqlx::query_as("SELECT status, error_code FROM operations WHERE operation_id = ?1")
+            .bind(&second_op)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(retry_state, "Failed");
+    assert_eq!(retry_code.as_deref(), Some("INTENT_PERSISTENCE_FAILED"));
+    assert_eq!(
+        marker().await,
+        (
+            Some("create".into()),
+            Some("snap-1".into()),
+            Some(first_op.clone())
+        ),
+        "the refused retry must not claim or disturb A's marker"
+    );
+
+    // A terminalises and clears the volume.
+    let op_repo = OperationRepository::new(pool.clone());
+    let completion = op_repo
+        .complete_terminal_and_clear_snapshot_intent(
+            &OperationStatusUpdateInput {
+                operation_id: OperationId::new(first_op).unwrap(),
+                status: OperationStatus::Succeeded,
+                error_code: None,
+                error_message: None,
+                observed_generation: None,
+                updated_by: Some("orchestrator".into()),
+                updated_unix_ms: 2000,
+            },
+            "SnapshotVolume",
+            "vol-leg-1",
+            Some("snap-1"),
+            TerminalStatusGuard::ActiveOnly,
+            None,
+        )
+        .await
+        .expect("A terminalises and clears its marker");
+    assert_eq!(completion.snapshot_intent, SnapshotIntentClear::Cleared);
+    assert_eq!(marker().await, (None, None, None));
+
+    // The same retry now persists B's intent and re-accepts B.
+    let retried_ack = service
+        .snapshot_volume(second, None)
+        .await
+        .expect("B retries successfully after A clears");
+    assert_eq!(
+        retried_ack.result.expect("ack result").operation_id,
+        second_op
+    );
+    assert_eq!(
+        marker().await,
+        (
+            Some("create".into()),
+            Some("snap-b".into()),
+            Some(second_op.clone())
+        ),
+        "the successful retry writes B's marker"
+    );
+    let second_accepted: String =
+        sqlx::query_scalar("SELECT status FROM operations WHERE operation_id = ?1")
+            .bind(&second_op)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(second_accepted, "Accepted");
+
+    // B's own terminal transition clears the marker it now owns.
+    let completion = op_repo
+        .complete_terminal_and_clear_snapshot_intent(
+            &OperationStatusUpdateInput {
+                operation_id: OperationId::new(second_op).unwrap(),
+                status: OperationStatus::Succeeded,
+                error_code: None,
+                error_message: None,
+                observed_generation: None,
+                updated_by: Some("orchestrator".into()),
+                updated_unix_ms: 3000,
+            },
+            "SnapshotVolume",
+            "vol-leg-1",
+            Some("snap-b"),
+            TerminalStatusGuard::ActiveOnly,
+            None,
+        )
+        .await
+        .expect("B terminalises and clears its marker");
+    assert_eq!(completion.snapshot_intent, SnapshotIntentClear::Cleared);
+    assert_eq!(marker().await, (None, None, None));
+}
+
 #[tokio::test]
 async fn snapshot_volume_accepts_core_managed_node() {
     // E04: snapshot-create is a Core execution operation now, so the

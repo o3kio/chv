@@ -49,7 +49,13 @@ pub struct VolumeSpec {
     pub device_name: Option<String>,
     #[serde(default)]
     pub read_only: bool,
+    /// Accepted for wire compatibility with older agents. The control plane
+    /// ignores it: snapshot marker ownership belongs to lifecycle snapshot
+    /// accepts only (#993/#996), so reconcile fragments must not create or
+    /// overwrite a marker.
     pub snapshot_op: Option<String>,
+    /// Accepted for wire compatibility with older agents and ignored by the
+    /// control plane, for the same reason as [`Self::snapshot_op`].
     pub snapshot_name: Option<String>,
     pub clone_source_volume_id: Option<String>,
 }

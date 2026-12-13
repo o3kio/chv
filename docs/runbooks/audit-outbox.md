@@ -433,7 +433,9 @@ window), and `chv_grpc_audit_write_failures_total` / the
 intent *is* present but the row missing, check `audit_outbox` for a
 pending row before concluding evidence was lost. A direct failed 409
 row means a `Deleting` tombstone refused the patch (the volume row is
-unchanged).
+unchanged), or that another snapshot-family operation still owns the
+volume's in-flight marker (the accept is refused with ALREADY_EXISTS
+and writes nothing).
 
 A dispatched row is indistinguishable from a direct one in `audit_log`;
 for `outbox_retention_days` (default 7) you can join
@@ -540,9 +542,10 @@ are never pruned, regardless of age.
   converted for #706 (all but `vms/import`, which keeps its pre-existing
   transaction) and these intent methods, not a repo-wide rule.
 - **Lock scope (PR 4):** `set_volume_snapshot` takes an optional outbox
-  row. With one it wraps the single intent UPSERT plus the outbox INSERT
-  in `begin_with("BEGIN IMMEDIATE;")`; without one it keeps the original
-  autocommit statement. Its `'Deleting'`-tombstone check runs on the
+  row. It always wraps the single intent UPSERT in
+  `begin_with("BEGIN IMMEDIATE;")`, and enqueues the outbox INSERT inside
+  that transaction when a row is present; the no-audit path uses the same
+  transaction with no enqueue. Its `'Deleting'`-tombstone check runs on the
   **same connection inside that transaction** (a connection-taking
   helper shared with the pool-level form, so the conflict semantics are
   identical). The pool-level helper would acquire a *second* connection

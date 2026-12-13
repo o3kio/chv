@@ -1083,22 +1083,35 @@ impl DesiredStateRepository {
     ) -> Result<bool, StoreError> {
         let generation = generation_to_i64(input.desired_generation)?;
 
-        // #993: a replay of an already-terminal operation must not write
-        // marker state. Its terminal transition has already run, so a marker
-        // re-stamped with that operation's id could never be cleared and
-        // migration preflight would refuse the volume forever. It could also
-        // overwrite a newer live owner's marker at an equal/lower generation.
+        // #993: a replay of an operation that the accept path will not
+        // re-accept must not write marker state. Its terminal transition has
+        // already run, so a marker re-stamped with that operation's id could
+        // never be cleared and migration preflight would refuse the volume
+        // forever. It could also overwrite a newer live owner's marker at an
+        // equal/lower generation.
+        //
+        // This set mirrors `ACCEPT_OPERATION_SQL`: `Succeeded`, `Rejected`,
+        // `Cancelled`, `Stale`, and `Conflict` are final for that statement,
+        // while `Failed` is deliberately retryable except when the failure is
+        // `NODE_REMOVED`. A retry of `Failed/INTENT_PERSISTENCE_FAILED` must
+        // persist the intent it previously failed to write; treating it as a
+        // no-op would let the retry be re-accepted with no durable intent or
+        // migration-blocking marker. Keep the two predicates in lockstep.
         if let Some(owner) = input.snapshot_operation_id.as_deref() {
-            let status: Option<String> =
-                sqlx::query_scalar("SELECT status FROM operations WHERE operation_id = ?1")
+            let row: Option<(String, Option<String>)> =
+                sqlx::query_as("SELECT status, error_code FROM operations WHERE operation_id = ?1")
                     .bind(owner)
                     .fetch_optional(&mut *conn)
                     .await?;
-            if matches!(
-                status.as_deref(),
-                Some("Succeeded" | "Failed" | "Rejected" | "Cancelled" | "Stale" | "Conflict")
-            ) {
-                return Ok(false);
+            if let Some((status, error_code)) = row {
+                let not_retryable = matches!(
+                    status.as_str(),
+                    "Succeeded" | "Rejected" | "Cancelled" | "Stale" | "Conflict"
+                ) || (status == "Failed"
+                    && error_code.as_deref() == Some("NODE_REMOVED"));
+                if not_retryable {
+                    return Ok(false);
+                }
             }
         }
 

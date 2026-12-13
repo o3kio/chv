@@ -26,6 +26,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   backend-class vocabulary; `chvctl volume`/`vm` help text lists it.
 
 ### Fixed
+- **Snapshot-family accepts are serialised per volume (#993/#996).** A second
+  live `SnapshotVolume`/`RestoreVolume`/`DeleteVolumeSnapshot` accept now fails
+  with 409/`ALREADY_EXISTS`; the in-flight marker records the accepting
+  operation id and can only be cleared by that operation's terminal
+  transition; a terminal accept replay is a no-op that writes no marker state
+  (while `Failed/INTENT_PERSISTENCE_FAILED` accepts remain retryable and
+  re-conflict until the live owner clears).
 - **Buffered-I/O shared-storage preflight fails closed (#869).** An absent,
   non-UTF-8, or malformed applied disk fragment is refused
   (`MIGRATION_DISK_SPEC_UNRESOLVED`) instead of being treated as "all disks
