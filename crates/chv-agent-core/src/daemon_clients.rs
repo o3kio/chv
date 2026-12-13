@@ -60,21 +60,26 @@ fn check_stord_result(
 /// # Retryable allowlist (#981, the #969 `RETRYABLE_CREATE_FAILURE_CODES`
 /// shape)
 ///
-/// stord reports failures RPC-OK with an in-band `error_code`. Only
-/// `BACKEND_UNAVAILABLE` is in the retryable allowlist: it maps to
+/// stord reports failures RPC-OK with an in-band `error_code`. The retryable
+/// set is exactly `BACKEND_UNAVAILABLE` and `IO_ERROR`: both map to
 /// [`ChvError::BackendUnavailable`], which [`crate::agent_server`]'s
 /// `typed_refusal_meta` deliberately leaves as a gRPC status so the control
 /// plane treats the execution state as unknown and observes/retries it.
+/// `IO_ERROR` is emitted by the LVM/Ceph snapshot, clone, and delete paths
+/// (spawn/read/write failures, including transient `EAGAIN`/`ENOMEM`), so
+/// treating it as a caller error would terminalise a healthy retry.
 ///
 /// Every other unrecognised code fails closed toward a terminal outcome: it
 /// maps to [`ChvError::InvalidArgument`], which the handler acks in-band
-/// `Failed/INVALID_ARGUMENT`. Before #981 the `_` arm also returned
-/// `BackendUnavailable`, so a deterministic stord refusal with a code this
-/// agent did not know became a gRPC `internal`, and the CP re-dispatched the
-/// snapshot/clone without consuming its retry budget — `RetryPending`
-/// forever. A new code is therefore treated as deterministic until this
-/// allowlist (and the mapping above) is deliberately extended; a genuinely
-/// transient new code must be added here, not guessed at runtime.
+/// `Failed/INVALID_ARGUMENT`. Those codes are deterministic caller errors
+/// (bad artifact name, unsupported backend, in-use source, capacity bound)
+/// where a verbatim retry can never succeed. Before #981 the `_` arm also
+/// returned `BackendUnavailable`, so a deterministic stord refusal with a
+/// code this agent did not know became a gRPC `internal`, and the CP
+/// re-dispatched the snapshot/clone without consuming its retry budget —
+/// `RetryPending` forever. A new code is therefore treated as deterministic
+/// until this allowlist (and the mapping above) is deliberately extended; a
+/// genuinely transient new code must be added here, not guessed at runtime.
 fn map_prepare_result(
     result: &chv_stord_api::chv_stord_api::Result,
     operation: &str,
@@ -122,10 +127,14 @@ fn map_prepare_result(
             field: format!("stord {operation}"),
             reason,
         }),
-        // The only retryable in-band class (#981; see the allowlist policy
-        // in this function's doc comment). Transport failures are shaped as
-        // this variant elsewhere, so the retry class is unchanged.
-        ErrorCode::BACKEND_UNAVAILABLE => Err(ChvError::BackendUnavailable { backend, reason }),
+        // The retryable in-band classes (#981; see the allowlist policy in
+        // this function's doc comment). `IO_ERROR` is the LVM/Ceph
+        // spawn/read/write failure class, which may be transient.
+        // Transport failures are shaped as this variant elsewhere, so the
+        // retry class is unchanged.
+        ErrorCode::BACKEND_UNAVAILABLE | ErrorCode::IO => {
+            Err(ChvError::BackendUnavailable { backend, reason })
+        }
         // Fail closed toward terminal: an unmapped code is deterministic
         // until this allowlist is deliberately extended. `typed_refusal_meta`
         // turns this variant into an in-band `Failed` ack, and the raw code
@@ -2135,8 +2144,11 @@ mod tests {
         // fail-closed `unmapped` arm without a deliberate decision here.
         // `RESOURCE_EXHAUSTED` (#939) keeps the capacity class; a copy-time
         // ENOSPC must never flatten into a backend outage.
-        // `BACKEND_UNAVAILABLE` is the one retryable allowlist entry, so it
-        // must stay a transport-class `BackendUnavailable`.
+        // `BACKEND_UNAVAILABLE` and `IO_ERROR` are the two retryable
+        // allowlist entries, so they must stay a transport-class
+        // `BackendUnavailable` (no in-band `Failed` ack). Every other code
+        // here must remain a terminal `InvalidArgument` unless explicitly
+        // reclassified.
         for (code, expected) in [
             (
                 ErrorCode::SNAPSHOT_UNSUPPORTED_BACKEND,
@@ -2148,6 +2160,7 @@ mod tests {
             (ErrorCode::INVALID_ARGUMENT, "InvalidArgument"),
             (ErrorCode::NOT_FOUND, "NotFound"),
             (ErrorCode::BACKEND_UNAVAILABLE, "BackendUnavailable"),
+            (ErrorCode::IO, "BackendUnavailable"),
         ] {
             let mapped = map_prepare_result(&result("error", code), "prepare_snapshot", "vol-a")
                 .expect_err("a non-OK stord result is never a success");
@@ -2166,6 +2179,26 @@ mod tests {
                 "stord code {code} must map to {expected}: {mapped:?}"
             );
         }
+        // #981: `IO_ERROR` is the second retryable allowlist entry (the
+        // LVM/Ceph spawn/read/write class). Pin the public error code the
+        // transport path observes: `BACKEND_UNAVAILABLE`, with the raw stord
+        // code still in the reason, so `typed_refusal_meta` leaves it as a
+        // gRPC status instead of an in-band FAILED ack.
+        let io = map_prepare_result(&result("error", ErrorCode::IO), "prepare_snapshot", "vol-a")
+            .expect_err("a non-OK stord result is never a success");
+        assert!(
+            matches!(io, ChvError::BackendUnavailable { .. }),
+            "IO_ERROR must keep the transport/retry class: {io:?}"
+        );
+        assert_eq!(
+            io.error_code(),
+            ErrorCode::BACKEND_UNAVAILABLE,
+            "IO_ERROR must not terminalise as INVALID_ARGUMENT"
+        );
+        assert!(
+            io.to_string().contains(ErrorCode::IO),
+            "the raw stord code must ride the reason: {io}"
+        );
         // #980 review: stord's in-band `NOT_FOUND` carries its own Display
         // text, which names the real missing resource. Relaying it must not
         // degrade to "not found: volume <id>" for a missing session or a

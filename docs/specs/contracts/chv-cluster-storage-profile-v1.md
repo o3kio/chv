@@ -53,7 +53,7 @@ introduced.
 | Operation | Carrier | Change |
 |---|---|---|
 | open/create | `OpenVolumeRequest` (`proto/node/chv-stord-api.proto`) | `backend_class = "nfs"`; locator is the absolute path under the mount |
-| attach/detach | `AttachVolumeToVm` / `DetachVolumeFromVm` | unchanged shape; lease acquisition precedes attach |
+| attach/detach | `AttachVolumeToVm` / `DetachVolumeFromVm` | attach carries the validated `nfs` export block and opens the absolute `{mount_path}/{volume_id}.img` locator with the four locator options; detach releases the same absolute locator; lease acquisition precedes attach; a missing/malformed block, a relative/empty `mount_path`, or an `nfs` block on a non-`nfs` class is an in-band terminal refusal |
 | resize | `ResizeVolumeRequest` | grow-only, as today |
 | destroy | `DestroyVolumeRequest` | refuses while a live lease or session exists |
 | health | `GetVolumeHealth` | adds export fields (§3.3) |

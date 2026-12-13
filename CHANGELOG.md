@@ -34,6 +34,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   each fresh eligible node's probe `uid`/`gid`; divergence is an access
   refusal (403 at the BFF) instead of an admitted mount. Nodes that report no
   numeric identity remain compatible.
+- **Unmapped stord in-band codes now fail closed, while transient `IO_ERROR`
+  stays retryable (#981).** The agent's snapshot/clone/restore/delete seam
+  maps only `BACKEND_UNAVAILABLE` and `IO_ERROR` to the transport/retry class;
+  every other code, including an unknown one, is an in-band terminal
+  `Failed`/`INVALID_ARGUMENT` ack carrying the raw stord code. A deterministic
+  backend refusal can no longer re-dispatch without consuming the control
+  plane's retry budget, and a transient LVM/Ceph spawn failure is no longer
+  terminalised.
+- **`nfs` attach validates the export block and refuses terminally (#1004).**
+  The legacy attach path now requires the validated `nfs` block, rejects an
+  empty or relative `nfs.mount_path` in the shared locator helpers, and
+  refuses an `nfs` block on a non-`nfs` class before any lease or stord open.
+  Spec-level attach problems are acked in-band
+  `Failed`/`INVALID_ARGUMENT` and terminalised on the first dispatch instead
+  of exhausting retries as `DISPATCH_FAILED`; transport, lease, and stord open
+  failures keep their existing status and retry behaviour.
 
 ## [0.4.0-rc.18] - 2026-12-12
 

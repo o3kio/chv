@@ -166,6 +166,14 @@ Binds an existing volume to one VM device and returns a frontend descriptor.
   attachment generation and returns a host-scoped device path or an explicit
   unsupported-frontend refusal.
 - **MUST NOT:** return a path that is not backed by a live attachment record.
+- **`nfs` attach:** the input also carries the validated export block
+  (`mount_path`, `fsid`, `image_type`, `migratable`). The backend opens/attaches
+  the absolute `{mount_path}/{volume_id}.img` locator with those four locator
+  options, and the lease acquire/release witness records the same absolute
+  locator. A missing or malformed block, an empty or relative `mount_path`, or
+  an export block on a non-`nfs` class is a refusal. Refusals MUST be terminal
+  and are acked in-band as `Failed`/`INVALID_ARGUMENT`; they MUST NOT be
+  returned as a retryable transport status.
 
 ### 4.3 `detach`
 

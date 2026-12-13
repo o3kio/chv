@@ -589,8 +589,14 @@ never transfers authority.
   authority appends/removes the attachment, and the executor opens under the
   lease, hot-plugs via `add_disk`, and removes the device before closing and
   releasing. A typical stopped VM still keeps its lease (next bullet), and a
-  forced detach is refused in Core mode rather than silently downgraded. The
-  legacy (non-Core) path is unchanged. An identical attach/detach retry after
+  forced detach is refused in Core mode rather than silently downgraded. In
+  the legacy (non-Core) path a class-`nfs` attach requires the validated `nfs`
+  block, opens the absolute `{mount_path}/{volume_id}.img` locator with the
+  four locator options (`nfs_mount_path`, `nfs_fsid`, `image_type`,
+  `migratable`), and records that same absolute locator in the lease
+  acquire/release witness. A missing or malformed block, an empty or relative
+  `mount_path`, or an `nfs` block on a non-`nfs` class is a typed
+  `INVALID_ARGUMENT` refusal. An identical attach/detach retry after
   a terminal executor failure converges — the authority treats an
   already-applied attachment as an idempotent version bump and a detach of a
   missing attachment as a no-op — and every terminal CP failure reverts the
