@@ -165,6 +165,12 @@ Rules:
 6. Placement MUST NOT select a node that is `Draining`, `Maintenance`,
    `Degraded`, `Failed`, or `Unreachable`, even if inventory looks free.
 
+VM create's `disk_size_gb` is a capacity request, not a hint: it MUST be at
+least the selected image's materialized (raw on-disk or qcow2 virtual) size.
+An undersized value is refused at accept with `INVALID_ARGUMENT` and MUST NOT
+leave the VM advertised as `Running` or leave a never-materialized boot volume
+attached.
+
 ### 3.7 Status and health endpoints
 
 `GET /v1/cluster/health` returns per-dimension status plus the evidence age:

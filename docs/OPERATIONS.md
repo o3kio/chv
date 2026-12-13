@@ -581,6 +581,40 @@ growing, the control plane is not receiving the reports at all — check
 agent log. Placement also refuses a node whose client or server certificate
 serial is revoked.
 
+### VM Create Refused: Disk Smaller Than the Image Seed (#1005)
+
+On a `legacy`-authority node `chvctl vm create ... --disk-size-gb <n>` is
+validated synchronously against the selected image's **materialized** size:
+the raw length for a raw seed, and the qcow2 virtual size for a qcow2 seed.
+The minimum `--disk-size-gb` is the seed image's virtual size rounded up to
+whole GiB. An undersized request is refused at accept with
+`CreateVm Failed` / `INVALID_REQUEST`; the VM never becomes `Running` and the
+optimistic boot volume is released.
+
+```text
+$ chvctl task list
+CreateVm  Failed  INVALID_REQUEST
+  invalid argument: size_bytes — requested size_bytes 2147483648 is smaller
+  than the materialized seed image 3758096384 bytes (/var/lib/chv/images/noble-lab.raw)
+```
+
+If the message names a seed size larger than the image you expect, check the
+seed's virtual size on the node:
+
+```bash
+# raw seed: on-disk length. qcow2 seed: virtual size.
+qemu-img info /var/lib/chv/images/<seed>.raw
+```
+
+A qcow2 seed requires `qemu-img` (`qemu-utils`) on the node for both this
+preflight and the stord materialization guard; raw seeds do not. A missing
+seed file is still a reconcile-time failure (`NotFound`), not an accept-time
+refusal, so fix a missing image ref/path rather than shrinking the disk.
+
+After the refusal the failed `CreateVm` row is the repair signal. The
+operator can delete the VM normally (below); a retry with a sufficient
+`--disk-size-gb` creates a new VM/operation.
+
 ### Is This VM Actually Running? (#799)
 
 `/v1/overview` reports desired and observed VM counts separately:
@@ -635,6 +669,15 @@ generation bump); the `volumes` row and its backing file survive until an
 explicit `volume delete`. List the retained volumes with `chvctl volume list`
 and free space with `chvctl volume delete <volume_id>` once the data is no
 longer needed.
+
+Deleting a VM that was never materialised (a refused/failed `CreateVm`, or a
+runtime entry already force-stopped or removed) now converges: the agent
+treats its own `vm not found` during delete as idempotent success, clears the
+cached desired state, and acks `ok`, so `DeleteVm` reaches terminal
+`Succeeded` instead of retrying `AGENT_REJECTED` forever. A terminal `CreateVm`
+failure also releases boot volumes that are still `Pending` and have never
+been observed; volumes that have an observed state or are no longer `Pending`
+are real storage and stay attached under the #792 retention contract.
 
 After a successful tap detach, nwd removes exactly the deleted VM's guest MAC
 line from `/var/lib/chv/nwd/dhcp/dnsmasq-<network>.hosts` and reloads dnsmasq.

@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 chv-common = { path = "../chv-common" }
 chv-errors = { path = "../chv-errors" }
+chv-hypervisor-api = { path = "../chv-hypervisor-api" }
 async-trait = { workspace = true }
 libc = "0.2"
 serde_json = { workspace = true }

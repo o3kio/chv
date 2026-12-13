@@ -26,6 +26,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   backend-class vocabulary; `chvctl volume`/`vm` help text lists it.
 
 ### Fixed
+- **Legacy VM creates can no longer report false `Running`; a failed create
+  releases its boot volume and a delete of a never-materialised VM converges
+  (#1005).** A generation-1 legacy create whose declared boot capacity is
+  smaller than the seed's materialized size (raw on-disk length or qcow2
+  virtual size) is now refused synchronously with an in-band
+  `CreateVm Failed` / `INVALID_ARGUMENT` ack before any fragment/cache
+  mutation, using the same shared sizing helper as the stord guard. Legacy
+  `DeleteVm` treats the agent's `vm not found` as idempotent success instead
+  of a retryable `AGENT_REJECTED`, and a terminal `CreateVm` failure detaches
+  only never-materialised boot volumes (`Pending` with no observed state) in
+  the same transaction as the terminal write; observed or non-`Pending`
+  volumes stay attached under the #792 retention contract.
 - **Snapshot-family accepts are serialised per volume (#993/#996).** A second
   live `SnapshotVolume`/`RestoreVolume`/`DeleteVolumeSnapshot` accept now fails
   with 409/`ALREADY_EXISTS`; the in-flight marker records the accepting

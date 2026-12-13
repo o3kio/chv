@@ -1648,7 +1648,42 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
             .meta
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing meta"))?;
+        // #1005: the legacy create is an accept-only shim — the reconciler
+        // opens the disk later. A deterministic seed/capacity mismatch must
+        // therefore be refused HERE, before the fragment is journaled, or the
+        // operation is advertised Succeeded/Running while every reconcile
+        // tick fails the stord seed guard. Check the stale gate first so a
+        // stale dispatch keeps its existing FAILED_PRECONDITION outcome.
+        let observed_generation = {
+            let cache = self.cache.lock().await;
+            ControlPlaneClient::stale_generation_check(meta, &cache, "vm", &inner.vm_id)
+                .map_err(|e| Status::failed_precondition(e.to_string()))?;
+            cache.observed_generation.clone()
+        };
+        if let Some(ref frag) = inner.fragment {
+            if frag.generation == "1" {
+                if let Err(error) = preflight_legacy_create_seed_capacity(&frag.spec_json) {
+                    // A spec-level refusal is terminal: ack it in-band so the
+                    // CP records `Failed/INVALID_ARGUMENT` on this dispatch
+                    // instead of retrying a deterministic caller error. The
+                    // fragment is deliberately NOT journaled and the cache is
+                    // NOT mutated: nothing claims this VM is Running and no
+                    // reconcile tick is armed. An unreadable qcow2 seed maps
+                    // to `BackendUnavailable`, for which `typed_refusal_meta`
+                    // returns `None`; that keeps today's transport/retry class
+                    // instead of inventing a terminal refusal.
+                    return match typed_refusal_meta(&meta.operation_id, observed_generation, &error)
+                    {
+                        Some(meta) => Ok(Response::new(proto::AckResponse { result: Some(meta) })),
+                        None => Err(Status::unavailable(error.to_string())),
+                    };
+                }
+            }
+        }
         let mut cache = self.cache.lock().await;
+        // Re-check under the lock that guards the journal write: the
+        // preflight runs outside it, and a newer fragment must never be
+        // overwritten by this older dispatch.
         ControlPlaneClient::stale_generation_check(meta, &cache, "vm", &inner.vm_id)
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
         if let Some(frag) = inner.fragment {
@@ -2532,6 +2567,62 @@ fn typed_refusal_meta(
         human_summary,
         receiver_url: String::new(),
     })
+}
+
+/// #1005: refuse a generation-1 legacy create whose declared boot-disk
+/// capacity is smaller than the seed image will occupy once materialised.
+///
+/// The rule is deliberately the SAME helper (and message) the stord
+/// materialisation guard uses ([`chv_hypervisor_api::seed::seed_materialized_len`]
+/// plus the comparison in `LocalFileBackend::open`), so the accept-time
+/// preflight and the reconcile-time guard cannot drift. A qcow2 seed needs
+/// `qemu-img` (`qemu-utils`, already a stord dependency); a raw seed is
+/// stat-only.
+///
+/// The check is narrow by design: no seed path, no disk that declares
+/// `size_bytes`, or a missing seed file returns `Ok(())` and leaves today's
+/// behaviour unchanged (`seed_missing` remains a reconcile-time `NotFound`).
+/// A malformed fragment is likewise left to the reconciler rather than
+/// turning this preflight into a new refusal class. An unreadable or
+/// unparseable seed image is `BackendUnavailable`, which the caller keeps as
+/// a gRPC status so the dispatch stays on its existing retry class.
+fn preflight_legacy_create_seed_capacity(spec_json: &[u8]) -> Result<(), ChvError> {
+    let Ok(spec) = crate::spec::VmSpec::from_json(std::str::from_utf8(spec_json).unwrap_or(""))
+    else {
+        return Ok(());
+    };
+    let Some(seed_path) = spec
+        .disk_seed_path
+        .as_deref()
+        .filter(|path| !path.is_empty())
+    else {
+        return Ok(());
+    };
+    if !spec.disks.iter().any(|disk| disk.size_bytes.is_some()) {
+        return Ok(());
+    }
+    let seed_path = std::path::Path::new(seed_path);
+    if !seed_path.exists() {
+        return Ok(());
+    }
+    // Resolve the materialised length once: every declared disk is compared
+    // against the same seed, exactly like the backend's per-open guard.
+    let seed_len = chv_hypervisor_api::seed::seed_materialized_len(seed_path)?;
+    for disk in &spec.disks {
+        let Some(size_bytes) = disk.size_bytes else {
+            continue;
+        };
+        if seed_len > size_bytes {
+            return Err(ChvError::InvalidArgument {
+                field: "size_bytes".to_string(),
+                reason: format!(
+                    "requested size_bytes {size_bytes} is smaller than the materialized seed image {seed_len} bytes ({}); refusing to materialize more than the recorded capacity",
+                    seed_path.display()
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// True when a control plane opted this legacy-copy dispatch into terminal
@@ -4494,10 +4585,31 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         )
         .await
         .map_err(|e| Status::internal(format!("vm cleanup failed: {}", e)))?;
-        self.vm_runtime
+        // #1005: deleting a VM that was never materialized (or whose runtime
+        // entry was already force-stopped/removed) makes the runtime report
+        // `NotFound { resource: "vm" }`. That is the idempotent end state of
+        // the delete, not a retryable failure: the CP otherwise treats the
+        // not-found rejection as `AGENT_REJECTED` and retries forever.
+        // `cleanup_vm_resources` above already tolerates absent artifacts, so
+        // the cache/lifecycle cleanup below is the only remaining work.
+        // Every other runtime error keeps its current failure mapping. The
+        // Core-authority branch above is deliberately untouched: it routes
+        // through `authority.submit` and has a different tombstone contract.
+        match self
+            .vm_runtime
             .delete_vm(&inner.vm_id, Some(&meta.operation_id))
             .await
-            .map_err(|e| Status::not_found(e.to_string()))?;
+        {
+            Ok(()) => {}
+            Err(ChvError::NotFound { resource, .. }) if resource == "vm" => {
+                info!(
+                    vm_id = %inner.vm_id,
+                    operation_id = %meta.operation_id,
+                    "delete_vm: runtime VM is already absent; treating delete as idempotent success"
+                );
+            }
+            Err(e) => return Err(Status::not_found(e.to_string())),
+        }
         {
             let mut cache = self.cache.lock().await;
             // A delete ends the VM, so its lease fence has nothing left to
@@ -8195,6 +8307,208 @@ mod tests {
         let cache = server.cache.lock().await;
         assert_eq!(cache.get_generation("vm", "vm-1"), Some(&"5".to_string()));
         assert!(cache.get_fragment("vm", "vm-1").is_some());
+    }
+
+    /// #1005: a generation-1 legacy create whose declared boot capacity is
+    /// smaller than the seed is refused in-band as a terminal
+    /// `Failed/INVALID_ARGUMENT` ack. Nothing is journaled and the cache is
+    /// not mutated, so the CP cannot advertise the VM as Running and no
+    /// reconcile tick has a fragment to converge.
+    #[tokio::test]
+    async fn apply_vm_desired_state_refuses_an_undersized_disk_before_ack() {
+        let dir = tempfile::tempdir().unwrap();
+        let seed = dir.path().join("oversized-seed.img");
+        std::fs::write(&seed, vec![7u8; 8192]).unwrap();
+        let spec_json = format!(
+            r#"{{"name":"vm-1","cpus":2,"memory_bytes":1024,"kernel_path":"/dev/null","disk_seed_path":{},"disks":[{{"volume_id":"vol-boot","size_bytes":4096}}],"nics":[]}}"#,
+            serde_json::to_string(&seed.to_string_lossy()).unwrap()
+        );
+
+        let server = test_server();
+        let before_observed = server.cache.lock().await.observed_generation.clone();
+        let req = proto::ApplyVmDesiredStateRequest {
+            meta: Some(test_meta("1")),
+            node_id: "node-1".to_string(),
+            vm_id: "vm-1".to_string(),
+            fragment: Some(proto::DesiredStateFragment {
+                id: "vm-1".to_string(),
+                kind: "vm".to_string(),
+                generation: "1".to_string(),
+                spec_json: spec_json.into_bytes(),
+                policy_json: vec![],
+                updated_at: "".to_string(),
+                updated_by: "".to_string(),
+            }),
+        };
+        let resp = proto::reconcile_service_server::ReconcileService::apply_vm_desired_state(
+            &server,
+            Request::new(req),
+        )
+        .await
+        .expect("a deterministic refusal is an in-band ack, not a transport error");
+        let meta = resp
+            .into_inner()
+            .result
+            .expect("refusal carries result meta");
+        assert_eq!(meta.status, chv_common::ACK_STATUS_FAILED);
+        assert_eq!(meta.error_code, "INVALID_ARGUMENT");
+        assert!(
+            meta.human_summary.contains("4096") && meta.human_summary.contains("8192"),
+            "the refusal must name the requested and seed sizes: {}",
+            meta.human_summary
+        );
+
+        let cache = server.cache.lock().await;
+        assert_eq!(
+            cache.observed_generation, before_observed,
+            "a refused create must not advance the cache"
+        );
+        assert!(
+            cache.get_generation("vm", "vm-1").is_none(),
+            "no desired generation may be journaled"
+        );
+        assert!(
+            cache.get_fragment("vm", "vm-1").is_none(),
+            "no guest fragment may be journaled, so no reconcile tick is armed"
+        );
+    }
+
+    /// #1005 companion: a seed that fits the declared capacity keeps the
+    /// existing accept path — `ok` plus the journaled fragment.
+    #[tokio::test]
+    async fn apply_vm_desired_state_accepts_a_sufficient_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let seed = dir.path().join("fitting-seed.img");
+        std::fs::write(&seed, vec![7u8; 4096]).unwrap();
+        let spec_json = format!(
+            r#"{{"name":"vm-1","cpus":2,"memory_bytes":1024,"kernel_path":"/dev/null","disk_seed_path":{},"disks":[{{"volume_id":"vol-boot","size_bytes":8192}}],"nics":[]}}"#,
+            serde_json::to_string(&seed.to_string_lossy()).unwrap()
+        );
+
+        let server = test_server();
+        let req = proto::ApplyVmDesiredStateRequest {
+            meta: Some(test_meta("1")),
+            node_id: "node-1".to_string(),
+            vm_id: "vm-1".to_string(),
+            fragment: Some(proto::DesiredStateFragment {
+                id: "vm-1".to_string(),
+                kind: "vm".to_string(),
+                generation: "1".to_string(),
+                spec_json: spec_json.into_bytes(),
+                policy_json: vec![],
+                updated_at: "".to_string(),
+                updated_by: "".to_string(),
+            }),
+        };
+        let resp = proto::reconcile_service_server::ReconcileService::apply_vm_desired_state(
+            &server,
+            Request::new(req),
+        )
+        .await
+        .expect("a sufficient seed is accepted");
+        assert_eq!(resp.into_inner().result.expect("result meta").status, "ok");
+        let cache = server.cache.lock().await;
+        assert_eq!(cache.get_generation("vm", "vm-1"), Some(&"1".to_string()));
+        assert!(cache.get_fragment("vm", "vm-1").is_some());
+    }
+
+    /// #1005: deleting a VM the runtime never created is the idempotent end
+    /// state, not a retryable rejection. Cleanup tolerates the absent
+    /// artifacts and the cache row is still removed.
+    #[tokio::test]
+    async fn delete_vm_treats_absent_runtime_as_success() {
+        let server = test_server();
+        {
+            let mut cache = server.cache.lock().await;
+            cache.observe_generation("vm", "vm-1", "1");
+            cache.store_fragment(
+                "vm",
+                "vm-1",
+                crate::cache::DesiredStateFragment {
+                    id: "vm-1".to_string(),
+                    kind: "vm".to_string(),
+                    generation: "1".to_string(),
+                    spec_json: vec![],
+                    policy_json: vec![],
+                    updated_at: String::new(),
+                    updated_by: String::new(),
+                },
+            );
+        }
+        assert!(
+            server.vm_runtime.get("vm-1").await.is_none(),
+            "the runtime has no entry for this VM"
+        );
+
+        let req = proto::DeleteVmRequest {
+            meta: Some(test_meta("1")),
+            node_id: "node-1".to_string(),
+            vm_id: "vm-1".to_string(),
+            force: false,
+        };
+        let resp = proto::lifecycle_service_server::LifecycleService::delete_vm(
+            &server,
+            Request::new(req),
+        )
+        .await
+        .expect("an absent runtime is an idempotent delete success");
+        assert_eq!(resp.into_inner().result.expect("result meta").status, "ok");
+        let cache = server.cache.lock().await;
+        assert!(
+            cache.get_generation("vm", "vm-1").is_none(),
+            "the absent-runtime success must still clear the cache row"
+        );
+        assert!(cache.get_fragment("vm", "vm-1").is_none());
+    }
+
+    /// #1005 companion: every other runtime delete error keeps failing (only
+    /// `NotFound { resource: "vm" }` converges).
+    #[tokio::test]
+    async fn delete_vm_keeps_a_non_not_found_runtime_error() {
+        let adapter = MockCloudHypervisorAdapter::default();
+        *adapter.fail_delete.lock().unwrap() = true;
+        let mut cache = NodeCache::new("node-1");
+        cache.node_state = crate::state_machine::NodeState::TenantReady
+            .as_str()
+            .to_string();
+        cache.connectivity_state = crate::connectivity::ConnectivityState::Connected;
+        cache.observe_generation("vm", "vm-1", "1");
+        let server = AgentServer::new(
+            Arc::new(tokio::sync::Mutex::new(cache)),
+            VmRuntime::new(Arc::new(adapter)),
+            std::path::PathBuf::from("/run/chv/stord/api.sock"),
+            std::path::PathBuf::from("/run/chv/nwd/api.sock"),
+            None,
+            std::path::PathBuf::from("/var/lib/chv/agent"),
+        );
+
+        let req = proto::DeleteVmRequest {
+            meta: Some(test_meta("1")),
+            node_id: "node-1".to_string(),
+            vm_id: "vm-1".to_string(),
+            force: false,
+        };
+        let err = proto::lifecycle_service_server::LifecycleService::delete_vm(
+            &server,
+            Request::new(req),
+        )
+        .await
+        .expect_err("a kill/delete refusal must stay a failure");
+        assert_eq!(err.code(), tonic::Code::NotFound);
+        assert!(
+            err.message().contains("forced delete failure"),
+            "the underlying runtime error rides the status: {}",
+            err.message()
+        );
+        assert!(
+            server
+                .cache
+                .lock()
+                .await
+                .get_generation("vm", "vm-1")
+                .is_some(),
+            "a failed delete must not clear the cache row"
+        );
     }
 
     #[tokio::test]
