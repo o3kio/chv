@@ -2,6 +2,7 @@ use rand::RngExt;
 use serde::Deserialize;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 // ---------------------------------------------------------------------------
 // Cluster feature gates (cluster-1.0, E00)
@@ -2974,6 +2975,186 @@ impl std::fmt::Display for Ipv4Cidr {
     }
 }
 
+/// `[orchestrator]`: control-plane dispatch scheduling.
+///
+/// Only the legacy-copy lane is configurable today. The section is parsed and
+/// validated now (PR 1 of #959) so an operator can pin the copy budget before
+/// the supervised lane consumes it (PR 3); nothing reads it for dispatch yet.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct OrchestratorConfig {
+    #[serde(default)]
+    pub legacy_copy: LegacyCopyConfig,
+}
+
+/// `[orchestrator.legacy_copy]`: budget and deadline policy for the legacy
+/// (synchronous, agent-side) volume copy verbs — `SnapshotVolume`,
+/// `RestoreVolume` and `CloneVolume` on `legacy`-authority nodes (#959).
+///
+/// The control plane historically wrapped every dispatch in a fixed 30 s
+/// timeout; a legitimate copy can take minutes. The copy deadline is scaled by
+/// the target capacity instead:
+///
+/// ```text
+/// deadline = min(timeout_max,
+///                timeout_base + ceil(capacity_bytes / 1 GiB) * timeout_seconds_per_gib)
+/// ```
+///
+/// with saturating arithmetic. Unknown, zero or negative capacity uses
+/// `timeout_max` (never the base): an operator-configured ceiling is safer
+/// than cutting a copy of unknown size off at the floor.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct LegacyCopyConfig {
+    /// Maximum copy dispatches in flight control-plane-wide. `0` is refused.
+    #[serde(default = "default_legacy_copy_max_concurrent")]
+    pub max_concurrent: u32,
+    /// Maximum copy dispatches in flight per node. Must be non-zero and no
+    /// greater than `max_concurrent`.
+    #[serde(default = "default_legacy_copy_max_concurrent_per_node")]
+    pub max_concurrent_per_node: u32,
+    /// Maximum queued copy dispatches. `0` is refused (a copy that cannot
+    /// queue must be admitted immediately, which the lane does not support).
+    #[serde(default = "default_legacy_copy_max_queued")]
+    pub max_queued: u32,
+    /// How long a queued copy may wait for admission before it is deferred.
+    /// `0` is refused.
+    #[serde(default = "default_legacy_copy_queue_timeout_seconds")]
+    pub queue_timeout_seconds: u64,
+    /// Fixed component of the copy deadline. `0` is refused.
+    #[serde(default = "default_legacy_copy_timeout_base_seconds")]
+    pub timeout_base_seconds: u64,
+    /// Additional deadline per GiB of target capacity (0 is allowed: a flat
+    /// `timeout_base_seconds` budget).
+    #[serde(default = "default_legacy_copy_timeout_seconds_per_gib")]
+    pub timeout_seconds_per_gib: u64,
+    /// Hard ceiling for the copy deadline; never below `timeout_base_seconds`.
+    #[serde(default = "default_legacy_copy_timeout_max_seconds")]
+    pub timeout_max_seconds: u64,
+}
+
+const BYTES_PER_GIB: u64 = 1024 * 1024 * 1024;
+
+fn default_legacy_copy_max_concurrent() -> u32 {
+    4
+}
+
+fn default_legacy_copy_max_concurrent_per_node() -> u32 {
+    1
+}
+
+fn default_legacy_copy_max_queued() -> u32 {
+    64
+}
+
+fn default_legacy_copy_queue_timeout_seconds() -> u64 {
+    3600
+}
+
+fn default_legacy_copy_timeout_base_seconds() -> u64 {
+    300
+}
+
+fn default_legacy_copy_timeout_seconds_per_gib() -> u64 {
+    120
+}
+
+fn default_legacy_copy_timeout_max_seconds() -> u64 {
+    604_800
+}
+
+impl Default for LegacyCopyConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrent: default_legacy_copy_max_concurrent(),
+            max_concurrent_per_node: default_legacy_copy_max_concurrent_per_node(),
+            max_queued: default_legacy_copy_max_queued(),
+            queue_timeout_seconds: default_legacy_copy_queue_timeout_seconds(),
+            timeout_base_seconds: default_legacy_copy_timeout_base_seconds(),
+            timeout_seconds_per_gib: default_legacy_copy_timeout_seconds_per_gib(),
+            timeout_max_seconds: default_legacy_copy_timeout_max_seconds(),
+        }
+    }
+}
+
+impl LegacyCopyConfig {
+    /// Validate the copy budget. Called by [`load_controlplane_config`].
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.max_concurrent == 0 {
+            return Err(ConfigError::Invalid(
+                "[orchestrator.legacy_copy] max_concurrent must be greater than 0".to_string(),
+            ));
+        }
+        if self.max_concurrent_per_node == 0 {
+            return Err(ConfigError::Invalid(
+                "[orchestrator.legacy_copy] max_concurrent_per_node must be greater than 0"
+                    .to_string(),
+            ));
+        }
+        if self.max_concurrent_per_node > self.max_concurrent {
+            return Err(ConfigError::Invalid(format!(
+                "[orchestrator.legacy_copy] max_concurrent_per_node ({}) must not exceed \
+                 max_concurrent ({})",
+                self.max_concurrent_per_node, self.max_concurrent
+            )));
+        }
+        if self.max_queued == 0 {
+            return Err(ConfigError::Invalid(
+                "[orchestrator.legacy_copy] max_queued must be greater than 0".to_string(),
+            ));
+        }
+        if self.queue_timeout_seconds == 0 {
+            return Err(ConfigError::Invalid(
+                "[orchestrator.legacy_copy] queue_timeout_seconds must be greater than 0"
+                    .to_string(),
+            ));
+        }
+        if self.timeout_base_seconds == 0 {
+            return Err(ConfigError::Invalid(
+                "[orchestrator.legacy_copy] timeout_base_seconds must be greater than 0"
+                    .to_string(),
+            ));
+        }
+        if self.timeout_max_seconds < self.timeout_base_seconds {
+            return Err(ConfigError::Invalid(format!(
+                "[orchestrator.legacy_copy] timeout_max_seconds ({}) must not be below \
+                 timeout_base_seconds ({})",
+                self.timeout_max_seconds, self.timeout_base_seconds
+            )));
+        }
+        Ok(())
+    }
+
+    /// Copy-scaled dispatch deadline for a target of `capacity_bytes` bytes
+    /// (#959):
+    ///
+    /// ```text
+    /// min(timeout_max, timeout_base + ceil(capacity / 1 GiB) * per_GiB)
+    /// ```
+    ///
+    /// Unknown (`None`), zero or negative capacity yields `timeout_max`
+    /// instead of the base: a copy of unknown size must get the widest budget
+    /// the operator allowed, never the floor. Every step saturates, so an
+    /// absurd capacity cannot overflow into a short deadline.
+    ///
+    /// This is the single policy entry point PR 3's supervised copy lane calls
+    /// before it sends the RPC; the arithmetic lives beside the config that
+    /// bounds it so validation and policy cannot drift apart.
+    pub fn copy_deadline(&self, capacity_bytes: Option<i64>) -> Duration {
+        let Some(capacity) = capacity_bytes
+            .filter(|bytes| *bytes > 0)
+            .and_then(|bytes| u64::try_from(bytes).ok())
+        else {
+            return Duration::from_secs(self.timeout_max_seconds);
+        };
+        // ceil(capacity / 1 GiB) without a division-by-zero or overflow trap.
+        let gib_units = capacity.saturating_add(BYTES_PER_GIB - 1) / BYTES_PER_GIB;
+        let scaled = self
+            .timeout_seconds_per_gib
+            .saturating_mul(gib_units)
+            .saturating_add(self.timeout_base_seconds);
+        Duration::from_secs(scaled.min(self.timeout_max_seconds))
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ControlPlaneConfig {
     pub grpc_bind: SocketAddr,
@@ -3065,6 +3246,11 @@ pub struct ControlPlaneConfig {
     /// `[backup] enabled = true`: backup/restore v1 (E11).
     #[serde(default)]
     pub backup: FeatureGate,
+    /// Dispatch scheduling (`[orchestrator]`). Parsed and validated in PR 1
+    /// of #959; the supervised legacy-copy lane that consumes it lands in
+    /// PR 3.
+    #[serde(default)]
+    pub orchestrator: OrchestratorConfig,
 }
 
 /// TLS configuration for the manager's HTTP listener (BFF + guest
@@ -3149,6 +3335,7 @@ impl Default for ControlPlaneConfig {
             network: NetworkFeatures::default(),
             ha: FeatureGate::default(),
             backup: FeatureGate::default(),
+            orchestrator: OrchestratorConfig::default(),
         }
     }
 }
@@ -3217,6 +3404,7 @@ pub fn load_controlplane_config(path: Option<&Path>) -> Result<ControlPlaneConfi
     cfg.storage.validate()?;
     cfg.network.validate()?;
     cfg.migration.validate()?;
+    cfg.orchestrator.legacy_copy.validate()?;
     cfg.agent_transport.validate(cfg.deployment.topology)?;
     Ok(cfg)
 }
@@ -3325,6 +3513,174 @@ impl ControlPlaneConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_copy_config_defaults_and_validation() {
+        let defaults = LegacyCopyConfig::default();
+        assert_eq!(defaults.max_concurrent, 4);
+        assert_eq!(defaults.max_concurrent_per_node, 1);
+        assert_eq!(defaults.max_queued, 64);
+        assert_eq!(defaults.queue_timeout_seconds, 3600);
+        assert_eq!(defaults.timeout_base_seconds, 300);
+        assert_eq!(defaults.timeout_seconds_per_gib, 120);
+        assert_eq!(defaults.timeout_max_seconds, 604_800);
+        defaults.validate().expect("defaults must validate");
+
+        fn rejected(key: &str, mutate: impl FnOnce(&mut LegacyCopyConfig)) {
+            let mut cfg = LegacyCopyConfig::default();
+            mutate(&mut cfg);
+            let err = cfg.validate().expect_err(&format!("{key} must be refused"));
+            assert!(err.to_string().contains(key), "{err} must name {key}");
+        }
+
+        rejected("max_concurrent", |cfg| cfg.max_concurrent = 0);
+        rejected("max_concurrent_per_node", |cfg| {
+            cfg.max_concurrent_per_node = 0
+        });
+        rejected("max_concurrent_per_node", |cfg| {
+            cfg.max_concurrent_per_node = cfg.max_concurrent + 1
+        });
+        rejected("max_queued", |cfg| cfg.max_queued = 0);
+        rejected("queue_timeout_seconds", |cfg| cfg.queue_timeout_seconds = 0);
+        rejected("timeout_base_seconds", |cfg| cfg.timeout_base_seconds = 0);
+        rejected("timeout_max_seconds", |cfg| {
+            cfg.timeout_max_seconds = cfg.timeout_base_seconds - 1
+        });
+    }
+
+    /// The section is absent-safe (defaults), parses an explicit table
+    /// verbatim, and the loader validates it. `[orchestrator.legacy_copy]` is
+    /// policy-only in PR 1 of #959: nothing reads it for dispatch yet.
+    #[test]
+    fn legacy_copy_config_parses_defaults_and_round_trips() {
+        let absent: ControlPlaneConfig =
+            toml::from_str(&minimal_cp_toml("")).expect("parse minimal config");
+        assert_eq!(absent.orchestrator.legacy_copy, LegacyCopyConfig::default());
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("controlplane.toml");
+        std::fs::write(
+            &path,
+            minimal_cp_toml(
+                r#"
+[orchestrator.legacy_copy]
+max_concurrent = 8
+max_concurrent_per_node = 2
+max_queued = 16
+queue_timeout_seconds = 1800
+timeout_base_seconds = 60
+timeout_seconds_per_gib = 30
+timeout_max_seconds = 7200
+"#,
+            ),
+        )
+        .expect("write config");
+        let cfg = load_controlplane_config(Some(&path)).expect("load config");
+        assert_eq!(
+            cfg.orchestrator.legacy_copy,
+            LegacyCopyConfig {
+                max_concurrent: 8,
+                max_concurrent_per_node: 2,
+                max_queued: 16,
+                queue_timeout_seconds: 1800,
+                timeout_base_seconds: 60,
+                timeout_seconds_per_gib: 30,
+                timeout_max_seconds: 7200,
+            }
+        );
+
+        // Drift guard: the shipped example documents this section with the
+        // documented defaults, and the loader validates it.
+        let example = load_controlplane_config(Some(std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/examples/controlplane.toml"
+        ))))
+        .expect("docs/examples/controlplane.toml must parse");
+        assert_eq!(
+            example.orchestrator.legacy_copy,
+            LegacyCopyConfig::default()
+        );
+    }
+
+    /// The loader must reject an invalid section, not merely the struct's
+    /// `validate()`. Removing the `legacy_copy.validate()` call from
+    /// `load_controlplane_config` fails this test.
+    #[test]
+    fn load_controlplane_config_rejects_invalid_legacy_copy_section() {
+        let cases = [
+            (
+                "max_concurrent",
+                "[orchestrator.legacy_copy]\nmax_concurrent = 0\n",
+            ),
+            (
+                "timeout_max_seconds",
+                "[orchestrator.legacy_copy]\ntimeout_base_seconds = 300\ntimeout_max_seconds = 60\n",
+            ),
+        ];
+        for (key, section) in cases {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("controlplane.toml");
+            std::fs::write(&path, minimal_cp_toml(section)).expect("write config");
+            let err = load_controlplane_config(Some(&path))
+                .expect_err("an invalid legacy_copy section must fail startup");
+            assert!(
+                err.to_string().contains(key),
+                "the loader error must name {key}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn copy_deadline_scales_with_capacity() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let policy = LegacyCopyConfig::default();
+
+        // 1 GiB -> base (300 s) + 120 s.
+        assert_eq!(
+            policy.copy_deadline(Some(GIB as i64)),
+            Duration::from_secs(120 + 300)
+        );
+        // 10 GiB -> base + 10 * 120 s.
+        assert_eq!(
+            policy.copy_deadline(Some(10 * GIB as i64)),
+            Duration::from_secs(1200 + 300)
+        );
+        // A partial GiB rounds up to a whole unit.
+        assert_eq!(
+            policy.copy_deadline(Some(1)),
+            Duration::from_secs(120 + 300)
+        );
+        // The ceiling clamps 100 TiB well before the scaled value.
+        assert_eq!(
+            policy.copy_deadline(Some(100 * 1024 * GIB as i64)),
+            Duration::from_secs(604_800)
+        );
+        // Unknown, zero and negative capacity use the ceiling, never the base.
+        assert_eq!(policy.copy_deadline(None), Duration::from_secs(604_800));
+        assert_eq!(policy.copy_deadline(Some(0)), Duration::from_secs(604_800));
+        assert_eq!(policy.copy_deadline(Some(-1)), Duration::from_secs(604_800));
+    }
+
+    #[test]
+    fn copy_deadline_arithmetic_saturates() {
+        let policy = LegacyCopyConfig::default();
+        assert_eq!(
+            policy.copy_deadline(Some(i64::MAX)),
+            Duration::from_secs(604_800),
+            "an absurd capacity must saturate into the ceiling, not wrap into a short budget"
+        );
+
+        // A maximal per-GiB policy cannot wrap the multiply/add below the
+        // configured ceiling either.
+        let policy = LegacyCopyConfig {
+            timeout_seconds_per_gib: u64::MAX,
+            ..LegacyCopyConfig::default()
+        };
+        assert_eq!(
+            policy.copy_deadline(Some(i64::MAX)),
+            Duration::from_secs(604_800)
+        );
+    }
 
     #[test]
     fn migration_network_cidr_parses_masks_and_validates() {
