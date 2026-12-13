@@ -332,6 +332,47 @@ struct NodeEgress {
     agent_transport: AgentTransportConfig,
 }
 
+/// Error returned by a snapshot-family intent-persist closure.
+///
+/// The store's atomic name binding refuses a replay whose marker name
+/// diverges from the operation's recorded correlation name with
+/// [`chv_controlplane_store::StoreError::SnapshotNameMismatch`]. That refusal
+/// is a stale/incorrect request, not live-owner contention, so it must not
+/// terminalise the shared operation (#993). Every other persist failure keeps
+/// the #994 terminalisation behaviour.
+#[derive(Debug)]
+pub(crate) enum SnapshotIntentPersistError {
+    /// The marker name does not match the operation's recorded name; the
+    /// payload is the outward `Conflict` message (volume, operation, and both
+    /// names).
+    NameMismatch(String),
+    /// Any other store/service failure, still terminalised by the caller.
+    Other(ControlPlaneServiceError),
+}
+
+impl From<chv_controlplane_store::StoreError> for SnapshotIntentPersistError {
+    fn from(err: chv_controlplane_store::StoreError) -> Self {
+        if matches!(
+            err,
+            chv_controlplane_store::StoreError::SnapshotNameMismatch { .. }
+        ) {
+            // Reuse the service mapping so the outward message style cannot
+            // drift from `From<StoreError> for ControlPlaneServiceError`.
+            return match ControlPlaneServiceError::from(err) {
+                ControlPlaneServiceError::Conflict(message) => Self::NameMismatch(message),
+                other => Self::Other(other),
+            };
+        }
+        Self::Other(err.into())
+    }
+}
+
+impl From<ControlPlaneServiceError> for SnapshotIntentPersistError {
+    fn from(err: ControlPlaneServiceError) -> Self {
+        Self::Other(err)
+    }
+}
+
 impl LifecycleServiceImplementation {
     pub fn new(
         node_repo: NodeRepository,
@@ -1047,6 +1088,33 @@ impl LifecycleServiceImplementation {
             (receipt, desired_generation)
         };
 
+        // A caller-supplied `meta.operation_id` becomes a type-agnostic
+        // `request:<id>` key, so an idempotency-key replay alone does not
+        // prove the request is the same RPC on the same resource. Refuse a
+        // mismatch here, before any backfill/intent/marker/accept write for
+        // this request: otherwise (for example) a `CloneVolume` replaying a
+        // live `SnapshotVolume` id would run clone persistence against the
+        // snapshot's operation and terminalise it on its own Conflict.
+        //
+        // The per-RPC guards (snapshot-family name check, MigrateVm config
+        // check) remain and add finer checks; this is the type/resource floor
+        // for every RPC. The receipt read carries the journaled type/resource,
+        // so no second connection is needed.
+        if !receipt.created {
+            let recorded_resource = receipt.resource_id.as_ref().map(ResourceId::as_str);
+            let requested_resource = resource_id.as_ref().map(ResourceId::as_str);
+            if receipt.operation_type != operation_type || recorded_resource != requested_resource {
+                return Err(ControlPlaneServiceError::Conflict(format!(
+                    "operation {} already exists for {} on resource {}, not this {} on resource {}",
+                    receipt.operation_id,
+                    receipt.operation_type,
+                    recorded_resource.unwrap_or("<none>"),
+                    operation_type,
+                    requested_resource.unwrap_or("<none>"),
+                )));
+            }
+        }
+
         self.event_repo
             .append(&EventAppendInput {
                 occurred_unix_ms: now,
@@ -1067,6 +1135,127 @@ impl LifecycleServiceImplementation {
         Ok((receipt.operation_id, desired_generation, receipt.created))
     }
 
+    /// Refuse a replay of a caller-supplied operation id when its journaled
+    /// request does not match this snapshot-family accept.
+    ///
+    /// `meta.operation_id` becomes a type-agnostic `request:<id>` idempotency
+    /// key, so without this guard a replay could name an operation journaled
+    /// by another RPC, volume, or snapshot payload. The same-owner marker
+    /// rewrite would then persist a name the terminal clear (derived from the
+    /// original `correlation_id`) can never match, stranding the marker.
+    ///
+    /// A NULL `correlation_id` is the documented pre-E04 legacy row and stays
+    /// backfillable, but the caller key does not bind the name: `request:<id>`
+    /// carries no `snapshot_name=` discriminator. The volume marker does prove
+    /// the name when it is owned by this operation, so a NULL-correlation
+    /// replay is backfilled only when the marker records the same name for
+    /// this operation id or records no name at all. Otherwise the replay is
+    /// refused, because backfilling it would rewrite the same-owner marker to
+    /// a name the terminal clear can never match. Status is deliberately not
+    /// checked so retryable `Failed` accepts still re-accept.
+    async fn ensure_snapshot_replay_matches(
+        &self,
+        operation_id: &OperationId,
+        created: bool,
+        expected_operation_type: &str,
+        volume_id: &ResourceId,
+        snapshot_name: &str,
+    ) -> Result<(), ControlPlaneServiceError> {
+        if created {
+            return Ok(());
+        }
+        let (operation_type, resource_id, correlation_id): (
+            String,
+            Option<String>,
+            Option<String>,
+        ) = sqlx::query_as(
+            "SELECT operation_type, resource_id, correlation_id \
+             FROM operations WHERE operation_id = ?",
+        )
+        .bind(operation_id.as_str())
+        .fetch_one(self.operation_repo.pool())
+        .await
+        .map_err(|e| {
+            ControlPlaneServiceError::Internal(format!(
+                "failed to read replayed {expected_operation_type} operation {operation_id}: {e}"
+            ))
+        })?;
+        if operation_type != expected_operation_type
+            || resource_id.as_deref() != Some(volume_id.as_str())
+        {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "operation {} already exists for {}{}, not this {} on volume {}",
+                operation_id,
+                operation_type,
+                resource_id
+                    .as_deref()
+                    .map(|id| format!(" {id}"))
+                    .unwrap_or_default(),
+                expected_operation_type,
+                volume_id
+            )));
+        }
+        if let Some(correlation_id) = correlation_id.as_deref() {
+            let recorded = snapshot_name_from_correlation(Some(correlation_id));
+            if recorded != Some(snapshot_name) {
+                return Err(Self::snapshot_replay_name_conflict(
+                    operation_id,
+                    expected_operation_type,
+                    volume_id,
+                    recorded.unwrap_or(correlation_id),
+                    snapshot_name,
+                ));
+            }
+            return Ok(());
+        }
+        // The operation row cannot prove the name, but a marker owned by this
+        // operation can. Fail closed when it does; a marker with a NULL name, a
+        // different owner, or no marker row keeps the legacy backfill path (the
+        // per-volume serialisation and marker-ownership rules still apply).
+        let marker: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT snapshot_name, snapshot_operation_id \
+             FROM volume_desired_state WHERE volume_id = ?",
+        )
+        .bind(volume_id.as_str())
+        .fetch_optional(self.operation_repo.pool())
+        .await
+        .map_err(|e| {
+            ControlPlaneServiceError::Internal(format!(
+                "failed to read the volume marker for replayed {expected_operation_type} \
+                 operation {operation_id}: {e}"
+            ))
+        })?;
+        if let Some((Some(recorded_name), Some(owner))) = marker {
+            if owner == operation_id.as_str() {
+                let recorded = snapshot_name_from_correlation(Some(&recorded_name))
+                    .unwrap_or(recorded_name.as_str());
+                if recorded != snapshot_name {
+                    return Err(Self::snapshot_replay_name_conflict(
+                        operation_id,
+                        expected_operation_type,
+                        volume_id,
+                        recorded,
+                        snapshot_name,
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn snapshot_replay_name_conflict(
+        operation_id: &OperationId,
+        operation_type: &str,
+        volume_id: &ResourceId,
+        recorded: &str,
+        requested: &str,
+    ) -> ControlPlaneServiceError {
+        ControlPlaneServiceError::Conflict(format!(
+            "operation {} already exists for {} on volume {} with snapshot_name '{}', not '{}'",
+            operation_id, operation_type, volume_id, recorded, requested
+        ))
+    }
+
     /// Backfill a pre-fix dispatch payload onto a replayed operation (#933).
     ///
     /// Before the E04 payload fix the snapshot/clone accepts wrote the name or
@@ -1081,7 +1270,10 @@ impl LifecycleServiceImplementation {
     /// the latter case a same-key replay can carry a *different* request, so
     /// overwriting would silently redirect the operation. That is the same
     /// hazard `MigrateVm`'s replay guard rejects, and this helper is not used
-    /// there.
+    /// there. [`Self::ensure_snapshot_replay_matches`] runs first and refuses
+    /// a NULL-correlation snapshot replay that a same-owner marker proves
+    /// carries a different name, so the backfill can only write the value the
+    /// marker already records (or the one for a name-less legacy marker).
     ///
     /// Called before the accept, so a dispatcher that already claimed the row
     /// may still read the NULL value and fail as it did before. That is the
@@ -1216,35 +1408,19 @@ impl LifecycleServiceImplementation {
         )
     }
 
-    async fn fail_operation(
-        &self,
-        operation_id: &OperationId,
-        original_error: &ControlPlaneServiceError,
-    ) -> Result<(), ControlPlaneServiceError> {
-        self.fail_operation_inner(operation_id, original_error, false)
-            .await
-    }
-
-    /// Cleanup-class failure transition. A cleanup operation may already be
-    /// terminal because node removal failed it (`NODE_REMOVED`) or because an
-    /// earlier persistence attempt failed (`INTENT_PERSISTENCE_FAILED`). Never
-    /// overwrite either outcome: the first is the truthful removal result and
-    /// the second must remain retryable so a later successful persistence can
-    /// still complete the cleanup.
+    /// Failure transition for a non-authoritative writer.
+    ///
+    /// A persist-intent or accept-transition failure never owns the terminal
+    /// outcome: node removal may already have committed `Failed/NODE_REMOVED`,
+    /// or an earlier persistence attempt may have recorded
+    /// `INTENT_PERSISTENCE_FAILED` (which must stay retryable so a later
+    /// successful persistence can still complete the cleanup). Never overwrite
+    /// either. Only an active row is terminalised; the guarded write and its
+    /// snapshot-marker clear commit in one transaction (#988/#994).
     async fn fail_operation_if_active(
         &self,
         operation_id: &OperationId,
         original_error: &ControlPlaneServiceError,
-    ) -> Result<(), ControlPlaneServiceError> {
-        self.fail_operation_inner(operation_id, original_error, true)
-            .await
-    }
-
-    async fn fail_operation_inner(
-        &self,
-        operation_id: &OperationId,
-        original_error: &ControlPlaneServiceError,
-        only_if_active: bool,
     ) -> Result<(), ControlPlaneServiceError> {
         let input = OperationStatusUpdateInput {
             operation_id: operation_id.clone(),
@@ -1255,19 +1431,17 @@ impl LifecycleServiceImplementation {
             updated_by: None,
             updated_unix_ms: Self::now_ms(),
         };
-        let guard = if only_if_active {
-            TerminalStatusGuard::ActiveOnly
-        } else {
-            TerminalStatusGuard::Unconditional
-        };
         // #988 round 2: the terminal status write and the snapshot-marker
         // clear commit in one transaction. The operation row (created before
-        // the intent write) supplies the type, volume and generation the CAS
-        // needs, so a `Pending`/`Accepted` row can never be left behind
-        // holding a live marker that migration preflight refuses on.
+        // the intent write) supplies the type, volume, owning operation id and
+        // name the CAS needs, so a `Pending`/`Accepted` row can never be left
+        // behind holding a live marker that migration preflight refuses on.
         let completion = self
             .operation_repo
-            .complete_terminal_and_clear_snapshot_intent_for_operation(&input, guard)
+            .complete_terminal_and_clear_snapshot_intent_for_operation(
+                &input,
+                TerminalStatusGuard::ActiveOnly,
+            )
             .await?;
         if !completion.status_applied {
             // The recorded terminal outcome (node removal or an earlier
@@ -1275,10 +1449,10 @@ impl LifecycleServiceImplementation {
             // failure event.
             return Ok(());
         }
-        if completion.snapshot_intent == SnapshotIntentClear::MissingGeneration {
+        if completion.snapshot_intent == SnapshotIntentClear::MissingSnapshotName {
             tracing::warn!(
                 operation_id = %operation_id.as_str(),
-                "terminal volume snapshot operation has no generation; leaving snapshot_op in place (fail-closed)"
+                "terminal volume snapshot operation has no snapshot name; leaving snapshot_op in place (fail-closed)"
             );
         }
 
@@ -1322,7 +1496,10 @@ impl LifecycleServiceImplementation {
     /// committed — and *before* the separate `Accepted` status update, so
     /// a later status failure cannot make the adapter re-insert evidence
     /// the outbox already holds.
-    async fn persist_intent_and_accept_adopted<F, Fut, E>(
+    ///
+    /// `pub(crate)` so the admission tests can drive the failure arms with a
+    /// persist closure that simulates a concurrent writer.
+    pub(crate) async fn persist_intent_and_accept_adopted<F, Fut, E>(
         &self,
         operation_id: &OperationId,
         audit: Option<&AdoptedAudit<'_>>,
@@ -1344,7 +1521,10 @@ impl LifecycleServiceImplementation {
     /// case, so a replay that materialized state after an earlier crash stays
     /// coupled while a pure no-op replay falls through to the adapter's
     /// direct audit row.
-    async fn persist_intent_and_accept_adopted_when_written<F, Fut, E>(
+    ///
+    /// `pub(crate)` for the same admission-test reason as
+    /// [`Self::persist_intent_and_accept_adopted`].
+    pub(crate) async fn persist_intent_and_accept_adopted_when_written<F, Fut>(
         &self,
         operation_id: &OperationId,
         audit: Option<&AdoptedAudit<'_>>,
@@ -1352,8 +1532,7 @@ impl LifecycleServiceImplementation {
     ) -> Result<(), ControlPlaneServiceError>
     where
         F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = Result<bool, E>>,
-        E: Into<ControlPlaneServiceError>,
+        Fut: std::future::Future<Output = Result<bool, SnapshotIntentPersistError>>,
     {
         if self
             .operation_failed_with_code(operation_id, "NODE_REMOVED")
@@ -1403,9 +1582,23 @@ impl LifecycleServiceImplementation {
                 }
                 Ok(())
             }
-            Err(e) => {
-                let err = e.into();
-                self.fail_operation(operation_id, &err).await?;
+            Err(SnapshotIntentPersistError::NameMismatch(message)) => {
+                // #993: the atomic store binding refused a replay whose marker
+                // name diverges from the operation's recorded correlation name.
+                // The shared operation is already accepted and this request is
+                // merely a mismatched replay, so it must not be terminalised,
+                // must not have its marker cleared, and must not commit (or
+                // enqueue) the adopted audit ticket. Return the same outward
+                // Conflict the API surfaced before the refusal was split out of
+                // `StoreError::Conflict`.
+                Err(ControlPlaneServiceError::Conflict(message))
+            }
+            Err(SnapshotIntentPersistError::Other(err)) => {
+                // A persist failure is never the authoritative terminal
+                // outcome: node removal may have committed `Failed/NODE_REMOVED`
+                // while this write was in flight (#994). Only the active row is
+                // terminalised; the marker clear is part of that guarded write.
+                self.fail_operation_if_active(operation_id, &err).await?;
                 Err(err)
             }
         }
@@ -1500,13 +1693,14 @@ impl LifecycleServiceImplementation {
             }
             Err(e) => {
                 let err = e.into();
-                if persist_when_removed {
-                    // Keep a cleanup operation retryable when persistence
-                    // fails; never overwrite a removal's NODE_REMOVED result.
-                    self.fail_operation_if_active(operation_id, &err).await?;
-                } else {
-                    self.fail_operation(operation_id, &err).await?;
-                }
+                // #994: a persist failure is never the authoritative terminal
+                // outcome, for a cleanup operation or any other class. Node
+                // removal can commit `Failed/NODE_REMOVED` while this write is
+                // in flight; an unconditional failure would mask that cause and
+                // its `completed_at`. Active-only still terminalises a live row
+                // (and clears its marker) and keeps a cleanup operation
+                // retryable.
+                self.fail_operation_if_active(operation_id, &err).await?;
                 Err(err)
             }
         }
@@ -2320,10 +2514,18 @@ impl LifecycleService for LifecycleServiceImplementation {
                 Some(request.snapshot_name.clone()),
             )
             .await?;
+        self.ensure_snapshot_replay_matches(
+            &operation_id,
+            operation_created,
+            "SnapshotVolume",
+            &volume_id,
+            &request.snapshot_name,
+        )
+        .await?;
         self.backfill_dispatch_payload(&operation_id, operation_created, &request.snapshot_name)
             .await?;
 
-        self.persist_intent_and_accept_adopted(&operation_id, audit, || async {
+        self.persist_intent_and_accept_adopted_when_written(&operation_id, audit, || async {
             self.desired_state_repo
                 .set_volume_snapshot(
                     &chv_controlplane_store::VolumeSnapshotPatchInput {
@@ -2334,11 +2536,13 @@ impl LifecycleService for LifecycleServiceImplementation {
                         updated_by: None,
                         snapshot_op: Some("create".to_string()),
                         snapshot_name: Some(request.snapshot_name),
+                        snapshot_operation_id: Some(operation_id.to_string()),
                         requested_unix_ms: Self::now_ms(),
                     },
                     audit.map(AdoptedAudit::insert),
                 )
                 .await
+                .map_err(SnapshotIntentPersistError::from)
         })
         .await?;
 
@@ -2373,10 +2577,18 @@ impl LifecycleService for LifecycleServiceImplementation {
                 Some(request.snapshot_name.clone()),
             )
             .await?;
+        self.ensure_snapshot_replay_matches(
+            &operation_id,
+            operation_created,
+            "RestoreVolume",
+            &volume_id,
+            &request.snapshot_name,
+        )
+        .await?;
         self.backfill_dispatch_payload(&operation_id, operation_created, &request.snapshot_name)
             .await?;
 
-        self.persist_intent_and_accept_adopted(&operation_id, audit, || async {
+        self.persist_intent_and_accept_adopted_when_written(&operation_id, audit, || async {
             self.desired_state_repo
                 .set_volume_snapshot(
                     &chv_controlplane_store::VolumeSnapshotPatchInput {
@@ -2387,11 +2599,13 @@ impl LifecycleService for LifecycleServiceImplementation {
                         updated_by: None,
                         snapshot_op: Some("restore".to_string()),
                         snapshot_name: Some(request.snapshot_name),
+                        snapshot_operation_id: Some(operation_id.to_string()),
                         requested_unix_ms: Self::now_ms(),
                     },
                     audit.map(AdoptedAudit::insert),
                 )
                 .await
+                .map_err(SnapshotIntentPersistError::from)
         })
         .await?;
 
@@ -2426,10 +2640,18 @@ impl LifecycleService for LifecycleServiceImplementation {
                 Some(request.snapshot_name.clone()),
             )
             .await?;
+        self.ensure_snapshot_replay_matches(
+            &operation_id,
+            operation_created,
+            "DeleteVolumeSnapshot",
+            &volume_id,
+            &request.snapshot_name,
+        )
+        .await?;
         self.backfill_dispatch_payload(&operation_id, operation_created, &request.snapshot_name)
             .await?;
 
-        self.persist_intent_and_accept_adopted(&operation_id, audit, || async {
+        self.persist_intent_and_accept_adopted_when_written(&operation_id, audit, || async {
             self.desired_state_repo
                 .set_volume_snapshot(
                     &chv_controlplane_store::VolumeSnapshotPatchInput {
@@ -2440,11 +2662,13 @@ impl LifecycleService for LifecycleServiceImplementation {
                         updated_by: None,
                         snapshot_op: Some("delete".to_string()),
                         snapshot_name: Some(request.snapshot_name),
+                        snapshot_operation_id: Some(operation_id.to_string()),
                         requested_unix_ms: Self::now_ms(),
                     },
                     audit.map(AdoptedAudit::insert),
                 )
                 .await
+                .map_err(SnapshotIntentPersistError::from)
         })
         .await?;
 
@@ -2617,6 +2841,7 @@ impl LifecycleService for LifecycleServiceImplementation {
                     )
                     .await
                     .map(|materialization| materialization.created)
+                    .map_err(SnapshotIntentPersistError::from)
             })
             .await?;
         }

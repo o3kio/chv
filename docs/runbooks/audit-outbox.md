@@ -93,7 +93,34 @@ direct failed row; no pending row appears.
 **Volume snapshot specifics.** `SnapshotVolume`, `RestoreVolume`, and
 `DeleteVolumeSnapshot` commit the row with the **intent write**
 (`set_volume_snapshot`: `snapshot_op = create`/`restore`/`delete` plus
-`snapshot_name`). A pending row here means the snapshot intent
+`snapshot_name` and the owning `snapshot_operation_id`). Snapshot-family
+accepts are serialised per volume: a second accept while another
+operation's marker is live is refused (409/ALREADY_EXISTS) and writes
+nothing, and a replay of a non-retryable terminal operation
+(`Succeeded`/`Rejected`/`Cancelled`/`Stale`/`Conflict`, or
+`Failed/NODE_REMOVED`) writes no marker state; a retryable `Failed` (e.g.
+`INTENT_PERSISTENCE_FAILED`) is re-accepted only when the operation type,
+volume, and canonical `snapshot_name` match, and must persist its intent,
+re-conflicting while another live owner holds the marker. Replaying a
+caller-supplied `meta.operation_id` (set by direct gRPC callers; the BFF and
+`chvctl` do not set it) with a different RPC, volume id, or canonical
+`snapshot_name` is refused before any marker, outbox, operation-status, or
+correlation write (the journaled `OperationStarted` event and the adapter's
+direct failed 409 audit row still happen), naming the journaled operation
+type, volume, and recorded vs requested name; a legacy NULL `correlation_id`
+row is backfilled only when the requested name matches the volume marker's
+recorded name for that operation (or no name is recorded). A NULL-correlation
+replay with no marker name or another owner's marker still falls through to
+that backfill; only a marker-proven different name is refused. The marker
+write itself binds `snapshot_name` to the operation's recorded
+`correlation_id` in the same transaction, so a concurrent NULL-correlation
+replay loser cannot diverge the marker from the operation. That store-binding
+refusal returns the same 409 and likewise leaves the operation row and marker
+untouched: no terminal status and no failed audit row. Both the fast guard's
+early refusal and this store-binding refusal are non-terminalising; only the
+per-volume live-owner refusal terminalises the refused operation as
+`Failed/INTENT_PERSISTENCE_FAILED`. A pending row here
+means the snapshot intent
 **committed** and its evidence is queued. Their `operations` row and
 `OperationStarted` event commit **earlier** and are not coupled: a crash
 between them and the intent leaves no state change and **no row**
@@ -428,8 +455,15 @@ window), and `chv_grpc_audit_write_failures_total` / the
 `AUDIT LOG WRITE FAILED` error log for a failed direct insert. If the
 intent *is* present but the row missing, check `audit_outbox` for a
 pending row before concluding evidence was lost. A direct failed 409
-row means a `Deleting` tombstone refused the patch (the volume row is
-unchanged).
+row has three causes: a `Deleting` tombstone refused the patch (the volume
+row is unchanged); another snapshot-family operation still owns the
+volume's in-flight marker (the accept is refused with ALREADY_EXISTS and
+writes nothing); or a caller-supplied `meta.operation_id` replay whose
+snapshot-family RPC, volume id, or canonical `snapshot_name` does not match
+the journaled operation (also ALREADY_EXISTS, nothing written, original
+operation unchanged). A legacy NULL `correlation_id` row is backfilled and
+re-accepted only when the requested name matches the volume marker's
+recorded name for that operation (or no name is recorded).
 
 A dispatched row is indistinguishable from a direct one in `audit_log`;
 for `outbox_retention_days` (default 7) you can join
@@ -536,9 +570,10 @@ are never pruned, regardless of age.
   converted for #706 (all but `vms/import`, which keeps its pre-existing
   transaction) and these intent methods, not a repo-wide rule.
 - **Lock scope (PR 4):** `set_volume_snapshot` takes an optional outbox
-  row. With one it wraps the single intent UPSERT plus the outbox INSERT
-  in `begin_with("BEGIN IMMEDIATE;")`; without one it keeps the original
-  autocommit statement. Its `'Deleting'`-tombstone check runs on the
+  row. It always wraps the single intent UPSERT in
+  `begin_with("BEGIN IMMEDIATE;")`, and enqueues the outbox INSERT inside
+  that transaction when a row is present; the no-audit path uses the same
+  transaction with no enqueue. Its `'Deleting'`-tombstone check runs on the
   **same connection inside that transaction** (a connection-taking
   helper shared with the pool-level form, so the conflict semantics are
   identical). The pool-level helper would acquire a *second* connection

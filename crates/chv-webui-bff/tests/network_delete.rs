@@ -959,7 +959,7 @@ async fn late_fragment_upsert_cannot_resurrect_a_deleted_network() {
     assert!(
         matches!(
             err,
-            chv_controlplane_store::StoreError::Conflict { reason, .. }
+            chv_controlplane_store::StoreError::Conflict { ref reason, .. }
                 if reason.contains("network is deleting")
         ),
         "the refusal must be the loud tombstone Conflict, got: {err:?}"

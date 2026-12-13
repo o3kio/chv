@@ -1172,15 +1172,49 @@ forever. The execution poll now reads the node's journal through the read-only
   effects. The terminal status and the `snapshot_op` clear commit in one
   transaction, so a crash between them cannot strand the marker.
 
-  The clear is fenced by operation type + snapshot name + acceptance
-  generation, and a losing terminal writer (one whose guarded status write
+  The clear is fenced by operation type + the owning operation id +
+  snapshot name, and a losing terminal writer (one whose guarded status write
   changed no row) does not touch the marker at all. The name is the one the
   accept wrote into `operations.correlation_id` and the dispatch sent; a row
   without a usable name fails closed and leaves the marker for operator
-  repair. Without the name fence, two direct same-generation `SnapshotVolume`
-  accepts for one volume with different names could erase each other's
-  in-flight marker, letting migration preflight admit a migration while a
-  snapshot was still running.
+  repair. Snapshot-family accepts are serialised per volume: a second
+  `SnapshotVolume`/`RestoreVolume`/`DeleteVolumeSnapshot` accept while another
+  operation's marker is live is refused with 409/ALREADY_EXISTS instead of
+  replacing the owner, so a live snapshot's marker can never be removed by a
+  sibling's terminal transition. A replay of a non-retryable terminal
+  operation (`Succeeded`/`Rejected`/`Cancelled`/`Stale`/`Conflict`, or
+  `Failed/NODE_REMOVED`) writes no marker state, while a retryable `Failed`
+  (e.g. `INTENT_PERSISTENCE_FAILED`) is re-accepted, persists its intent, and
+  re-conflicts if another live owner holds the marker. A caller-supplied
+  `meta.operation_id` (set by direct gRPC callers; the BFF and `chvctl` do not
+  set it) replayed with a different snapshot-family RPC, volume id, or
+  canonical `snapshot_name` is refused with 409/`ALREADY_EXISTS` instead of
+  being redirected onto the original operation. The refusal names the
+  journaled operation type (e.g. `SnapshotVolume`), the volume id, and the
+  recorded vs requested `snapshot_name`, writes no marker and no audit-outbox
+  row (the adapter's direct failed 409 audit row is still written), and
+  leaves the original operation row unchanged. Independently of that
+  snapshot-family name check, the accept path enforces the type/resource floor
+  for every RPC: a caller-supplied `meta.operation_id` is scoped to one
+  operation type and resource id, so replaying it for a different RPC or
+  resource is refused with 409/`ALREADY_EXISTS` before any backfill, intent,
+  marker, or accept write, naming the journaled vs requested RPC and resource.
+  A legacy NULL `correlation_id`
+  row is backfilled with the requested `snapshot_name` and re-accepted only
+  when the volume's live marker either records the same name for this
+  operation id or records no name at all; if the marker proves this operation
+  owns a different name, the replay is refused rather than rewriting it. A
+  NULL-correlation replay with no marker name (or another owner's marker)
+  still falls through to that backfill — only a marker-proven different name
+  is refused. Independently of the guard, the marker write binds its
+  `snapshot_name` to the owning operation's recorded `correlation_id` in the
+  same transaction, so the marker name can never diverge from the operation
+  (the loser of a concurrent NULL-correlation replay is refused there). That
+  store-binding refusal returns the same 409 and likewise leaves the operation
+  row and marker untouched: no terminal status and no failed audit row. Both
+  the fast guard's early refusal and this store-binding refusal are
+  non-terminalising; only the per-volume live-owner refusal terminalises the
+  refused operation as `Failed/INTENT_PERSISTENCE_FAILED`.
 - **Non-terminal** (`accepted`/`running`), **not found**, **identity
   mismatch**, **observation unsupported**, an **old agent** that predates the
   RPC (gRPC `UNIMPLEMENTED`), or any timeout/transport failure: the row keeps

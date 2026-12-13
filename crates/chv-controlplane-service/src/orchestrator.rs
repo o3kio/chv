@@ -4206,7 +4206,7 @@ impl Orchestrator {
     /// Shared verbatim by the inline dispatch path and the supervised
     /// legacy-copy lane (#959 PR 3). Terminal writes defer to
     /// [`Self::apply_terminal_ack_outcome`], so both lanes use the same
-    /// `ActiveOnly`/generation-fenced transition and an ack can never
+    /// `ActiveOnly` status transition and an ack can never
     /// double-apply a side effect against an observation.
     ///
     /// `lane` changes only ambiguous-copy classification: a supervised copy
@@ -4646,7 +4646,7 @@ impl Orchestrator {
     /// when THIS call applied the status write, so a racing writer (an ack and
     /// a status read) can never apply them twice.
     ///
-    /// The terminal status write and the generation-fenced `snapshot_op` clear
+    /// The terminal status write and the operation-owned `snapshot_op` clear
     /// commit in ONE transaction (#988 round 2), so a crash or SQL error can
     /// never leave a terminal operation with its in-flight marker set forever.
     async fn apply_terminal_ack_outcome(
@@ -4866,7 +4866,7 @@ impl Orchestrator {
                 }
             }
         } else {
-            // The terminal status and the generation-fenced `snapshot_op`
+            // The terminal status and the operation-owned `snapshot_op`
             // clear commit together (#988). A guarded `ActiveOnly` transition
             // never overwrites a row another writer already terminalised.
             applied = self
@@ -5508,7 +5508,7 @@ impl Orchestrator {
         // #988 round 2: the guarded `Stale` status write and the snapshot
         // marker this operation owns clear in one transaction. A concurrent
         // writer that already terminalised the row does not make the clear
-        // unsafe: it is generation-CAS'd and idempotent.
+        // unsafe: it is owned-operation-id CAS'd and idempotent.
         let applied = self
             .complete_terminal_and_clear_snapshot_intent(
                 row,
@@ -5550,12 +5550,14 @@ impl Orchestrator {
     /// Any other operation type is a no-op.
     ///
     /// The store CAS clears only where `snapshot_op` is still that exact
-    /// literal AND `desired_generation` equals the operation's
-    /// acceptance-time generation. Generation equality is what prevents an
-    /// older operation's late terminal write from erasing a newer intent
-    /// (including a newer intent of the same type). A missing/zero
-    /// generation is fail-closed: the status still terminalises, the marker
-    /// is left in place, and a warning names the operation.
+    /// literal, `snapshot_operation_id` still names this operation, and
+    /// `snapshot_name` still matches. The operation identity (#993/#996) is
+    /// what prevents an older operation's late terminal write from erasing a
+    /// newer intent (or a same-generation sibling accept's marker), and it is
+    /// stable across the sibling attach/resize generation bumps that made the
+    /// old `desired_generation` fence miss. A missing snapshot name is
+    /// fail-closed: the status still terminalises, the marker is left in
+    /// place, and a warning names the operation.
     ///
     /// Deliberate non-paths: `terminalise_if_superseded` only matches VM
     /// lifecycle operations (`superseded_by` filters `resource_kind='vm'`),
@@ -5579,9 +5581,11 @@ impl Orchestrator {
         } else {
             volume_topology_revert(row)
         };
-        // The marker is owned by operation type + snapshot name + acceptance
-        // generation. The name comes from the same `correlation_id` the
-        // dispatch sends; a row without one fails closed and keeps the marker.
+        // The marker is owned by operation type + the owning operation id +
+        // snapshot name (#993/#996): identity, not the mutable desired
+        // generation a sibling attach/resize can bump. The name comes from the
+        // same `correlation_id` the dispatch sends; a row without one fails
+        // closed and keeps the marker.
         let snapshot_name = snapshot_name_from_correlation(row.correlation_id.as_deref());
         let completion = self
             .operation_repo
@@ -5589,7 +5593,6 @@ impl Orchestrator {
                 status_update,
                 &row.operation_type,
                 &row.resource_id,
-                row.desired_generation,
                 snapshot_name,
                 guard,
                 revert.as_ref(),
@@ -5602,14 +5605,6 @@ impl Orchestrator {
                 ),
             })?;
         match completion.snapshot_intent {
-            SnapshotIntentClear::MissingGeneration => {
-                warn!(
-                    operation_id = %row.operation_id,
-                    operation_type = %row.operation_type,
-                    volume_id = %row.resource_id,
-                    "terminal volume snapshot operation has no generation; leaving snapshot_op in place (fail-closed)"
-                );
-            }
             SnapshotIntentClear::MissingSnapshotName => {
                 warn!(
                     operation_id = %row.operation_id,
@@ -15729,14 +15724,24 @@ mod tests {
 
     /// #938: seed the durable in-flight snapshot marker a `SnapshotVolume`
     /// dispatch is expected to keep (or clear) on a terminal ack.
-    async fn seed_snapshot_intent(pool: &StorePool, volume_id: &str, snapshot_name: &str) {
+    ///
+    /// `owner` is the accepting operation id the terminal clear CASes on
+    /// (#993/#996); a NULL owner (a pre-0095 row) is deliberately not clearable.
+    async fn seed_snapshot_intent(
+        pool: &StorePool,
+        volume_id: &str,
+        snapshot_name: &str,
+        owner: &str,
+    ) {
         sqlx::query(
             "INSERT INTO volume_desired_state \
-             (volume_id, desired_generation, desired_status, snapshot_op, snapshot_name) \
-             VALUES (?, 1, 'Available', 'create', ?)",
+             (volume_id, desired_generation, desired_status, snapshot_op, snapshot_name, \
+              snapshot_operation_id) \
+             VALUES (?, 1, 'Available', 'create', ?, ?)",
         )
         .bind(volume_id)
         .bind(snapshot_name)
+        .bind(owner)
         .execute(pool)
         .await
         .expect("seed snapshot intent");
@@ -15786,12 +15791,14 @@ mod tests {
         .expect("seed snapshot-family operation generation");
         sqlx::query(
             "INSERT INTO volume_desired_state \
-             (volume_id, desired_generation, desired_status, snapshot_op, snapshot_name) \
-             VALUES (?, ?, 'Available', ?, 'snap-family')",
+             (volume_id, desired_generation, desired_status, snapshot_op, snapshot_name, \
+              snapshot_operation_id) \
+             VALUES (?, ?, 'Available', ?, 'snap-family', ?)",
         )
         .bind(volume_id)
         .bind(generation)
         .bind(marker)
+        .bind(op_id)
         .execute(pool)
         .await
         .expect("seed snapshot-family marker");
@@ -16103,7 +16110,7 @@ mod tests {
     async fn unavailable_dispatch_keeps_observing_without_consuming_the_budget() {
         let pool = create_test_pool().await;
         seed_snapshot_op(&pool, "node-ff", "vol-ff", "op-ff-2").await;
-        seed_snapshot_intent(&pool, "vol-ff", "snap-ff").await;
+        seed_snapshot_intent(&pool, "vol-ff", "snap-ff", "op-ff-2").await;
         seed_snapshot_operation_name(&pool, "op-ff-2", "snap-ff").await;
 
         let dir = tempfile::tempdir().unwrap();
@@ -16157,8 +16164,9 @@ mod tests {
         seed_snapshot_op(&pool, "node-m11", "vol-m11", "op-m11-1").await;
         sqlx::query(
             "INSERT INTO volume_desired_state \
-             (volume_id, desired_generation, desired_status, snapshot_op, snapshot_name) \
-             VALUES ('vol-m11', 1, 'Available', 'create', 'snap-m11')",
+             (volume_id, desired_generation, desired_status, snapshot_op, snapshot_name, \
+              snapshot_operation_id) \
+             VALUES ('vol-m11', 1, 'Available', 'create', 'snap-m11', 'op-m11-1')",
         )
         .execute(&pool)
         .await
@@ -16658,8 +16666,9 @@ mod tests {
         );
     }
 
-    /// #988: generation equality is the fence. A late terminal write for
-    /// generation 1 must not erase the marker a newer generation 2 owns.
+    /// #993/#996: the owning operation id is the fence. A late terminal write
+    /// for operation A must not erase the marker a newer owner B installed
+    /// (even at the same literal and name).
     #[tokio::test]
     async fn stale_terminal_restore_does_not_clear_a_newer_snapshot_intent() {
         let pool = create_test_pool().await;
@@ -16673,11 +16682,13 @@ mod tests {
             1,
         )
         .await;
-        // A newer restore intent was accepted (and bumped the desired
-        // generation) while the generation-1 operation was in flight.
+        // A newer restore intent was accepted while the generation-1
+        // operation was in flight: it bumped the generation and claimed the
+        // marker with its own operation id.
         sqlx::query(
             "UPDATE volume_desired_state \
-             SET desired_generation = 2, snapshot_name = 'snap-newer' \
+             SET desired_generation = 2, snapshot_name = 'snap-newer', \
+                 snapshot_operation_id = 'op-988-restore-newer-b' \
              WHERE volume_id = 'vol-988-restore-newer'",
         )
         .execute(&pool)
@@ -16705,14 +16716,15 @@ mod tests {
         assert_eq!(
             snapshot_marker(&pool, "vol-988-restore-newer").await,
             (Some("restore".to_string()), Some("snap-newer".to_string())),
-            "the generation-1 terminal write must not clear generation 2's marker"
+            "the operation-owned clear must not erase the newer owner's marker"
         );
     }
 
-    /// #988: a terminal row without a usable generation is fail-closed — the
-    /// marker stays in place rather than risking a stale clear.
+    /// #993/#996: the clear is owned by the operation id, so a terminal row
+    /// without a `desired_generation` still clears its own marker (the old
+    /// generation fence is deliberately gone).
     #[tokio::test]
-    async fn terminal_restore_without_a_generation_leaves_its_snapshot_intent() {
+    async fn terminal_restore_without_a_generation_still_clears_its_snapshot_intent() {
         let pool = create_test_pool().await;
         seed_volume_snapshot_family_op(
             &pool,
@@ -16751,8 +16763,8 @@ mod tests {
         assert_eq!(status, "Succeeded");
         assert_eq!(
             snapshot_marker(&pool, "vol-988-restore-nogen").await,
-            (Some("restore".to_string()), Some("snap-family".to_string())),
-            "without a generation the clear is fail-closed"
+            (None, None),
+            "the owning operation clears its marker without a generation"
         );
     }
 
@@ -17052,7 +17064,7 @@ mod tests {
     async fn old_created_at_does_not_expire_a_fresh_first_poll() {
         let pool = create_test_pool().await;
         seed_snapshot_op(&pool, "node-938-q", "vol-938-q", "op-938-q").await;
-        seed_snapshot_intent(&pool, "vol-938-q", "snap-938-q").await;
+        seed_snapshot_intent(&pool, "vol-938-q", "snap-938-q", "op-938-q").await;
         seed_snapshot_operation_name(&pool, "op-938-q", "snap-938-q").await;
         sqlx::query(
             "UPDATE operations \
@@ -17118,7 +17130,7 @@ mod tests {
     async fn old_started_at_polls_degraded_and_stays_non_terminal() {
         let pool = create_test_pool().await;
         seed_snapshot_op(&pool, "node-938-d", "vol-938-d", "op-938-d").await;
-        seed_snapshot_intent(&pool, "vol-938-d", "snap-938-d").await;
+        seed_snapshot_intent(&pool, "vol-938-d", "snap-938-d", "op-938-d").await;
         seed_snapshot_operation_name(&pool, "op-938-d", "snap-938-d").await;
         sqlx::query(
             "UPDATE operations \
@@ -17200,7 +17212,7 @@ mod tests {
     async fn dispatch_transport_error_after_started_at_is_not_terminal() {
         let pool = create_test_pool().await;
         seed_snapshot_op(&pool, "node-938-t", "vol-938-t", "op-938-t").await;
-        seed_snapshot_intent(&pool, "vol-938-t", "snap-938-t").await;
+        seed_snapshot_intent(&pool, "vol-938-t", "snap-938-t", "op-938-t").await;
         seed_snapshot_operation_name(&pool, "op-938-t", "snap-938-t").await;
         sqlx::query(
             "UPDATE operations \
@@ -17301,7 +17313,7 @@ mod tests {
     async fn empty_ack_on_snapshot_volume_is_never_succeeded() {
         let pool = create_test_pool().await;
         seed_snapshot_op(&pool, "node-938-e", "vol-938-e", "op-938-e").await;
-        seed_snapshot_intent(&pool, "vol-938-e", "snap-938-e").await;
+        seed_snapshot_intent(&pool, "vol-938-e", "snap-938-e", "op-938-e").await;
         seed_snapshot_operation_name(&pool, "op-938-e", "snap-938-e").await;
 
         let dir = tempfile::tempdir().unwrap();
@@ -17389,7 +17401,7 @@ mod tests {
                 _ => seed_snapshot_op(&pool, case.node, case.resource, case.op).await,
             }
             if case.snapshot_marker {
-                seed_snapshot_intent(&pool, case.resource, "snap-938-seq").await;
+                seed_snapshot_intent(&pool, case.resource, "snap-938-seq", case.op).await;
                 seed_snapshot_operation_name(&pool, case.op, "snap-938-seq").await;
             }
 
@@ -17579,7 +17591,7 @@ mod tests {
                     _ => seed_snapshot_op(&pool, case.node, case.resource, case.op).await,
                 }
                 if case.snapshot_marker {
-                    seed_snapshot_intent(&pool, case.resource, "snap-947-t").await;
+                    seed_snapshot_intent(&pool, case.resource, "snap-947-t", case.op).await;
                     seed_snapshot_operation_name(&pool, case.op, "snap-947-t").await;
                 }
 
@@ -17770,7 +17782,7 @@ mod tests {
             let volume = "vol-947-n";
             let op = "op-947-n";
             seed_snapshot_op(&pool, node, volume, op).await;
-            seed_snapshot_intent(&pool, volume, "snap-947-n").await;
+            seed_snapshot_intent(&pool, volume, "snap-947-n", op).await;
             seed_snapshot_operation_name(&pool, op, "snap-947-n").await;
 
             let dir = tempfile::tempdir().unwrap();
@@ -17944,20 +17956,21 @@ mod tests {
         );
     }
 
-    /// #947: the snapshot intent clear stays generation-scoped. A terminal
-    /// observation whose operation generation no longer matches the in-flight
-    /// marker must not clear it (the marker belongs to a newer intent).
+    /// #993/#996: the owner is the operation id, not the operation row's
+    /// `desired_generation`. A sibling accept may advance that generation
+    /// while this operation is live, so the terminal observation must still
+    /// clear the marker it owns.
     #[tokio::test]
-    async fn core_journal_terminal_observation_clears_the_intent_only_at_its_generation() {
+    async fn core_journal_terminal_observation_clears_its_intent_across_a_generation_bump() {
         let pool = create_test_pool().await;
         let node = "node-947-gen";
         let volume = "vol-947-gen";
         let op = "op-947-gen";
         seed_snapshot_op(&pool, node, volume, op).await;
-        seed_snapshot_intent(&pool, volume, "snap-947-gen").await;
+        seed_snapshot_intent(&pool, volume, "snap-947-gen", op).await;
         seed_snapshot_operation_name(&pool, op, "snap-947-gen").await;
         // The marker is generation 1; the operation now belongs to
-        // generation 2.
+        // generation 2 (a sibling verb bumped the desired generation).
         sqlx::query("UPDATE operations SET desired_generation = 2 WHERE operation_id = ?")
             .bind(op)
             .execute(&pool)
@@ -17990,7 +18003,7 @@ mod tests {
         let (status, _, _, _, _, completed_at) = op_row(&pool, op).await;
         assert_eq!(status, "Succeeded");
         assert!(completed_at.is_some());
-        assert_snapshot_intent(&pool, volume, Some("create")).await;
+        assert_snapshot_intent(&pool, volume, None).await;
     }
 
     /// #947: a terminal journal refusal reuses the ack path's clone
@@ -18084,8 +18097,8 @@ mod tests {
         assert_eq!(completed_at, None);
     }
 
-    /// #947 review blocking 1: the terminal status and the generation-fenced
-    /// `snapshot_op` clear are ONE transaction. If the marker-clear statement
+    /// #947 review blocking 1: the terminal status and the
+    /// owning-operation-id-fenced `snapshot_op` clear are ONE transaction. If the marker-clear statement
     /// fails after the status write, BOTH roll back, so a later poll still
     /// sees the operation non-terminal and the marker set — the crash window
     /// that used to leave a terminal operation permanently un-migratable is
@@ -18098,7 +18111,7 @@ mod tests {
         let volume = "vol-947-atomic";
         let op = "op-947-atomic";
         seed_snapshot_op(&pool, node, volume, op).await;
-        seed_snapshot_intent(&pool, volume, "snap-947-atomic").await;
+        seed_snapshot_intent(&pool, volume, "snap-947-atomic", op).await;
         seed_snapshot_operation_name(&pool, op, "snap-947-atomic").await;
         // Deterministically fail the marker clear AFTER the status write ran.
         sqlx::query(
@@ -18160,14 +18173,14 @@ mod tests {
         assert_snapshot_intent(&pool, volume, Some("create")).await;
     }
 
-    /// #947 review: the terminal marker clear is owned by operation type +
-    /// snapshot name + acceptance generation. Two same-generation
-    /// `SnapshotVolume` accepts for one volume may legitimately carry
-    /// different names, so A terminalising must not clear the marker B
-    /// installed: that would let migration preflight run while B's snapshot
-    /// is still in flight.
+    /// #947/#996 review: the terminal marker clear is owned by operation
+    /// type + the owning `snapshot_operation_id` + snapshot name. Accepts
+    /// are serialised per volume, but a replay or a legacy row can still
+    /// carry a different operation's name, so A terminalising must not
+    /// clear the marker B installed: that would let migration preflight run
+    /// while B's snapshot is still in flight.
     #[tokio::test]
-    async fn core_journal_terminal_observation_clears_only_its_own_snapshot_name() {
+    async fn core_journal_terminal_observation_clears_only_its_own_marker() {
         let pool = create_test_pool().await;
         let node = "node-947-name";
         let volume = "vol-947-name";
@@ -18186,7 +18199,7 @@ mod tests {
         }
         // B owns the in-flight marker; A carries a different name at the same
         // generation.
-        seed_snapshot_intent(&pool, volume, "snap-b").await;
+        seed_snapshot_intent(&pool, volume, "snap-b", "op-947-name-b").await;
         seed_snapshot_operation_name(&pool, "op-947-name-a", "snap-a").await;
         seed_snapshot_operation_name(&pool, "op-947-name-b", "snap-b").await;
 
@@ -18215,7 +18228,7 @@ mod tests {
         assert_eq!(
             snapshot_marker(&pool, volume).await,
             (Some("create".to_string()), Some("snap-b".to_string())),
-            "A must not clear B's same-generation marker"
+            "A must not clear B's marker"
         );
 
         assert!(
@@ -20234,7 +20247,7 @@ mod tests {
             "2026-01-01T00:00:00Z",
         )
         .await;
-        seed_snapshot_intent(&pool, "vol-panic", "snap-panic").await;
+        seed_snapshot_intent(&pool, "vol-panic", "snap-panic", "op-panic").await;
         sqlx::query("UPDATE operations SET status = 'Running' WHERE operation_id = 'op-panic'")
             .execute(&pool)
             .await
@@ -20297,7 +20310,13 @@ mod tests {
             "2026-01-01T00:00:01Z",
         )
         .await;
-        seed_snapshot_intent(&pool, "vol-panic-shutdown", "snap-panic-shutdown").await;
+        seed_snapshot_intent(
+            &pool,
+            "vol-panic-shutdown",
+            "snap-panic-shutdown",
+            "op-panic-shutdown",
+        )
+        .await;
         sqlx::query(
             "UPDATE operations SET status = 'Running' WHERE operation_id = 'op-panic-shutdown'",
         )

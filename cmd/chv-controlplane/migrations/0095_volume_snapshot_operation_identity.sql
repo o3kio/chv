@@ -1,0 +1,35 @@
+-- #993 / #996: give the in-flight volume snapshot marker its own owning
+-- operation identity.
+--
+-- `volume_desired_state.snapshot_op` + `snapshot_name` used to be cleared
+-- by a terminal snapshot-family operation fenced on `desired_generation`.
+-- That generation is not stable while the operation is live: a sibling
+-- attach/resize accept bumps it, so the terminal clear matched zero rows
+-- and the marker (and the migration preflight refusal it drives) outlived
+-- the operation. Two same-generation direct accepts with the same
+-- canonical name also shared one marker, so the first terminal writer
+-- could erase the second's in-flight intent.
+--
+-- `snapshot_operation_id` records the `operations.operation_id` that wrote
+-- the marker, and the terminal clear CASes on it instead of the mutable
+-- desired generation. Only the accepting operation can remove its own
+-- marker, and a later owner of the same literal/name is never erased by
+-- an earlier operation's late terminal write.
+--
+-- Snapshot-family accepts are serialised per volume: a second
+-- `SnapshotVolume`/`RestoreVolume`/`DeleteVolumeSnapshot` accept while
+-- another operation's marker is live is refused (409/ALREADY_EXISTS)
+-- instead of replacing the owner. Replaying a non-retryable terminal
+-- operation (Succeeded/Rejected/Cancelled/Stale/Conflict or
+-- Failed/NODE_REMOVED) writes no marker state at all, so it can never
+-- re-stamp a marker it cannot clear; a retryable Failed operation (e.g.
+-- INTENT_PERSISTENCE_FAILED) persists its intent and re-conflicts while
+-- another live owner holds the marker.
+--
+-- Additive and nullable: attach/resize and the agent-fragment reconcile do
+-- not touch it. Rows written before this migration keep NULL, which is
+-- deliberately NOT clearable (a clear with an unknown owner matches no
+-- row); that legacy marker is retained for explicit operator repair rather
+-- than risk erasing an unknown owner.
+
+ALTER TABLE volume_desired_state ADD COLUMN snapshot_operation_id text;

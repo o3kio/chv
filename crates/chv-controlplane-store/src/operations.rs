@@ -42,23 +42,26 @@ pub fn snapshot_name_from_correlation(correlation_id: Option<&str>) -> Option<&s
 
 /// Clear one operation's exact in-flight volume-snapshot marker.
 ///
-/// Three predicates make this safe to invoke from a late terminal path:
+/// Four predicates make this safe to invoke from a late terminal path:
 /// `snapshot_op` must still be the literal the operation owns (so a newer
-/// snapshot-family operation's marker is never erased), the marker's
-/// `snapshot_name` must equal the name this operation carried (so two
-/// same-generation `SnapshotVolume` accepts with different names cannot clear
-/// each other's marker), and `desired_generation` must still equal the
-/// operation's acceptance-time generation (so an older operation cannot clear
-/// a newer intent). A NULL/non-positive generation or a missing name is
-/// handled by the caller as fail-closed; the SQL itself would not match a
-/// `NULL` value.
+/// snapshot-family operation's marker is never erased), `snapshot_name`
+/// must equal the name this operation carried (so a legacy or replayed
+/// row with a different name cannot be cleared),
+/// `snapshot_operation_id` must still be the operation that wrote the
+/// marker (#993/#996: identity, not the mutable `desired_generation`, so a
+/// sibling attach/resize generation bump cannot strand it and an earlier
+/// operation cannot erase a newer same-literal/same-name owner's marker),
+/// and a `NULL`/unknown owner deliberately matches nothing (a pre-0095
+/// marker is retained for explicit operator repair rather than risking an
+/// unknown owner's marker). All three marker columns are cleared together.
 pub(crate) const CLEAR_VOLUME_SNAPSHOT_INTENT_SQL: &str = r#"
 UPDATE volume_desired_state
 SET snapshot_op = NULL,
-    snapshot_name = NULL
+    snapshot_name = NULL,
+    snapshot_operation_id = NULL
 WHERE volume_id = $1
   AND snapshot_op = $2
-  AND desired_generation = $3
+  AND snapshot_operation_id = $3
   AND snapshot_name = $4
 "#;
 
@@ -84,17 +87,14 @@ pub enum SnapshotIntentClear {
     /// The terminal status write matched no active row (another writer already
     /// terminalised it), so this call did not touch the marker at all.
     StatusNotApplied,
-    /// Fail-closed: the operation carries no usable generation, so no clear
-    /// was attempted and any marker is retained.
-    MissingGeneration,
     /// Fail-closed: the operation carries no snapshot name it can prove it
     /// owns, so no clear was attempted and any marker is retained.
     MissingSnapshotName,
     /// The ownership-CAS clear removed the marker.
     Cleared,
-    /// The CAS matched no row: a newer intent, another literal, or another
-    /// same-generation snapshot name owns the marker, so it was deliberately
-    /// left in place.
+    /// The CAS matched no row: another literal, another owner (including a
+    /// legacy `NULL` owner), or another same-owner name owns the marker, so it
+    /// was deliberately left in place.
     NotMatched,
 }
 
@@ -246,7 +246,9 @@ WHERE operation_id = $1
 const SELECT_OPERATION_SQL: &str = r#"
 SELECT
     operation_id,
-    status
+    status,
+    operation_type,
+    resource_id
 FROM operations
 WHERE idempotency_key = $1
 "#;
@@ -697,6 +699,8 @@ impl OperationRepository {
             OperationReceipt {
                 operation_id: input.operation_id.clone(),
                 status: input.status,
+                operation_type: input.operation_type.clone(),
+                resource_id: input.resource_id.clone(),
                 created: true,
             },
             generation,
@@ -742,10 +746,11 @@ impl OperationRepository {
         // target row apart from a racing different request's row).
         let created = insert.rows_affected() > 0;
 
-        let row = sqlx::query_as::<_, (String, String)>(SELECT_OPERATION_SQL)
-            .bind(&input.idempotency_key)
-            .fetch_optional(&self.pool)
-            .await?;
+        let row =
+            sqlx::query_as::<_, (String, String, String, Option<String>)>(SELECT_OPERATION_SQL)
+                .bind(&input.idempotency_key)
+                .fetch_optional(&self.pool)
+                .await?;
 
         let Some(row) = row else {
             // The INSERT was suppressed by the admission guard and no
@@ -775,6 +780,12 @@ impl OperationRepository {
                 .map_err(|e: _| StoreError::InvalidConfiguration {
                     reason: format!("invalid operation status in database: {e}"),
                 })?,
+            operation_type: row.2,
+            resource_id: row.3.map(ResourceId::new).transpose().map_err(|e| {
+                StoreError::InvalidConfiguration {
+                    reason: format!("invalid operation resource id in database: {e}"),
+                }
+            })?,
             created,
         })
     }
@@ -807,35 +818,37 @@ impl OperationRepository {
     /// `SnapshotVolume`, `RestoreVolume` and `DeleteVolumeSnapshot` each write
     /// their own `volume_desired_state.snapshot_op` literal (`create`,
     /// `restore`, `delete`). Terminal completion and failure must clear the
-    /// exact literal the operation owns, or migration preflight refuses the
-    /// volume forever. The generation equality is the fence that stops an
-    /// older operation from clearing a newer intent of the same type.
+    /// exact marker the operation owns, or migration preflight refuses the
+    /// volume forever.
+    ///
+    /// The fence is the marker's owning operation id (#993/#996), not
+    /// `desired_generation`: a sibling attach/resize accept may bump the
+    /// generation while the operation is still live, and two direct accepts
+    /// may share a generation and name. Only the operation that wrote the
+    /// marker can clear it; a legacy `NULL` owner matches nothing.
     ///
     /// Returns `true` when this call cleared the marker, `false` when the
-    /// operation type owns no marker, the generation is missing/non-positive
-    /// (fail-closed), or the CAS matched nothing.
+    /// operation type owns no marker, the name is missing (fail-closed), or
+    /// the CAS matched nothing.
     pub async fn clear_volume_snapshot_intent(
         &self,
         operation_type: &str,
         volume_id: &str,
-        desired_generation: Option<i64>,
+        operation_id: &str,
         snapshot_name: Option<&str>,
     ) -> Result<bool, StoreError> {
         let Some(marker) = snapshot_op_for_operation_type(operation_type) else {
             return Ok(false);
         };
-        let Some(generation) = desired_generation.filter(|generation| *generation > 0) else {
-            return Ok(false);
-        };
         let Some(snapshot_name) = snapshot_name else {
             // Fail closed: without the operation's snapshot name the clear
-            // cannot prove ownership (same-generation intents may differ).
+            // cannot prove ownership (legacy intents may differ).
             return Ok(false);
         };
         let result = sqlx::query(CLEAR_VOLUME_SNAPSHOT_INTENT_SQL)
             .bind(volume_id)
             .bind(marker)
-            .bind(generation)
+            .bind(operation_id)
             .bind(snapshot_name)
             .execute(&self.pool)
             .await?;
@@ -1007,26 +1020,24 @@ impl OperationRepository {
     /// - It runs only when the status write applied. A losing terminal writer
     ///   returns [`SnapshotIntentClear::StatusNotApplied`] and never touches
     ///   the marker: the winning writer owns that transition.
-    /// - A 0-row clear (a newer intent, another literal, or another
-    ///   same-generation snapshot name owns the marker) is not an error and
-    ///   must NOT roll back a legitimate terminal status: it simply means the
-    ///   marker belongs to someone else.
-    /// - A missing/non-positive generation or a missing snapshot name is
-    ///   fail-closed: the status still terminalises, the marker is retained,
-    ///   and the caller is told via [`SnapshotIntentClear::MissingGeneration`]
-    ///   / [`SnapshotIntentClear::MissingSnapshotName`] so it can warn.
+    /// - A 0-row clear (another literal, another owner, a legacy `NULL` owner,
+    ///   or another name) is not an error and must NOT roll back a legitimate
+    ///   terminal status: it simply means the marker belongs to someone else.
+    /// - A missing snapshot name is fail-closed: the status still
+    ///   terminalises, the marker is retained, and the caller is told via
+    ///   [`SnapshotIntentClear::MissingSnapshotName`] so it can warn.
     ///
     /// `snapshot_name` is the name the operation carried
     /// (`operations.correlation_id`, parsed with
-    /// [`snapshot_name_from_correlation`]); it is an additional ownership
-    /// predicate on top of the generation CAS, not a replacement for it.
+    /// [`snapshot_name_from_correlation`]). The marker is owned by the
+    /// operation id in `input` (#993/#996), not by the mutable desired
+    /// generation; the name is an additional ownership predicate.
     #[allow(clippy::too_many_arguments)] // mirrors the operation's ownership tuple
     pub async fn complete_terminal_and_clear_snapshot_intent(
         &self,
         input: &OperationStatusUpdateInput,
         operation_type: &str,
         volume_id: &str,
-        desired_generation: Option<i64>,
         snapshot_name: Option<&str>,
         guard: TerminalStatusGuard,
         revert: Option<&VolumeTopologyRevert<'_>>,
@@ -1037,7 +1048,6 @@ impl OperationRepository {
             input,
             operation_type,
             Some(volume_id),
-            desired_generation,
             snapshot_name,
             guard,
             revert,
@@ -1050,10 +1060,10 @@ impl OperationRepository {
     /// [`Self::complete_terminal_and_clear_snapshot_intent`] for an
     /// accept-failure path that only carries the operation id.
     ///
-    /// The operation row supplies the type, volume, acceptance-time
-    /// generation, and snapshot name the marker CAS needs. The read, the
-    /// status write and the clear share one transaction, so a `Pending` row
-    /// can never be left behind holding a live marker.
+    /// The operation row supplies the type, volume, and snapshot name the
+    /// marker CAS needs; the owning operation id is `input.operation_id`.
+    /// The read, the status write and the clear share one transaction, so a
+    /// `Pending` row can never be left behind holding a live marker.
     ///
     /// The name comes from the same `correlation_id` the dispatch sends
     /// ([`snapshot_name_from_correlation`]); a row without one fails closed
@@ -1069,25 +1079,18 @@ impl OperationRepository {
         input: &OperationStatusUpdateInput,
         guard: TerminalStatusGuard,
     ) -> Result<TerminalCompletion, StoreError> {
-        // operation_type, resource_id, desired_generation, resource_kind,
-        // correlation_id
-        type OwnerRow = (String, Option<String>, Option<i64>, String, Option<String>);
+        // operation_type, resource_id, resource_kind, correlation_id
+        type OwnerRow = (String, Option<String>, String, Option<String>);
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
         let row: Option<OwnerRow> = sqlx::query_as(
-            "SELECT operation_type, resource_id, desired_generation, LOWER(resource_kind), \
+            "SELECT operation_type, resource_id, LOWER(resource_kind), \
              correlation_id FROM operations WHERE operation_id = $1",
         )
         .bind(input.operation_id.as_str())
         .fetch_optional(&mut *tx)
         .await?;
         let completion = match row {
-            Some((
-                operation_type,
-                resource_id,
-                desired_generation,
-                resource_kind,
-                correlation_id,
-            )) => {
+            Some((operation_type, resource_id, resource_kind, correlation_id)) => {
                 let volume_id = resource_id.as_deref().filter(|_| resource_kind == "volume");
                 let snapshot_name = snapshot_name_from_correlation(correlation_id.as_deref());
                 complete_terminal_and_clear_snapshot_intent_in(
@@ -1095,7 +1098,6 @@ impl OperationRepository {
                     input,
                     &operation_type,
                     volume_id,
-                    desired_generation,
                     snapshot_name,
                     guard,
                     None,
@@ -1106,7 +1108,7 @@ impl OperationRepository {
                 // No operation row: keep the historical outcome (the status
                 // update matches nothing) without inventing a marker owner.
                 complete_terminal_and_clear_snapshot_intent_in(
-                    &mut tx, input, "", None, None, None, guard, None,
+                    &mut tx, input, "", None, None, guard, None,
                 )
                 .await?
             }
@@ -1598,7 +1600,6 @@ async fn complete_terminal_and_clear_snapshot_intent_in(
     input: &OperationStatusUpdateInput,
     operation_type: &str,
     volume_id: Option<&str>,
-    desired_generation: Option<i64>,
     snapshot_name: Option<&str>,
     guard: TerminalStatusGuard,
     revert: Option<&VolumeTopologyRevert<'_>>,
@@ -1647,9 +1648,9 @@ async fn complete_terminal_and_clear_snapshot_intent_in(
     }
 
     // Conditional clear: only a winning terminal writer may touch the marker,
-    // and only when it can prove ownership (literal + generation + name). A
-    // 0-row CAS means someone else owns the marker and must never roll back a
-    // legitimate terminal status write.
+    // and only when it can prove ownership (literal + owning operation id +
+    // name). A 0-row CAS means someone else owns the marker and must never
+    // roll back a legitimate terminal status write.
     let snapshot_intent = match (
         snapshot_op_for_operation_type(operation_type),
         volume_id,
@@ -1657,15 +1658,14 @@ async fn complete_terminal_and_clear_snapshot_intent_in(
     ) {
         (None, _, _) | (_, None, _) => SnapshotIntentClear::NotOwned,
         (Some(_), Some(_), false) => SnapshotIntentClear::StatusNotApplied,
-        (Some(marker), Some(volume_id), true) => match desired_generation.filter(|g| *g > 0) {
-            None => SnapshotIntentClear::MissingGeneration,
-            Some(generation) => match snapshot_name.filter(|name| !name.is_empty()) {
+        (Some(marker), Some(volume_id), true) => {
+            match snapshot_name.filter(|name| !name.is_empty()) {
                 None => SnapshotIntentClear::MissingSnapshotName,
                 Some(snapshot_name) => {
                     let cleared = sqlx::query(CLEAR_VOLUME_SNAPSHOT_INTENT_SQL)
                         .bind(volume_id)
                         .bind(marker)
-                        .bind(generation)
+                        .bind(input.operation_id.as_str())
                         .bind(snapshot_name)
                         .execute(&mut *conn)
                         .await?;
@@ -1675,8 +1675,8 @@ async fn complete_terminal_and_clear_snapshot_intent_in(
                         SnapshotIntentClear::NotMatched
                     }
                 }
-            },
-        },
+            }
+        }
     };
     Ok(TerminalCompletion {
         status_applied,
@@ -1788,6 +1788,13 @@ pub fn volume_topology_revert_target<'a>(
 pub struct OperationReceipt {
     pub operation_id: OperationId,
     pub status: OperationStatus,
+    /// The journaled operation's RPC type and resource. A replay must be the
+    /// same RPC on the same resource: the caller-supplied
+    /// `meta.operation_id` key (`request:<id>`) is type-agnostic, so the
+    /// accept path refuses a receipt whose type/resource differ from the
+    /// request before it persists anything.
+    pub operation_type: String,
+    pub resource_id: Option<ResourceId>,
     /// `true` when this call journaled a NEW operation; `false` when the
     /// idempotency key already existed and the receipt describes the
     /// earlier request's operation (an idempotent replay). Callers that
@@ -1808,10 +1815,10 @@ fn generation_to_i64(generation: Generation) -> Result<i64, StoreError> {
 async fn select_operation_by_key(
     conn: &mut SqliteConnection,
     idempotency_key: &str,
-) -> Result<Option<(String, String, Option<i64>)>, StoreError> {
+) -> Result<Option<(String, String, Option<i64>, String, Option<String>)>, StoreError> {
     Ok(sqlx::query_as(
-        "SELECT operation_id, status, desired_generation FROM operations \
-         WHERE idempotency_key = $1",
+        "SELECT operation_id, status, desired_generation, operation_type, resource_id \
+         FROM operations WHERE idempotency_key = $1",
     )
     .bind(idempotency_key)
     .fetch_optional(conn)
@@ -1820,9 +1827,9 @@ async fn select_operation_by_key(
 
 /// Description of an already-recorded auto-generation operation.
 fn auto_replay_receipt(
-    row: (String, String, Option<i64>),
+    row: (String, String, Option<i64>, String, Option<String>),
 ) -> Result<(OperationReceipt, Generation), StoreError> {
-    let (operation_id, status, desired_generation) = row;
+    let (operation_id, status, desired_generation, operation_type, resource_id) = row;
     let generation = desired_generation.ok_or_else(|| StoreError::InvalidConfiguration {
         reason: format!(
             "auto-generation replay for operation '{operation_id}' has no recorded generation"
@@ -1843,6 +1850,12 @@ fn auto_replay_receipt(
                 .map_err(|e: _| StoreError::InvalidConfiguration {
                     reason: format!("invalid operation status in database: {e}"),
                 })?,
+            operation_type,
+            resource_id: resource_id.map(ResourceId::new).transpose().map_err(|e| {
+                StoreError::InvalidConfiguration {
+                    reason: format!("invalid operation resource id in database: {e}"),
+                }
+            })?,
             created: false,
         },
         Generation::new(generation),

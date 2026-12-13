@@ -1998,9 +1998,16 @@ async fn seed_snapshot_volume(
 async fn snapshot_state(
     pool: &StorePool,
     volume_id: &str,
-) -> (Option<String>, Option<String>, Option<String>, i64) {
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    i64,
+) {
     sqlx::query_as(
-        "SELECT snapshot_op, snapshot_name, desired_status, desired_generation \
+        "SELECT snapshot_op, snapshot_name, snapshot_operation_id, desired_status, \
+                desired_generation \
          FROM volume_desired_state WHERE volume_id = $1",
     )
     .bind(volume_id)
@@ -2513,27 +2520,23 @@ async fn server_audit_volume_snapshot_family_adopts_outbox_per_rpc() {
     ] {
         let db = TestDb::new().await;
         seed_node(&db, "node-a", None).await;
-        // The seed names a *different* snapshot op/name so the applied
-        // read-back below proves the transition instead of echoing the
-        // seed (the PR 3c lesson).
-        seed_snapshot_volume(
-            &db.pool,
-            "vol-a",
-            "node-a",
-            1,
-            None,
-            Some("seed"),
-            Some("seed-name"),
-        )
-        .await;
-        let server = adopted_lifecycle_server(&db);
+        // No pre-existing marker: the apply below proves the intent write
+        // (and the per-volume single-owner rule is satisfied).
         let op = format!("op-{rpc:?}");
+        seed_snapshot_volume(&db.pool, "vol-a", "node-a", 1, None, None, None).await;
+        let server = adopted_lifecycle_server(&db);
 
         call_snapshot_rpc(&server, rpc, &op)
             .await
             .expect("the adopted snapshot-family RPC succeeds");
 
-        let (snapshot_op, snapshot_name, status, _generation) =
+        let owner: String =
+            sqlx::query_scalar("SELECT operation_id FROM operations WHERE idempotency_key = ?1")
+                .bind(format!("request:{op}"))
+                .fetch_one(&db.pool)
+                .await
+                .expect("read the accepted operation id");
+        let (snapshot_op, snapshot_name, snapshot_operation_id, status, _generation) =
             snapshot_state(&db.pool, "vol-a").await;
         assert_eq!(
             snapshot_op.as_deref(),
@@ -2544,6 +2547,11 @@ async fn server_audit_volume_snapshot_family_adopts_outbox_per_rpc() {
             snapshot_name.as_deref(),
             Some("snap-1"),
             "{rpc:?}: the intent must apply the request's snapshot name"
+        );
+        assert_eq!(
+            snapshot_operation_id.as_deref(),
+            Some(owner.as_str()),
+            "{rpc:?}: the intent must record the accepting operation as the marker owner"
         );
         assert_eq!(status, None, "{rpc:?}: the desired status is untouched");
 
@@ -2607,16 +2615,7 @@ async fn server_audit_volume_snapshot_tombstone_writes_one_direct_row_and_no_out
         // A `Deleting` tombstone blocks the patch at the SQL level; the
         // generation guard would allow the write, so this exercises the
         // tombstone arm (and its in-transaction check) specifically.
-        seed_snapshot_volume(
-            &db.pool,
-            "vol-a",
-            "node-a",
-            1,
-            Some("Deleting"),
-            Some("seed"),
-            Some("seed-name"),
-        )
-        .await;
+        seed_snapshot_volume(&db.pool, "vol-a", "node-a", 1, Some("Deleting"), None, None).await;
         let server = adopted_lifecycle_server(&db);
 
         let status = call_snapshot_rpc(&server, rpc, "op-tombstone")
@@ -2626,6 +2625,11 @@ async fn server_audit_volume_snapshot_tombstone_writes_one_direct_row_and_no_out
             status.code(),
             Code::AlreadyExists,
             "{rpc:?}: the tombstone refusal is the loud Conflict"
+        );
+        assert!(
+            status.message().contains("volume is deleting"),
+            "{rpc:?}: the refusal must be the tombstone arm, got: {}",
+            status.message()
         );
 
         assert!(
@@ -2643,12 +2647,7 @@ async fn server_audit_volume_snapshot_tombstone_writes_one_direct_row_and_no_out
         let state = snapshot_state(&db.pool, "vol-a").await;
         assert_eq!(
             state,
-            (
-                Some("seed".into()),
-                Some("seed-name".into()),
-                Some("Deleting".into()),
-                1
-            ),
+            (None, None, None, Some("Deleting".into()), 1),
             "{rpc:?}: the tombstone must survive the refused patch byte-for-byte"
         );
 
@@ -2722,7 +2721,7 @@ async fn server_audit_snapshot_restore_capability_denial_writes_one_direct_row_a
     assert_eq!(operations, 0, "the rejection must not journal an operation");
     assert_eq!(
         snapshot_state(&db.pool, "vol-a").await,
-        (Some("seed".into()), Some("seed-name".into()), None, 1),
+        (Some("seed".into()), Some("seed-name".into()), None, None, 1),
         "the rejected request must leave the volume row unchanged"
     );
 }
@@ -2776,11 +2775,11 @@ async fn accept_failure_terminalises_the_operation_and_clears_its_snapshot_marke
     );
     assert_eq!(code.as_deref(), Some("INTENT_PERSISTENCE_FAILED"));
 
-    let (snapshot_op, snapshot_name, _status, _generation) =
+    let (snapshot_op, snapshot_name, snapshot_operation_id, _status, _generation) =
         snapshot_state(&db.pool, "vol-a").await;
     assert_eq!(
-        (snapshot_op, snapshot_name),
-        (None, None),
+        (snapshot_op, snapshot_name, snapshot_operation_id),
+        (None, None, None),
         "the terminal failure must clear the marker the intent write committed"
     );
 }
@@ -2813,7 +2812,8 @@ async fn accept_failure_does_not_overwrite_a_concurrent_node_removal() {
                completed_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') \
            WHERE operation_id = NEW.operation_id; \
            UPDATE volume_desired_state \
-           SET snapshot_op = NULL, snapshot_name = NULL \
+           SET snapshot_op = NULL, snapshot_name = NULL, \
+               snapshot_operation_id = NULL \
            WHERE volume_id = 'vol-a'; \
            SELECT RAISE(FAIL, 'forced accept failure after removal'); \
          END",
@@ -2851,11 +2851,11 @@ async fn accept_failure_does_not_overwrite_a_concurrent_node_removal() {
         "the removal's terminal stamp must be kept"
     );
 
-    let (snapshot_op, snapshot_name, _status, _generation) =
+    let (snapshot_op, snapshot_name, snapshot_operation_id, _status, _generation) =
         snapshot_state(&db.pool, "vol-a").await;
     assert_eq!(
-        (snapshot_op, snapshot_name),
-        (None, None),
+        (snapshot_op, snapshot_name, snapshot_operation_id),
+        (None, None, None),
         "the cleanup still clears the marker its intent write committed"
     );
 }
@@ -2869,16 +2869,7 @@ async fn server_audit_volume_snapshot_crash_replay_writes_exactly_one_row() {
     ] {
         let db = TestDb::new().await;
         seed_node(&db, "node-a", None).await;
-        seed_snapshot_volume(
-            &db.pool,
-            "vol-a",
-            "node-a",
-            1,
-            None,
-            Some("seed"),
-            Some("seed-name"),
-        )
-        .await;
+        seed_snapshot_volume(&db.pool, "vol-a", "node-a", 1, None, None, None).await;
         let service = lifecycle_impl(&db);
 
         // Deterministic crash: commit the intent + outbox row, then never
@@ -2933,13 +2924,24 @@ async fn server_audit_volume_snapshot_crash_replay_writes_exactly_one_row() {
             coupling.was_committed(),
             "{rpc:?}: the service marks the enqueue committed"
         );
-        let (snapshot_op, snapshot_name, _status, _generation) =
+        let owner: String =
+            sqlx::query_scalar("SELECT operation_id FROM operations WHERE idempotency_key = ?1")
+                .bind("request:op-snapshot-crash")
+                .fetch_one(&db.pool)
+                .await
+                .expect("read the journaled operation id");
+        let (snapshot_op, snapshot_name, snapshot_operation_id, _status, _generation) =
             snapshot_state(&db.pool, "vol-a").await;
         assert_eq!(snapshot_op.as_deref(), Some(rpc.op()));
         assert_eq!(
             snapshot_name.as_deref(),
             Some("snap-1"),
             "{rpc:?}: the patch persists the request's snapshot_name"
+        );
+        assert_eq!(
+            snapshot_operation_id.as_deref(),
+            Some(owner.as_str()),
+            "{rpc:?}: the patch persists the accepting operation as the marker owner"
         );
 
         assert!(audit_rows(&db.pool).await.is_empty(), "no post-hoc row yet");
@@ -3019,16 +3021,7 @@ async fn server_audit_volume_snapshot_oversized_payload_rolls_back_the_intent() 
     // enqueue through the same `enqueue_on_tx::validate` bound, so one arm
     // covers the behaviour.
     seed_node(&db, "node-a", None).await;
-    seed_snapshot_volume(
-        &db.pool,
-        "vol-a",
-        "node-a",
-        1,
-        None,
-        Some("seed"),
-        Some("seed-name"),
-    )
-    .await;
+    seed_snapshot_volume(&db.pool, "vol-a", "node-a", 1, None, None, None).await;
     let service = lifecycle_impl(&db);
 
     let now = chv_common::now_unix_ms();
@@ -3066,7 +3059,7 @@ async fn server_audit_volume_snapshot_oversized_payload_rolls_back_the_intent() 
     let state = snapshot_state(&db.pool, "vol-a").await;
     assert_eq!(
         state,
-        (Some("seed".into()), Some("seed-name".into()), None, 1),
+        (None, None, None, None, 1),
         "the intent must roll back with the evidence"
     );
     assert!(

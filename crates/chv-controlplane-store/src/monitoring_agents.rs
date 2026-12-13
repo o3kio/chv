@@ -331,7 +331,7 @@ impl MonitoringAgentRepository {
             return Err(StoreError::Conflict {
                 entity: "monitoring_agent",
                 id: existing_id,
-                reason: "an active guest agent is already enrolled for this vm; revoke it before enrolling a replacement",
+                reason: "an active guest agent is already enrolled for this vm; revoke it before enrolling a replacement".into(),
             });
         }
 
@@ -375,7 +375,7 @@ impl MonitoringAgentRepository {
                     return Err(StoreError::Conflict {
                         entity: "monitoring_agent",
                         id: existing.unwrap_or_else(|| vm_id.to_string()),
-                        reason: "an active guest agent is already enrolled for this vm; revoke it before enrolling a replacement",
+                        reason: "an active guest agent is already enrolled for this vm; revoke it before enrolling a replacement".into(),
                     });
                 }
             }

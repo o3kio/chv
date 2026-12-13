@@ -311,8 +311,8 @@ not at all.
 | gRPC `ReconcileService` | `ApplyNodeDesiredState`, `ApplyVmDesiredState`, `ApplyVolumeDesiredState`, `ApplyNetworkDesiredState`, `AcknowledgeDesiredStateVersion` | `set_state_preserving_policy` (`nodes.rs`); `upsert_vm`, `upsert_volume`, `upsert_network_with_exposures` (`desired_state.rs`); `acknowledge_{node,vm,volume,network}_generation` (`observed_state.rs`) |
 | gRPC `LifecycleService` | `PauseNodeScheduling`, `ResumeNodeScheduling`, `DrainNode`, `EnterMaintenance`, `ExitMaintenance`, `RemoveNode` | `set_scheduling_paused`, `set_drain_intent`, `set_state_preserving_policy` in `crates/chv-controlplane-store/src/nodes.rs` |
 | HTTP/BFF | `POST /v1/nodes/mutate` (`node.mutate`) for the same five transitions | `ControlPlaneMutationService::mutate_node`/`remove_node`/`drain_node`/`enter_maintenance` call those lifecycle methods in-process with the request's ticket; the intent write and the enqueue share one transaction |
-| gRPC `LifecycleService` | `SnapshotVolume`, `RestoreVolume`, `DeleteVolumeSnapshot` | `set_volume_snapshot` in `crates/chv-controlplane-store/src/desired_state.rs` |
-| HTTP/BFF | `POST /v1/volumes/snapshot`, `/v1/volumes/restore-snapshot`, `/v1/volumes/delete-snapshot` | the same three lifecycle methods, called in-process with the request's ticket; the `volume_desired_state.snapshot_op` write and the enqueue share one transaction |
+| gRPC `LifecycleService` | `SnapshotVolume`, `RestoreVolume`, `DeleteVolumeSnapshot` | `set_volume_snapshot` in `crates/chv-controlplane-store/src/desired_state.rs`; writes `snapshot_op`, `snapshot_name`, and the owning `snapshot_operation_id` |
+| HTTP/BFF | `POST /v1/volumes/snapshot`, `/v1/volumes/restore-snapshot`, `/v1/volumes/delete-snapshot` | the same three lifecycle methods, called in-process with the request's ticket; the `volume_desired_state.snapshot_op` / `snapshot_name` / `snapshot_operation_id` write and the enqueue share one transaction |
 | gRPC `LifecycleService` | `AttachVolume`, `DetachVolume`, `ResizeVolume` | `set_volume_attachment` / `set_volume_resize` in `crates/chv-controlplane-store/src/desired_state.rs` |
 | HTTP/BFF | `POST /v1/volumes/mutate` (`attach`, `detach`, `resize`) | `ControlPlaneMutationService::mutate_volume` threads the ticket into those lifecycle methods; the attachment/resize intent write and the enqueue share one transaction |
 | gRPC `LifecycleService` | `CloneVolume` | `materialize_clone_target` in `crates/chv-controlplane-store/src/desired_state.rs`; a pure no-op replay writes no state and enqueues nothing; a replay that materializes a crashed attempt's target commits its row |
@@ -532,9 +532,9 @@ below).
 
 | RPC | Action | Coupled intent write |
 |---|---|---|
-| `SnapshotVolume` | `SnapshotVolume` | `set_volume_snapshot` (`snapshot_op = create` plus `snapshot_name`) and the outbox row are one transaction |
-| `RestoreVolume` | `RestoreVolume` | `set_volume_snapshot` (`snapshot_op = restore` plus `snapshot_name`) and the outbox row are one transaction |
-| `DeleteVolumeSnapshot` | `DeleteVolumeSnapshot` | `set_volume_snapshot` (`snapshot_op = delete` plus `snapshot_name`) and the outbox row are one transaction |
+| `SnapshotVolume` | `SnapshotVolume` | `set_volume_snapshot` (`snapshot_op = create`, `snapshot_name`, and owning `snapshot_operation_id`) and the outbox row are one transaction |
+| `RestoreVolume` | `RestoreVolume` | `set_volume_snapshot` (`snapshot_op = restore`, `snapshot_name`, and owning `snapshot_operation_id`) and the outbox row are one transaction |
+| `DeleteVolumeSnapshot` | `DeleteVolumeSnapshot` | `set_volume_snapshot` (`snapshot_op = delete`, `snapshot_name`, and owning `snapshot_operation_id`) and the outbox row are one transaction |
 
 The accept-time `ensure_volume_snapshot_family_supported` capability
 read runs **before** journaling, exactly as before: a core-managed
@@ -562,16 +562,46 @@ exactly one statement pair: the intent upsert (with its
   exactly **one direct failed row** (`status_code = 409`, gRPC
   `ALREADY_EXISTS`), a `Failed` operation journal with its
   `OperationFailed` event, **no outbox row**, and the volume row
-  byte-for-byte unchanged.
+  byte-for-byte unchanged. Replaying a caller-supplied operation id (set by
+  direct gRPC callers; the BFF and `chvctl` do not set it) with a different
+  snapshot-family RPC, volume id, or canonical `snapshot_name` is also
+  refused with 409/`ALREADY_EXISTS` before any marker write, naming the
+  journaled operation type, volume id, and recorded vs requested
+  `snapshot_name`; the original operation row is unchanged and no outbox row
+  is enqueued. Independently of that snapshot-family name check, every accept
+  enforces the type/resource floor: a caller-supplied `meta.operation_id` is
+  scoped to one operation type and resource id, so replaying it for a
+  different RPC or resource is refused with 409/`ALREADY_EXISTS` before any
+  backfill, intent, marker, or accept write, naming the journaled vs requested
+  RPC and resource. The marker write itself binds `snapshot_name` to the owning
+  operation's recorded `correlation_id` inside the same `BEGIN IMMEDIATE`
+  transaction, so the marker name can never diverge from
+  `operations.correlation_id` (a concurrent NULL-correlation replay loser is
+  refused there). That store-binding refusal returns the same 409 and
+  likewise leaves the operation row and marker untouched: it writes no
+  terminal status and produces no failed audit row. Both the fast guard's
+  early refusal and this store-binding refusal are non-terminalising; only
+  the per-volume live-owner refusal terminalises the refused operation as
+  `Failed/INTENT_PERSISTENCE_FAILED`. A **non-retryable terminal** accept replay
+  (`Succeeded`/`Rejected`/`Cancelled`/`Stale`/`Conflict`, or
+  `Failed/NODE_REMOVED`) is a pure no-op that writes no marker and enqueues no
+  evidence, whereas a retryable `Failed` (e.g.
+  `INTENT_PERSISTENCE_FAILED`) is re-accepted only when its operation
+  type/volume/name match and persists its intent, re-conflicting while
+  another live owner holds the marker. A legacy NULL `correlation_id` row is
+  backfilled only when the requested name matches the volume marker's
+  recorded name for that operation (or the marker records no name).
 - A crash after the intent + outbox commit but before the operation's
   `Accepted` status update leaves the **applied snapshot intent plus a
   `success` audit row** and a possibly **stale operation status** — the
   same audit-correct/journal-incomplete shape as PR 3c.
 - A **non-crash failure of the later `Accepted` status update** returns
   an error and patches the already-committed row to `failed`/500; the
-  applied intent and its evidence stay (evidence is not retracted); the
-  operation row itself is left `Pending`, the same stale state as the
-  crash case — the same shape as PR 3c.
+  applied intent and its evidence stay (evidence is not retracted). The
+  operation row is terminalised by `fail_operation_if_active` as
+  `Failed/INTENT_PERSISTENCE_FAILED`, with the failure reason in
+  `error_message` (for an in-flight owner conflict, the
+  409/`ALREADY_EXISTS` reason), not left `Pending`.
 - Adoption is **per-RPC**. At the time of PR 4, the BFF twin routes and
   every other lifecycle RPC (including `CloneVolume`) remained post-hoc;
   a later slice adopts both. `PowerButtonVm` and the disk/device/network
@@ -947,11 +977,12 @@ branch keeps the original autocommit statement). Because
 `BEGIN IMMEDIATE` applies to that reconcile RPC too: it stays a
 single-statement mutation in one transaction under WAL with the 5s
 `busy_timeout`, with identical atomicity and no lock-ordering change.
-For the PR 4 volume snapshots `set_volume_snapshot` wraps the single
-intent UPSERT plus the outbox INSERT in `BEGIN IMMEDIATE` when a row is
-present (`None` keeps the autocommit statement). Its `'Deleting'`
-tombstone check now runs on the **same connection inside that
-transaction**: the pool-level helper would acquire a **second**
+For the PR 4 volume snapshots `set_volume_snapshot` always wraps the
+single intent UPSERT in `BEGIN IMMEDIATE`, and enqueues the outbox INSERT
+inside the same transaction when a row is present; the `None` branch uses
+the same transaction with no enqueue so the owner/status checks, the
+marker read, and the patch stay atomic. Its `'Deleting'` tombstone check
+now runs on the **same connection inside that transaction**: the pool-level helper would acquire a **second**
 connection while the first still holds the `BEGIN IMMEDIATE` write
 lock. That costs a connection per in-flight adopted mutation — the
 shipped configs allow four, so concurrent mutations can stall waiting
@@ -1033,8 +1064,8 @@ path on `PauseNodeScheduling`, and an oversized payload that rolls the
 intent back (state unchanged, zero outbox rows).
 The PR 4 volume-snapshot slice adds, per adopted RPC, an applied-intent
 read-back from `volume_desired_state` (`snapshot_op` =
-`create`/`restore`/`delete` and the request's `snapshot_name`, seeded
-with a **different** op/name so the assertion cannot echo the seed) plus
+`create`/`restore`/`delete`, the request's `snapshot_name`, and the
+owning `snapshot_operation_id`) plus
 the same one-dispatched-row proof (pre-minted `audit_id` reused, second
 pass a no-op); a `Deleting` tombstone (one direct 409 row, no outbox
 row, tombstone byte-for-byte unchanged, `Failed` journal with

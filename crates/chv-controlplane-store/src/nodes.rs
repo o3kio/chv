@@ -644,7 +644,7 @@ WHERE operation_id != $1
 /// the orchestrator's completion/failure arms; leaving the marker here would
 /// make the volume permanently un-migratable (#988).
 const FAILED_VOLUME_SNAPSHOT_OPS_ON_REMOVAL_SQL: &str = r#"
-SELECT operation_type, resource_id, desired_generation, correlation_id
+SELECT operation_id, operation_type, resource_id, correlation_id
 FROM operations
 WHERE operation_id != $1
   AND operation_type IN ('SnapshotVolume', 'RestoreVolume', 'DeleteVolumeSnapshot')
@@ -819,7 +819,7 @@ impl NodeRepository {
             return Err(StoreError::Conflict {
                 entity: "node",
                 id: input.node_id.to_string(),
-                reason: "node id is a tombstone; re-enroll with a new node_id",
+                reason: "node id is a tombstone; re-enroll with a new node_id".into(),
             });
         }
         // Enrollment issues both identities; record them in the same
@@ -1832,8 +1832,9 @@ impl NodeRepository {
                 .await?;
         // Snapshot-family markers are per-operation intents. Capture the
         // rows removal is about to fail, then clear each operation's own
-        // literal at its own generation in this same transaction.
-        let volume_snapshot_ops: Vec<(String, String, Option<i64>, Option<String>)> =
+        // marker (literal + owning operation id + name) in this same
+        // transaction. A pre-0095 marker with a NULL owner is retained.
+        let volume_snapshot_ops: Vec<(String, String, String, Option<String>)> =
             sqlx::query_as(FAILED_VOLUME_SNAPSHOT_OPS_ON_REMOVAL_SQL)
                 .bind(&input.operation_id)
                 .bind(input.node_id.as_str())
@@ -1847,28 +1848,24 @@ impl NodeRepository {
             .bind(input.removed_unix_ms)
             .execute(&mut *tx)
             .await?;
-        for (operation_type, volume_id, desired_generation, correlation_id) in volume_snapshot_ops {
+        for (operation_id, operation_type, volume_id, correlation_id) in volume_snapshot_ops {
             let Some(marker) = crate::operations::snapshot_op_for_operation_type(&operation_type)
             else {
-                continue;
-            };
-            let Some(generation) = desired_generation.filter(|generation| *generation > 0) else {
-                // Fail closed: without a generation the clear cannot be
-                // fenced against a newer intent, so the marker is retained.
                 continue;
             };
             let Some(snapshot_name) =
                 crate::operations::snapshot_name_from_correlation(correlation_id.as_deref())
             else {
                 // Fail closed: without the operation's snapshot name the
-                // clear cannot prove it owns the marker (two same-generation
-                // accepts may carry different names), so it is retained.
+                // clear cannot prove it owns the marker (a legacy or
+                // replayed row may carry a different name), so it is
+                // retained.
                 continue;
             };
             sqlx::query(crate::operations::CLEAR_VOLUME_SNAPSHOT_INTENT_SQL)
                 .bind(&volume_id)
                 .bind(marker)
-                .bind(generation)
+                .bind(&operation_id)
                 .bind(snapshot_name)
                 .execute(&mut *tx)
                 .await?;

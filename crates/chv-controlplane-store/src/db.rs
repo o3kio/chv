@@ -44,7 +44,24 @@ pub enum StoreError {
     Conflict {
         entity: &'static str,
         id: String,
-        reason: &'static str,
+        reason: String,
+    },
+    /// A snapshot marker patch requested a name that diverges from the name
+    /// recorded on the owning operation (`operations.correlation_id`).
+    ///
+    /// Distinct from [`Self::Conflict`] so the service can refuse the replay
+    /// without terminalising the shared operation: this is a stale/incorrect
+    /// request, not a live-owner contention that must fail the refused
+    /// operation (#993).
+    #[error(
+        "snapshot name mismatch on volume '{volume_id}' for operation {operation_id}: \
+         recorded '{recorded}', requested '{requested}'"
+    )]
+    SnapshotNameMismatch {
+        volume_id: String,
+        operation_id: String,
+        recorded: String,
+        requested: String,
     },
     #[error("invalid store configuration: {reason}")]
     InvalidConfiguration { reason: String },
