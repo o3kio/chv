@@ -124,6 +124,31 @@ An unmarked `failed_precondition` is unclassified and keeps the historical
 consumers must not treat the bare code as terminal and must not string-match
 messages.
 
+Core operation status observation (#947): `LifecycleService/GetOperationStatus`
+is a read-only, node-scoped view of one Core journal row for the async
+execution kinds `SnapshotVolume`, `CloneVolume`, and `SnapshotVm`. The control
+plane's execution poll uses it to terminalise an operation whose terminal ack
+was lost. The caller passes the persisted dispatch identity (control-plane
+operation id, kind, journal subject, desired generation); the agent derives the
+Core operation id with the same helpers the dispatch uses (the clone subject is
+the TARGET volume) and never accepts a caller-supplied Core id. The journal row
+must match the derived id, external operation id, kind, subject, and legacy
+generation, otherwise the answer is `IDENTITY_MISMATCH` even for a terminal row.
+
+The RPC is strictly read-only — no completion, resolution, requeue, or event
+append. Terminal Core outcomes are `SUCCEEDED`, `FAILED`, and `UNSUPPORTED`;
+`ACCEPTED`, `RUNNING`, and `INSPECT_REQUIRED` are non-terminal, and
+`INSPECT_REQUIRED` (running plus the durable restart marker) can only be
+resolved by the operator inspection flow. `NOT_FOUND`, `IDENTITY_MISMATCH`, and
+`OBSERVATION_UNSUPPORTED` are successful responses; a failed read is gRPC
+`UNAVAILABLE` and an agent that predates the RPC answers gRPC `UNIMPLEMENTED`.
+`OBSERVATION_UNSUPPORTED` is the typed answer when the agent has no Core
+journal (legacy-only mode); this deliberately differs from the core-only
+`ResolveInspectRequiredOperation` mutation, which fails closed with
+`UNIMPLEMENTED`, because for a read "not observable here" is a first-class
+answer. All non-terminal and error answers keep the control plane's fail-closed
+poll unchanged.
+
 ## Required capabilities
 - idempotent reconcile loop
 - local state recovery after restart/reboot

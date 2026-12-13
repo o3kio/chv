@@ -514,6 +514,10 @@ message SnapshotVolumeRequest {
   RequestMeta meta = 1;
   string node_id = 2;
   string volume_id = 3;
+  // Must be non-empty and canonical: no leading/trailing whitespace and no
+  // literal `snapshot_name=` prefix. The value is persisted, dispatched, and
+  // cleared byte-for-byte; a non-canonical name is rejected as
+  // INVALID_ARGUMENT before anything is journaled.
   string snapshot_name = 4;
 }
 
@@ -521,6 +525,10 @@ message RestoreVolumeRequest {
   RequestMeta meta = 1;
   string node_id = 2;
   string volume_id = 3;
+  // Must be non-empty and canonical: no leading/trailing whitespace and no
+  // literal `snapshot_name=` prefix. The value is persisted, dispatched, and
+  // cleared byte-for-byte; a non-canonical name is rejected as
+  // INVALID_ARGUMENT before anything is journaled.
   string snapshot_name = 4;
 }
 
@@ -528,6 +536,10 @@ message DeleteVolumeSnapshotRequest {
   RequestMeta meta = 1;
   string node_id = 2;
   string volume_id = 3;
+  // Must be non-empty and canonical: no leading/trailing whitespace and no
+  // literal `snapshot_name=` prefix. The value is persisted, dispatched, and
+  // cleared byte-for-byte; a non-canonical name is rejected as
+  // INVALID_ARGUMENT before anything is journaled.
   string snapshot_name = 4;
 }
 
@@ -723,6 +735,33 @@ service LifecycleService {
   // `running` without it is in flight in the live process.
   rpc ResolveInspectRequiredOperation(ResolveInspectRequiredOperationRequest)
     returns (AckResponse);
+  // #947: read-only observation of one core-managed execution operation's
+  // journal state (`SnapshotVolume`/`CloneVolume`/`SnapshotVm`).
+  //
+  // These operations execute asynchronously in the agent's Core executor, so
+  // their dispatch ack only reports `in_progress`. When that terminal ack is
+  // lost (crash, dropped connection) the control plane has no way to read the
+  // node's journal and the operation would stay non-terminal forever. This
+  // RPC lets the control plane's execution poll observe the journal directly
+  // and terminalise the operation truthfully, with the same effect as a
+  // terminal agent ack.
+  //
+  // Strictly read-only: the handler derives the journal identity from the
+  // request exactly as the dispatch path does (the caller never supplies the
+  // Core operation id), reads one row, and mutates nothing — no completion,
+  // resolution, requeue, or event append. The response echoes the journal
+  // identity so the control plane can bind the row to the operation it asked
+  // about; the control plane terminalises only on a positively identified
+  // terminal row.
+  //
+  // `NOT_FOUND`, `IDENTITY_MISMATCH`, and `OBSERVATION_UNSUPPORTED` are
+  // successful RPC responses, never gRPC errors, so "the journal has no
+  // matching row" stays distinguishable from "the read failed". A failed read
+  // (authority unavailable, store error) is gRPC `UNAVAILABLE`; an agent that
+  // predates this RPC answers gRPC `UNIMPLEMENTED`. Neither is evidence about
+  // the operation.
+  rpc GetOperationStatus(GetOperationStatusRequest)
+    returns (GetOperationStatusResponse);
 }
 
 // Control-plane → agent cancellation of a detached migration task.
@@ -1017,6 +1056,108 @@ message ResolveInspectRequiredOperationRequest {
   string disposition = 4;
   // Required operator inspection evidence recorded in the journal.
   string note = 5;
+}
+
+// ---------------------------------------------------------------------------
+// Core operation status (E04, #947)
+// ---------------------------------------------------------------------------
+//
+// The control plane cannot read an agent's Core journal over the normal ack
+// path, so a lost terminal ack leaves a `SnapshotVolume`/`CloneVolume`/
+// `SnapshotVm` operation non-terminal indefinitely. `GetOperationStatus` closes
+// that observation gap for exactly these three operation kinds.
+//
+// The caller supplies the same persisted identity the dispatch used — the
+// control-plane operation id (`meta.operation_id`), the target node
+// (`meta.target_node_id`), the kind, the journal subject, and the desired
+// generation — and the agent re-derives the Core operation id from that
+// identity. The derived id, the row's external operation id, kind, subject,
+// and legacy generation must all match; anything else is an
+// `IDENTITY_MISMATCH`, even when the row is terminal, so a stale or
+// mis-journaled row can never terminalise a newer control-plane operation.
+enum CoreOperationKind {
+  CORE_OPERATION_KIND_UNSPECIFIED = 0;
+  CORE_OPERATION_KIND_SNAPSHOT_VOLUME = 1;
+  CORE_OPERATION_KIND_CLONE_VOLUME = 2;
+  CORE_OPERATION_KIND_SNAPSHOT_VM = 3;
+}
+
+// Journal-derived state of one Core operation.
+//
+// Only `SUCCEEDED`, `FAILED`, and `UNSUPPORTED` are terminal. `ACCEPTED`,
+// `RUNNING`, and `INSPECT_REQUIRED` are non-terminal; the control plane keeps
+// its fail-closed poll for all three (and for every error/unsupported
+// observation). `UNSPECIFIED` is a defensive wire value, never terminal.
+enum CoreOperationState {
+  CORE_OPERATION_STATE_UNSPECIFIED = 0;
+  // Journaled but not yet claimed by an executor.
+  CORE_OPERATION_STATE_ACCEPTED = 1;
+  // Claimed and executing in the live process.
+  CORE_OPERATION_STATE_RUNNING = 2;
+  // `running` plus the durable restart-interruption marker: the executor is
+  // gone and only an explicit operator inspection may resolve it. Never
+  // terminal, and never a reason to clear the snapshot intent.
+  CORE_OPERATION_STATE_INSPECT_REQUIRED = 3;
+  CORE_OPERATION_STATE_SUCCEEDED = 4;
+  CORE_OPERATION_STATE_FAILED = 5;
+  // Terminal: Core refused the command as unsupported. This is a real
+  // terminal executor outcome and is distinct from OBSERVATION_UNSUPPORTED
+  // (this node cannot observe journals at all) and gRPC UNIMPLEMENTED (the
+  // RPC does not exist on this agent).
+  CORE_OPERATION_STATE_UNSUPPORTED = 6;
+  // Successful response: the journal holds no row for the derived identity.
+  CORE_OPERATION_STATE_NOT_FOUND = 7;
+  // Successful response: a row exists but its identity does not match the
+  // request (derived id, external operation id, kind, subject, or
+  // generation). Never terminal.
+  CORE_OPERATION_STATE_IDENTITY_MISMATCH = 8;
+  // Successful response: this node cannot observe Core journal state (for
+  // example a legacy-only authority). Distinct from gRPC `UNIMPLEMENTED`.
+  CORE_OPERATION_STATE_OBSERVATION_UNSUPPORTED = 9;
+}
+
+message GetOperationStatusRequest {
+  RequestMeta meta = 1;
+  CoreOperationKind kind = 2;
+  // Journal subject, matching the dispatch's journaling subject exactly: the
+  // SOURCE volume for `SNAPSHOT_VOLUME`, the TARGET volume for
+  // `CLONE_VOLUME` (never the clone source), and the VM for `SNAPSHOT_VM`.
+  // The Core operation id is derived from it in the agent; it is never
+  // accepted from the caller.
+  string subject_id = 3;
+  // The control plane's desired generation for the operation. The journal
+  // row's legacy generation must match it, otherwise the observation is an
+  // `IDENTITY_MISMATCH`.
+  uint64 generation = 4;
+}
+
+message GetOperationStatusResponse {
+  ResultMeta result = 1;
+  // The node that answered, for the control plane's own identity check.
+  string node_id = 2;
+  CoreOperationObservation operation = 3;
+}
+
+message CoreOperationObservation {
+  CoreOperationState state = 1;
+  // Journal identity echoed for control-plane validation. The control plane
+  // compares these fields to the request identity before acting on a terminal
+  // state; they are diagnostics, the response is bound to the request by the
+  // agent's own identity check.
+  string core_operation_id = 2;
+  string external_operation_id = 3;
+  CoreOperationKind kind = 4;
+  string subject_id = 5;
+  uint64 generation = 6;
+  // Terminal failure details, extracted from the journal exactly as the
+  // terminal ack path does. A missing or malformed error body yields the same
+  // deterministic fallback code/message as that path; a terminal failure is
+  // never reported as success.
+  string error_code = 7;
+  string error_message = 8;
+  // Diagnostic only: set when the journal row carries the durable
+  // restart-interruption marker. Never terminal; `state` is authoritative.
+  string recovery_assessment = 9;
 }
 
 // ---------------------------------------------------------------------------

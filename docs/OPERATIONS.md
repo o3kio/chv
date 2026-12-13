@@ -1064,6 +1064,53 @@ under its original attempt token, is replay-idempotent (safe to retry), and
 the VM is un-quarantined on the next executor scan. The note must state what
 was observed and how it was verified — it is recorded in the journal.
 
+### Lost Terminal Ack (automatic Core journal reconciliation, #947)
+
+`SnapshotVolume`, `CloneVolume`, and `SnapshotVm` execute asynchronously in the
+node's Core executor, so the dispatch ack only reports `in_progress`. If the
+terminal ack is lost (agent crash, dropped connection, control-plane restart),
+the operation used to stay `RetryPending` with its `snapshot_op` marker set
+forever. The execution poll now reads the node's journal through the read-only
+`GetOperationStatus` RPC and reconciles:
+
+- **Positively identified terminal row** (`succeeded`/`failed`/`unsupported`):
+  the control-plane operation is terminalised with the same status, error code,
+  and side effects as a terminal ack (volume topology, clone target
+  discard/retention, `snapshot_op` cleared only at the matching ownership,
+  resized capacity). Both the ack and the status read use the guarded
+  (`ActiveOnly`) transition, so a late ack cannot overwrite an already
+  terminal row (`NODE_REMOVED`, `Stale`, or a status the observation applied)
+  and only the writer that wins the transition applies the destructive side
+  effects. The terminal status and the `snapshot_op` clear commit in one
+  transaction, so a crash between them cannot strand the marker.
+
+  The clear is fenced by operation type + snapshot name + acceptance
+  generation, and a losing terminal writer (one whose guarded status write
+  changed no row) does not touch the marker at all. The name is the one the
+  accept wrote into `operations.correlation_id` and the dispatch sent; a row
+  without a usable name fails closed and leaves the marker for operator
+  repair. Without the name fence, two direct same-generation `SnapshotVolume`
+  accepts for one volume with different names could erase each other's
+  in-flight marker, letting migration preflight admit a migration while a
+  snapshot was still running.
+- **Non-terminal** (`accepted`/`running`), **not found**, **identity
+  mismatch**, **observation unsupported**, an **old agent** that predates the
+  RPC (gRPC `UNIMPLEMENTED`), or any timeout/transport failure: the row keeps
+  the existing fail-closed poll, `retry_count` unchanged, marker retained. A
+  failed or unavailable read is never treated as terminal.
+- **`inspect_required`**: surfaced in the operation's public-safe
+  `error_message` ("operator inspection required") and the
+  `orchestrator_core_operation_inspect_required_total` counter. It is **not**
+  terminalised and the snapshot intent is retained; resolve it with the
+  `ResolveInspectRequiredOperation` flow above.
+
+The status read never supplies the Core operation id: the agent re-derives it
+from the same node/kind/subject/generation identity the dispatch used, and an
+identity disagreement (including the journal generation) is reported instead of
+a state, so a stale row cannot terminalise a newer operation. There is no
+control-plane timeout: an unreachable or removed node cannot terminalise an
+operation, and the row stays visible for operator repair.
+
 ---
 
 ### Superseded Lifecycle Operation (`stale generation`)

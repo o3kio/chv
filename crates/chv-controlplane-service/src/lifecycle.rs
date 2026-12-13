@@ -4,13 +4,13 @@ use crate::node_endpoint::resolve_node_endpoint;
 use async_trait::async_trait;
 use chv_config::AgentTransportConfig;
 use chv_controlplane_store::{
-    AutoOperationCreateInput, AutoOperationKey, DesiredStateRepository, EventAppendInput,
-    EventRepository, NetworkStatusPatchInput, NodeDrainIntentInput, NodeLifecycleRow,
-    NodeRemovalInput, NodeRepository, NodeSchedulingPatchInput, NodeStatePatchInput,
-    NodeWorkloadRow, OperationCreateInput, OperationRepository, OperationStatusUpdateInput,
-    SnapshotIntentClear, TerminalStatusGuard, VmDesiredStateInput, VmPowerStatePatchInput,
-    VmResourcesPatchInput, VolumeAttachmentPatchInput, VolumeResizePatchInput,
-    DESIRED_GENERATION_AUTO,
+    snapshot_name_from_correlation, AutoOperationCreateInput, AutoOperationKey,
+    DesiredStateRepository, EventAppendInput, EventRepository, NetworkStatusPatchInput,
+    NodeDrainIntentInput, NodeLifecycleRow, NodeRemovalInput, NodeRepository,
+    NodeSchedulingPatchInput, NodeStatePatchInput, NodeWorkloadRow, OperationCreateInput,
+    OperationRepository, OperationStatusUpdateInput, SnapshotIntentClear, TerminalStatusGuard,
+    VmDesiredStateInput, VmPowerStatePatchInput, VmResourcesPatchInput, VolumeAttachmentPatchInput,
+    VolumeResizePatchInput, DESIRED_GENERATION_AUTO,
 };
 use chv_controlplane_types::domain::{
     EventSeverity, EventType, Generation, NodeId, NodeState, OperationId, OperationStatus,
@@ -479,6 +479,35 @@ impl LifecycleServiceImplementation {
         ResourceId::new(s).map_err(|e| {
             ControlPlaneServiceError::InvalidArgument(format!("invalid network_id: {}", e))
         })
+    }
+
+    /// #947 round 3: accept only a snapshot name that survives the dispatch /
+    /// terminal-clear canonicalisation unchanged.
+    ///
+    /// The accept persists the raw request name into both
+    /// `operations.correlation_id` (the dispatch payload) and
+    /// `volume_desired_state.snapshot_name` (the marker), while dispatch and
+    /// the terminal marker clear derive the name with
+    /// [`snapshot_name_from_correlation`] (trim + optional `snapshot_name=`
+    /// prefix strip). A padded or prefixed request would execute as the
+    /// canonical name but never match the raw marker name at terminal clear,
+    /// stranding `snapshot_op` and blocking migration preflight. Reject it
+    /// before any operation or marker write rather than silently rewriting
+    /// the artifact name.
+    fn validate_snapshot_name(snapshot_name: &str) -> Result<(), ControlPlaneServiceError> {
+        if snapshot_name.is_empty() {
+            return Err(ControlPlaneServiceError::InvalidArgument(
+                "snapshot_name must not be empty".into(),
+            ));
+        }
+        if snapshot_name_from_correlation(Some(snapshot_name)) != Some(snapshot_name) {
+            return Err(ControlPlaneServiceError::InvalidArgument(
+                "snapshot_name must not have leading or trailing whitespace and must not start \
+                 with the reserved 'snapshot_name=' prefix"
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 
     /// #378: accept-time rejection of the still-unimplemented volume
@@ -2264,6 +2293,7 @@ impl LifecycleService for LifecycleServiceImplementation {
         let meta = self.meta_from_request(request.meta)?;
         let node_id = Self::parse_node_id(request.node_id)?;
         let volume_id = Self::parse_volume_id(request.volume_id)?;
+        Self::validate_snapshot_name(&request.snapshot_name)?;
 
         // E04: volume snapshot is a Core execution operation on core-managed
         // nodes (the agent journals it and the Core executor runs it), so the
@@ -2323,6 +2353,7 @@ impl LifecycleService for LifecycleServiceImplementation {
         let meta = self.meta_from_request(request.meta)?;
         let node_id = Self::parse_node_id(request.node_id)?;
         let volume_id = Self::parse_volume_id(request.volume_id)?;
+        Self::validate_snapshot_name(&request.snapshot_name)?;
 
         // #378: reject before journaling (same volume-node resolution the
         // dispatch uses — see snapshot_volume).
@@ -2375,6 +2406,7 @@ impl LifecycleService for LifecycleServiceImplementation {
         let meta = self.meta_from_request(request.meta)?;
         let node_id = Self::parse_node_id(request.node_id)?;
         let volume_id = Self::parse_volume_id(request.volume_id)?;
+        Self::validate_snapshot_name(&request.snapshot_name)?;
 
         // #378: reject before journaling (same volume-node resolution the
         // dispatch uses — see snapshot_volume).

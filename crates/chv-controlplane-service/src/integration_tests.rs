@@ -1889,6 +1889,15 @@ mod fabric_dispatch {
         ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
             Err(tonic::Status::unimplemented(""))
         }
+
+        // #947: the fabric-agent mock does not drive the core operation
+        // status read; an old/pre-#947 agent answers UNIMPLEMENTED.
+        async fn get_operation_status(
+            &self,
+            _request: tonic::Request<proto::GetOperationStatusRequest>,
+        ) -> Result<tonic::Response<proto::GetOperationStatusResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented(""))
+        }
     }
 
     /// Seed a two-node fabric cluster: identities, endpoints (via direct SQL,

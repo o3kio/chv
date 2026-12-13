@@ -2789,8 +2789,10 @@ async fn accept_failure_terminalises_the_operation_and_clears_its_snapshot_marke
 /// `Failed/NODE_REMOVED` row between the intent write and the accept
 /// transition. The accept-failure cleanup is active-only, so it must leave
 /// that outcome (and its error code) authoritative instead of overwriting it
-/// with `INTENT_PERSISTENCE_FAILED`; the marker is still cleared. `RAISE(FAIL)`
-/// keeps the trigger's own update while failing the outer statement, which
+/// with `INTENT_PERSISTENCE_FAILED`. The simulated tombstone also clears the
+/// snapshot marker in its own transaction (as the real removal does); the
+/// losing cleanup must leave that alone rather than re-clearing. `RAISE(FAIL)`
+/// keeps the trigger's own updates while failing the outer statement, which
 /// deterministically models "removal committed first, accept then errored".
 #[tokio::test]
 async fn accept_failure_does_not_overwrite_a_concurrent_node_removal() {
@@ -2810,6 +2812,9 @@ async fn accept_failure_does_not_overwrite_a_concurrent_node_removal() {
                error_message = 'node removed', \
                completed_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now') \
            WHERE operation_id = NEW.operation_id; \
+           UPDATE volume_desired_state \
+           SET snapshot_op = NULL, snapshot_name = NULL \
+           WHERE volume_id = 'vol-a'; \
            SELECT RAISE(FAIL, 'forced accept failure after removal'); \
          END",
     )

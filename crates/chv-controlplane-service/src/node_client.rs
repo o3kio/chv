@@ -1302,6 +1302,61 @@ impl NodeClient {
         result
     }
 
+    /// #947: read one core-managed execution operation's Core journal state
+    /// from the owning agent (`GetOperationStatus`).
+    ///
+    /// Read-only relay: the agent derives the journal identity from the same
+    /// persisted request data the dispatch used and reports the row's state.
+    /// The client does not interpret any state — terminalisation is the
+    /// orchestrator's decision, guarded by an identity match. gRPC
+    /// `UNIMPLEMENTED` (an agent that predates the RPC) is preserved as
+    /// [`ChvError::Unimplemented`] so the caller can keep polling instead of
+    /// confusing it with a dispatch fast-fail. Timeouts and transport failures
+    /// surface as ordinary retryable errors.
+    pub async fn get_operation_status(
+        &mut self,
+        node_id: &str,
+        operation_id: &str,
+        kind: proto::CoreOperationKind,
+        subject_id: &str,
+        generation: u64,
+        requested_by: Option<&str>,
+    ) -> Result<proto::GetOperationStatusResponse, ChvError> {
+        let req = proto::GetOperationStatusRequest {
+            meta: Some(proto::RequestMeta {
+                operation_id: operation_id.to_string(),
+                requested_by: requested_by.unwrap_or("control-plane").to_string(),
+                target_node_id: node_id.to_string(),
+                desired_state_version: generation.to_string(),
+                request_unix_ms: now_unix_ms(),
+            }),
+            kind: kind as i32,
+            subject_id: subject_id.to_string(),
+            generation,
+        };
+        let method = "get_operation_status";
+        let span = tracing::info_span!("get_operation_status", operation_id);
+        self.circuit_breaker.check(method)?;
+        let result = with_timeout(
+            self.lifecycle
+                .get_operation_status(with_operation_id_metadata(
+                    req,
+                    operation_id,
+                    &self.auth_token,
+                ))
+                .instrument(span),
+            "agent",
+            method,
+        )
+        .await;
+        match &result {
+            Ok(_) => self.circuit_breaker.record_success(method),
+            Err(ChvError::BackendUnavailable { .. }) => self.circuit_breaker.record_failure(method),
+            Err(_) => {}
+        };
+        result
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn detach_volume(
         &mut self,
