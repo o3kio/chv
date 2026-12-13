@@ -1043,8 +1043,12 @@ impl DesiredStateRepository {
     /// marker and refuses with [`StoreError::Conflict`]
     /// (ALREADY_EXISTS / 409) when a different operation still owns it. A
     /// same-owner replay of a live accepted operation is an idempotent
-    /// rewrite; a replay of an already-terminal operation writes nothing.
-    /// Sibling attach/resize patches do not touch any marker column.
+    /// rewrite; a replay of a non-retryable terminal operation
+    /// (`Succeeded`/`Rejected`/`Cancelled`/`Stale`/`Conflict`, or
+    /// `Failed/NODE_REMOVED`) writes nothing, while a retryable `Failed`
+    /// (e.g. `INTENT_PERSISTENCE_FAILED`) persists its intent and re-conflicts
+    /// if another live owner holds the marker. Sibling attach/resize patches
+    /// do not touch any marker column.
     ///
     /// The marker is owned by `snapshot_operation_id` (#993/#996), not the
     /// mutable `desired_generation`, so the terminal clear is fenced on the
@@ -1053,8 +1057,8 @@ impl DesiredStateRepository {
     /// terminal writer cannot interleave between the check and the write.
     ///
     /// Returns `true` when the patch was written (including an idempotent
-    /// same-owner rewrite) and `false` for a terminal-operation replay, which
-    /// is a pure no-op.
+    /// same-owner rewrite or a retryable `Failed` accept) and `false` for a
+    /// non-retryable terminal-operation replay, which is a pure no-op.
     ///
     /// `audit` is the request's pre-minted audit-outbox row (#706 PR 4).
     /// When present, the intent patch, its `'Deleting'`-tombstone check,

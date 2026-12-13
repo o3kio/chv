@@ -19,9 +19,12 @@
 -- Snapshot-family accepts are serialised per volume: a second
 -- `SnapshotVolume`/`RestoreVolume`/`DeleteVolumeSnapshot` accept while
 -- another operation's marker is live is refused (409/ALREADY_EXISTS)
--- instead of replacing the owner. Replaying an accept whose operation is
--- already terminal writes no marker state at all, so a terminal operation
--- can never re-stamp a marker it cannot clear.
+-- instead of replacing the owner. Replaying a non-retryable terminal
+-- operation (Succeeded/Rejected/Cancelled/Stale/Conflict or
+-- Failed/NODE_REMOVED) writes no marker state at all, so it can never
+-- re-stamp a marker it cannot clear; a retryable Failed operation (e.g.
+-- INTENT_PERSISTENCE_FAILED) persists its intent and re-conflicts while
+-- another live owner holds the marker.
 --
 -- Additive and nullable: attach/resize and the agent-fragment reconcile do
 -- not touch it. Rows written before this migration keep NULL, which is

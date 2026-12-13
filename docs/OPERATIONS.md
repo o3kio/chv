@@ -1181,8 +1181,11 @@ forever. The execution poll now reads the node's journal through the read-only
   `SnapshotVolume`/`RestoreVolume`/`DeleteVolumeSnapshot` accept while another
   operation's marker is live is refused with 409/ALREADY_EXISTS instead of
   replacing the owner, so a live snapshot's marker can never be removed by a
-  sibling's terminal transition. A replay of an already-terminal operation
-  writes no marker state.
+  sibling's terminal transition. A replay of a non-retryable terminal
+  operation (`Succeeded`/`Rejected`/`Cancelled`/`Stale`/`Conflict`, or
+  `Failed/NODE_REMOVED`) writes no marker state, while a retryable `Failed`
+  (e.g. `INTENT_PERSISTENCE_FAILED`) is re-accepted, persists its intent, and
+  re-conflicts if another live owner holds the marker.
 - **Non-terminal** (`accepted`/`running`), **not found**, **identity
   mismatch**, **observation unsupported**, an **old agent** that predates the
   RPC (gRPC `UNIMPLEMENTED`), or any timeout/transport failure: the row keeps
