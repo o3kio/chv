@@ -172,11 +172,14 @@ success until #938 is fixed.
 correctly refused with `SNAPSHOT_IN_USE`. The runbook now waits for the Core
 `stop_vm` row to reach `succeeded` before snapshotting.
 
-### F3 (minor) — `ENOSPC` is reported as `RUNTIME_UNAVAILABLE` (#939)
+### F3 (minor) — `ENOSPC` was reported as `RUNTIME_UNAVAILABLE` (#939)
 
-stord maps the copy-time `ENOSPC` to `BACKEND_UNAVAILABLE`, and the executor
-maps that to `RUNTIME_UNAVAILABLE` rather than the existing
-`RESOURCE_EXHAUSTED`. Tracked in #939.
+At the time of this lane stord mapped the copy-time `ENOSPC` to
+`BACKEND_UNAVAILABLE`, and the executor mapped that to `RUNTIME_UNAVAILABLE`
+rather than the existing `RESOURCE_EXHAUSTED`. Fixed by #939: a
+snapshot/restore copy-time `ENOSPC`/`EDQUOT` is now `RESOURCE_EXHAUSTED`, and
+#946 makes a local-class clone copy failure the `CLONE_CAPACITY` contract
+refusal. This paragraph is kept as the pre-fix observation.
 
 ### Also confirmed
 
@@ -414,6 +417,7 @@ change what an operator can rely on for larger volumes / E11.
 | The same stopped-volume snapshot+clone executes on a second node, with local artifacts; node3 artifacts are absent on node1 (cross-node attach/denial not exercised) | **lab-observed (3-node topology)** |
 | The in-flight `snapshot_op` marker is retained through `RetryPending` and cleared on the terminal row — polled on the failing `e04snap4b` copy; successful copies checked only post-completion | **lab-observed** |
 | ENOSPC on a snapshot copy maps to `RESOURCE_EXHAUSTED` and leaves no partial | **lab-observed (#939)** |
+| ENOSPC mid-copy on a clone maps to `CLONE_CAPACITY` (not generic `RESOURCE_EXHAUSTED`) and leaves no partial | **unit/smoke-pinned (#946)** |
 | A snapshot/clone whose copy exceeds 30 s completes | **no — #955** |
 | A deadline-cancelled copy cleans up its temporaries | **no — the observed `e04snap4b` cancellation left a full-size `.part`, #956** |
 | Running-VM snapshot with the pause window | **not run** |

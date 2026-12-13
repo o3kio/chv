@@ -167,6 +167,11 @@ pub trait StorageBackend: Send + Sync + 'static {
         false
     }
 
+    /// #946: record the storage class a volume was last served under, so
+    /// copy-time diagnostics can name the class after a restart. Default
+    /// no-op: only file-backed classes keep a class registry.
+    async fn note_volume_class(&self, _volume_id: &str, _class: &str) {}
+
     async fn prepare_clone(
         &self,
         volume_id: &str,
@@ -517,6 +522,12 @@ impl StorageBackend for Box<dyn StorageBackend> {
         // would silently disable the detached-carrier fallback in the field
         // while direct-construction tests kept passing.
         (**self).serves_detached_local_carrier()
+    }
+
+    async fn note_volume_class(&self, volume_id: &str, class: &str) {
+        // #946: same forwarding rule as above — the boxed production shape
+        // must repopulate the class registry on startup hydration.
+        (**self).note_volume_class(volume_id, class).await
     }
 }
 

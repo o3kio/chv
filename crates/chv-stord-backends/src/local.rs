@@ -71,9 +71,10 @@ fn class_is_served_by_local_backend(class: &str) -> bool {
     matches!(class, "local" | "local-file" | "localdisk" | "nfs")
 }
 
-/// E07.5/#939: map a volume-create/open/copy error that says the filesystem
-/// is full or a quota is exhausted to a structured capacity refusal instead of
-/// a generic backend/I/O failure.
+/// E07.5/#939: map a volume-create/open/receiving error that says the
+/// filesystem is full or a quota is exhausted to a structured capacity refusal
+/// instead of a generic backend/I/O failure. (The copy path has its own
+/// `copy_capacity_error`, which also threads the operation kind and class.)
 ///
 /// Both `ENOSPC` (filesystem full) and `EDQUOT` (project/user quota exhausted)
 /// are resource-exhaustion conditions: retrying the same write cannot succeed
@@ -86,10 +87,7 @@ fn capacity_exhausted_error(
     context: &str,
     error: &std::io::Error,
 ) -> Option<ChvError> {
-    let resource_exhausted = error.kind() == std::io::ErrorKind::StorageFull
-        || error.kind() == std::io::ErrorKind::QuotaExceeded
-        || matches!(error.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT));
-    if !resource_exhausted {
+    if !is_capacity_exhaustion(error) {
         return None;
     }
     let reason = if class == "nfs" {
@@ -98,6 +96,97 @@ fn capacity_exhausted_error(
         format!("CAPACITY_EXHAUSTED: {context}: {error}")
     };
     Some(ChvError::ResourceExhausted { reason })
+}
+
+/// `ENOSPC` (filesystem full) and `EDQUOT` (project/user quota exhausted) are
+/// resource-exhaustion conditions: retrying the same write cannot succeed
+/// until capacity is freed. Shared by the open/create/receiving mapping above
+/// and the copy-time mapping below.
+fn is_capacity_exhaustion(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::StorageFull
+        || error.kind() == std::io::ErrorKind::QuotaExceeded
+        || matches!(error.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT))
+}
+
+/// The operation whose copy step ran out of capacity. The label is the
+/// contract's operation name, so the reason reads `... for snapshot/clone/
+/// restore`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopyOp {
+    Snapshot,
+    Clone,
+    Restore,
+}
+
+impl CopyOp {
+    fn label(self) -> &'static str {
+        match self {
+            CopyOp::Snapshot => "snapshot",
+            CopyOp::Clone => "clone",
+            CopyOp::Restore => "restore",
+        }
+    }
+}
+
+/// The operation kind and storage class of a copy step (#946). Threading both
+/// lets a mid-copy capacity failure name the same contract refusal the
+/// pre-copy check uses (`CLONE_CAPACITY`) and the `nfs` class's
+/// `NFS_CAPACITY_EXHAUSTED` prefix, instead of the class-agnostic generic
+/// `CAPACITY_EXHAUSTED` reason.
+#[derive(Debug, Clone, Copy)]
+struct CopyContext<'a> {
+    op: CopyOp,
+    volume_id: &'a str,
+    class: &'a str,
+}
+
+impl<'a> CopyContext<'a> {
+    fn new(op: CopyOp, volume_id: &'a str, class: &'a str) -> Self {
+        Self {
+            op,
+            volume_id,
+            class,
+        }
+    }
+
+    #[cfg(test)]
+    fn local(op: CopyOp, volume_id: &'a str) -> Self {
+        Self::new(op, volume_id, "local")
+    }
+
+    fn label(self) -> &'static str {
+        self.op.label()
+    }
+}
+
+/// Map a capacity failure from one copy/publish step to the operation's
+/// contract refusal. `nfs` and every non-clone operation stay
+/// `ResourceExhausted`; a clone names `CloneCapacity` (the same refusal the
+/// pre-copy check produces). Non-capacity errors return `None` so the caller
+/// keeps its existing backend-unavailable mapping.
+fn copy_capacity_error(
+    ctx: CopyContext<'_>,
+    context: &str,
+    error: &std::io::Error,
+) -> Option<ChvError> {
+    if !is_capacity_exhaustion(error) {
+        return None;
+    }
+    let step = format!("{context} for {}", ctx.label());
+    if ctx.class == "nfs" {
+        return Some(ChvError::ResourceExhausted {
+            reason: format!("NFS_CAPACITY_EXHAUSTED: {step}: {error}"),
+        });
+    }
+    match ctx.op {
+        CopyOp::Clone => Some(ChvError::CloneCapacity {
+            volume_id: ctx.volume_id.to_string(),
+            reason: format!("{step}: {error}"),
+        }),
+        _ => Some(ChvError::ResourceExhausted {
+            reason: format!("CAPACITY_EXHAUSTED: {step}: {error}"),
+        }),
+    }
 }
 
 struct DirtyTracker {
@@ -473,18 +562,18 @@ impl Drop for CopyTempGuard {
 /// unlinks; a drop after it may publish a complete, fsynced artifact, never a
 /// partial one.
 async fn copy_file_cancellation_safe(
+    ctx: CopyContext<'_>,
     source: &Path,
     temp: &Path,
     dest: &Path,
-    op_label: &str,
 ) -> Result<(), ChvError> {
     let mut source_file = tokio::fs::File::open(source)
         .await
-        .map_err(|e| LocalFileBackend::copy_error(op_label, "failed to open copy source", &e))?;
+        .map_err(|e| LocalFileBackend::copy_error(ctx, "failed to open copy source", &e))?;
     let source_permissions = source_file
         .metadata()
         .await
-        .map_err(|e| LocalFileBackend::copy_error(op_label, "failed to read source metadata", &e))?
+        .map_err(|e| LocalFileBackend::copy_error(ctx, "failed to read source metadata", &e))?
         .permissions();
 
     // Create the guard and the temp synchronously in this poll; see the
@@ -495,23 +584,22 @@ async fn copy_file_cancellation_safe(
         .create(true)
         .truncate(true)
         .open(temp)
-        .map_err(|e| {
-            LocalFileBackend::copy_error(op_label, "failed to create copy temporary", &e)
-        })?;
+        .map_err(|e| LocalFileBackend::copy_error(ctx, "failed to create copy temporary", &e))?;
     let mut temp_file = tokio::fs::File::from_std(std_temp);
 
     let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
     loop {
-        let read = source_file.read(&mut buffer).await.map_err(|e| {
-            LocalFileBackend::copy_error(op_label, "failed to read copy source", &e)
-        })?;
+        let read = source_file
+            .read(&mut buffer)
+            .await
+            .map_err(|e| LocalFileBackend::copy_error(ctx, "failed to read copy source", &e))?;
         if read == 0 {
             break;
         }
         temp_file
             .write_all(&buffer[..read])
             .await
-            .map_err(|e| LocalFileBackend::copy_error(op_label, "failed to write copy", &e))?;
+            .map_err(|e| LocalFileBackend::copy_error(ctx, "failed to write copy", &e))?;
         // Test-only suspend point: guarantees a cancellation test can observe
         // its own partially copied temp without timing sleeps.
         #[cfg(test)]
@@ -526,7 +614,7 @@ async fn copy_file_cancellation_safe(
     temp_file
         .flush()
         .await
-        .map_err(|e| LocalFileBackend::copy_error(op_label, "failed to flush copy", &e))?;
+        .map_err(|e| LocalFileBackend::copy_error(ctx, "failed to flush copy", &e))?;
     // Preserve `std::fs::copy` semantics: publish the source's mode, not the
     // umask-filtered default from OpenOptions. Apply it only after the data is
     // complete in the temp and before the durability barrier and publish, so a
@@ -537,18 +625,16 @@ async fn copy_file_cancellation_safe(
     temp_file
         .set_permissions(source_permissions)
         .await
-        .map_err(|e| {
-            LocalFileBackend::copy_error(op_label, "failed to set copy permissions", &e)
-        })?;
+        .map_err(|e| LocalFileBackend::copy_error(ctx, "failed to set copy permissions", &e))?;
     temp_file
         .sync_all()
         .await
-        .map_err(|e| LocalFileBackend::copy_error(op_label, "failed to fsync copy", &e))?;
+        .map_err(|e| LocalFileBackend::copy_error(ctx, "failed to fsync copy", &e))?;
     // Close the write handle before publishing; `rename` is still atomic.
     drop(temp_file);
     tokio::fs::rename(temp, dest)
         .await
-        .map_err(|e| LocalFileBackend::copy_error(op_label, "failed to publish artifact", &e))?;
+        .map_err(|e| LocalFileBackend::copy_error(ctx, "failed to publish artifact", &e))?;
     // The rename is the publish point; from here the final name owns the
     // artifact and the temporary path must not be removed.
     temp_guard.disarm();
@@ -564,6 +650,11 @@ async fn copy_file_cancellation_safe(
 pub struct LocalFileBackend {
     runtime_dir: PathBuf,
     dirty_trackers: Arc<RwLock<HashMap<String, DirtyTracker>>>,
+    /// Storage class per open volume (#946), recorded by `open` and cleared by
+    /// `destroy_impl`. The copy path is class-agnostic (it takes a handle), so
+    /// this registry is how a mid-copy capacity failure names the `nfs`
+    /// contract prefix instead of assuming `local`.
+    volume_classes: Arc<RwLock<HashMap<String, String>>>,
 }
 
 impl LocalFileBackend {
@@ -571,7 +662,27 @@ impl LocalFileBackend {
         Self {
             runtime_dir,
             dirty_trackers: Arc::new(RwLock::new(HashMap::new())),
+            volume_classes: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    /// The storage class recorded for an open volume, defaulting to `local`
+    /// when the volume was never opened through this backend (the copy path's
+    /// historic assumption).
+    async fn volume_class(&self, volume_id: &str) -> String {
+        self.volume_classes
+            .read()
+            .await
+            .get(volume_id)
+            .cloned()
+            .unwrap_or_else(|| "local".to_string())
+    }
+
+    async fn record_volume_class(&self, volume_id: &str, class: &str) {
+        self.volume_classes
+            .write()
+            .await
+            .insert(volume_id.to_string(), class.to_string());
     }
 
     fn resolve_path(&self, locator: &BackendLocator) -> PathBuf {
@@ -800,19 +911,18 @@ impl LocalFileBackend {
     /// `{volume_id}-{snapshot_name}.img` (the name `restore_snapshot`
     /// and `delete_snapshot` navigate); only the clone dest changed.
     // The statfs hook is injected so the shared-storage refusal can be pinned
-    // without an NFS server (same seam as `verify_nfs_export_with`); one more
-    // argument than clippy's default budget is deliberate.
-    #[allow(clippy::too_many_arguments)]
+    // without an NFS server (same seam as `verify_nfs_export_with`).
     async fn copy_volume(
         &self,
-        volume_id: &str,
+        ctx: CopyContext<'_>,
         handle: &str,
         dest_file: &str,
-        op_label: &str,
         qcow2_reason: &str,
         require_capacity: bool,
         statfs: fn(&Path) -> std::io::Result<(i64, u64)>,
     ) -> Result<(), ChvError> {
+        let volume_id = ctx.volume_id;
+        let op_label = ctx.label();
         Self::require_safe_name(dest_file, "dest_file")?;
         let prefix = format!("local-{}-", volume_id);
         if !handle.starts_with(&prefix) {
@@ -919,7 +1029,7 @@ impl LocalFileBackend {
             }
         }
 
-        let dest = self.copy_to_part(&path, dest_file, op_label).await?;
+        let dest = self.copy_to_part(&path, dest_file, ctx).await?;
 
         info!(
             volume_id,
@@ -947,13 +1057,13 @@ impl LocalFileBackend {
         &self,
         source: &Path,
         dest_file: &str,
-        op_label: &str,
+        ctx: CopyContext<'_>,
     ) -> Result<PathBuf, ChvError> {
         let dest = self.runtime_dir.join(dest_file);
         let part = self
             .runtime_dir
             .join(format!(".{}.{}.part", dest_file, std::process::id()));
-        copy_file_cancellation_safe(source, &part, &dest, op_label).await?;
+        copy_file_cancellation_safe(ctx, source, &part, &dest).await?;
         Ok(dest)
     }
 
@@ -963,13 +1073,14 @@ impl LocalFileBackend {
     /// copy cannot succeed until capacity is freed (retry after remediation),
     /// so flattening it to `RUNTIME_UNAVAILABLE` misclassifies the cause.
     /// Every other I/O error keeps the existing backend-unavailable mapping.
-    fn copy_error(op_label: &str, action: &str, error: &std::io::Error) -> ChvError {
-        let context = format!("{action} for {op_label}");
-        capacity_exhausted_error("", &context, error).unwrap_or_else(|| {
-            ChvError::BackendUnavailable {
-                backend: "local".to_string(),
-                reason: format!("{context}: {error}"),
-            }
+    ///
+    /// #946: the capacity refusal carries the operation kind and storage
+    /// class — `CLONE_CAPACITY` for a clone, `NFS_CAPACITY_EXHAUSTED` for the
+    /// `nfs` class — instead of the class-agnostic generic reason.
+    fn copy_error(ctx: CopyContext<'_>, action: &str, error: &std::io::Error) -> ChvError {
+        copy_capacity_error(ctx, action, error).unwrap_or_else(|| ChvError::BackendUnavailable {
+            backend: "local".to_string(),
+            reason: format!("{action} for {}: {error}", ctx.label()),
         })
     }
 
@@ -1118,6 +1229,7 @@ impl LocalFileBackend {
         // can never outlive the backing file.
         let handle = format!("local-{}-{}", volume_id, locator.locator);
         self.dirty_trackers.write().await.remove(&handle);
+        self.volume_classes.write().await.remove(volume_id);
         Ok(())
     }
 }
@@ -1339,6 +1451,12 @@ impl StorageBackend for LocalFileBackend {
                     reason: format!("spawn_blocking join error: {e}"),
                 })?;
         let attachment_handle = format!("local-{}-{}", volume_id, locator.locator);
+
+        // Record the class so a later copy failure can name the operation's
+        // contract prefix (#946). Cleared on destroy, not on close: a close
+        // can precede the snapshot/clone copy of a detached volume.
+        self.record_volume_class(volume_id, &locator.backend_class)
+            .await;
 
         Ok(VolumeExport {
             export_kind,
@@ -1617,6 +1735,12 @@ impl StorageBackend for LocalFileBackend {
         true
     }
 
+    async fn note_volume_class(&self, volume_id: &str, class: &str) {
+        // #946: startup hydration and the idempotent-open shortcut skip
+        // `open`, so they repopulate the registry through this hook.
+        self.record_volume_class(volume_id, class).await;
+    }
+
     async fn prepare_snapshot(
         &self,
         volume_id: &str,
@@ -1625,13 +1749,13 @@ impl StorageBackend for LocalFileBackend {
         snapshot_name: &str,
     ) -> Result<(), ChvError> {
         Self::require_safe_name(snapshot_name, "snapshot_name")?;
+        let class = self.volume_class(volume_id).await;
         self.copy_volume(
-            volume_id,
+            CopyContext::new(CopyOp::Snapshot, volume_id, &class),
             handle,
             // Snapshots keep the legacy `{volume_id}-{name}.img` — the
             // name restore_snapshot/delete_snapshot navigate.
             &format!("{}-{}.img", volume_id, snapshot_name),
-            "snapshot",
             "qcow2 snapshot not supported",
             false,
             statfs_export,
@@ -1655,11 +1779,11 @@ impl StorageBackend for LocalFileBackend {
         // has a volumes row, and rows are never deleted), so the name
         // cannot collide with a live volume's carrier file.
         Self::require_safe_name(clone_name, "clone_name")?;
+        let class = self.volume_class(volume_id).await;
         self.copy_volume(
-            volume_id,
+            CopyContext::new(CopyOp::Clone, volume_id, &class),
             handle,
             &format!("{}.img", clone_name),
-            "clone",
             "qcow2 clone not supported",
             true,
             statfs_export,
@@ -1718,7 +1842,14 @@ impl StorageBackend for LocalFileBackend {
         // EDQUOT now map through `copy_error` to `ResourceExhausted`, matching
         // snapshot/clone instead of the old `BackendUnavailable`.
         let restore_tmp = path.with_extension("img.restore-tmp");
-        copy_file_cancellation_safe(&snap, &restore_tmp, &path, "restore").await?;
+        let class = self.volume_class(volume_id).await;
+        copy_file_cancellation_safe(
+            CopyContext::new(CopyOp::Restore, volume_id, &class),
+            &snap,
+            &restore_tmp,
+            &path,
+        )
+        .await?;
 
         info!(
             volume_id,
@@ -2215,7 +2346,11 @@ mod tests {
             std::io::Error::from_raw_os_error(libc::ENOSPC),
             std::io::Error::from_raw_os_error(libc::EDQUOT),
         ] {
-            let error = LocalFileBackend::copy_error("snapshot", "failed to copy file", &exhausted);
+            let error = LocalFileBackend::copy_error(
+                CopyContext::local(CopyOp::Snapshot, "vol-1"),
+                "failed to copy file",
+                &exhausted,
+            );
             assert!(
                 matches!(error, ChvError::ResourceExhausted { .. }),
                 "capacity failure must be resource exhausted, got {error:?}"
@@ -2232,10 +2367,158 @@ mod tests {
         }
 
         let denied = std::io::Error::from_raw_os_error(libc::EACCES);
-        let error = LocalFileBackend::copy_error("snapshot", "failed to copy file", &denied);
+        let error = LocalFileBackend::copy_error(
+            CopyContext::local(CopyOp::Snapshot, "vol-1"),
+            "failed to copy file",
+            &denied,
+        );
         assert!(
             matches!(error, ChvError::BackendUnavailable { .. }),
             "a non-capacity I/O error keeps the backend-unavailable class, got {error:?}"
+        );
+    }
+
+    /// #946: a clone copy that runs out of capacity names the same
+    /// `CLONE_CAPACITY` refusal the pre-copy check produces, for every
+    /// capacity error shape. A non-capacity error keeps the backend mapping.
+    #[test]
+    fn copy_error_for_a_clone_names_the_clone_capacity_refusal() {
+        for exhausted in [
+            std::io::Error::from_raw_os_error(libc::ENOSPC),
+            std::io::Error::from_raw_os_error(libc::EDQUOT),
+            std::io::Error::from(std::io::ErrorKind::StorageFull),
+            std::io::Error::from(std::io::ErrorKind::QuotaExceeded),
+        ] {
+            let error = LocalFileBackend::copy_error(
+                CopyContext::local(CopyOp::Clone, "vol-1"),
+                "failed to write copy",
+                &exhausted,
+            );
+            assert!(
+                matches!(error, ChvError::CloneCapacity { .. }),
+                "a clone capacity failure must be the clone refusal, got {error:?}"
+            );
+            assert_eq!(error.error_code(), chv_errors::ErrorCode::CLONE_CAPACITY);
+            assert!(
+                error.to_string().contains("for clone"),
+                "the reason must name the clone copy step: {error}"
+            );
+        }
+
+        let denied = std::io::Error::from_raw_os_error(libc::EACCES);
+        let error = LocalFileBackend::copy_error(
+            CopyContext::local(CopyOp::Clone, "vol-1"),
+            "failed to write copy",
+            &denied,
+        );
+        assert!(
+            matches!(error, ChvError::BackendUnavailable { .. }),
+            "a non-capacity I/O error keeps the backend-unavailable class, got {error:?}"
+        );
+    }
+
+    /// #946: an `nfs` copy that runs out of capacity names the storage-profile
+    /// contract's `NFS_CAPACITY_EXHAUSTED` prefix regardless of the operation
+    /// kind, and never claims the clone refusal. Restore is included because
+    /// it is the only `nfs` copy path not fenced by #968.
+    #[test]
+    fn copy_error_for_an_nfs_class_names_nfs_capacity_exhausted() {
+        for op in [CopyOp::Snapshot, CopyOp::Clone, CopyOp::Restore] {
+            let exhausted = std::io::Error::from_raw_os_error(libc::ENOSPC);
+            let error = LocalFileBackend::copy_error(
+                CopyContext::new(op, "vol-1", "nfs"),
+                "failed to write copy",
+                &exhausted,
+            );
+            assert!(
+                matches!(error, ChvError::ResourceExhausted { .. }),
+                "an nfs capacity failure stays resource exhausted, got {error:?}"
+            );
+            let message = error.to_string();
+            assert!(
+                message.contains("NFS_CAPACITY_EXHAUSTED:"),
+                "nfs must carry the contract prefix: {message}"
+            );
+            assert!(
+                !message.contains("CLONE_CAPACITY"),
+                "an nfs copy must not claim the clone code: {message}"
+            );
+        }
+
+        let denied = std::io::Error::from_raw_os_error(libc::EACCES);
+        let error = LocalFileBackend::copy_error(
+            CopyContext::new(CopyOp::Snapshot, "vol-1", "nfs"),
+            "failed to write copy",
+            &denied,
+        );
+        assert!(
+            matches!(error, ChvError::BackendUnavailable { .. }),
+            "a non-capacity I/O error keeps the backend-unavailable class, got {error:?}"
+        );
+    }
+
+    /// #946: a volume is unknown only when it was never opened through this
+    /// process and no hydrated session supplied its class — the #967
+    /// sessionless detached carrier. For that shape the historic `local`
+    /// assumption still applies; it is not a fallback for lost state.
+    #[tokio::test]
+    async fn volume_class_defaults_to_local_for_a_never_opened_volume() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        assert_eq!(backend.volume_class("vol-never-opened").await, "local");
+    }
+
+    /// #946: `note_volume_class` is the restart/idempotent-open repopulation
+    /// hook; it records a non-default class without reopening the volume.
+    #[tokio::test]
+    async fn note_volume_class_repopulates_the_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        backend.note_volume_class("vol-1", "nfs").await;
+        assert_eq!(backend.volume_class("vol-1").await, "nfs");
+    }
+
+    /// #946: the registry lifecycle. `open` records the locator's class,
+    /// `close` retains it (a detached volume may snapshot/clone after the
+    /// session closes), and `destroy` removes the entry.
+    #[tokio::test]
+    async fn local_backend_class_registry_survives_close_and_clears_on_destroy() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        std::fs::write(dir.path().join("vol.img"), b"payload").unwrap();
+        let locator = BackendLocator {
+            backend_class: "local".to_string(),
+            locator: "vol.img".to_string(),
+            options: Default::default(),
+        };
+
+        let export = backend
+            .open("vol-1", &locator, &DevicePolicy::default())
+            .await
+            .unwrap();
+        assert_eq!(backend.volume_class("vol-1").await, "local");
+
+        // Simulate a rehydrated non-default class, then close: it survives.
+        backend.note_volume_class("vol-1", "nfs").await;
+        backend
+            .close("vol-1", &export.attachment_handle)
+            .await
+            .unwrap();
+        assert_eq!(
+            backend.volume_class("vol-1").await,
+            "nfs",
+            "close must not drop the class: a detached volume may copy after it"
+        );
+
+        backend.destroy("vol-1", &locator).await.unwrap();
+        assert!(
+            backend.volume_classes.read().await.get("vol-1").is_none(),
+            "destroy must remove the class entry"
+        );
+        assert_eq!(
+            backend.volume_class("vol-1").await,
+            "local",
+            "a destroyed volume falls back to the historic default"
         );
     }
 
@@ -2585,10 +2868,9 @@ mod tests {
         let backend = LocalFileBackend::new(runtime.path().to_path_buf());
         let error = backend
             .copy_volume(
-                "vol-1",
+                CopyContext::local(CopyOp::Snapshot, "vol-1"),
                 &format!("local-vol-1-{}", source.display()),
                 "vol-1-snap1.img",
-                "snapshot",
                 "qcow2 snapshot not supported",
                 false,
                 |_| Ok((i64::from(NFS_SUPER_MAGIC), 0)),
@@ -2625,10 +2907,9 @@ mod tests {
         let backend = LocalFileBackend::new(runtime.path().to_path_buf());
         let error = backend
             .copy_volume(
-                "vol-1",
+                CopyContext::local(CopyOp::Clone, "vol-1"),
                 &format!("local-vol-1-{}", shared.path().join("vol.img").display()),
                 "clone1.img",
-                "clone",
                 "qcow2 clone not supported",
                 true,
                 |_| Ok((i64::from(NFS_SUPER_MAGIC), 0)),
@@ -2658,10 +2939,9 @@ mod tests {
         let backend = LocalFileBackend::new(runtime.path().to_path_buf());
         let error = backend
             .copy_volume(
-                "vol-1",
+                CopyContext::local(CopyOp::Snapshot, "vol-1"),
                 &format!("local-vol-1-{}", source.display()),
                 "vol-1-snap1.img",
-                "snapshot",
                 "qcow2 snapshot not supported",
                 false,
                 |_| Ok((i64::from(NFS_SUPER_MAGIC), 0)),
@@ -2688,10 +2968,9 @@ mod tests {
         let backend = LocalFileBackend::new(runtime.path().to_path_buf());
         let error = backend
             .copy_volume(
-                "vol-1",
+                CopyContext::local(CopyOp::Snapshot, "vol-1"),
                 &format!("local-vol-1-{}", source.display()),
                 "vol-1-snap1.img",
-                "snapshot",
                 "qcow2 snapshot not supported",
                 false,
                 |_| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
@@ -2854,6 +3133,101 @@ mod tests {
         );
     }
 
+    /// #946: the clone analogue of
+    /// `local_backend_mid_copy_failure_leaves_no_final_artifact`. The pre-copy
+    /// capacity probe passes, then the write to the `/dev/full`-backed `.part`
+    /// returns ENOSPC. A clone must surface the `CLONE_CAPACITY` contract
+    /// refusal (not the generic `RESOURCE_EXHAUSTED`), and still leave no
+    /// artifact behind.
+    #[tokio::test]
+    async fn local_backend_mid_copy_clone_failure_names_the_clone_capacity_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vol.img");
+        {
+            let mut f = std::fs::File::create(&path).unwrap();
+            f.write_all(&[7u8; 4096]).unwrap();
+        }
+        let part = dir
+            .path()
+            .join(format!(".clone1.img.{}.part", std::process::id()));
+        std::os::unix::fs::symlink("/dev/full", &part).unwrap();
+
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        let ownership = chv_common::AttachmentOwnership {
+            vm_id: "vm-1".to_string(),
+            operation_id: None,
+            requester: None,
+        };
+        let error = backend
+            .prepare_clone("vol-1", "local-vol-1-vol.img", ownership, "clone1")
+            .await
+            .expect_err("a write failure must fail the clone");
+        assert!(
+            matches!(error, ChvError::CloneCapacity { .. }),
+            "ENOSPC during a clone copy must be the clone refusal, got {error:?}"
+        );
+        assert_eq!(error.error_code(), chv_errors::ErrorCode::CLONE_CAPACITY);
+        assert!(
+            !dir.path().join("clone1.img").exists(),
+            "no final clone artifact may appear after a failed copy"
+        );
+        assert!(
+            !part.exists(),
+            "the failed copy must remove its .part entry"
+        );
+    }
+
+    /// #946: a snapshot copy of a volume recorded as the `nfs` class names the
+    /// storage-profile contract prefix. The source is on a local filesystem so
+    /// the #968 source-fence does not fire; only the recorded class decides
+    /// the refusal text.
+    #[tokio::test]
+    async fn local_backend_mid_copy_nfs_class_failure_names_nfs_capacity_exhausted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vol.img");
+        {
+            let mut f = std::fs::File::create(&path).unwrap();
+            f.write_all(&[7u8; 4096]).unwrap();
+        }
+        let part = dir
+            .path()
+            .join(format!(".vol-1-snap1.img.{}.part", std::process::id()));
+        std::os::unix::fs::symlink("/dev/full", &part).unwrap();
+
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        backend
+            .volume_classes
+            .write()
+            .await
+            .insert("vol-1".to_string(), "nfs".to_string());
+        let ownership = chv_common::AttachmentOwnership {
+            vm_id: "vm-1".to_string(),
+            operation_id: None,
+            requester: None,
+        };
+        let error = backend
+            .prepare_snapshot("vol-1", "local-vol-1-vol.img", ownership, "snap1")
+            .await
+            .expect_err("a write failure must fail the snapshot");
+        assert!(
+            matches!(error, ChvError::ResourceExhausted { .. }),
+            "an nfs capacity failure stays resource exhausted, got {error:?}"
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("NFS_CAPACITY_EXHAUSTED:"),
+            "an nfs-class copy must carry the contract prefix: {message}"
+        );
+        assert!(
+            !dir.path().join("vol-1-snap1.img").exists(),
+            "no final artifact may appear after a failed copy"
+        );
+        assert!(
+            !part.exists(),
+            "the failed copy must remove its .part entry"
+        );
+    }
+
     /// #956: an unarmed guard removes the temporary on drop, covering the
     /// cancellation/early-return/panic paths that never reach an error branch.
     #[test]
@@ -2903,7 +3277,11 @@ mod tests {
             std::fs::set_permissions(&source, std::fs::Permissions::from_mode(mode)).unwrap();
 
             let dest = backend
-                .copy_to_part(&source, &format!("copied-{mode:o}.img"), "snapshot")
+                .copy_to_part(
+                    &source,
+                    &format!("copied-{mode:o}.img"),
+                    CopyContext::local(CopyOp::Snapshot, "vol-1"),
+                )
                 .await
                 .unwrap();
 
@@ -2963,7 +3341,11 @@ mod tests {
         let final_artifact = dir.path().join("vol-1-snap1.img");
         let chunks = register_copy_hook(&part);
 
-        let mut future = Box::pin(backend.copy_to_part(&source, "vol-1-snap1.img", "snapshot"));
+        let mut future = Box::pin(backend.copy_to_part(
+            &source,
+            "vol-1-snap1.img",
+            CopyContext::local(CopyOp::Snapshot, "vol-1"),
+        ));
         let mut context = Context::from_waker(Waker::noop());
 
         // The first polls schedule the blocking-pool source open; yield to let

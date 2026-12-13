@@ -2173,9 +2173,11 @@ mod tests {
             }),
             RuntimeFailure::ResourceExhausted
         ));
-        // #939: a copy-time ENOSPC/EDQUOT arrives as `ResourceExhausted`
-        // (not `CloneCapacity`) and must keep that class instead of
-        // becoming `RuntimeUnavailable`.
+        // #939/#946: a copy-time local-class clone ENOSPC/EDQUOT now arrives
+        // as `CloneCapacity`; a snapshot/restore copy-time one, and an
+        // `nfs`-class clone (the storage-profile prefix takes precedence),
+        // stay `ResourceExhausted`. Both keep the resource-exhausted class
+        // instead of becoming `RuntimeUnavailable`.
         assert!(matches!(
             CloudHypervisorCoreRuntime::map_err(ChvError::ResourceExhausted {
                 reason: "CAPACITY_EXHAUSTED: failed to copy file for snapshot: \

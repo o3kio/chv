@@ -89,7 +89,15 @@ impl<B: StorageBackend> StorageServer<B> {
                     Ok(sessions) => {
                         let table = self.inner.sessions();
                         for s in sessions {
+                            let volume_id = s.volume_id.clone();
+                            let backend_class = s.backend_class.clone();
                             table.upsert(s);
+                            // #946: the class registry is process memory;
+                            // rebuild it from the durable session so a copy
+                            // after a restart still names the class.
+                            self.inner
+                                .note_hydrated_volume_class(&volume_id, &backend_class)
+                                .await;
                         }
                         info!(count = table.list().len(), "hydrated sessions from SQLite");
                     }
