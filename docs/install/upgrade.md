@@ -132,10 +132,11 @@ artifacts listed in `SHA256SUMS` (the release also carries a guest monitoring
 agent package). To verify signatures as well as checksums, follow
 [Verify Release Artifacts](../release/verify-release-artifacts.md).
 
-### 2. Stop the services (recommended)
+### 2. Stop the services (required before replacing binaries)
 
-If you already stopped them for the backup, skip this. Stop in reverse
-dependency order:
+Stopping is part of the same-build contract: the control plane and agent must
+not run from different builds. If you already stopped them for the backup, skip
+this. Stop in reverse dependency order:
 
 ```bash
 sudo systemctl stop chv-agent chv-stord chv-nwd chv-controlplane

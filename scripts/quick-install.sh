@@ -2498,13 +2498,16 @@ main() {
     install_dependencies
     # Same-build contract (#1036/#1042): `BOOT_DID_NOT_EXECUTE` is only safe
     # when the control plane and agent are the same build. Package managers do
-    # not stop services on upgrade, so an existing install must stop all four
-    # before the binaries are replaced; start_services/start_agent restart them
-    # in the documented order afterwards. A fresh install has nothing running.
-    if [ "$FRESH_INSTALL" != "1" ]; then
+    # not stop services on upgrade, so any active unit must be stopped before
+    # the binaries are replaced; start_services/start_agent restart them in the
+    # documented order afterwards. Checking is-active instead of FRESH_INSTALL
+    # covers the --force live-database/partial-deployment path, where the flag
+    # says fresh but the old units may still be running.
+    if systemctl is-active --quiet chv-agent chv-stord chv-nwd chv-controlplane 2>/dev/null; then
         info "Stopping CHV services before replacing the build (same-build contract)..."
-        if ! systemctl stop chv-agent chv-stord chv-nwd chv-controlplane; then
-            warn "Failed to stop every CHV service; continuing with the upgrade so the package manager can finish. Restart in the documented order afterwards."
+        systemctl stop chv-agent chv-stord chv-nwd chv-controlplane 2>/dev/null || true
+        if systemctl is-active --quiet chv-agent chv-stord chv-nwd chv-controlplane 2>/dev/null; then
+            fatal "CHV services are still active after stop; refusing to replace the binaries and create a mixed-build window. Stop them and re-run."
         fi
     fi
     install_artifacts

@@ -703,17 +703,31 @@ class CellHvCorePackagingTests(unittest.TestCase):
         main_body = re.search(r"^main\(\) \{(.*?)^\}", quick, re.S | re.M)
         self.assertIsNotNone(main_body, "main() not found")
         body = main_body.group(1)
+        check = body.index("check_existing_install")
+        deps = body.index("install_dependencies")
         stop = body.index(
             "systemctl stop chv-agent chv-stord chv-nwd chv-controlplane"
         )
         install = body.index("\n    install_artifacts\n")
+        self.assertLess(check, stop)
+        self.assertLess(deps, stop)
         self.assertLess(stop, install, "services must stop before install_artifacts")
-        guard = body[max(0, stop - 400):stop]
-        self.assertIn('[ "$FRESH_INSTALL" != "1" ]', guard)
+        guard = body[max(0, stop - 500):stop]
+        # Both the pre-stop probe and the after-stop refusal must gate on the
+        # actual unit state: FRESH_INSTALL=1 is also set on the --force
+        # live-database path, where the old units may still be running.
+        self.assertIn(
+            "systemctl is-active --quiet chv-agent chv-stord chv-nwd chv-controlplane",
+            guard,
+        )
+        after = body[stop:install]
+        self.assertIn("still active after stop", after)
+        self.assertIn("fatal ", after)
 
         docs = (ROOT / "docs/install/upgrade.md").read_text()
-        self.assertIn("(step 2), replace the packages", docs)
-        self.assertIn("`scripts/quick-install.sh` stops all", docs)
+        self.assertRegex(docs, r"\(step 2\),\s+replace the packages")
+        self.assertRegex(docs, r"quick-install\.sh`\s+stops all")
+        self.assertRegex(docs, r"required before replacing binaries")
 
     def test_removal_paths_terminate_vms_left_running_by_the_agent(self):
         # `KillMode=process` lets VMMs outlive chv-agent by design, so every
