@@ -4,6 +4,7 @@ use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 
 pub mod resources;
+pub mod seed;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct VmInfo {

@@ -181,6 +181,32 @@ Changing boot mode MUST NOT copy or rewrite the root volume as an implicit side 
 
 Image preparation MAY read an image to extract boot artifacts. It MUST NOT patch the image to satisfy direct kernel boot.
 
+### 8.1 Seed image sizing
+
+When the root volume is provisioned from a seed image, the requested capacity
+(`disk_size_gb` at the VM-create surface, `size_bytes` on the agent disk spec)
+MUST be at least the length the seed will occupy once materialized:
+
+- a raw seed's on-disk length;
+- a qcow2 seed's **virtual** size (the conversion output), not its smaller
+  container length.
+
+A smaller request MUST be refused before the agent journals the create (the API
+has already accepted the operation): on the `legacy` authority path the agent's
+generation-1 preflight returns an in-band `Failed` / `INVALID_ARGUMENT` ack
+naming the requested and seed sizes; the core-managed path already refuses
+deterministically at create. The VM MUST NOT be advertised as `Running` when the
+seed cannot be materialized, and a terminal create failure MUST release only
+boot volumes that were never materialized (see the #792 retention contract).
+
+The preflight applies only when the destination artifact does not exist yet —
+the same condition under which stord seeds a volume. An already-materialized
+volume is left untouched and is not compared against the seed.
+
+The preflight and the stord materialization guard MUST use the same shared
+sizing rule so they cannot drift. A qcow2 seed requires `qemu-img`
+(`qemu-utils`) on the node; a raw seed is stat-only.
+
 ## 9. Artifact materialization
 
 The node resolves artifacts into a managed artifact root.

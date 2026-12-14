@@ -251,6 +251,25 @@ pub struct DesiredStateFragment {
     pub updated_by: String,
 }
 
+/// #1005: node-local proof that this agent saw a VM end here (or refused its
+/// create). `recorded_unix_ms` bounds how long the evidence must be kept.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalVmTombstone {
+    /// `deleted` or `create_refused`.
+    pub reason: String,
+    pub recorded_unix_ms: i64,
+}
+
+/// How long a node-local VM tombstone stays usable for delete convergence.
+/// The control plane retries a lost delete ack on the order of minutes, so a
+/// week is far beyond any retry window while keeping stale local evidence
+/// (which could absorb a misrouted delete) short-lived.
+pub const LOCAL_VM_TOMBSTONE_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+/// Hard cap on retained tombstones; the oldest are evicted first. Eviction
+/// only narrows convergence back to the pre-#1005 behaviour (the runtime
+/// `NotFound` surfaces), so it is safe.
+pub const LOCAL_VM_TOMBSTONE_MAX: usize = 4096;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VmNicAttachment {
     pub nic_id: String,
@@ -558,6 +577,18 @@ pub struct NodeCache {
     /// The legacy migration schema declares and ignores it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pre_existing_volume_generations: BTreeMap<String, BTreeMap<String, String>>,
+    /// #1005: node-local evidence that this agent accepted a create for the
+    /// VM and later deleted it, or refused its create before journaling a
+    /// fragment. A delete must not absorb a runtime `NotFound` for a VM this
+    /// node never heard of (a misrouted delete), but a refused create leaves
+    /// neither a fragment nor a runtime dir — this tombstone is then the only
+    /// local proof, and it also keeps a duplicate delete converging after the
+    /// first success cleared the fragment. Removed when a create for the same
+    /// id is accepted, and bounded by [`LOCAL_VM_TOMBSTONE_TTL_MS`] /
+    /// [`LOCAL_VM_TOMBSTONE_MAX`] so a long-lived node cannot accumulate
+    /// stale local evidence forever.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub local_vm_tombstones: BTreeMap<String, LocalVmTombstone>,
     pub network_generations: HashMap<String, String>,
     pub vm_fragments: HashMap<String, DesiredStateFragment>,
     pub volume_fragments: HashMap<String, DesiredStateFragment>,
@@ -608,6 +639,7 @@ impl NodeCache {
             vm_generations: HashMap::new(),
             volume_generations: HashMap::new(),
             pre_existing_volume_generations: BTreeMap::new(),
+            local_vm_tombstones: BTreeMap::new(),
             network_generations: HashMap::new(),
             vm_fragments: HashMap::new(),
             volume_fragments: HashMap::new(),
@@ -650,6 +682,9 @@ impl NodeCache {
                 ),
             });
         }
+        // #1005: bound retained local VM tombstones across restarts.
+        let mut cache = cache;
+        cache.prune_local_vm_tombstones(chv_common::now_unix_ms());
         Ok(cache)
     }
 
@@ -1096,6 +1131,57 @@ impl NodeCache {
         self.pre_existing_volume_generations.remove(vm_id);
         self.lease_fenced_vms.remove(vm_id);
         self.migration_intents.remove(vm_id);
+    }
+
+    /// Record node-local evidence about this VM (#1005): `reason` is
+    /// `deleted` after a successful/absorbed delete or `create_refused` when a
+    /// create was refused before its fragment was journaled. See
+    /// [`Self::local_vm_tombstones`].
+    pub fn record_local_vm_tombstone(&mut self, vm_id: &str, reason: &str) {
+        let now = chv_common::now_unix_ms();
+        self.local_vm_tombstones.insert(
+            vm_id.to_string(),
+            LocalVmTombstone {
+                reason: reason.to_string(),
+                recorded_unix_ms: now,
+            },
+        );
+        self.prune_local_vm_tombstones(now);
+    }
+
+    /// Drop tombstones past [`LOCAL_VM_TOMBSTONE_TTL_MS`] and, if still over
+    /// [`LOCAL_VM_TOMBSTONE_MAX`], the oldest entries. Called on every record
+    /// and on [`Self::load`] so a long-lived node does not grow or persist an
+    /// unbounded map.
+    pub fn prune_local_vm_tombstones(&mut self, now_unix_ms: i64) {
+        self.local_vm_tombstones.retain(|_, tombstone| {
+            now_unix_ms.saturating_sub(tombstone.recorded_unix_ms) <= LOCAL_VM_TOMBSTONE_TTL_MS
+        });
+        let excess = self
+            .local_vm_tombstones
+            .len()
+            .saturating_sub(LOCAL_VM_TOMBSTONE_MAX);
+        if excess == 0 {
+            return;
+        }
+        let mut by_age: Vec<(i64, String)> = self
+            .local_vm_tombstones
+            .iter()
+            .map(|(id, tombstone)| (tombstone.recorded_unix_ms, id.clone()))
+            .collect();
+        by_age.sort();
+        for (_, id) in by_age.into_iter().take(excess) {
+            self.local_vm_tombstones.remove(&id);
+        }
+    }
+
+    pub fn has_local_vm_tombstone(&self, vm_id: &str) -> bool {
+        self.local_vm_tombstones.contains_key(vm_id)
+    }
+
+    /// A new accepted create supersedes any earlier tombstone for the id.
+    pub fn clear_local_vm_tombstone(&mut self, vm_id: &str) {
+        self.local_vm_tombstones.remove(vm_id);
     }
 
     pub fn vm_attachment_state(&self, vm_id: &str) -> Option<&VmAttachmentState> {
@@ -1794,6 +1880,61 @@ mod tests {
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             CACHE_FILE_MODE
         );
+    }
+
+    /// #1005 review: tombstone evidence must survive the restart that a
+    /// lost-ack delete retry can cross, and must not be retained forever.
+    #[tokio::test]
+    async fn local_vm_tombstones_survive_a_restart_and_expire() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.json");
+        let now = chv_common::now_unix_ms();
+        let mut cache = NodeCache::new("node-1");
+        cache.record_local_vm_tombstone("vm-fresh", "deleted");
+        cache.local_vm_tombstones.insert(
+            "vm-expired".to_string(),
+            LocalVmTombstone {
+                reason: "create_refused".to_string(),
+                recorded_unix_ms: now - LOCAL_VM_TOMBSTONE_TTL_MS - 1,
+            },
+        );
+        cache.save(&path).await.unwrap();
+
+        let loaded = NodeCache::load(&path).await.unwrap();
+        assert!(
+            loaded.has_local_vm_tombstone("vm-fresh"),
+            "a fresh tombstone must survive save/load; that is the retry evidence"
+        );
+        assert_eq!(
+            loaded.local_vm_tombstones["vm-fresh"].reason, "deleted",
+            "the reason round-trips"
+        );
+        assert!(
+            !loaded.has_local_vm_tombstone("vm-expired"),
+            "tombstones past the TTL are pruned on load"
+        );
+    }
+
+    #[test]
+    fn local_vm_tombstones_evict_the_oldest_past_the_cap() {
+        let mut cache = NodeCache::new("node-1");
+        let now = chv_common::now_unix_ms();
+        for index in 0..LOCAL_VM_TOMBSTONE_MAX {
+            cache.local_vm_tombstones.insert(
+                format!("vm-{index:05}"),
+                LocalVmTombstone {
+                    reason: "deleted".to_string(),
+                    recorded_unix_ms: now - 1_000 + index as i64,
+                },
+            );
+        }
+        cache.record_local_vm_tombstone("vm-newest", "deleted");
+        assert_eq!(cache.local_vm_tombstones.len(), LOCAL_VM_TOMBSTONE_MAX);
+        assert!(
+            !cache.has_local_vm_tombstone("vm-00000"),
+            "the oldest entry is evicted first"
+        );
+        assert!(cache.has_local_vm_tombstone("vm-newest"));
     }
 
     #[tokio::test]

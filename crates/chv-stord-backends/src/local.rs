@@ -750,89 +750,17 @@ impl LocalFileBackend {
         }
     }
 
+    /// Delegate to the shared helper so the stord materialisation guard and
+    /// the agent's legacy-create preflight cannot drift (#1005).
     fn detect_kind(path: &std::path::Path) -> String {
-        if let Ok(mut f) = std::fs::File::open(path) {
-            let mut buf = [0u8; 4];
-            if std::io::Read::read_exact(&mut f, &mut buf).is_ok() {
-                // QCOW magic: 'Q', 'F', 'I', 0xfb
-                if &buf == b"QFI\xfb" {
-                    return "qcow2".to_string();
-                }
-            }
-        }
-        "raw".to_string()
+        chv_hypervisor_api::seed::detect_kind(path)
     }
 
-    /// The length the seed will occupy once materialized as the volume's raw
-    /// artifact — before any copy or conversion touches the destination.
-    ///
-    /// A raw seed's length is its on-disk length. A qcow2 seed is converted to
-    /// raw by `convert_qcow2_to_raw`, whose output length is the image's
-    /// virtual size, so query that (via `qemu-img`) instead of the much
-    /// smaller qcow2 container length. Querying it up front lets `open`
-    /// refuse an undersized request before creating any file, temp artifact,
-    /// or session; the conversion itself keeps its existing semantics.
+    /// Delegate to the shared helper so the stord materialisation guard and
+    /// the agent's legacy-create preflight cannot drift (#1005). See
+    /// [`chv_hypervisor_api::seed::seed_materialized_len`] for the rule.
     fn seed_materialized_len(seed_path: &Path) -> Result<u64, ChvError> {
-        if Self::detect_kind(seed_path) == "qcow2" {
-            let output = std::process::Command::new("qemu-img")
-                .args(["info", "-f", "qcow2", "--output=json"])
-                .arg(seed_path)
-                .output();
-            return match output {
-                Ok(out) if out.status.success() => {
-                    let info: serde_json::Value =
-                        serde_json::from_slice(&out.stdout).map_err(|e| {
-                            ChvError::BackendUnavailable {
-                                backend: "local".to_string(),
-                                reason: format!(
-                                    "failed to parse qemu-img info for seed image {}: {}",
-                                    seed_path.display(),
-                                    e
-                                ),
-                            }
-                        })?;
-                    info.get("virtual-size")
-                        .and_then(serde_json::Value::as_u64)
-                        .ok_or_else(|| ChvError::BackendUnavailable {
-                            backend: "local".to_string(),
-                            reason: format!(
-                                "qemu-img info for seed image {} did not report a virtual-size",
-                                seed_path.display()
-                            ),
-                        })
-                }
-                Ok(out) => Err(ChvError::BackendUnavailable {
-                    backend: "local".to_string(),
-                    reason: format!(
-                        "qemu-img info failed for seed image {} with {}: {}",
-                        seed_path.display(),
-                        out.status,
-                        String::from_utf8_lossy(&out.stderr).trim()
-                    ),
-                }),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    Err(ChvError::BackendUnavailable {
-                        backend: "local".to_string(),
-                        reason: "seed image is qcow2 but qemu-img is not installed; install qemu-utils or convert the image to raw".to_string(),
-                    })
-                }
-                Err(e) => Err(ChvError::BackendUnavailable {
-                    backend: "local".to_string(),
-                    reason: format!(
-                        "failed to run qemu-img info for seed image {}: {}",
-                        seed_path.display(),
-                        e
-                    ),
-                }),
-            };
-        }
-
-        std::fs::metadata(seed_path)
-            .map(|metadata| metadata.len())
-            .map_err(|e| ChvError::BackendUnavailable {
-                backend: "local".to_string(),
-                reason: format!("failed to stat seed image {}: {}", seed_path.display(), e),
-            })
+        chv_hypervisor_api::seed::seed_materialized_len(seed_path)
     }
 
     fn convert_qcow2_to_raw(path: &std::path::Path) -> Result<(), ChvError> {

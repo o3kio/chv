@@ -581,6 +581,46 @@ growing, the control plane is not receiving the reports at all — check
 agent log. Placement also refuses a node whose client or server certificate
 serial is revoked.
 
+### VM Create Refused: Disk Smaller Than the Image Seed (#1005)
+
+On a `legacy`-authority node `chvctl vm create ... --disk-size-gb <n>` is
+range-checked synchronously (1..65536 GiB) and the control plane accepts and
+journals the create; the **agent** preflights the boot seed before it journals
+the fragment. The agent compares `size_bytes` (`disk_size_gb × 1024^3`)
+against the selected image's **materialized** size: the raw on-disk length for
+a raw seed, and the qcow2 virtual size for a qcow2 seed. The minimum
+`--disk-size-gb` is `ceil(seed_materialized_bytes / 1024^3)`. An undersized
+request is refused at agent dispatch with an in-band `CreateVm Failed` /
+`INVALID_ARGUMENT` (the task is accepted first, then terminalises on that
+dispatch); the VM never becomes `Running`, no reconcile tick is armed, and a
+boot volume that was never materialized is released. The guard applies only to
+a volume whose artifact does not exist yet — exactly the case where stord would
+seed it; an already-populated volume is left untouched.
+
+```text
+$ chvctl task list
+CreateVm  Failed  INVALID_ARGUMENT
+  invalid argument: size_bytes — requested size_bytes 2147483648 is smaller
+  than the materialized seed image 3758096384 bytes (/var/lib/chv/images/noble-lab.raw)
+```
+
+If the message names a seed size larger than the image you expect, check the
+seed's virtual size on the node:
+
+```bash
+# raw seed: on-disk length. qcow2 seed: virtual size.
+qemu-img info /var/lib/chv/images/<seed>.raw
+```
+
+A qcow2 seed requires `qemu-img` (`qemu-utils`) on the node for both this
+preflight and the stord materialization guard; raw seeds do not. A missing
+seed file is still a reconcile-time failure (`NotFound`), not an accept-time
+refusal, so fix a missing image ref/path rather than shrinking the disk.
+
+After the refusal the failed `CreateVm` row is the repair signal. The
+operator can delete the VM normally (below); a retry with a sufficient
+`--disk-size-gb` creates a new VM/operation.
+
 ### Is This VM Actually Running? (#799)
 
 `/v1/overview` reports desired and observed VM counts separately:
@@ -635,6 +675,30 @@ generation bump); the `volumes` row and its backing file survive until an
 explicit `volume delete`. List the retained volumes with `chvctl volume list`
 and free space with `chvctl volume delete <volume_id>` once the data is no
 longer needed.
+
+Deleting a VM that was never materialised (a refused/failed `CreateVm`, or a
+runtime entry already force-stopped or removed) now converges: when this node
+has local evidence it accepted the VM (a journaled VM fragment, a runtime
+directory, or a persisted tombstone), the agent treats its own `vm not found`
+during delete as idempotent success, clears the cached desired state, and acks
+`ok`, so `DeleteVm` reaches terminal `Succeeded` instead of retrying
+`AGENT_REJECTED` forever. The same `NotFound` on a node with none of that
+evidence is left to fail: that is a misrouted delete and must surface rather
+than ack success while the guest runs elsewhere. A create refused by the seed
+preflight journals no fragment, so it records a `create_refused` tombstone —
+but only if that dispatch is still current and no accepted fragment exists, so
+a preflight that lost the race to a newer create cannot resurrect the evidence
+it cleared. Every delete success records `deleted`, which keeps a duplicate
+delete (lost ack) converging after the fragment is gone. A later accepted
+create for the same id clears the tombstone. Tombstones are node-local
+idempotency aids, not desired state: they expire after seven days and the map
+is capped at 4096 entries (oldest evicted first), pruned on every write and on
+cache load, so a long-lived node cannot accumulate or persist stale evidence
+indefinitely. Eviction only narrows convergence back to surfacing the runtime
+`NotFound`; it never widens delete acceptance. A terminal `CreateVm`
+failure also releases boot volumes that are still `Pending` and have never
+been observed; volumes that have an observed state or are no longer `Pending`
+are real storage and stay attached under the #792 retention contract.
 
 After a successful tap detach, nwd removes exactly the deleted VM's guest MAC
 line from `/var/lib/chv/nwd/dhcp/dnsmasq-<network>.hosts` and reloads dnsmasq.

@@ -107,6 +107,16 @@ pub struct TerminalCompletion {
     pub snapshot_intent: SnapshotIntentClear,
 }
 
+/// Result of terminalising a failed `CreateVm` and releasing the boot
+/// volumes that provably never materialised (#1005).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CreateVmFailureCompletion {
+    /// Whether this call won the guarded terminal transition.
+    pub status_applied: bool,
+    /// How many never-materialised volume attachments this call detached.
+    pub detached_volumes: u64,
+}
+
 /// #988 round 2: a retryable dispatch failure moves an active row straight to
 /// `RetryPending` in one durable write.
 ///
@@ -310,6 +320,31 @@ WHERE operation_id = $1
   )
 "#;
 
+/// #1005: the guarded terminal write for a failed `CreateVm`. Guarded to the
+/// exact operation, operation type, VM, and a non-terminal source status so
+/// only the writer that actually wins the transition may release the boot
+/// volumes. A concurrent terminal writer (another ack/poll, node removal)
+/// leaves the rows untouched.
+const COMPLETE_CREATE_VM_FAILED_STATUS_SQL: &str = r#"
+UPDATE operations
+SET
+    status = $3,
+    error_code = $4,
+    error_message = $5,
+    observed_generation = $6,
+    updated_by = $7,
+    updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', $8 / 1000.0, 'unixepoch'),
+    completed_at = CASE
+        WHEN $3 IN ('Succeeded', 'Failed', 'Rejected', 'Cancelled', 'Stale', 'Conflict')
+        THEN strftime('%Y-%m-%dT%H:%M:%SZ', $8 / 1000.0, 'unixepoch')
+        ELSE completed_at
+    END
+WHERE operation_id = $1
+  AND operation_type = 'CreateVm'
+  AND resource_id = $2
+  AND status IN ('Pending', 'Accepted', 'Running', 'RetryPending')
+"#;
+
 /// #792: a succeeded `DeleteVm` detaches (but never deletes) the volumes that
 /// were attached to the VM. OpenStack/Cinder semantics: the instance
 /// disappears, its attached volumes are detached and retained, and an
@@ -337,6 +372,25 @@ WHERE volume_id = $1 AND attached_vm_id = $5
 /// write transaction as the per-volume reservation and clear.
 const ATTACHED_VOLUME_IDS_SQL: &str =
     "SELECT volume_id FROM volume_desired_state WHERE attached_vm_id = $1 ORDER BY volume_id";
+
+/// #1005: the boot volumes a failed `CreateVm` may release. Only a volume
+/// that is still `Pending` and has never been observed can be proven
+/// never-materialised: it was written by the BFF's optimistic create
+/// transaction and no agent has reported storage for it. A volume with an
+/// observed row, or one that is not `Pending`, is real storage the operator
+/// created — the #792 retention contract says a failing VM operation must
+/// not silently detach it, so it stays attached for the operator to inspect
+/// or delete explicitly.
+const UNMATERIALIZED_ATTACHED_VOLUME_IDS_SQL: &str = r#"
+SELECT volume_id FROM volume_desired_state
+WHERE attached_vm_id = $1
+  AND desired_status = 'Pending'
+  AND NOT EXISTS (
+      SELECT 1 FROM volume_observed_state o
+      WHERE o.volume_id = volume_desired_state.volume_id
+  )
+ORDER BY volume_id
+"#;
 
 /// #876: a succeeded `DeleteVm` detaches and retains the VM's volumes, but
 /// the agent removes them from both `volume_handles` and `vm_attachments`
@@ -1430,6 +1484,107 @@ impl OperationRepository {
         Ok(detached.len() as u64)
     }
 
+    /// #1005: terminalize a failed `CreateVm` and release the boot volumes
+    /// that provably never materialised, in ONE `BEGIN IMMEDIATE`.
+    ///
+    /// The BFF writes the optimistic boot volume rows (`desired_status =
+    /// 'Pending'`, `attached_vm_id = vm`) in the create transaction, before
+    /// the agent has opened or materialised anything. When the create
+    /// terminalises `Failed`, those rows describe storage that cannot exist;
+    /// leaving them attached leaks the boot volume and makes the VM look
+    /// half-created forever.
+    ///
+    /// Only a volume that is still `Pending` AND has no
+    /// `volume_observed_state` row is released. Any observed volume, and any
+    /// volume in another desired status, is real storage the operator created:
+    /// the #792 retention contract says a failing VM operation must not
+    /// silently detach it, so it stays attached for explicit repair/delete.
+    /// See [`UNMATERIALIZED_ATTACHED_VOLUME_IDS_SQL`].
+    ///
+    /// The detach is a generation-minting acceptance, exactly like
+    /// [`Self::complete_delete_vm_succeeded`] (#972): each released volume
+    /// reserves its own value from the durable sequence inside this
+    /// transaction, so a later attach/delete can never be refused
+    /// `STALE_GENERATION` because the detach landed below its acceptance.
+    ///
+    /// The guarded status write ([`COMPLETE_CREATE_VM_FAILED_STATUS_SQL`])
+    /// runs first. If it matches no row (already terminal, wrong operation,
+    /// or a concurrent writer won), nothing is detached and the result says
+    /// so: only the writer that performed the terminal transition owns the
+    /// side effect.
+    ///
+    /// The VM rows themselves stay; the Failed operation is the
+    /// operator-visible repair signal. A later `DeleteVm` still converges via
+    /// [`Self::complete_delete_vm_succeeded`], which detaches anything left.
+    pub async fn complete_create_vm_failed(
+        &self,
+        input: &OperationStatusUpdateInput,
+        vm_id: &str,
+    ) -> Result<CreateVmFailureCompletion, StoreError> {
+        if input.status != OperationStatus::Failed {
+            return Err(StoreError::InvalidConfiguration {
+                reason: format!(
+                    "complete_create_vm_failed requires Failed, got {}",
+                    input.status.as_str()
+                ),
+            });
+        }
+
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
+        let updated = sqlx::query(COMPLETE_CREATE_VM_FAILED_STATUS_SQL)
+            .bind(input.operation_id.as_str())
+            .bind(vm_id)
+            .bind(input.status.as_str())
+            .bind(&input.error_code)
+            .bind(&input.error_message)
+            .bind(
+                input
+                    .observed_generation
+                    .map(generation_to_i64)
+                    .transpose()?,
+            )
+            .bind(&input.updated_by)
+            .bind(input.updated_unix_ms)
+            .execute(&mut *tx)
+            .await?;
+
+        if updated.rows_affected() == 0 {
+            // The operation was already terminal, is not a CreateVm for this
+            // VM, or a concurrent writer won the transition. Release nothing.
+            tx.rollback().await?;
+            return Ok(CreateVmFailureCompletion {
+                status_applied: false,
+                detached_volumes: 0,
+            });
+        }
+
+        let volume_ids: Vec<String> = sqlx::query_scalar(UNMATERIALIZED_ATTACHED_VOLUME_IDS_SQL)
+            .bind(vm_id)
+            .fetch_all(&mut *tx)
+            .await?;
+        let mut detached_volumes = 0u64;
+        for volume_id in volume_ids {
+            let generation = generation_to_i64(allocate_generation(&mut tx).await?)?;
+            let cleared = sqlx::query(CLEAR_VOLUME_ATTACHMENT_SQL)
+                .bind(&volume_id)
+                .bind(generation)
+                .bind(&input.updated_by)
+                .bind(input.updated_unix_ms)
+                .bind(vm_id)
+                .execute(&mut *tx)
+                .await?;
+            if cleared.rows_affected() > 0 {
+                detached_volumes += 1;
+            }
+        }
+
+        tx.commit().await?;
+        Ok(CreateVmFailureCompletion {
+            status_applied: true,
+            detached_volumes,
+        })
+    }
+
     /// Terminalize a succeeded `DetachVolume`/`DeleteVolume` and converge the
     /// volume's observed row in the same transaction.
     ///
@@ -2164,6 +2319,204 @@ mod tests {
             ("Available".to_string(), desired_generation, None),
             "the retained volume's stale observed row is converged"
         );
+    }
+
+    const CREATE_VM_ID: &str = "vm-create-failed";
+
+    async fn seed_create_failed_case(pool: &StorePool, operation_status: &str) {
+        sqlx::query("INSERT INTO vms (vm_id, display_name) VALUES ($1, $1)")
+            .bind(CREATE_VM_ID)
+            .execute(pool)
+            .await
+            .expect("seed vm");
+        sqlx::query(
+            r#"INSERT INTO operations
+               (operation_id, idempotency_key, resource_kind, resource_id,
+                operation_type, status, requested_by, desired_generation,
+                requested_at, created_at, updated_at)
+               VALUES ('op-create-fail', 'op-create-fail', 'vm', $1,
+                       'CreateVm', $2, 'tester', 1,
+                       strftime('%Y-%m-%dT%H:%M:%SZ','now'),
+                       strftime('%Y-%m-%dT%H:%M:%SZ','now'),
+                       strftime('%Y-%m-%dT%H:%M:%SZ','now'))"#,
+        )
+        .bind(CREATE_VM_ID)
+        .bind(operation_status)
+        .execute(pool)
+        .await
+        .expect("seed create operation");
+    }
+
+    async fn seed_create_attached_volume(pool: &StorePool, volume_id: &str, desired_status: &str) {
+        sqlx::query(
+            "INSERT INTO volumes (volume_id, display_name, capacity_bytes) \
+             VALUES ($1, $1, 2147483648)",
+        )
+        .bind(volume_id)
+        .execute(pool)
+        .await
+        .expect("seed volume");
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id) \
+             VALUES ($1, 5, $2, $3)",
+        )
+        .bind(volume_id)
+        .bind(desired_status)
+        .bind(CREATE_VM_ID)
+        .execute(pool)
+        .await
+        .expect("seed attachment");
+    }
+
+    fn create_failure_input() -> OperationStatusUpdateInput {
+        OperationStatusUpdateInput {
+            operation_id: OperationId::new("op-create-fail".to_string()).expect("operation id"),
+            status: OperationStatus::Failed,
+            error_code: Some("INVALID_REQUEST".to_string()),
+            error_message: Some("requested size_bytes is smaller than the seed".to_string()),
+            observed_generation: None,
+            updated_by: Some("tester".to_string()),
+            updated_unix_ms: 1_000,
+        }
+    }
+
+    async fn create_volume_row(pool: &StorePool, volume_id: &str) -> (Option<String>, String, i64) {
+        sqlx::query_as(
+            "SELECT attached_vm_id, desired_status, desired_generation \
+             FROM volume_desired_state WHERE volume_id = ?",
+        )
+        .bind(volume_id)
+        .fetch_one(pool)
+        .await
+        .expect("read volume row")
+    }
+
+    /// #1005: a never-materialised boot volume (`Pending`, no observed row)
+    /// is detached at a freshly reserved generation in the same transaction
+    /// as the failed terminal write.
+    #[tokio::test]
+    async fn complete_create_vm_failed_detaches_pending_unobserved_boot_volume() {
+        let pool = create_test_pool().await;
+        seed_create_failed_case(&pool, "Running").await;
+        seed_create_attached_volume(&pool, "vol-boot-failed", "Pending").await;
+        let repo = OperationRepository::new(pool.clone());
+
+        let completion = repo
+            .complete_create_vm_failed(&create_failure_input(), CREATE_VM_ID)
+            .await
+            .expect("create failure completion");
+        assert!(completion.status_applied, "this call won the transition");
+        assert_eq!(completion.detached_volumes, 1);
+
+        let (status, error_code, completed_at): (String, Option<String>, Option<String>) =
+            sqlx::query_as(
+                "SELECT status, error_code, completed_at FROM operations \
+                 WHERE operation_id = 'op-create-fail'",
+            )
+            .fetch_one(&pool)
+            .await
+            .expect("read operation");
+        assert_eq!(status, "Failed");
+        assert_eq!(error_code.as_deref(), Some("INVALID_REQUEST"));
+        assert!(
+            completed_at.is_some(),
+            "the terminal write stamps completion"
+        );
+
+        let (attached, desired_status, generation) =
+            create_volume_row(&pool, "vol-boot-failed").await;
+        assert_eq!(attached, None, "the boot volume no longer points at the VM");
+        assert_eq!(desired_status, "Detached");
+        assert!(
+            generation > 5,
+            "the release must reserve above the volume's previous generation: {generation}"
+        );
+        let observed: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM volume_observed_state WHERE volume_id = 'vol-boot-failed'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("count observed rows");
+        assert_eq!(
+            observed, 0,
+            "a never-materialised volume gets no observation"
+        );
+    }
+
+    /// #1005/#792: observed storage and already-non-Pending storage are real
+    /// volumes the operator created; a failed create must not detach them.
+    #[tokio::test]
+    async fn complete_create_vm_failed_keeps_observed_and_non_pending_volumes_attached() {
+        let pool = create_test_pool().await;
+        seed_create_failed_case(&pool, "Running").await;
+        seed_create_attached_volume(&pool, "vol-boot-failed", "Pending").await;
+        seed_create_attached_volume(&pool, "vol-observed", "Pending").await;
+        seed_create_attached_volume(&pool, "vol-materialised", "Attached").await;
+        sqlx::query(
+            "INSERT INTO volume_observed_state \
+             (volume_id, observed_generation, runtime_status, attached_vm_id) \
+             VALUES ('vol-observed', 5, 'Attached', $1)",
+        )
+        .bind(CREATE_VM_ID)
+        .execute(&pool)
+        .await
+        .expect("seed observed volume");
+        let repo = OperationRepository::new(pool.clone());
+
+        let completion = repo
+            .complete_create_vm_failed(&create_failure_input(), CREATE_VM_ID)
+            .await
+            .expect("create failure completion");
+        assert_eq!(
+            completion.detached_volumes, 1,
+            "only the pending, never-observed boot volume is released"
+        );
+
+        let (attached, status, _) = create_volume_row(&pool, "vol-boot-failed").await;
+        assert_eq!((attached.as_deref(), status.as_str()), (None, "Detached"));
+
+        for (volume_id, expected_status) in [
+            ("vol-observed", "Pending"),
+            ("vol-materialised", "Attached"),
+        ] {
+            let (attached, status, generation) = create_volume_row(&pool, volume_id).await;
+            assert_eq!(
+                (attached.as_deref(), status.as_str(), generation),
+                (Some(CREATE_VM_ID), expected_status, 5),
+                "{volume_id}: real storage must stay attached unchanged"
+            );
+        }
+    }
+
+    /// #1005: a terminal writer that lost the race (the operation is already
+    /// terminal) must not detach anything or report a detach.
+    #[tokio::test]
+    async fn complete_create_vm_failed_lost_race_detaches_nothing() {
+        let pool = create_test_pool().await;
+        seed_create_failed_case(&pool, "Failed").await;
+        seed_create_attached_volume(&pool, "vol-boot-failed", "Pending").await;
+        let repo = OperationRepository::new(pool.clone());
+
+        let completion = repo
+            .complete_create_vm_failed(&create_failure_input(), CREATE_VM_ID)
+            .await
+            .expect("a losing completion is a safe no-op");
+        assert!(!completion.status_applied);
+        assert_eq!(completion.detached_volumes, 0);
+
+        let (attached, desired_status, generation) =
+            create_volume_row(&pool, "vol-boot-failed").await;
+        assert_eq!(attached.as_deref(), Some(CREATE_VM_ID));
+        assert_eq!(desired_status, "Pending");
+        assert_eq!(generation, 5, "a losing writer must not mint a generation");
+        let status: String = sqlx::query_scalar(
+            "SELECT status FROM operations WHERE operation_id = 'op-create-fail'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read operation status");
+        assert_eq!(status, "Failed", "the terminal row is not rewritten");
     }
 
     async fn seed_volume_operation(

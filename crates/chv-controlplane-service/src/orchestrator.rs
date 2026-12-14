@@ -4781,6 +4781,41 @@ impl Orchestrator {
                     "volume mutation failure did not win the terminal transition"
                 );
             }
+        } else if !accepted && row.operation_type == "CreateVm" {
+            // #1005: the BFF writes the optimistic boot-volume rows before
+            // the agent has materialised anything. A terminal create failure
+            // must release only the never-materialised attachments
+            // (`Pending` + no observed row) in the same transaction as the
+            // status write; observed or already-non-Pending volumes stay
+            // attached under the #792 retention contract. The Failed
+            // operation remains the operator-visible repair signal and a
+            // later `DeleteVm` still detaches anything left.
+            let completion = self
+                .operation_repo
+                .complete_create_vm_failed(status_update, &row.resource_id)
+                .await
+                .map_err(|e| ChvError::Internal {
+                    reason: format!(
+                        "failed to complete CreateVm {} and release its boot volumes: {e}",
+                        row.operation_id
+                    ),
+                })?;
+            applied = completion.status_applied;
+            if completion.status_applied {
+                info!(
+                    operation_id = %row.operation_id,
+                    vm_id = %row.resource_id,
+                    detached_volumes = completion.detached_volumes,
+                    error_code = status_update.error_code.as_deref().unwrap_or(""),
+                    "VM create failed; never-materialised boot volumes released"
+                );
+            } else {
+                debug!(
+                    operation_id = %row.operation_id,
+                    vm_id = %row.resource_id,
+                    "failed VM create did not win the terminal transition; released nothing"
+                );
+            }
         } else if !accepted
             && row.operation_type == "CloneVolume"
             && clone_refusal_code_is_pre_publish(status_update.error_code.as_deref())
@@ -14601,6 +14636,10 @@ mod tests {
         /// means the historical `ok`; tests set `in_progress` to model an
         /// async ack on a non-async execution operation.
         ack_status: std::sync::Arc<std::sync::Mutex<String>>,
+        /// #1005: typed code/summary carried by a non-ok ack, so the
+        /// failed-create terminalisation test can pin the agent's refusal.
+        ack_error_code: std::sync::Arc<std::sync::Mutex<String>>,
+        ack_human_summary: std::sync::Arc<std::sync::Mutex<String>>,
     }
 
     fn mock_ok_ack(operation_id: &str) -> proto::AckResponse {
@@ -14641,6 +14680,8 @@ mod tests {
             if !status.is_empty() {
                 if let Some(meta) = ack.result.as_mut() {
                     meta.status = status;
+                    meta.error_code = self.ack_error_code.lock().unwrap().clone();
+                    meta.human_summary = self.ack_human_summary.lock().unwrap().clone();
                 }
             }
             Ok(tonic::Response::new(ack))
@@ -14774,6 +14815,191 @@ mod tests {
             1,
             "no second re-drive inside the backoff window"
         );
+    }
+
+    /// #1005: the legacy create is refused in-band by the agent
+    /// (`Failed/INVALID_REQUEST`). The CP must terminalise the `CreateVm`
+    /// operation on the first dispatch and release the optimistic
+    /// never-materialised boot volume in the same transaction. The VM must
+    /// never be advertised as Running (no observed row), and the failure must
+    /// not burn retries.
+    #[tokio::test]
+    async fn failed_create_ack_terminalises_and_releases_the_boot_volume() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-1005").await;
+        seed_node_tenant_ready(&pool, "node-1005").await;
+        seed_vm(&pool, "vm-1005", "node-1005").await;
+        seed_volume(&pool, "vol-boot-1005", "node-1005").await;
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id) \
+             VALUES ('vol-boot-1005', 5, 'Pending', 'vm-1005')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed optimistic boot volume");
+        seed_accepted_op(
+            &pool,
+            "op-create-1005",
+            "vm",
+            "vm-1005",
+            "CreateVm",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockReconcileAgent::default();
+        *agent.ack_status.lock().unwrap() = chv_common::ACK_STATUS_FAILED.to_string();
+        *agent.ack_error_code.lock().unwrap() = "INVALID_ARGUMENT".to_string();
+        *agent.ack_human_summary.lock().unwrap() =
+            "invalid argument: size_bytes — requested size_bytes 2147483648 is smaller \
+             than the materialized seed image 3758096384 bytes"
+                .to_string();
+        {
+            let socket = pattern.replace("{node_id}", "node-1005");
+            let uds = tokio::net::UnixListener::bind(&socket).unwrap();
+            let service =
+                proto::reconcile_service_server::ReconcileServiceServer::new(agent.clone());
+            tokio::spawn(async move {
+                tonic::transport::Server::builder()
+                    .add_service(service)
+                    .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
+                    .await
+                    .ok();
+            });
+        }
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("dispatch tick");
+
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, "op-create-1005").await;
+        assert_eq!(
+            status, "Failed",
+            "an undersized create must never end Succeeded"
+        );
+        assert_eq!(error_code.as_deref(), Some("INVALID_ARGUMENT"));
+        assert!(
+            error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("materialized seed image"),
+            "the agent's refusal reason rides the terminal row: {error_message:?}"
+        );
+        assert_eq!(retry_count, 0, "a deterministic refusal does not retry");
+        assert_eq!(next_retry_at, None);
+        assert!(completed_at.is_some());
+        assert_eq!(
+            agent.vm_applies.lock().unwrap().len(),
+            1,
+            "the terminal ack is not re-dispatched"
+        );
+
+        let (attached, desired_status, generation): (Option<String>, String, i64) = sqlx::query_as(
+            "SELECT attached_vm_id, desired_status, desired_generation \
+                 FROM volume_desired_state WHERE volume_id = 'vol-boot-1005'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("boot volume row");
+        assert_eq!(
+            attached, None,
+            "the never-materialised boot volume must be released"
+        );
+        assert_eq!(desired_status, "Detached");
+        assert!(
+            generation > 5,
+            "the release must reserve above the previous generation: {generation}"
+        );
+        let observed: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM vm_observed_state WHERE vm_id = 'vm-1005'")
+                .fetch_one(&pool)
+                .await
+                .expect("count vm observed rows");
+        assert_eq!(
+            observed, 0,
+            "a refused create must never advertise the VM as Running"
+        );
+    }
+
+    /// #1005 end-to-end CP half: after a failed create has released the boot
+    /// volume, the operator's normal `DeleteVm` converges to Succeeded and
+    /// leaves the (already-detached) volume alone. The agent half — an absent
+    /// runtime delete acking `ok` — is pinned in `chv-agent-core`.
+    #[tokio::test]
+    async fn delete_vm_succeeds_after_a_failed_create_released_its_boot_volume() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-1005-del").await;
+        seed_vm(&pool, "vm-1005-del", "node-1005-del").await;
+        seed_volume(&pool, "vol-boot-1005-del", "node-1005-del").await;
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id) \
+             VALUES ('vol-boot-1005-del', 6, 'Detached', NULL)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed released boot volume");
+        seed_accepted_op(
+            &pool,
+            "op-create-1005-del",
+            "vm",
+            "vm-1005-del",
+            "CreateVm",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        sqlx::query(
+            "UPDATE operations SET status = 'Failed', error_code = 'INVALID_REQUEST', \
+             completed_at = '2026-01-01T00:00:01Z' WHERE operation_id = 'op-create-1005-del'",
+        )
+        .execute(&pool)
+        .await
+        .expect("mark failed create");
+        seed_accepted_op(
+            &pool,
+            "op-delete-1005-del",
+            "vm",
+            "vm-1005-del",
+            "DeleteVm",
+            "2026-01-01T00:00:02Z",
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        spawn_mock_lifecycle_agent(&pattern, "node-1005-del", agent.clone());
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("delete dispatch tick");
+
+        let (status, ..) = op_row(&pool, "op-delete-1005-del").await;
+        assert_eq!(
+            status, "Succeeded",
+            "deleting a VM whose create failed must converge"
+        );
+        let (attached, desired_status): (Option<String>, String) = sqlx::query_as(
+            "SELECT attached_vm_id, desired_status \
+             FROM volume_desired_state WHERE volume_id = 'vol-boot-1005-del'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read boot volume");
+        assert_eq!(attached, None);
+        assert_eq!(desired_status, "Detached");
     }
 
     // ============================================================
