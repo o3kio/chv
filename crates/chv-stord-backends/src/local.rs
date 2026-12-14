@@ -1917,6 +1917,10 @@ impl StorageBackend for LocalFileBackend {
         true
     }
 
+    fn backend_id(&self) -> &'static str {
+        "local"
+    }
+
     async fn note_volume_class(&self, volume_id: &str, class: &str) {
         // #946: startup hydration and the idempotent-open shortcut skip
         // `open`, so they repopulate the registry through this hook.

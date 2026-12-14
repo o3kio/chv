@@ -99,6 +99,10 @@ impl LVMBackend {
 
 #[async_trait]
 impl StorageBackend for LVMBackend {
+    fn backend_id(&self) -> &'static str {
+        "lvm"
+    }
+
     async fn open(
         &self,
         volume_id: &str,

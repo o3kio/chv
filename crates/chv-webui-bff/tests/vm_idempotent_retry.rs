@@ -424,6 +424,27 @@ async fn operation_rows(state: &AppState, idempotency_key: &str) -> i64 {
         .expect("count operation rows")
 }
 
+/// #1001: the persisted `(cpu_count, memory_bytes)` pair a partial resize
+/// must leave untouched on the dimension it did not name.
+async fn desired_resources(state: &AppState, vm_id: &str) -> (i64, i64) {
+    let (cpu, memory): (Option<i64>, Option<i64>) =
+        sqlx::query_as("SELECT cpu_count, memory_bytes FROM vm_desired_state WHERE vm_id = ?")
+            .bind(vm_id)
+            .fetch_one(&state.pool)
+            .await
+            .expect("read desired resources");
+    (cpu.unwrap_or(0), memory.unwrap_or(0))
+}
+
+/// #1001: the args-hashed key the handler recorded for an accepted resize.
+async fn operation_key(state: &AppState, operation_id: &str) -> String {
+    sqlx::query_scalar("SELECT idempotency_key FROM operations WHERE operation_id = ?")
+        .bind(operation_id)
+        .fetch_one(&state.pool)
+        .await
+        .expect("read operation key")
+}
+
 /// #792: the orchestrator's terminal write is not reachable from a BFF test,
 /// so drive it directly on the operation row the delete handler journaled.
 async fn mark_delete_status(state: &AppState, vm_id: &str, status: &str) {
@@ -830,6 +851,181 @@ async fn retried_resize_replays_recorded_outcome_not_500() {
         .await,
         1,
         "the first resize's key still has exactly one row (the same-args retry did not add one)"
+    );
+}
+
+/// #1001: a resize that names only one dimension must move only that
+/// dimension. The absent one is resolved from the row INSIDE the handler's
+/// `BEGIN IMMEDIATE` transaction instead of defaulting to 0 and demanding
+/// both, so a cpu-only request is a real resize: the persisted row keeps its
+/// memory, the idempotency key hashes the resolved pair (not a fabricated 0),
+/// and the summary names only the dimension that moved.
+#[tokio::test]
+async fn partial_resize_cpu_only_keeps_memory_and_keys_on_resolved_values() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state).await;
+    let net_id = create_network(&state, &token, "net-partial-cpu", "10.94.1.0/24").await;
+    let vm_id = create_vm_on_network(&state, &token, &net_id).await;
+    let (old_cpu, old_memory) = desired_resources(&state, &vm_id).await;
+    let new_cpu = old_cpu + 2;
+
+    let (status, body) = post_with_token(
+        state.clone(),
+        "/v1/vms/resize",
+        &token,
+        &format!(r#"{{"vm_id":"{vm_id}","cpu_count":{new_cpu}}}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "cpu-only resize body: {body}");
+
+    assert_eq!(
+        body["summary"].as_str(),
+        Some(format!("Resizing VM '{vm_id}' to {new_cpu} vCPU").as_str()),
+        "the summary must not claim the memory it left alone"
+    );
+    let task_id = body["task_id"].as_str().expect("task_id");
+    assert_eq!(
+        operation_key(&state, task_id).await,
+        format!("resize-vm-{vm_id}-{new_cpu}-{old_memory}"),
+        "the key must hash the resolved memory value, not 0"
+    );
+    assert_eq!(
+        desired_resources(&state, &vm_id).await,
+        (new_cpu, old_memory),
+        "only cpu_count may move"
+    );
+}
+
+/// #1001: the memory-only twin — the cpu count is resolved from the row and
+/// stays where it was.
+#[tokio::test]
+async fn partial_resize_memory_only_keeps_cpu_and_keys_on_resolved_values() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state).await;
+    let net_id = create_network(&state, &token, "net-partial-mem", "10.94.2.0/24").await;
+    let vm_id = create_vm_on_network(&state, &token, &net_id).await;
+    let (old_cpu, old_memory) = desired_resources(&state, &vm_id).await;
+    let new_memory = old_memory + 512 * 1024 * 1024;
+
+    let (status, body) = post_with_token(
+        state.clone(),
+        "/v1/vms/resize",
+        &token,
+        &format!(r#"{{"vm_id":"{vm_id}","memory_bytes":{new_memory}}}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "memory-only resize body: {body}");
+
+    assert_eq!(
+        body["summary"].as_str(),
+        Some(format!("Resizing VM '{vm_id}' to {new_memory} bytes memory").as_str()),
+        "the summary must not claim the cpu count it left alone"
+    );
+    let task_id = body["task_id"].as_str().expect("task_id");
+    assert_eq!(
+        operation_key(&state, task_id).await,
+        format!("resize-vm-{vm_id}-{old_cpu}-{new_memory}"),
+        "the key must hash the resolved cpu value, not 0"
+    );
+    assert_eq!(
+        desired_resources(&state, &vm_id).await,
+        (old_cpu, new_memory),
+        "only memory_bytes may move"
+    );
+}
+
+/// #1001: both dimensions supplied keeps the pre-existing full-resize shape,
+/// and its summary names both.
+#[tokio::test]
+async fn full_resize_still_moves_both_dimensions_and_names_both() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state).await;
+    let net_id = create_network(&state, &token, "net-full", "10.94.3.0/24").await;
+    let vm_id = create_vm_on_network(&state, &token, &net_id).await;
+    let (old_cpu, old_memory) = desired_resources(&state, &vm_id).await;
+    let new_cpu = old_cpu + 1;
+    let new_memory = old_memory + 1024 * 1024 * 1024;
+
+    let (status, body) = post_with_token(
+        state.clone(),
+        "/v1/vms/resize",
+        &token,
+        &format!(r#"{{"vm_id":"{vm_id}","cpu_count":{new_cpu},"memory_bytes":{new_memory}}}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "full resize body: {body}");
+
+    assert_eq!(
+        body["summary"].as_str(),
+        Some(
+            format!("Resizing VM '{vm_id}' to {new_cpu} vCPU, {new_memory} bytes memory").as_str()
+        )
+    );
+    let task_id = body["task_id"].as_str().expect("task_id");
+    assert_eq!(
+        operation_key(&state, task_id).await,
+        format!("resize-vm-{vm_id}-{new_cpu}-{new_memory}")
+    );
+    assert_eq!(
+        desired_resources(&state, &vm_id).await,
+        (new_cpu, new_memory)
+    );
+}
+
+/// #1001: a payload with neither dimension is a 400 before any transaction:
+/// no row change, no generation bump, no operation row.
+#[tokio::test]
+async fn resize_without_any_dimension_is_bad_request_and_journals_nothing() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state).await;
+    let net_id = create_network(&state, &token, "net-neither", "10.94.4.0/24").await;
+    let vm_id = create_vm_on_network(&state, &token, &net_id).await;
+    let before = desired_resources(&state, &vm_id).await;
+    let generation_before = desired_generation(&state, &vm_id).await;
+
+    let (status, body) = post_with_token(
+        state.clone(),
+        "/v1/vms/resize",
+        &token,
+        &format!(r#"{{"vm_id":"{vm_id}"}}"#),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "a resize without a dimension must be refused: {body}"
+    );
+    assert_eq!(body["code"], "BAD_REQUEST");
+    assert!(
+        body["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("at least one of cpu_count or memory_bytes is required")),
+        "the refusal must name the missing dimensions: {body}"
+    );
+    assert_eq!(
+        desired_resources(&state, &vm_id).await,
+        before,
+        "a refused resize must not touch the row"
+    );
+    assert_eq!(
+        desired_generation(&state, &vm_id).await,
+        generation_before,
+        "a refused resize must not bump the generation"
+    );
+    let operation_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM operations WHERE resource_id = ? AND operation_type = 'ResizeVm'",
+    )
+    .bind(&vm_id)
+    .fetch_one(&state.pool)
+    .await
+    .expect("count resize operations");
+    assert_eq!(
+        operation_count, 0,
+        "a refused resize must journal no operation"
     );
 }
 

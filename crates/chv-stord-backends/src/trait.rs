@@ -179,6 +179,19 @@ pub trait StorageBackend: Send + Sync + 'static {
         false
     }
 
+    /// #1003: the backend's own identifier, for refusals raised before a
+    /// volume's storage class is known.
+    ///
+    /// `restore_snapshot`/`delete_snapshot` (and the other sessionless
+    /// snapshot verbs) carry only a volume id: with no session and no
+    /// detached local carrier, the refusal must still name *something*
+    /// honest. Naming the selected backend is truthful — it is the component
+    /// that declined — while inventing a storage class would not be. The
+    /// default is the legacy stord label; concrete backends override it.
+    fn backend_id(&self) -> &'static str {
+        "stord"
+    }
+
     /// #946: record the storage class a volume was last served under, so
     /// copy-time diagnostics can name the class after a restart. Default
     /// no-op: only file-backed classes keep a class registry.
@@ -538,6 +551,14 @@ impl StorageBackend for Box<dyn StorageBackend> {
         // would silently disable the detached-carrier fallback in the field
         // while direct-construction tests kept passing.
         (**self).serves_detached_local_carrier()
+    }
+
+    fn backend_id(&self) -> &'static str {
+        // #1003: same forwarding rule as `serves_detached_local_carrier` —
+        // production erases the backend to `Box<dyn StorageBackend>`, and a
+        // default label here would make every sessionless refusal name
+        // "stord" instead of the backend that declined.
+        (**self).backend_id()
     }
 
     async fn note_volume_class(&self, volume_id: &str, class: &str) {

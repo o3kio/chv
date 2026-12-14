@@ -601,6 +601,11 @@ Rules:
 Refusals MUST be terminal. They MUST NOT be journaled as retryable
 operations, and they MUST NOT be re-attempted by a reaper.
 
+A sessionless (detached) `snapshot`/`restore`/`delete-snapshot` on a class
+whose backend does not serve the detached local carrier is the typed
+`SNAPSHOT_UNSUPPORTED_BACKEND` refusal naming the backend, not a missing
+internal session; §12.6 defines the attachment rules.
+
 ## 11. Volvisor binding (Volume API v2)
 
 ### 11.1 Placement and transport
@@ -763,6 +768,24 @@ fall back to stord for Volvisor-owned volumes.
 4. The legacy class normalisation (`""` → `local`, `local-file`/`localdisk` →
    `local`) stays scoped to the legacy backend.
 5. No new code may read `stord_config_path` to decide an owner.
+6. A `legacy-stord` snapshot-family verb (`snapshot`, `clone`, `restore`,
+   `delete-snapshot`) does not require a live session for a volume whose
+   selected backend serves the detached local carrier. The detached handle is
+   derived only from the volume's existing canonical carrier
+   (`{volume_id}.img` under the stord runtime dir), after the same
+   path-allowlist, regular-file, and symlink gates as `open`; nothing is
+   guessed and no new path traversal is introduced. `delete-snapshot` removes
+   only the snapshot artifact — never the carrier. An attached or stopped-VM
+   volume keeps using its recorded session handle.
+   - A class whose backend does not serve a detached local carrier (every
+     non-`local` class, including `nfs`) is refused with
+     `SNAPSHOT_UNSUPPORTED_BACKEND` naming the backend that declined — never
+     `NOT_FOUND` for an internal session that can never exist on a standalone
+     volume. Attach the volume to a (stopped) VM when the class needs a
+     session.
+   - When the backend does serve the carrier but the carrier is absent (or is
+     not a regular allowlisted file), the miss stays `NOT_FOUND` and names the
+     volume's artifact, not the session.
 
 ## 13. Conformance
 

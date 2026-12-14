@@ -166,6 +166,14 @@
 //! `agent_runtime_dir` for these rows (the import handler writes the
 //! uploaded image there; the JSON routes never touch it — the
 //! `csrf_multipart_import.rs` pattern).
+//!
+//! #1001 (partial `vm resize`) added the cpu-only and memory-only rows
+//! (49 → 51 rows): the command's payload may carry just one dimension, and
+//! each row pins the payload key set (the omitted dimension is never
+//! fabricated as `0`), the BFF's persisted row, the args-hashed operation key
+//! derived from the RESOLVED pair, and a summary that names only the
+//! dimension that moved. The harness now records each
+//! `POST /v1/vms/resize` request/response pair for exactly that pin.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -456,6 +464,12 @@ struct Harness {
     /// captured before the gate itself runs (this middleware is the
     /// outermost layer).
     import_requests: ImportRequests,
+    /// Every `POST /v1/vms/resize` exchange the server has served, as
+    /// `(request payload, response body)` — the `vm resize` rows' pin of
+    /// the command's own wire shape (#1001: a partial resize must carry
+    /// only the supplied dimension) plus the BFF's answer for exactly that
+    /// payload (resolved row, truthful summary).
+    resize_exchanges: Arc<Mutex<Vec<(Value, Value)>>>,
     /// The per-harness agent runtime dir the `AppState` was built with
     /// (a tempdir — the import handler writes uploaded images there;
     /// the JSON routes never touch it, so only the `vm import` rows
@@ -502,9 +516,12 @@ impl Harness {
         let counter = task_polls.clone();
         let import_requests = Arc::new(Mutex::new(Vec::new()));
         let recorder = import_requests.clone();
+        let resize_exchanges = Arc::new(Mutex::new(Vec::new()));
+        let exchanges = resize_exchanges.clone();
         let app = app.layer(middleware::from_fn(move |req: Request, next: Next| {
             let counter = counter.clone();
             let recorder = recorder.clone();
+            let exchanges = exchanges.clone();
             async move {
                 if req.uri().path() == "/v1/tasks/get" {
                     counter.fetch_add(1, Ordering::SeqCst);
@@ -523,7 +540,26 @@ impl Harness {
                         .to_string();
                     recorder.lock().unwrap().push((content_type, csrf));
                 }
-                next.run(req).await
+                if req.uri().path() != "/v1/vms/resize" {
+                    return next.run(req).await;
+                }
+                // #1001: buffer the resize payload (to pin the CLI's own wire
+                // shape) and the response it produced (to pin the truthful
+                // summary for that payload), then hand both on unchanged.
+                let (parts, body) = req.into_parts();
+                let request_bytes = axum::body::to_bytes(body, 1024 * 1024)
+                    .await
+                    .unwrap_or_default();
+                let payload = serde_json::from_slice(&request_bytes).unwrap_or(Value::Null);
+                let req = Request::from_parts(parts, axum::body::Body::from(request_bytes));
+                let response = next.run(req).await;
+                let (parts, body) = response.into_parts();
+                let response_bytes = axum::body::to_bytes(body, 1024 * 1024)
+                    .await
+                    .unwrap_or_default();
+                let recorded = serde_json::from_slice(&response_bytes).unwrap_or(Value::Null);
+                exchanges.lock().unwrap().push((payload, recorded));
+                axum::response::Response::from_parts(parts, axum::body::Body::from(response_bytes))
             }
         }));
 
@@ -544,6 +580,7 @@ impl Harness {
             mutations,
             task_polls,
             import_requests,
+            resize_exchanges,
             agent_runtime_dir,
             _runtime_dir: runtime_dir,
         }
@@ -553,6 +590,12 @@ impl Harness {
     /// `/v1/vms/import` request the harness has served (#532).
     fn import_requests(&self) -> Vec<(String, Option<String>)> {
         self.import_requests.lock().unwrap().clone()
+    }
+
+    /// The `(payload, response)` pairs of every `/v1/vms/resize` exchange the
+    /// harness has served (#1001).
+    fn resize_exchanges(&self) -> Vec<(Value, Value)> {
+        self.resize_exchanges.lock().unwrap().clone()
     }
 
     fn client(&self, token: Option<String>) -> BffClient {
@@ -1640,6 +1683,141 @@ async fn vm_resize_row() {
     )
     .await
     .expect("chvctl vm resize against POST /v1/vms/resize");
+}
+
+/// `chvctl vm resize --cpu` — #1001: a single dimension is a first-class
+/// resize. The row pins the command's own wire shape (only `cpu_count`; the
+/// omitted dimension is NOT fabricated as `0`), the BFF's persisted outcome
+/// for that payload (cpu moved, memory left at the seeded 2 GiB), the
+/// args-hashed operation key derived from the RESOLVED pair, and a summary
+/// that names only the dimension that moved.
+#[tokio::test]
+async fn vm_resize_cpu_only_row() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_vm("vm-1").await;
+    h.seed_vm_desired_state("vm-1").await;
+    let token = h.seed_jwt_as("operator").await;
+
+    vm::execute(
+        &h.client(Some(token)),
+        vm::VmCommands::Resize {
+            vm_id: "vm-1".to_string(),
+            cpu: Some(4),
+            memory: None,
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("chvctl vm resize --cpu against POST /v1/vms/resize");
+
+    let exchanges = h.resize_exchanges();
+    assert_eq!(
+        exchanges.len(),
+        1,
+        "exactly one resize exchange so far: {exchanges:?}"
+    );
+    let (payload, response) = &exchanges[0];
+    assert_eq!(payload["vm_id"], "vm-1");
+    assert_eq!(payload["cpu_count"], 4);
+    assert!(
+        payload.get("memory_bytes").is_none(),
+        "the CLI must not fabricate the omitted dimension: {payload}"
+    );
+
+    let resources: (i64, i64) =
+        sqlx::query_as("SELECT cpu_count, memory_bytes FROM vm_desired_state WHERE vm_id = ?")
+            .bind("vm-1")
+            .fetch_one(&h.pool)
+            .await
+            .expect("read resized desired state");
+    assert_eq!(
+        resources,
+        (4, 2_147_483_648),
+        "only cpu_count may move; memory keeps its seeded value"
+    );
+
+    assert_eq!(
+        response["summary"], "Resizing VM 'vm-1' to 4 vCPU",
+        "the summary must not claim the memory it left alone"
+    );
+    let task_id = response["task_id"].as_str().expect("task_id");
+    let key: String =
+        sqlx::query_scalar("SELECT idempotency_key FROM operations WHERE operation_id = ?")
+            .bind(task_id)
+            .fetch_one(&h.pool)
+            .await
+            .expect("read resize operation key");
+    assert_eq!(
+        key, "resize-vm-vm-1-4-2147483648",
+        "the key must hash the resolved memory value, not 0"
+    );
+}
+
+/// `chvctl vm resize --memory` — #1001: the memory-only twin. Memory moves,
+/// the cpu count keeps its seeded value, and both the key and the summary
+/// reflect that.
+#[tokio::test]
+async fn vm_resize_memory_only_row() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    h.seed_vm("vm-1").await;
+    h.seed_vm_desired_state("vm-1").await;
+    let token = h.seed_jwt_as("operator").await;
+
+    vm::execute(
+        &h.client(Some(token)),
+        vm::VmCommands::Resize {
+            vm_id: "vm-1".to_string(),
+            cpu: None,
+            memory: Some("1G".to_string()),
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("chvctl vm resize --memory against POST /v1/vms/resize");
+
+    let exchanges = h.resize_exchanges();
+    assert_eq!(
+        exchanges.len(),
+        1,
+        "exactly one resize exchange so far: {exchanges:?}"
+    );
+    let (payload, response) = &exchanges[0];
+    assert_eq!(payload["vm_id"], "vm-1");
+    assert_eq!(payload["memory_bytes"], 1_073_741_824_i64);
+    assert!(
+        payload.get("cpu_count").is_none(),
+        "the CLI must not fabricate the omitted dimension: {payload}"
+    );
+
+    let resources: (i64, i64) =
+        sqlx::query_as("SELECT cpu_count, memory_bytes FROM vm_desired_state WHERE vm_id = ?")
+            .bind("vm-1")
+            .fetch_one(&h.pool)
+            .await
+            .expect("read resized desired state");
+    assert_eq!(
+        resources,
+        (2, 1_073_741_824),
+        "only memory_bytes may move; the cpu count keeps its seeded value"
+    );
+
+    assert_eq!(
+        response["summary"], "Resizing VM 'vm-1' to 1073741824 bytes memory",
+        "the summary must not claim the cpu count it left alone"
+    );
+    let task_id = response["task_id"].as_str().expect("task_id");
+    let key: String =
+        sqlx::query_scalar("SELECT idempotency_key FROM operations WHERE operation_id = ?")
+            .bind(task_id)
+            .fetch_one(&h.pool)
+            .await
+            .expect("read resize operation key");
+    assert_eq!(
+        key, "resize-vm-vm-1-2-1073741824",
+        "the key must hash the resolved cpu value, not 0"
+    );
 }
 
 /// `chvctl vm import <name> --file <qcow2>` — GREEN (#532, the route's

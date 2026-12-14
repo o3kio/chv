@@ -26,6 +26,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   backend-class vocabulary; `chvctl volume`/`vm` help text lists it.
 
 ### Fixed
+- **Detached volumes can be restored and have snapshots deleted without a
+  session (#1003).** stord's `restore_snapshot`/`delete_snapshot` now use the
+  same detached-local fallback as `prepare_snapshot`/`prepare_clone`, so a
+  standalone local volume needs no live session; the detached handle still
+  only resolves the existing regular `{volume_id}.img` under the runtime dir
+  through the same path-allowlist and symlink gates as `open`. All four verbs
+  now refuse a class that cannot serve a detached carrier (for example `nfs`)
+  with the typed `SNAPSHOT_UNSUPPORTED_BACKEND` naming the backend instead of
+  `NOT_FOUND {resource: "session"}`, and a genuinely absent local carrier
+  keeps `NOT_FOUND` naming the volume artifact. The #967 gate is unchanged.
+- **`chvctl vm resize` accepts a single dimension (#1001).** The BFF parses
+  `cpu_count`/`memory_bytes` (or `memory_mb`) as optional, validates only the
+  supplied values before the transaction, and resolves an omitted dimension
+  to the current `vm_desired_state` row inside the existing `BEGIN IMMEDIATE`
+  (no pre-transaction read, no client-side fetch). The idempotency key and
+  quota delta are derived from the resolved pair — an omitted dimension
+  contributes a zero delta — the response `summary` names only the dimensions
+  that actually changed, and a request with neither dimension is a 400.
 - **An `nfs` volume that runs out of space now surfaces `degraded` health,
   not just a terminal error (#983).** The `NFS_CAPACITY_EXHAUSTED` refusal
   (create/open and mid-copy snapshot/clone/restore) also records a per-volume

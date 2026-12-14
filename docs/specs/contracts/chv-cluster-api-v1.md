@@ -137,6 +137,27 @@ refused with `NODE_REMOVAL_UNSAFE` (ADR-030 §7, D-CL3).
 Drain MUST be level-triggered and resumable: a CP restart during a drain
 re-derives progress from durable state.
 
+### 3.5.1 VM resize (`POST /v1/vms/resize`)
+
+The body names the dimensions to change; at least one is required:
+
+```json
+{"vm_id":"vm-a","cpu_count":4}
+{"vm_id":"vm-a","memory_bytes":4294967296}
+{"vm_id":"vm-a","cpu_count":4,"memory_bytes":4294967296}
+```
+
+`memory_mb` is accepted as a bytes-multiplier alias (same overflow guard as
+create). An omitted dimension is **left unchanged**: the handler resolves it
+from the VM's current `vm_desired_state` row inside the same `BEGIN IMMEDIATE`
+transaction that reads the quota delta, so a partial resize needs no
+client-side read-modify-write and cannot race another writer. A body with
+neither dimension is `BAD_REQUEST` ("at least one of cpu_count or
+memory_bytes is required"). The args-hashed idempotency key and the quota
+delta are derived from the resolved pair — an omitted dimension contributes a
+zero delta, never a fabricated `0` — and the response `summary` names only
+the dimensions the resize actually changes.
+
 ### 3.6 Placement
 
 `POST /v1/vms` and template instantiation accept a placement block:

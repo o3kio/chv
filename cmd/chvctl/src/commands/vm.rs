@@ -88,13 +88,16 @@ pub enum VmCommands {
         pause_first: bool,
     },
     /// Resize a VM's resources
+    ///
+    /// Pass at least one of --cpu or --memory. An omitted dimension is left
+    /// unchanged (the server resolves it from the VM's current desired state).
     Resize {
         /// VM identifier
         vm_id: String,
-        /// New vCPU count
+        /// New vCPU count (omitted: left unchanged)
         #[arg(long)]
         cpu: Option<u32>,
-        /// New memory size (e.g. "4G")
+        /// New memory size, e.g. "4G" (omitted: left unchanged)
         #[arg(long)]
         memory: Option<String>,
     },
@@ -283,9 +286,11 @@ pub async fn execute(
             println!("VM {vm_id} migrating to node {to}.");
         }
         VmCommands::Resize { vm_id, cpu, memory } => {
-            // Same BFF contract as create: cpu_count / memory_bytes (the
-            // handler rejects the legacy "cpu"/"memory" spellings with a
-            // 400 before this fix).
+            // Same field names as create: cpu_count / memory_bytes.
+            // #1001: a partial resize is a first-class request — only the
+            // flags the operator supplied are sent, and the BFF resolves an
+            // omitted dimension from the VM's current desired state inside
+            // its transaction (no client-side read-modify-write).
             let mut body = json!({ "vm_id": vm_id });
             if let Some(c) = cpu {
                 body["cpu_count"] = json!(c);

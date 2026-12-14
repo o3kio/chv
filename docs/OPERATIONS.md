@@ -200,7 +200,9 @@ chvctl health cluster
 # Watch a task until it completes
 chvctl task watch <TASK_ID>
 
-# Resize a VM
+# Resize a VM (at least one dimension; an omitted one is left unchanged)
+chvctl vm resize <VM_ID> --cpu 4
+chvctl vm resize <VM_ID> --memory 8G
 chvctl vm resize <VM_ID> --cpu 4 --memory 8G
 ```
 
@@ -566,6 +568,34 @@ How it clears:
 Non-`nfs` classes never emit this observation; their capacity refusals keep
 the generic `CAPACITY_EXHAUSTED`/`CLONE_CAPACITY` codes and health does not
 change.
+
+---
+
+## Volume Snapshot, Restore, and Delete on Detached Volumes (#1003)
+
+A standalone volume that was never attached has no stord session. The
+snapshot family (`volume snapshot`/`clone`, and `restore-snapshot`/
+`delete-snapshot`) resolves such a volume through its canonical local
+carrier — `{volume_id}.img` under the stord runtime dir — after the same
+path-allowlist, regular-file, and symlink gates as `open`. Nothing outside
+that allowlist is touched: `delete-snapshot` removes only the snapshot
+artifact (`{volume_id}-{snapshot_name}.img`), never the live carrier.
+
+- **`local`**: create, restore, and delete all work detached. The artifact is
+  a sibling of the carrier in the stord runtime dir.
+- **Any non-`local` class (including `nfs`)**: a detached snapshot-family
+  request is refused with `SNAPSHOT_UNSUPPORTED_BACKEND` naming the backend
+  that declined. That is a capability answer, not a missing session: attach
+  the volume to a stopped VM if the class needs a session (the Core path then
+  refuses with the same typed code, per #981).
+- **A genuinely absent artifact/carrier**: a `local` carrier that is missing
+  (or is a directory/symlink) is a real `NOT_FOUND`, and the message names
+  the volume artifact rather than an internal session.
+
+Operators no longer need to attach a local volume to a stopped VM just to
+restore or delete a snapshot. Re-verify the end-to-end lifecycle after the
+upgrade with a detached local volume: snapshot → restore (carrier holds the
+snapshot bytes) → delete-snapshot (artifact gone, carrier intact).
 
 ---
 
