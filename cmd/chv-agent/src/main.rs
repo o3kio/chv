@@ -5,7 +5,7 @@ use chv_agent_core::{
     config::{load_agent_config, AgentAuthorityMode, AgentConfig},
     connectivity::{ConnectivityState, ConnectivityTracker},
     console_server::ConsoleServer,
-    control_plane::ControlPlaneClient,
+    control_plane::{ControlPlaneClient, CONTROL_PLANE_CONNECT_TIMEOUT},
     daemon_clients::{NwdClient, StordClient},
     enrollment::{BootstrapResponse, EnrollmentClient, RotatedCertificate},
     health::{check_host_resources, HealthAggregator},
@@ -49,10 +49,10 @@ const CERT_ROTATION_INTERVAL_SECS: i64 = 12 * 60 * 60;
 ///
 /// The first attempt is immediate. After a failed connect/enroll, wait 1, 2,
 /// 4, 8, then 16 seconds before the next attempt, then give up (six attempts,
-/// 31 s of backoff). Each attempt also has bounded network budgets (see
-/// [`ENROLLMENT_CONNECT_TIMEOUT`] and [`ENROLLMENT_RPC_TIMEOUT`]), so the
-/// worst-case startup window is about two minutes when the address is
-/// blackholed, rather than unbounded.
+/// 31 s of backoff). Each attempt also has bounded network budgets (the shared
+/// [`CONTROL_PLANE_CONNECT_TIMEOUT`] dial deadline and
+/// [`ENROLLMENT_RPC_TIMEOUT`]), so the worst-case startup window is about two
+/// minutes when the address is blackholed, rather than unbounded.
 ///
 /// A failed *connect* does not consume the one-time bootstrap token. A failed
 /// `EnrollNode` RPC may: the control plane consumes the token before minting
@@ -67,14 +67,12 @@ const ENROLLMENT_RETRY_DELAYS: [Duration; 5] = [
     Duration::from_secs(8),
     Duration::from_secs(16),
 ];
-/// Deadline for the enrollment TLS dial. tonic's `Endpoint::connect` has no
-/// default connect timeout, so a blackholed control-plane address would
-/// otherwise stall the 5 s agent loop (and every startup retry) indefinitely.
-const ENROLLMENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Deadline for one `EnrollNode` / bootstrap-result RPC. Minting is fast on a
 /// healthy control plane; this keeps a wedged connection from holding the
-/// loop or the startup retry sequence open. A late attempt makes exactly one
-/// try (15 s worst case), because the next disconnect/reconnect re-arms it.
+/// loop or the startup retry sequence open. The dial reuses the shared
+/// [`CONTROL_PLANE_CONNECT_TIMEOUT`], so a late attempt makes exactly one try
+/// (at most 10 s before an optional result report), because the next
+/// disconnect/reconnect re-arms it.
 const ENROLLMENT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default `/metrics` listener address when `metrics_bind` is unset. Loopback,
 /// not `0.0.0.0`: an omitted key must never expose the Prometheus endpoint on
@@ -1378,7 +1376,7 @@ async fn attempt_enrollment(
     let versions = reporter.build_versions();
 
     let connect = tokio::time::timeout(
-        ENROLLMENT_CONNECT_TIMEOUT,
+        CONTROL_PLANE_CONNECT_TIMEOUT,
         EnrollmentClient::connect_with_tls(
             &config.control_plane_addr,
             tls_cert.as_deref(),
@@ -1395,7 +1393,7 @@ async fn attempt_enrollment(
         }
         Err(_) => {
             warn!(
-                timeout_secs = ENROLLMENT_CONNECT_TIMEOUT.as_secs(),
+                timeout_secs = CONTROL_PLANE_CONNECT_TIMEOUT.as_secs(),
                 "timed out connecting to enrollment endpoint"
             );
             return false;
@@ -3716,7 +3714,7 @@ mod tests {
                 .count()
                 >= 2
         );
-        assert!(production.contains("ENROLLMENT_CONNECT_TIMEOUT"));
+        assert!(production.contains("CONTROL_PLANE_CONNECT_TIMEOUT"));
         assert!(production.contains("ENROLLMENT_RPC_TIMEOUT"));
     }
 
