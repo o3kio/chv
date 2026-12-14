@@ -776,8 +776,25 @@ cp_users_table_ready() {
     [ -s "$DB" ] || return 1
     [ -n "$(sqlite_query "$DB" "SELECT name FROM sqlite_master WHERE type='table' AND name='users'" 2>/dev/null)" ]
 }
+# The `users` table exists as soon as migrations run, but the gRPC listener on
+# 127.0.0.1:8443 may not be accepting yet (integrity check / seeding window).
+# Starting the agent in that window used to burn its single enrollment attempt
+# (#1035). Poll the listening socket itself and require this run's CP PID: a
+# foreign process holding 8443 must not satisfy the gate. `ss -p` needs root,
+# which deploy.sh already requires. There is deliberately no /dev/tcp probe:
+# it could pass on a foreign listener and would log a spurious TLS handshake.
+cp_grpc_listener_ready() {
+    command -v ss >/dev/null 2>&1 || return 1
+    ss -ltnpH 2>/dev/null \
+        | awk -v pid="$CP_PID" '
+            $4 == "127.0.0.1:8443" && $0 ~ ("pid=" pid "([,)]|$)") { found = 1 }
+            END { exit !found }
+        '
+}
 wait_for "control-plane migrations applied (users table exists)" 30 cp_users_table_ready \
     || qual_die "control-plane did not become ready — log: $(tail -20 "${logs_dir}/controlplane.log" 2>/dev/null)"
+wait_for "control-plane gRPC listener up on 127.0.0.1:8443 (first pass)" 30 cp_grpc_listener_ready \
+    || qual_die "control-plane gRPC listener did not come up — log: $(tail -20 "${logs_dir}/controlplane.log" 2>/dev/null)"
 
 # Stop the control-plane before writing to its database. A read-write
 # sqlite connection that closes while the CP's pool connections are idle
@@ -815,6 +832,10 @@ CP_PID=$!
 disown "$CP_PID"
 wait_for "control-plane up after seeding" 30 cp_users_table_ready \
     || qual_die "control-plane did not restart — log: $(tail -20 "${logs_dir}/controlplane.log" 2>/dev/null)"
+# The seeded restart still has to finish its integrity check and bind 8443.
+# Do not let the agent start before the enrollment endpoint accepts (#1035).
+wait_for "control-plane gRPC listener up on 127.0.0.1:8443 after seeding" 60 cp_grpc_listener_ready \
+    || qual_die "control-plane gRPC listener did not come up after seeding — log: $(tail -20 "${logs_dir}/controlplane.log" 2>/dev/null)"
 assert_file_contains "control plane mints migration authorizations (dedicated signing secret loaded)" \
     "${logs_dir}/controlplane.log" "migration authorization minting enabled" \
     || true
