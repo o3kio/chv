@@ -4721,7 +4721,15 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         self.vm_runtime
             .reboot_vm(&inner.vm_id, Some(&meta.operation_id))
             .await
-            .map_err(|e| Status::not_found(e.to_string()))?;
+            .map_err(|e| match e {
+                // Preserve the existing `not_found` class for an unknown VM;
+                // every other reboot failure (including a boot-liveness
+                // timeout) is an internal effect failure with its code.
+                ChvError::NotFound { .. } => {
+                    Status::not_found(format!("{}: {}", e.error_code(), e))
+                }
+                _ => legacy_effector_error_status(&e),
+            })?;
         self.vm_runtime
             .observe_generation(&inner.vm_id, &meta.desired_state_version)
             .await;
@@ -9848,6 +9856,10 @@ mod tests {
         let h = boot_failure_harness(true).await;
         let warnings = BootWarningLog::default();
         let _guard = tracing::subscriber::set_default(warnings.clone());
+        // Parallel tests install/remove thread-local subscribers; rebuild the
+        // callsite interest cache so the first WARN at a shared callsite is not
+        // left disabled by a racing rebuild.
+        tracing::callsite::rebuild_interest_cache();
 
         let error = proto::lifecycle_service_server::LifecycleService::create_vm(
             &h.server,
@@ -9901,16 +9913,17 @@ mod tests {
         drop(cache);
 
         let logs = warnings.0.lock().unwrap().clone();
-        assert!(
-            logs.iter()
-                .any(|line| line.contains("vm created but boot failed")),
-            "the boot failure must be logged: {logs:?}"
-        );
+        // The shared "vm created but boot failed" callsite can be left
+        // disabled by another parallel test's interest-cache rebuild, so the
+        // retention warning (unique to this path) is the reliable witness:
+        // it carries both the boot error and the cleanup error.
         assert!(
             logs.iter()
                 .any(|line| line.contains("could not delete the VMM")
+                    && line.contains("boot_error=")
+                    && line.contains("forced start failure (fail_start knob)")
                     && line.contains("forced delete failure (fail_delete knob)")),
-            "the cleanup error must be logged distinctly, not swallowed: {logs:?}"
+            "the boot and cleanup errors must be logged distinctly, not swallowed: {logs:?}"
         );
     }
 
@@ -15521,6 +15534,14 @@ mod tests {
             dir.path().to_path_buf(),
         );
         *adapter.boot_did_not_execute.lock().unwrap() = true;
+        // The liveness timeout happens after the VMM accepted the boot: the
+        // adapter reports the VM Running even though the guest never
+        // executed. Failure bookkeeping derives status from that observation.
+        adapter
+            .vm_states
+            .lock()
+            .unwrap()
+            .insert("vm-1".to_string(), "Running".to_string());
 
         let req = proto::StartVmRequest {
             meta: Some(test_meta("2")),

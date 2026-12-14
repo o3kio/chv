@@ -1,5 +1,5 @@
 use chv_errors::ChvError;
-use chv_hypervisor_api::{HypervisorAdapter, VmConfig, VmCounters, VmInfo};
+use chv_hypervisor_api::{BootObservation, HypervisorAdapter, VmConfig, VmCounters, VmInfo};
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
@@ -94,31 +94,55 @@ impl VmRuntime {
         Ok(())
     }
 
-    pub async fn start_vm(&self, vm_id: &str, operation_id: Option<&str>) -> Result<(), ChvError> {
-        if let Err(error) = self.adapter.start_vm(vm_id, operation_id).await {
-            // #1032: a boot-liveness timeout proves the VMM is running but the
-            // guest did not execute. Report the truth instead of leaving the
-            // previous record (or a healthy Running VM): the explicit StartVm
-            // surface must show Running + Unhealthy + the typed code.
-            if let ChvError::BootDidNotExecute { .. } = &error {
-                let mut map = self.vms.write().await;
-                if let Some(rec) = map.get_mut(vm_id) {
-                    rec.runtime_status = "Running".to_string();
-                    rec.health_status = "Unhealthy".to_string();
-                    rec.last_error = Some(error.error_code().to_string());
-                }
+    /// #1032: record an explicit start/reboot failure truthfully. Every failed
+    /// start is `Unhealthy` with its stable code (not only liveness timeouts).
+    /// The runtime status is derived from the adapter's observed `vm.info`
+    /// state when available, otherwise the previous status is preserved — a
+    /// paused VM must not be reported `Running` merely because an operation
+    /// failed.
+    async fn record_start_failure(&self, vm_id: &str, error: &ChvError) {
+        let observed_runtime_status = self
+            .adapter
+            .vm_info(vm_id)
+            .await
+            .ok()
+            .map(|info| Self::runtime_status_from_ch_state(&info.state));
+        let mut map = self.vms.write().await;
+        if let Some(rec) = map.get_mut(vm_id) {
+            if let Some(status) = observed_runtime_status {
+                rec.runtime_status = status.to_string();
             }
-            return Err(error);
+            rec.health_status = "Unhealthy".to_string();
+            rec.last_error = Some(error.error_code().to_string());
         }
+    }
+
+    pub async fn start_vm(&self, vm_id: &str, operation_id: Option<&str>) -> Result<(), ChvError> {
+        let observation = match self.adapter.start_vm(vm_id, operation_id).await {
+            Ok(observation) => observation,
+            Err(error) => {
+                self.record_start_failure(vm_id, &error).await;
+                return Err(error);
+            }
+        };
         let mut map = self.vms.write().await;
         let rec = map.get_mut(vm_id).ok_or_else(|| ChvError::NotFound {
             resource: "vm".to_string(),
             id: vm_id.to_string(),
         })?;
         rec.runtime_status = "Running".to_string();
-        rec.health_status = "Healthy".to_string();
-        rec.last_error = None;
-        rec.consecutive_failures = 0;
+        match observation {
+            // Only a serial-console observation (or the long-established
+            // already-running idempotent path) may set Healthy.
+            BootObservation::Observed | BootObservation::AlreadyRunning => {
+                rec.health_status = "Healthy".to_string();
+                rec.last_error = None;
+                rec.consecutive_failures = 0;
+            }
+            // Off/Null: the start succeeded but liveness is unobservable, so
+            // health stays whatever it was (Unknown for a fresh VM).
+            BootObservation::Unobservable => {}
+        }
         drop(map);
         self.failure_counts.write().await.remove(vm_id);
         Ok(())
@@ -248,14 +272,26 @@ impl VmRuntime {
     }
 
     pub async fn reboot_vm(&self, vm_id: &str, operation_id: Option<&str>) -> Result<(), ChvError> {
-        self.adapter.reboot_vm(vm_id, operation_id).await?;
+        let observation = match self.adapter.reboot_vm(vm_id, operation_id).await {
+            Ok(observation) => observation,
+            Err(error) => {
+                self.record_start_failure(vm_id, &error).await;
+                return Err(error);
+            }
+        };
         let mut map = self.vms.write().await;
         let rec = map.get_mut(vm_id).ok_or_else(|| ChvError::NotFound {
             resource: "vm".to_string(),
             id: vm_id.to_string(),
         })?;
         rec.runtime_status = "Running".to_string();
-        rec.health_status = "Healthy".to_string();
+        // #1032: a reboot starts a fresh boot; it is Healthy only once guest
+        // execution was observed. Off/Null leave the prior health untouched.
+        if observation == BootObservation::Observed {
+            rec.health_status = "Healthy".to_string();
+            rec.last_error = None;
+            rec.consecutive_failures = 0;
+        }
         Ok(())
     }
 
@@ -315,7 +351,10 @@ impl VmRuntime {
         let mut map = self.vms.write().await;
         if let Some(rec) = map.get_mut(vm_id) {
             rec.runtime_status = "Running".to_string();
-            rec.health_status = "Healthy".to_string();
+            // #1032 review: resuming an already-running VM is an adapter
+            // no-op. It is not evidence of guest execution, so a prior
+            // `Unhealthy` liveness verdict must survive it. Only an observed
+            // boot sets Healthy.
         }
         Ok(())
     }
@@ -614,6 +653,149 @@ mod tests {
         let rec = rt.get("vm-1").await.unwrap();
         assert_eq!(rec.health_status, "Healthy");
         assert_eq!(rec.last_error, None);
+    }
+
+    fn test_config(vm_id: &str) -> VmConfig {
+        VmConfig {
+            vm_id: vm_id.to_string(),
+            cpus: 2,
+            memory_bytes: 1024,
+            kernel_path: PathBuf::from("/dev/null"),
+            firmware_path: None,
+            disks: vec![],
+            nics: vec![],
+            api_socket_path: PathBuf::from(format!("/var/lib/chv/agent/vms/{vm_id}/vm.sock")),
+            cloud_init_userdata: None,
+            hypervisor_overrides: None,
+            vsock: None,
+        }
+    }
+
+    /// #1032 review: `Off`/`Null` boot successfully but guest execution is
+    /// unobservable. A fresh VM must stay `Unknown` rather than being promoted
+    /// to `Healthy` on no evidence.
+    #[tokio::test]
+    async fn vm_runtime_unobservable_start_preserves_unknown_health() {
+        let (rt, mock) = test_runtime();
+        rt.create_vm("vm-1", "5", &test_config("vm-1"), Some("op-1"))
+            .await
+            .unwrap();
+        *mock.start_outcome.lock().unwrap() = BootObservation::Unobservable;
+        rt.start_vm("vm-1", Some("op-2")).await.unwrap();
+        let rec = rt.get("vm-1").await.unwrap();
+        assert_eq!(rec.runtime_status, "Running");
+        assert_eq!(
+            rec.health_status, "Unknown",
+            "an unobservable boot must not claim Healthy"
+        );
+        assert_eq!(rec.last_error, None);
+    }
+
+    /// #1032 review: every explicit-start failure is `Unhealthy` with its
+    /// stable code — not just liveness timeouts.
+    #[tokio::test]
+    async fn vm_runtime_non_liveness_start_failure_after_healthy_is_recorded() {
+        let (rt, mock) = test_runtime();
+        rt.create_vm("vm-1", "5", &test_config("vm-1"), Some("op-1"))
+            .await
+            .unwrap();
+        rt.start_vm("vm-1", Some("op-2")).await.unwrap();
+        assert_eq!(rt.get("vm-1").await.unwrap().health_status, "Healthy");
+
+        *mock.fail_start.lock().unwrap() = true;
+        let error = rt.start_vm("vm-1", Some("op-3")).await.unwrap_err();
+        assert!(matches!(error, ChvError::Internal { .. }), "{error:?}");
+        let rec = rt.get("vm-1").await.unwrap();
+        assert_eq!(rec.health_status, "Unhealthy");
+        assert_eq!(rec.last_error.as_deref(), Some("INTERNAL_ERROR"));
+        assert_eq!(
+            rec.runtime_status, "Running",
+            "status is derived from the adapter's observed vm.info"
+        );
+    }
+
+    /// #1032 review: a failed start must not hardcode `Running`; a VM the
+    /// adapter reports as `Paused` stays `Paused` while its health records the
+    /// failure.
+    #[tokio::test]
+    async fn vm_runtime_failure_after_timeout_preserves_paused_status() {
+        let (rt, mock) = test_runtime();
+        rt.create_vm("vm-1", "5", &test_config("vm-1"), Some("op-1"))
+            .await
+            .unwrap();
+        *mock.boot_did_not_execute.lock().unwrap() = true;
+        rt.start_vm("vm-1", Some("op-2")).await.unwrap_err();
+        assert_eq!(rt.get("vm-1").await.unwrap().runtime_status, "Running");
+
+        mock.vm_states
+            .lock()
+            .unwrap()
+            .insert("vm-1".to_string(), "Paused".to_string());
+        let error = rt.start_vm("vm-1", Some("op-3")).await.unwrap_err();
+        assert_eq!(error.error_code(), "BOOT_DID_NOT_EXECUTE");
+        let rec = rt.get("vm-1").await.unwrap();
+        assert_eq!(
+            rec.runtime_status, "Paused",
+            "the observed paused state must not be overwritten with Running"
+        );
+        assert_eq!(rec.health_status, "Unhealthy");
+        assert_eq!(rec.last_error.as_deref(), Some("BOOT_DID_NOT_EXECUTE"));
+    }
+
+    /// #1032 review: reboot uses the same liveness gate and bookkeeping as
+    /// start — a timeout is `Unhealthy` with the exact stable code.
+    #[tokio::test]
+    async fn vm_runtime_reboot_timeout_is_unhealthy_with_exact_code() {
+        let (rt, mock) = test_runtime();
+        rt.create_vm("vm-1", "5", &test_config("vm-1"), Some("op-1"))
+            .await
+            .unwrap();
+        *mock.boot_did_not_execute.lock().unwrap() = true;
+        let error = rt.reboot_vm("vm-1", Some("op-2")).await.unwrap_err();
+        assert!(matches!(error, ChvError::BootDidNotExecute { .. }));
+        assert_eq!(error.error_code(), "BOOT_DID_NOT_EXECUTE");
+        let rec = rt.get("vm-1").await.unwrap();
+        assert_eq!(rec.health_status, "Unhealthy");
+        assert_eq!(rec.last_error.as_deref(), Some("BOOT_DID_NOT_EXECUTE"));
+    }
+
+    /// #1032 review: a non-2xx/equivalent reboot error is an error and must
+    /// never leave the VM marked `Healthy`.
+    #[tokio::test]
+    async fn vm_runtime_reboot_error_does_not_set_healthy() {
+        let (rt, mock) = test_runtime();
+        rt.create_vm("vm-1", "5", &test_config("vm-1"), Some("op-1"))
+            .await
+            .unwrap();
+        *mock.fail_start.lock().unwrap() = true;
+        let error = rt.reboot_vm("vm-1", Some("op-2")).await.unwrap_err();
+        assert!(matches!(error, ChvError::Internal { .. }), "{error:?}");
+        let rec = rt.get("vm-1").await.unwrap();
+        assert_eq!(rec.health_status, "Unhealthy");
+        assert_eq!(rec.last_error.as_deref(), Some("INTERNAL_ERROR"));
+    }
+
+    /// #1032 review: `resume` is an adapter no-op for an already-running VM.
+    /// It must not erase a prior liveness verdict.
+    #[tokio::test]
+    async fn vm_runtime_resume_preserves_unhealthy_after_timeout() {
+        let (rt, mock) = test_runtime();
+        rt.create_vm("vm-1", "5", &test_config("vm-1"), Some("op-1"))
+            .await
+            .unwrap();
+        *mock.boot_did_not_execute.lock().unwrap() = true;
+        rt.start_vm("vm-1", Some("op-2")).await.unwrap_err();
+        assert_eq!(rt.get("vm-1").await.unwrap().health_status, "Unhealthy");
+
+        *mock.boot_did_not_execute.lock().unwrap() = false;
+        rt.resume_vm("vm-1", Some("op-3")).await.unwrap();
+        let rec = rt.get("vm-1").await.unwrap();
+        assert_eq!(rec.runtime_status, "Running");
+        assert_eq!(
+            rec.health_status, "Unhealthy",
+            "a resume no-op is not evidence of guest execution"
+        );
+        assert_eq!(rec.last_error.as_deref(), Some("BOOT_DID_NOT_EXECUTE"));
     }
 
     #[tokio::test]

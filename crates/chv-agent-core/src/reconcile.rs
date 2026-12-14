@@ -7571,7 +7571,11 @@ mod tests {
             self.inner.create_vm(config, operation_id).await
         }
 
-        async fn start_vm(&self, vm_id: &str, operation_id: Option<&str>) -> Result<(), ChvError> {
+        async fn start_vm(
+            &self,
+            vm_id: &str,
+            operation_id: Option<&str>,
+        ) -> Result<chv_agent_runtime_ch::adapter::BootObservation, ChvError> {
             self.inner.start_vm(vm_id, operation_id).await
         }
 
@@ -7588,7 +7592,11 @@ mod tests {
             self.inner.delete_vm(vm_id, operation_id).await
         }
 
-        async fn reboot_vm(&self, vm_id: &str, operation_id: Option<&str>) -> Result<(), ChvError> {
+        async fn reboot_vm(
+            &self,
+            vm_id: &str,
+            operation_id: Option<&str>,
+        ) -> Result<chv_agent_runtime_ch::adapter::BootObservation, ChvError> {
             self.inner.reboot_vm(vm_id, operation_id).await
         }
 
