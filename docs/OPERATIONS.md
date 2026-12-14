@@ -542,9 +542,12 @@ How to confirm:
   `health` probe still wins.
 - stord logs `recorded a degraded capacity observation` with the volume id and
   the `NFS_CAPACITY_EXHAUSTED` code when it records one.
-- Check free space on the export (or the quota) directly, and match the full
-  `NFS_CAPACITY_EXHAUSTED: …` reason in the refused operation's terminal error.
-  A fresh observation always corresponds to such a refusal.
+- Check free space on the export (or the quota) directly. The refused
+  operation's terminal error reports `RESOURCE_EXHAUSTED`, and the full
+  `NFS_CAPACITY_EXHAUSTED: …` reason is preserved in `GetVolumeHealth`'s
+  `last_error` while the observation is fresh (core-managed execution may
+  persist only the code on the operation row). A fresh observation always
+  corresponds to such a refusal.
 - After a stord restart `GetVolumeHealth` can read `unknown` before the next
   refusal; that is "no fresh observation", not healthy.
 
