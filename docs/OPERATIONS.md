@@ -685,10 +685,17 @@ during delete as idempotent success, clears the cached desired state, and acks
 `AGENT_REJECTED` forever. The same `NotFound` on a node with none of that
 evidence is left to fail: that is a misrouted delete and must surface rather
 than ack success while the guest runs elsewhere. A create refused by the seed
-preflight journals no fragment, so it records a `create_refused` tombstone;
-every delete success records `deleted`, which keeps a duplicate delete
-(lost ack) converging after the fragment is gone. A later accepted create for
-the same id clears the tombstone. A terminal `CreateVm`
+preflight journals no fragment, so it records a `create_refused` tombstone —
+but only if that dispatch is still current and no accepted fragment exists, so
+a preflight that lost the race to a newer create cannot resurrect the evidence
+it cleared. Every delete success records `deleted`, which keeps a duplicate
+delete (lost ack) converging after the fragment is gone. A later accepted
+create for the same id clears the tombstone. Tombstones are node-local
+idempotency aids, not desired state: they expire after seven days and the map
+is capped at 4096 entries (oldest evicted first), pruned on every write and on
+cache load, so a long-lived node cannot accumulate or persist stale evidence
+indefinitely. Eviction only narrows convergence back to surfacing the runtime
+`NotFound`; it never widens delete acceptance. A terminal `CreateVm`
 failure also releases boot volumes that are still `Pending` and have never
 been observed; volumes that have an observed state or are no longer `Pending`
 are real storage and stay attached under the #792 retention contract.

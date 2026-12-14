@@ -1317,6 +1317,28 @@ impl AgentServer {
         }
         self.serve_unix(socket_path).await
     }
+
+    /// #1005: record the preflight refusal tombstone only while this dispatch
+    /// is still current. The preflight runs without the cache lock, so a newer
+    /// accepted create may have journaled (and cleared the tombstone) while it
+    /// ran; writing then would resurrect local evidence for a VM this node no
+    /// longer owns and could absorb a later misrouted delete. An existing
+    /// fragment is itself sufficient delete evidence, so it also suppresses
+    /// the tombstone.
+    async fn record_refused_tombstone_if_current(
+        &self,
+        meta: &proto::RequestMeta,
+        vm_id: &str,
+    ) -> Result<(), Status> {
+        let mut cache = self.cache.lock().await;
+        ControlPlaneClient::stale_generation_check(meta, &cache, "vm", vm_id)
+            .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        if cache.get_fragment("vm", vm_id).is_none() {
+            cache.record_local_vm_tombstone(vm_id, "create_refused");
+            self.persist_cache(&cache).await;
+        }
+        Ok(())
+    }
 }
 
 #[tonic::async_trait]
@@ -1677,12 +1699,10 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
                     // Record node-local evidence before refusing: this VM id
                     // is now known here, so a later DeleteVm (the control
                     // plane keeps the VM row) converges instead of treating
-                    // the runtime's NotFound as a misroute.
-                    {
-                        let mut cache = self.cache.lock().await;
-                        cache.record_local_vm_tombstone(&inner.vm_id, "create_refused");
-                        self.persist_cache(&cache).await;
-                    }
+                    // the runtime's NotFound as a misroute. The write is
+                    // gated on this dispatch still being current.
+                    self.record_refused_tombstone_if_current(meta, &inner.vm_id)
+                        .await?;
                     // A spec-level refusal is terminal: ack it in-band so the
                     // CP records `Failed/INVALID_ARGUMENT` on this dispatch
                     // instead of retrying a deterministic caller error. The
@@ -8465,7 +8485,10 @@ mod tests {
             "no guest fragment may be journaled, so no reconcile tick is armed"
         );
         assert_eq!(
-            cache.local_vm_tombstones.get("vm-1").map(String::as_str),
+            cache
+                .local_vm_tombstones
+                .get("vm-1")
+                .map(|t| t.reason.as_str()),
             Some("create_refused"),
             "the refusal must leave local evidence so a later delete converges"
         );
@@ -8701,7 +8724,10 @@ mod tests {
         {
             let cache = server.cache.lock().await;
             assert_eq!(
-                cache.local_vm_tombstones.get("vm-1").map(String::as_str),
+                cache
+                    .local_vm_tombstones
+                    .get("vm-1")
+                    .map(|t| t.reason.as_str()),
                 Some("deleted")
             );
         }
@@ -8767,6 +8793,77 @@ mod tests {
         )
         .await
         .expect("the tombstone keeps the duplicate delete converging");
+    }
+
+    /// #1005 review: a preflight that lost the race to a newer accepted create
+    /// must not resurrect a cleared tombstone on the old node.
+    #[tokio::test]
+    async fn refused_create_tombstone_is_gated_on_the_current_generation_and_absent_fragment() {
+        let server = test_server();
+        let meta = test_meta("1");
+        // A newer generation already landed: this dispatch is stale.
+        server
+            .cache
+            .lock()
+            .await
+            .observe_generation("vm", "vm-1", "2");
+        let err = server
+            .record_refused_tombstone_if_current(&meta, "vm-1")
+            .await
+            .expect_err("a stale dispatch must not write local evidence");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            !server.cache.lock().await.has_local_vm_tombstone("vm-1"),
+            "the newer create's clear must stand"
+        );
+
+        // Same generation, but an accepted fragment already exists (a retry
+        // whose seed changed under it): the fragment is evidence enough.
+        let mut cache = server.cache.lock().await;
+        cache.remove_vm_state("vm-1");
+        cache.observe_generation("vm", "vm-1", "1");
+        cache.store_fragment(
+            "vm",
+            "vm-1",
+            crate::cache::DesiredStateFragment {
+                id: "vm-1".to_string(),
+                kind: "vm".to_string(),
+                generation: "1".to_string(),
+                spec_json: vec![],
+                policy_json: vec![],
+                updated_at: String::new(),
+                updated_by: String::new(),
+            },
+        );
+        drop(cache);
+        server
+            .record_refused_tombstone_if_current(&meta, "vm-1")
+            .await
+            .expect("a current dispatch is accepted");
+        assert!(
+            !server.cache.lock().await.has_local_vm_tombstone("vm-1"),
+            "an accepted fragment needs no tombstone"
+        );
+
+        // No fragment, current generation: the refusal is the only evidence.
+        let mut cache = server.cache.lock().await;
+        cache.remove_vm_state("vm-1");
+        cache.observe_generation("vm", "vm-1", "1");
+        drop(cache);
+        server
+            .record_refused_tombstone_if_current(&meta, "vm-1")
+            .await
+            .expect("a current refusal records evidence");
+        assert_eq!(
+            server
+                .cache
+                .lock()
+                .await
+                .local_vm_tombstones
+                .get("vm-1")
+                .map(|t| t.reason.as_str()),
+            Some("create_refused")
+        );
     }
 
     /// #1005 review: a traversal-shaped id must be refused before it can make

@@ -454,6 +454,18 @@ fn unsupported(path: &str) -> MigrationError {
     MigrationError::Unsupported(path.to_owned())
 }
 
+/// Mirror of the agent's `LocalVmTombstone` cache value (#1005). Only parsed,
+/// never imported.
+#[derive(Deserialize)]
+struct LocalVmTombstoneV1 {
+    #[serde(default)]
+    #[allow(dead_code)]
+    reason: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    recorded_unix_ms: i64,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NodeCacheV1 {
@@ -490,13 +502,15 @@ struct NodeCacheV1 {
     #[serde(default)]
     #[allow(dead_code)]
     pre_existing_volume_generations: BTreeMap<String, BTreeMap<String, String>>,
-    /// #1005: node-local VM tombstones (`vm_id -> reason`) proving this
-    /// agent accepted/refused the VM. They describe an agent-side idempotency
-    /// aid, not Core desired state, so the field is accepted and ignored
-    /// instead of rejected by `deny_unknown_fields`.
+    /// #1005: node-local VM tombstones proving this agent accepted/refused
+    /// the VM. They describe an agent-side idempotency aid, not Core desired
+    /// state, so the field is accepted and ignored instead of rejected by
+    /// `deny_unknown_fields`. The value shape is the agent's
+    /// `{reason, recorded_unix_ms}`; the importer only has to parse it, so a
+    /// declared mirror keeps the schema tolerant of extra keys.
     #[serde(default)]
     #[allow(dead_code)]
-    local_vm_tombstones: BTreeMap<String, String>,
+    local_vm_tombstones: BTreeMap<String, LocalVmTombstoneV1>,
     network_generations: BTreeMap<String, String>,
     vm_fragments: BTreeMap<String, LegacyFragment>,
     volume_fragments: BTreeMap<String, LegacyFragment>,
