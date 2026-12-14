@@ -538,9 +538,10 @@ WHERE volume_id = $1
 /// history — is the proof that nothing was published. Every other guard is
 /// the same: no observed state, no lease, no child clone intent, no live
 /// source operation, no other non-terminal/Succeeded operation on the target,
-/// the VDS intent still names this Failed clone, its source and its
-/// generation (the #979 incarnation guard, so a row advanced to a later
-/// generation under the same clone identity is not deleted), and the
+/// the VDS intent still names this Failed clone and its source at the
+/// operation's own acceptance generation (the #979 incarnation guard, so a row
+/// advanced to a later generation under the same clone identity is not
+/// deleted), and the
 /// operation correlation names that same source. Deleting the parent cascades
 /// the VDS/observed/lease rows; nothing is deleted when any guard fails.
 const RECLAIM_REDISPATCHED_CLONE_TARGET_SQL: &str = r#"
@@ -688,9 +689,11 @@ pub struct ReclaimCloneTarget<'a> {
     pub volume_id: &'a str,
     pub source_volume_id: &'a str,
     pub clone_operation_id: &'a str,
-    /// The VDS generation the retaining clone wrote. Bound in the DELETE so a
-    /// row advanced to a later incarnation under the same clone identity is
-    /// not deleted as the old one (#979's generation guard).
+    /// The retaining clone operation's acceptance-time desired generation
+    /// (#979's fence). Deliberately the operation column, not the mutable VDS
+    /// row: a later failed resize can advance the VDS generation while the
+    /// clone identity remains, and binding the current VDS value would be
+    /// tautological.
     pub desired_generation: i64,
     pub actor: &'a str,
     pub now_unix_ms: i64,
@@ -717,9 +720,10 @@ pub struct ReclaimCloneTargetCandidate {
     pub volume_id: String,
     pub source_volume_id: String,
     pub clone_operation_id: String,
-    /// The VDS generation the retaining clone wrote; the reclaim binds it so
-    /// the delete cannot act on a later incarnation of the id.
-    pub desired_generation: i64,
+    /// The retaining clone's acceptance-time generation from the `operations`
+    /// row. The reclaim binds it so the delete cannot act on a VDS row that
+    /// advanced to a later incarnation.
+    pub operation_desired_generation: Option<i64>,
     pub node_id: Option<String>,
     pub storage_class: Option<String>,
     pub dispatch_attempts: i64,
@@ -744,7 +748,7 @@ impl OperationRepository {
             String,
             Option<String>,
             Option<String>,
-            i64,
+            Option<i64>,
             Option<String>,
             Option<String>,
             i64,
@@ -757,7 +761,7 @@ impl OperationRepository {
                 v.volume_id,
                 vds.clone_source_volume_id,
                 vds.clone_operation_id,
-                vds.desired_generation,
+                o.desired_generation,
                 v.node_id,
                 v.storage_class,
                 o.dispatch_attempts,
@@ -781,7 +785,7 @@ impl OperationRepository {
                 volume_id,
                 source_volume_id,
                 clone_operation_id,
-                desired_generation,
+                operation_desired_generation,
                 node_id,
                 storage_class,
                 dispatch_attempts,
@@ -792,7 +796,7 @@ impl OperationRepository {
                     volume_id,
                     source_volume_id: source_volume_id?,
                     clone_operation_id: clone_operation_id?,
-                    desired_generation,
+                    operation_desired_generation,
                     node_id,
                     storage_class,
                     dispatch_attempts,
@@ -1489,7 +1493,7 @@ impl OperationRepository {
     /// `ReclaimCloneTarget` audit operation, or deletes nothing and reports
     /// why. The `dispatch_attempts >= 2` relaxation is the only difference
     /// from [`Self::complete_clone_refusal_and_discard_target`]; every other
-    /// structural guard — source/generation match, no observed state, no
+    /// structural guard — source and operation-acceptance-generation match, no observed state, no
     /// lease, no child clone intent, no live dependent operation, no other
     /// non-terminal/Succeeded target operation — is unchanged.
     ///

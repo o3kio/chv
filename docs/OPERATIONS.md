@@ -637,10 +637,10 @@ with `dispatch_attempts >= 2`. A probe transport failure is a retryable
 `NODE_UNAVAILABLE` (HTTP 503) and removes nothing. Only a clean probe reaches
 the store's `BEGIN IMMEDIATE` transaction, which re-checks the same guards as
 the ordinary refusal discard plus the re-dispatch class: matching clone source
-and VDS desired-generation, no observed state, no lease, no child clone intent,
-no live dependent operation, and no other non-terminal/Succeeded operation on
-the target. The delete and the `ReclaimCloneTarget` audit operation commit
-together.
+and the retaining operation's acceptance generation, no observed state, no
+lease, no child clone intent, no live dependent operation, and no other
+non-terminal/Succeeded operation on the target. The delete and the
+`ReclaimCloneTarget` audit operation commit together.
 
 The command prints the node, locator, probe facts, removed row id, and the
 audit operation id. Without `--confirm` it refuses locally and explains the

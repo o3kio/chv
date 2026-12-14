@@ -15248,9 +15248,9 @@ async fn seed_reclaim_service_target(pool: &StorePool, status: &str, attempts: i
     sqlx::query(
         "INSERT INTO operations \
          (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
-          status, dispatch_attempts, correlation_id) \
+          status, dispatch_attempts, desired_generation, correlation_id) \
          VALUES ('op-990-svc', 'idem-op-990-svc', 'volume', 'vol-990-svc-dst', \
-                 'CloneVolume', ?, ?, 'source=vol-990-svc-src')",
+                 'CloneVolume', ?, ?, 7, 'source=vol-990-svc-src')",
     )
     .bind(status)
     .bind(attempts)
@@ -15415,6 +15415,45 @@ async fn reclaim_clone_target_refuses_a_non_local_class_before_probing() {
             .await
             .unwrap();
     assert_eq!(target, 1, "nothing may be removed on the class refusal");
+    assert_eq!(reclaim_audit_rows(&pool).await, 0);
+}
+
+#[tokio::test]
+async fn reclaim_clone_target_fences_on_the_operation_acceptance_generation() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_reclaim_service_target(&pool, "Failed", 2).await;
+    // Model a later failed resize/re-upsert that advanced the VDS row while
+    // the clone operation still records the generation it was accepted at.
+    sqlx::query(
+        "UPDATE volume_desired_state SET desired_generation = 8 \
+         WHERE volume_id = 'vol-990-svc-dst'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let probe = FixedArtifactProbe::clean();
+    let service = reclaim_service(&pool, probe.clone());
+
+    let err = service
+        .reclaim_clone_target("vol-990-svc-dst", "admin-990")
+        .await
+        .expect_err("the store must fence the row to the operation's acceptance generation");
+    assert!(
+        matches!(err, ControlPlaneServiceError::Conflict(_)),
+        "a clean probe on a later incarnation must still be retained, got {err:?}"
+    );
+    assert_eq!(
+        probe.calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the probe runs; the store, not the probe, must reject the wrong incarnation"
+    );
+    let target: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM volumes WHERE volume_id = 'vol-990-svc-dst'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(target, 1, "the later incarnation must not be deleted");
     assert_eq!(reclaim_audit_rows(&pool).await, 0);
 }
 

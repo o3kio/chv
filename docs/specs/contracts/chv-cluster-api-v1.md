@@ -183,11 +183,12 @@ observation.
   request is retryable and nothing is removed.
 - a clean probe → one `BEGIN IMMEDIATE` store transaction re-checks the
   #979/#990 guard set (terminal `Failed` operation with `dispatch_attempts >=
-  2`, matching clone source and VDS desired-generation, no observed state, no
-  live dependent, no other non-terminal operation on the target), deletes the
-  target `volumes` + `volume_desired_state` rows, and inserts a
-  `ReclaimCloneTarget` audit operation (`Succeeded`, `correlation_id =
-  "reclaim_of=<clone_operation_id>"`) atomically.
+  2`, matching clone source and the retaining operation's acceptance
+  generation, no observed state, no live dependent, no other non-terminal
+  operation on the target), deletes the target `volumes` +
+  `volume_desired_state` rows, and inserts a `ReclaimCloneTarget` audit
+  operation (`Succeeded`, `correlation_id = "reclaim_of=<clone_operation_id>"`)
+  atomically.
 
 The response reports `node_id`, `backend_class`, `locator`, the probe facts
 (`exists`, `part_in_flight`, `size_bytes`), `removed_rows`, and

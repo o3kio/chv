@@ -4555,6 +4555,17 @@ impl LifecycleService for LifecycleServiceImplementation {
             .storage_class
             .clone()
             .unwrap_or_else(|| "local".to_string());
+        // #990 review: bind the operation's acceptance-time generation, not
+        // the mutable VDS row. A later failed resize can advance the VDS
+        // generation under the same clone identity; the store must fence the
+        // row to the incarnation this clone created.
+        let desired_generation = candidate.operation_desired_generation.ok_or_else(|| {
+            ControlPlaneServiceError::Conflict(format!(
+                "clone target volume {volume_id} has no recorded acceptance generation on \
+                 operation {}; cannot prove which incarnation the probe describes",
+                candidate.clone_operation_id
+            ))
+        })?;
         // #990 review: the probe resolves a relative locator under the local
         // backend's runtime dir. A non-local class (for example `nfs`) keeps
         // its carrier on an export path that the retained target row does not
@@ -4604,7 +4615,7 @@ impl LifecycleService for LifecycleServiceImplementation {
                 volume_id,
                 source_volume_id: &candidate.source_volume_id,
                 clone_operation_id: &candidate.clone_operation_id,
-                desired_generation: candidate.desired_generation,
+                desired_generation,
                 actor,
                 now_unix_ms: Self::now_ms(),
             })
