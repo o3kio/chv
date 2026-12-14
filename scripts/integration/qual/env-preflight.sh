@@ -174,6 +174,15 @@ qual_info "cloud-hypervisor sha256: $(sha256_of /usr/bin/cloud-hypervisor)"
 # ---------------------------------------------------------------------------
 # 4. Cloud Hypervisor edk2 UEFI firmware (pinned, upgrade-safe)
 # ---------------------------------------------------------------------------
+# Truncate the root-only mktemp in place so the fallback download reuses the
+# same 0600 root-owned inode instead of recreating it under root's umask.
+qual_reset_fw_tmp() {
+    local dest="$1"
+    if ! truncate -s 0 -- "$dest"; then
+        qual_die "failed to reset the root-only firmware temp; refusing to continue"
+    fi
+}
+
 # An upgraded runner may still carry the legacy rust-hypervisor-firmware
 # 0.5.0 artifact (134536 bytes), which reports Running but does not boot the
 # stock cloud image (#1002). The cache path is chv-writable, so the open and
@@ -181,7 +190,9 @@ qual_info "cloud-hypervisor sha256: $(sha256_of /usr/bin/cloud-hypervisor)"
 # is racy, and a racing symlink-to-FIFO with no writer would otherwise block
 # root indefinitely. The child checks the opened descriptor type and writes at
 # most FW_SIZE+1 bytes to the root-only temp. The parent verifies exact
-# size/digest on that temp and removes it on mismatch. Reopening the chv-writable
+# size/digest on that temp. On failure the temp is truncated in place, never
+# unlinked: the fallback curl must reuse the mktemp 0600 root-owned inode
+# instead of recreating the path under root's umask. Reopening the chv-writable
 # pathname after the check would copy a root-only victim, and mismatch messages
 # print only expected values.
 # Returns 0 when staged, 1 when the cache is absent, 2 when it is unusable.
@@ -193,7 +204,7 @@ qual_stage_cached_firmware() {
     # Fast-path reject for the common non-regular case; the child below is the
     # race-safe part.
     if [ "$(stat -Lc '%F' "$src" 2>/dev/null)" != "regular file" ]; then
-        rm -f -- "$dest"
+        qual_reset_fw_tmp "$dest"
         return 2
     fi
     if ! timeout "${QUAL_FW_OPEN_TIMEOUT:-10}" bash -c '
@@ -202,23 +213,23 @@ qual_stage_cached_firmware() {
         [ "$(stat -Lc "%F" "/proc/self/fd/$fd" 2>/dev/null)" = "regular file" ] || exit 3
         exec head -c "$2" "/proc/self/fd/$fd"
     ' _ "$src" "$((FW_SIZE + 1))" > "$dest" 2>/dev/null; then
-        rm -f -- "$dest"
+        qual_reset_fw_tmp "$dest"
         return 2
     fi
     if ! actual_size=$(stat -c%s "$dest" 2>/dev/null); then
-        rm -f -- "$dest"
+        qual_reset_fw_tmp "$dest"
         return 2
     fi
     if [ "$actual_size" -ne "$FW_SIZE" ]; then
-        rm -f -- "$dest"
+        qual_reset_fw_tmp "$dest"
         return 2
     fi
     if ! actual_sha=$(sha256sum "$dest" 2>/dev/null | awk '{print $1}'); then
-        rm -f -- "$dest"
+        qual_reset_fw_tmp "$dest"
         return 2
     fi
     if [ "$actual_sha" != "$FW_SHA256" ]; then
-        rm -f -- "$dest"
+        qual_reset_fw_tmp "$dest"
         return 2
     fi
     return 0
@@ -325,12 +336,14 @@ FW_PATH="${CHV_QUAL_ROOT}/hypervisor-fw"
 if [ "$(uname -m)" != "x86_64" ]; then
     qual_die "the qualification firmware pin (${FW_ASSET} ${FW_RELEASE}) is x86_64-only"
 fi
-# One root-only 0600 verified source feeds both installs. The cache lives under
-# the chv-writable qual tree, so it is never used directly as the source for
-# the root install: a swap to /etc/shadow after the match check would otherwise
-# be copied to a chv-readable path. The cache is opened and verified once, and
-# copied from that held descriptor; a failure falls back to the pinned download
-# without printing content read from the cache.
+# One root-only 0600 temp feeds both installs. The cache lives under the
+# chv-writable qual tree, so it is read in a timeout-bounded child, the copy is
+# verified in FW_TMP, and the chv-writable pathname is never used directly as
+# the source for the root install: a swap to /etc/shadow after the check would
+# otherwise be copied to a chv-readable path. On a cache failure the mktemp
+# inode is truncated in place, never unlinked, so the pinned download below
+# reuses the same 0600 root-owned file instead of recreating it under root's
+# umask. Mismatch messages print only expected values.
 FW_TMP="$(mktemp /tmp/chv-qual-fw.XXXXXXXX)"
 trap 'rm -f -- "${FW_TMP:-}"' EXIT
 if qual_stage_cached_firmware "$FW_PATH" "$FW_TMP"; then
@@ -341,6 +354,7 @@ else
         qual_warn "could not use the cached firmware at ${FW_PATH} as the pinned ${FW_RELEASE} (${FW_ASSET}); downloading the pin"
     fi
     qual_info "downloading Cloud Hypervisor edk2 UEFI firmware ${FW_RELEASE} (${FW_ASSET}) ..."
+    # curl opens O_TRUNC, so this reuses the existing 0600 root-owned inode.
     if ! curl -fsSL --retry 3 -o "$FW_TMP" "$FW_URL"; then
         qual_die "failed to download pinned firmware ${FW_URL}; refusing to continue with an unverified artifact"
     fi

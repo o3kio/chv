@@ -1147,6 +1147,16 @@ fi
 grep -q '^qual_stage_cached_firmware()' "$preflight" \
     && pass "env-preflight re-verifies an existing firmware cache" \
     || fail "env-preflight lacks the idempotent firmware match check"
+grep -q '^qual_reset_fw_tmp()' "$preflight" \
+    && grep -qF 'truncate -s 0 -- "$dest"' "$preflight" \
+    && pass "env-preflight truncates the cached-firmware temp in place" \
+    || fail "env-preflight has no in-place reset for the cached-firmware temp"
+if sed -n '/^qual_stage_cached_firmware()/,/^}/p' "$preflight" \
+    | grep -qF 'rm -f -- "$dest"'; then
+    fail "env-preflight unlinks the mktemp inode instead of preserving its 0600 mode"
+else
+    pass "env-preflight never unlinks the mktemp inode on a cache failure"
+fi
 grep -q 'firmware size mismatch' "$preflight" \
     && grep -q 'firmware digest mismatch' "$preflight" \
     && pass "env-preflight fails closed on firmware size/digest mismatch" \
@@ -1212,10 +1222,11 @@ grep -qF 'exec {fd}>"$dest"' "$preflight" \
     && pass "env-preflight writes/chmods the open inode, not a swappable path" \
     || fail "env-preflight firmware write is path-based"
 
-# Behavioural check: the cache stager must verify and copy through one held
-# descriptor, return a non-zero status without printing cache-derived values on
-# a mismatch, and ignore a cache pathname swapped after verification.
-cache_fn="$(sed -n '/^qual_stage_cached_firmware()/,/^}/p' "$preflight")"
+# Behavioural check: the cache stager must verify through a timeout-bounded
+# child, return 2 without printing cache-derived values on a mismatch, keep the
+# mktemp 0600 inode for the fallback download, and ignore a cache pathname
+# swapped after the read.
+cache_fn="$(sed -n '/^qual_reset_fw_tmp()/,/^}/p; /^qual_stage_cached_firmware()/,/^}/p' "$preflight")"
 if [ -z "$cache_fn" ]; then
     fail "could not extract qual_stage_cached_firmware()"
 else
@@ -1223,9 +1234,11 @@ else
     head -c 64 /dev/zero > "${cache_case}/src"
     cache_size="$(stat -c%s "${cache_case}/src")"
     cache_sha="$(sha256sum "${cache_case}/src" | awk '{print $1}')"
+    install -m 0600 /dev/null "${cache_case}/dest"
     set +e
     cache_out="$(bash -c '
         set -euo pipefail
+        qual_die() { printf "%s\n" "$*" >&2; exit 1; }
         eval "$1"
         FW_SIZE="$4"
         FW_SHA256="$5"
@@ -1241,9 +1254,12 @@ else
         || fail "qual_stage_cached_firmware staged the wrong body"
 
     printf 'short' > "${cache_case}/short"
+    install -m 0600 /dev/null "${cache_case}/short-dest"
+    short_ino="$(stat -c '%d:%i' "${cache_case}/short-dest")"
     set +e
     cache_short_out="$(bash -c '
         set -euo pipefail
+        qual_die() { printf "%s\n" "$*" >&2; exit 1; }
         eval "$1"
         FW_SIZE="$4"
         FW_SHA256="$5"
@@ -1251,15 +1267,28 @@ else
     ' _ "$cache_fn" "${cache_case}/short" "${cache_case}/short-dest" "$cache_size" "$cache_sha" 2>&1)"
     cache_short_rc=$?
     set -e
-    [ "$cache_short_rc" -ne 0 ] && [ ! -e "${cache_case}/short-dest" ] \
-        && [ -z "$cache_short_out" ] \
-        && pass "qual_stage_cached_firmware rejects a wrong-size cache silently" \
-        || fail "qual_stage_cached_firmware mishandled a wrong-size cache: ${cache_short_out}"
+    if [ "$cache_short_rc" -eq 2 ] && [ -e "${cache_case}/short-dest" ] \
+        && [ ! -L "${cache_case}/short-dest" ] \
+        && [ "$(stat -c '%a' "${cache_case}/short-dest")" = "600" ] \
+        && [ "$(stat -c '%d:%i' "${cache_case}/short-dest")" = "$short_ino" ] \
+        && [ -z "$cache_short_out" ]; then
+        if [ "$(id -u)" -eq 0 ] \
+            && [ "$(stat -c '%u:%g' "${cache_case}/short-dest")" != "0:0" ]; then
+            fail "qual_stage_cached_firmware changed the root ownership of the wrong-size temp"
+        else
+            pass "qual_stage_cached_firmware keeps the 0600 temp inode after a wrong-size cache"
+        fi
+    else
+        fail "qual_stage_cached_firmware mishandled a wrong-size cache: ${cache_short_out}"
+    fi
 
     head -c 64 /dev/zero | tr '\0' 'x' > "${cache_case}/wrong"
+    install -m 0600 /dev/null "${cache_case}/wrong-dest"
+    wrong_ino="$(stat -c '%d:%i' "${cache_case}/wrong-dest")"
     set +e
     cache_wrong_out="$(bash -c '
         set -euo pipefail
+        qual_die() { printf "%s\n" "$*" >&2; exit 1; }
         eval "$1"
         FW_SIZE="$4"
         FW_SHA256="$5"
@@ -1267,16 +1296,28 @@ else
     ' _ "$cache_fn" "${cache_case}/wrong" "${cache_case}/wrong-dest" "$cache_size" "$cache_sha" 2>&1)"
     cache_wrong_rc=$?
     set -e
-    [ "$cache_wrong_rc" -ne 0 ] && [ ! -e "${cache_case}/wrong-dest" ] \
-        && [ -z "$cache_wrong_out" ] \
-        && pass "qual_stage_cached_firmware rejects a wrong-digest cache silently" \
-        || fail "qual_stage_cached_firmware disclosed a wrong-digest cache: ${cache_wrong_out}"
+    if [ "$cache_wrong_rc" -eq 2 ] && [ -e "${cache_case}/wrong-dest" ] \
+        && [ ! -L "${cache_case}/wrong-dest" ] \
+        && [ "$(stat -c '%a' "${cache_case}/wrong-dest")" = "600" ] \
+        && [ "$(stat -c '%d:%i' "${cache_case}/wrong-dest")" = "$wrong_ino" ] \
+        && [ -z "$cache_wrong_out" ]; then
+        if [ "$(id -u)" -eq 0 ] \
+            && [ "$(stat -c '%u:%g' "${cache_case}/wrong-dest")" != "0:0" ]; then
+            fail "qual_stage_cached_firmware changed the root ownership of the wrong-digest temp"
+        else
+            pass "qual_stage_cached_firmware keeps the 0600 temp inode after a wrong-digest cache"
+        fi
+    else
+        fail "qual_stage_cached_firmware disclosed a wrong-digest cache: ${cache_wrong_out}"
+    fi
 
     printf 'victim content\n' > "${cache_case}/victim"
     victim_before="$(stat -c '%U:%G:%a:%s' "${cache_case}/victim")"
+    install -m 0600 /dev/null "${cache_case}/swap-dest"
     set +e
     cache_swap_out="$(SRC="${cache_case}/src" VICTIM="${cache_case}/victim" SWAPPED="${cache_case}/swapped" bash -c '
         set -euo pipefail
+        qual_die() { printf "%s\n" "$*" >&2; exit 1; }
         eval "$1"
         FW_SIZE="$4"
         FW_SHA256="$5"
@@ -1296,19 +1337,22 @@ else
         && pass "qual_stage_cached_firmware survives a cache pathname swap after verification" \
         || fail "qual_stage_cached_firmware failed after a cache pathname swap: ${cache_swap_out}"
     [ "$(sha256sum "${cache_case}/swap-dest" | awk '{print $1}')" = "$cache_sha" ] \
-        && pass "qual_stage_cached_firmware copied the verified inode, not the swapped pathname" \
+        && pass "qual_stage_cached_firmware copied the verified body, not the swapped pathname" \
         || fail "qual_stage_cached_firmware copied the swapped cache pathname"
     [ "$(cat "${cache_case}/victim")" = "victim content" ] \
         && [ "$(stat -c '%U:%G:%a:%s' "${cache_case}/victim")" = "$victim_before" ] \
         && pass "qual_stage_cached_firmware leaves the swapped victim untouched" \
         || fail "qual_stage_cached_firmware modified the swapped victim"
 
-    # A chv-owned FIFO with no writer must return 2 before the open, or root
-    # blocks forever. Timeout-bounded so a regression fails instead of hanging.
+    # A chv-owned FIFO with no writer must be rejected by the fast-path stat
+    # without blocking, and the 0600 temp must survive for the fallback.
     mkfifo "${cache_case}/fifo"
+    install -m 0600 /dev/null "${cache_case}/fifo-dest"
+    fifo_ino="$(stat -c '%d:%i' "${cache_case}/fifo-dest")"
     set +e
     cache_fifo_out="$(timeout 3 bash -c '
         set -euo pipefail
+        qual_die() { printf "%s\n" "$*" >&2; exit 1; }
         eval "$1"
         FW_SIZE="$4"
         FW_SHA256="$5"
@@ -1316,27 +1360,38 @@ else
     ' _ "$cache_fn" "${cache_case}/fifo" "${cache_case}/fifo-dest" "$cache_size" "$cache_sha" 2>&1)"
     cache_fifo_rc=$?
     set -e
-    [ "$cache_fifo_rc" -eq 2 ] && [ ! -e "${cache_case}/fifo-dest" ] \
+    [ "$cache_fifo_rc" -eq 2 ] && [ -e "${cache_case}/fifo-dest" ] \
+        && [ "$(stat -c '%a' "${cache_case}/fifo-dest")" = "600" ] \
+        && [ "$(stat -c '%d:%i' "${cache_case}/fifo-dest")" = "$fifo_ino" ] \
         && [ -z "$cache_fifo_out" ] \
-        && pass "qual_stage_cached_firmware rejects a FIFO without blocking" \
+        && pass "qual_stage_cached_firmware rejects a FIFO without blocking and keeps the temp" \
         || fail "qual_stage_cached_firmware blocked on or accepted a FIFO (rc=${cache_fifo_rc}): ${cache_fifo_out}"
 
-    # Racing symlink-to-FIFO: a pathname stat can see a regular file and the
-    # open can still hit a FIFO swapped in after it. Simulate a lying stat so
-    # the child definitely reaches the blocking open; the timeout-bounded child
-    # must return 2 and the outer timeout must never fire.
+    # Racing symlink-to-FIFO: the fake stat lies only for the source pathname,
+    # so the child reaches its /proc/self/fd type check. A writer keeps the FIFO
+    # open so the open returns; the descriptor check must reject it quickly,
+    # well before the timeout (no 124-style hang).
     real_stat="$(command -v stat)"
     mkdir -p "${cache_case}/bin"
     cat > "${cache_case}/bin/stat" <<EOF
 #!/usr/bin/env bash
-if [ "\$1" = "-Lc" ] && [ "\$2" = "%F" ]; then printf 'regular file\\n'; exit 0; fi
+if [ "\$1" = "-Lc" ] && [ "\$2" = "%F" ] && [ "\$3" = "\$FAKE_SOURCE" ]; then
+    printf 'regular file\n'
+    exit 0
+fi
 exec "${real_stat}" "\$@"
 EOF
     chmod 0755 "${cache_case}/bin/stat"
     mkfifo "${cache_case}/race-fifo"
+    ( sleep 30 > "${cache_case}/race-fifo" ) &
+    race_writer=$!
+    install -m 0600 /dev/null "${cache_case}/race-dest"
+    race_ino="$(stat -c '%d:%i' "${cache_case}/race-dest")"
+    race_start="$(date +%s%N)"
     set +e
-    cache_race_out="$(PATH="${cache_case}/bin:${PATH}" QUAL_FW_OPEN_TIMEOUT=2 timeout 15 bash -c '
+    cache_race_out="$(FAKE_SOURCE="${cache_case}/race-fifo" PATH="${cache_case}/bin:${PATH}" QUAL_FW_OPEN_TIMEOUT=5 timeout 15 bash -c '
         set -euo pipefail
+        qual_die() { printf "%s\n" "$*" >&2; exit 1; }
         eval "$1"
         FW_SIZE="$4"
         FW_SHA256="$5"
@@ -1344,10 +1399,17 @@ EOF
     ' _ "$cache_fn" "${cache_case}/race-fifo" "${cache_case}/race-dest" "$cache_size" "$cache_sha" 2>&1)"
     cache_race_rc=$?
     set -e
+    kill "$race_writer" 2>/dev/null || true
+    wait "$race_writer" 2>/dev/null || true
+    race_elapsed_ms=$(( ( $(date +%s%N) - race_start ) / 1000000 ))
     [ "$cache_race_rc" -eq 2 ] && [ "$cache_race_rc" -ne 124 ] \
-        && [ ! -e "${cache_case}/race-dest" ] && [ -z "$cache_race_out" ] \
-        && pass "qual_stage_cached_firmware bounds a racing symlink-to-FIFO open" \
-        || fail "qual_stage_cached_firmware did not bound a racing FIFO open (rc=${cache_race_rc}): ${cache_race_out}"
+        && [ "$race_elapsed_ms" -lt 4000 ] \
+        && [ -e "${cache_case}/race-dest" ] \
+        && [ "$(stat -c '%a' "${cache_case}/race-dest")" = "600" ] \
+        && [ "$(stat -c '%d:%i' "${cache_case}/race-dest")" = "$race_ino" ] \
+        && [ -z "$cache_race_out" ] \
+        && pass "qual_stage_cached_firmware rejects an opened FIFO via the descriptor check" \
+        || fail "qual_stage_cached_firmware did not exercise the descriptor check (rc=${cache_race_rc}, ${race_elapsed_ms}ms): ${cache_race_out}"
     rm -rf -- "$cache_case"
 fi
 
@@ -1561,21 +1623,27 @@ else
         && pass "qual_stage_deploy_firmware writes nothing for a FIFO cache" \
         || fail "qual_stage_deploy_firmware staged a FIFO cache"
 
-    # Racing symlink-to-FIFO: the pathname stat can see a regular file while
-    # the open hits a FIFO swapped in after it. Simulate a lying stat so the
-    # child reaches the blocking open; the timeout-bounded child must fail
-    # closed and the outer timeout must never fire.
+    # Racing symlink-to-FIFO: the fake stat lies only for the source pathname,
+    # so the child reaches its /proc/self/fd type check. A writer keeps the FIFO
+    # open so the open returns; the descriptor check must reject it quickly,
+    # well before the timeout (no 124-style hang).
     real_stat="$(command -v stat)"
     mkdir -p "${deploy_case}/race-bin"
     cat > "${deploy_case}/race-bin/stat" <<EOF
 #!/usr/bin/env bash
-if [ "\$1" = "-Lc" ] && [ "\$2" = "%F" ]; then printf 'regular file\\n'; exit 0; fi
+if [ "\$1" = "-Lc" ] && [ "\$2" = "%F" ] && [ "\$3" = "\$FAKE_SOURCE" ]; then
+    printf 'regular file\n'
+    exit 0
+fi
 exec "${real_stat}" "\$@"
 EOF
     chmod 0755 "${deploy_case}/race-bin/stat"
     mkfifo "${deploy_case}/race-fifo"
+    ( sleep 30 > "${deploy_case}/race-fifo" ) &
+    race_writer=$!
+    race_start="$(date +%s%N)"
     set +e
-    deploy_race_out="$(PATH="${deploy_case}/race-bin:${PATH}" QUAL_FW_OPEN_TIMEOUT=2 timeout 15 bash -c '
+    deploy_race_out="$(FAKE_SOURCE="${deploy_case}/race-fifo" PATH="${deploy_case}/race-bin:${PATH}" QUAL_FW_OPEN_TIMEOUT=5 timeout 15 bash -c '
         set -euo pipefail
         qual_die() { printf "%s\n" "$*" >&2; exit 1; }
         chown() { :; }
@@ -1584,11 +1652,15 @@ EOF
     ' _ "$deploy_stage_fn" "${deploy_case}/race-fifo" "${deploy_case}/firmware/race-fw" "$deploy_size" "$deploy_sha" 2>&1)"
     deploy_race_rc=$?
     set -e
+    kill "$race_writer" 2>/dev/null || true
+    wait "$race_writer" 2>/dev/null || true
+    race_elapsed_ms=$(( ( $(date +%s%N) - race_start ) / 1000000 ))
     [ "$deploy_race_rc" -ne 0 ] && [ "$deploy_race_rc" -ne 124 ] \
+        && [ "$race_elapsed_ms" -lt 4000 ] \
         && [ ! -e "${deploy_case}/firmware/race-fw" ] \
         && grep -qF "failed to copy the firmware cache" <<< "$deploy_race_out" \
-        && pass "qual_stage_deploy_firmware bounds a racing symlink-to-FIFO open" \
-        || fail "qual_stage_deploy_firmware did not bound a racing FIFO open (rc=${deploy_race_rc}): ${deploy_race_out}"
+        && pass "qual_stage_deploy_firmware rejects an opened FIFO via the descriptor check" \
+        || fail "qual_stage_deploy_firmware did not exercise the descriptor check (rc=${deploy_race_rc}, ${race_elapsed_ms}ms): ${deploy_race_out}"
     rm -rf -- "$deploy_case"
 fi
 
