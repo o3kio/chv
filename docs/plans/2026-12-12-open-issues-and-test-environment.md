@@ -3,7 +3,8 @@
 **Status:** approved for implementation (2026-12-12); scope decisions recorded
 in §11. Implementation starts with W0 (lab refresh) and W3 (E04) in parallel.
 **Release track:** `v0.4.0-rc.18` is **superseded** as the stable base;
-`v0.4.0-rc.19` is the next candidate and has **not been cut**.
+`v0.4.0-rc.19` was cut and published on 2026-12-14 and opened its Stage C
+window, but it is not qualified (the exact-tag real-KVM lane has not run).
 **Cluster track:** `cluster-1.0` epics E01/E03/E04/E07/E08/E09, then E10–E13.
 **Test environment:** the three nested-KVM lab nodes on this host
 (`192.168.122.11/.12/.13`), not bare metal. Every result from it is **lab
@@ -438,9 +439,11 @@ hiding it in the evidence prose.
 | Tag | signed annotated tag, release workflow approval, `make_latest` only for stable |
 
 > **2026-12-14 update:** the rc.18 window is **superseded** and is not the
-> operable window. rc.19 replaces it: cut from a frozen tree, exact-tag lanes
-> on the rc.19 ref, then a fresh 21–30 day window opened by a clean rc.19
-> install. See [`docs/release/current-status.md`](../release/current-status.md)
+> operable window. rc.19 replaces it: it was cut from the frozen tree and
+> published on 2026-12-14, and a fresh 21–30 day window opened with the clean
+> rc.19 install that day. The fresh-host lane passed locally at the tag; the
+> exact-tag real-KVM lane on the rc.19 ref has **not run**. See
+> [`docs/release/current-status.md`](../release/current-status.md)
 > and the rc.18 → rc.19 amendment in
 > [`docs/plans/2026-11-05-v0.4.0-field-qualification.md`](2026-11-05-v0.4.0-field-qualification.md).
 > The `rc.18`/`2027-01-02` entries above are retained as the superseded plan.
@@ -450,9 +453,11 @@ create/start/stop/delete and drift, network create/attach/delete, local volume
 lifecycle, agent restart and adoption, control-plane restart, audit/task
 visibility, and a fresh `chvctl` command surface check. Keep the exact commands
 and observed drift counts; do not summarize a failure as a pass. **This
-paragraph is retained as the superseded plan.** The next window runs the
-equivalent checks on a clean `rc.19` host after rc.19 is cut and published;
-none has been run.
+paragraph is retained as the superseded plan.** The rc.19 window runs the
+equivalent checks on the clean rc.19 host; day 1 (the #857 create → start →
+delete drill) is recorded in
+[`docs/evidence/production-readiness/v0.4.0-rc19/clean-install-day1.md`](../evidence/production-readiness/v0.4.0-rc19/clean-install-day1.md).
+The day-2+ checks have not run.
 
 If the user wants cluster epics included in `v0.4.0`, the stable tag must wait
 for them and the window must be interpreted accordingly. Recommendation: do
