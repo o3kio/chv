@@ -21,6 +21,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   previously `chv`-controlled content trustworthy. See
   [`docs/release/self-hosted-runner-requirements.md`](docs/release/self-hosted-runner-requirements.md#qualification-root-trust-boundary-1033).
 
+### Fixed
+
+- **The agent retries enrollment instead of requiring a restart (#1035).**
+  Startup uses bounded backoff and network deadlines, and the first control-plane
+  connection retries a pending enrollment; the qual deploy now waits for the
+  control-plane gRPC listener on `127.0.0.1:8443` before starting the agent.
+
 ### Known issues
 
 - **A create can report `Running` without booting the guest (#1036).** A

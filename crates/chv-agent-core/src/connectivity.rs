@@ -61,6 +61,12 @@ pub struct ConnectivityTracker {
     consecutive_failures: u32,
     total_deferred_messages: u64,
     disconnect_threshold: u32,
+    /// Monotonic epoch for actual connection changes. It advances whenever the
+    /// state leaves or enters `Connected`, so callers that must act once per
+    /// connection (for example late enrollment) can detect a connect,
+    /// disconnect, or same-tick reconnect without sampling state only once per
+    /// loop tick.
+    connection_generation: u64,
 }
 
 impl ConnectivityTracker {
@@ -73,6 +79,7 @@ impl ConnectivityTracker {
             consecutive_failures: 0,
             total_deferred_messages: 0,
             disconnect_threshold: DISCONNECT_THRESHOLD,
+            connection_generation: 0,
         }
     }
 
@@ -100,6 +107,7 @@ impl ConnectivityTracker {
 
         if previous != ConnectivityState::Connected {
             self.state = ConnectivityState::Connected;
+            self.connection_generation = self.connection_generation.saturating_add(1);
             let duration = self
                 .disconnected_since
                 .map(|since| now_ms - since)
@@ -122,6 +130,7 @@ impl ConnectivityTracker {
     /// Increments consecutive failures. After reaching the threshold,
     /// transitions to Disconnected and emits an INFO log.
     pub fn record_failure(&mut self, now_ms: i64) {
+        let previous = self.state;
         self.consecutive_failures += 1;
         debug!(
             consecutive_failures = self.consecutive_failures,
@@ -161,6 +170,10 @@ impl ConnectivityTracker {
                 // Already disconnected; no state transition to log.
             }
         }
+
+        if self.state != previous {
+            self.connection_generation = self.connection_generation.saturating_add(1);
+        }
     }
 
     /// Record that a message was deferred because the control plane is unavailable.
@@ -175,6 +188,16 @@ impl ConnectivityTracker {
     /// Current connectivity state.
     pub fn state(&self) -> ConnectivityState {
         self.state
+    }
+
+    /// Monotonic epoch for actual connection changes.
+    ///
+    /// Advances on every transition into or out of `Connected`, including a
+    /// failure and success that happen within one caller tick. Repeated
+    /// successes on the same connection and repeated failures without a state
+    /// change leave it untouched.
+    pub fn connection_generation(&self) -> u64 {
+        self.connection_generation
     }
 
     /// How long the agent has been disconnected, in milliseconds.
@@ -292,6 +315,51 @@ mod tests {
         assert_eq!(tracker.disconnected_duration_ms(6000), None);
         assert_eq!(tracker.consecutive_failures(), 0);
         assert_eq!(tracker.last_successful_contact_ms(), Some(5000));
+    }
+
+    #[test]
+    fn connection_generation_advances_once_per_connection_epoch() {
+        let mut tracker = ConnectivityTracker::with_threshold(1);
+        assert_eq!(tracker.connection_generation(), 0);
+
+        assert!(tracker.record_success(1000));
+        assert_eq!(tracker.connection_generation(), 1);
+        assert!(!tracker.record_success(2000));
+        assert_eq!(
+            tracker.connection_generation(),
+            1,
+            "repeated success on the same connection is not a new epoch"
+        );
+
+        tracker.record_failure(3000);
+        assert_eq!(tracker.connection_generation(), 2);
+        tracker.record_failure(4000);
+        assert_eq!(
+            tracker.connection_generation(),
+            2,
+            "repeated failure without a state change is not a new epoch"
+        );
+
+        assert!(tracker.record_success(5000));
+        assert_eq!(tracker.connection_generation(), 3);
+    }
+
+    #[test]
+    fn same_tick_disconnect_and_reconnect_advances_generation() {
+        let mut tracker = ConnectivityTracker::with_threshold(1);
+        tracker.record_success(1000);
+        let before = tracker.connection_generation();
+
+        // The send path can record a failure and then a success in the same
+        // loop tick; a caller that sampled state only once would miss this.
+        tracker.record_failure(2000);
+        tracker.record_success(3000);
+
+        assert_eq!(tracker.state(), ConnectivityState::Connected);
+        assert!(
+            tracker.connection_generation() > before,
+            "the reconnect must be visible as a new connection generation"
+        );
     }
 
     #[test]
