@@ -2478,7 +2478,11 @@ async fn create_one_vm(
             .await;
         warn!(vm_id = %vm_id, error = %e, "failed to create vm");
         vm_runtime
-            .record_failure(vm_id.clone(), generation.clone(), e.to_string())
+            .record_failure(
+                vm_id.clone(),
+                generation.clone(),
+                format!("{}: {e}", e.error_code()),
+            )
             .await;
         return;
     }
@@ -2736,7 +2740,11 @@ async fn reconcile_one_vm(
                 .await;
             warn!(vm_id = %vm_id, error = %e, "failed to re-create vm during recovery");
             vm_runtime
-                .record_failure(vm_id.clone(), generation.clone(), e.to_string())
+                .record_failure(
+                    vm_id.clone(),
+                    generation.clone(),
+                    format!("{}: {e}", e.error_code()),
+                )
                 .await;
             return result;
         }
@@ -2880,7 +2888,11 @@ async fn reconcile_one_vm(
                         .await;
                     warn!(vm_id = %vm_id, error = %e, "failed to re-create vm");
                     vm_runtime
-                        .record_failure(vm_id.clone(), generation.clone(), e.to_string())
+                        .record_failure(
+                            vm_id.clone(),
+                            generation.clone(),
+                            format!("{}: {e}", e.error_code()),
+                        )
                         .await;
                     return result;
                 }
@@ -5196,6 +5208,70 @@ mod tests {
             "the retry must not freeze the power-op generation for pre-existing disks"
         );
         assert_pre_existing_disks_report_empty(&cache);
+    }
+
+    /// #1032 review: the legacy authority must surface the adapter's stable
+    /// ESP refusal code, not only the display text. The code is prefixed into
+    /// the runtime `last_error` so the control plane's operation message
+    /// carries it (a tonic status cannot carry a machine-typed field).
+    #[tokio::test]
+    async fn failed_create_records_the_typed_boot_artifact_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let stord_socket = dir.path().join("stord.sock");
+        let nwd_socket = dir.path().join("nwd.sock");
+        start_mock_stord(&stord_socket).await;
+        start_mock_nwd(&nwd_socket).await;
+
+        let cache = Arc::new(tokio::sync::Mutex::new(test_cache()));
+        let spec_raw = {
+            let cache = cache.lock().await;
+            cache
+                .vm_fragments
+                .get("vm-1")
+                .expect("fragment")
+                .spec_json
+                .clone()
+        };
+        let mock =
+            std::sync::Arc::new(chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default());
+        mock.fail_next_create_with(ChvError::BootArtifactMissingEsp {
+            detail: "fixture: raw image proves no ESP".to_string(),
+        });
+        let vm_runtime = VmRuntime::new(mock.clone());
+        // record_failure updates an existing record rather than creating a
+        // phantom, so model the VM/record an adopted VMM would have.
+        vm_runtime
+            .record_adopted("vm-1", "1".to_string(), 1, 1024, "Created")
+            .await;
+
+        create_one_vm(
+            CreateInput {
+                vm_id: "vm-1".to_string(),
+                generation: "1".to_string(),
+                spec_raw,
+            },
+            cache,
+            vm_runtime.clone(),
+            Arc::new(stord_socket),
+            Arc::new(nwd_socket),
+            Arc::new(dir.path().to_path_buf()),
+            1,
+            Arc::new(crate::stord_backend::StordBackendInfo::default()),
+            None,
+        )
+        .await;
+
+        assert!(
+            !mock.vms.lock().unwrap().contains_key("vm-1"),
+            "the ESP refusal must not materialise a VMM"
+        );
+        let record = vm_runtime.get("vm-1").await.expect("runtime record");
+        assert_eq!(record.runtime_status, "Failed");
+        let last_error = record.last_error.expect("recorded failure");
+        assert!(
+            last_error.starts_with("BOOT_ARTIFACT_MISSING_ESP: "),
+            "the recorded failure must lead with the stable code: {last_error}"
+        );
     }
 
     /// #876 review: a failed create must not downgrade a known per-disk

@@ -3519,7 +3519,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 })
                 .await;
             self.persist_cache_after_unwind().await;
-            return Err(Status::internal(e.to_string()));
+            return Err(Status::internal(format!("{}: {e}", e.error_code())));
         }
         // #1036: a create whose spec requests `Running` must issue the boot
         // before the operation reports success. The runtime create only spawns
@@ -15930,7 +15930,9 @@ mod tests {
             None,
         );
         let adapter = Arc::new(MockCloudHypervisorAdapter::default());
-        *adapter.fail_create.lock().unwrap() = true;
+        adapter.fail_next_create_with(ChvError::BootArtifactMissingEsp {
+            detail: "fixture: raw image proves no ESP".to_string(),
+        });
         let server = AgentServer::new(
             cache.clone(),
             VmRuntime::new(adapter),
@@ -15957,6 +15959,13 @@ mod tests {
         assert!(
             resp.is_err(),
             "the runtime create failure must fail the call"
+        );
+        let status = resp.expect_err("the refusal status");
+        assert_eq!(status.code(), tonic::Code::Internal);
+        assert!(
+            status.message().starts_with("BOOT_ARTIFACT_MISSING_ESP: "),
+            "the legacy status text must lead with the stable code: {:?}",
+            status.message()
         );
 
         assert_eq!(
