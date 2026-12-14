@@ -49,10 +49,17 @@ const CERT_ROTATION_INTERVAL_SECS: i64 = 12 * 60 * 60;
 ///
 /// The first attempt is immediate. After a failed connect/enroll, wait 1, 2,
 /// 4, 8, then 16 seconds before the next attempt, then give up (six attempts,
-/// 31 s of waiting total). A failed attempt does not consume the one-time
-/// bootstrap token — only a successful `EnrollNode` does — so retrying is
-/// safe. A slow control plane normally becomes reachable well inside this
-/// window; after the window the connectivity-restored path retries once.
+/// 31 s of backoff). Each attempt also has bounded network budgets (see
+/// [`ENROLLMENT_CONNECT_TIMEOUT`] and [`ENROLLMENT_RPC_TIMEOUT`]), so the
+/// worst-case startup window is about two minutes when the address is
+/// blackholed, rather than unbounded.
+///
+/// A failed *connect* does not consume the one-time bootstrap token. A failed
+/// `EnrollNode` RPC may: the control plane consumes the token before minting
+/// identity material, so a post-consumption/lost-response failure spends it
+/// and retries cannot recover. Only a pre-consumption failure is retried
+/// usefully; the durable enrollment marker is still the only thing that can
+/// finalize an interrupted enrollment.
 const ENROLLMENT_RETRY_DELAYS: [Duration; 5] = [
     Duration::from_secs(1),
     Duration::from_secs(2),
@@ -60,10 +67,15 @@ const ENROLLMENT_RETRY_DELAYS: [Duration; 5] = [
     Duration::from_secs(8),
     Duration::from_secs(16),
 ];
-/// Retry schedule for the connectivity-restored transition. Short on purpose:
-/// the transition already proves the control plane is reachable, and the next
-/// disconnect/reconnect cycle is itself a retry trigger.
-const LATE_ENROLLMENT_RETRY_DELAYS: [Duration; 1] = [Duration::from_secs(1)];
+/// Deadline for the enrollment TLS dial. tonic's `Endpoint::connect` has no
+/// default connect timeout, so a blackholed control-plane address would
+/// otherwise stall the 5 s agent loop (and every startup retry) indefinitely.
+const ENROLLMENT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Deadline for one `EnrollNode` / bootstrap-result RPC. Minting is fast on a
+/// healthy control plane; this keeps a wedged connection from holding the
+/// loop or the startup retry sequence open. A late attempt makes exactly one
+/// try (15 s worst case), because the next disconnect/reconnect re-arms it.
+const ENROLLMENT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default `/metrics` listener address when `metrics_bind` is unset. Loopback,
 /// not `0.0.0.0`: an omitted key must never expose the Prometheus endpoint on
 /// every interface. Operators wanting another bind set `metrics_bind`
@@ -1209,13 +1221,38 @@ fn should_attempt_enrollment(enrollment_complete: bool, token_readable: bool) ->
     !enrollment_complete && token_readable
 }
 
-/// A bootstrap token file is present and can be opened (its contents are read
-/// by each attempt; this is only the cheap eligibility probe for retries).
-async fn bootstrap_token_readable(config: &AgentConfig) -> bool {
+/// Cheap readiness probe for the one-time bootstrap token.
+///
+/// Contents are read by each attempt; retries only need to know whether a
+/// token is configured and openable. Distinguishing missing from
+/// permission/I-O failures lets startup report the original diagnostic once
+/// instead of silently treating every failure as "no token".
+enum BootstrapTokenState {
+    NotConfigured,
+    Missing,
+    Unreadable(std::io::Error),
+    Readable,
+}
+
+impl BootstrapTokenState {
+    fn is_readable(&self) -> bool {
+        matches!(self, Self::Readable)
+    }
+}
+
+async fn bootstrap_token_state(config: &AgentConfig) -> BootstrapTokenState {
     let Some(path) = config.bootstrap_token_path.as_ref() else {
-        return false;
+        return BootstrapTokenState::NotConfigured;
     };
-    tokio::fs::File::open(path).await.is_ok()
+    match tokio::fs::File::open(path).await {
+        Ok(_) => BootstrapTokenState::Readable,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => BootstrapTokenState::Missing,
+        Err(error) => BootstrapTokenState::Unreadable(error),
+    }
+}
+
+async fn bootstrap_token_readable(config: &AgentConfig) -> bool {
+    bootstrap_token_state(config).await.is_readable()
 }
 
 /// Result of a bounded enrollment attempt sequence.
@@ -1249,7 +1286,13 @@ where
     let mut outcome = EnrollmentRetryOutcome::default();
     for index in 0..=delays.len() {
         if index > 0 {
-            tokio::time::sleep(delays[index - 1]).await;
+            let delay = delays[index - 1];
+            info!(
+                attempt = index + 1,
+                delay_secs = delay.as_secs(),
+                "waiting before the next enrollment attempt"
+            );
+            tokio::time::sleep(delay).await;
         }
         if !should_attempt().await {
             break;
@@ -1266,9 +1309,11 @@ where
 /// One enrollment attempt: read the one-time bootstrap token and enroll with
 /// the control plane.
 ///
-/// The token is passed only to `EnrollNode`, so a failed connect or RPC leaves
-/// it untouched for the next attempt. Returns `true` only when the issued
-/// identity and the cache record are durable.
+/// The token is passed only to `EnrollNode`. A failed dial leaves it usable,
+/// but a control plane consumes it before minting, so an RPC failure after
+/// consumption (including a lost response) spends it; retries cannot recover
+/// that case. Returns `true` only when the issued identity and the cache
+/// record are durable.
 async fn attempt_enrollment(
     config: &AgentConfig,
     cache: &Arc<tokio::sync::Mutex<NodeCache>>,
@@ -1332,33 +1377,69 @@ async fn attempt_enrollment(
         reporter.build_inventory_with_nfs_and_fabric_identity(fabric_identity, nfs_report.as_ref());
     let versions = reporter.build_versions();
 
-    match EnrollmentClient::connect_with_tls(
-        &config.control_plane_addr,
-        tls_cert.as_deref(),
-        tls_key.as_deref(),
-        ca_cert.as_deref(),
+    let connect = tokio::time::timeout(
+        ENROLLMENT_CONNECT_TIMEOUT,
+        EnrollmentClient::connect_with_tls(
+            &config.control_plane_addr,
+            tls_cert.as_deref(),
+            tls_key.as_deref(),
+            ca_cert.as_deref(),
+        ),
     )
-    .await
-    {
-        Ok(mut client) => match client.enroll_node(token, inventory, versions).await {
-            Ok(resp) => {
-                let persisted = {
-                    let mut cache = cache.lock().await;
-                    persist_enrollment_material(config, &mut cache, &resp).await
-                };
-                // Report from a snapshot so the bootstrap-result RPC does not
-                // hold the cache lock across the network.
-                let cache_snapshot = cache.lock().await.clone();
-                report_enrollment_result(config, &cache_snapshot, &resp, persisted).await;
-                persisted
-            }
-            Err(e) => {
-                warn!(error = %e, "enrollment failed");
-                false
-            }
-        },
-        Err(e) => {
+    .await;
+    let mut client = match connect {
+        Ok(Ok(client)) => client,
+        Ok(Err(e)) => {
             warn!(error = %e, "failed to connect to enrollment endpoint");
+            return false;
+        }
+        Err(_) => {
+            warn!(
+                timeout_secs = ENROLLMENT_CONNECT_TIMEOUT.as_secs(),
+                "timed out connecting to enrollment endpoint"
+            );
+            return false;
+        }
+    };
+
+    let enrolled = tokio::time::timeout(
+        ENROLLMENT_RPC_TIMEOUT,
+        client.enroll_node(token, inventory, versions),
+    )
+    .await;
+    match enrolled {
+        Ok(Ok(resp)) => {
+            let persisted = {
+                let mut cache = cache.lock().await;
+                persist_enrollment_material(config, &mut cache, &resp).await
+            };
+            // Report from a snapshot so the bootstrap-result RPC does not
+            // hold the cache lock across the network. The report is
+            // best-effort; a deadline only skips the success/failure row.
+            let cache_snapshot = cache.lock().await.clone();
+            if tokio::time::timeout(
+                ENROLLMENT_RPC_TIMEOUT,
+                report_enrollment_result(config, &cache_snapshot, &resp, persisted),
+            )
+            .await
+            .is_err()
+            {
+                warn!(
+                    timeout_secs = ENROLLMENT_RPC_TIMEOUT.as_secs(),
+                    "timed out reporting bootstrap result"
+                );
+            }
+            persisted
+        }
+        Ok(Err(e)) => {
+            warn!(error = %e, "enrollment failed");
+            false
+        }
+        Err(_) => {
+            warn!(
+                timeout_secs = ENROLLMENT_RPC_TIMEOUT.as_secs(),
+                "enrollment RPC timed out"
+            );
             false
         }
     }
@@ -2208,13 +2289,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Enrollment (#1035). A control plane that is still running migrations or
     // an integrity check may refuse the connection for longer than the old
-    // single attempt allowed, so retry on a bounded schedule. The token is
-    // consumed only by a successful `EnrollNode`, and the durable marker is
-    // still the only thing that can finalize enrollment.
-    let enrollment_eligible = should_attempt_enrollment(
-        cache.lock().await.enrollment_complete,
-        bootstrap_token_readable(&config).await,
-    );
+    // single attempt allowed, so retry on a bounded schedule. Retries recover
+    // pre-consumption failures only: the control plane consumes the one-time
+    // token before minting, so a response lost after consumption cannot be
+    // retried. The durable marker is still the only thing that can finalize an
+    // interrupted enrollment.
+    let enrollment_complete_at_start = cache.lock().await.enrollment_complete;
+    let token_state = bootstrap_token_state(&config).await;
+    if !enrollment_complete_at_start {
+        match &token_state {
+            BootstrapTokenState::Missing => warn!(
+                path = ?config.bootstrap_token_path,
+                "bootstrap token not found; enrollment will wait for one to be provisioned"
+            ),
+            BootstrapTokenState::Unreadable(error) => warn!(
+                error = %error,
+                path = ?config.bootstrap_token_path,
+                "failed to read bootstrap token"
+            ),
+            BootstrapTokenState::NotConfigured | BootstrapTokenState::Readable => {}
+        }
+    }
+    let enrollment_eligible =
+        should_attempt_enrollment(enrollment_complete_at_start, token_state.is_readable());
     if enrollment_eligible {
         let outcome = run_enrollment_retries(
             &ENROLLMENT_RETRY_DELAYS,
@@ -2231,8 +2328,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if !outcome.completed {
             warn!(
                 attempts = outcome.attempts,
-                "enrollment did not complete during startup retries; it will be retried when \
-                 control-plane connectivity is restored"
+                "enrollment did not complete during startup retries; it will be retried on the \
+                 next control-plane connection"
             );
         }
     }
@@ -2703,6 +2800,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut consecutive_health_failures = 0u32;
     let mut consecutive_reconcile_failures: u32 = 0;
     let mut prev_connectivity = connectivity.state();
+    // Per-connection guard for the late-enrollment path: one bounded attempt
+    // sequence per Connected period, re-armed when a disconnect is observed.
+    // This covers the case where the first telemetry connect already
+    // succeeded (so `prev_connectivity` starts Connected and no edge occurs).
+    let mut late_enrollment_attempted = false;
 
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sigint = signal(SignalKind::interrupt())?;
@@ -2774,110 +2876,128 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             warn!(error = %e, "supervisor restart failed");
         }
 
-        // Detect connectivity transition: Disconnected/Reconnecting ->
-        // Connected. The pending queue is flushed by the per-tick drain
-        // below on this very tick — outside the cache lock and with a
-        // per-dispatch deadline — so the transition itself only needs
-        // the log line (the pre-#582 dedicated reconnect flush held the
-        // cache lock across unbounded dispatch and is subsumed).
+        // Detect connectivity transition for the log line; the pending queue
+        // is flushed by the per-tick drain below on this very tick — outside
+        // the cache lock and with a per-dispatch deadline — so the transition
+        // itself only needs the log (the pre-#582 dedicated reconnect flush
+        // held the cache lock across unbounded dispatch and is subsumed).
         let current_connectivity = connectivity.state();
+        if current_connectivity != ConnectivityState::Connected {
+            // A new connection gets one late-enrollment attempt. Re-arm only
+            // after an observed disconnect so a failed attempt cannot retry
+            // every 5 s on the same connection (and a connected CP that never
+            // produced a transition still gets its chance).
+            late_enrollment_attempted = false;
+        }
         if current_connectivity == ConnectivityState::Connected
             && prev_connectivity != ConnectivityState::Connected
         {
             info!("connectivity restored; pending control-plane messages drain on this tick");
-
-            // #1035: a failed startup enrollment must not need an operator
-            // restart. Retry now that the control plane is reachable. The
-            // eligibility probe re-reads the durable marker and token before
-            // every attempt, so a completed enrollment (or a consumed/absent
-            // token) is a no-op.
-            let outcome = run_enrollment_retries(
-                &LATE_ENROLLMENT_RETRY_DELAYS,
-                || async {
-                    let enrollment_complete = cache.lock().await.enrollment_complete;
-                    should_attempt_enrollment(
-                        enrollment_complete,
-                        bootstrap_token_readable(&config).await,
-                    )
-                },
-                || attempt_enrollment(&config, &cache, &stord_backend, &nfs_prober),
-            )
-            .await;
-            if outcome.completed {
-                info!(
-                    attempts = outcome.attempts,
-                    "enrollment completed after control-plane connectivity was restored"
-                );
-                // Re-run the post-enrollment requirement: a cache that now
-                // claims enrollment must carry all three client paths.
-                if let Err(error) = enforce_enrolled_agent_tls(&cache).await {
-                    tracing::error!(
-                        error = %error,
-                        "late enrollment completed without usable mTLS credentials — shutting \
-                         down for supervisor restart"
+        }
+        if current_connectivity == ConnectivityState::Connected && !late_enrollment_attempted {
+            let enrollment_complete = cache.lock().await.enrollment_complete;
+            if enrollment_complete {
+                // No attempt is needed on this connection; do not re-read the
+                // token every tick while enrolled.
+                late_enrollment_attempted = true;
+            } else if bootstrap_token_readable(&config).await {
+                // #1035: a failed startup enrollment must not need an operator
+                // restart. The first Connected tick (edge or not) gets one
+                // bounded attempt. The eligibility probe re-reads the durable
+                // marker and token before attempting, so a completed
+                // enrollment (or a consumed/absent token) is a no-op.
+                late_enrollment_attempted = true;
+                let outcome = run_enrollment_retries(
+                    &[],
+                    || async {
+                        let enrollment_complete = cache.lock().await.enrollment_complete;
+                        should_attempt_enrollment(
+                            enrollment_complete,
+                            bootstrap_token_readable(&config).await,
+                        )
+                    },
+                    || attempt_enrollment(&config, &cache, &stord_backend, &nfs_prober),
+                )
+                .await;
+                if outcome.completed {
+                    info!(
+                        attempts = outcome.attempts,
+                        "enrollment completed on the control-plane connection"
                     );
-                    supervisor.shutdown().await;
-                    process_adapter.drain_and_close_consoles().await;
-                    return Err(error.into());
-                }
-                // The TCP listener is assembled once before this loop and
-                // would otherwise keep the identity it started with. Re-run
-                // its CA invariants (the node CA did not exist at startup if
-                // enrollment was still pending) and publish the newly
-                // enrolled node-server identity through the same reload
-                // channel certificate rotation uses. With [agent.grpc]
-                // configured and no node-server identity at all, startup is
-                // fatal long before this loop, so the Unix-only listener is
-                // the normal late-enrollment path; it already reads the
-                // shared cache on every request.
-                if let Err(error) = enforce_listener_ca_invariants(&config, &cache).await {
-                    tracing::error!(
-                        error = %error,
-                        "late enrollment violates the agent listener CA boundary — shutting \
-                         down for supervisor restart"
-                    );
-                    supervisor.shutdown().await;
-                    process_adapter.drain_and_close_consoles().await;
-                    return Err(error.into());
-                }
-                if let Some(grpc) = config.agent.grpc.as_ref() {
-                    match load_tcp_listener_config(grpc, &cache).await {
-                        Ok(tls) => {
-                            if let Some(tx) = tls_reload_tx.as_ref() {
-                                if tx.send(tls).is_err() {
-                                    warn!(
-                                        "TCP listener reload receiver is gone; the \
-                                         late-enrolled identity applies on restart"
-                                    );
+                    // Re-run the post-enrollment requirement: a cache that
+                    // now claims enrollment must carry all three client paths.
+                    if let Err(error) = enforce_enrolled_agent_tls(&cache).await {
+                        tracing::error!(
+                            error = %error,
+                            "late enrollment completed without usable mTLS credentials — \
+                             shutting down for supervisor restart"
+                        );
+                        supervisor.shutdown().await;
+                        process_adapter.drain_and_close_consoles().await;
+                        return Err(error.into());
+                    }
+                    // The TCP listener is assembled once before this loop and
+                    // would otherwise keep the identity it started with.
+                    // Re-run its CA invariants (the node CA did not exist at
+                    // startup if enrollment was still pending) and publish
+                    // the newly enrolled node-server identity through the same
+                    // reload channel certificate rotation uses. With
+                    // [agent.grpc] configured and no node-server identity at
+                    // all, startup is fatal long before this loop, so the
+                    // Unix-only listener is the normal late-enrollment path;
+                    // it already reads the shared cache on every request.
+                    if let Err(error) = enforce_listener_ca_invariants(&config, &cache).await {
+                        tracing::error!(
+                            error = %error,
+                            "late enrollment violates the agent listener CA boundary — \
+                             shutting down for supervisor restart"
+                        );
+                        supervisor.shutdown().await;
+                        process_adapter.drain_and_close_consoles().await;
+                        return Err(error.into());
+                    }
+                    if let Some(grpc) = config.agent.grpc.as_ref() {
+                        match load_tcp_listener_config(grpc, &cache).await {
+                            Ok(tls) => {
+                                if let Some(tx) = tls_reload_tx.as_ref() {
+                                    if tx.send(tls).is_err() {
+                                        warn!(
+                                            "TCP listener reload receiver is gone; the \
+                                             late-enrolled identity applies on restart"
+                                        );
+                                    }
                                 }
                             }
-                        }
-                        Err(error) => {
-                            warn!(
-                                error = %error,
-                                "late-enrolled node-server identity failed validation; \
-                                 continuing to serve the previous identity"
-                            );
+                            Err(error) => {
+                                warn!(
+                                    error = %error,
+                                    "late-enrolled node-server identity failed validation; \
+                                     continuing to serve the previous identity"
+                                );
+                            }
                         }
                     }
+                    // Drop the pre-enrollment control-plane pool. The drain
+                    // below only uses an existing client; the next
+                    // `send_or_defer_control_plane_message` reconnects with
+                    // the enrolled identity.
+                    telemetry = None;
+                    // These workers snapshot TLS paths when they are built,
+                    // which is before a late enrollment can happen. State that
+                    // plainly rather than implying the whole process switched
+                    // identities.
+                    warn!(
+                        "late enrollment updated the agent cache; the volume-lease authority \
+                         and monitoring ingest sender captured pre-enrollment TLS paths and \
+                         reconnect with the enrolled identity only after an agent restart"
+                    );
+                } else if outcome.attempts > 0 {
+                    warn!(
+                        attempts = outcome.attempts,
+                        "enrollment attempt on this control-plane connection did not complete; \
+                         it will be retried after the next disconnect/reconnect"
+                    );
                 }
-                // Drop the pre-enrollment control-plane pool so this tick's
-                // drain reconnects with the enrolled client identity.
-                telemetry = None;
-                // These workers snapshot TLS paths when they are built, which
-                // is before a late enrollment can happen. State that plainly
-                // rather than implying the whole process switched identities.
-                warn!(
-                    "late enrollment updated the agent cache; the volume-lease authority and \
-                     monitoring ingest sender captured pre-enrollment TLS paths and reconnect \
-                     with the enrolled identity only after an agent restart"
-                );
-            } else if outcome.attempts > 0 {
-                warn!(
-                    attempts = outcome.attempts,
-                    "enrollment retry after connectivity restore did not complete; the next \
-                     reconnect will try again"
-                );
             }
         }
         prev_connectivity = current_connectivity;
@@ -3535,6 +3655,69 @@ mod tests {
         assert!(!outcome.completed);
         assert_eq!(outcome.attempts, 0);
         assert_eq!(attempts.get(), 0);
+    }
+
+    #[tokio::test]
+    async fn enrollment_retries_stop_when_eligibility_flips_after_a_failure() {
+        // Mirrors a concurrent finalize: a marker becomes durable between the
+        // failed attempt and the next eligibility probe, so no second token
+        // attempt is made.
+        let eligible = std::cell::Cell::new(true);
+        let outcome = run_enrollment_retries(
+            &[Duration::ZERO; 2],
+            || async { eligible.get() },
+            || async {
+                eligible.set(false);
+                false
+            },
+        )
+        .await;
+        assert!(!outcome.completed);
+        assert_eq!(outcome.attempts, 1);
+    }
+
+    #[tokio::test]
+    async fn enrollment_retries_fail_then_succeed_stop_the_schedule() {
+        let delays = [Duration::ZERO; 3];
+        let attempts = std::cell::Cell::new(0usize);
+        let outcome = run_enrollment_retries(
+            &delays,
+            || async { true },
+            || async {
+                attempts.set(attempts.get() + 1);
+                attempts.get() >= 2
+            },
+        )
+        .await;
+        assert!(outcome.completed);
+        assert_eq!(outcome.attempts, 2);
+        assert_eq!(attempts.get(), 2);
+    }
+
+    #[test]
+    fn enrollment_retry_production_call_sites_are_wired() {
+        // Executing the real sites needs a live control plane. Pin the
+        // production wiring instead: the first-Connected-tick guard, both
+        // retry call sites, the attempt call sites, and the network bounds.
+        let source = include_str!("main.rs");
+        let production = source
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production module before tests");
+        assert!(production.contains("let mut late_enrollment_attempted = false;"));
+        assert!(production.contains(
+            "if current_connectivity == ConnectivityState::Connected && !late_enrollment_attempted"
+        ));
+        assert!(production.contains("async fn run_enrollment_retries<"));
+        assert!(production.matches("run_enrollment_retries(").count() >= 2);
+        assert!(
+            production
+                .matches("attempt_enrollment(&config, &cache, &stord_backend, &nfs_prober)")
+                .count()
+                >= 2
+        );
+        assert!(production.contains("ENROLLMENT_CONNECT_TIMEOUT"));
+        assert!(production.contains("ENROLLMENT_RPC_TIMEOUT"));
     }
 
     fn core_config(directory: &tempfile::TempDir) -> AgentConfig {

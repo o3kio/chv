@@ -768,6 +768,13 @@ if awk '
 else
     fail "deploy.sh can start the agent before the CP gRPC listener accepts"
 fi
+if grep -qF 'ss -ltnpH' "$deploy" \
+    && grep -qF 'pid="$CP_PID"' "$deploy" \
+    && ! grep -qF '/dev/tcp/127.0.0.1/8443' "$deploy"; then
+    pass "deploy.sh binds the listener gate to the CP PID, not a foreign listener"
+else
+    fail "deploy.sh listener gate can pass on a foreign process (or probes with /dev/tcp)"
+fi
 grep -q 'nwd_netns_remove_new' "$deploy" \
     && pass "deploy.sh teardown removes only its own CHV network namespaces" \
     || fail "deploy.sh teardown leaves CHV network namespaces behind"

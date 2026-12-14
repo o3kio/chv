@@ -779,15 +779,17 @@ cp_users_table_ready() {
 # The `users` table exists as soon as migrations run, but the gRPC listener on
 # 127.0.0.1:8443 may not be accepting yet (integrity check / seeding window).
 # Starting the agent in that window used to burn its single enrollment attempt
-# (#1035). Poll the listening socket itself; `ss` avoids opening a connection
-# that would log a spurious TLS handshake failure on the control plane.
+# (#1035). Poll the listening socket itself and require this run's CP PID: a
+# foreign process holding 8443 must not satisfy the gate. `ss -p` needs root,
+# which deploy.sh already requires. There is deliberately no /dev/tcp probe:
+# it could pass on a foreign listener and would log a spurious TLS handshake.
 cp_grpc_listener_ready() {
-    if command -v ss >/dev/null 2>&1; then
-        ss -ltnH 2>/dev/null \
-            | awk '$4 == "127.0.0.1:8443" { found = 1 } END { exit !found }'
-    else
-        (exec 3<>/dev/tcp/127.0.0.1/8443) 2>/dev/null
-    fi
+    command -v ss >/dev/null 2>&1 || return 1
+    ss -ltnpH 2>/dev/null \
+        | awk -v pid="$CP_PID" '
+            $4 == "127.0.0.1:8443" && $0 ~ ("pid=" pid "([,)]|$)") { found = 1 }
+            END { exit !found }
+        '
 }
 wait_for "control-plane migrations applied (users table exists)" 30 cp_users_table_ready \
     || qual_die "control-plane did not become ready — log: $(tail -20 "${logs_dir}/controlplane.log" 2>/dev/null)"
