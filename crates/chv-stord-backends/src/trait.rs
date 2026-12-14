@@ -138,6 +138,18 @@ pub trait StorageBackend: Send + Sync + 'static {
 
     async fn health(&self, volume_id: &str, handle: &str) -> Result<BackendHealth, ChvError>;
 
+    /// #983: the backend's freshest recorded degraded-health observation for
+    /// a volume, if any.
+    ///
+    /// `GetVolumeHealth` consults this **only** when the volume has no live
+    /// session; a live session's own [`StorageBackend::health`] probe still
+    /// wins. The default is `None`: only file-backed classes emit the
+    /// storage-profile contract's capacity observation, and a backend that
+    /// does not record one keeps the session-only `unknown` fallback.
+    async fn degraded_health(&self, _volume_id: &str) -> Option<BackendHealth> {
+        None
+    }
+
     async fn resize(
         &self,
         volume_id: &str,
@@ -382,6 +394,10 @@ impl StorageBackend for Box<dyn StorageBackend> {
 
     async fn health(&self, volume_id: &str, handle: &str) -> Result<BackendHealth, ChvError> {
         (**self).health(volume_id, handle).await
+    }
+
+    async fn degraded_health(&self, volume_id: &str) -> Option<BackendHealth> {
+        (**self).degraded_health(volume_id).await
     }
 
     async fn resize(

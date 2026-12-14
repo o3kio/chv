@@ -516,6 +516,59 @@ authority failures keep their existing gRPC statuses and retry behaviour.
 
 ---
 
+## Volume Health Shows `degraded` with `NFS_CAPACITY_EXHAUSTED` (#983)
+
+`GetVolumeHealth` reports `degraded`/`backend_state=degraded` for an `nfs`
+volume that recently refused a write because the export (or quota) was full.
+The refusal itself is unchanged: stord returns its existing
+`RESOURCE_EXHAUSTED`/`NFS_CAPACITY_EXHAUSTED: …` error (the open path keeps
+its pre-existing backend-unavailable/retry mapping), and the health surface's
+`last_error` carries the same refusal reason. The operation row's code follows
+that pre-existing mapping and, under core-managed execution, may persist only
+the code; `GetVolumeHealth.last_error` is the authoritative reason while the
+observation is fresh.
+
+What the observation means:
+
+- One refusal does not disable the class: `degraded`, not `unavailable`. New
+  operations are still attempted and fail on their own merits.
+- It is per volume and in memory. A stord restart loses it, so a still-full
+  export reads `unknown` until the next refusal — treat that as "no fresh
+  observation", not "healthy".
+- The observation expires ten minutes after the refusal.
+
+How to confirm:
+
+- stord's `GetVolumeHealth` for the volume id answers
+  `degraded`/`backend_state=degraded` with `last_error` beginning
+  `NFS_CAPACITY_EXHAUSTED: …` while the observation is fresh. That surface is
+  consulted only when the volume has no live session; a live session's own
+  `health` probe still wins.
+- stord logs `recorded a degraded capacity observation` with the volume id and
+  the `NFS_CAPACITY_EXHAUSTED` code when it records one.
+- Check free space on the export (or the quota) directly. The authoritative
+  reason for a fresh observation is `GetVolumeHealth.last_error`
+  (`NFS_CAPACITY_EXHAUSTED: …`); the operation row may show the
+  resource-exhaustion code, or the open path's existing backend-unavailable
+  retry classification, and core-managed execution may persist only the code.
+  A fresh observation always corresponds to such a refusal.
+- After a stord restart `GetVolumeHealth` can read `unknown` before the next
+  refusal; that is "no fresh observation", not healthy.
+
+How it clears:
+
+- Free space on the export, then either reopen the volume (a successful
+  create/open) or let a live session's `health` probe succeed; either clears
+  it. Destroying the volume clears it too.
+- Otherwise the TTL expires and `GetVolumeHealth` returns to its session-only
+  answer (`unknown`/`closed` when detached).
+
+Non-`nfs` classes never emit this observation; their capacity refusals keep
+the generic `CAPACITY_EXHAUSTED`/`CLONE_CAPACITY` codes and health does not
+change.
+
+---
+
 ## Troubleshooting Quick Reference
 
 ### Agent Fails to Enroll
