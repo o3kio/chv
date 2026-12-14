@@ -219,8 +219,10 @@ storage, and the control plane must retain the boot volume instead of releasing
 it as never materialised. An older control plane cannot honour that; it treats
 the failure as generic and detaches the boot volume. Replacing binaries while
 services are still running is therefore unsupported — stop all services first
-(step 1), replace the packages, then restart in the order above. Do not run a
-new agent against an old control plane.
+(step 2), replace the packages, then restart in the order above. Do not run a
+new agent against an old control plane. `scripts/quick-install.sh` stops all
+four services on the upgrade path before installing the new packages, so a
+documented re-run does not enter the mixed-build window.
 
 On an `install.sh` host, nginx does not need a restart unless its own
 configuration changed: it proxies to the control plane on `127.0.0.1:8080`.

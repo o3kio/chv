@@ -2496,6 +2496,17 @@ main() {
 
     check_existing_install
     install_dependencies
+    # Same-build contract (#1036/#1042): `BOOT_DID_NOT_EXECUTE` is only safe
+    # when the control plane and agent are the same build. Package managers do
+    # not stop services on upgrade, so an existing install must stop all four
+    # before the binaries are replaced; start_services/start_agent restart them
+    # in the documented order afterwards. A fresh install has nothing running.
+    if [ "$FRESH_INSTALL" != "1" ]; then
+        info "Stopping CHV services before replacing the build (same-build contract)..."
+        if ! systemctl stop chv-agent chv-stord chv-nwd chv-controlplane; then
+            warn "Failed to stop every CHV service; continuing with the upgrade so the package manager can finish. Restart in the documented order afterwards."
+        fi
+    fi
     install_artifacts
     ensure_runtime_contract
     install_cloud_hypervisor

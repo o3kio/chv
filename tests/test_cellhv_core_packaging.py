@@ -693,6 +693,28 @@ class CellHvCorePackagingTests(unittest.TestCase):
         self.assertEqual(len(gates), 2, clean_body)
         self.assertIn('rm -rf "${CHV_DATA_DIR}/monitoring"', gates[1])
 
+    def test_quick_install_upgrade_stops_services_before_replacing_binaries(self):
+        # #1036/#1042: the control plane and agent must be the same build,
+        # because only a same-build CP understands BOOT_DID_NOT_EXECUTE and
+        # retains a materialised boot volume. dpkg/dnf do not stop services on
+        # upgrade, so the documented quick-install re-run must stop all four
+        # before the packages replace the running binaries.
+        quick = (ROOT / "scripts/quick-install.sh").read_text()
+        main_body = re.search(r"^main\(\) \{(.*?)^\}", quick, re.S | re.M)
+        self.assertIsNotNone(main_body, "main() not found")
+        body = main_body.group(1)
+        stop = body.index(
+            "systemctl stop chv-agent chv-stord chv-nwd chv-controlplane"
+        )
+        install = body.index("\n    install_artifacts\n")
+        self.assertLess(stop, install, "services must stop before install_artifacts")
+        guard = body[max(0, stop - 400):stop]
+        self.assertIn('[ "$FRESH_INSTALL" != "1" ]', guard)
+
+        docs = (ROOT / "docs/install/upgrade.md").read_text()
+        self.assertIn("(step 2), replace the packages", docs)
+        self.assertIn("`scripts/quick-install.sh` stops all", docs)
+
     def test_removal_paths_terminate_vms_left_running_by_the_agent(self):
         # `KillMode=process` lets VMMs outlive chv-agent by design, so every
         # final removal path (install.sh wipe/uninstall, quick-install
