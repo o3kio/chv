@@ -97,7 +97,7 @@ impl S3Shipper {
             // Pin the SDK behavior version instead of `latest()` so a
             // `cargo update` cannot silently change retry/timeout semantics.
             // Bump deliberately when adopting a newer aws-sdk-s3.
-            .behavior_version(BehaviorVersion::v2026_11_17())
+            .behavior_version(BehaviorVersion::v2026_12_14())
             .region(Region::new(region))
             .credentials_provider(credentials)
             // object_store always used path-style addressing, including for
