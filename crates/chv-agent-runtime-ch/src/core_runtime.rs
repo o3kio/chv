@@ -484,6 +484,10 @@ impl CloudHypervisorCoreRuntime {
             // retryable create-failure set.
             ChvError::BootArtifactMissingEsp { .. } => RuntimeFailure::BootArtifactMissingEsp,
             ChvError::BootArtifactProbeFailed { .. } => RuntimeFailure::BootArtifactProbeFailed,
+            // #1032: the VMM accepted the boot but no guest execution was
+            // observed. Preserve the typed `BOOT_DID_NOT_EXECUTE` code so the
+            // control plane retains the materialised boot volume (#1042).
+            ChvError::BootDidNotExecute { .. } => RuntimeFailure::BootDidNotExecute,
             ChvError::BackendUnavailable { .. } | ChvError::NetworkUnavailable { .. } => {
                 RuntimeFailure::RuntimeUnavailable
             }
@@ -2327,6 +2331,19 @@ mod tests {
             reason: "root.img: short read of LBA0".to_string(),
         });
         assert_eq!(probe.code(), "BOOT_ARTIFACT_PROBE_FAILED");
+    }
+
+    #[test]
+    fn boot_did_not_execute_maps_to_the_executor_retention_code() {
+        // #1032: the adapter's typed boot-liveness failure must survive the
+        // public-safe mapping as the same code the executor/CP key retention
+        // on; a generic `Internal` would release the materialised boot volume.
+        let failure = CloudHypervisorCoreRuntime::map_err(ChvError::BootDidNotExecute {
+            vm_id: "vm-1".to_string(),
+            detail: "no Linux kernel banner appeared within 15s".to_string(),
+        });
+        assert!(matches!(failure, RuntimeFailure::BootDidNotExecute));
+        assert_eq!(failure.code(), "BOOT_DID_NOT_EXECUTE");
     }
 
     #[test]

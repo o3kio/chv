@@ -372,6 +372,12 @@ pub struct MockCloudHypervisorAdapter {
     /// test pin that a failed explicit operator start does not clear a durable
     /// lease fence. Per-instance state; never a shared static.
     pub fail_start: Arc<Mutex<bool>>,
+    /// When true, `start_vm` returns the typed
+    /// `ChvError::BootDidNotExecute` (as the real adapter's console-liveness
+    /// timeout does) without changing the recorded state. The VMM is
+    /// deliberately left present/running, modelling a boot that may still
+    /// complete. Per-instance state; never a shared static.
+    pub boot_did_not_execute: Arc<Mutex<bool>>,
     /// One-shot `start_vm` failure with `ChvError::NotFound`, modelling a
     /// dead VMM process whose runtime state was lost. The reconciler treats
     /// the "not found" text as a re-create trigger; consumed on use.
@@ -563,6 +569,12 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
         if *self.fail_start.lock().unwrap() {
             return Err(ChvError::Internal {
                 reason: "forced start failure (fail_start knob)".to_string(),
+            });
+        }
+        if *self.boot_did_not_execute.lock().unwrap() {
+            return Err(ChvError::BootDidNotExecute {
+                vm_id: vm_id.to_string(),
+                detail: "forced boot-liveness timeout (boot_did_not_execute knob)".to_string(),
             });
         }
         if self.vms.lock().unwrap().contains_key(vm_id) {

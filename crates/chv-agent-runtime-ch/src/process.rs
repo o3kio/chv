@@ -80,6 +80,16 @@ use crate::ch_api::{parse_http_status, CloudHypervisorApiClient};
 const CONSOLE_SCROLLBACK_BYTES: usize = 256 * 1024;
 const CONSOLE_LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
 
+/// #1032: the guest-execution liveness gate watches the serial console for a
+/// Linux kernel banner at/after the current boot's watermark. This is a
+/// bounded proof of execution, not a boot SLO or a qualified latency.
+const GUEST_BOOT_BANNER: &[u8] = b"Linux version";
+const GUEST_BOOT_LIVENESS_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+const GUEST_BOOT_LIVENESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+/// Bounded console read per poll. The scan retains the last
+/// `GUEST_BOOT_BANNER.len() - 1` bytes so a banner split across reads is found.
+const GUEST_BOOT_LIVENESS_READ_BYTES: usize = 1024 * 1024;
+
 /// Upper bound on a Cloud Hypervisor `send-migration`/`receive-migration`
 /// call. The transfer itself is bounded by the control plane's phase
 /// timeouts; this adapter bound exists only so a wedged HTTP read cannot hold
@@ -626,6 +636,177 @@ fn shutting_down(vm_id: &str) -> ChvError {
     }
 }
 
+/// Incremental console scan for the Linux kernel banner that proves the guest
+/// executed (#1032). The cursor starts at the current boot's watermark so a
+/// banner printed by an earlier VMM generation cannot lend evidence to this
+/// boot. Bytes read are bounded; `overlap` carries the trailing
+/// `GUEST_BOOT_BANNER.len() - 1` bytes into the next read so a banner split
+/// across reads is still found.
+struct BootBannerScanner {
+    cursor: u64,
+    overlap: Vec<u8>,
+    /// `(device, inode)` of the file the cursor maps to. A rotate (new inode)
+    /// resets the scan; a plain truncate (same inode, shorter length) is
+    /// handled by the length check.
+    file_id: Option<(u64, u64)>,
+}
+
+impl BootBannerScanner {
+    fn new(start: u64) -> Self {
+        Self {
+            cursor: start,
+            overlap: Vec::new(),
+            file_id: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.cursor = 0;
+        self.overlap.clear();
+    }
+
+    /// Scan one read's worth of bytes for the banner, retaining the boundary
+    /// overlap. Returns true when the banner is present.
+    fn feed(&mut self, bytes: &[u8]) -> bool {
+        if bytes.is_empty() {
+            return false;
+        }
+        let mut combined = Vec::with_capacity(self.overlap.len() + bytes.len());
+        combined.extend_from_slice(&self.overlap);
+        combined.extend_from_slice(bytes);
+        let found = combined
+            .windows(GUEST_BOOT_BANNER.len())
+            .any(|window| window == GUEST_BOOT_BANNER);
+        let keep = GUEST_BOOT_BANNER.len().saturating_sub(1);
+        self.overlap = if combined.len() > keep {
+            combined[combined.len() - keep..].to_vec()
+        } else {
+            combined
+        };
+        found
+    }
+
+    /// Read at most `max_bytes` from the cursor and scan them. A missing or
+    /// shorter/rotated log is not an error: a shorten resets the cursor to the
+    /// new file's start (the old watermark no longer maps to these bytes) and
+    /// an absent log reports "no banner yet". I/O failures are logged and
+    /// treated as "no banner yet"; the caller's bounded window decides.
+    async fn scan_next(&mut self, path: &Path, max_bytes: usize) -> bool {
+        let mut file = match tokio::fs::File::open(path).await {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+            Err(error) => {
+                debug!(
+                    path = %path.display(),
+                    %error,
+                    "boot liveness: cannot open console log; retrying within the window"
+                );
+                return false;
+            }
+        };
+        let metadata = match file.metadata().await {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                debug!(
+                    path = %path.display(),
+                    %error,
+                    "boot liveness: cannot stat console log; retrying within the window"
+                );
+                return false;
+            }
+        };
+        let len = metadata.len();
+        // A new inode is a rotate: the old cursor/overlap describe a different
+        // file, so start from that file's beginning. The initial open keeps
+        // the caller's watermark cursor for this same inode.
+        use std::os::unix::fs::MetadataExt;
+        let file_id = (metadata.dev(), metadata.ino());
+        match self.file_id {
+            None => self.file_id = Some(file_id),
+            Some(previous) if previous != file_id => {
+                debug!(
+                    path = %path.display(),
+                    "boot liveness: console log rotated; rescanning the new file from zero"
+                );
+                self.reset();
+                self.file_id = Some(file_id);
+            }
+            Some(_) => {}
+        }
+        if len < self.cursor {
+            debug!(
+                path = %path.display(),
+                cursor = self.cursor,
+                len,
+                "boot liveness: console log shrank/rotated; rescanning from zero"
+            );
+            self.reset();
+        }
+        if self.cursor >= len {
+            return false;
+        }
+        let want = std::cmp::min((len - self.cursor) as usize, max_bytes.max(1));
+        let mut buffer = vec![0u8; want];
+        if let Err(error) = file.seek(SeekFrom::Start(self.cursor)).await {
+            debug!(
+                path = %path.display(),
+                %error,
+                "boot liveness: cannot seek console log; retrying within the window"
+            );
+            return false;
+        }
+        let mut read_total = 0usize;
+        while read_total < want {
+            match file.read(&mut buffer[read_total..]).await {
+                Ok(0) => break,
+                Ok(n) => read_total += n,
+                Err(error) => {
+                    debug!(
+                        path = %path.display(),
+                        %error,
+                        "boot liveness: console read failed; retrying within the window"
+                    );
+                    break;
+                }
+            }
+        }
+        if read_total == 0 {
+            return false;
+        }
+        self.cursor = self.cursor.saturating_add(read_total as u64);
+        self.feed(&buffer[..read_total])
+    }
+}
+
+/// One non-blocking probe over all bytes currently available at/after
+/// `watermark`. Used by the already-running re-probe; bounded per read, loops
+/// only while the scan makes progress.
+async fn probe_console_for_boot_banner(path: &Path, watermark: u64) -> bool {
+    let mut scanner = BootBannerScanner::new(watermark);
+    loop {
+        let before = scanner.cursor;
+        if scanner
+            .scan_next(path, GUEST_BOOT_LIVENESS_READ_BYTES)
+            .await
+        {
+            return true;
+        }
+        if scanner.cursor == before {
+            return false;
+        }
+    }
+}
+
+/// Pending state for a boot whose liveness window expired. Keyed by the VMM
+/// generation (pid + boot watermark) so an unrelated/adopted VM is never
+/// refused by stale evidence, and so the already-running retry can prove the
+/// same boot finally executed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingBootLiveness {
+    vmm_pid: Option<u32>,
+    watermark: u64,
+}
+
 struct VmProcess {
     api_socket: std::path::PathBuf,
     child: VmmChild,
@@ -714,6 +895,14 @@ pub struct ProcessCloudHypervisorAdapter {
     /// await (the tick copies out / writes back records around its
     /// async work).
     boot_watchdog: std::sync::RwLock<Option<BootWatchdog>>,
+    /// #1032: bounded boot-liveness window. Tests shrink it through
+    /// [`Self::with_boot_liveness_timeout`]; production uses 15 s.
+    boot_liveness_timeout: std::time::Duration,
+    /// #1032: boots whose liveness window expired, keyed by vm_id, holding
+    /// the VMM generation (pid + watermark) they were observed against. A
+    /// repeated start on the already-running path re-probes once; a fresh
+    /// boot, a successful observation, and delete clear the entry.
+    boot_liveness_pending: std::sync::Mutex<HashMap<String, PendingBootLiveness>>,
     /// G5 vsock monitoring relay (one per vsock-enabled VM), `None`
     /// until [`Self::with_vsock_relay`] wires it from the node's
     /// control-plane address. The relay is host-side plumbing for the
@@ -976,8 +1165,142 @@ impl ProcessCloudHypervisorAdapter {
             console_draining: Arc::new(AtomicBool::new(false)),
             vms_root: std::sync::RwLock::new(None),
             boot_watchdog: std::sync::RwLock::new(None),
+            boot_liveness_timeout: GUEST_BOOT_LIVENESS_TIMEOUT,
+            boot_liveness_pending: std::sync::Mutex::new(HashMap::new()),
             vsock_relay: None,
         }
+    }
+
+    /// #1032 test seam: shrink (or zero) the bounded boot-liveness window so
+    /// tests never sleep for the production 15 s. Returns `self` for builder
+    /// wiring; production callers keep the default.
+    pub fn with_boot_liveness_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.boot_liveness_timeout = timeout;
+        self
+    }
+
+    fn boot_not_observed_error(&self, vm_id: &str) -> ChvError {
+        ChvError::BootDidNotExecute {
+            vm_id: vm_id.to_string(),
+            detail: format!(
+                "no Linux kernel banner appeared on the serial console within {} s \
+                 (the VMM was left running)",
+                self.boot_liveness_timeout.as_secs_f32()
+            ),
+        }
+    }
+
+    fn clear_boot_liveness_pending(&self, vm_id: &str) {
+        let mut pending = self
+            .boot_liveness_pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pending.remove(vm_id);
+    }
+
+    fn note_boot_liveness_pending(&self, vm_id: &str, vmm_pid: Option<u32>, watermark: u64) {
+        let mut pending = self
+            .boot_liveness_pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pending.insert(
+            vm_id.to_string(),
+            PendingBootLiveness { vmm_pid, watermark },
+        );
+    }
+
+    /// Is there a timed-out boot for exactly this VMM generation? A different
+    /// pid/watermark means a fresh boot (or an adopted VM) and must not be
+    /// refused by leftover state.
+    fn has_pending_boot_liveness(&self, vm_id: &str, vmm_pid: Option<u32>, watermark: u64) -> bool {
+        let pending = self
+            .boot_liveness_pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        pending
+            .get(vm_id)
+            .is_some_and(|entry| entry.vmm_pid == vmm_pid && entry.watermark == watermark)
+    }
+
+    /// Wait for the Linux kernel banner at/after `watermark`, polling the
+    /// captured console log. Success proves guest execution observed by this
+    /// agent; timeout is a typed `BootDidNotExecute` and records the pending
+    /// generation for the already-running retry path.
+    async fn await_fresh_boot_liveness(
+        &self,
+        vm_id: &str,
+        vmm_pid: Option<u32>,
+        watermark: u64,
+        console_log: &Path,
+    ) -> Result<(), ChvError> {
+        let mut scanner = BootBannerScanner::new(watermark);
+        let deadline = std::time::Instant::now() + self.boot_liveness_timeout;
+        loop {
+            if scanner
+                .scan_next(console_log, GUEST_BOOT_LIVENESS_READ_BYTES)
+                .await
+            {
+                self.clear_boot_liveness_pending(vm_id);
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                self.note_boot_liveness_pending(vm_id, vmm_pid, watermark);
+                warn!(
+                    vm_id = %vm_id,
+                    watermark,
+                    timeout_secs = self.boot_liveness_timeout.as_secs_f32(),
+                    console = %console_log.display(),
+                    "guest execution was not observed on the serial console within the boot liveness window; the VMM is left running"
+                );
+                return Err(self.boot_not_observed_error(vm_id));
+            }
+            tokio::time::sleep(GUEST_BOOT_LIVENESS_POLL).await;
+        }
+    }
+
+    /// Fetch the VMM pid + boot watermark that identify the current boot
+    /// generation of a tracked VM.
+    async fn boot_liveness_generation(&self, vm_id: &str) -> Option<(Option<u32>, u64)> {
+        let vms = self.vms.read().await;
+        vms.get(vm_id).map(|proc| {
+            (
+                proc.child.vmm_pid(),
+                proc.boot_watermark.load(Ordering::SeqCst),
+            )
+        })
+    }
+
+    /// #1032: the already-running path is normally idempotent success. Only a
+    /// previous start of THIS VMM generation that timed out can make it
+    /// refuse: one immediate non-blocking re-probe accepts a boot that
+    /// finished after the window; otherwise it returns the same typed error.
+    async fn confirm_pending_boot_liveness(
+        &self,
+        vm_id: &str,
+        console_log: &Path,
+    ) -> Result<(), ChvError> {
+        let Some((vmm_pid, watermark)) = self.boot_liveness_generation(vm_id).await else {
+            return Ok(());
+        };
+        if !self.has_pending_boot_liveness(vm_id, vmm_pid, watermark) {
+            return Ok(());
+        }
+        if probe_console_for_boot_banner(console_log, watermark).await {
+            self.clear_boot_liveness_pending(vm_id);
+            info!(
+                vm_id = %vm_id,
+                watermark,
+                "pending boot liveness observed on re-probe; clearing the pending generation"
+            );
+            return Ok(());
+        }
+        warn!(
+            vm_id = %vm_id,
+            watermark,
+            console = %console_log.display(),
+            "pending boot liveness is still not observed; returning the typed failure instead of idempotent success"
+        );
+        Err(self.boot_not_observed_error(vm_id))
     }
 
     /// G5: attach the per-VM vsock monitoring relay manager, wired from
@@ -4963,6 +5286,7 @@ impl ProcessCloudHypervisorAdapter {
             .map(|m| m.len())
             .unwrap_or(0);
         let mut map = self.vms.write().await;
+        let vmm_pid = child.id();
         let child = child.disarm();
         map.insert(
             vm_id.to_string(),
@@ -5011,6 +5335,12 @@ impl ProcessCloudHypervisorAdapter {
         // non-2xx boot is only success when vm.info proves Running/Paused,
         // and a VM created with NICs must have them (rc.6 B2/B6).
         Self::confirm_boot_outcome(vm_id, &api_socket, Some((boot_status, &boot_body))).await?;
+        // #1032: the VMM reporting Running is not proof the guest executed.
+        // A re-spawn is a fresh boot in this generation: clear any prior
+        // pending state and require a kernel banner at/after the watermark.
+        self.clear_boot_liveness_pending(vm_id);
+        self.await_fresh_boot_liveness(vm_id, vmm_pid, boot_watermark, &vm_console_log(&vm_dir))
+            .await?;
         // G5: the re-spawned VMM re-created the vsock device from the
         // persisted payload — its host-side relay must be up again
         // (idempotent, gated on the same payload).
@@ -5728,6 +6058,15 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
                 // A VM can be Running yet have no NIC after a failed first
                 // boot (rc.6 B6); do not report success over that state.
                 Self::confirm_boot_outcome(vm_id, &api_socket, None).await?;
+                // #1032: idempotent success is preserved for an adopted or
+                // pre-existing VM. Only a previous start of THIS VMM
+                // generation that timed out may refuse: one immediate
+                // non-blocking banner probe either accepts the now-observed
+                // boot or returns the same typed failure.
+                if let Some(vm_dir) = api_socket.parent() {
+                    self.confirm_pending_boot_liveness(vm_id, &vm_console_log(vm_dir))
+                        .await?;
+                }
                 // Idempotent success: VM is already in the desired state.
                 // The guard's succeeded flag must be set on every Ok return
                 // so RED metrics classify this as ok, not err.
@@ -5741,6 +6080,7 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         // `/vm.boot` is a new guest boot in the same process. Scope the
         // watchdog's console evidence to bytes written before this boot;
         // the pid alone no longer identifies a boot generation.
+        let mut boot_generation = None;
         if let Some(vm_dir) = api_socket.parent() {
             let watermark = std::fs::metadata(vm_console_log(vm_dir))
                 .map(|m| m.len())
@@ -5748,7 +6088,11 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
             let vms = self.vms.read().await;
             if let Some(proc) = vms.get(vm_id) {
                 proc.boot_watermark.store(watermark, Ordering::SeqCst);
+                boot_generation = Some((proc.child.vmm_pid(), watermark, vm_console_log(vm_dir)));
             }
+            drop(vms);
+            // A fresh boot supersedes any pending timed-out generation.
+            self.clear_boot_liveness_pending(vm_id);
         }
 
         let (boot_status, boot_body) =
@@ -5763,6 +6107,13 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         // Fail the operation unless the VM is actually Running/Paused and
         // carries every requested NIC (rc.6 B2/B6).
         Self::confirm_boot_outcome(vm_id, &api_socket, Some((boot_status, &boot_body))).await?;
+        // #1032: a successful vm.boot only proves the VMM accepted the
+        // request. Prove guest execution with a bounded kernel-banner
+        // observation before reporting the start successful.
+        if let Some((vmm_pid, watermark, console_log)) = boot_generation {
+            self.await_fresh_boot_liveness(vm_id, vmm_pid, watermark, &console_log)
+                .await?;
+        }
 
         // A guest shutdown tears down Cloud Hypervisor's serial-console
         // endpoint along with the VM. The listener is recreated during
@@ -6130,6 +6481,7 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
                 // just adopted.
                 self.delete_untracked_vm(vm_id, operation_id).await?;
                 self.stop_vsock_relay(vm_id).await;
+                self.clear_boot_liveness_pending(vm_id);
                 __guard.succeeded = true;
                 return Ok(());
             }
@@ -6163,6 +6515,7 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         // G5: the VM (and with it the vsock device and its host-side
         // relay endpoint) is gone.
         self.stop_vsock_relay(vm_id).await;
+        self.clear_boot_liveness_pending(vm_id);
         __guard.succeeded = true;
         Ok(())
     }
@@ -7759,8 +8112,10 @@ mod tests {
     use super::persist_hot_added_disk;
     use super::persist_hot_removed_device;
     use super::persisted_serial_transport;
+    use super::probe_console_for_boot_banner;
     use super::read_migration_http_response;
     use super::tcp_listener_present;
+    use super::BootBannerScanner;
     use super::ConsoleFanout;
     use super::ConsoleLogMode;
     use super::DiskReplayDecision;
@@ -12435,6 +12790,7 @@ mod tests {
         let listener = std::os::unix::net::UnixListener::bind(&api_socket).unwrap();
         let (release_console_tx, release_console_rx) = std::sync::mpsc::channel();
         let serial_socket_for_server = serial_socket.clone();
+        let console_log_for_server = vm_dir.join("console.log");
         let server = std::thread::spawn(move || {
             for _ in 0..2 {
                 let (mut conn, _) = listener.accept().unwrap();
@@ -12460,6 +12816,16 @@ mod tests {
                     let serial_listener =
                         std::os::unix::net::UnixListener::bind(&serial_socket_for_server).unwrap();
                     conn.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap();
+                    // #1032: a boot is only accepted when the console shows
+                    // guest execution at/after the watermark captured just
+                    // before this request.
+                    let mut log = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&console_log_for_server)
+                        .unwrap();
+                    log.write_all(b"Linux version 6.8.0-test (chv@test)\n")
+                        .unwrap();
                     let (_peer, _) = serial_listener.accept().unwrap();
                     let _ = release_console_rx.recv_timeout(std::time::Duration::from_secs(5));
                 }
@@ -12467,6 +12833,7 @@ mod tests {
         });
         let console_log = vm_dir.join("console.log");
         std::fs::write(&console_log, b"old boot output\n").unwrap();
+        let pre_boot_len = std::fs::metadata(&console_log).unwrap().len();
         let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
         let child = tokio::process::Command::new("sleep")
             .arg("30")
@@ -12507,7 +12874,14 @@ mod tests {
         assert_eq!(proc.child.vmm_pid(), Some(pid));
         assert_eq!(
             proc.boot_watermark.load(Ordering::SeqCst),
-            std::fs::metadata(console_log).unwrap().len()
+            pre_boot_len,
+            "the watermark must pin where this boot's console output begins"
+        );
+        assert!(
+            std::fs::read_to_string(&console_log)
+                .unwrap_or_default()
+                .contains("Linux version"),
+            "the fake guest banner must be captured after the watermark"
         );
         drop(vms);
         let _ = release_console_tx.send(());
@@ -12582,6 +12956,36 @@ mod tests {
         teardown_watchdog_vm(&adapter, "vm-b2-rejected").await;
     }
 
+    /// #1032: append a kernel banner once the fake VMM has received the boot
+    /// request. Appending after that point is guaranteed to be at/after the
+    /// adapter's pre-boot watermark, even on a slow runner.
+    fn append_banner_after_boot_request(api: MockChApiHandle, console_log: std::path::PathBuf) {
+        tokio::spawn(async move {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                let booted = api
+                    .requests
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|line| line.starts_with("PUT /api/v1/vm.boot"));
+                if booted {
+                    use std::io::Write as _;
+                    let mut log = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&console_log)
+                        .expect("open console log");
+                    log.write_all(b"Linux version 6.8.0-test (chv@test)\n")
+                        .expect("append kernel banner");
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            panic!("fake VMM never received the boot request");
+        });
+    }
+
     /// A non-2xx vm.boot is still success when vm.info proves the VM is
     /// Running: auto-boot and a racing retry are legitimate. The declared
     /// NIC must also be present.
@@ -12598,6 +13002,7 @@ mod tests {
         api.set_vm_boot_response(500, r#"["Error from API","already booted"]"#);
         let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
         insert_start_outcome_vm(&adapter, "vm-b2-autoboot", &vm_dir).await;
+        append_banner_after_boot_request(api.clone(), vm_dir.join("console.log"));
 
         adapter.start_vm("vm-b2-autoboot", None).await.unwrap();
         assert_eq!(api.vm_info_requests(), 2, "boot outcome was verified");
@@ -12675,6 +13080,202 @@ mod tests {
 
         adapter.start_vm("vm-nicless", None).await.unwrap();
         teardown_watchdog_vm(&adapter, "vm-nicless").await;
+    }
+
+    /// #1032: a boot whose console never shows a Linux kernel banner within
+    /// the bounded window is a typed failure, not a Running success. The VMM
+    /// entry stays tracked (the VMM is deliberately left running).
+    #[tokio::test]
+    async fn start_vm_fails_when_guest_execution_is_not_observed() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_dir = dir.path().join("vm-liveness-timeout");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        std::fs::write(vm_config_file(&vm_dir), r#"{"net":[]}"#).unwrap();
+        let api = MockChApiHandle::spawn(&vm_dir.join("vm.sock"), 8);
+        api.set_vm_info_state("Created");
+        api.set_vm_boot_response(204, "");
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"))
+            .with_boot_liveness_timeout(std::time::Duration::ZERO);
+        insert_start_outcome_vm(&adapter, "vm-liveness-timeout", &vm_dir).await;
+
+        let error = adapter
+            .start_vm("vm-liveness-timeout", None)
+            .await
+            .unwrap_err();
+        match error {
+            ChvError::BootDidNotExecute { vm_id, detail } => {
+                assert_eq!(vm_id, "vm-liveness-timeout");
+                assert!(detail.contains("Linux kernel banner"), "{detail}");
+            }
+            other => panic!("expected BootDidNotExecute, got {other:?}"),
+        }
+        assert!(
+            adapter.vms.read().await.contains_key("vm-liveness-timeout"),
+            "the VMM must be left tracked/running on a liveness timeout"
+        );
+        let (pid, watermark) = adapter
+            .boot_liveness_generation("vm-liveness-timeout")
+            .await
+            .unwrap();
+        assert!(
+            adapter.has_pending_boot_liveness("vm-liveness-timeout", pid, watermark),
+            "the timed-out generation must be recorded for the already-running re-probe"
+        );
+        teardown_watchdog_vm(&adapter, "vm-liveness-timeout").await;
+    }
+
+    /// #1032: a repeated start on the already-running path re-probes once for
+    /// a previous timeout. No banner still refuses with the same typed error;
+    /// a banner that arrived after the window is accepted and clears the
+    /// pending generation.
+    #[tokio::test]
+    async fn already_running_reprobes_a_pending_boot_liveness_generation() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_dir = dir.path().join("vm-liveness-reprobe");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        std::fs::write(vm_config_file(&vm_dir), r#"{"net":[]}"#).unwrap();
+        let console_log = vm_dir.join("console.log");
+        std::fs::write(&console_log, b"firmware output\n").unwrap();
+        let api = MockChApiHandle::spawn(&vm_dir.join("vm.sock"), 16);
+        api.set_vm_info_state("Created");
+        api.set_vm_boot_response(204, "");
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"))
+            .with_boot_liveness_timeout(std::time::Duration::ZERO);
+        insert_start_outcome_vm(&adapter, "vm-liveness-reprobe", &vm_dir).await;
+
+        let first = adapter
+            .start_vm("vm-liveness-reprobe", None)
+            .await
+            .unwrap_err();
+        assert!(matches!(first, ChvError::BootDidNotExecute { .. }));
+
+        // The guest is now Running (the VMM accepted the boot), but the
+        // console still has no banner: the re-probe refuses again.
+        api.set_vm_info_state("Running");
+        let second = adapter
+            .start_vm("vm-liveness-reprobe", None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(second, ChvError::BootDidNotExecute { .. }),
+            "got {second:?}"
+        );
+
+        // The boot finally prints its kernel banner after the window.
+        {
+            use std::io::Write as _;
+            let mut log = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&console_log)
+                .unwrap();
+            log.write_all(b"Linux version 6.8.0-test (chv@test)\n")
+                .unwrap();
+        }
+        adapter
+            .start_vm("vm-liveness-reprobe", None)
+            .await
+            .expect("an observed banner clears the pending generation");
+        let (pid, watermark) = adapter
+            .boot_liveness_generation("vm-liveness-reprobe")
+            .await
+            .unwrap();
+        assert!(
+            !adapter.has_pending_boot_liveness("vm-liveness-reprobe", pid, watermark),
+            "a successful observation must clear the pending state"
+        );
+        teardown_watchdog_vm(&adapter, "vm-liveness-reprobe").await;
+    }
+
+    /// #1032: with no pending state (an adopted or pre-existing VM), the
+    /// already-running path keeps today's idempotent success.
+    #[tokio::test]
+    async fn already_running_without_pending_state_stays_idempotent() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_dir = dir.path().join("vm-liveness-adopted");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        std::fs::write(vm_config_file(&vm_dir), r#"{"net":[]}"#).unwrap();
+        let api = MockChApiHandle::spawn(&vm_dir.join("vm.sock"), 8);
+        api.set_vm_info_state("Running");
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"))
+            .with_boot_liveness_timeout(std::time::Duration::ZERO);
+        insert_start_outcome_vm(&adapter, "vm-liveness-adopted", &vm_dir).await;
+
+        adapter
+            .start_vm("vm-liveness-adopted", None)
+            .await
+            .expect("an adopted VM with no pending boot state is idempotent success");
+        teardown_watchdog_vm(&adapter, "vm-liveness-adopted").await;
+    }
+
+    /// #1032 unit coverage: the scanner only accepts a banner at/after the
+    /// watermark, finds one split across bounded reads, survives a shorter or
+    /// absent log, and ignores a banner from an earlier generation.
+    #[tokio::test]
+    async fn boot_banner_scanner_respects_watermark_and_read_boundaries() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let log = dir.path().join("console.log");
+        std::fs::write(&log, b"old generation Linux version 5.0\n").unwrap();
+        let watermark = std::fs::metadata(&log).unwrap().len();
+        assert!(
+            !probe_console_for_boot_banner(&log, watermark).await,
+            "a banner before the watermark belongs to an earlier boot"
+        );
+
+        // Append a banner so it straddles a small read boundary.
+        {
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+            file.write_all(b"firmware junk Linux version 6.8.0\n")
+                .unwrap();
+        }
+        let mut scanner = BootBannerScanner::new(watermark);
+        let mut found = false;
+        for _ in 0..32 {
+            if scanner.scan_next(&log, 5).await {
+                found = true;
+                break;
+            }
+        }
+        assert!(found, "a banner split across reads must still be found");
+
+        // No banner in new bytes: not observed.
+        std::fs::write(&log, b"no kernel banner here").unwrap();
+        assert!(
+            !probe_console_for_boot_banner(&log, 0).await,
+            "absent banner must not be accepted"
+        );
+
+        // A log shorter than the watermark is a truncate/rotation, not a
+        // panic. New bytes are scanned from zero.
+        std::fs::write(&log, b"Linux version 6.8.0-after-truncate\n").unwrap();
+        assert!(
+            probe_console_for_boot_banner(&log, 10_000).await,
+            "a rotated/short log must be rescanned from zero"
+        );
+
+        // A log rotated to a new inode whose length is still >= the old
+        // watermark must reset on the inode change, not seek into the middle
+        // of unrelated bytes. Bind the scanner to the current inode first.
+        let mut scanner = BootBannerScanner::new(10_000);
+        assert!(
+            scanner.scan_next(&log, 1024 * 1024).await,
+            "the post-truncate banner is observed from zero"
+        );
+        let replacement = dir.path().join("console.log.new");
+        let mut rotated = b"Linux version 6.8.0-after-rotate\n".to_vec();
+        rotated.resize(12_000, b'.');
+        std::fs::write(&replacement, &rotated).unwrap();
+        std::fs::rename(&replacement, &log).unwrap();
+        assert!(
+            scanner.scan_next(&log, 1024 * 1024).await,
+            "a rotated log must be rescanned from zero even when it grew past the watermark"
+        );
+
+        // A missing log is simply not observed yet.
+        assert!(
+            !probe_console_for_boot_banner(&dir.path().join("missing.log"), 0).await,
+            "a missing console log must not panic or report a banner"
+        );
     }
 
     /// Writes the stand-in "cloud-hypervisor" binary for the untracked-VMM

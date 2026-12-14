@@ -387,6 +387,7 @@ impl Reconciler {
                     vm_id: vm_id.clone(),
                     observed_generation: fragment.generation.clone(),
                     runtime_status: spec.desired_state,
+                    health_status: "Unknown".to_string(),
                     last_error: None,
                     consecutive_failures: 0,
                     cpus: spec.cpus,
@@ -2940,8 +2941,18 @@ async fn reconcile_one_vm(
                 }
             } else {
                 warn!(vm_id = %vm_id, error = %e, "failed to start vm");
+                // #1032: a boot-liveness timeout is deterministic and the
+                // control plane's create correction keys retention on the
+                // exact code. Store it unprefixed; other errors keep their
+                // existing text.
+                let last_error = match &e {
+                    ChvError::BootDidNotExecute { .. } => {
+                        RuntimeFailure::BootDidNotExecute.code().to_string()
+                    }
+                    _ => e.to_string(),
+                };
                 vm_runtime
-                    .record_failure(vm_id.clone(), generation.clone(), e.to_string())
+                    .record_failure(vm_id.clone(), generation.clone(), last_error)
                     .await;
             }
             return result;
@@ -3269,6 +3280,7 @@ pub fn apply_core_create_states(
             vm_id,
             observed_generation: "0".to_owned(),
             runtime_status: "Failed".to_owned(),
+            health_status: "Unknown".to_owned(),
             last_error: Some(
                 state
                     .error_code
@@ -7178,6 +7190,59 @@ mod tests {
         );
     }
 
+    /// #1032: an automatic desired-Running reconcile whose boot liveness times
+    /// out records the exact typed code (no Display prefix) so the control
+    /// plane's retention predicate still matches; unrelated start errors keep
+    /// their existing text.
+    #[tokio::test]
+    async fn reconcile_vms_records_exact_boot_liveness_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let stord_socket = dir.path().join("stord.sock");
+        let nwd_socket = dir.path().join("nwd.sock");
+        start_mock_stord(&stord_socket).await;
+        start_mock_nwd(&nwd_socket).await;
+
+        let mock =
+            std::sync::Arc::new(chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default());
+        let runtime = VmRuntime::new(mock.clone());
+        let config = VmConfig {
+            vm_id: "vm-1".to_string(),
+            cpus: 1,
+            memory_bytes: 1024,
+            kernel_path: PathBuf::from("/dev/null"),
+            firmware_path: None,
+            disks: vec![],
+            nics: vec![],
+            api_socket_path: dir.path().join("vms/vm-1/vm.sock"),
+            cloud_init_userdata: None,
+            hypervisor_overrides: None,
+            vsock: None,
+        };
+        runtime.create_vm("vm-1", "1", &config, None).await.unwrap();
+        runtime.stop_vm("vm-1", false, None).await.unwrap();
+        *mock.boot_did_not_execute.lock().unwrap() = true;
+
+        let mut rec = Reconciler::new_legacy(
+            Arc::new(tokio::sync::Mutex::new(test_cache())),
+            runtime.clone(),
+            stord_socket,
+            nwd_socket,
+            dir.path().to_path_buf(),
+            Arc::new(MigrationTaskRegistry::new()),
+        )
+        .await;
+        rec.reconcile_vms().await.unwrap();
+
+        let record = runtime.get("vm-1").await.expect("runtime record");
+        assert_eq!(record.runtime_status, "Failed");
+        assert_eq!(record.health_status, "Unhealthy");
+        assert_eq!(
+            record.last_error.as_deref(),
+            Some(RuntimeFailure::BootDidNotExecute.code()),
+            "reconcile must store the exact BOOT_DID_NOT_EXECUTE code, never the Display text"
+        );
+    }
+
     /// E07 D-CL1 rule 3: legacy reconcile must never start or re-create a VM
     /// that lease-loss enforcement fenced, whatever the fence action. This is
     /// the "no auto-resume" half of the enforcement ladder; the fence is only
@@ -8257,6 +8322,7 @@ mod tests {
             vm_id: vm_id.to_owned(),
             observed_generation: "1".to_owned(),
             runtime_status: "Running".to_owned(),
+            health_status: "Unknown".to_owned(),
             last_error: None,
             consecutive_failures: 0,
             cpus: 1,

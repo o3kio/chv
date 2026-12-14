@@ -123,6 +123,18 @@ pub enum ChvError {
     #[error("stale generation refused by peer: {reason}")]
     StaleGenerationRefused { reason: String },
 
+    /// #1032: the VMM accepted the boot request (and reports `Running`), but
+    /// no Linux kernel banner was observed on the serial console within the
+    /// bounded liveness window, so guest execution was not proven.
+    ///
+    /// The VMM is deliberately left running: a boot may still complete after
+    /// the window, and a create that already materialised the VMM/storage must
+    /// retain it for an explicit delete or retry (`BOOT_DID_NOT_EXECUTE` is
+    /// the same stable code the Core executor uses). Maps to
+    /// `FAILED_PRECONDITION`, the Core code's terminal class.
+    #[error("guest execution was not observed for vm {vm_id}: {detail}")]
+    BootDidNotExecute { vm_id: String, detail: String },
+
     /// #951: the agent accepted a core-managed topology mutation but the Core
     /// journal row was still `Accepted`/`Running` when the agent's bounded
     /// wait expired. This is retryable and explicitly **not** a rejection:
@@ -296,6 +308,7 @@ impl ErrorCode {
     pub const ATTACH_DISK_NOT_APPLIED: &str = "ATTACH_DISK_NOT_APPLIED";
     pub const STALE_GENERATION: &str = "STALE_GENERATION";
     pub const CORE_OPERATION_PENDING: &str = "CORE_OPERATION_PENDING";
+    pub const BOOT_DID_NOT_EXECUTE: &str = "BOOT_DID_NOT_EXECUTE";
     pub const SNAPSHOT_IN_USE: &str = "SNAPSHOT_IN_USE";
     pub const SNAPSHOT_UNSUPPORTED_BACKEND: &str = "SNAPSHOT_UNSUPPORTED_BACKEND";
     pub const CLONE_CAPACITY: &str = "CLONE_CAPACITY";
@@ -343,6 +356,7 @@ impl ChvError {
             ChvError::StaleGeneration { .. } => ErrorCode::STALE_GENERATION,
             ChvError::StaleGenerationRefused { .. } => ErrorCode::STALE_GENERATION,
             ChvError::CoreOperationPending { .. } => ErrorCode::CORE_OPERATION_PENDING,
+            ChvError::BootDidNotExecute { .. } => ErrorCode::BOOT_DID_NOT_EXECUTE,
             ChvError::SnapshotInUse { .. } => ErrorCode::SNAPSHOT_IN_USE,
             ChvError::SnapshotUnsupportedBackend { .. } => ErrorCode::SNAPSHOT_UNSUPPORTED_BACKEND,
             ChvError::CloneCapacity { .. } => ErrorCode::CLONE_CAPACITY,
@@ -483,6 +497,12 @@ impl From<ChvError> for tonic::Status {
             }
             ChvError::SnapshotInUse { volume_id, reason } => {
                 tonic::Status::aborted(format!("{volume_id}: {reason}"))
+            }
+            ChvError::BootDidNotExecute { vm_id, detail } => {
+                tonic::Status::failed_precondition(format!(
+                    "{}: guest execution was not observed for vm {vm_id}: {detail}",
+                    ErrorCode::BOOT_DID_NOT_EXECUTE
+                ))
             }
             ChvError::SnapshotUnsupportedBackend {
                 volume_id,
@@ -667,6 +687,37 @@ mod tests {
                 .to_str()
                 .unwrap(),
             "core-op-951"
+        );
+    }
+
+    /// #1032: a boot-liveness failure keeps the Core executor's stable code,
+    /// renders the human-readable "guest execution was not observed" wording,
+    /// and maps to `FAILED_PRECONDITION` (the Core code's terminal class).
+    #[test]
+    fn boot_did_not_execute_preserves_code_and_maps_to_failed_precondition() {
+        let err = ChvError::BootDidNotExecute {
+            vm_id: "vm-1".to_string(),
+            detail: "no Linux kernel banner appeared on the serial console within 15s".to_string(),
+        };
+        assert_eq!(err.error_code(), ErrorCode::BOOT_DID_NOT_EXECUTE);
+        assert_eq!(err.error_code(), "BOOT_DID_NOT_EXECUTE");
+        let (status, code, message) = err.to_result_fields();
+        assert_eq!(status, "error");
+        assert_eq!(code, ErrorCode::BOOT_DID_NOT_EXECUTE);
+        assert!(
+            message.contains("guest execution was not observed"),
+            "{message}"
+        );
+        assert!(!message.contains("did not execute"), "{message}");
+
+        let tonic_status = tonic::Status::from(err);
+        assert_eq!(tonic_status.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            tonic_status
+                .message()
+                .starts_with("BOOT_DID_NOT_EXECUTE: guest execution was not observed"),
+            "{}",
+            tonic_status.message()
         );
     }
 

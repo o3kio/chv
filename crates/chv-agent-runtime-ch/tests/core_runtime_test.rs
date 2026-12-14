@@ -408,7 +408,10 @@ async fn create_vm_boot_failure_fails_and_keeps_handles_for_delete() {
     let vm_id = "vm-boot-fail";
     let mut def = definition(vm_id, 1, 1);
     def.requested_power_state = RequestedPowerState::Running;
-    *h.adapter.fail_start.lock().expect("fail_start") = true;
+    // #1032: the adapter's typed boot-liveness failure must take the same
+    // post-materialisation retention path as any other create-time boot
+    // failure.
+    *h.adapter.boot_did_not_execute.lock().expect("knob") = true;
     let result = h
         .runtime
         .execute(entry(
@@ -443,7 +446,7 @@ async fn create_vm_boot_failure_fails_and_keeps_handles_for_delete() {
 
     // The retained bookkeeping is usable: a delete drains it and removes the
     // VM, leaving no stranded handles.
-    *h.adapter.fail_start.lock().expect("fail_start") = false;
+    *h.adapter.boot_did_not_execute.lock().expect("knob") = false;
     let delete = MutationCommand::DeleteVm {
         vm_id: VmId::new(vm_id).expect("vm id"),
     };
@@ -2063,6 +2066,40 @@ async fn delete_without_runtime_dir_stays_not_found() {
     assert!(
         matches!(result, Err(RuntimeFailure::NotFound)),
         "delete without any runtime footprint must stay NotFound, got {result:?}"
+    );
+}
+
+#[tokio::test]
+async fn start_vm_boot_liveness_timeout_maps_to_boot_did_not_execute() {
+    // #1032: the adapter's typed boot-liveness failure must reach the caller
+    // as `RuntimeFailure::BootDidNotExecute` (the #1042 retention code), never
+    // the generic `Internal` collapse.
+    let h = harness(None);
+    let vm_id = "vm-liveness";
+    *h.adapter.boot_did_not_execute.lock().expect("knob") = true;
+    let start = MutationCommand::StartVm {
+        vm_id: VmId::new(vm_id).expect("vm id"),
+    };
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::StartVm,
+            vm_id,
+            "op-start-liveness",
+            envelope(start),
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::BootDidNotExecute)),
+        "a boot-liveness timeout must use the typed retention code: {result:?}"
+    );
+    assert_eq!(
+        h.adapter
+            .start_calls
+            .lock()
+            .expect("start calls")
+            .as_slice(),
+        [vm_id]
     );
 }
 

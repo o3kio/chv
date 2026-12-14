@@ -10,6 +10,11 @@ pub struct VmRecord {
     pub vm_id: String,
     pub observed_generation: String,
     pub runtime_status: String,
+    /// Observed health from the legacy runtime (`Unknown` until a start is
+    /// observed, `Healthy` after a successful start, `Unhealthy` after a
+    /// recorded failure). Core-managed telemetry does not use this record and
+    /// continues to report `Unknown`.
+    pub health_status: String,
     pub last_error: Option<String>,
     pub consecutive_failures: u32,
     pub cpus: u32,
@@ -79,6 +84,7 @@ impl VmRuntime {
                 vm_id: id,
                 observed_generation: generation.into(),
                 runtime_status: "Created".to_string(),
+                health_status: "Unknown".to_string(),
                 last_error: None,
                 consecutive_failures: prior_failures,
                 cpus: config.cpus,
@@ -89,13 +95,29 @@ impl VmRuntime {
     }
 
     pub async fn start_vm(&self, vm_id: &str, operation_id: Option<&str>) -> Result<(), ChvError> {
-        self.adapter.start_vm(vm_id, operation_id).await?;
+        if let Err(error) = self.adapter.start_vm(vm_id, operation_id).await {
+            // #1032: a boot-liveness timeout proves the VMM is running but the
+            // guest did not execute. Report the truth instead of leaving the
+            // previous record (or a healthy Running VM): the explicit StartVm
+            // surface must show Running + Unhealthy + the typed code.
+            if let ChvError::BootDidNotExecute { .. } = &error {
+                let mut map = self.vms.write().await;
+                if let Some(rec) = map.get_mut(vm_id) {
+                    rec.runtime_status = "Running".to_string();
+                    rec.health_status = "Unhealthy".to_string();
+                    rec.last_error = Some(error.error_code().to_string());
+                }
+            }
+            return Err(error);
+        }
         let mut map = self.vms.write().await;
         let rec = map.get_mut(vm_id).ok_or_else(|| ChvError::NotFound {
             resource: "vm".to_string(),
             id: vm_id.to_string(),
         })?;
         rec.runtime_status = "Running".to_string();
+        rec.health_status = "Healthy".to_string();
+        rec.last_error = None;
         rec.consecutive_failures = 0;
         drop(map);
         self.failure_counts.write().await.remove(vm_id);
@@ -113,6 +135,8 @@ impl VmRuntime {
             return;
         };
         rec.runtime_status = "Running".to_string();
+        rec.health_status = "Healthy".to_string();
+        rec.last_error = None;
         rec.consecutive_failures = 0;
         drop(map);
         self.failure_counts.write().await.remove(vm_id);
@@ -160,6 +184,7 @@ impl VmRuntime {
                 vm_id: vm_id.to_string(),
                 observed_generation: generation,
                 runtime_status: runtime_status.to_string(),
+                health_status: "Unknown".to_string(),
                 last_error: None,
                 consecutive_failures: 0,
                 cpus,
@@ -230,6 +255,7 @@ impl VmRuntime {
             id: vm_id.to_string(),
         })?;
         rec.runtime_status = "Running".to_string();
+        rec.health_status = "Healthy".to_string();
         Ok(())
     }
 
@@ -289,6 +315,7 @@ impl VmRuntime {
         let mut map = self.vms.write().await;
         if let Some(rec) = map.get_mut(vm_id) {
             rec.runtime_status = "Running".to_string();
+            rec.health_status = "Healthy".to_string();
         }
         Ok(())
     }
@@ -421,6 +448,7 @@ impl VmRuntime {
             if !stale {
                 entry.observed_generation = generation;
                 entry.runtime_status = "Failed".to_string();
+                entry.health_status = "Unhealthy".to_string();
                 entry.last_error = Some(error);
             }
             // Backoff bookkeeping advances even for a stale completion, but
@@ -513,6 +541,7 @@ mod tests {
         let rec = rt.get("vm-1").await.unwrap();
         assert_eq!(rec.observed_generation, "5");
         assert_eq!(rec.runtime_status, "Created");
+        assert_eq!(rec.health_status, "Unknown");
         assert!(mock.vms.lock().unwrap().contains_key("vm-1"));
     }
 
@@ -536,9 +565,55 @@ mod tests {
             .await
             .unwrap();
         rt.start_vm("vm-1", Some("op-2")).await.unwrap();
-        assert_eq!(rt.get("vm-1").await.unwrap().runtime_status, "Running");
+        let rec = rt.get("vm-1").await.unwrap();
+        assert_eq!(rec.runtime_status, "Running");
+        assert_eq!(rec.health_status, "Healthy");
+        assert_eq!(rec.last_error, None);
         rt.stop_vm("vm-1", false, Some("op-3")).await.unwrap();
         assert_eq!(rt.get("vm-1").await.unwrap().runtime_status, "Stopped");
+    }
+
+    #[tokio::test]
+    async fn vm_runtime_boot_liveness_timeout_reports_running_unhealthy_and_code() {
+        let (rt, mock) = test_runtime();
+        let config = VmConfig {
+            vm_id: "vm-1".to_string(),
+            cpus: 2,
+            memory_bytes: 1024,
+            kernel_path: PathBuf::from("/dev/null"),
+            firmware_path: None,
+            disks: vec![],
+            nics: vec![],
+            api_socket_path: PathBuf::from("/var/lib/chv/agent/vms/vm-1/vm.sock"),
+            cloud_init_userdata: None,
+            hypervisor_overrides: None,
+            vsock: None,
+        };
+        rt.create_vm("vm-1", "5", &config, Some("op-1"))
+            .await
+            .unwrap();
+        *mock.boot_did_not_execute.lock().unwrap() = true;
+
+        let error = rt.start_vm("vm-1", Some("op-2")).await.unwrap_err();
+        assert!(
+            matches!(error, ChvError::BootDidNotExecute { .. }),
+            "got {error:?}"
+        );
+        assert_eq!(error.error_code(), "BOOT_DID_NOT_EXECUTE");
+        let rec = rt.get("vm-1").await.unwrap();
+        assert_eq!(
+            rec.runtime_status, "Running",
+            "the VMM is left running on a liveness timeout"
+        );
+        assert_eq!(rec.health_status, "Unhealthy");
+        assert_eq!(rec.last_error.as_deref(), Some("BOOT_DID_NOT_EXECUTE"));
+
+        // A later successful start heals the observed health.
+        *mock.boot_did_not_execute.lock().unwrap() = false;
+        rt.start_vm("vm-1", Some("op-3")).await.unwrap();
+        let rec = rt.get("vm-1").await.unwrap();
+        assert_eq!(rec.health_status, "Healthy");
+        assert_eq!(rec.last_error, None);
     }
 
     #[tokio::test]
@@ -587,6 +662,7 @@ mod tests {
         let rec = rt.get("vm-1").await.unwrap();
         assert_eq!(rec.observed_generation, "7");
         assert_eq!(rec.runtime_status, "Failed");
+        assert_eq!(rec.health_status, "Unhealthy");
         assert_eq!(rec.last_error.as_deref(), Some("kernel missing"));
         assert_eq!(rec.consecutive_failures, 1);
         assert_eq!(rt.consecutive_failures("vm-1").await, 1);
@@ -637,6 +713,7 @@ mod tests {
         let rec = rt.get("vm-adopted").await.unwrap();
         assert_eq!(rec.observed_generation, "9");
         assert_eq!(rec.runtime_status, "Running");
+        assert_eq!(rec.health_status, "Unknown");
         assert_eq!(rec.cpus, 4);
         assert_eq!(rec.memory_bytes, 2048);
         assert_eq!(rec.consecutive_failures, 0);
@@ -647,6 +724,17 @@ mod tests {
         rt.record_adopted("vm-adopted", "9".to_string(), 4, 2048, "Created")
             .await;
         assert_eq!(rt.get("vm-adopted").await.unwrap().runtime_status, "Failed");
+    }
+
+    #[tokio::test]
+    async fn vm_runtime_mark_running_marks_observed_health_healthy() {
+        let (rt, _mock) = test_runtime();
+        rt.record_adopted("vm-migrated", "9".to_string(), 2, 1024, "Paused")
+            .await;
+        rt.mark_running("vm-migrated").await;
+        let rec = rt.get("vm-migrated").await.unwrap();
+        assert_eq!(rec.runtime_status, "Running");
+        assert_eq!(rec.health_status, "Healthy");
     }
 
     #[tokio::test]
