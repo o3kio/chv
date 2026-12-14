@@ -2030,7 +2030,7 @@ grep -qF 'if [ "$uid" != "0" ]; then' "${QUAL}/lib.sh" \
 # sticky /tmp; never from a chv-planted name or a followed symlink.
 grep -q '^list_failed_dirs()' "$nightly" \
     && grep -qF 'find /tmp -maxdepth 1 -type d -name '\''chv-qual-failed-*'\''' "$nightly" \
-    && grep -qF '-user 0 -perm 0700 -printf' "$nightly" \
+    && grep -qF -- '-user 0 -perm 0700 -printf' "$nightly" \
     && pass "nightly failed-evidence discovery is limited to root-owned 0700 dirs" \
     || fail "nightly failed-evidence discovery lost the root-owned 0700 filter"
 if grep -qF 'ls -1d /tmp/chv-qual-failed-*' "$nightly"; then
