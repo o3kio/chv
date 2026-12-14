@@ -34,6 +34,8 @@
 #                      teardown runs afterwards with CMD's exit status
 #   --hold             keep the stack up until SIGTERM/SIGINT, then tear down
 #   --skip-cleanup     leave services running and files in place on exit
+#                      (the test dir and the /tmp/chv-qual-fw.* firmware stage
+#                      dir are preserved because firmware_path points there)
 #
 # Default (no --exec/--hold): full deployment smoke — bring the stack up,
 # verify, tear down, assert no residue. Scenario scripts (M4.3+) use --exec.
@@ -86,10 +88,11 @@ done
 [ "$(id -u)" -eq 0 ] || qual_die "must run as root"
 [ -e /dev/kvm ] || qual_die "/dev/kvm missing — run env-preflight.sh on a KVM host"
 [ -x /usr/bin/cloud-hypervisor ] || qual_die "/usr/bin/cloud-hypervisor missing — run env-preflight.sh"
-# Firmware cache presence. Content verification happens after TEST_DIR exists:
-# the cache is chv-writable, so deploy.sh opens it once and stages a
-# root-owned, non-chv-writable copy under TEST_DIR before configuring the VMM.
-# Nothing in the control-plane config points at the cache pathname.
+# Firmware cache presence. Content verification happens after start-up: the
+# cache is chv-writable, so deploy.sh opens and reads it in a timeout-bounded
+# child and stages a root-owned, non-chv-writable copy in a dedicated
+# /tmp/chv-qual-fw.* directory before configuring the VMM. Nothing in the
+# control-plane config points at the cache pathname.
 QUAL_FIRMWARE_PATH="${CHV_QUAL_ROOT}/hypervisor-fw"
 QUAL_FIRMWARE_SIZE=4194304
 QUAL_FIRMWARE_SHA256="dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624"
@@ -104,53 +107,31 @@ qual_info "candidate SHA: ${CANDIDATE_SHA}"
 
 ## Stage the chv-writable qualification firmware cache into a dedicated
 ## root-only staging directory (mktemp -d under sticky /tmp) before the VMM
-## config is generated. The cache is checked for regular-file type *before* the
-## open (a chv-owned FIFO would otherwise block root), opened once, checked
-## against the pin through that descriptor, and copied from it. The staged file
-## is created with an exclusive descriptor, verified again through the
-## destination descriptor, and chowned/chmodded through /proc/self/fd. Failure
-## messages print only expected values; a mismatch removes the staged file.
+## config is generated. A pathname stat followed by an open is racy, and a
+## racing symlink-to-FIFO with no writer would otherwise block root, so the
+## open/read runs in a timeout-bounded child that checks the opened descriptor
+## type and writes at most expected_size+1 bytes. The parent creates the
+## destination with an exclusive descriptor and verifies size/digest through it,
+## then chowns/chmods through /proc/self/fd and checks the post-close inode.
+## Failure messages print only expected values; a mismatch removes the file.
 qual_stage_deploy_firmware() {
     local src="$1" dest="$2" expected_size="$3" expected_sha="$4"
-    local dest_dir src_fd dest_fd ino now actual had_noclobber
+    local dest_dir dest_fd ino now actual had_noclobber
     dest_dir="${dest%/*}"
     if [ ! -d "$dest_dir" ] || [ -L "$dest_dir" ]; then
         qual_die "firmware staging directory is missing or not a real directory"
     fi
+    # Fast-path reject for the common non-regular case; the child below is the
+    # race-safe part.
     if [ "$(stat -Lc '%F' "$src" 2>/dev/null)" != "regular file" ]; then
         qual_die "qualification firmware cache is not a regular file"
     fi
-    if ! exec {src_fd}<"$src"; then
-        qual_die "failed to open the qualification firmware cache for staging"
-    fi
-    if [ "$(stat -Lc '%F' "/proc/self/fd/$src_fd" 2>/dev/null)" != "regular file" ]; then
-        exec {src_fd}<&-
-        qual_die "qualification firmware cache is not a regular file"
-    fi
-    if ! actual=$(stat -Lc '%s' "/proc/self/fd/$src_fd" 2>/dev/null); then
-        exec {src_fd}<&-
-        qual_die "failed to stat the qualification firmware cache"
-    fi
-    if [ "$actual" -ne "$expected_size" ]; then
-        exec {src_fd}<&-
-        qual_die "qualification firmware cache does not match the expected ${expected_size}-byte artifact"
-    fi
-    if ! actual=$(sha256sum "/proc/self/fd/$src_fd" 2>/dev/null | awk '{print $1}'); then
-        exec {src_fd}<&-
-        qual_die "failed to digest the qualification firmware cache"
-    fi
-    if [ "$actual" != "$expected_sha" ]; then
-        exec {src_fd}<&-
-        qual_die "qualification firmware cache does not match the expected sha256 ${expected_sha}"
-    fi
 
     if { [ -e "$dest" ] || [ -L "$dest" ]; } && [ ! -f "$dest" ]; then
-        exec {src_fd}<&-
         qual_die "staged firmware destination is not a regular file; refusing to replace it"
     fi
     if [ -e "$dest" ] || [ -L "$dest" ]; then
         if ! rm -f -- "$dest"; then
-            exec {src_fd}<&-
             qual_die "failed to remove the existing staged firmware"
         fi
     fi
@@ -161,18 +142,20 @@ qual_stage_deploy_firmware() {
     esac
     if ! exec {dest_fd}>"$dest"; then
         [ "$had_noclobber" = 1 ] || set +C
-        exec {src_fd}<&-
         qual_die "failed to create the staged firmware exclusively (a file or symlink appeared)"
     fi
     [ "$had_noclobber" = "1" ] || set +C
 
-    if ! cat -- "/proc/self/fd/$src_fd" >&"$dest_fd"; then
-        exec {src_fd}<&-
+    if ! timeout "${QUAL_FW_OPEN_TIMEOUT:-10}" bash -c '
+        set -eu
+        exec {fd}<"$1" || exit 3
+        [ "$(stat -Lc "%F" "/proc/self/fd/$fd" 2>/dev/null)" = "regular file" ] || exit 3
+        exec head -c "$2" "/proc/self/fd/$fd"
+    ' _ "$src" "$((expected_size + 1))" 1>&"$dest_fd" 2>/dev/null; then
         exec {dest_fd}>&-
         rm -f -- "$dest"
         qual_die "failed to copy the firmware cache into the staging directory"
     fi
-    exec {src_fd}<&-
 
     if ! actual=$(stat -Lc '%s' "/proc/self/fd/$dest_fd" 2>/dev/null); then
         exec {dest_fd}>&-
@@ -290,14 +273,15 @@ nwd_netns_snapshot "${TEST_DIR}/netns.before" \
 
 cleanup() {
     local rc=$?
-    # The firmware staging directory is a dedicated throwaway even when the
-    # test dir is preserved, so always remove it on exit.
+    if [ "$SKIP_CLEANUP" = true ]; then
+        qual_info "skip-cleanup: services left running, test dir and firmware stage dir preserved: $TEST_DIR${QUAL_FIRMWARE_STAGE_DIR:+ (firmware: $QUAL_FIRMWARE_STAGE_DIR)}"
+        return "$rc" 2>/dev/null || exit "$rc"
+    fi
+    # The firmware staging directory is a dedicated throwaway that is removed
+    # on normal cleanup; --skip-cleanup preserves it because the live stack's
+    # firmware_path still points at it.
     if [ -n "${QUAL_FIRMWARE_STAGE_DIR:-}" ]; then
         rm -rf -- "$QUAL_FIRMWARE_STAGE_DIR" 2>/dev/null || true
-    fi
-    if [ "$SKIP_CLEANUP" = true ]; then
-        qual_info "skip-cleanup: services left running, test dir preserved: $TEST_DIR"
-        return "$rc" 2>/dev/null || exit "$rc"
     fi
     qual_info "teardown starting"
     # Scenario scripts (M4.3+) restart daemons as part of their recovery

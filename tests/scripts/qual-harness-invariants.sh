@@ -1163,18 +1163,15 @@ grep -qF 'FW_TMP="$(mktemp /tmp/chv-qual-fw.XXXXXXXX)"' "$preflight" \
     && grep -qF 'trap '\''rm -f -- "${FW_TMP:-}"'\'' EXIT' "$preflight" \
     && pass "env-preflight stages firmware in a root-only temp removed on exit" \
     || fail "env-preflight has no root-only firmware source temp"
-if grep -qE '\$\(mktemp\)' "$preflight"; then
-    fail "env-preflight uses a bare mktemp that trusts TMPDIR"
+if grep -oE '\$\(mktemp[^)]*\)' "$preflight" | grep -vE '\$\(mktemp .*/tmp/' | grep -q .; then
+    fail "env-preflight uses a TMPDIR-dependent mktemp without an explicit /tmp template"
 else
-    pass "env-preflight uses explicit /tmp mktemp templates"
+    pass "env-preflight uses explicit /tmp mktemp templates only"
 fi
-grep -qF 'exec {fd}<"$src"' "$preflight" \
-    && grep -qF 'cat -- "/proc/self/fd/$fd" > "$dest"' "$preflight" \
-    && pass "env-preflight copies a verified cache through its held descriptor" \
-    || fail "env-preflight may reopen the chv-writable cache after verification"
-grep -qF 'stat -Lc '\''%F'\'' "$src"' "$preflight" \
-    && pass "env-preflight checks the cache type before opening it" \
-    || fail "env-preflight opens the cache before its regular-file check"
+grep -qF 'timeout "${QUAL_FW_OPEN_TIMEOUT:-10}" bash -c' "$preflight" \
+    && grep -qF 'head -c "$2" "/proc/self/fd/$fd"' "$preflight" \
+    && pass "env-preflight opens and reads the cache in a timeout-bounded child" \
+    || fail "env-preflight can block root on a racing FIFO cache"
 if grep -qF 'cat -- "$FW_PATH" > "$FW_TMP"' "$preflight" \
     || grep -qF 'sha256_of "$FW_PATH"' "$preflight"; then
     fail "env-preflight reopens the chv-writable cache pathname after the check"
@@ -1323,6 +1320,34 @@ else
         && [ -z "$cache_fifo_out" ] \
         && pass "qual_stage_cached_firmware rejects a FIFO without blocking" \
         || fail "qual_stage_cached_firmware blocked on or accepted a FIFO (rc=${cache_fifo_rc}): ${cache_fifo_out}"
+
+    # Racing symlink-to-FIFO: a pathname stat can see a regular file and the
+    # open can still hit a FIFO swapped in after it. Simulate a lying stat so
+    # the child definitely reaches the blocking open; the timeout-bounded child
+    # must return 2 and the outer timeout must never fire.
+    real_stat="$(command -v stat)"
+    mkdir -p "${cache_case}/bin"
+    cat > "${cache_case}/bin/stat" <<EOF
+#!/usr/bin/env bash
+if [ "\$1" = "-Lc" ] && [ "\$2" = "%F" ]; then printf 'regular file\\n'; exit 0; fi
+exec "${real_stat}" "\$@"
+EOF
+    chmod 0755 "${cache_case}/bin/stat"
+    mkfifo "${cache_case}/race-fifo"
+    set +e
+    cache_race_out="$(PATH="${cache_case}/bin:${PATH}" QUAL_FW_OPEN_TIMEOUT=2 timeout 15 bash -c '
+        set -euo pipefail
+        eval "$1"
+        FW_SIZE="$4"
+        FW_SHA256="$5"
+        qual_stage_cached_firmware "$2" "$3"
+    ' _ "$cache_fn" "${cache_case}/race-fifo" "${cache_case}/race-dest" "$cache_size" "$cache_sha" 2>&1)"
+    cache_race_rc=$?
+    set -e
+    [ "$cache_race_rc" -eq 2 ] && [ "$cache_race_rc" -ne 124 ] \
+        && [ ! -e "${cache_case}/race-dest" ] && [ -z "$cache_race_out" ] \
+        && pass "qual_stage_cached_firmware bounds a racing symlink-to-FIFO open" \
+        || fail "qual_stage_cached_firmware did not bound a racing FIFO open (rc=${cache_race_rc}): ${cache_race_out}"
     rm -rf -- "$cache_case"
 fi
 
@@ -1397,6 +1422,15 @@ fi
 grep -qF 'rm -rf -- "$QUAL_FIRMWARE_STAGE_DIR"' "$deploy" \
     && pass "deploy.sh removes the firmware stage dir on cleanup" \
     || fail "deploy.sh leaks the firmware stage dir"
+deploy_cleanup_fn="$(sed -n '/^cleanup()/,/^}/p' "$deploy")"
+cleanup_skip_line="$(grep -n 'SKIP_CLEANUP" = true' <<< "$deploy_cleanup_fn" | head -1 | cut -d: -f1)"
+cleanup_rm_line="$(grep -n 'rm -rf -- "$QUAL_FIRMWARE_STAGE_DIR"' <<< "$deploy_cleanup_fn" | head -1 | cut -d: -f1)"
+if [ -n "$cleanup_skip_line" ] && [ -n "$cleanup_rm_line" ] \
+    && [ "$cleanup_skip_line" -lt "$cleanup_rm_line" ]; then
+    pass "deploy.sh preserves the firmware stage dir on --skip-cleanup"
+else
+    fail "deploy.sh removes the firmware stage dir out from under a --skip-cleanup stack"
+fi
 grep -qF 'firmware_path = "${QUAL_FIRMWARE_STAGED_PATH}"' "$deploy" \
     && pass "deploy.sh points the VMM config at the staged firmware" \
     || fail "deploy.sh does not configure the staged firmware path"
@@ -1406,17 +1440,19 @@ else
     pass "deploy.sh never configures the chv-writable cache as the VMM firmware path"
 fi
 grep -q '^qual_stage_deploy_firmware()' "$deploy" \
-    && grep -qF 'exec {src_fd}<"$src"' "$deploy" \
-    && grep -qF '/proc/self/fd/$src_fd' "$deploy" \
-    && pass "deploy.sh opens the firmware cache once and verifies it through the held descriptor" \
-    || fail "deploy.sh can reopen the chv-writable firmware cache after verification"
-grep -qF 'stat -Lc '\''%F'\'' "$src"' "$deploy" \
-    && pass "deploy.sh checks the cache type before opening it" \
-    || fail "deploy.sh opens the cache before its regular-file check"
-grep -qF 'cat -- "/proc/self/fd/$src_fd" >&"$dest_fd"' "$deploy" \
+    && grep -qF 'timeout "${QUAL_FW_OPEN_TIMEOUT:-10}" bash -c' "$deploy" \
+    && grep -qF 'head -c "$2" "/proc/self/fd/$fd"' "$deploy" \
+    && pass "deploy.sh opens and reads the cache in a timeout-bounded child" \
+    || fail "deploy.sh can block root on a racing FIFO cache"
+if grep -qF 'exec {src_fd}<"$src"' "$deploy"; then
+    fail "deploy.sh has an unbounded pathname open of the chv-writable cache"
+else
+    pass "deploy.sh has no unbounded pathname open of the chv-writable cache"
+fi
+grep -qF '>&"$dest_fd"' "$deploy" \
     && grep -qF 'chown root:root "/proc/self/fd/$dest_fd"' "$deploy" \
     && grep -qF 'chmod 0644 "/proc/self/fd/$dest_fd"' "$deploy" \
-    && pass "deploy.sh copies and normalises the staged firmware through its held descriptors" \
+    && pass "deploy.sh streams into the exclusive descriptor and normalises the staged file through it" \
     || fail "deploy.sh stages firmware through a swappable pathname"
 if grep -qF 'sha256_of "$QUAL_FIRMWARE_PATH"' "$deploy" \
     || grep -qF 'stat -c%s "$QUAL_FIRMWARE_PATH"' "$deploy"; then
@@ -1485,13 +1521,11 @@ else
     deploy_swap_out="$(DEST="${deploy_case}/firmware/hypervisor-fw" VICTIM="${deploy_case}/victim" bash -c '
         set -euo pipefail
         qual_die() { printf "%s\n" "$*" >&2; exit 1; }
-        chown() { :; }
-        eval "$1"
-        cat() {
-            command cat "$@"
+        chown() {
             rm -f -- "$DEST"
             ln -s "$VICTIM" "$DEST"
         }
+        eval "$1"
         qual_stage_deploy_firmware "$2" "$3" "$4" "$5"
     ' _ "$deploy_stage_fn" "${deploy_case}/src" "${deploy_case}/firmware/hypervisor-fw" "$deploy_size" "$deploy_sha" 2>&1)"
     deploy_swap_rc=$?
@@ -1526,6 +1560,35 @@ else
     [ ! -e "${deploy_case}/firmware/fifo-fw" ] \
         && pass "qual_stage_deploy_firmware writes nothing for a FIFO cache" \
         || fail "qual_stage_deploy_firmware staged a FIFO cache"
+
+    # Racing symlink-to-FIFO: the pathname stat can see a regular file while
+    # the open hits a FIFO swapped in after it. Simulate a lying stat so the
+    # child reaches the blocking open; the timeout-bounded child must fail
+    # closed and the outer timeout must never fire.
+    real_stat="$(command -v stat)"
+    mkdir -p "${deploy_case}/race-bin"
+    cat > "${deploy_case}/race-bin/stat" <<EOF
+#!/usr/bin/env bash
+if [ "\$1" = "-Lc" ] && [ "\$2" = "%F" ]; then printf 'regular file\\n'; exit 0; fi
+exec "${real_stat}" "\$@"
+EOF
+    chmod 0755 "${deploy_case}/race-bin/stat"
+    mkfifo "${deploy_case}/race-fifo"
+    set +e
+    deploy_race_out="$(PATH="${deploy_case}/race-bin:${PATH}" QUAL_FW_OPEN_TIMEOUT=2 timeout 15 bash -c '
+        set -euo pipefail
+        qual_die() { printf "%s\n" "$*" >&2; exit 1; }
+        chown() { :; }
+        eval "$1"
+        qual_stage_deploy_firmware "$2" "$3" "$4" "$5"
+    ' _ "$deploy_stage_fn" "${deploy_case}/race-fifo" "${deploy_case}/firmware/race-fw" "$deploy_size" "$deploy_sha" 2>&1)"
+    deploy_race_rc=$?
+    set -e
+    [ "$deploy_race_rc" -ne 0 ] && [ "$deploy_race_rc" -ne 124 ] \
+        && [ ! -e "${deploy_case}/firmware/race-fw" ] \
+        && grep -qF "failed to copy the firmware cache" <<< "$deploy_race_out" \
+        && pass "qual_stage_deploy_firmware bounds a racing symlink-to-FIFO open" \
+        || fail "qual_stage_deploy_firmware did not bound a racing FIFO open (rc=${deploy_race_rc}): ${deploy_race_out}"
     rm -rf -- "$deploy_case"
 fi
 

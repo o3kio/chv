@@ -471,10 +471,10 @@ prepare_root() {
     # that as the unchecked winning override, so the fresh-host lane would
     # never exercise the installer's pinned download/size/digest path (#1002).
     # The container has network; install.sh fetches and verifies the pin.
-    # deploy.sh uses ${CHV_QUAL_ROOT}/hypervisor-fw only as an input: it opens
-    # the cache once, verifies it through that descriptor, and stages a
-    # root-owned copy in a dedicated /tmp/chv-qual-fw.* dir for the VMM; the
-    # pre-existing qual-tree staging exposure is deferred to #1033.
+    # deploy.sh uses ${CHV_QUAL_ROOT}/hypervisor-fw only as an input: it reads
+    # it in a timeout-bounded child, verifies the copy, and stages a root-owned
+    # copy in a dedicated /tmp/chv-qual-fw.* dir for the VMM; the pre-existing
+    # qual-tree staging exposure is deferred to #1033.
     # The uninstall/purge leg uses the candidate's own quick-install.sh; the
     # #556 leg uses the separately pinned published copy.
     cp "${REPO_ROOT}/scripts/quick-install.sh" "${CURRENT_ROOT}/root/fresh-host/quick-install-local.sh"

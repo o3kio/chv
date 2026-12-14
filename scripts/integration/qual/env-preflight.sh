@@ -176,50 +176,51 @@ qual_info "cloud-hypervisor sha256: $(sha256_of /usr/bin/cloud-hypervisor)"
 # ---------------------------------------------------------------------------
 # An upgraded runner may still carry the legacy rust-hypervisor-firmware
 # 0.5.0 artifact (134536 bytes), which reports Running but does not boot the
-# stock cloud image (#1002). The cache path is chv-writable, so open it once,
-# verify size/digest through that descriptor, and copy from the same descriptor
-# into the root-only temp. Reopening the pathname after the check could copy a
-# root-only victim, and mismatch messages must print only expected values.
+# stock cloud image (#1002). The cache path is chv-writable, so the open and
+# read happen in a timeout-bounded child: a pathname stat followed by an open
+# is racy, and a racing symlink-to-FIFO with no writer would otherwise block
+# root indefinitely. The child checks the opened descriptor type and writes at
+# most FW_SIZE+1 bytes to the root-only temp. The parent verifies exact
+# size/digest on that temp and removes it on mismatch. Reopening the chv-writable
+# pathname after the check would copy a root-only victim, and mismatch messages
+# print only expected values.
 # Returns 0 when staged, 1 when the cache is absent, 2 when it is unusable.
 qual_stage_cached_firmware() {
-    local src="$1" dest="$2" fd actual_size actual_sha
+    local src="$1" dest="$2" actual_size actual_sha
     if [ ! -e "$src" ] && [ ! -L "$src" ]; then
         return 1
     fi
-    # Check type before the open: opening a chv-owned FIFO with no writer would
-    # block root indefinitely. The /proc/self/fd type check below remains the
-    # race backstop for a pathname swapped between stat and open.
+    # Fast-path reject for the common non-regular case; the child below is the
+    # race-safe part.
     if [ "$(stat -Lc '%F' "$src" 2>/dev/null)" != "regular file" ]; then
+        rm -f -- "$dest"
         return 2
     fi
-    if ! exec {fd}<"$src"; then
+    if ! timeout "${QUAL_FW_OPEN_TIMEOUT:-10}" bash -c '
+        set -eu
+        exec {fd}<"$1" || exit 3
+        [ "$(stat -Lc "%F" "/proc/self/fd/$fd" 2>/dev/null)" = "regular file" ] || exit 3
+        exec head -c "$2" "/proc/self/fd/$fd"
+    ' _ "$src" "$((FW_SIZE + 1))" > "$dest" 2>/dev/null; then
+        rm -f -- "$dest"
         return 2
     fi
-    if [ "$(stat -Lc '%F' "/proc/self/fd/$fd" 2>/dev/null)" != "regular file" ]; then
-        exec {fd}<&-
-        return 2
-    fi
-    if ! actual_size=$(stat -Lc '%s' "/proc/self/fd/$fd" 2>/dev/null); then
-        exec {fd}<&-
+    if ! actual_size=$(stat -c%s "$dest" 2>/dev/null); then
+        rm -f -- "$dest"
         return 2
     fi
     if [ "$actual_size" -ne "$FW_SIZE" ]; then
-        exec {fd}<&-
+        rm -f -- "$dest"
         return 2
     fi
-    if ! actual_sha=$(sha256sum "/proc/self/fd/$fd" 2>/dev/null | awk '{print $1}'); then
-        exec {fd}<&-
+    if ! actual_sha=$(sha256sum "$dest" 2>/dev/null | awk '{print $1}'); then
+        rm -f -- "$dest"
         return 2
     fi
     if [ "$actual_sha" != "$FW_SHA256" ]; then
-        exec {fd}<&-
+        rm -f -- "$dest"
         return 2
     fi
-    if ! cat -- "/proc/self/fd/$fd" > "$dest"; then
-        exec {fd}<&-
-        return 2
-    fi
-    exec {fd}<&-
     return 0
 }
 
