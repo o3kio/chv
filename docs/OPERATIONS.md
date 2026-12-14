@@ -574,23 +574,31 @@ change.
 ## Volume Snapshot, Restore, and Delete on Detached Volumes (#1003)
 
 A standalone volume that was never attached has no stord session. The
-snapshot family (`volume snapshot`/`clone`, and `restore-snapshot`/
-`delete-snapshot`) resolves such a volume through its canonical local
-carrier — `{volume_id}.img` under the stord runtime dir — after the same
-path-allowlist, regular-file, and symlink gates as `open`. Nothing outside
-that allowlist is touched: `delete-snapshot` removes only the snapshot
+snapshot family (the BFF routes `POST /v1/volumes/snapshot`,
+`/v1/volumes/restore-snapshot`, and `/v1/volumes/delete-snapshot`; the clone
+verb rides the volume-mutation path) resolves such a volume through its
+canonical local carrier — `{volume_id}.img` under the stord runtime dir — after
+the same path-allowlist, regular-file, and symlink gates as `open`. Nothing
+outside that allowlist is touched: `delete-snapshot` removes only the snapshot
 artifact (`{volume_id}-{snapshot_name}.img`), never the live carrier.
 
-- **`local`**: create, restore, and delete all work detached. The artifact is
+- **`local`**: snapshot, restore, and delete all work detached. The artifact is
   a sibling of the carrier in the stord runtime dir.
-- **Any non-`local` class (including `nfs`)**: a detached snapshot-family
-  request is refused with `SNAPSHOT_UNSUPPORTED_BACKEND` naming the backend
-  that declined. That is a capability answer, not a missing session: attach
-  the volume to a stopped VM if the class needs a session (the Core path then
-  refuses with the same typed code, per #981).
+- **A non-`local` class the backend knows (for example `nfs` on the local file
+  backend, whose class registry still holds the value recorded when it was
+  last served on this node)**: a detached snapshot-family request is refused
+  with `SNAPSHOT_UNSUPPORTED_BACKEND` naming the class. That is a capability
+  answer, not a missing session: attach the volume to a stopped VM if the
+  class needs a session (the Core path then refuses with the same typed code,
+  per #981). A same-id file in the runtime dir is never used for such a class.
+- **A backend that cannot serve a detached carrier at all** (`lvm`, `ceph`,
+  `iscsi`): the same typed refusal, naming the backend that declined.
 - **A genuinely absent artifact/carrier**: a `local` carrier that is missing
   (or is a directory/symlink) is a real `NOT_FOUND`, and the message names
-  the volume artifact rather than an internal session.
+  the volume artifact rather than an internal session. After a stord restart
+  the in-memory class registry is empty, so a detached volume that has not
+  been served since start takes this carrier-miss path even if its class is
+  not `local`.
 
 Operators no longer need to attach a local volume to a stopped VM just to
 restore or delete a snapshot. Re-verify the end-to-end lifecycle after the

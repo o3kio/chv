@@ -777,15 +777,20 @@ fall back to stord for Volvisor-owned volumes.
    guessed and no new path traversal is introduced. `delete-snapshot` removes
    only the snapshot artifact — never the carrier. An attached or stopped-VM
    volume keeps using its recorded session handle.
-   - A class whose backend does not serve a detached local carrier (every
-     non-`local` class, including `nfs`) is refused with
-     `SNAPSHOT_UNSUPPORTED_BACKEND` naming the backend that declined — never
-     `NOT_FOUND` for an internal session that can never exist on a standalone
-     volume. Attach the volume to a (stopped) VM when the class needs a
-     session.
-   - When the backend does serve the carrier but the carrier is absent (or is
-     not a regular allowlisted file), the miss stays `NOT_FOUND` and names the
-     volume's artifact, not the session.
+   - A class whose backend does not serve a detached local carrier is refused
+     with `SNAPSHOT_UNSUPPORTED_BACKEND` naming the backend that declined —
+     never `NOT_FOUND` for an internal session that can never exist on a
+     standalone volume.
+   - A carrier-serving backend can cover several classes (the local file
+     backend serves `local` and `nfs`). When its in-memory class registry
+     still holds a non-`local` class for the volume, the verb is refused with
+     the same typed code naming that class, and no runtime-dir file is used;
+     one class's volume is never treated as another's carrier.
+   - When the backend serves the carrier and the class is `local` or unknown
+     (for example the registry is empty after a stord restart), an absent or
+     non-regular carrier is a real `NOT_FOUND` naming the volume's artifact,
+     not the session. Attach the volume to a (stopped) VM when the class needs
+     a session.
 
 ## 13. Conformance
 

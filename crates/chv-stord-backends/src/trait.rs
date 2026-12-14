@@ -197,6 +197,20 @@ pub trait StorageBackend: Send + Sync + 'static {
     /// no-op: only file-backed classes keep a class registry.
     async fn note_volume_class(&self, _volume_id: &str, _class: &str) {}
 
+    /// #1003: the storage class the backend last served a volume under, when
+    /// it still knows one.
+    ///
+    /// A sessionless snapshot-family verb carries only a volume id. One
+    /// backend can serve several classes — the local file backend serves both
+    /// `local` and `nfs` — so the handler asks for the recorded class to
+    /// answer honestly: a known non-`local` class is a capability refusal
+    /// naming that class, while `local` or an unknown class keeps the
+    /// carrier-miss `NotFound`. The default is `None`: backends without a
+    /// class registry keep their selected-backend label.
+    async fn volume_class_hint(&self, _volume_id: &str) -> Option<String> {
+        None
+    }
+
     async fn prepare_clone(
         &self,
         volume_id: &str,
@@ -565,6 +579,13 @@ impl StorageBackend for Box<dyn StorageBackend> {
         // #946: same forwarding rule as above — the boxed production shape
         // must repopulate the class registry on startup hydration.
         (**self).note_volume_class(volume_id, class).await
+    }
+
+    async fn volume_class_hint(&self, volume_id: &str) -> Option<String> {
+        // #1003: same forwarding rule — a default `None` here would hide the
+        // recorded class in production and turn a typed class refusal back
+        // into a carrier-miss `NotFound`.
+        (**self).volume_class_hint(volume_id).await
     }
 }
 

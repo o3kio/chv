@@ -401,6 +401,19 @@ impl<B: StorageBackend> StorageServiceImpl<B> {
         if !self.backend.serves_detached_local_carrier() {
             return None;
         }
+        // #1003: one carrier-serving backend can cover several classes (the
+        // local file backend serves `local` and `nfs`). A recorded non-`local`
+        // class must never resolve to the runtime-dir carrier — an `nfs`
+        // volume's artifact lives on its export, and guessing a local file
+        // with the same id would act on the wrong object.
+        if self
+            .backend
+            .volume_class_hint(volume_id)
+            .await
+            .is_some_and(|class| class != "local")
+        {
+            return None;
+        }
         Self::validate_snapshot_or_clone_name(volume_id, "volume_id").ok()?;
         let locator = format!("{volume_id}.img");
         let candidate = self.runtime_dir.join(&locator);
@@ -424,27 +437,47 @@ impl<B: StorageBackend> StorageServiceImpl<B> {
     ///   attachment, so the refusal is the typed capability code naming the
     ///   backend — never `NotFound` for an internal session that will never
     ///   exist;
-    /// - the backend does serve one, but the canonical carrier is absent (or
-    ///   is not a regular allowlisted file): that is a real miss, so
-    ///   `NotFound` stays and names the volume's artifact instead of the
-    ///   session. The `detached_local_volume_handle` gates have already run,
-    ///   so this branch cannot leak a path outside the allowlist.
-    fn sessionless_snapshot_refusal(&self, volume_id: &str, verb: &str) -> ChvError {
-        if self.backend.serves_detached_local_carrier() {
-            ChvError::NotFound {
-                resource: "volume".to_string(),
-                id: format!("{volume_id}.img"),
-            }
-        } else {
+    /// - the backend does serve one, but the recorded class is not `local`
+    ///   (the local file backend also serves `nfs`): the same typed refusal,
+    ///   naming the class, because the runtime-dir carrier cannot represent
+    ///   that volume;
+    /// - the backend does serve one and the class is `local` or unknown, but
+    ///   the canonical carrier is absent (or is not a regular allowlisted
+    ///   file): that is a real miss, so `NotFound` stays and names the
+    ///   volume's artifact instead of the session. The
+    ///   `detached_local_volume_handle` gates have already run, so this branch
+    ///   cannot leak a path outside the allowlist.
+    async fn sessionless_snapshot_refusal(&self, volume_id: &str, verb: &str) -> ChvError {
+        if !self.backend.serves_detached_local_carrier() {
             let backend = self.backend.backend_id();
-            ChvError::SnapshotUnsupportedBackend {
+            return ChvError::SnapshotUnsupportedBackend {
                 volume_id: volume_id.to_string(),
                 backend: backend.to_string(),
                 reason: format!(
                     "{verb} requires a live stord session and the {backend} backend does not \
                      serve a detached local carrier; attach the volume to a VM first"
                 ),
-            }
+            };
+        }
+        if let Some(class) = self
+            .backend
+            .volume_class_hint(volume_id)
+            .await
+            .filter(|class| !class.is_empty() && class != "local")
+        {
+            return ChvError::SnapshotUnsupportedBackend {
+                volume_id: volume_id.to_string(),
+                backend: class.clone(),
+                reason: format!(
+                    "{verb} requires a live stord session for the {class} class; this backend \
+                     cannot serve a detached {class} carrier under the stord runtime dir; \
+                     attach the volume to a VM first"
+                ),
+            };
+        }
+        ChvError::NotFound {
+            resource: "volume".to_string(),
+            id: format!("{volume_id}.img"),
         }
     }
 }
@@ -1168,7 +1201,9 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             None => match self.detached_local_volume_handle(&req.volume_id).await {
                 Some(handle) => (req.volume_id.clone(), handle, String::new()),
                 None => {
-                    let e = self.sessionless_snapshot_refusal(&req.volume_id, "snapshot");
+                    let e = self
+                        .sessionless_snapshot_refusal(&req.volume_id, "snapshot")
+                        .await;
                     return Ok(Response::new(e.to_proto_result()));
                 }
             },
@@ -1221,7 +1256,9 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             None => match self.detached_local_volume_handle(&req.volume_id).await {
                 Some(handle) => (req.volume_id.clone(), handle, String::new()),
                 None => {
-                    let e = self.sessionless_snapshot_refusal(&req.volume_id, "clone");
+                    let e = self
+                        .sessionless_snapshot_refusal(&req.volume_id, "clone")
+                        .await;
                     return Ok(Response::new(e.to_proto_result()));
                 }
             },
@@ -1272,7 +1309,9 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             None => match self.detached_local_volume_handle(&req.volume_id).await {
                 Some(handle) => (req.volume_id.clone(), handle),
                 None => {
-                    let e = self.sessionless_snapshot_refusal(&req.volume_id, "restore_snapshot");
+                    let e = self
+                        .sessionless_snapshot_refusal(&req.volume_id, "restore_snapshot")
+                        .await;
                     return Ok(Response::new(e.to_proto_result()));
                 }
             },
@@ -1314,7 +1353,9 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             None => match self.detached_local_volume_handle(&req.volume_id).await {
                 Some(handle) => (req.volume_id.clone(), handle),
                 None => {
-                    let e = self.sessionless_snapshot_refusal(&req.volume_id, "delete_snapshot");
+                    let e = self
+                        .sessionless_snapshot_refusal(&req.volume_id, "delete_snapshot")
+                        .await;
                     return Ok(Response::new(e.to_proto_result()));
                 }
             },
@@ -2631,6 +2672,78 @@ mod tests {
         assert!(
             summary.contains("ceph"),
             "the refusal must name the backend that declined: {summary}"
+        );
+    }
+
+    /// #1003: `prepare_snapshot` on a detached non-local class was the
+    /// reported symptom (`NOT_FOUND` with `resource = "session"` for `nfs`);
+    /// it now returns the same typed refusal as restore/delete.
+    #[tokio::test]
+    async fn detached_nfs_class_refuses_all_snapshot_verbs_typed() {
+        let dir = tempfile::tempdir().unwrap();
+        // Production erases the backend to `Box<dyn StorageBackend>`, so this
+        // also pins the new class-hint forwarding.
+        let backend: Arc<Box<dyn StorageBackend>> =
+            Arc::new(Box::new(LocalFileBackend::new(dir.path().to_path_buf())));
+        backend.note_volume_class("vol-nfs", "nfs").await;
+        // A stray same-id local file must not be mistaken for the nfs volume's
+        // carrier once its class is known.
+        std::fs::write(dir.path().join("vol-nfs.img"), b"wrong object").unwrap();
+        let svc = StorageServiceImpl::new(
+            backend,
+            Arc::new(SessionTable::new()),
+            Arc::new(Metrics::new()),
+            dir.path().to_path_buf(),
+            vec!["local".to_string(), "nfs".to_string()],
+            vec![dir.path().to_path_buf()],
+            vec![],
+            vec![],
+            None,
+        );
+
+        let snapshot = proto::storage_service_server::StorageService::prepare_snapshot(
+            &svc,
+            Request::new(prepare_snapshot_request("vol-nfs", "snap1")),
+        )
+        .await
+        .unwrap();
+        let (status, code, summary) = result_fields(&snapshot.into_inner());
+        assert!(!status.eq_ignore_ascii_case("ok"), "{summary}");
+        assert_eq!(code, "SNAPSHOT_UNSUPPORTED_BACKEND", "{summary}");
+        assert!(
+            summary.contains("nfs"),
+            "the refusal must name the recorded class: {summary}"
+        );
+        assert!(
+            !dir.path().join("vol-nfs-snap1.img").exists(),
+            "a known nfs class must never snapshot a same-id runtime-dir file"
+        );
+
+        let restore = proto::storage_service_server::StorageService::restore_snapshot(
+            &svc,
+            Request::new(restore_snapshot_request("vol-nfs", "snap1")),
+        )
+        .await
+        .unwrap();
+        let (status, code, summary) = result_fields(&restore.into_inner());
+        assert!(!status.eq_ignore_ascii_case("ok"), "{summary}");
+        assert_eq!(code, "SNAPSHOT_UNSUPPORTED_BACKEND", "{summary}");
+        assert!(summary.contains("nfs"), "{summary}");
+
+        let delete = proto::storage_service_server::StorageService::delete_snapshot(
+            &svc,
+            Request::new(delete_snapshot_request("vol-nfs", "snap1")),
+        )
+        .await
+        .unwrap();
+        let (status, code, summary) = result_fields(&delete.into_inner());
+        assert!(!status.eq_ignore_ascii_case("ok"), "{summary}");
+        assert_eq!(code, "SNAPSHOT_UNSUPPORTED_BACKEND", "{summary}");
+        assert!(summary.contains("nfs"), "{summary}");
+        assert_eq!(
+            std::fs::read(dir.path().join("vol-nfs.img")).unwrap(),
+            b"wrong object",
+            "a refused nfs verb must not touch the same-id local file"
         );
     }
 

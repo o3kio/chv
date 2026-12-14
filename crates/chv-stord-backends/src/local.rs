@@ -1927,6 +1927,19 @@ impl StorageBackend for LocalFileBackend {
         self.record_volume_class(volume_id, class).await;
     }
 
+    async fn volume_class_hint(&self, volume_id: &str) -> Option<String> {
+        // #1003: report only a class this backend actually served. Unlike
+        // `volume_class`, this does not default to `local`, so an unknown
+        // volume keeps the carrier-miss `NotFound` instead of being
+        // mislabelled as a local-class capability answer.
+        self.volume_classes
+            .read()
+            .await
+            .get(volume_id)
+            .filter(|class| !class.is_empty())
+            .cloned()
+    }
+
     async fn prepare_snapshot(
         &self,
         volume_id: &str,
