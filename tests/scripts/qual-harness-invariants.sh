@@ -1044,13 +1044,26 @@ grep -q 'firmware size mismatch' "$preflight" \
 grep -q '^qual_atomic_install()' "$preflight" \
     && pass "env-preflight defines an exclusive-descriptor firmware writer" \
     || fail "env-preflight lacks the safe exclusive firmware writer"
-grep -qF 'qual_atomic_install "$FW_TMP" "$FW_PATH" 1' "$preflight" \
-    && grep -qF 'qual_atomic_install "$FW_PATH" /var/lib/chv/hypervisor-fw' "$preflight" \
-    && pass "env-preflight installs both the cache and /var/lib/chv/hypervisor-fw through the safe writer" \
-    || fail "env-preflight can write the qualification firmware through a swappable path"
+grep -qF 'FW_TMP="$(mktemp)"' "$preflight" \
+    && grep -qF 'trap '\''rm -f -- "${FW_TMP:-}"'\'' EXIT' "$preflight" \
+    && pass "env-preflight stages firmware in a root-only temp removed on exit" \
+    || fail "env-preflight has no root-only firmware source temp"
+grep -qF 'cat -- "$FW_PATH" > "$FW_TMP"' "$preflight" \
+    && pass "env-preflight copies a matching cache into the root-only temp before installing" \
+    || fail "env-preflight may use the chv-writable cache as the root install source"
+grep -qF 'qual_atomic_install "$FW_TMP" "$FW_PATH"' "$preflight" \
+    && grep -qF 'qual_atomic_install "$FW_TMP" /var/lib/chv/hypervisor-fw 1' "$preflight" \
+    && pass "env-preflight installs both the cache and /var/lib/chv/hypervisor-fw from the root-only temp" \
+    || fail "env-preflight firmware installs do not both use the root-only temp"
+if grep -qF 'qual_atomic_install "$FW_PATH" /var/lib/chv/hypervisor-fw' "$preflight"; then
+    fail "env-preflight copies the chv-writable cache into /var/lib/chv/hypervisor-fw"
+else
+    pass "env-preflight never copies the chv-writable cache into the system firmware path"
+fi
 grep -qF 'INSTALLED_FW_SHA' "$preflight" \
-    && pass "env-preflight re-verifies the installed /var/lib/chv/hypervisor-fw" \
-    || fail "env-preflight no longer verifies the installed /var/lib/chv/hypervisor-fw"
+    && grep -qF 'rm -f -- /var/lib/chv/hypervisor-fw' "$preflight" \
+    && pass "env-preflight re-verifies and removes a bad installed /var/lib/chv/hypervisor-fw" \
+    || fail "env-preflight no longer verifies/removes the installed /var/lib/chv/hypervisor-fw"
 if grep -qF 'FW_PATH}.part' "$preflight"; then
     fail "env-preflight still uses the predictable chv-writable .part temp"
 else
@@ -1065,6 +1078,46 @@ grep -qF 'exec {fd}>"$dest"' "$preflight" \
     && grep -qF '/proc/self/fd/$fd' "$preflight" \
     && pass "env-preflight writes/chmods the open inode, not a swappable path" \
     || fail "env-preflight firmware write is path-based"
+
+# Behavioural check: qual_atomic_install() must remove the caller-owned root
+# temp even when the destination is rejected (directory or symlink to a
+# directory) before any write, so a failed preflight leaks no verified copy.
+atomic_fn="$(sed -n '/^qual_atomic_install()/,/^}/p' "$preflight")"
+if [ -z "$atomic_fn" ]; then
+    fail "could not extract qual_atomic_install() for the cleanup check"
+else
+    for kind in dir link; do
+        case_dir="$(mktemp -d)"
+        printf 'caller temp\n' > "${case_dir}/src"
+        if [ "$kind" = "dir" ]; then
+            mkdir "${case_dir}/dest"
+        else
+            mkdir "${case_dir}/real"
+            ln -s real "${case_dir}/dest"
+        fi
+        set +e
+        atomic_out="$(bash -c '
+            set -euo pipefail
+            qual_die() { printf "%s\n" "$*" >&2; exit 1; }
+            eval "$1"
+            qual_atomic_install "$2" "$3" 1
+        ' _ "$atomic_fn" "${case_dir}/src" "${case_dir}/dest" 2>&1)"
+        atomic_rc=$?
+        set -e
+        [ "$atomic_rc" -ne 0 ] \
+            || fail "qual_atomic_install accepted a ${kind} destination"
+        case "$atomic_out" in
+            *"not a regular file"*) ;;
+            *) fail "qual_atomic_install ${kind} rejection did not explain itself: ${atomic_out}" ;;
+        esac
+        if [ -e "${case_dir}/src" ]; then
+            fail "qual_atomic_install left the root source temp behind after a ${kind} rejection"
+        else
+            pass "qual_atomic_install removes the root source temp after a ${kind} rejection"
+        fi
+        rm -rf -- "$case_dir"
+    done
+fi
 
 # The fresh-host lane must exercise the installer's pinned download, not the
 # unchecked /root/CLOUDHV.fd override. A staged override silently bypasses the

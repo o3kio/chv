@@ -40,7 +40,7 @@ source "${QUICK}" >/dev/null 2>&1
     || FAIL "FIRMWARE_URL is '${FIRMWARE_URL}'"
 [ "${FIRMWARE_PATH}" = "/var/lib/chv/hypervisor-fw" ] || FAIL "FIRMWARE_PATH is '${FIRMWARE_PATH}'"
 declare -F install_firmware >/dev/null || FAIL "quick-install.sh has no install_firmware()"
-declare -F firmware_matches_pin >/dev/null || FAIL "quick-install.sh has no firmware_matches_pin()"
+declare -F firmware_keep_if_matching >/dev/null || FAIL "quick-install.sh has no descriptor-based keep path"
 
 WORK="$(mktemp -d)"
 cleanup() { rm -rf "${WORK}"; }
@@ -73,6 +73,10 @@ run_install() {
         chown() { printf '%s\n' "$*" >> "${WORK}/${name}.chown"; }
         # shellcheck disable=SC2317  # invoked indirectly by install_firmware.
         chmod() { printf '%s\n' "$*" >> "${WORK}/${name}.chmod"; }
+        # The download temp is caller-owned (root-only). Name it under WORK so
+        # the test can assert it is removed on every failure path.
+        # shellcheck disable=SC2317  # invoked indirectly by install_firmware.
+        mktemp() { printf '%s\n' "${WORK}/${name}.src"; }
         # shellcheck disable=SC2317  # invoked indirectly by install_firmware.
         curl() {
             local out=""
@@ -167,10 +171,80 @@ if run_install keep amd64 fail; then
 else
     FAIL "matching firmware was not kept: ${out}"
 fi
-grep -q -- "chv:chv ${WORK}/keep/hypervisor-fw" "${WORK}/keep.chown" 2>/dev/null \
-    || FAIL "kept firmware was not chowned to chv:chv"
-grep -q -- "0644 ${WORK}/keep/hypervisor-fw" "${WORK}/keep.chmod" 2>/dev/null \
-    || FAIL "kept firmware was not chmod 0644"
+grep -qE '^chv:chv /proc/self/fd/[0-9]+$' "${WORK}/keep.chown" 2>/dev/null \
+    || FAIL "kept firmware was not chowned through the held descriptor"
+grep -qE '^0644 /proc/self/fd/[0-9]+$' "${WORK}/keep.chmod" 2>/dev/null \
+    || FAIL "kept firmware was not chmod 0644 through the held descriptor"
+if grep -qF "${WORK}/keep/hypervisor-fw" "${WORK}/keep.chown" 2>/dev/null \
+    || grep -qF "${WORK}/keep/hypervisor-fw" "${WORK}/keep.chmod" 2>/dev/null; then
+    FAIL "kept firmware was chowned/chmodded by path instead of the held descriptor"
+fi
+
+# Review regression: swap the verified file for a symlink to a root-only victim
+# between the pin check and the privileged normalisation. The fd-based keep
+# path must not chown/chmod the victim; it must notice the swap, fall through
+# to the exclusive install, and still land the pinned firmware.
+mkdir -p "${WORK}/keep-race"
+head -c "${FIRMWARE_SIZE}" /dev/zero > "${WORK}/keep-race/hypervisor-fw"
+printf 'victim untouched\n' > "${WORK}/keep-race.victim"
+chmod 0600 "${WORK}/keep-race.victim"
+victim_before="$(stat -c '%U:%G:%a:%s' "${WORK}/keep-race.victim")"
+set +e
+(
+    # shellcheck disable=SC2034  # consumed by the sourced installer.
+    CHV_ARCH="amd64"
+    # shellcheck disable=SC2034  # consumed by the sourced installer.
+    CHV_DATA_DIR="${WORK}/keep-race"
+    FIRMWARE_PATH="${WORK}/keep-race/hypervisor-fw"
+    FIRMWARE_SHA256="${ZERO_SHA}"
+    # shellcheck disable=SC2317  # invoked indirectly by install_firmware.
+    chown() {
+        printf '%s\n' "$*" >> "${WORK}/keep-race.chown"
+        if [ ! -e "${WORK}/keep-race.swapped" ]; then
+            : > "${WORK}/keep-race.swapped"
+            rm -f -- "${WORK}/keep-race/hypervisor-fw"
+            ln -s "${WORK}/keep-race.victim" "${WORK}/keep-race/hypervisor-fw"
+        fi
+        command chown "$@" 2>/dev/null || true
+        return 0
+    }
+    # shellcheck disable=SC2317  # invoked indirectly by install_firmware.
+    chmod() {
+        printf '%s\n' "$*" >> "${WORK}/keep-race.chmod"
+        command chmod "$@" 2>/dev/null || true
+    }
+    # shellcheck disable=SC2317  # invoked indirectly by install_firmware.
+    mktemp() { printf '%s\n' "${WORK}/keep-race.src"; }
+    # shellcheck disable=SC2317  # invoked indirectly by install_firmware.
+    curl() {
+        local out=""
+        while [ "$#" -gt 0 ]; do
+            case "$1" in
+                -o) out="$2"; shift 2 ;;
+                *) shift ;;
+            esac
+        done
+        head -c "${FIRMWARE_SIZE}" /dev/zero > "${out}"
+    }
+    install_firmware
+) > "${WORK}/keep-race.log" 2>&1
+status=$?
+set -e
+[ "${status}" -eq 0 ] || FAIL "a swapped keep candidate did not reinstall safely: $(cat "${WORK}/keep-race.log")"
+[ -f "${WORK}/keep-race/hypervisor-fw" ] && [ ! -L "${WORK}/keep-race/hypervisor-fw" ] \
+    || FAIL "a swapped keep candidate left the attacker symlink installed"
+[ "$(sha256sum "${WORK}/keep-race/hypervisor-fw" | awk '{print $1}')" = "${ZERO_SHA}" ] \
+    || FAIL "a swapped keep candidate did not reinstall the pinned firmware"
+[ "$(cat "${WORK}/keep-race.victim")" = "victim untouched" ] \
+    || FAIL "the fd-based keep path wrote through a swapped symlink"
+[ "$(stat -c '%U:%G:%a:%s' "${WORK}/keep-race.victim")" = "${victim_before}" ] \
+    || FAIL "the fd-based keep path changed the swapped victim's metadata"
+if grep -qF 'keep-race.victim' "${WORK}/keep-race.chown" 2>/dev/null \
+    || grep -qF 'keep-race.victim' "${WORK}/keep-race.chmod" 2>/dev/null \
+    || grep -qF 'keep-race/hypervisor-fw' "${WORK}/keep-race.chown" 2>/dev/null \
+    || grep -qF 'keep-race/hypervisor-fw' "${WORK}/keep-race.chmod" 2>/dev/null; then
+    FAIL "the fd-based keep path chowned/chmodded a pathname instead of the held inode"
+fi
 
 # Mismatched (legacy-sized) firmware is replaced by the verified download.
 mkdir -p "${WORK}/upgrade"
@@ -216,6 +290,7 @@ else
     esac
 fi
 [ -d "${WORK}/dir-dest/hypervisor-fw" ] || FAIL "directory destination was modified"
+[ ! -e "${WORK}/dir-dest.src" ] || FAIL "a directory destination left the root download temp behind"
 [ -z "$(find "${WORK}/dir-dest" -name 'hypervisor-fw.new.*' -print -quit)" ] \
     || FAIL "a directory destination left a staged file behind"
 
@@ -231,6 +306,7 @@ else
     esac
 fi
 [ -L "${WORK}/link-dest/hypervisor-fw" ] || FAIL "symlink-to-directory destination was modified"
+[ ! -e "${WORK}/link-dest.src" ] || FAIL "a symlink-to-directory destination left the root download temp behind"
 [ -z "$(find "${WORK}/link-dest/real-dir" -mindepth 1 -print -quit)" ] \
     || FAIL "symlink-to-directory destination target was written through"
 

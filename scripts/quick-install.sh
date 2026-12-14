@@ -794,24 +794,60 @@ FIRMWARE_SHA256="dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef62
 FIRMWARE_URL="https://github.com/cloud-hypervisor/edk2/releases/download/${FIRMWARE_RELEASE}/${FIRMWARE_ASSET}"
 FIRMWARE_PATH="${CHV_DATA_DIR}/hypervisor-fw"
 
-## True for a real regular file matching the pinned size and digest. Symlinks
-## and an absent pin never match: they take the verified replacement path.
-firmware_matches_pin() {
-    local path="$1" actual_size actual_sha
-    [ -f "$path" ] && [ ! -L "$path" ] || return 1
-    actual_size=$(stat -c%s "$path" 2>/dev/null) || return 1
-    [ "$actual_size" -eq "$FIRMWARE_SIZE" ] || return 1
-    actual_sha=$(sha256sum "$path" 2>/dev/null | awk '{print $1}') || return 1
-    [ "$actual_sha" = "$FIRMWARE_SHA256" ]
-}
-
-## A content match with root:root 0600 would be unreadable by the service user.
-firmware_normalize_ownership() {
-    local path="$1"
-    chown "${CHV_USER}:${CHV_USER}" "$path" \
-        || fatal "Failed to set firmware ownership ${CHV_USER}:${CHV_USER} on ${path}; VMs cannot start until it is readable."
-    chmod 0644 "$path" \
-        || fatal "Failed to set firmware mode 0644 on ${path}; VMs cannot start until it is readable."
+## Descriptor-based keep path. Open the candidate once, verify type/size/digest
+## through the held descriptor, and on a match chown/chmod that same inode via
+## /proc/self/fd. A pathname swapped after the check cannot redirect the
+## privileged operations, and a swap before/during the check fails the type,
+## size or digest test. Returns 0 when kept; the caller must (re)install
+## otherwise. Symlinks are never kept.
+firmware_keep_if_matching() {
+    local path="$1" fd actual_size actual_sha ino now
+    [ ! -L "$path" ] || return 1
+    [ -f "$path" ] || return 1
+    if ! exec {fd}<"$path"; then
+        return 1
+    fi
+    if [ "$(stat -Lc '%F' "/proc/self/fd/$fd" 2>/dev/null)" != "regular file" ]; then
+        exec {fd}<&-
+        return 1
+    fi
+    if ! actual_size=$(stat -Lc '%s' "/proc/self/fd/$fd" 2>/dev/null); then
+        exec {fd}<&-
+        return 1
+    fi
+    if [ "$actual_size" -ne "$FIRMWARE_SIZE" ]; then
+        exec {fd}<&-
+        return 1
+    fi
+    if ! actual_sha=$(sha256sum "/proc/self/fd/$fd" 2>/dev/null | awk '{print $1}'); then
+        exec {fd}<&-
+        return 1
+    fi
+    if [ "$actual_sha" != "$FIRMWARE_SHA256" ]; then
+        exec {fd}<&-
+        return 1
+    fi
+    if ! ino=$(stat -Lc '%d:%i' "/proc/self/fd/$fd" 2>/dev/null); then
+        exec {fd}<&-
+        return 1
+    fi
+    if ! chown "${CHV_USER}:${CHV_USER}" "/proc/self/fd/$fd"; then
+        exec {fd}<&-
+        fatal "Failed to set firmware ownership ${CHV_USER}:${CHV_USER} on ${path}; VMs cannot start until it is readable."
+    fi
+    if ! chmod 0644 "/proc/self/fd/$fd"; then
+        exec {fd}<&-
+        fatal "Failed to set firmware mode 0644 on ${path}; VMs cannot start until it is readable."
+    fi
+    exec {fd}<&-
+    # If the pathname was swapped while we held the file, do not claim a keep;
+    # the caller reinstalls through the exclusive-descriptor writer.
+    [ ! -L "$path" ] && [ -f "$path" ] || return 1
+    if ! now=$(stat -c '%d:%i' "$path" 2>/dev/null); then
+        return 1
+    fi
+    [ "$now" = "$ino" ] || return 1
+    return 0
 }
 
 # -----------------------------------------------------------------------------
@@ -973,7 +1009,10 @@ firmware_atomic_install() {
     local src="$1" dest="$2" remove_src="${3:-0}"
     local fd ino now had_noclobber
 
-    firmware_reject_non_regular_destination "$dest"
+    if { [ -e "$dest" ] || [ -L "$dest" ]; } && [ ! -f "$dest" ]; then
+        if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
+        fatal "Firmware destination ${dest} exists but is not a regular file; refusing to replace it. Remove it or point it at a regular file."
+    fi
 
     if [ -e "$dest" ] || [ -L "$dest" ]; then
         if ! rm -f -- "$dest"; then
@@ -1049,8 +1088,7 @@ install_firmware() {
 
     local replace_mismatch=0
     if [ -f "$FIRMWARE_PATH" ]; then
-        if firmware_matches_pin "$FIRMWARE_PATH"; then
-            firmware_normalize_ownership "$FIRMWARE_PATH"
+        if firmware_keep_if_matching "$FIRMWARE_PATH"; then
             info "Firmware at ${FIRMWARE_PATH} matches the pinned ${FIRMWARE_RELEASE} (${FIRMWARE_ASSET}); keeping it (${CHV_USER}:${CHV_USER} 0644)."
             return
         fi

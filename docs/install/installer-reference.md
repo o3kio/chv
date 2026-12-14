@@ -183,7 +183,10 @@ leaves no firmware at the destination. A firmware build placed at
 digest check** (the installer logs it as an unchecked local override).
 
 An existing `/var/lib/chv/hypervisor-fw` is re-verified on every run: if it
-matches the pinned size and digest it is kept, and if it does not (for example
+matches the pinned size and digest it is kept — opened once, with type, size,
+digest and the `chv:chv` `0644` normalisation all performed through that held
+descriptor, so a pathname swapped after the check cannot redirect the
+privileged operations. If it does not match (for example
 the legacy 134536-byte rust-hypervisor-firmware artifact from an older install)
 the installer replaces it with the verified pinned download, written through an
 exclusive (O_EXCL) descriptor: the destination is unlinked, recreated
