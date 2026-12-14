@@ -3521,7 +3521,24 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             self.persist_cache_after_unwind().await;
             return Err(Status::internal(e.to_string()));
         }
+        // The runtime now owns the VM and its attached resources. Commit
+        // before the boot so a boot failure keeps the bookkeeping coherent
+        // for the explicit delete path (the same shape the Core runtime uses
+        // in #1036): a start error can be ambiguous, and tearing the VM down
+        // here could destroy a guest that actually booted.
         prepared.commit();
+        // #1036: a create whose spec requests `Running` must issue the boot
+        // before the operation reports success. The runtime create only spawns
+        // the VMM (CH state `Created`); this is the same call the explicit
+        // StartVm path makes. A failure is surfaced, never a false success.
+        if vm_spec.desired_state == "Running" {
+            if let Err(e) = self.vm_runtime.start_vm(&vm.vm_id, Some(op_id)).await {
+                return Err(Status::internal(format!(
+                    "vm created but boot failed: {}",
+                    e
+                )));
+            }
+        }
         let observed_generation = self.cache.lock().await.observed_generation.clone();
         Ok(Response::new(proto::AckResponse {
             result: Some(proto::ResultMeta {
@@ -9365,6 +9382,128 @@ mod tests {
             server.vm_runtime.get("vm-1").await.unwrap().runtime_status,
             "Stopped"
         );
+    }
+
+    fn create_vm_request(vm_id: &str, desired_state: &str) -> proto::CreateVmRequest {
+        let spec = serde_json::json!({
+            "name": vm_id,
+            "cpus": 2,
+            "memory_bytes": 1024,
+            "kernel_path": "/dev/null",
+            "disks": [],
+            "nics": [],
+            "desired_state": desired_state,
+        });
+        proto::CreateVmRequest {
+            meta: Some(test_meta("1")),
+            node_id: "node-1".to_string(),
+            vm: Some(proto::VmMutationSpec {
+                vm_id: vm_id.to_string(),
+                vm_spec_json: spec.to_string().into_bytes(),
+            }),
+        }
+    }
+
+    /// #1036: the legacy create path must boot a VM whose spec requests
+    /// `Running`, so `runtime_status` is not left at `Created` behind an API
+    /// that already reports Running.
+    #[tokio::test]
+    async fn create_vm_with_desired_running_boots_on_create() {
+        let (server, mock, _dir) = test_server_with_mock_runtime();
+        let resp = proto::lifecycle_service_server::LifecycleService::create_vm(
+            &server,
+            Request::new(create_vm_request("vm-boot", "Running")),
+        )
+        .await
+        .expect("create must succeed");
+        assert_eq!(
+            resp.get_ref().result.as_ref().map(|r| r.status.as_str()),
+            Some("ok")
+        );
+        assert_eq!(
+            server
+                .vm_runtime
+                .get("vm-boot")
+                .await
+                .expect("runtime record")
+                .runtime_status,
+            "Running",
+            "a Running create must leave the runtime record Running"
+        );
+        assert_eq!(
+            mock.start_calls.lock().unwrap().as_slice(),
+            ["vm-boot"],
+            "the create must issue exactly one boot"
+        );
+    }
+
+    /// #1036: `Stopped` create is create-only and must not boot.
+    #[tokio::test]
+    async fn create_vm_with_desired_stopped_does_not_boot() {
+        let (server, mock, _dir) = test_server_with_mock_runtime();
+        proto::lifecycle_service_server::LifecycleService::create_vm(
+            &server,
+            Request::new(create_vm_request("vm-stopped", "Stopped")),
+        )
+        .await
+        .expect("Stopped create must succeed");
+        assert_eq!(
+            server
+                .vm_runtime
+                .get("vm-stopped")
+                .await
+                .expect("runtime record")
+                .runtime_status,
+            "Created"
+        );
+        assert!(
+            mock.start_calls.lock().unwrap().is_empty(),
+            "a Stopped create must not issue a boot"
+        );
+    }
+
+    /// #1036: a failed boot must fail the create. The VM and its committed
+    /// resources are deliberately retained (not unwound): a start error can be
+    /// ambiguous, so the failure path must not destroy a possibly-booted
+    /// guest, and an explicit delete remains the coherent cleanup.
+    #[tokio::test]
+    async fn create_vm_boot_failure_fails_without_unwinding_the_vm() {
+        let (server, mock, _dir) = test_server_with_mock_runtime();
+        *mock.fail_start.lock().unwrap() = true;
+        let error = proto::lifecycle_service_server::LifecycleService::create_vm(
+            &server,
+            Request::new(create_vm_request("vm-boot-fail", "Running")),
+        )
+        .await
+        .expect_err("a failed boot must fail the create");
+        assert_eq!(error.code(), tonic::Code::Internal);
+        assert!(
+            error.message().contains("boot failed"),
+            "the failure must name the boot step: {}",
+            error.message()
+        );
+        assert_eq!(
+            mock.start_calls.lock().unwrap().as_slice(),
+            ["vm-boot-fail"],
+            "the create must have attempted the boot"
+        );
+        assert!(
+            server.vm_runtime.get("vm-boot-fail").await.is_some(),
+            "the created VM is retained for explicit retry/delete"
+        );
+        assert!(
+            mock.vms.lock().unwrap().contains_key("vm-boot-fail"),
+            "the adapter VM entry is retained for explicit delete"
+        );
+
+        // The retained VM can be reclaimed by the ordinary delete path.
+        server
+            .vm_runtime
+            .delete_vm("vm-boot-fail", Some("op-delete"))
+            .await
+            .expect("delete after a failed boot must succeed");
+        assert!(server.vm_runtime.get("vm-boot-fail").await.is_none());
+        assert!(!mock.vms.lock().unwrap().contains_key("vm-boot-fail"));
     }
 
     #[tokio::test]

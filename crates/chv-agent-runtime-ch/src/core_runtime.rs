@@ -37,7 +37,7 @@
 use crate::adapter::{CloudHypervisorAdapter, VmConfig, VmDiskConfig, VmNicConfig};
 use cellhv_core_executor::{CoreVmRuntime, RuntimeFailure};
 use cellhv_core_operations::{CanonicalRequest, MutationCommand, OperationJournalEntry};
-use cellhv_core_types::{OperationKind, StorageAttachmentRef};
+use cellhv_core_types::{OperationKind, RequestedPowerState, StorageAttachmentRef};
 use chv_errors::ChvError;
 use chv_hypervisor_api::resources::{
     ensure_vm_runtime_dir, nic_id, vm_api_socket, vm_config_file, vm_pid_file, vm_runtime_dir,
@@ -652,40 +652,56 @@ impl CloudHypervisorCoreRuntime {
         // Record the in-memory handle map so a later delete can drain it. A
         // poisoned mutex here is an internal bug; fail the op rather than drop
         // the create's side-effect bookkeeping silently.
-        let Ok(mut map) = self.side_effects.lock() else {
-            warn!(
-                vm_id,
-                operation_id = op_id,
-                "side-effects mutex poisoned; refusing to record handles"
-            );
-            return Err(RuntimeFailure::Internal);
-        };
-        // Key by the operation's authoritative `vm_id` (equal to definition.id
-        // by authority construction, but keeping the map keyed on the operation
-        // makes the runtime robust to an inconsistent journal).
-        map.insert(
-            operation
-                .operation
-                .require_vm_id()
-                .map_err(|_| RuntimeFailure::InvalidRequest)?
-                .as_str()
-                .to_string(),
-            VmSideEffects {
-                volumes: opened_volumes,
-                nics: attached_nic_ids,
-                // Distinct network ids in attach order — the last-detach
-                // teardown input (#356 N5).
-                networks: {
-                    let mut networks: Vec<String> = Vec::new();
-                    for network in &definition.networks {
-                        if !networks.contains(&network.network_ref) {
-                            networks.push(network.network_ref.clone());
+        {
+            let Ok(mut map) = self.side_effects.lock() else {
+                warn!(
+                    vm_id,
+                    operation_id = op_id,
+                    "side-effects mutex poisoned; refusing to record handles"
+                );
+                return Err(RuntimeFailure::Internal);
+            };
+            // Key by the operation's authoritative `vm_id` (equal to
+            // definition.id by authority construction, but keeping the map
+            // keyed on the operation makes the runtime robust to an
+            // inconsistent journal).
+            map.insert(
+                operation
+                    .operation
+                    .require_vm_id()
+                    .map_err(|_| RuntimeFailure::InvalidRequest)?
+                    .as_str()
+                    .to_string(),
+                VmSideEffects {
+                    volumes: opened_volumes,
+                    nics: attached_nic_ids,
+                    // Distinct network ids in attach order — the last-detach
+                    // teardown input (#356 N5).
+                    networks: {
+                        let mut networks: Vec<String> = Vec::new();
+                        for network in &definition.networks {
+                            if !networks.contains(&network.network_ref) {
+                                networks.push(network.network_ref.clone());
+                            }
                         }
-                    }
-                    networks
+                        networks
+                    },
                 },
-            },
-        );
+            );
+        }
+
+        // #1036: a create whose definition requests `Running` must actually
+        // boot the guest before the operation reports Succeeded. The adapter
+        // create only spawns the VMM (CH state `Created`); the explicit
+        // StartVm path issues this same boot. The side-effect entry above is
+        // deliberately kept on boot failure so a later delete can still drain
+        // the volumes/NICs the failed create owns.
+        if definition.requested_power_state == RequestedPowerState::Running {
+            self.adapter
+                .start_vm(vm_id, Some(op_id))
+                .await
+                .map_err(Self::map_err)?;
+        }
         Ok(None)
     }
 

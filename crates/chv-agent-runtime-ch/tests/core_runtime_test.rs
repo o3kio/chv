@@ -324,6 +324,150 @@ async fn create_vm_performs_full_side_effects() {
     );
 }
 
+/// #1036: a create requesting `Running` must issue the boot before the
+/// operation is reported successful. The adapter create alone only spawns the
+/// VMM (CH state `Created`); without this the API reports Running over a guest
+/// that never executed.
+#[tokio::test]
+async fn create_vm_with_requested_running_boots_the_guest() {
+    let h = harness(None);
+    let vm_id = "vm-boot-on-create";
+    let mut def = definition(vm_id, 1, 1);
+    def.requested_power_state = RequestedPowerState::Running;
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::CreateVm,
+            vm_id,
+            "op-create-boot",
+            envelope(MutationCommand::CreateVm { definition: def }),
+        ))
+        .await;
+    assert!(result.is_ok(), "create must succeed: {result:?}");
+    assert_eq!(
+        h.adapter
+            .start_calls
+            .lock()
+            .expect("start calls")
+            .as_slice(),
+        [vm_id],
+        "a Running create must issue exactly one boot"
+    );
+    assert_eq!(
+        h.adapter
+            .vm_states
+            .lock()
+            .expect("states")
+            .get(vm_id)
+            .map(String::as_str),
+        Some("Running")
+    );
+    assert_eq!(
+        h.runtime.debug_side_effects_len(),
+        1,
+        "the successful create must still record its drain handles"
+    );
+}
+
+/// #1036: `Stopped` is a create-only request and must never boot.
+#[tokio::test]
+async fn create_vm_with_requested_stopped_does_not_boot() {
+    let h = harness(None);
+    let vm_id = "vm-stopped-on-create";
+    let mut def = definition(vm_id, 1, 0);
+    def.requested_power_state = RequestedPowerState::Stopped;
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::CreateVm,
+            vm_id,
+            "op-create-stopped",
+            envelope(MutationCommand::CreateVm { definition: def }),
+        ))
+        .await;
+    assert!(result.is_ok(), "Stopped create must succeed: {result:?}");
+    assert!(
+        h.adapter
+            .start_calls
+            .lock()
+            .expect("start calls")
+            .is_empty(),
+        "a Stopped create must not issue a boot"
+    );
+    assert_eq!(h.runtime.debug_side_effects_len(), 1);
+}
+
+/// #1036: a failed boot must fail the create (never a false Succeeded) while
+/// keeping the side-effect entry, so a later delete can still drain the
+/// volumes/NICs the runtime owns. The VM itself is deliberately left for the
+/// delete: a start failure can be ambiguous (the guest may have booted and the
+/// reply was lost), so the create path must not destroy it implicitly.
+#[tokio::test]
+async fn create_vm_boot_failure_fails_and_keeps_handles_for_delete() {
+    let h = harness(None);
+    let vm_id = "vm-boot-fail";
+    let mut def = definition(vm_id, 1, 1);
+    def.requested_power_state = RequestedPowerState::Running;
+    *h.adapter.fail_start.lock().expect("fail_start") = true;
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::CreateVm,
+            vm_id,
+            "op-create-boot-fail",
+            envelope(MutationCommand::CreateVm { definition: def }),
+        ))
+        .await;
+    assert!(
+        result.is_err(),
+        "a failed boot must fail the create: {result:?}"
+    );
+    assert_eq!(
+        h.adapter
+            .start_calls
+            .lock()
+            .expect("start calls")
+            .as_slice(),
+        [vm_id],
+        "the create must have attempted the boot"
+    );
+    assert!(
+        h.adapter.vms.lock().expect("vms lock").contains_key(vm_id),
+        "the created VMM entry is retained for explicit delete/start"
+    );
+    assert_eq!(
+        h.runtime.debug_side_effects_len(),
+        1,
+        "the drain handles must survive a failed boot"
+    );
+
+    // The retained bookkeeping is usable: a delete drains it and removes the
+    // VM, leaving no stranded handles.
+    *h.adapter.fail_start.lock().expect("fail_start") = false;
+    let delete = MutationCommand::DeleteVm {
+        vm_id: VmId::new(vm_id).expect("vm id"),
+    };
+    let deleted = h
+        .runtime
+        .execute(entry(
+            OperationKind::DeleteVm,
+            vm_id,
+            "op-delete-after-boot-fail",
+            envelope(delete),
+        ))
+        .await;
+    assert!(
+        deleted.is_ok(),
+        "delete after a failed boot must succeed: {deleted:?}"
+    );
+    assert!(!h.adapter.vms.lock().expect("vms lock").contains_key(vm_id));
+    assert_eq!(
+        h.runtime.debug_side_effects_len(),
+        0,
+        "the delete must drain the retained entry"
+    );
+}
+
 #[tokio::test]
 async fn create_vm_volume_opens_default_to_the_local_backend_class() {
     // #379 PR 1 pin (A3): the Core executor's volume opens resolve the
