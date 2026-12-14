@@ -803,6 +803,43 @@ impl ControlPlaneMutationService {
         })
     }
 
+    async fn reclaim_clone_target_inner(
+        &self,
+        volume_id: String,
+        requested_by: String,
+    ) -> Result<chv_webui_bff::mutations::ReclaimCloneTargetResponse, BffError> {
+        let report = self
+            .lifecycle_service
+            .reclaim_clone_target(&volume_id, &requested_by)
+            .await
+            .map_err(|e| match e {
+                ControlPlaneServiceError::NotFound(msg) => BffError::NotFound(msg),
+                ControlPlaneServiceError::InvalidArgument(msg) => BffError::BadRequest(msg),
+                ControlPlaneServiceError::Conflict(msg) => BffError::Conflict(msg),
+                ControlPlaneServiceError::NodeUnavailable(msg) => BffError::ClusterApi {
+                    status: 503,
+                    code: "NODE_UNAVAILABLE".to_string(),
+                    message: msg,
+                },
+                other => BffError::Internal(other.to_string()),
+            })?;
+        Ok(chv_webui_bff::mutations::ReclaimCloneTargetResponse {
+            summary: format!(
+                "Reclaimed retained clone target {volume_id} after a clean artifact probe \
+                 (node {}, locator {}, exists=false, part_in_flight=false)",
+                report.node_id, report.locator
+            ),
+            volume_id: report.volume_id,
+            node_id: report.node_id,
+            backend_class: report.backend_class,
+            locator: report.locator,
+            exists: report.exists,
+            part_in_flight: report.part_in_flight,
+            size_bytes: report.size_bytes,
+            reclaim_operation_id: report.reclaim_operation_id,
+        })
+    }
+
     async fn snapshot_vm_inner(
         &self,
         vm_id: String,
@@ -1375,6 +1412,29 @@ impl MutationService for ControlPlaneMutationService {
             .await
     }
 
+    async fn reclaim_clone_target(
+        &self,
+        volume_id: String,
+        requested_by: String,
+    ) -> Result<chv_webui_bff::mutations::ReclaimCloneTargetResponse, BffError> {
+        self.reclaim_clone_target_inner(volume_id, requested_by)
+            .await
+    }
+
+    async fn reclaim_clone_target_with_audit(
+        &self,
+        volume_id: String,
+        requested_by: String,
+        _audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<chv_webui_bff::mutations::ReclaimCloneTargetResponse, BffError> {
+        // The reclaim journals its own `ReclaimCloneTarget` operation in the
+        // same transaction as the delete. The request's outbox ticket is
+        // committed by the existing post-hoc audit middleware (the ticket is
+        // not adopted into the store transaction).
+        self.reclaim_clone_target_inner(volume_id, requested_by)
+            .await
+    }
+
     async fn mutate_network(
         &self,
         network_id: String,
@@ -1794,6 +1854,13 @@ mod tests {
             _request: proto::ResolveInspectRequiredOperationRequest,
         ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
             unreachable!("no resolve_inspect_required_operation in the A9 tests")
+        }
+        async fn reclaim_clone_target(
+            &self,
+            _volume_id: &str,
+            _requested_by: &str,
+        ) -> Result<crate::lifecycle::ReclaimCloneTargetReport, ControlPlaneServiceError> {
+            unreachable!("no reclaim_clone_target in the A9 tests")
         }
     }
 

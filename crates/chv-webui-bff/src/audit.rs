@@ -773,6 +773,7 @@ fn action_and_kind(method: &Method, path: &str) -> (String, &'static str) {
         "/v1/volumes/delete-snapshot" => ("volume.delete_snapshot", "volume"),
         "/v1/volumes/delete" => ("volume.delete", "volume"),
         "/v1/volumes/clone" => ("volume.clone", "volume"),
+        "/v1/volumes/reclaim-clone-target" => ("volume.reclaim_clone_target", "volume"),
         "/v1/vm-templates" => ("vm_template.create", "vm_template"),
         "/v1/cloud-init-templates" => ("cloud_init_template.create", "cloud_init_template"),
         "/v1/tokens/create" => ("api_token.create", "api_token"),

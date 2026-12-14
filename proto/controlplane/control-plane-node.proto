@@ -567,6 +567,27 @@ message CloneVolumeRequest {
   string target_volume_id = 4;
 }
 
+// #990: read-only artifact probe for the operator clone-target reclaim.
+// It names the clone target's carrier (class + locator) and forwards to
+// stord's `StatVolume`; the agent writes no cache row and no generation.
+// `result` reports the probe outcome, `exists`/`part_in_flight` are the
+// artifact facts at action time, and an unreachable stord/agent is a
+// retryable status, never `exists=false`.
+message ProbeVolumeArtifactRequest {
+  RequestMeta meta = 1;
+  string node_id = 2;
+  string volume_id = 3;
+  string locator = 4;
+  string backend_class = 5;
+}
+
+message ProbeVolumeArtifactResponse {
+  ResultMeta result = 1;
+  bool exists = 2;
+  bool part_in_flight = 3;
+  uint64 size_bytes = 4;
+}
+
 message PauseNodeSchedulingRequest {
   RequestMeta meta = 1;
   string node_id = 2;
@@ -724,6 +745,11 @@ service LifecycleService {
   rpc RestoreVolume(RestoreVolumeRequest) returns (AckResponse);
   rpc DeleteVolumeSnapshot(DeleteVolumeSnapshotRequest) returns (AckResponse);
   rpc CloneVolume(CloneVolumeRequest) returns (AckResponse);
+  // #990: read-only artifact probe relayed to stord's `StatVolume`. No
+  // cache mutation and no generation write; a transport failure is a
+  // retryable gRPC status and must never be read as "artifact absent".
+  rpc ProbeVolumeArtifact(ProbeVolumeArtifactRequest)
+    returns (ProbeVolumeArtifactResponse);
   rpc AddDisk(AddDiskRequest) returns (AckResponse);
   rpc RemoveDevice(RemoveDeviceRequest) returns (AckResponse);
   rpc AddNet(AddNetRequest) returns (AckResponse);

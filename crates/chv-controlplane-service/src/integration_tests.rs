@@ -1592,6 +1592,14 @@ mod fabric_dispatch {
 
     #[tonic::async_trait]
     impl proto::lifecycle_service_server::LifecycleService for MockFabricAgent {
+        // #990: the reclaim probe is not exercised by the fabric mock.
+        async fn probe_volume_artifact(
+            &self,
+            _request: tonic::Request<proto::ProbeVolumeArtifactRequest>,
+        ) -> Result<tonic::Response<proto::ProbeVolumeArtifactResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented(""))
+        }
+
         // #522 PR 1: the fabric-agent mock does not drive the volume
         // delete carrier (its coverage is the overlay fan-out).
         async fn delete_volume(

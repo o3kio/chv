@@ -8,9 +8,10 @@ use chv_controlplane_store::{
     DesiredStateRepository, EventAppendInput, EventRepository, NetworkStatusPatchInput,
     NodeDrainIntentInput, NodeLifecycleRow, NodeRemovalInput, NodeRepository,
     NodeSchedulingPatchInput, NodeStatePatchInput, NodeWorkloadRow, OperationCreateInput,
-    OperationRepository, OperationStatusUpdateInput, SnapshotIntentClear, TerminalStatusGuard,
-    VmDesiredStateInput, VmPowerStatePatchInput, VmResourcesPatchInput, VolumeAttachmentPatchInput,
-    VolumeResizePatchInput, DESIRED_GENERATION_AUTO,
+    OperationRepository, OperationStatusUpdateInput, ReclaimCloneTarget, ReclaimCloneTargetOutcome,
+    SnapshotIntentClear, TerminalStatusGuard, VmDesiredStateInput, VmPowerStatePatchInput,
+    VmResourcesPatchInput, VolumeAttachmentPatchInput, VolumeResizePatchInput,
+    DESIRED_GENERATION_AUTO,
 };
 use chv_controlplane_types::domain::{
     EventSeverity, EventType, Generation, NodeId, NodeState, OperationId, OperationStatus,
@@ -20,6 +21,7 @@ use chv_controlplane_types::fragment::VmSpec;
 use chv_errors::ChvError;
 use control_plane_node_api::control_plane_node_api as proto;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[async_trait]
@@ -295,6 +297,54 @@ pub trait LifecycleService: Send + Sync {
         &self,
         request: proto::ResolveInspectRequiredOperationRequest,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError>;
+
+    /// #990: audited operator reclaim of a retained re-dispatched clone
+    /// target. The service probes the target's carrier through the owning
+    /// agent first; only a successful probe that reports no published
+    /// artifact and no in-flight `.part` sibling reaches the store's guarded
+    /// delete. A probe transport failure is returned as retryable and
+    /// removes nothing.
+    async fn reclaim_clone_target(
+        &self,
+        volume_id: &str,
+        requested_by: &str,
+    ) -> Result<ReclaimCloneTargetReport, ControlPlaneServiceError>;
+}
+
+/// #990: the facts an operator clone-target reclaim observed and changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReclaimCloneTargetReport {
+    pub volume_id: String,
+    pub node_id: String,
+    pub backend_class: String,
+    pub locator: String,
+    pub exists: bool,
+    pub part_in_flight: bool,
+    pub size_bytes: u64,
+    /// The audit operation journaled in the same transaction as the delete.
+    pub reclaim_operation_id: String,
+}
+
+/// #990: read-only artifact facts returned by a probe implementation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ArtifactProbeFacts {
+    pub exists: bool,
+    pub part_in_flight: bool,
+    pub size_bytes: u64,
+}
+
+/// #990: injectable artifact probe. Production uses the node egress; unit
+/// tests substitute a deterministic probe without standing up an agent.
+#[async_trait]
+pub trait CloneTargetArtifactProbe: Send + Sync {
+    async fn probe(
+        &self,
+        node_id: &str,
+        volume_id: &str,
+        backend_class: &str,
+        locator: &str,
+        operation_id: &str,
+    ) -> Result<ArtifactProbeFacts, ControlPlaneServiceError>;
 }
 
 #[derive(Clone)]
@@ -308,6 +358,9 @@ pub struct LifecycleServiceImplementation {
     /// Absent in unit-test constructions — the relay then fails closed
     /// with `Unsupported` instead of silently mis-relaying.
     node_egress: Option<NodeEgress>,
+    /// #990: optional deterministic probe for unit tests. Production leaves
+    /// this `None` and uses `node_egress`.
+    artifact_probe: Option<Arc<dyn CloneTargetArtifactProbe>>,
     /// Bounded synchronous wait for `remove_node` to observe every workload
     /// `Stopped` after journaling the stop intents.
     removal_timeout: Duration,
@@ -386,6 +439,7 @@ impl LifecycleServiceImplementation {
             event_repo,
             desired_state_repo,
             node_egress: None,
+            artifact_probe: None,
             removal_timeout: Duration::from_secs(60),
             removal_poll_interval: Duration::from_millis(500),
             removal_graceful_timeout: Duration::from_secs(30),
@@ -430,6 +484,71 @@ impl LifecycleServiceImplementation {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as i64
+    }
+
+    /// #990: override the artifact probe (tests).
+    pub fn with_artifact_probe(mut self, probe: Arc<dyn CloneTargetArtifactProbe>) -> Self {
+        self.artifact_probe = Some(probe);
+        self
+    }
+
+    async fn probe_clone_target_artifact(
+        &self,
+        node_id: &str,
+        volume_id: &str,
+        backend_class: &str,
+        locator: &str,
+        operation_id: &str,
+    ) -> Result<ArtifactProbeFacts, ControlPlaneServiceError> {
+        if let Some(probe) = &self.artifact_probe {
+            return probe
+                .probe(node_id, volume_id, backend_class, locator, operation_id)
+                .await;
+        }
+        let egress = self.node_egress.as_ref().ok_or_else(|| {
+            ControlPlaneServiceError::Unsupported(
+                "reclaim_clone_target artifact probe is not configured on this control plane"
+                    .into(),
+            )
+        })?;
+        let node = Self::parse_node_id(node_id.to_string())?;
+        let resolved =
+            resolve_node_endpoint(&egress.node_repo, &egress.agent_transport, node.as_str())
+                .await
+                .map_err(|e| ControlPlaneServiceError::InvalidArgument(e.to_string()))?;
+        let mut client = egress
+            .pool
+            .get_or_connect(node.as_str(), &resolved)
+            .await
+            .map_err(|e| {
+                ControlPlaneServiceError::NodeUnavailable(format!(
+                    "cannot reach agent for node {node}: {e}"
+                ))
+            })?;
+        let response = client
+            .probe_volume_artifact(
+                node.as_str(),
+                volume_id,
+                backend_class,
+                locator,
+                operation_id,
+            )
+            .await
+            .map_err(|e| match e {
+                ChvError::BackendUnavailable { backend, reason } => {
+                    ControlPlaneServiceError::NodeUnavailable(format!(
+                        "agent probe_volume_artifact unavailable ({backend}): {reason}"
+                    ))
+                }
+                other => ControlPlaneServiceError::Internal(format!(
+                    "agent probe_volume_artifact failed: {other}"
+                )),
+            })?;
+        Ok(ArtifactProbeFacts {
+            exists: response.exists,
+            part_in_flight: response.part_in_flight,
+            size_bytes: response.size_bytes,
+        })
     }
 
     fn meta_from_request(
@@ -4394,5 +4513,103 @@ impl LifecycleService for LifecycleServiceImplementation {
                     "agent resolve_inspect_required_operation failed: {other}"
                 )),
             })
+    }
+
+    async fn reclaim_clone_target(
+        &self,
+        volume_id: &str,
+        requested_by: &str,
+    ) -> Result<ReclaimCloneTargetReport, ControlPlaneServiceError> {
+        if volume_id.trim().is_empty() {
+            return Err(ControlPlaneServiceError::InvalidArgument(
+                "volume_id is required".into(),
+            ));
+        }
+        let candidate = self
+            .operation_repo
+            .get_reclaim_clone_target_candidate(volume_id)
+            .await?
+            .ok_or_else(|| {
+                ControlPlaneServiceError::NotFound(format!(
+                    "clone target volume {volume_id} not found"
+                ))
+            })?;
+        if candidate.operation_status != "Failed" {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "volume {volume_id} is not a terminally failed clone target (operation {} is {})",
+                candidate.clone_operation_id, candidate.operation_status
+            )));
+        }
+        if candidate.dispatch_attempts < 2 {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "volume {volume_id} was not a re-dispatched clone target; the ordinary \
+                 first-dispatch refusal path owns it"
+            )));
+        }
+        let node_id = candidate.node_id.ok_or_else(|| {
+            ControlPlaneServiceError::Conflict(format!(
+                "clone target volume {volume_id} has no recorded node"
+            ))
+        })?;
+        let backend_class = candidate
+            .storage_class
+            .clone()
+            .unwrap_or_else(|| "local".to_string());
+        // The clone carrier is `{target_id}.img` for the local/NFS clone
+        // path; the agent resolves a relative locator under its runtime
+        // directory (or the NFS mount for an `nfs` class).
+        let locator = format!("{volume_id}.img");
+
+        let probe = self
+            .probe_clone_target_artifact(
+                &node_id,
+                volume_id,
+                &backend_class,
+                &locator,
+                &candidate.clone_operation_id,
+            )
+            .await?;
+        if probe.exists || probe.part_in_flight {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "refusing to reclaim clone target {volume_id}: artifact probe reported \
+                 exists={} part_in_flight={} size_bytes={} at {locator} on node {node_id}",
+                probe.exists, probe.part_in_flight, probe.size_bytes
+            )));
+        }
+
+        let actor = if requested_by.trim().is_empty() {
+            "operator"
+        } else {
+            requested_by
+        };
+        let outcome = self
+            .operation_repo
+            .complete_reclaimed_clone_target(&ReclaimCloneTarget {
+                volume_id,
+                source_volume_id: &candidate.source_volume_id,
+                clone_operation_id: &candidate.clone_operation_id,
+                actor,
+                now_unix_ms: Self::now_ms(),
+            })
+            .await?;
+        match outcome {
+            ReclaimCloneTargetOutcome::Reclaimed {
+                audit_operation_id,
+            } => Ok(ReclaimCloneTargetReport {
+                volume_id: volume_id.to_string(),
+                node_id,
+                backend_class,
+                locator,
+                exists: probe.exists,
+                part_in_flight: probe.part_in_flight,
+                size_bytes: probe.size_bytes,
+                reclaim_operation_id: audit_operation_id,
+            }),
+            ReclaimCloneTargetOutcome::Retained(reason) => {
+                Err(ControlPlaneServiceError::Conflict(format!(
+                    "refusing to reclaim clone target {volume_id}: store guard retained it ({reason:?})"
+                )))
+            }
+        }
     }
 }

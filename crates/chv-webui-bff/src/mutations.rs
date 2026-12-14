@@ -5,6 +5,21 @@ use chv_webui_bff_api::chv_webui_bff_v1::{
 
 use crate::error::BffError;
 
+/// #990: result of an audited operator clone-target reclaim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReclaimCloneTargetResponse {
+    pub volume_id: String,
+    pub node_id: String,
+    pub backend_class: String,
+    pub locator: String,
+    pub exists: bool,
+    pub part_in_flight: bool,
+    pub size_bytes: u64,
+    /// The audit operation journaled with the target-row delete.
+    pub reclaim_operation_id: String,
+    pub summary: String,
+}
+
 // The audited twins add the request's outbox ticket to the existing
 // dispatch signatures; `mutate_volume_with_audit` is one over the lint
 // limit, and the `async_trait` expansion reports the same count.
@@ -314,6 +329,29 @@ pub trait MutationService: Send + Sync {
     ) -> Result<MutateVolumeResponse, BffError> {
         self.clone_volume(source_volume_id, target_volume_id, requested_by)
             .await
+    }
+
+    /// #990: admin-only audited reclaim of a retained re-dispatched clone
+    /// target. The default fails closed so an adapter that cannot probe an
+    /// artifact never frees a target id speculatively.
+    async fn reclaim_clone_target(
+        &self,
+        _volume_id: String,
+        _requested_by: String,
+    ) -> Result<ReclaimCloneTargetResponse, BffError> {
+        Err(BffError::BadRequest(
+            "reclaim-clone-target is not supported by this mutation adapter".into(),
+        ))
+    }
+
+    /// `reclaim_clone_target` with the request's audit-outbox ticket (#706).
+    async fn reclaim_clone_target_with_audit(
+        &self,
+        volume_id: String,
+        requested_by: String,
+        _audit: Option<&crate::audit::AuditOutboxTicket>,
+    ) -> Result<ReclaimCloneTargetResponse, BffError> {
+        self.reclaim_clone_target(volume_id, requested_by).await
     }
 
     async fn mutate_network(

@@ -11,7 +11,7 @@ use chv_stord_api::chv_stord_api::{
     DeleteSnapshotRequest, DestroyVolumeRequest, DetachVolumeFromVmRequest, DevicePolicy,
     GetDiskMigrationStatusRequest, ListVolumeSessionsRequest, OpenVolumeRequest,
     PrepareCloneRequest, PrepareSnapshotRequest, ReleaseVolumeLeaseRequest, ResizeVolumeRequest,
-    RestoreSnapshotRequest, ResumeDiskMigrationRequest, SetDevicePolicyRequest,
+    RestoreSnapshotRequest, ResumeDiskMigrationRequest, SetDevicePolicyRequest, StatVolumeRequest,
     TriggerDiskMigrationRequest, VolumeHealthRequest, VolumeLeaseGrant,
 };
 use std::path::Path;
@@ -25,6 +25,14 @@ use tracing::Instrument;
 /// channel without this deadline (#955).
 const STORD_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const STORD_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// #990: read-only artifact facts returned by stord's `StatVolume`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ArtifactStat {
+    pub exists: bool,
+    pub part_in_flight: bool,
+    pub size_bytes: u64,
+}
 
 /// stord returns RPC-OK with an in-band non-OK `Result` on backend failures.
 /// Callers must check it instead of treating transport success as an operation
@@ -255,6 +263,8 @@ enum StordMethod {
     /// Signals an existing migration and returns; it does not copy bytes.
     ResumeDiskMigration,
     SetDevicePolicy,
+    /// #990: read-only carrier stat; no copy.
+    StatVolume,
 }
 
 impl StordMethod {
@@ -280,6 +290,8 @@ impl StordMethod {
             | Self::GetDiskMigrationStatus
             | Self::ResumeDiskMigration
             | Self::SetDevicePolicy => false,
+            // #990: read-only stat; short administrative bound.
+            Self::StatVolume => false,
         }
     }
 }
@@ -805,6 +817,49 @@ impl StordClient {
             });
         }
         Ok(())
+    }
+
+    /// #990: read-only stat of a volume's carrier artifact. The stord RPC
+    /// opens no session and takes no lease; this client only forwards the
+    /// class/locator. An in-band refusal is mapped through the same typed
+    /// policy as the legacy copy RPCs (unsupported is a capability refusal,
+    /// `BACKEND_UNAVAILABLE`/`IO` stay retryable), and a transport failure is
+    /// a typed `BackendUnavailable` — never a fabricated `exists=false`.
+    pub async fn stat_volume(
+        &mut self,
+        volume_id: &str,
+        backend_class: &str,
+        locator: &str,
+        operation_id: Option<&str>,
+    ) -> Result<crate::daemon_clients::ArtifactStat, ChvError> {
+        let req = StatVolumeRequest {
+            volume_id: volume_id.to_string(),
+            locator: locator.to_string(),
+            backend_class: backend_class.to_string(),
+        };
+        let span = tracing::info_span!("stat_volume", operation_id = operation_id.unwrap_or(""));
+        let resp = self
+            .client_for(StordMethod::StatVolume)
+            .stat_volume(with_operation_id(req, operation_id))
+            .instrument(span)
+            .await
+            .map_err(|e| ChvError::BackendUnavailable {
+                backend: "stord".to_string(),
+                reason: e.to_string(),
+            })?
+            .into_inner();
+        let Some(result) = resp.result.as_ref() else {
+            return Err(ChvError::BackendUnavailable {
+                backend: "stord".to_string(),
+                reason: "stat_volume returned no result meta".to_string(),
+            });
+        };
+        map_prepare_result(result, "stat_volume", volume_id)?;
+        Ok(crate::daemon_clients::ArtifactStat {
+            exists: resp.exists,
+            part_in_flight: resp.part_in_flight,
+            size_bytes: resp.size_bytes,
+        })
     }
 
     pub async fn resize_volume(
@@ -2593,6 +2648,12 @@ mod tests {
             &self,
             _req: Request<chv_stord_api::chv_stord_api::DestroyVolumeRequest>,
         ) -> Result<Response<chv_stord_api::chv_stord_api::Result>, Status> {
+            Err(Status::unimplemented(""))
+        }
+        async fn stat_volume(
+            &self,
+            _req: Request<chv_stord_api::chv_stord_api::StatVolumeRequest>,
+        ) -> Result<Response<chv_stord_api::chv_stord_api::StatVolumeResponse>, Status> {
             Err(Status::unimplemented(""))
         }
         async fn get_volume_health(

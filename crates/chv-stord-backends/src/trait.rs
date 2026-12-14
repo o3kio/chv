@@ -110,6 +110,20 @@ pub struct BackendHealth {
     pub last_error: String,
 }
 
+/// #990: the read-only facts an operator clone-target reclaim needs before
+/// it may free a target id.
+///
+/// `exists` is a published artifact at the carrier locator. `part_in_flight`
+/// is a sibling `.{dest}.{pid}.part` copy temp — stord publishes clones via
+/// that temp plus rename, so a live temp means a publisher may still be
+/// copying. `size_bytes` is the published artifact's size (0 when absent).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ArtifactStat {
+    pub exists: bool,
+    pub part_in_flight: bool,
+    pub size_bytes: u64,
+}
+
 #[async_trait]
 pub trait StorageBackend: Send + Sync + 'static {
     async fn open(
@@ -137,6 +151,38 @@ pub trait StorageBackend: Send + Sync + 'static {
     ) -> Result<(), ChvError>;
 
     async fn health(&self, volume_id: &str, handle: &str) -> Result<BackendHealth, ChvError>;
+
+    /// #990: read-only stat of a volume's carrier artifact and any in-flight
+    /// `.{dest}.{pid}.part` publish temp in the same directory.
+    ///
+    /// The operator reclaim uses this to prove no artifact may exist at the
+    /// target id before it frees the row. The probe **never creates,
+    /// truncates, renames, or deletes** anything — it only stats the carrier
+    /// and scans its directory. `exists=false` is a successful observation;
+    /// a backend that cannot answer returns a typed refusal, never a
+    /// fabricated absent result. The default is that typed refusal, so only a
+    /// backend with local/carrier filesystem semantics opts in.
+    async fn stat_artifact(
+        &self,
+        _volume_id: &str,
+        _locator: &BackendLocator,
+    ) -> Result<ArtifactStat, ChvError> {
+        Err(ChvError::InvalidArgument {
+            field: "backend_class".to_string(),
+            reason: format!(
+                "read-only artifact stat is not supported by the {} backend",
+                self.backend_id()
+            ),
+        })
+    }
+
+    /// #990: whether this backend can stat artifacts for a wire backend
+    /// class. The stat RPC carries only the class (not the open session), so
+    /// the handler must refuse a class this backend does not serve instead of
+    /// interpreting its locator as a local path.
+    fn supports_artifact_stat(&self, _backend_class: &str) -> bool {
+        false
+    }
 
     /// #983: the backend's freshest recorded degraded-health observation for
     /// a volume, if any.

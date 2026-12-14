@@ -24,6 +24,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `held` row is refused.
 - **`nfs` is selectable in the WebUI volume-create form**, matching the shared
   backend-class vocabulary; `chvctl volume`/`vm` help text lists it.
+- **Audited operator reclaim for a retained re-dispatched clone target
+  (#990).** A `CloneVolume` that failed after a re-dispatch keeps its target
+  row because the carrier may already be published. Admins can now run
+  `chvctl volume force-reclaim-clone-target <volume-id> --confirm` (or `POST
+  /v1/volumes/reclaim-clone-target`) to have the owning node perform a
+  read-only artifact probe and, only when no carrier and no in-flight `.part`
+  is observed, delete the retained target and journal a `ReclaimCloneTarget`
+  audit operation in one transaction. A probe transport failure is retryable
+  and removes nothing; the probe is point-in-time, so a later clone retry can
+  still race the freed id.
 
 ### Fixed
 - **Detached volumes can be restored and have snapshots deleted without a

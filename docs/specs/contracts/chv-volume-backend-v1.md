@@ -281,6 +281,22 @@ Read-only observation.
   generation. A report never advances `attachment_generation`; only an
   applied report advances `state_revision`.
 
+### 4.7.1 `stat_artifact` (read-only existence probe)
+
+A strictly read-only probe of a clone/snapshot carrier, used by the control
+plane to decide whether a retained clone target's artifact can be reclaimed.
+
+- **Input:** `volume_id`, `backend_class`, `locator`.
+- **Postcondition:** returns whether the published carrier exists, whether an
+  in-flight temporary sibling exists (`.{dest}.{pid}.part` in the same
+  directory), and the carrier size. Absence is a successful observation, not
+  `NOT_FOUND`.
+- **MUST NOT:** create, truncate, rename, or delete anything; acquire a lease
+  or session; write a cache entry or advance a volume generation.
+- A backend that cannot enumerate artifacts MUST refuse with a typed
+  capability error naming the unsupported class — never `NOT_FOUND`, which
+  would read as "absent".
+
 ### 4.8 `report_attachment_state`
 
 Optional consumer attestation, available only when the backend advertises

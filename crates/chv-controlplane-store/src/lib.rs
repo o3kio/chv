@@ -125,8 +125,9 @@ pub use operations::{
     snapshot_name_from_correlation, snapshot_op_for_operation_type, volume_topology_revert_target,
     AdoptedAcceptance, AutoOperationCreateInput, AutoOperationKey, CloneRefusalCompletion,
     CloneRetentionReason, CloneTargetDiscard, CreateVmFailureCompletion, OperationCreateInput,
-    OperationRepository, OperationStatusUpdateInput, SnapshotIntentClear, TerminalCompletion,
-    TerminalStatusGuard, VolumeTopologyRevert,
+    OperationRepository, OperationStatusUpdateInput, ReclaimCloneTarget,
+    ReclaimCloneTargetCandidate, ReclaimCloneTargetOutcome, SnapshotIntentClear,
+    TerminalCompletion, TerminalStatusGuard, VolumeTopologyRevert,
 };
 pub use placement::{
     PlacementCandidate, PlacementDecision, PlacementError, PlacementPolicy, PlacementRefusal,

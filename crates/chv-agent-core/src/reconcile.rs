@@ -3975,6 +3975,12 @@ mod tests {
         ) -> Result<Response<chv_stord_api::chv_stord_api::Result>, Status> {
             Err(Status::unimplemented(""))
         }
+        async fn stat_volume(
+            &self,
+            _req: Request<chv_stord_api::chv_stord_api::StatVolumeRequest>,
+        ) -> Result<Response<chv_stord_api::chv_stord_api::StatVolumeResponse>, Status> {
+            Err(Status::unimplemented(""))
+        }
         async fn get_volume_health(
             &self,
             _req: Request<chv_stord_api::chv_stord_api::VolumeHealthRequest>,

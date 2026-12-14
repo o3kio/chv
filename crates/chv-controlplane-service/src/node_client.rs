@@ -1337,6 +1337,54 @@ impl NodeClient {
         result
     }
 
+    /// #990: read-only artifact probe relayed to the agent's
+    /// `ProbeVolumeArtifact`. The response is the observed fact set; an
+    /// unavailable node/agent stays a retryable [`ChvError::BackendUnavailable`]
+    /// so the caller can never treat an unreachable probe as absence.
+    pub async fn probe_volume_artifact(
+        &mut self,
+        node_id: &str,
+        volume_id: &str,
+        backend_class: &str,
+        locator: &str,
+        operation_id: &str,
+    ) -> Result<proto::ProbeVolumeArtifactResponse, ChvError> {
+        let req = proto::ProbeVolumeArtifactRequest {
+            meta: Some(proto::RequestMeta {
+                operation_id: operation_id.to_string(),
+                requested_by: "control-plane".to_string(),
+                target_node_id: node_id.to_string(),
+                desired_state_version: String::new(),
+                request_unix_ms: now_unix_ms(),
+            }),
+            node_id: node_id.to_string(),
+            volume_id: volume_id.to_string(),
+            locator: locator.to_string(),
+            backend_class: backend_class.to_string(),
+        };
+        let method = "probe_volume_artifact";
+        let span = tracing::info_span!("probe_volume_artifact", operation_id);
+        self.circuit_breaker.check(method)?;
+        let result = with_timeout(
+            self.lifecycle
+                .probe_volume_artifact(with_operation_id_metadata(
+                    req,
+                    operation_id,
+                    &self.auth_token,
+                ))
+                .instrument(span),
+            "agent",
+            method,
+        )
+        .await;
+        match &result {
+            Ok(_) => self.circuit_breaker.record_success(method),
+            Err(ChvError::BackendUnavailable { .. }) => self.circuit_breaker.record_failure(method),
+            Err(_) => {}
+        };
+        result
+    }
+
     /// #947: read one core-managed execution operation's Core journal state
     /// from the owning agent (`GetOperationStatus`).
     ///
@@ -3054,6 +3102,14 @@ mod tests {
                         &self,
                         _request: tonic::Request<proto::GetOperationStatusRequest>,
                     ) -> Result<tonic::Response<proto::GetOperationStatusResponse>, tonic::Status>
+                    {
+                        Err(tonic::Status::unimplemented("not exercised by this test"))
+                    }
+
+                    async fn probe_volume_artifact(
+                        &self,
+                        _request: tonic::Request<proto::ProbeVolumeArtifactRequest>,
+                    ) -> Result<tonic::Response<proto::ProbeVolumeArtifactResponse>, tonic::Status>
                     {
                         Err(tonic::Status::unimplemented("not exercised by this test"))
                     }

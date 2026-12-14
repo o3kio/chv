@@ -4758,6 +4758,246 @@ async fn test_complete_clone_refusal_requires_a_single_dispatch() {
     }
 }
 
+/// #990: mark a seeded clone target's operation terminal-Failed and
+/// re-dispatched so the operator reclaim is eligible.
+async fn mark_reclaimable(pool: &StorePool, operation_id: &str) {
+    sqlx::query(
+        "UPDATE operations SET status = 'Failed', error_code = 'CLONE_CAPACITY', \
+         error_message = 'clone refused after re-dispatch', dispatch_attempts = 2 \
+         WHERE operation_id = ?",
+    )
+    .bind(operation_id)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+fn reclaim_input<'a>(operation_id: &'a str) -> ReclaimCloneTarget<'a> {
+    ReclaimCloneTarget {
+        volume_id: "vol-990-dst",
+        source_volume_id: "vol-990-src",
+        clone_operation_id: operation_id,
+        actor: "admin-990",
+        now_unix_ms: 3000,
+    }
+}
+
+#[tokio::test]
+async fn test_complete_reclaimed_clone_target_deletes_and_audits_in_one_tx() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let repo = seed_clone_refusal(&pool, "op-990", "vol-990-src", "vol-990-dst").await;
+    mark_reclaimable(&pool, "op-990").await;
+
+    let outcome = repo
+        .complete_reclaimed_clone_target(&reclaim_input("op-990"))
+        .await
+        .unwrap();
+    let audit_id = match outcome {
+        ReclaimCloneTargetOutcome::Reclaimed { audit_operation_id } => audit_operation_id,
+        other => panic!("expected Reclaimed, got {other:?}"),
+    };
+
+    let volume_rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM volumes WHERE volume_id = 'vol-990-dst'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let vds_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM volume_desired_state WHERE volume_id = 'vol-990-dst'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(volume_rows, 0, "the target must be gone from volumes");
+    assert_eq!(
+        vds_rows, 0,
+        "the target must be gone from volume_desired_state"
+    );
+    let source: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM volumes WHERE volume_id = 'vol-990-src'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(source, 1, "the source must be untouched");
+
+    let audit: (String, String, String, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT operation_type, status, requested_by, resource_id, correlation_id \
+         FROM operations WHERE operation_id = ?",
+    )
+    .bind(&audit_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(audit.0, "ReclaimCloneTarget");
+    assert_eq!(audit.1, "Succeeded");
+    assert_eq!(audit.2, "admin-990");
+    assert_eq!(audit.3.as_deref(), Some("vol-990-dst"));
+    assert_eq!(audit.4.as_deref(), Some("reclaim_of=op-990"));
+
+    // Replay finds the target gone and writes no second audit row.
+    let replay = repo
+        .complete_reclaimed_clone_target(&reclaim_input("op-990"))
+        .await
+        .unwrap();
+    assert!(matches!(replay, ReclaimCloneTargetOutcome::Retained(_)));
+    let audit_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM operations WHERE operation_type = 'ReclaimCloneTarget'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        audit_rows, 1,
+        "a replay must not journal a second audit row"
+    );
+
+    // The reclaimed id is reusable by a fresh clone operation.
+    let retry = DesiredStateRepository::new(pool.clone())
+        .materialize_clone_target(
+            &ResourceId::new("vol-990-src").unwrap(),
+            &clone_target_spec("vol-990-dst", "op-990-fresh"),
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        retry.created,
+        "a fresh clone operation must be able to reuse the reclaimed id"
+    );
+}
+
+#[tokio::test]
+async fn test_complete_reclaimed_clone_target_guard_matrix_retains_everything() {
+    let cases = [
+        "operation-still-running",
+        "single-dispatch",
+        "source-mismatch",
+        "target-has-observed-state",
+        "child-clone-intent-exists",
+        "live-dependent-clone-operation",
+        "other-volume-operation-running",
+    ];
+
+    for case in cases {
+        let test_db = TestDb::new().await;
+        let pool = test_db.pool.clone();
+        let operation_id = format!("op-990-{case}");
+        let repo = seed_clone_refusal(&pool, &operation_id, "vol-990-src", "vol-990-dst").await;
+        mark_reclaimable(&pool, &operation_id).await;
+        let mut input = reclaim_input(&operation_id);
+
+        match case {
+            "operation-still-running" => {
+                sqlx::query("UPDATE operations SET status = 'Running' WHERE operation_id = ?")
+                    .bind(&operation_id)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            "single-dispatch" => {
+                sqlx::query("UPDATE operations SET dispatch_attempts = 1 WHERE operation_id = ?")
+                    .bind(&operation_id)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            "source-mismatch" => input.source_volume_id = "vol-990-other",
+            "target-has-observed-state" => {
+                sqlx::query(
+                    "INSERT INTO volume_observed_state \
+                     (volume_id, observed_generation, runtime_status) \
+                     VALUES ('vol-990-dst', 7, 'Available')",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            "child-clone-intent-exists" => {
+                seed_clone_source_volume(&pool, "vol-990-child", 1024).await;
+                sqlx::query(
+                    "INSERT INTO volume_desired_state \
+                     (volume_id, desired_generation, clone_source_volume_id) \
+                     VALUES ('vol-990-child', 8, 'vol-990-dst')",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            "live-dependent-clone-operation" => {
+                sqlx::query(
+                    "INSERT INTO operations \
+                     (operation_id, idempotency_key, resource_kind, resource_id, \
+                      operation_type, status, correlation_id) \
+                     VALUES ('op-990-dependent', 'idem-op-990-dependent', 'volume', \
+                             'vol-990-child', 'CloneVolume', 'Running', 'source=vol-990-dst')",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            "other-volume-operation-running" => {
+                sqlx::query(
+                    "INSERT INTO operations \
+                     (operation_id, idempotency_key, resource_kind, resource_id, \
+                      operation_type, status) \
+                     VALUES ('op-990-other', 'idem-op-990-other', 'volume', \
+                             'vol-990-dst', 'ResizeVolume', 'Pending')",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            _ => unreachable!(),
+        }
+
+        let outcome = repo.complete_reclaimed_clone_target(&input).await.unwrap();
+        assert!(
+            matches!(outcome, ReclaimCloneTargetOutcome::Retained(_)),
+            "{case}: expected retention, got {outcome:?}"
+        );
+        let target: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM volumes WHERE volume_id = 'vol-990-dst'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(target, 1, "{case}: the target must be retained");
+        let audits: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM operations WHERE operation_type = 'ReclaimCloneTarget'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(audits, 0, "{case}: no audit row may be written");
+    }
+}
+
+#[tokio::test]
+async fn test_complete_reclaimed_clone_target_lost_race_audits_once() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let repo = seed_clone_refusal(&pool, "op-990-race", "vol-990-src", "vol-990-dst").await;
+    mark_reclaimable(&pool, "op-990-race").await;
+
+    let input = reclaim_input("op-990-race");
+    let a = repo.complete_reclaimed_clone_target(&input);
+    let b = repo.complete_reclaimed_clone_target(&input);
+    let (a, b) = tokio::join!(a, b);
+    let a = a.unwrap();
+    let b = b.unwrap();
+    let reclaimed = usize::from(matches!(a, ReclaimCloneTargetOutcome::Reclaimed { .. }))
+        + usize::from(matches!(b, ReclaimCloneTargetOutcome::Reclaimed { .. }));
+    assert_eq!(reclaimed, 1, "exactly one racer may reclaim: {a:?} {b:?}");
+    let audits: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM operations WHERE operation_type = 'ReclaimCloneTarget'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(audits, 1, "the lost race must not journal a second audit");
+}
+
 /// #979 round 2: the dispatch counter increments per attempt and retry
 /// scheduling never resets it.
 #[tokio::test]

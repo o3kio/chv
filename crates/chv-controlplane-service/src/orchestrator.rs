@@ -15307,6 +15307,15 @@ mod tests {
 
     #[tonic::async_trait]
     impl proto::lifecycle_service_server::LifecycleService for MockLifecycleAgent {
+        /// #990: the reclaim probe is not exercised by the orchestrator
+        /// mocks.
+        async fn probe_volume_artifact(
+            &self,
+            _request: tonic::Request<proto::ProbeVolumeArtifactRequest>,
+        ) -> Result<tonic::Response<proto::ProbeVolumeArtifactResponse>, tonic::Status> {
+            Err(tonic::Status::unimplemented(""))
+        }
+
         /// #947: answer from the programmable status knob, echoing the
         /// request identity (unless the test overrides it) the way the real
         /// agent echoes its journal row.
