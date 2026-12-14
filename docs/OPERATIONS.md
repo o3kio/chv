@@ -535,17 +535,18 @@ What the observation means:
 
 How to confirm:
 
-- The agent logs `volume health degraded` (with `health_status` and
-  `last_error`) when it checks a volume's health and it is not `healthy`/`ok`;
-  stord's `GetVolumeHealth` for the volume id answers
+- stord's `GetVolumeHealth` for the volume id answers
   `degraded`/`backend_state=degraded` with `last_error` beginning
-  `NFS_CAPACITY_EXHAUSTED: …`.
-- Check free space on the export (or the quota) directly; `NFS_LOW_SPACE`
-  warnings may precede the refusal.
-- Match the same `NFS_CAPACITY_EXHAUSTED: …` reason in the stord journal and in
-  the refused operation's terminal error. A fresh observation always
-  corresponds to such a refusal; `unknown` after a restart does not mean
-  healthy.
+  `NFS_CAPACITY_EXHAUSTED: …` while the observation is fresh. That surface is
+  consulted only when the volume has no live session; a live session's own
+  `health` probe still wins.
+- stord logs `recorded a degraded capacity observation` with the volume id and
+  the `NFS_CAPACITY_EXHAUSTED` code when it records one.
+- Check free space on the export (or the quota) directly, and match the full
+  `NFS_CAPACITY_EXHAUSTED: …` reason in the refused operation's terminal error.
+  A fresh observation always corresponds to such a refusal.
+- After a stord restart `GetVolumeHealth` can read `unknown` before the next
+  refusal; that is "no fresh observation", not healthy.
 
 How it clears:
 
