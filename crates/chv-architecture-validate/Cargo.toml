@@ -9,7 +9,7 @@ publish = false
 chv-controlplane-types = { path = "../chv-controlplane-types" }
 serde = { workspace = true }
 serde_json = { workspace = true }
-serde-saphyr = { version = "2.0", default-features = false, features = ["serialize", "deserialize"] }
+serde-saphyr = { version = "3.0", default-features = false, features = ["serialize", "deserialize"] }
 thiserror = { workspace = true }
 time = { workspace = true }
 jsonschema = { version = "0.49", default-features = false }
