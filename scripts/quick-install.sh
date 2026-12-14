@@ -780,6 +780,41 @@ ensure_runtime_contract() {
 }
 
 # -----------------------------------------------------------------------------
+# Cloud Hypervisor edk2 UEFI firmware (#1002)
+# -----------------------------------------------------------------------------
+# Same pin and contract as scripts/install.sh: firmware boot is the supported
+# profile, the artifact is size+digest verified, and an existing mismatch
+# (including the legacy 134536-byte rust-hypervisor-firmware file) is replaced
+# atomically or the install fails closed. Release, asset, size and digest move
+# together.
+FIRMWARE_RELEASE="ch-97eeb7b09"
+FIRMWARE_ASSET="CLOUDHV.fd"
+FIRMWARE_SIZE=4194304
+FIRMWARE_SHA256="dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624"
+FIRMWARE_URL="https://github.com/cloud-hypervisor/edk2/releases/download/${FIRMWARE_RELEASE}/${FIRMWARE_ASSET}"
+FIRMWARE_PATH="${CHV_DATA_DIR}/hypervisor-fw"
+
+## True for a real regular file matching the pinned size and digest. Symlinks
+## and an absent pin never match: they take the verified replacement path.
+firmware_matches_pin() {
+    local path="$1" actual_size actual_sha
+    [ -f "$path" ] && [ ! -L "$path" ] || return 1
+    actual_size=$(stat -c%s "$path" 2>/dev/null) || return 1
+    [ "$actual_size" -eq "$FIRMWARE_SIZE" ] || return 1
+    actual_sha=$(sha256sum "$path" 2>/dev/null | awk '{print $1}') || return 1
+    [ "$actual_sha" = "$FIRMWARE_SHA256" ]
+}
+
+## A content match with root:root 0600 would be unreadable by the service user.
+firmware_normalize_ownership() {
+    local path="$1"
+    chown "${CHV_USER}:${CHV_USER}" "$path" \
+        || fatal "Failed to set firmware ownership ${CHV_USER}:${CHV_USER} on ${path}; VMs cannot start until it is readable."
+    chmod 0644 "$path" \
+        || fatal "Failed to set firmware mode 0644 on ${path}; VMs cannot start until it is readable."
+}
+
+# -----------------------------------------------------------------------------
 # Cloud Hypervisor (shape-independent from install.sh: qualified-pin digests,
 # D6 option (b), #448 campaign — docs/evidence/vmm-requalification/v53.0/)
 # -----------------------------------------------------------------------------
@@ -910,6 +945,97 @@ install_cloud_hypervisor() {
         install -m 0755 "$remote_tmp" /usr/local/bin/ch-remote
         rm -f "$remote_tmp"
         info "ch-remote installed: $(ch-remote --version 2>/dev/null || echo v${chv_version})"
+    fi
+}
+
+# -----------------------------------------------------------------------------
+# Firmware provisioning (#1002)
+# -----------------------------------------------------------------------------
+install_firmware() {
+    if [ "$CHV_ARCH" != "amd64" ]; then
+        # The pin is the x86_64 CLOUDHV.fd asset. Do not install a wrong-arch
+        # artifact; the release pipeline has no arm64 CHV assets today either.
+        warn "Firmware install is only wired for amd64 (${FIRMWARE_ASSET} ${FIRMWARE_RELEASE}); skipping."
+        warn "Firmware-boot VMs will not start until the pinned x86_64 firmware is installed at ${FIRMWARE_PATH}."
+        return
+    fi
+
+    info "Checking for Cloud Hypervisor edk2 UEFI firmware..."
+
+    # A directory, symlink to a directory, broken symlink, device or socket is
+    # not a usable firmware file. Refuse instead of moving a staged file
+    # inside it; a symlink to a regular file is replaced by the pin (-T below).
+    if { [ -e "$FIRMWARE_PATH" ] || [ -L "$FIRMWARE_PATH" ]; } && [ ! -f "$FIRMWARE_PATH" ]; then
+        fatal "Firmware destination ${FIRMWARE_PATH} exists but is not a regular file; refusing to replace it. Remove it or point it at a regular file."
+    fi
+
+    local replace_mismatch=0
+    if [ -f "$FIRMWARE_PATH" ]; then
+        if firmware_matches_pin "$FIRMWARE_PATH"; then
+            firmware_normalize_ownership "$FIRMWARE_PATH"
+            info "Firmware at ${FIRMWARE_PATH} matches the pinned ${FIRMWARE_RELEASE} (${FIRMWARE_ASSET}); keeping it (${CHV_USER}:${CHV_USER} 0644)."
+            return
+        fi
+        replace_mismatch=1
+        warn "Firmware at ${FIRMWARE_PATH} does not match the pinned ${FIRMWARE_RELEASE} (${FIRMWARE_ASSET})."
+        warn "Expected ${FIRMWARE_SIZE} bytes with sha256 ${FIRMWARE_SHA256};"
+        warn "replacing it with the verified pinned artifact."
+    fi
+
+    info "Downloading Cloud Hypervisor edk2 UEFI firmware ${FIRMWARE_RELEASE} (${FIRMWARE_ASSET}) ..."
+    info "URL: ${FIRMWARE_URL}"
+
+    local fw_tmp fw_new
+    fw_tmp=$(mktemp)
+    fw_new=""
+    if ! curl -fsSL --retry 3 --retry-delay 5 "$FIRMWARE_URL" -o "$fw_tmp"; then
+        rm -f "$fw_tmp"
+        if [ "$replace_mismatch" = "1" ]; then
+            fatal "Failed to download the pinned firmware from ${FIRMWARE_URL}; the existing firmware at ${FIRMWARE_PATH} is not the pinned ${FIRMWARE_RELEASE} artifact and was left untouched. Fix network access and re-run."
+        fi
+        warn "Failed to download firmware from ${FIRMWARE_URL}"
+        warn "No firmware will be present at ${FIRMWARE_PATH}: firmware-boot VMs will fail to start."
+        return
+    fi
+
+    local fw_bytes
+    fw_bytes=$(stat -c%s "$fw_tmp")
+    if [ "$fw_bytes" -ne "$FIRMWARE_SIZE" ]; then
+        rm -f "$fw_tmp"
+        fatal "Firmware ${FIRMWARE_RELEASE} (${FIRMWARE_ASSET}) size mismatch: expected ${FIRMWARE_SIZE} bytes, got ${fw_bytes}; aborting install."
+    fi
+    local fw_sha
+    fw_sha=$(sha256sum "$fw_tmp" | awk '{print $1}')
+    if [ "$fw_sha" != "$FIRMWARE_SHA256" ]; then
+        rm -f "$fw_tmp"
+        fatal "Firmware ${FIRMWARE_RELEASE} (${FIRMWARE_ASSET}) digest mismatch (expected ${FIRMWARE_SHA256}, got ${fw_sha}); aborting install."
+    fi
+
+    # Stage beside the destination and rename; every failure removes the
+    # staged file. -T keeps a directory destination from swallowing the file.
+    fw_new="${FIRMWARE_PATH}.new.$$"
+    if ! install -m 0644 "$fw_tmp" "$fw_new"; then
+        rm -f "$fw_tmp" "$fw_new"
+        fatal "Failed to stage firmware at ${fw_new}; aborting install."
+    fi
+    rm -f "$fw_tmp"
+    if ! chown "${CHV_USER}:${CHV_USER}" "$fw_new"; then
+        rm -f "$fw_new"
+        fatal "Failed to set firmware ownership ${CHV_USER}:${CHV_USER} on ${fw_new}; aborting install."
+    fi
+    if ! chmod 0644 "$fw_new"; then
+        rm -f "$fw_new"
+        fatal "Failed to set firmware mode 0644 on ${fw_new}; aborting install."
+    fi
+    if ! mv -fT -- "$fw_new" "$FIRMWARE_PATH"; then
+        rm -f "$fw_new"
+        fatal "Failed to install firmware at ${FIRMWARE_PATH} (for example a bind-mounted destination returning EBUSY); the staged file was removed and the install aborted."
+    fi
+
+    if [ "$replace_mismatch" = "1" ]; then
+        info "Mismatched firmware replaced with the verified pin -> ${FIRMWARE_PATH}"
+    else
+        info "Firmware downloaded and verified -> ${FIRMWARE_PATH}"
     fi
 }
 
@@ -2223,6 +2349,7 @@ main() {
     install_artifacts
     ensure_runtime_contract
     install_cloud_hypervisor
+    install_firmware
     # Resolve/persist the node id before minting the enrollment client cert:
     # its CN/SAN must equal the node id the inventory asserts.
     resolve_node_id

@@ -1046,4 +1046,44 @@ grep -qF 'install -m 0644 "$FW_PATH" /var/lib/chv/hypervisor-fw' "$preflight" \
     && pass "env-preflight installs and re-verifies /var/lib/chv/hypervisor-fw" \
     || fail "env-preflight no longer verifies the installed /var/lib/chv/hypervisor-fw"
 
+# The fresh-host lane must exercise the installer's pinned download, not the
+# unchecked /root/CLOUDHV.fd override. A staged override silently bypasses the
+# size/digest verification the installer now performs.
+if grep -nE '^[[:space:]]*[^#[:space:]].*root/CLOUDHV\.fd' "$fresh" >/dev/null 2>&1; then
+    fail "fresh-host stages /root/CLOUDHV.fd and bypasses the installer's pinned firmware path"
+else
+    pass "fresh-host does not stage the unchecked /root/CLOUDHV.fd override"
+fi
+
+# deploy.sh may still point at the qualification cache, but it must assert the
+# pin itself so a stale cache or hand-placed legacy artifact cannot reach a
+# scenario.
+grep -q '^QUAL_FIRMWARE_SIZE=4194304$' "$deploy" \
+    && grep -q '^QUAL_FIRMWARE_SHA256="dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624"$' "$deploy" \
+    && pass "deploy.sh pins the qualification firmware size and digest" \
+    || fail "deploy.sh would accept an unverified qualification firmware cache"
+grep -qF 'firmware size mismatch at' "$deploy" \
+    && grep -qF 'firmware digest mismatch at' "$deploy" \
+    && pass "deploy.sh fails closed on a stale/legacy qualification firmware" \
+    || fail "deploy.sh can deploy a scenario with an unverified firmware cache"
+
+# quick-install.sh is a supported install path and must provision the same pin
+# instead of leaving firmware to the (warning-only) package postinstall.
+grep -q '^install_firmware()' "$quick_installer" \
+    && pass "quick install defines install_firmware()" \
+    || fail "quick install does not provision the pinned firmware"
+grep -qE '^[[:space:]]*install_firmware$' "$quick_installer" \
+    && pass "quick install calls install_firmware()" \
+    || fail "quick install never calls install_firmware()"
+grep -q '^FIRMWARE_RELEASE="ch-97eeb7b09"$' "$quick_installer" \
+    && grep -q '^FIRMWARE_SIZE=4194304$' "$quick_installer" \
+    && grep -q '^FIRMWARE_SHA256="dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624"$' "$quick_installer" \
+    && pass "quick install pins the same edk2 firmware release/size/digest" \
+    || fail "quick install firmware pin diverges from the shipped installer"
+if grep -q 'rust-hypervisor-firmware/releases' "$quick_installer"; then
+    fail "quick install still downloads rust-hypervisor-firmware"
+else
+    pass "quick install does not download rust-hypervisor-firmware"
+fi
+
 exit "$rc"

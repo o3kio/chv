@@ -353,10 +353,11 @@ from the [Cloud Hypervisor edk2 `ch-97eeb7b09` release](https://github.com/cloud
 
 Verify the size and digest, then install it as `/var/lib/chv/hypervisor-fw`
 (mode `0644`, owner `chv:chv`) and restart `chv-agent` and `chv-stord` so
-respawned VMMs pick it up. Running `install.sh`/`quick-install.sh` on the host
-performs the same download and check. The `postinstall` script only warns when
-the file is missing or is the small legacy artifact; it never fails the package
-install.
+respawned VMMs pick it up. Running `install.sh` or `quick-install.sh` on the
+host performs the same pinned download and size/digest check (quick install is
+x86_64-only for this artifact and skips with a warning elsewhere). The
+`postinstall` script only warns when the file is missing or is the small legacy
+artifact; it never fails the package install.
 
 Firmware-boot images must carry an EFI system partition and bootloader after
 this change; images with only a BIOS boot partition need explicit direct-kernel

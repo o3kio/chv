@@ -192,6 +192,14 @@ unknown firmware. On a host with no firmware, a failed download still only
 warns; VMs that request firmware then fail to start with
 `firmware not found: /var/lib/chv/hypervisor-fw`.
 
+`scripts/quick-install.sh` provisions the same artifact through the same
+contract: it pins `ch-97eeb7b09` / `CLOUDHV.fd` / 4194304 bytes / the SHA-256
+above, keeps a matching file (normalising it to `chv:chv` `0644`), atomically
+replaces a mismatch, and aborts if a replacement cannot be verified. The pin is
+the x86_64 asset, so quick install warns and skips firmware provisioning on
+non-amd64 hosts instead of installing a wrong-architecture file; it does not
+honour the `/root/CLOUDHV.fd` override (that is an `install.sh` escape hatch).
+
 Firmware boot is UEFI: the image must carry an EFI system partition and a
 bootloader. Images that only have a BIOS boot partition need explicit
 direct-kernel boot; there is no silent fallback between firmware and

@@ -36,6 +36,7 @@ the no-nginx lab variant, read the
 | Privileges | `root` (the installer refuses otherwise) |
 | Virtualization | KVM with a working `/dev/kvm` |
 | VMM | Cloud Hypervisor v53.0 + `ch-remote` 53.0; the installer keeps a host pair already at that pin and replaces anything else |
+| Firmware | Cloud Hypervisor edk2 UEFI `ch-97eeb7b09` (`CLOUDHV.fd`, 4194304 bytes, SHA-256 verified) at `/var/lib/chv/hypervisor-fw`; a mismatch is replaced, and a failed verified replacement aborts the install |
 | Console | Serial console through the `:80` edge only |
 
 Nothing else is a support claim; see [the compatibility matrix](README.md#compatibility-matrix)

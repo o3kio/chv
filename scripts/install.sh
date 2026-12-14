@@ -1696,36 +1696,63 @@ download_base_image() {
     fi
 }
 
-# Set when /root/CLOUDHV.fd supplied the firmware; download_firmware() then
-# leaves it alone (the explicit override wins over the pinned download).
-FIRMWARE_OVERRIDE_USED="${FIRMWARE_OVERRIDE_USED:-0}"
+# Set only after a successful /root/CLOUDHV.fd copy; download_firmware() then
+# leaves the override alone (the explicit override wins over the pin). Always
+# reset here: an environment-supplied value must not skip firmware provisioning.
+FIRMWARE_OVERRIDE_USED=0
+
+## Reject a firmware destination that exists but is not a regular file
+## (directory, symlink to a directory, broken symlink, device, socket).
+## A symlink to a regular file is accepted: download_firmware() treats it as a
+## mismatch and mv -fT replaces the link itself, not its target.
+firmware_reject_non_regular_destination() {
+    local path="$1"
+    if { [ -e "$path" ] || [ -L "$path" ]; } && [ ! -f "$path" ]; then
+        fatal "Firmware destination ${path} exists but is not a regular file; refusing to replace it. Remove it or point it at a regular file."
+    fi
+}
 
 ## Explicit local firmware override. A firmware build dropped at
 ## /root/CLOUDHV.fd wins over the pinned download in download_firmware(),
-## which leaves it in place. The override is not digest-checked.
+## which leaves it in place. The override is not digest-checked. The optional
+## argument exists so tests can exercise the copy without writing /root.
+# shellcheck disable=SC2120  # install uses the default; tests pass a path.
 copy_firmware() {
-    if [ -f /root/CLOUDHV.fd ]; then
-        info "Using local firmware override /root/CLOUDHV.fd -> ${FIRMWARE_PATH} (unchecked local override)"
-        warn "The /root/CLOUDHV.fd override is not digest-checked; it wins over the pinned ${FIRMWARE_ASSET} (${FIRMWARE_RELEASE})."
-        cp /root/CLOUDHV.fd "${FIRMWARE_PATH}"
+    local override="${1:-/root/CLOUDHV.fd}"
+    if [ -f "$override" ]; then
+        info "Using local firmware override ${override} -> ${FIRMWARE_PATH} (unchecked local override)"
+        warn "The ${override} override is not digest-checked; it wins over the pinned ${FIRMWARE_ASSET} (${FIRMWARE_RELEASE})."
+        firmware_reject_non_regular_destination "$FIRMWARE_PATH"
+        cp "$override" "${FIRMWARE_PATH}"
         chown "${CHV_USER}:${CHV_USER}" "${FIRMWARE_PATH}"
         chmod 644 "${FIRMWARE_PATH}"
         FIRMWARE_OVERRIDE_USED=1
     else
-        info "No local firmware override at /root/CLOUDHV.fd; using the pinned download."
+        info "No local firmware override at ${override}; using the pinned download."
     fi
 }
 
-## True when an existing firmware file matches the pinned artifact for this
-## architecture (both size and digest). An absent pin never matches.
+## True when an existing firmware file is a real regular file matching the
+## pinned artifact for this architecture (both size and digest). Symlinks and
+## an absent pin never match, so they take the verified replacement path.
 firmware_matches_pin() {
     local path="$1" actual_size actual_sha
     [ -n "$FIRMWARE_SHA256" ] && [ -n "$FIRMWARE_SIZE" ] || return 1
-    [ -f "$path" ] || return 1
+    [ -f "$path" ] && [ ! -L "$path" ] || return 1
     actual_size=$(stat -c%s "$path" 2>/dev/null) || return 1
     [ "$actual_size" -eq "$FIRMWARE_SIZE" ] || return 1
     actual_sha=$(sha256sum "$path" 2>/dev/null | awk '{print $1}') || return 1
     [ "$actual_sha" = "$FIRMWARE_SHA256" ]
+}
+
+## Normalize a kept firmware file to the service user and mode. A content
+## match with root:root 0600 would otherwise be unreadable by chv-agent.
+firmware_normalize_ownership() {
+    local path="$1"
+    chown "${CHV_USER}:${CHV_USER}" "$path" \
+        || fatal "Failed to set firmware ownership ${CHV_USER}:${CHV_USER} on ${path}; VMs cannot start until it is readable"
+    chmod 0644 "$path" \
+        || fatal "Failed to set firmware mode 0644 on ${path}; VMs cannot start until it is readable"
 }
 
 
@@ -1740,6 +1767,8 @@ download_firmware() {
         return
     fi
 
+    firmware_reject_non_regular_destination "$FIRMWARE_PATH"
+
     local replace_mismatch=0
     if [ -f "$FIRMWARE_PATH" ]; then
         if [ -z "$FIRMWARE_SHA256" ] || [ -z "$FIRMWARE_SIZE" ]; then
@@ -1749,7 +1778,8 @@ download_firmware() {
             return
         fi
         if firmware_matches_pin "$FIRMWARE_PATH"; then
-            info "Firmware at ${FIRMWARE_PATH} matches the pinned ${FIRMWARE_RELEASE} (${FIRMWARE_ASSET}); keeping it."
+            firmware_normalize_ownership "$FIRMWARE_PATH"
+            info "Firmware at ${FIRMWARE_PATH} matches the pinned ${FIRMWARE_RELEASE} (${FIRMWARE_ASSET}); keeping it (${CHV_USER}:${CHV_USER} 0644)."
             return
         fi
         replace_mismatch=1
@@ -1769,6 +1799,7 @@ download_firmware() {
 
     local fw_tmp fw_new
     fw_tmp=$(mktemp)
+    fw_new=""
     if curl -fsSL --retry 3 --retry-delay 5 "$FIRMWARE_URL" -o "$fw_tmp"; then
         local fw_bytes
         fw_bytes=$(stat -c%s "$fw_tmp")
@@ -1781,16 +1812,30 @@ download_firmware() {
             fatal "Firmware ${FIRMWARE_RELEASE} (${FIRMWARE_ASSET}) digest mismatch (expected ${FIRMWARE_SHA256}); aborting install"
         fi
         # Stage beside the destination and rename, so a failed copy never
-        # leaves a partial firmware at ${FIRMWARE_PATH}.
+        # leaves a partial firmware at ${FIRMWARE_PATH}. Every failure path
+        # removes the staged file.
         fw_new="${FIRMWARE_PATH}.new.$$"
         if ! install -m 644 "$fw_tmp" "$fw_new"; then
             rm -f "$fw_tmp" "$fw_new"
             fatal "Failed to stage firmware at ${fw_new}; aborting install"
         fi
         rm -f "$fw_tmp"
-        chown "${CHV_USER}:${CHV_USER}" "$fw_new"
-        chmod 644 "$fw_new"
-        mv -f "$fw_new" "$FIRMWARE_PATH"
+        if ! chown "${CHV_USER}:${CHV_USER}" "$fw_new"; then
+            rm -f "$fw_new"
+            fatal "Failed to set firmware ownership ${CHV_USER}:${CHV_USER} on ${fw_new}; aborting install"
+        fi
+        if ! chmod 0644 "$fw_new"; then
+            rm -f "$fw_new"
+            fatal "Failed to set firmware mode 0644 on ${fw_new}; aborting install"
+        fi
+        # -T asserts that ${FIRMWARE_PATH} is a file, not a directory target:
+        # without it a directory destination would swallow the staged file and
+        # still "succeed". A bind mount fails with EBUSY; the staged file is
+        # removed and the install aborts.
+        if ! mv -fT -- "$fw_new" "$FIRMWARE_PATH"; then
+            rm -f "$fw_new"
+            fatal "Failed to install firmware at ${FIRMWARE_PATH} (for example a bind-mounted destination returning EBUSY); the staged file was removed and the install aborted"
+        fi
         local fw_size
         fw_size=$(du -h "$FIRMWARE_PATH" | cut -f1)
         if [ "$replace_mismatch" = "1" ]; then

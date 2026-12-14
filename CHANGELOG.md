@@ -49,9 +49,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keeping an unknown firmware if that download cannot be verified. The
   package postinstall warns when the file is missing or is the legacy
   artifact; it never fails the package install.
+  `scripts/quick-install.sh` provisions the same pin through the same
+  size/digest/upgrade contract (x86_64; it warns and skips on other arches),
+  and the real-KVM `env-preflight.sh` now verifies and installs the same
+  artifact instead of overwriting it with the legacy 0.5.0 file.
   Firmware-boot images now need an EFI system partition and bootloader;
   BIOS-only images require explicit direct-kernel boot, with no silent
   fallback.
+  The boot-liveness guard from #1002 — do not report `Running` when the guest
+  never executes, and surface a typed boot failure — is **not** part of this
+  change; it is tracked in #1032.
 - **The audited clone-target reclaim works through the shipped `chv-stord`
   backend shape (#1014).** `chv-stord` erases the selected backend to
   `Box<dyn StorageBackend>`, and the blanket forwarding impl did not forward

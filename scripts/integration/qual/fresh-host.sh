@@ -467,10 +467,12 @@ prepare_root() {
     if [ -s "$cached_image" ]; then
         cp "$cached_image" "${CURRENT_ROOT}/root/noble-server-cloudimg-amd64.img"
     fi
-    local cached_fw="${CHV_QUAL_ROOT}/hypervisor-fw"
-    if [ -s "$cached_fw" ]; then
-        cp "$cached_fw" "${CURRENT_ROOT}/root/CLOUDHV.fd"
-    fi
+    # Do NOT stage the cached firmware as /root/CLOUDHV.fd: install.sh treats
+    # that as the unchecked winning override, so the fresh-host lane would
+    # never exercise the installer's pinned download/size/digest path (#1002).
+    # The container has network; install.sh fetches and verifies the pin.
+    # deploy.sh may still use ${CHV_QUAL_ROOT}/hypervisor-fw, which
+    # env-preflight.sh verifies and deploy.sh asserts again before use.
     # The uninstall/purge leg uses the candidate's own quick-install.sh; the
     # #556 leg uses the separately pinned published copy.
     cp "${REPO_ROOT}/scripts/quick-install.sh" "${CURRENT_ROOT}/root/fresh-host/quick-install-local.sh"

@@ -86,7 +86,18 @@ done
 [ "$(id -u)" -eq 0 ] || qual_die "must run as root"
 [ -e /dev/kvm ] || qual_die "/dev/kvm missing — run env-preflight.sh on a KVM host"
 [ -x /usr/bin/cloud-hypervisor ] || qual_die "/usr/bin/cloud-hypervisor missing — run env-preflight.sh"
-[ -s "${CHV_QUAL_ROOT}/hypervisor-fw" ] || qual_die "firmware missing — run env-preflight.sh"
+# Firmware identity: deploy.sh deliberately uses the qualification cache
+# (env-preflight.sh verifies it), but assert the pin again so a stale cache or
+# a hand-placed legacy artifact cannot reach a scenario (#1002).
+QUAL_FIRMWARE_PATH="${CHV_QUAL_ROOT}/hypervisor-fw"
+QUAL_FIRMWARE_SIZE=4194304
+QUAL_FIRMWARE_SHA256="dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624"
+[ -s "$QUAL_FIRMWARE_PATH" ] || qual_die "firmware missing — run env-preflight.sh"
+[ "$(stat -c%s "$QUAL_FIRMWARE_PATH")" -eq "$QUAL_FIRMWARE_SIZE" ] \
+    || qual_die "firmware size mismatch at ${QUAL_FIRMWARE_PATH} (expected ${QUAL_FIRMWARE_SIZE} bytes) — run env-preflight.sh"
+[ "$(sha256_of "$QUAL_FIRMWARE_PATH")" = "$QUAL_FIRMWARE_SHA256" ] \
+    || qual_die "firmware digest mismatch at ${QUAL_FIRMWARE_PATH} — run env-preflight.sh"
+qual_pass "qualification firmware matches the pinned Cloud Hypervisor edk2 artifact (${QUAL_FIRMWARE_SHA256})"
 [ -s "${CHV_QUAL_ROOT}/images/${GUEST_IMAGE}" ] || qual_die "guest image missing — run env-preflight.sh"
 for b in chv-controlplane chv-agent chv-stord chv-nwd chvctl; do
     [ -x "${BINARY_DIR}/${b}" ] || qual_die "binary missing: ${BINARY_DIR}/${b} — run env-preflight.sh --stage-binaries"
