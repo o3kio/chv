@@ -780,7 +780,7 @@ class CellHvCorePackagingTests(unittest.TestCase):
             )
             stub.chmod(0o755)
             env = dict(os.environ)
-            env["PATH"] = f"{bin_dir}:{env['PATH']}"
+            env["PATH"] = f"{bin_dir}:{env.get('PATH', os.defpath)}"
             for state, rc, want_out, want_rc in cases:
                 env["STUB_STATE"] = state
                 env["STUB_RC"] = rc
