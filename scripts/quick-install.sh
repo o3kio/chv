@@ -951,12 +951,70 @@ install_cloud_hypervisor() {
 # -----------------------------------------------------------------------------
 # Firmware provisioning (#1002)
 # -----------------------------------------------------------------------------
+## A destination that exists but is not a regular file (directory, symlink to
+## a directory, broken symlink, device) must be refused. A symlink to a
+## regular file is accepted and replaced as a link by firmware_atomic_install.
+firmware_reject_non_regular_destination() {
+    local path="$1"
+    if { [ -e "$path" ] || [ -L "$path" ]; } && [ ! -f "$path" ]; then
+        fatal "Firmware destination ${path} exists but is not a regular file; refusing to replace it. Remove it or point it at a regular file."
+    fi
+}
+
+## Atomically install a firmware source at $dest. CHV_DATA_DIR is owned and
+## writable by the chv service user, so a predictable `$dest.new.$$` staging
+## name lets that user pre-create a symlink to a directory and make
+## install/chown/chmod/mv write through it. Create a fresh root-only (0700)
+## staging directory with mktemp -d on the destination filesystem instead,
+## stage a validated regular non-symlink file inside it, and rename with -T.
+## The staging directory is removed on every success and failure path.
+## remove_src=1 deletes a caller-owned download temp file after staging.
+firmware_atomic_install() {
+    local src="$1" dest="$2" remove_src="${3:-0}"
+    local dest_dir stage_dir stage
+    dest_dir="${dest%/*}"
+    [ "$dest_dir" != "$dest" ] || dest_dir="."
+    if ! stage_dir=$(mktemp -d "${dest_dir}/.chv-fw.XXXXXXXX"); then
+        if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
+        fatal "Failed to create a staging directory beside ${dest}; aborting install."
+    fi
+    if ! chmod 0700 "$stage_dir"; then
+        rm -rf -- "$stage_dir"
+        if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
+        fatal "Failed to restrict the firmware staging directory ${stage_dir}; aborting install."
+    fi
+    stage="${stage_dir}/hypervisor-fw"
+    if ! install -m 0644 -T -- "$src" "$stage"; then
+        rm -rf -- "$stage_dir"
+        if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
+        fatal "Failed to stage firmware at ${stage}; aborting install."
+    fi
+    if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
+    if [ -L "$stage" ] || [ ! -f "$stage" ]; then
+        rm -rf -- "$stage_dir"
+        fatal "Staged firmware ${stage} is not a regular file; aborting install."
+    fi
+    if ! chown "${CHV_USER}:${CHV_USER}" "$stage"; then
+        rm -rf -- "$stage_dir"
+        fatal "Failed to set firmware ownership ${CHV_USER}:${CHV_USER} on ${stage}; aborting install."
+    fi
+    if ! chmod 0644 "$stage"; then
+        rm -rf -- "$stage_dir"
+        fatal "Failed to set firmware mode 0644 on ${stage}; aborting install."
+    fi
+    if ! mv -fT -- "$stage" "$dest"; then
+        rm -rf -- "$stage_dir"
+        fatal "Failed to install firmware at ${dest} (for example a bind-mounted destination returning EBUSY); the staging directory was removed and the install aborted."
+    fi
+    rm -rf -- "$stage_dir"
+}
+
 install_firmware() {
     if [ "$CHV_ARCH" != "amd64" ]; then
         # The pin is the x86_64 CLOUDHV.fd asset. Do not install a wrong-arch
         # artifact; the release pipeline has no arm64 CHV assets today either.
-        warn "Firmware install is only wired for amd64 (${FIRMWARE_ASSET} ${FIRMWARE_RELEASE}); skipping."
-        warn "Firmware-boot VMs will not start until the pinned x86_64 firmware is installed at ${FIRMWARE_PATH}."
+        warn "quick-install provisioned firmware only for amd64 (${FIRMWARE_ASSET} ${FIRMWARE_RELEASE}); skipping on ${CHV_ARCH}."
+        warn "It does not install a native firmware for this architecture; install a verified native firmware at ${FIRMWARE_PATH} manually."
         return
     fi
 
@@ -965,9 +1023,7 @@ install_firmware() {
     # A directory, symlink to a directory, broken symlink, device or socket is
     # not a usable firmware file. Refuse instead of moving a staged file
     # inside it; a symlink to a regular file is replaced by the pin (-T below).
-    if { [ -e "$FIRMWARE_PATH" ] || [ -L "$FIRMWARE_PATH" ]; } && [ ! -f "$FIRMWARE_PATH" ]; then
-        fatal "Firmware destination ${FIRMWARE_PATH} exists but is not a regular file; refusing to replace it. Remove it or point it at a regular file."
-    fi
+    firmware_reject_non_regular_destination "$FIRMWARE_PATH"
 
     local replace_mismatch=0
     if [ -f "$FIRMWARE_PATH" ]; then
@@ -985,9 +1041,8 @@ install_firmware() {
     info "Downloading Cloud Hypervisor edk2 UEFI firmware ${FIRMWARE_RELEASE} (${FIRMWARE_ASSET}) ..."
     info "URL: ${FIRMWARE_URL}"
 
-    local fw_tmp fw_new
+    local fw_tmp
     fw_tmp=$(mktemp)
-    fw_new=""
     if ! curl -fsSL --retry 3 --retry-delay 5 "$FIRMWARE_URL" -o "$fw_tmp"; then
         rm -f "$fw_tmp"
         if [ "$replace_mismatch" = "1" ]; then
@@ -1011,26 +1066,9 @@ install_firmware() {
         fatal "Firmware ${FIRMWARE_RELEASE} (${FIRMWARE_ASSET}) digest mismatch (expected ${FIRMWARE_SHA256}, got ${fw_sha}); aborting install."
     fi
 
-    # Stage beside the destination and rename; every failure removes the
-    # staged file. -T keeps a directory destination from swallowing the file.
-    fw_new="${FIRMWARE_PATH}.new.$$"
-    if ! install -m 0644 "$fw_tmp" "$fw_new"; then
-        rm -f "$fw_tmp" "$fw_new"
-        fatal "Failed to stage firmware at ${fw_new}; aborting install."
-    fi
-    rm -f "$fw_tmp"
-    if ! chown "${CHV_USER}:${CHV_USER}" "$fw_new"; then
-        rm -f "$fw_new"
-        fatal "Failed to set firmware ownership ${CHV_USER}:${CHV_USER} on ${fw_new}; aborting install."
-    fi
-    if ! chmod 0644 "$fw_new"; then
-        rm -f "$fw_new"
-        fatal "Failed to set firmware mode 0644 on ${fw_new}; aborting install."
-    fi
-    if ! mv -fT -- "$fw_new" "$FIRMWARE_PATH"; then
-        rm -f "$fw_new"
-        fatal "Failed to install firmware at ${FIRMWARE_PATH} (for example a bind-mounted destination returning EBUSY); the staged file was removed and the install aborted."
-    fi
+    # Install through a root-only staging directory (no predictable name in
+    # the chv-writable data directory); it removes the download temp.
+    firmware_atomic_install "$fw_tmp" "$FIRMWARE_PATH" 1
 
     if [ "$replace_mismatch" = "1" ]; then
         info "Mismatched firmware replaced with the verified pin -> ${FIRMWARE_PATH}"

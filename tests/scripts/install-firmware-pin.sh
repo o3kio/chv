@@ -289,7 +289,7 @@ esac
 # A symlink to a regular file is accepted as a destination and replaced by the
 # pinned regular file: mv -fT replaces the link, never its target.
 prepare_link_file_dest() {
-    head -c "${FIRMWARE_SIZE}" /dev/zero > target.fd
+    printf 'link target untouched\n' > target.fd
     ln -s target.fd hypervisor-fw
 }
 out=""
@@ -299,6 +299,43 @@ run_download link-file-dest good prepare_link_file_dest
 [ ! -L "${WORK}/link-file-dest/hypervisor-fw" ] || FAIL "symlink-to-file destination was kept as a symlink"
 [ "$(sha256sum "${WORK}/link-file-dest/hypervisor-fw" | awk '{print $1}')" = "${ZERO_SHA}" ] \
     || FAIL "symlink-to-file destination was not replaced with the pinned body"
+[ "$(cat "${WORK}/link-file-dest/target.fd")" = "link target untouched" ] \
+    || FAIL "symlink-to-file replacement modified the link target"
+
+# Predictable-name staging attack (#1002 delta review): /var/lib/chv is owned
+# by the chv service user, so a pre-created ${FIRMWARE_PATH}.new.$$ directory
+# must never be used as the staging target. The installer now uses a fresh
+# root-only mktemp directory; the attacker-controlled path stays untouched and
+# no staging directory is left behind.
+PREDICTABLE="$$"
+prepare_predictable_dir() { mkdir -p "hypervisor-fw.new.${PREDICTABLE}"; }
+out=""
+run_download predictable-dir good prepare_predictable_dir
+[ "${status}" -eq 0 ] || FAIL "a pre-created predictable staging directory broke the install: ${out}"
+[ -d "${WORK}/predictable-dir/hypervisor-fw.new.${PREDICTABLE}" ] \
+    || FAIL "installer removed the pre-created predictable path instead of ignoring it"
+[ -z "$(find "${WORK}/predictable-dir/hypervisor-fw.new.${PREDICTABLE}" -mindepth 1 -print -quit)" ] \
+    || FAIL "installer wrote through the pre-created predictable staging directory"
+[ "$(sha256sum "${WORK}/predictable-dir/hypervisor-fw" | awk '{print $1}')" = "${ZERO_SHA}" ] \
+    || FAIL "install did not land the verified firmware beside the predictable path"
+[ -z "$(find "${WORK}/predictable-dir" -maxdepth 1 -name '.chv-fw.*' -print -quit)" ] \
+    || FAIL "install left a root-only firmware staging directory behind"
+
+# The same pre-created name as a symlink to a directory must not be written
+# through either.
+prepare_predictable_link() {
+    mkdir -p predictable-target
+    ln -s predictable-target "hypervisor-fw.new.${PREDICTABLE}"
+}
+out=""
+run_download predictable-link good prepare_predictable_link
+[ "${status}" -eq 0 ] || FAIL "a pre-created predictable staging symlink broke the install: ${out}"
+[ -z "$(find "${WORK}/predictable-link/predictable-target" -mindepth 1 -print -quit)" ] \
+    || FAIL "installer wrote through the predictable staging symlink target"
+[ "$(sha256sum "${WORK}/predictable-link/hypervisor-fw" | awk '{print $1}')" = "${ZERO_SHA}" ] \
+    || FAIL "install did not land the verified firmware beside the predictable symlink"
+[ -z "$(find "${WORK}/predictable-link" -maxdepth 1 -name '.chv-fw.*' -print -quit)" ] \
+    || FAIL "install left a root-only firmware staging directory behind"
 
 # copy_firmware(): an explicitly supplied override wins, is logged as
 # unchecked, and download_firmware() leaves it alone (curl must not run).
@@ -333,6 +370,37 @@ case "$(cat "${WORK}/override.log")" in
     *"override; leaving it"*) ;;
     *) FAIL "download_firmware did not leave the override in place; output: $(cat "${WORK}/override.log")" ;;
 esac
+
+# The override must use the same atomic path: a symlink at the destination is
+# replaced as a link and its target is never written through.
+mkdir -p "${WORK}/override-link"
+printf 'local override firmware\n' > "${WORK}/override-link/CLOUDHV.fd"
+printf 'override target untouched\n' > "${WORK}/override-link/target.fd"
+ln -s target.fd "${WORK}/override-link/hypervisor-fw"
+set +e
+(
+    # shellcheck disable=SC2034  # consumed by the sourced installer.
+    CHV_DATA_DIR="${WORK}/override-link"
+    # shellcheck disable=SC2034  # consumed by the sourced installer.
+    FIRMWARE_PATH="${WORK}/override-link/hypervisor-fw"
+    # shellcheck disable=SC2317  # invoked indirectly by copy_firmware.
+    chown() { :; }
+    # shellcheck disable=SC2317  # invoked indirectly by copy_firmware.
+    chmod() { :; }
+    # shellcheck disable=SC2317  # invoked indirectly by copy_firmware.
+    curl() { echo "curl must not run" >&2; return 1; }
+    copy_firmware "${WORK}/override-link/CLOUDHV.fd"
+    download_firmware
+) > "${WORK}/override-link.log" 2>&1
+status=$?
+set -e
+[ "${status}" -eq 0 ] || FAIL "override symlink path failed: $(cat "${WORK}/override-link.log")"
+[ -f "${WORK}/override-link/hypervisor-fw" ] || FAIL "override symlink destination is not a regular file"
+[ ! -L "${WORK}/override-link/hypervisor-fw" ] || FAIL "override kept the destination as a symlink"
+[ "$(cat "${WORK}/override-link/hypervisor-fw")" = "local override firmware" ] \
+    || FAIL "override did not install its content over the link"
+[ "$(cat "${WORK}/override-link/target.fd")" = "override target untouched" ] \
+    || FAIL "override wrote through the symlink into its target"
 
 if [ "${failures}" -ne 0 ]; then
     echo "${failures} firmware pin contract failure(s)." >&2

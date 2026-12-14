@@ -185,8 +185,10 @@ digest check** (the installer logs it as an unchecked local override).
 An existing `/var/lib/chv/hypervisor-fw` is re-verified on every run: if it
 matches the pinned size and digest it is kept, and if it does not (for example
 the legacy 134536-byte rust-hypervisor-firmware artifact from an older install)
-the installer replaces it with the verified pinned download, staged beside the
-destination and renamed into place. If that replacement cannot be downloaded
+the installer replaces it with the verified pinned download, staged in a fresh
+root-only (`0700`) temporary directory beside the destination and renamed into
+place (`mv -fT`), so it never follows a pre-created symlink in the
+`chv`-writable data directory. If that replacement cannot be downloaded
 and verified, the install aborts with an explicit error rather than keeping an
 unknown firmware. On a host with no firmware, a failed download still only
 warns; VMs that request firmware then fail to start with

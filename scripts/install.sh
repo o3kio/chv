@@ -1703,13 +1703,65 @@ FIRMWARE_OVERRIDE_USED=0
 
 ## Reject a firmware destination that exists but is not a regular file
 ## (directory, symlink to a directory, broken symlink, device, socket).
-## A symlink to a regular file is accepted: download_firmware() treats it as a
-## mismatch and mv -fT replaces the link itself, not its target.
+## A symlink to a regular file is accepted: firmware_atomic_install() treats
+## it as a mismatch and mv -fT replaces the link itself, not its target.
 firmware_reject_non_regular_destination() {
     local path="$1"
     if { [ -e "$path" ] || [ -L "$path" ]; } && [ ! -f "$path" ]; then
         fatal "Firmware destination ${path} exists but is not a regular file; refusing to replace it. Remove it or point it at a regular file."
     fi
+}
+
+## Atomically install a firmware source at $dest. /var/lib/chv is owned and
+## writable by the chv service user, so a predictable `$dest.new.$$` staging
+## name lets that user pre-create a symlink to a directory and make
+## install/chown/chmod/mv write through it. Instead create a fresh root-only
+## (0700) staging directory with mktemp -d on the destination filesystem,
+## stage a validated regular non-symlink file inside it, and rename with
+## -T. The staging directory is removed on every success and failure path.
+## remove_src=1 deletes a caller-owned download temp file after staging.
+firmware_atomic_install() {
+    local src="$1" dest="$2" remove_src="${3:-0}"
+    local dest_dir stage_dir stage
+    dest_dir="${dest%/*}"
+    [ "$dest_dir" != "$dest" ] || dest_dir="."
+    if ! stage_dir=$(mktemp -d "${dest_dir}/.chv-fw.XXXXXXXX"); then
+        if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
+        fatal "Failed to create a staging directory beside ${dest}; aborting install"
+    fi
+    if ! chmod 0700 "$stage_dir"; then
+        rm -rf -- "$stage_dir"
+        if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
+        fatal "Failed to restrict the firmware staging directory ${stage_dir}; aborting install"
+    fi
+    stage="${stage_dir}/hypervisor-fw"
+    if ! install -m 0644 -T -- "$src" "$stage"; then
+        rm -rf -- "$stage_dir"
+        if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
+        fatal "Failed to stage firmware at ${stage}; aborting install"
+    fi
+    if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
+    if [ -L "$stage" ] || [ ! -f "$stage" ]; then
+        rm -rf -- "$stage_dir"
+        fatal "Staged firmware ${stage} is not a regular file; aborting install"
+    fi
+    if ! chown "${CHV_USER}:${CHV_USER}" "$stage"; then
+        rm -rf -- "$stage_dir"
+        fatal "Failed to set firmware ownership ${CHV_USER}:${CHV_USER} on ${stage}; aborting install"
+    fi
+    if ! chmod 0644 "$stage"; then
+        rm -rf -- "$stage_dir"
+        fatal "Failed to set firmware mode 0644 on ${stage}; aborting install"
+    fi
+    # -T asserts that $dest is a file, not a directory target: without it a
+    # directory destination would swallow the staged file and still "succeed".
+    # A bind mount fails with EBUSY; the staging directory is removed and the
+    # install aborts. A symlink at $dest is replaced as a link.
+    if ! mv -fT -- "$stage" "$dest"; then
+        rm -rf -- "$stage_dir"
+        fatal "Failed to install firmware at ${dest} (for example a bind-mounted destination returning EBUSY); the staging directory was removed and the install aborted"
+    fi
+    rm -rf -- "$stage_dir"
 }
 
 ## Explicit local firmware override. A firmware build dropped at
@@ -1723,9 +1775,9 @@ copy_firmware() {
         info "Using local firmware override ${override} -> ${FIRMWARE_PATH} (unchecked local override)"
         warn "The ${override} override is not digest-checked; it wins over the pinned ${FIRMWARE_ASSET} (${FIRMWARE_RELEASE})."
         firmware_reject_non_regular_destination "$FIRMWARE_PATH"
-        cp "$override" "${FIRMWARE_PATH}"
-        chown "${CHV_USER}:${CHV_USER}" "${FIRMWARE_PATH}"
-        chmod 644 "${FIRMWARE_PATH}"
+        # Same atomic path as the pinned download: a symlink at the
+        # destination is replaced as a link, never written through.
+        firmware_atomic_install "$override" "$FIRMWARE_PATH"
         FIRMWARE_OVERRIDE_USED=1
     else
         info "No local firmware override at ${override}; using the pinned download."
@@ -1797,9 +1849,8 @@ download_firmware() {
         return
     fi
 
-    local fw_tmp fw_new
+    local fw_tmp
     fw_tmp=$(mktemp)
-    fw_new=""
     if curl -fsSL --retry 3 --retry-delay 5 "$FIRMWARE_URL" -o "$fw_tmp"; then
         local fw_bytes
         fw_bytes=$(stat -c%s "$fw_tmp")
@@ -1811,31 +1862,9 @@ download_firmware() {
             rm -f "$fw_tmp"
             fatal "Firmware ${FIRMWARE_RELEASE} (${FIRMWARE_ASSET}) digest mismatch (expected ${FIRMWARE_SHA256}); aborting install"
         fi
-        # Stage beside the destination and rename, so a failed copy never
-        # leaves a partial firmware at ${FIRMWARE_PATH}. Every failure path
-        # removes the staged file.
-        fw_new="${FIRMWARE_PATH}.new.$$"
-        if ! install -m 644 "$fw_tmp" "$fw_new"; then
-            rm -f "$fw_tmp" "$fw_new"
-            fatal "Failed to stage firmware at ${fw_new}; aborting install"
-        fi
-        rm -f "$fw_tmp"
-        if ! chown "${CHV_USER}:${CHV_USER}" "$fw_new"; then
-            rm -f "$fw_new"
-            fatal "Failed to set firmware ownership ${CHV_USER}:${CHV_USER} on ${fw_new}; aborting install"
-        fi
-        if ! chmod 0644 "$fw_new"; then
-            rm -f "$fw_new"
-            fatal "Failed to set firmware mode 0644 on ${fw_new}; aborting install"
-        fi
-        # -T asserts that ${FIRMWARE_PATH} is a file, not a directory target:
-        # without it a directory destination would swallow the staged file and
-        # still "succeed". A bind mount fails with EBUSY; the staged file is
-        # removed and the install aborts.
-        if ! mv -fT -- "$fw_new" "$FIRMWARE_PATH"; then
-            rm -f "$fw_new"
-            fatal "Failed to install firmware at ${FIRMWARE_PATH} (for example a bind-mounted destination returning EBUSY); the staged file was removed and the install aborted"
-        fi
+        # Install through a root-only staging directory (no predictable name
+        # in the chv-writable data directory); it removes the download temp.
+        firmware_atomic_install "$fw_tmp" "$FIRMWARE_PATH" 1
         local fw_size
         fw_size=$(du -h "$FIRMWARE_PATH" | cut -f1)
         if [ "$replace_mismatch" = "1" ]; then

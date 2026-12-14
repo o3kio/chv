@@ -103,7 +103,7 @@ run_install() {
 out=""
 if run_install arm64 arm64 good; then
     case "${out}" in
-        *"only wired for amd64"*) ;;
+        *"provisioned firmware only for amd64"*) ;;
         *) FAIL "arm64 install did not warn about the amd64-only pin; output: ${out}" ;;
     esac
     [ ! -e "${WORK}/arm64/hypervisor-fw" ] || FAIL "arm64 install wrote the x86_64 firmware"
@@ -225,7 +225,7 @@ fi
 # A symlink to a regular file is replaced by the pinned regular file: mv -fT
 # replaces the link itself, never its target.
 prepare_link_file_dest() {
-    head -c "${FIRMWARE_SIZE}" /dev/zero > target.fd
+    printf 'link target untouched\n' > target.fd
     ln -s target.fd hypervisor-fw
 }
 out=""
@@ -234,8 +234,46 @@ if run_install link-file-dest amd64 good prepare_link_file_dest; then
     [ ! -L "${WORK}/link-file-dest/hypervisor-fw" ] || FAIL "symlink-to-file destination was kept as a symlink"
     [ "$(sha256sum "${WORK}/link-file-dest/hypervisor-fw" | awk '{print $1}')" = "${ZERO_SHA}" ] \
         || FAIL "symlink-to-file destination was not replaced with the pinned body"
+    [ "$(cat "${WORK}/link-file-dest/target.fd")" = "link target untouched" ] \
+        || FAIL "symlink-to-file replacement modified the link target"
 else
     FAIL "a symlink-to-regular-file destination failed: ${out}"
+fi
+
+# Predictable-name staging attack (#1002 delta review): pre-create
+# ${FIRMWARE_PATH}.new.$$ as a directory and as a symlink-to-directory. The
+# installer must use a root-only mktemp directory instead, leave the
+# attacker's path untouched, and remove its own staging directory.
+PREDICTABLE="$$"
+prepare_predictable_dir() { mkdir -p "hypervisor-fw.new.${PREDICTABLE}"; }
+out=""
+if run_install predictable-dir amd64 good prepare_predictable_dir; then
+    [ -d "${WORK}/predictable-dir/hypervisor-fw.new.${PREDICTABLE}" ] \
+        || FAIL "installer removed the pre-created predictable path instead of ignoring it"
+    [ -z "$(find "${WORK}/predictable-dir/hypervisor-fw.new.${PREDICTABLE}" -mindepth 1 -print -quit)" ] \
+        || FAIL "installer wrote through the pre-created predictable staging directory"
+    [ "$(sha256sum "${WORK}/predictable-dir/hypervisor-fw" | awk '{print $1}')" = "${ZERO_SHA}" ] \
+        || FAIL "install did not land the verified firmware beside the predictable path"
+    [ -z "$(find "${WORK}/predictable-dir" -maxdepth 1 -name '.chv-fw.*' -print -quit)" ] \
+        || FAIL "install left a root-only firmware staging directory behind"
+else
+    FAIL "a pre-created predictable staging directory broke the install: ${out}"
+fi
+
+prepare_predictable_link() {
+    mkdir -p predictable-target
+    ln -s predictable-target "hypervisor-fw.new.${PREDICTABLE}"
+}
+out=""
+if run_install predictable-link amd64 good prepare_predictable_link; then
+    [ -z "$(find "${WORK}/predictable-link/predictable-target" -mindepth 1 -print -quit)" ] \
+        || FAIL "installer wrote through the predictable staging symlink target"
+    [ "$(sha256sum "${WORK}/predictable-link/hypervisor-fw" | awk '{print $1}')" = "${ZERO_SHA}" ] \
+        || FAIL "install did not land the verified firmware beside the predictable symlink"
+    [ -z "$(find "${WORK}/predictable-link" -maxdepth 1 -name '.chv-fw.*' -print -quit)" ] \
+        || FAIL "install left a root-only firmware staging directory behind"
+else
+    FAIL "a pre-created predictable staging symlink broke the install: ${out}"
 fi
 
 if [ "${failures}" -ne 0 ]; then
