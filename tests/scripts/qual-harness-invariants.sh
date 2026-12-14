@@ -1791,14 +1791,32 @@ else
     good_rc=$?
     set -e
     owner_uid="$(stat -c '%u' "$good_dir")"
-    if [ "$good_rc" -eq 0 ]; then
-        if [ "$owner_uid" = "0" ]; then
+    if [ "$owner_uid" = "0" ]; then
+        if [ "$good_rc" -eq 0 ]; then
             pass "path checker accepts a root-owned 0755 temp dir"
         else
-            pass "path checker accepts a non-chv-owned 0755 temp dir (non-root run)"
+            fail "path checker rejected a root-owned 0755 dir ${good_dir}: ${good_out}"
         fi
+    elif id chv >/dev/null 2>&1; then
+        # A non-root, non-chv owner with no group/other write is safe; only
+        # the chv-ownership rules are scoped to that account.
+        if [ "$good_rc" -eq 0 ]; then
+            pass "path checker accepts a non-chv-owned 0755 temp dir (non-root run)"
+        else
+            fail "path checker rejected a safe non-chv 0755 dir ${good_dir}: ${good_out}"
+        fi
+    elif [ "$(id -u)" -eq 0 ]; then
+        # Root could not create a non-root dir; unreachable, but keep a clear
+        # failure rather than silently passing.
+        fail "unexpected: root created a non-root-owned temp dir ${good_dir}"
+    elif [ "$good_rc" -ne 0 ] \
+        && printf '%s' "$good_out" | grep -q 'not root-owned .* no chv account'; then
+        # GitHub-hosted runners have no chv account and run the harness as a
+        # non-root uid, so the fail-closed target check is the only leg we can
+        # exercise. Assert it rather than pretending a 0755 dir passes.
+        pass "path checker fails closed for a non-root dir without a chv account"
     else
-        fail "path checker rejected a safe 0755 dir ${good_dir}: ${good_out}"
+        fail "path checker did not fail closed for a non-root dir without a chv account (rc=${good_rc}): ${good_out}"
     fi
     rm -rf -- "$good_dir"
 
