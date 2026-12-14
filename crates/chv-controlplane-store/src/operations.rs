@@ -351,8 +351,8 @@ WHERE operation_id = $1
 ///
 /// The guard is the exact operation plus this VM and the submit-acked
 /// `Succeeded` source status: a replay (already `Failed`) matches no row and
-/// releases nothing, and an in-flight `Accepted`/`Running`/`RetryPending`
-/// row is never touched because the dispatcher owns it. Both the production
+/// releases nothing, and any non-`Succeeded` row is excluded, so an in-flight
+/// row (the dispatcher's to settle) is never touched. Both the production
 /// BFF literal (`CreateVm`) and the legacy journaled literal (`create`) are
 /// accepted, matching the #969 selection predicate.
 const COMPLETE_CREATE_EFFECT_FAILED_STATUS_SQL: &str = r#"
@@ -1938,9 +1938,9 @@ impl OperationRepository {
     /// The guard ([`COMPLETE_CREATE_EFFECT_FAILED_STATUS_SQL`]) is the exact
     /// operation id plus this VM, the create-family operation type, and the
     /// submit-acked `Succeeded` source status. A replay (already `Failed`)
-    /// matches no row and releases nothing; an in-flight `Accepted` /
-    /// `Running` / `RetryPending` row is never rewritten because the
-    /// dispatcher owns it.
+    /// matches no row and releases nothing; any non-`Succeeded` row is
+    /// excluded, so an in-flight row (the dispatcher's to settle) is never
+    /// rewritten.
     ///
     /// The release predicate and generation-minting detach are identical to
     /// [`Self::complete_create_vm_failed`] (#1005): only a `Pending` boot

@@ -2888,11 +2888,11 @@ impl Orchestrator {
                 (SELECT o.desired_generation FROM operations o
                  WHERE o.resource_kind = 'vm' AND o.resource_id = vds.vm_id
                    AND o.operation_type IN ('create', 'CreateVm')
-                 ORDER BY o.requested_at ASC LIMIT 1) AS create_generation,
+                 ORDER BY o.requested_at ASC, o.operation_id ASC LIMIT 1) AS create_generation,
                 (SELECT o.operation_id FROM operations o
                  WHERE o.resource_kind = 'vm' AND o.resource_id = vds.vm_id
                    AND o.operation_type IN ('create', 'CreateVm')
-                 ORDER BY o.requested_at ASC LIMIT 1) AS create_operation_id,
+                 ORDER BY o.requested_at ASC, o.operation_id ASC LIMIT 1) AS create_operation_id,
                 (SELECT COUNT(*) FROM operations rd
                  WHERE rd.resource_kind = 'vm' AND rd.resource_id = vds.vm_id
                    AND rd.operation_type = 'RecreateVm') AS redrive_count,
@@ -3225,19 +3225,27 @@ impl Orchestrator {
             .map_err(|e| ChvError::Internal {
                 reason: format!("failed to record terminal create failure for {vm_id}: {e}"),
             })?;
-        if completion.status_applied && completion.detached_volumes > 0 {
-            info!(
-                vm_id,
-                operation_id = create_operation_id,
-                detached_volumes = completion.detached_volumes,
-                error_code,
-                "failed create corrected; never-materialised boot volumes released"
-            );
+        if completion.status_applied {
+            if completion.detached_volumes > 0 {
+                info!(
+                    vm_id,
+                    operation_id = create_operation_id,
+                    detached_volumes = completion.detached_volumes,
+                    error_code,
+                    "failed create corrected; never-materialised boot volumes released"
+                );
+            } else {
+                info!(
+                    vm_id,
+                    operation_id = create_operation_id,
+                    error_code,
+                    "failed create corrected; no never-materialised volumes to release"
+                );
+            }
         } else {
             debug!(
                 vm_id,
                 operation_id = create_operation_id,
-                status_applied = completion.status_applied,
                 detached_volumes = completion.detached_volumes,
                 "failed create correction applied no change"
             );
