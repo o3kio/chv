@@ -1001,4 +1001,49 @@ else
     printf '%s\n' "$bootstrap_out" >&2
 fi
 
+# ---------------------------------------------------------------------------
+# Firmware pin: the real-KVM lane must test the shipped UEFI firmware (#1002)
+# ---------------------------------------------------------------------------
+# env-preflight.sh used to cache and install rust-hypervisor-firmware 0.5.0,
+# overwriting the installer's pin with the 134536-byte artifact that reports
+# Running without booting the stock cloud image. Pin the edk2 UEFI artifact
+# and require the size/digest gates so the lane cannot silently regress.
+preflight="${QUAL}/env-preflight.sh"
+grep -q '^FW_RELEASE="ch-97eeb7b09"$' "$preflight" \
+    && pass "env-preflight pins the Cloud Hypervisor edk2 release" \
+    || fail "env-preflight no longer pins ch-97eeb7b09"
+grep -q '^FW_ASSET="CLOUDHV.fd"$' "$preflight" \
+    && pass "env-preflight pins the x86_64 CLOUDHV.fd asset" \
+    || fail "env-preflight no longer pins CLOUDHV.fd"
+grep -q '^FW_SIZE=4194304$' "$preflight" \
+    && pass "env-preflight pins the 4194304-byte firmware size" \
+    || fail "env-preflight no longer pins the firmware size"
+grep -q '^FW_SHA256="dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624"$' "$preflight" \
+    && pass "env-preflight pins the edk2 firmware sha256" \
+    || fail "env-preflight no longer pins the edk2 firmware sha256"
+grep -qF 'https://github.com/cloud-hypervisor/edk2/releases/download/${FW_RELEASE}/${FW_ASSET}' "$preflight" \
+    && pass "env-preflight downloads from the Cloud Hypervisor edk2 release" \
+    || fail "env-preflight firmware URL is not the Cloud Hypervisor edk2 release"
+if grep -q 'rust-hypervisor-firmware/releases' "$preflight"; then
+    fail "env-preflight still downloads the legacy rust-hypervisor-firmware"
+else
+    pass "env-preflight no longer downloads rust-hypervisor-firmware"
+fi
+if grep -q '4a0a1e97' "$preflight"; then
+    fail "env-preflight still asserts the stale M2.5 firmware digest prefix"
+else
+    pass "env-preflight dropped the stale M2.5 firmware digest assertion"
+fi
+grep -q '^qual_firmware_matches_pin()' "$preflight" \
+    && pass "env-preflight re-verifies an existing firmware cache" \
+    || fail "env-preflight lacks the idempotent firmware match check"
+grep -q 'firmware size mismatch' "$preflight" \
+    && grep -q 'firmware digest mismatch' "$preflight" \
+    && pass "env-preflight fails closed on firmware size/digest mismatch" \
+    || fail "env-preflight can accept an unverified firmware download"
+grep -qF 'install -m 0644 "$FW_PATH" /var/lib/chv/hypervisor-fw' "$preflight" \
+    && grep -qF 'INSTALLED_FW_SHA' "$preflight" \
+    && pass "env-preflight installs and re-verifies /var/lib/chv/hypervisor-fw" \
+    || fail "env-preflight no longer verifies the installed /var/lib/chv/hypervisor-fw"
+
 exit "$rc"

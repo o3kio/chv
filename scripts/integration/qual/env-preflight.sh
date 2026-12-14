@@ -7,7 +7,8 @@
 # Verifies / provides:
 #   - root + /dev/kvm
 #   - cloud-hypervisor v53.0 (pinned) at /usr/bin/cloud-hypervisor
-#   - rust-hypervisor-firmware 0.5.0 (pinned) under CHV_QUAL_ROOT
+#   - Cloud Hypervisor edk2 UEFI firmware ch-97eeb7b09 (pinned, x86_64)
+#     under CHV_QUAL_ROOT, re-verified and replaced when it differs
 #   - Ubuntu noble cloud image (qcow2) under CHV_QUAL_ROOT
 #   - host tools: openssl, curl, python3, htpasswd (apache2-utils), jq
 #   - records component digests for the evidence doc
@@ -18,7 +19,6 @@
 # Environment:
 #   CHV_QUAL_ROOT   persistent root (default: /var/lib/chv/qual)
 #   CHV_VERSION     pinned cloud-hypervisor version (default: v53.0)
-#   FW_VERSION      pinned rust-hypervisor-firmware version (default: 0.5.0)
 #   GUEST_IMAGE     guest seed filename (default: noble-server-cloudimg-amd64.img)
 
 set -euo pipefail
@@ -38,14 +38,17 @@ source "${SCRIPT_DIR}/lib.sh"
 
 CHV_QUAL_ROOT="${CHV_QUAL_ROOT:-/var/lib/chv/qual}"
 CHV_VERSION="${CHV_VERSION:-v53.0}"
-FW_VERSION="${FW_VERSION:-0.5.0}"
 GUEST_IMAGE="${GUEST_IMAGE:-noble-server-cloudimg-amd64.img}"
 
 CHV_URL="https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/${CHV_VERSION}/cloud-hypervisor-static"
-# NOTE: the firmware repository was renamed (rust-hypervisor-fw →
-# rust-hypervisor-firmware); the asset URL below is the current one,
-# verified reachable 2026-09-30 (prompt-04 plan §2).
-FW_URL="https://github.com/cloud-hypervisor/rust-hypervisor-firmware/releases/download/${FW_VERSION}/hypervisor-fw"
+# Cloud Hypervisor edk2 UEFI firmware pin (#1002). The qualification lanes
+# are x86_64, so only the CLOUDHV.fd asset is pinned here. Size and digest
+# move with the release tag; both are verified before any artifact is used.
+FW_RELEASE="ch-97eeb7b09"
+FW_ASSET="CLOUDHV.fd"
+FW_SIZE=4194304
+FW_SHA256="dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624"
+FW_URL="https://github.com/cloud-hypervisor/edk2/releases/download/${FW_RELEASE}/${FW_ASSET}"
 GUEST_URL="https://cloud-images.ubuntu.com/noble/current/${GUEST_IMAGE}"
 
 IMAGES_DIR="${CHV_QUAL_ROOT}/images"
@@ -140,24 +143,62 @@ esac
 qual_info "cloud-hypervisor sha256: $(sha256_of /usr/bin/cloud-hypervisor)"
 
 # ---------------------------------------------------------------------------
-# 4. rust-hypervisor-firmware (pinned)
+# 4. Cloud Hypervisor edk2 UEFI firmware (pinned, upgrade-safe)
 # ---------------------------------------------------------------------------
+# An upgraded runner may still carry the legacy rust-hypervisor-firmware
+# 0.5.0 artifact (134536 bytes), which reports Running but does not boot the
+# stock cloud image (#1002). Re-verify the cached file on every run: keep a
+# match, replace a mismatch, and fail closed if the replacement cannot be
+# verified.
+qual_firmware_matches_pin() {
+    local path="$1"
+    [ -s "$path" ] || return 1
+    [ "$(stat -c%s "$path")" -eq "$FW_SIZE" ] || return 1
+    [ "$(sha256_of "$path")" = "$FW_SHA256" ]
+}
+
 FW_PATH="${CHV_QUAL_ROOT}/hypervisor-fw"
-if [ ! -s "$FW_PATH" ]; then
-    qual_info "downloading rust-hypervisor-firmware ${FW_VERSION} ..."
-    curl -fsSL --retry 3 -o "$FW_PATH" "$FW_URL"
+if [ "$(uname -m)" != "x86_64" ]; then
+    qual_die "the qualification firmware pin (${FW_ASSET} ${FW_RELEASE}) is x86_64-only"
+fi
+if qual_firmware_matches_pin "$FW_PATH"; then
+    qual_pass "firmware matches pinned ${FW_RELEASE} (${FW_ASSET}, sha256 ${FW_SHA256})"
+else
+    if [ -e "$FW_PATH" ]; then
+        qual_warn "cached firmware at ${FW_PATH} does not match pinned ${FW_RELEASE}; replacing it"
+    fi
+    FW_TMP="${FW_PATH}.part"
+    rm -f "$FW_TMP"
+    qual_info "downloading Cloud Hypervisor edk2 UEFI firmware ${FW_RELEASE} (${FW_ASSET}) ..."
+    if ! curl -fsSL --retry 3 -o "$FW_TMP" "$FW_URL"; then
+        rm -f "$FW_TMP"
+        qual_die "failed to download pinned firmware ${FW_URL}; refusing to continue with an unverified artifact"
+    fi
+    FW_BYTES="$(stat -c%s "$FW_TMP")"
+    if [ "$FW_BYTES" -ne "$FW_SIZE" ]; then
+        rm -f "$FW_TMP"
+        qual_die "firmware size mismatch: expected ${FW_SIZE} bytes, got ${FW_BYTES}"
+    fi
+    FW_SHA="$(sha256_of "$FW_TMP")"
+    if [ "$FW_SHA" != "$FW_SHA256" ]; then
+        rm -f "$FW_TMP"
+        qual_die "firmware digest mismatch: expected ${FW_SHA256}, got ${FW_SHA}"
+    fi
+    chmod 0644 "$FW_TMP"
+    mv -f "$FW_TMP" "$FW_PATH"
+    qual_pass "firmware downloaded and verified (${FW_RELEASE}, ${FW_ASSET}, size ${FW_SIZE})"
 fi
 FW_SHA="$(sha256_of "$FW_PATH")"
-qual_pass "rust-hypervisor-firmware ${FW_VERSION} present (sha256 ${FW_SHA})"
-# M2.5 recorded this firmware digest with the prefix 4a0a1e97 — assert the
-# same artifact is in use.
 case "$FW_SHA" in
-    4a0a1e97*) qual_pass "firmware digest matches the M2.5-recorded prefix (4a0a1e97…)" ;;
-    *) qual_warn "firmware digest prefix differs from the M2.5 record (4a0a1e97…): ${FW_SHA}" ;;
+    "$FW_SHA256") qual_pass "firmware digest matches the pinned ${FW_RELEASE} record (${FW_SHA256})" ;;
+    *) qual_die "firmware digest mismatch: expected ${FW_SHA256}, got ${FW_SHA}" ;;
 esac
-install -m 0644 "$FW_PATH" /var/lib/chv/hypervisor-fw 2>/dev/null || {
-    mkdir -p /var/lib/chv && install -m 0644 "$FW_PATH" /var/lib/chv/hypervisor-fw
-}
+mkdir -p /var/lib/chv
+install -m 0644 "$FW_PATH" /var/lib/chv/hypervisor-fw
+INSTALLED_FW_SHA="$(sha256_of /var/lib/chv/hypervisor-fw)"
+[ "$INSTALLED_FW_SHA" = "$FW_SHA256" ] \
+    || qual_die "installed /var/lib/chv/hypervisor-fw digest mismatch: expected ${FW_SHA256}, got ${INSTALLED_FW_SHA}"
+qual_pass "installed verified firmware to /var/lib/chv/hypervisor-fw (sha256 ${INSTALLED_FW_SHA})"
 
 # ---------------------------------------------------------------------------
 # 5. Guest seed image (Ubuntu noble cloud image)
