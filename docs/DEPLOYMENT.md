@@ -39,7 +39,7 @@ the installer does not wait for guest boot).
 Pin the current candidate until `0.4.0` is stable:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/install.sh | sudo INSTALL_CHV_VERSION=0.4.0-rc.18 bash -s
+curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/install.sh | sudo INSTALL_CHV_VERSION=0.4.0-rc.19 bash -s
 ```
 
 Unpinned, the installer resolves the latest **stable** release, which is `0.3.0`
@@ -241,7 +241,7 @@ above remains the qualified path.
 Pin the current candidate until `0.4.0` is stable:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/quick-install.sh | sudo bash -s -- --version 0.4.0-rc.18
+curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/quick-install.sh | sudo bash -s -- --version 0.4.0-rc.19
 ```
 
 The unpinned command resolves `0.3.0` and fails closed because the script
@@ -249,7 +249,7 @@ requires v0.4.0+. A dry run of the pinned candidate changes nothing on the
 host:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/quick-install.sh | sudo bash -s -- --version 0.4.0-rc.18 --dry-run
+curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/quick-install.sh | sudo bash -s -- --version 0.4.0-rc.19 --dry-run
 ```
 
 The installer also provisions the pinned Cloud Hypervisor edk2 UEFI firmware

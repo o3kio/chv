@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Known issues
+
+- **A create can report `Running` without booting the guest (#1036).** A
+  create lands with `desired_power_state = Running` and the API reports
+  `Running`, but no `vm.boot` is issued: Cloud Hypervisor stays in `Created`,
+  the console is empty, and the guest only executes after an explicit
+  `chvctl vm start`. Pre-existing (not an rc.19 regression); the liveness
+  policy is #1032. Verify a VM by starting it and checking the console.
+- **The all-in-one tarball install does not install or refresh `chvctl`
+  (#1037).** The four daemons are replaced; `/usr/bin/chvctl` keeps the
+  previous commit (or is absent on a fresh host) until installed manually.
+
+## [0.4.0-rc.19] - 2026-12-14
+
+> Cumulative from `v0.4.0-rc.18` (`77017121`, 2026-12-12); 207 commits.
+> rc.19 replaces the superseded rc.18 as the stable-base candidate. It is a
+> pre-release: no qualification is claimed. The exact-tag real-KVM lane has
+> not run; fresh-host 4/4 passed locally at the tag (not a GitHub Actions
+> run); the Stage C window opened with the clean install on 2026-12-14 and
+> day 1 is recorded in `docs/release/current-status.md` and
+> `docs/evidence/production-readiness/v0.4.0-rc19/`.
+
 ### Added
 - **Core-managed `nfs` attach/detach (#869).** In `core-managed` authority
   mode the CP attach/detach carriers now become journaled `AttachVolume`/
@@ -202,6 +224,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Failed`/`INVALID_ARGUMENT` and terminalised on the first dispatch instead
   of exhausting retries as `DISPATCH_FAILED`; transport, lease, and stord open
   failures keep their existing status and retry behaviour.
+
+### Deferred
+
+- **Never-materialised boot-volume rows are not reclaimed in rc.19 (#974).**
+  The #1015 fix still releases a failed create's never-materialised boot
+  volume (`Detached`, fresh generation), but rc.19 deliberately keeps the
+  volume row. A `Pending` volume with no observation is not proof that the
+  Core/stord side never materialised storage, so row reclamation needs a
+  safe probe; tracked in #974 for post-rc.19.
 
 ## [0.4.0-rc.18] - 2026-12-12
 

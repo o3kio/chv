@@ -49,7 +49,9 @@
 > `v0.4.0-rc.18` was the stable-base candidate, published 2026-12-12 with a
 > green exact-tag real-KVM lane and an open Stage C window; it was **superseded
 > on 2026-12-14** by post-rc.18 product work and is not qualified.
-> `v0.4.0-rc.19` is the next stable-base candidate and has not been cut. See the
+> `v0.4.0-rc.19` was cut from the frozen tree at `8d7b3a94` and published on
+> 2026-12-14; its Stage C window opened with the clean install that day and the
+> exact-tag real-KVM lane has not run. It is not qualified. See the
 > [release status page](release/current-status.md) for the current candidate,
 > evidence, and window. rc.10's pre-window drills and
 > tag lanes are recorded in §5
@@ -785,8 +787,9 @@ found it.
   2026-12-04** when #815/#816 landed on `main`; rc.12 is not qualified. rc.13
   through rc.17 were superseded before completing their windows, and
   `v0.4.0-rc.18` was superseded as the stable base on 2026-12-14 after its
-  window opened but before completion (not qualified). `v0.4.0-rc.19` is the
-  next stable-base candidate and has not been cut.**
+  window opened but before completion (not qualified). `v0.4.0-rc.19` was
+  published on 2026-12-14 and opened its Stage C window that day, but its
+  exact-tag real-KVM lane has not run and it is not qualified.**
   `v0.3.0`, `v0.4.0-rc.1`, and `v0.4.0-rc.2` could lose API writes
   acknowledged during the install process lifetime (a direct `sqlite3` write
   unlinked the WAL the live control plane still held open); fixed in

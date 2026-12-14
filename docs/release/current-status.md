@@ -9,11 +9,11 @@
 | Item | Current state |
 |---|---|
 | Current stable | **v0.3.0**, served by [`releases/latest`](https://github.com/o3kio/chv/releases/latest). |
-| Latest published candidate | **v0.4.0-rc.18**, published 2026-12-12. It is the latest downloadable candidate, but it is **superseded as the stable base** (2026-12-14) by post-rc.18 product work. |
-| Candidate qualified? | **No.** rc.18 never completed its Stage C window and is superseded. `v0.4.0-rc.19` is the next stable-base candidate and has **not been cut**; no rc.19 lane has run and no qualification is claimed. |
-| Current support matrix | **[v0.4.0-rc.18](v0.4.0-rc.18-support-matrix.md)** (2026-12-12). It describes the rc.18 artifact only; there is no rc.19 matrix until the rc.19 artifact exists. The [rc.8 matrix](v0.4.0-rc.8-support-matrix.md) remains the historical record for rc.8. None is a qualification. |
-| Stage C window | rc.12: opened 2026-12-03T12:16:44Z; **closed 2026-12-04 without qualification**. rc.13: published 2026-12-05T23:57:27Z; **superseded 2026-12-06 before any clean install or field day**. rc.14: published 2026-12-06T10:10:04Z; **superseded 2026-12-06 before any clean install or field day**. rc.15: published 2026-12-06T17:14:12Z; **superseded 2026-12-07 before any clean install or field day**. rc.16: published 2026-12-07T12:47:33Z; **superseded 2026-12-08 before any clean install or field day**. rc.17: opened 2026-12-08 with its clean install; **superseded 2026-12-12 without a completed window**. rc.18: opened 2026-12-12 with the clean install; **superseded 2026-12-14 before window completion**. The next window **must restart with a clean rc.19 install**. |
-| Stable `v0.4.0` | **Not tagged.** It requires rc.19 to be cut from the frozen tree, exact-tag lanes on rc.19, a completed fresh 21–30 day window opened by a clean rc.19 install, and the stable promotion gate. |
+| Latest published candidate | **v0.4.0-rc.19**, published 2026-12-14T15:39:30Z at tag commit `8d7b3a94f4790c0a48318d865cd76097b45871ca` ([release](https://github.com/o3kio/chv/releases/tag/v0.4.0-rc.19)). It is a GitHub pre-release; `releases/latest` still resolves to `v0.3.0`. |
+| Candidate qualified? | **No.** rc.19 is cut and published, but the exact-tag real-KVM 6/6 lane has **not run** (no registered self-hosted runner; the local attempt was abandoned as non-evidence) and the fresh-host 4/4 lane passed **locally at the tag**, not in GitHub Actions. Day 1 of the Stage C window is recorded. No qualification is claimed. |
+| Current support matrix | **[v0.4.0-rc.18](v0.4.0-rc.18-support-matrix.md)** (2026-12-12). It describes the rc.18 artifact only; there is **no rc.19 support matrix yet**. The [rc.8 matrix](v0.4.0-rc.8-support-matrix.md) remains the historical record for rc.8. None is a qualification. |
+| Stage C window | rc.12: opened 2026-12-03T12:16:44Z; **closed 2026-12-04 without qualification**. rc.13–rc.16: published 2026-12-05…12-07; **each superseded before any clean install or field day**. rc.17: opened 2026-12-08 with its clean install; **superseded 2026-12-12 without a completed window**. rc.18: opened 2026-12-12 with the clean install; **superseded 2026-12-14 before window completion**. rc.19: **opened 2026-12-14T15:54:49Z** with the clean install of the published rc.19 artifacts; it must run 21–30 days and no completion is claimed. |
+| Stable `v0.4.0` | **Not tagged.** It requires exact-tag real-KVM 6/6 on rc.19 (not yet run), a completed fresh 21–30 day window opened by a clean rc.19 install, and the stable promotion gate. |
 
 rc.18 was cut from `77017121`, the docs-only release-prep merge on `931b82db`.
 Its product tree is the `931b82db` tree and includes:
@@ -38,22 +38,32 @@ delta is not docs-only: it carries the #1001–#1017 correctness wave (including
 restore/delete, partial resize, declared `image_type`, NFS capacity health,
 copy dispatch), volume reclaim/audit (#990), installer hardening (#932), the
 E04/E07 dispatch, O_DIRECT, snapshot-attribution and copy-time ENOSPC fixes
-(#935–#939), and dependency/CI updates (#1018, #1019, #1025, #1026). The
-in-flight Phase 0
-fixes #1002 (UEFI firmware boot) and #974 (boot-volume row reclaim) were not
-merged at this update; rc.19 must be cut after they land or explicitly freeze
-without them. Because the stable gate allows the stable-prep commit to differ
-from the final RC only in `docs/` + `CHANGELOG.md`, `check-rc-drift` fails from
-rc.18 and rc.18 cannot be promoted.
+(#935–#939), and dependency/CI updates (#1018, #1019, #1025, #1026).
+Post-rc.18 Phase 0 work:
+#1002 (UEFI firmware boot) merged via
+[#1030](https://github.com/o3kio/chv/pull/1030) and is in rc.19; #974 (safe
+boot-volume row reclaim) is **deferred past rc.19**, which keeps the #1015
+detach-at-fresh-generation fix and discloses the retained row. Because the
+stable gate allows the stable-prep commit to differ from the final RC only in
+`docs/` + `CHANGELOG.md`, `check-rc-drift` fails from rc.18 and rc.18 cannot be
+promoted.
 
-`v0.4.0-rc.19` is the next stable-base candidate. It has **not been cut**, no
-rc.19 lane has run, and no rc.19 support matrix exists. The plan is: freeze the
-product, cut rc.19 from the frozen tree, run exact-tag real-KVM (6/6) and
-fresh-host (4/4) lanes on the rc.19 ref, open a **fresh** 21–30 day Stage C
-window with a clean rc.19 install (the 2027-01-02 earliest-close date from
-rc.18 no longer applies), then promote only with zero blocker defects, an
-approved field report and support decision, a docs-only stable-prep delta, and
-a signed tag. See the [2026-12-14 amendment](../plans/2026-11-05-v0.4.0-field-qualification.md#amendment-2026-12-14-rc18--rc19--rc18-superseded-by-phase-0-product-fixes-rc19-is-the-stable-base-candidate).
+`v0.4.0-rc.19` was cut from the frozen tree at
+`8d7b3a94f4790c0a48318d865cd76097b45871ca` (207 commits after rc.18; first
+parent `8e5efaef`) and published as a pre-release on 2026-12-14T15:39:30Z. The
+signed tag, tarball checksum, tarball-checksum signature, `SHA256SUMS`
+signature, and every `.deb`/`.rpm` digest verify. The clean install on the test
+host completed at 2026-12-14T15:54:49Z and opened the **fresh rc.19 Stage C
+window**. The day-1 record is the [#857 create → start → delete drill](../evidence/production-readiness/v0.4.0-rc19/clean-install-day1.md).
+The exact-tag real-KVM 6/6 lane has **not run**: no self-hosted runner is
+registered, and the local attempt on the shared test host was abandoned as
+non-evidence (the lane's host-wide "one `cloud-hypervisor` process" assertion
+counts unrelated lab/CI VMs, and a control-plane restart raced the agent's
+one-shot enrollment, #1035). The fresh-host 4/4 lane passed locally at the tag
+with the workflow's own driver ([record](../evidence/production-readiness/v0.4.0-rc19/fresh-host-qualification.md));
+it is not a GitHub Actions run. A support matrix, the exact-tag KVM lane, and a
+GitHub Actions fresh-host run on the exact tag are still missing before
+promotion, unless the gate is explicitly amended. See the [2026-12-14 amendment](../plans/2026-11-05-v0.4.0-field-qualification.md#amendment-2026-12-14-rc18--rc19--rc18-superseded-by-phase-0-product-fixes-rc19-is-the-stable-base-candidate).
 
 rc.17 was published on 2026-12-08 from `f0a505bd`, which includes #855
 (succeeded-delete `vm_observed_state` convergence and VM-drift tombstone
@@ -110,30 +120,66 @@ No window completion is claimed.
 
 ## What should I install?
 
-Pin `0.4.0-rc.18` explicitly. It is the latest **published** candidate, but it
-is superseded as the stable base and does not qualify `v0.4.0`. There is no
-published rc.19 artifact yet; do not install or cite an rc.19 build that has
-not been released. The current stable `v0.3.0` predates the WebUI serving shape
-the current installer writes, and the quick installer refuses anything below
-`0.4.0`.
+Pin `0.4.0-rc.19` explicitly. It is the latest **published** candidate and the
+stable-base candidate, but it does not qualify `v0.4.0`. rc.18 is superseded
+and should not be used for new work. The current stable `v0.3.0` predates the
+WebUI serving shape the current installer writes, and the quick installer
+refuses anything below `0.4.0`.
 
 ```bash
-# Qualified installer path, pinned to the candidate.
+# Installer path, pinned to the candidate.
 curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/install.sh \
-  | sudo INSTALL_CHV_VERSION=0.4.0-rc.18 bash -s
+  | sudo INSTALL_CHV_VERSION=0.4.0-rc.19 bash -s
 ```
 
 ```bash
 # Lab path ([CONTAINER-VERIFIED]), pinned to the candidate.
 curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/quick-install.sh \
-  | sudo bash -s -- --version 0.4.0-rc.18
+  | sudo bash -s -- --version 0.4.0-rc.19
 ```
+
+**Known rc.19 defect on the create path (#1036):** a create lands with
+`desired_power_state = Running` and the API reports `Running`, but the guest is
+not booted until an explicit `chvctl vm start` (Cloud Hypervisor stays in
+`Created`). Verify a VM by starting it and checking `console.log`, not by the
+`Running` label alone. #1032 tracks the broader "do not report Running when
+the guest never executes" policy.
 
 Do **not** use an unpinned `install.sh`: it resolves `0.3.0`, which has no
 current WebUI. Do **not** use an unpinned `quick-install.sh`: it resolves
 `0.3.0` and fails its `0.4.0` floor. `install.sh` also has no `--help`; see the
 [installer reference](../install/installer-reference.md) before changing its
 environment variables.
+
+## rc.19 artifacts
+
+GitHub rewrites the RC filename version from `X.Y.Z-rc.N` to `X.Y.Z.rc.N`;
+the internal package version remains `0.4.0~rc.19`.
+
+| Artifact | Filename |
+|---|---|
+| Tarball | `chv-0.4.0-rc.19-linux-amd64.tar.gz` |
+| Control-plane deb | `chv-controlplane_0.4.0.rc.19_amd64.deb` |
+| Node deb | `chv-node_0.4.0.rc.19_amd64.deb` |
+| Monitor-agent deb | `chv-monitor-agent_0.4.0.rc.19_amd64.deb` |
+| CLI deb | `chvctl_0.4.0.rc.19_amd64.deb` |
+| Control-plane rpm | `chv-controlplane-0.4.0.rc.19-1.x86_64.rpm` |
+| Node rpm | `chv-node-0.4.0.rc.19-1.x86_64.rpm` |
+| Monitor-agent rpm | `chv-monitor-agent-0.4.0.rc.19-1.x86_64.rpm` |
+| CLI rpm | `chvctl-0.4.0.rc.19-1.x86_64.rpm` |
+| Package checksums | `SHA256SUMS` and `SHA256SUMS.sig` |
+| Tarball checksum | `chv-0.4.0-rc.19-linux-amd64.tar.gz.sha256` and `.sha256.sig` |
+| SBOMs | `sbom.spdx.json` and `sbom.cyclonedx.json` |
+
+The tarball SHA-256 is
+`91bcf5f0506db0a55ebca7714ba0205381176866464fe44fe014c12239c3b20c`. Both
+`.sig` assets verify against
+[`CHV-RELEASE-KEY.asc`](CHV-RELEASE-KEY.asc) (fingerprint
+`0F0F 4FC4 30EE 3A2D 5D32 33A8 D5AE B88E 373E 9107`), and every `.deb`/`.rpm`
+digest in `SHA256SUMS` matches. Release run
+[49317234150](https://github.com/o3kio/chv/actions/runs/49317234150) concluded
+`success`; rc.19 published with `prerelease=true` and `releases/latest` still
+resolves to `v0.3.0`.
 
 ## rc.18 artifacts
 
@@ -178,6 +224,18 @@ after publication, verifies the release's `prerelease` flag and that
 latest channel fails the release instead of passing silently. rc.18 published
 with `prerelease=true`, and `releases/latest` still resolves to `v0.3.0`.
 
+## Evidence for rc.19
+
+| Lane | Result | Environment |
+|---|---|---|
+| Exact-tag real-KVM lane (m4.3–m4.8, 6/6) | **Not run** | No self-hosted runner is registered (`actions/runners` total `0`). The local attempt on the shared test host was **abandoned as non-evidence**: the lane's host-wide "one `cloud-hypervisor` process" assertion counts the three lab nodes, an unrelated `mcc-ci` VM, and qual VMs on the same kernel, and a control-plane restart raced the agent's one-shot enrollment (#1035). Attempt logs are preserved; they are not qualification evidence ([record](../evidence/production-readiness/v0.4.0-rc19/real-kvm-full-lane.md)). |
+| Fresh-host lane (4/4) | **Passed locally at the tag** | The workflow's driver (`scripts/integration/qual/fresh-host.sh`) was run directly on the test host with the tag's arguments; tarball install, deb install, upgrade from `v0.3.0`, and the published quick installer all pass with `LEG_FAILURES=0` and `errors=0 warnings=0`. It is a debootstrap + systemd-nspawn lane without `/dev/kvm`, **not** a GitHub Actions run and not bare-metal evidence ([record](../evidence/production-readiness/v0.4.0-rc19/fresh-host-qualification.md)). A repeat run after the clean install passed 4/4 again. |
+| Stage C day 1 | **Passed with a disclosed create-path defect** | Clean rc.19 install on 2026-12-14T15:54:49Z; node `TenantReady`/`healthy`; the [#857 create → start → delete drill](../evidence/production-readiness/v0.4.0-rc19/clean-install-day1.md) reached `DeleteVm` `Succeeded`, removed the VMM/tap/`live_vms` row, detached the volume at a fresh generation, and left VM drift `0`. The guest was proven to execute (`Linux 6.8.0`, Ubuntu 24.04.5, cloud-init finished) only after an **explicit start**: create with `desired_power_state = Running` does not boot (#1036). |
+| Installer `chvctl` | **Gap disclosed** | The all-in-one tarball path does not install or refresh `chvctl`, so the clean install kept the previous commit's binary until it was replaced manually (#1037). The four daemons under test were the tag's. |
+
+No rc.19 support matrix exists yet, the exact-tag KVM lane is unrun, and the
+Stage C window has only its first day. None of the above is a qualification.
+
 ## Evidence for rc.18
 
 | Lane | Result | Environment |
@@ -202,23 +260,49 @@ capability.
 
 ## What is missing
 
-- **A completed Stage C window.** rc.18's window was superseded on 2026-12-14
-  before completion. The next window must restart with a clean rc.19 install
-  and run 21–30 days; no stable promotion is claimed.
-- **An rc.19 candidate and its evidence.** rc.19 has not been cut. It needs a
-  frozen tree, exact-tag real-KVM 6/6 and fresh-host 4/4 on the rc.19 ref, and
-  a new support matrix produced from the tagged artifact.
+- **A completed Stage C window.** The rc.19 window opened on 2026-12-14 with
+  the clean install and must run 21–30 days; no stable promotion is claimed.
+- **The exact-tag real-KVM lane and an rc.19 support matrix.** rc.19 is cut and
+  published, and the fresh-host lane passed locally at the tag, but the
+  exact-tag real-KVM 6/6 lane has not run (no registered runner; the local
+  attempt was non-evidence), and no support matrix has been produced from the
+  tagged artifact yet.
+- **A GitHub Actions fresh-host run on the exact tag.** The promotion gate
+  requires the final RC's required CI to be green on the exact product commit.
+  The local driver run is honest container-tier evidence but is **not** that
+  run. No decision has been recorded accepting the local run in place of CI;
+  until it is, a self-hosted-runner run remains part of the gate.
+- **The create-path boot fix (#1036) and the boot-liveness policy (#1032).** A
+  create with desired `Running` can report `Running` while the VMM is still in
+  Cloud Hypervisor `Created`. This is a pre-existing defect, not an rc.19
+  regression. The stable decision must either fix it or record an explicit
+  accepted-risk disposition, so "Running" is never assumed to mean the guest
+  executed.
 - **A stable `v0.4.0` tag and the second-custodian key recovery.** Both remain
   release gates in the field plan.
-- **rc.9–rc.18 release notes.** The rc.18 [support
+- **rc.9–rc.18 dedicated release notes.** The rc.18 [support
   matrix](v0.4.0-rc.18-support-matrix.md) is published and is the current
-  matrix; it covers the rc.18 artifact only. The remaining documentation gap is
-  that rc.9 through rc.18 have no dedicated release notes, and the [rc.8
+  matrix; it covers the rc.18 artifact only. rc.19's notes are in
+  [`CHANGELOG.md`](../../CHANGELOG.md) and its GitHub release body. The
+  remaining documentation gap is that rc.9 through rc.18 have no dedicated
+  release notes, and the [rc.8
   matrix](v0.4.0-rc.8-support-matrix.md) remains the historical matrix for
   rc.8.
-- **Bare-metal evidence.** No rc.18 lane ran on bare metal; the exact-tag lane
-  is the CI `chv-kvm` runner and the clean install is a KVM virtual machine.
-  Neither is a bare-metal claim. No rc.19 lane has run at all.
+- **Bare-metal evidence.** No rc.19 lane ran on bare metal. The clean install
+  and day-1 drill ran on the nested-KVM test host (itself a KVM guest); the
+  fresh-host lane ran locally in a debootstrap + `systemd-nspawn` container
+  **without** `/dev/kvm`; the exact-tag real-KVM lane has not run; the
+  abandoned local attempt is not evidence. None of these is a bare-metal
+  claim.
+- **Root documentation still names rc.18.** `README.md` and
+  `PHASED_IMPLEMENTATION_PLAN.md` were not updated in this change because the
+  post-RC drift gate allows only `docs/**` and `CHANGELOG.md`; editing either
+  would make rc.19 non-promotable. They stay as they are until the next RC
+  preparation or the rc.19 promotion decision. **This page is the source of
+  truth in the meantime.** If a stable release is promoted from rc.19, it will
+  also inherit the stale root docs, because the same allowlist governs the
+  stable-prep commit; fixing them requires a new RC or an explicit gate
+  amendment, not a stable-prep edit.
 
 ## Qualification history
 
@@ -242,7 +326,7 @@ capability.
 | rc.16 | Published 2026-12-07; superseded 2026-12-08 by rc.17 when #855/#856 landed, before any clean install or field day; no Stage C field-window or exact-tag qualification evidence claimed. |
 | rc.17 | Published 2026-12-08; its Stage C window opened with the clean install the same day. Day 1 is the [#857 delete/drift re-verification](../evidence/production-readiness/v0.4.0-rc17/delete-drift-reverification.md); superseded 2026-12-12 by rc.18 when the cluster-1.0 wave landed. No window completion or exact-tag qualification is claimed. |
 | rc.18 | Published 2026-12-12; exact-tag real-KVM full lane passed (run 48926688102), and the clean install opened its Stage C window. Day 1 is the [#857 delete/drift re-verification](../evidence/production-readiness/v0.4.0-rc18/delete-drift-reverification.md); **superseded 2026-12-14** by the post-rc.18 Phase 0 product work before the window completed. No qualification is claimed. |
-| rc.19 | **Not cut.** Next stable-base candidate; requires a frozen tree, exact-tag lanes, and a fresh Stage C window opened by a clean rc.19 install. No artifact, evidence, or qualification exists yet. |
+| rc.19 | Published 2026-12-14 from `8d7b3a94`; the clean install opened its Stage C window and day 1 is the [#857 create → start → delete drill](../evidence/production-readiness/v0.4.0-rc19/clean-install-day1.md). Fresh-host 4/4 passed **locally** at the tag; the exact-tag real-KVM lane has **not run**. Open defects disclosed: #1036 (create does not boot), #1032 (liveness policy), #1037 (`chvctl` not installed), #1033, #1035, #974. No support matrix yet and no qualification claimed. |
 
 See the [CHANGELOG](../../CHANGELOG.md) for the rc-by-rc record and the
 [field plan](../plans/2026-11-05-v0.4.0-field-qualification.md) for the
