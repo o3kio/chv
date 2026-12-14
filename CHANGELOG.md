@@ -44,9 +44,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `CLOUDHV_EFI.fd` on aarch64), verifies its SHA-256 and expected size before
   installing to `/var/lib/chv/hypervisor-fw`, and fails closed on a mismatch.
   The installer is upgrade-safe: it re-verifies an existing firmware file,
-  keeps a match, and atomically replaces a mismatch (including the legacy
-  134536-byte artifact) with the verified download, aborting rather than
-  keeping an unknown firmware if that download cannot be verified. The
+  keeps a match that already has `chv:chv` `0644` (a wrongly-owned/moded match
+  is reinstalled rather than normalised by pathname), and atomically replaces a
+  mismatch (including the legacy 134536-byte artifact) with the verified
+  download through an exclusive descriptor whose size/digest are checked on the
+  open inode; the `chv`-writable destination pathname is never reopened for
+  content. It aborts rather than keeping an unknown firmware if that download
+  cannot be verified. The
   package postinstall warns when the file is missing or is the legacy
   artifact; it never fails the package install.
   `scripts/quick-install.sh` provisions the same pin through the same

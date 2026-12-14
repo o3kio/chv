@@ -337,7 +337,8 @@ The supported firmware profile changed from rust-hypervisor-firmware 0.5.0
 guest executing) to the Cloud Hypervisor edk2 UEFI build `ch-97eeb7b09`. The
 installer is upgrade-safe: on every run it re-verifies
 `/var/lib/chv/hypervisor-fw` against the pinned size and SHA-256, keeps a
-matching file, and, when the file differs (including the legacy 0.5.0
+matching file that already has `chv:chv` `0644` (a wrongly-owned/moded match is
+reinstalled), and, when the file differs (including the legacy 0.5.0
 artifact), replaces it with the verified pinned download. A replacement that
 cannot be downloaded and verified aborts the install rather than leaving an
 unknown firmware in place. `--wipe` preserves the firmware path, so the next

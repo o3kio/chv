@@ -182,28 +182,38 @@ leaves no firmware at the destination. A firmware build placed at
 `/root/CLOUDHV.fd` wins over the pinned download and is copied **without a
 digest check** (the installer logs it as an unchecked local override).
 
-An existing `/var/lib/chv/hypervisor-fw` is re-verified on every run: if it
-matches the pinned size and digest it is kept — opened once, with type, size,
-digest and the `chv:chv` `0644` normalisation all performed through that held
-descriptor, so a pathname swapped after the check cannot redirect the
-privileged operations. If it does not match (for example
-the legacy 134536-byte rust-hypervisor-firmware artifact from an older install)
-the installer replaces it with the verified pinned download, written through an
-exclusive (O_EXCL) descriptor: the destination is unlinked, recreated
-exclusively, written and chmodded through the open descriptor, and the
-installer fails closed if the destination inode changed during the write. The
-`chv`-writable data directory therefore has no staging path to rename or
+An existing `/var/lib/chv/hypervisor-fw` is re-verified on every run: it is
+opened once and its type, size and digest are checked through that held
+descriptor. It is kept only when it already has the exact service metadata
+(`chv:chv` `0644`); the keep path performs no `chown`/`chmod` at all, so a
+pathname swapped before or during the check cannot redirect a privileged
+operation and a matching but wrongly-owned/moded file is simply reinstalled. If
+it does not match (for example the legacy 134536-byte
+rust-hypervisor-firmware artifact from an older install) the installer replaces
+it with the verified pinned download, written through an exclusive (O_EXCL)
+descriptor: the destination is unlinked, recreated exclusively, written, and
+its expected size and digest verified through the open descriptor before the
+inode is chowned/chmodded. Failure messages print only the expected size/digest,
+never bytes read back from the `chv`-writable pathname. After close the installer
+compares the destination inode identity only — it never reopens that pathname
+for size or digest — and fails closed if the inode changed during the write.
+The `chv`-writable data directory therefore has no staging path to rename or
 replace. If that replacement cannot be downloaded and verified, the install
 aborts with an explicit error rather than keeping an unknown firmware. On a
 host with no firmware, a failed download still only
 warns; VMs that request firmware then fail to start with
 `firmware not found: /var/lib/chv/hypervisor-fw`.
 
+The `/root/CLOUDHV.fd` override uses the same exclusive writer: its source size
+is checked through the held destination descriptor, with no digest check and no
+pathname re-stat after close.
+
 `scripts/quick-install.sh` provisions the same artifact through the same
 contract: it pins `ch-97eeb7b09` / `CLOUDHV.fd` / 4194304 bytes / the SHA-256
-above, keeps a matching file (normalising it to `chv:chv` `0644`), replaces a
-mismatch through the same exclusive-descriptor write with an inode check, and
-aborts if a replacement cannot be verified. The pin is
+above, keeps a pin-identical file only when it already has `chv:chv` `0644`
+(metadata check, no privileged operation), and replaces a mismatch through the
+same exclusive-descriptor write with descriptor-side size/digest verification
+and a post-close inode check, aborting if a replacement cannot be verified. The pin is
 the x86_64 asset, so quick install warns and skips firmware provisioning on
 non-amd64 hosts instead of installing a wrong-architecture file; it does not
 honour the `/root/CLOUDHV.fd` override (that is an `install.sh` escape hatch).

@@ -3,8 +3,9 @@
 #
 # quick-install.sh is a supported install path, so it must provision the same
 # Cloud Hypervisor edk2 UEFI pin as scripts/install.sh: size+digest verified,
-# a match kept (owner/mode normalised), a mismatch replaced atomically, and a
-# failed replacement aborting the install. quick-install.sh supports sourcing,
+# a match kept only when it already has chv:chv 0644 (no privileged
+# normalisation), a mismatch replaced atomically, and a failed replacement
+# aborting the install. quick-install.sh supports sourcing,
 # so the real install_firmware() runs here with a stubbed curl and no network.
 #
 # The bind-mount EBUSY case cannot be staged in unprivileged CI; it shares the
@@ -100,6 +101,7 @@ run_install() {
             # unlinks it: the post-write inode check must fail closed.
             # shellcheck disable=SC2317  # invoked indirectly by install_firmware.
             cat() {
+                head -c "${FIRMWARE_SIZE}" /dev/zero
                 rm -f -- "${dest}"
                 ln -s "${WORK}/${name}.race-target" "${dest}"
                 return 0
@@ -158,63 +160,62 @@ else
 fi
 [ ! -e "${WORK}/wrong-digest/hypervisor-fw" ] || FAIL "wrong-digest body left firmware at the destination"
 
-# Matching existing firmware is kept without a download, and owner/mode are
-# normalised (a matching root:root 0600 file would be unreadable by chv).
+# Matching firmware that already has chv:chv 0644 is kept without a download
+# and without any privileged metadata operation (no path-based chown/chmod).
 mkdir -p "${WORK}/keep"
 head -c "${FIRMWARE_SIZE}" /dev/zero > "${WORK}/keep/hypervisor-fw"
-out=""
-if run_install keep amd64 fail; then
-    case "${out}" in
-        *"matches the pinned"*) ;;
-        *) FAIL "matching firmware did not log an idempotent keep; output: ${out}" ;;
-    esac
-else
-    FAIL "matching firmware was not kept: ${out}"
-fi
-grep -qE '^chv:chv /proc/self/fd/[0-9]+$' "${WORK}/keep.chown" 2>/dev/null \
-    || FAIL "kept firmware was not chowned through the held descriptor"
-grep -qE '^0644 /proc/self/fd/[0-9]+$' "${WORK}/keep.chmod" 2>/dev/null \
-    || FAIL "kept firmware was not chmod 0644 through the held descriptor"
-if grep -qF "${WORK}/keep/hypervisor-fw" "${WORK}/keep.chown" 2>/dev/null \
-    || grep -qF "${WORK}/keep/hypervisor-fw" "${WORK}/keep.chmod" 2>/dev/null; then
-    FAIL "kept firmware was chowned/chmodded by path instead of the held descriptor"
-fi
-
-# Review regression: swap the verified file for a symlink to a root-only victim
-# between the pin check and the privileged normalisation. The fd-based keep
-# path must not chown/chmod the victim; it must notice the swap, fall through
-# to the exclusive install, and still land the pinned firmware.
-mkdir -p "${WORK}/keep-race"
-head -c "${FIRMWARE_SIZE}" /dev/zero > "${WORK}/keep-race/hypervisor-fw"
-printf 'victim untouched\n' > "${WORK}/keep-race.victim"
-chmod 0600 "${WORK}/keep-race.victim"
-victim_before="$(stat -c '%U:%G:%a:%s' "${WORK}/keep-race.victim")"
+chmod 0644 "${WORK}/keep/hypervisor-fw"
 set +e
 (
     # shellcheck disable=SC2034  # consumed by the sourced installer.
     CHV_ARCH="amd64"
     # shellcheck disable=SC2034  # consumed by the sourced installer.
-    CHV_DATA_DIR="${WORK}/keep-race"
-    FIRMWARE_PATH="${WORK}/keep-race/hypervisor-fw"
+    CHV_USER="$(id -un)"
+    CHV_DATA_DIR="${WORK}/keep"
+    FIRMWARE_PATH="${WORK}/keep/hypervisor-fw"
     FIRMWARE_SHA256="${ZERO_SHA}"
     # shellcheck disable=SC2317  # invoked indirectly by install_firmware.
-    chown() {
-        printf '%s\n' "$*" >> "${WORK}/keep-race.chown"
-        if [ ! -e "${WORK}/keep-race.swapped" ]; then
-            : > "${WORK}/keep-race.swapped"
-            rm -f -- "${WORK}/keep-race/hypervisor-fw"
-            ln -s "${WORK}/keep-race.victim" "${WORK}/keep-race/hypervisor-fw"
-        fi
-        command chown "$@" 2>/dev/null || true
-        return 0
-    }
+    chown() { printf '%s\n' "$*" >> "${WORK}/keep.chown"; }
     # shellcheck disable=SC2317  # invoked indirectly by install_firmware.
-    chmod() {
-        printf '%s\n' "$*" >> "${WORK}/keep-race.chmod"
-        command chmod "$@" 2>/dev/null || true
-    }
+    chmod() { printf '%s\n' "$*" >> "${WORK}/keep.chmod"; }
     # shellcheck disable=SC2317  # invoked indirectly by install_firmware.
-    mktemp() { printf '%s\n' "${WORK}/keep-race.src"; }
+    curl() { echo "curl must not run" >&2; return 1; }
+    install_firmware
+) > "${WORK}/keep.log" 2>&1
+status=$?
+set -e
+[ "${status}" -eq 0 ] || FAIL "matching firmware was not kept: $(cat "${WORK}/keep.log")"
+case "$(cat "${WORK}/keep.log")" in
+    *"matches the pinned"*) ;;
+    *) FAIL "matching firmware did not log an idempotent keep; output: $(cat "${WORK}/keep.log")" ;;
+esac
+if [ -e "${WORK}/keep.chown" ] || [ -e "${WORK}/keep.chmod" ]; then
+    FAIL "the keep path performed a privileged chown/chmod instead of a metadata check"
+fi
+
+# Review regression: a symlink at the destination (even to a pin-identical
+# file) is never kept, and the keep path never chowns/chmods the link target.
+# The exclusive writer replaces the link itself; the victim is untouched.
+mkdir -p "${WORK}/keep-link"
+head -c "${FIRMWARE_SIZE}" /dev/zero > "${WORK}/keep-link.victim"
+chmod 0644 "${WORK}/keep-link.victim"
+ln -s "${WORK}/keep-link.victim" "${WORK}/keep-link/hypervisor-fw"
+victim_before="$(stat -c '%U:%G:%a:%s' "${WORK}/keep-link.victim")"
+set +e
+(
+    # shellcheck disable=SC2034  # consumed by the sourced installer.
+    CHV_ARCH="amd64"
+    # shellcheck disable=SC2034  # consumed by the sourced installer.
+    CHV_USER="$(id -un)"
+    CHV_DATA_DIR="${WORK}/keep-link"
+    FIRMWARE_PATH="${WORK}/keep-link/hypervisor-fw"
+    FIRMWARE_SHA256="${ZERO_SHA}"
+    # shellcheck disable=SC2317  # invoked indirectly by install_firmware.
+    chown() { printf '%s\n' "$*" >> "${WORK}/keep-link.chown"; }
+    # shellcheck disable=SC2317  # invoked indirectly by install_firmware.
+    chmod() { printf '%s\n' "$*" >> "${WORK}/keep-link.chmod"; }
+    # shellcheck disable=SC2317  # invoked indirectly by install_firmware.
+    mktemp() { printf '%s\n' "${WORK}/keep-link.src"; }
     # shellcheck disable=SC2317  # invoked indirectly by install_firmware.
     curl() {
         local out=""
@@ -227,24 +228,147 @@ set +e
         head -c "${FIRMWARE_SIZE}" /dev/zero > "${out}"
     }
     install_firmware
-) > "${WORK}/keep-race.log" 2>&1
+) > "${WORK}/keep-link.log" 2>&1
 status=$?
 set -e
-[ "${status}" -eq 0 ] || FAIL "a swapped keep candidate did not reinstall safely: $(cat "${WORK}/keep-race.log")"
-[ -f "${WORK}/keep-race/hypervisor-fw" ] && [ ! -L "${WORK}/keep-race/hypervisor-fw" ] \
-    || FAIL "a swapped keep candidate left the attacker symlink installed"
-[ "$(sha256sum "${WORK}/keep-race/hypervisor-fw" | awk '{print $1}')" = "${ZERO_SHA}" ] \
-    || FAIL "a swapped keep candidate did not reinstall the pinned firmware"
-[ "$(cat "${WORK}/keep-race.victim")" = "victim untouched" ] \
-    || FAIL "the fd-based keep path wrote through a swapped symlink"
-[ "$(stat -c '%U:%G:%a:%s' "${WORK}/keep-race.victim")" = "${victim_before}" ] \
-    || FAIL "the fd-based keep path changed the swapped victim's metadata"
-if grep -qF 'keep-race.victim' "${WORK}/keep-race.chown" 2>/dev/null \
-    || grep -qF 'keep-race.victim' "${WORK}/keep-race.chmod" 2>/dev/null \
-    || grep -qF 'keep-race/hypervisor-fw' "${WORK}/keep-race.chown" 2>/dev/null \
-    || grep -qF 'keep-race/hypervisor-fw' "${WORK}/keep-race.chmod" 2>/dev/null; then
-    FAIL "the fd-based keep path chowned/chmodded a pathname instead of the held inode"
+[ "${status}" -eq 0 ] || FAIL "a symlinked keep candidate did not reinstall safely: $(cat "${WORK}/keep-link.log")"
+[ -f "${WORK}/keep-link/hypervisor-fw" ] && [ ! -L "${WORK}/keep-link/hypervisor-fw" ] \
+    || FAIL "a symlinked keep candidate left the link installed"
+[ "$(sha256sum "${WORK}/keep-link/hypervisor-fw" | awk '{print $1}')" = "${ZERO_SHA}" ] \
+    || FAIL "a symlinked keep candidate did not reinstall the pinned firmware"
+[ "$(stat -c '%U:%G:%a:%s' "${WORK}/keep-link.victim")" = "${victim_before}" ] \
+    || FAIL "the keep path changed the symlink victim's metadata"
+if grep -qF 'keep-link.victim' "${WORK}/keep-link.chown" 2>/dev/null \
+    || grep -qF 'keep-link.victim' "${WORK}/keep-link.chmod" 2>/dev/null \
+    || grep -qF 'keep-link/hypervisor-fw' "${WORK}/keep-link.chown" 2>/dev/null \
+    || grep -qF 'keep-link/hypervisor-fw' "${WORK}/keep-link.chmod" 2>/dev/null; then
+    FAIL "the keep path chowned/chmodded a pathname instead of only the writer's inode"
 fi
+
+# A pin-identical file with the wrong owner/mode is not normalized in place:
+# the keep path returns "not kept" and the exclusive writer reinstalls it.
+mkdir -p "${WORK}/keep-meta"
+head -c "${FIRMWARE_SIZE}" /dev/zero > "${WORK}/keep-meta/hypervisor-fw"
+chmod 0600 "${WORK}/keep-meta/hypervisor-fw"
+set +e
+(
+    # shellcheck disable=SC2034  # consumed by the sourced installer.
+    CHV_ARCH="amd64"
+    # shellcheck disable=SC2034  # consumed by the sourced installer.
+    CHV_USER="$(id -un)"
+    # shellcheck disable=SC2034  # consumed by the sourced installer.
+    CHV_DATA_DIR="${WORK}/keep-meta"
+    FIRMWARE_PATH="${WORK}/keep-meta/hypervisor-fw"
+    FIRMWARE_SHA256="${ZERO_SHA}"
+    # shellcheck disable=SC2317  # invoked indirectly by install_firmware.
+    chown() { printf '%s\n' "$*" >> "${WORK}/keep-meta.chown"; }
+    # shellcheck disable=SC2317  # invoked indirectly by install_firmware.
+    chmod() { printf '%s\n' "$*" >> "${WORK}/keep-meta.chmod"; }
+    # shellcheck disable=SC2317  # invoked indirectly by install_firmware.
+    mktemp() { printf '%s\n' "${WORK}/keep-meta.src"; }
+    # shellcheck disable=SC2317  # invoked indirectly by install_firmware.
+    curl() {
+        local out=""
+        while [ "$#" -gt 0 ]; do
+            case "$1" in
+                -o) out="$2"; shift 2 ;;
+                *) shift ;;
+            esac
+        done
+        head -c "${FIRMWARE_SIZE}" /dev/zero > "${out}"
+    }
+    install_firmware
+) > "${WORK}/keep-meta.log" 2>&1
+status=$?
+set -e
+[ "${status}" -eq 0 ] || FAIL "a wrongly-moded keep candidate was not reinstalled: $(cat "${WORK}/keep-meta.log")"
+case "$(cat "${WORK}/keep-meta.log")" in
+    *"keeping it"*) FAIL "a wrongly-moded candidate was kept/normalized in place" ;;
+esac
+[ "$(stat -c '%a' "${WORK}/keep-meta/hypervisor-fw")" = "644" ] \
+    || FAIL "a wrongly-moded keep candidate was not reinstalled with 0644"
+if grep -qF 'keep-meta/hypervisor-fw' "${WORK}/keep-meta.chown" 2>/dev/null \
+    || grep -qF 'keep-meta/hypervisor-fw' "${WORK}/keep-meta.chmod" 2>/dev/null; then
+    FAIL "a wrongly-moded keep candidate was normalized by pathname"
+fi
+grep -qE '^[^:]+:[^:]+ /proc/self/fd/[0-9]+$' "${WORK}/keep-meta.chown" 2>/dev/null \
+    || FAIL "the reinstall did not chown through the held descriptor"
+grep -qE '^0644 /proc/self/fd/[0-9]+$' "${WORK}/keep-meta.chmod" 2>/dev/null \
+    || FAIL "the reinstall did not chmod through the held descriptor"
+
+# The writer verifies expected size through the held descriptor and prints only
+# the expected value.
+mkdir -p "${WORK}/writer-size"
+head -c 16 /dev/zero > "${WORK}/writer-size/src"
+set +e
+(
+    # shellcheck disable=SC2034  # consumed by the sourced installer.
+    CHV_USER="$(id -un)"
+    firmware_atomic_install "${WORK}/writer-size/src" "${WORK}/writer-size/dest" 1 "${FIRMWARE_SIZE}" "${ZERO_SHA}"
+) > "${WORK}/writer-size.log" 2>&1
+status=$?
+set -e
+[ "${status}" -ne 0 ] || FAIL "the writer accepted a wrong-size body"
+[ ! -e "${WORK}/writer-size/dest" ] || FAIL "a wrong-size writer left the destination"
+[ ! -e "${WORK}/writer-size/src" ] || FAIL "a wrong-size writer leaked its source temp"
+grep -qF "expected ${FIRMWARE_SIZE}-byte" "${WORK}/writer-size.log" \
+    || FAIL "the writer did not report the expected size"
+if grep -qE 'got [0-9]+|has size [0-9]+' "${WORK}/writer-size.log"; then
+    FAIL "the writer printed the actual size read from a swappable pathname"
+fi
+
+# Post-writer swap regression: the caller must not reopen the destination for
+# size/digest after the writer returns.
+mkdir -p "${WORK}/leak"
+printf 'root-only victim content\n' > "${WORK}/leak.victim"
+VICTIM_SHA="$(sha256sum "${WORK}/leak.victim" | awk '{print $1}')"
+VICTIM_SIZE="$(stat -c%s "${WORK}/leak.victim")"
+set +e
+(
+    # shellcheck disable=SC2034  # consumed by the sourced installer.
+    CHV_ARCH="amd64"
+    # shellcheck disable=SC2034  # consumed by the sourced installer.
+    CHV_USER="$(id -un)"
+    FIRMWARE_PATH="${WORK}/leak/hypervisor-fw"
+    FIRMWARE_SHA256="${ZERO_SHA}"
+    # shellcheck disable=SC2317  # invoked indirectly by install_firmware.
+    chown() { :; }
+    # shellcheck disable=SC2317  # invoked indirectly by install_firmware.
+    chmod() { :; }
+    # shellcheck disable=SC2317  # invoked indirectly by install_firmware.
+    mktemp() { printf '%s\n' "${WORK}/leak.src"; }
+    # shellcheck disable=SC2317  # invoked indirectly by install_firmware.
+    curl() {
+        local out=""
+        while [ "$#" -gt 0 ]; do
+            case "$1" in
+                -o) out="$2"; shift 2 ;;
+                *) shift ;;
+            esac
+        done
+        head -c "${FIRMWARE_SIZE}" /dev/zero > "${out}"
+    }
+    # Simulate the destination being swapped after the writer returns.
+    # shellcheck disable=SC2317  # invoked indirectly by install_firmware.
+    firmware_atomic_install() {
+        rm -f -- "${FIRMWARE_PATH}"
+        ln -s "${WORK}/leak.victim" "${FIRMWARE_PATH}"
+    }
+    install_firmware
+) > "${WORK}/leak.log" 2>&1
+status=$?
+set -e
+[ "${status}" -eq 0 ] || FAIL "the post-writer swap regression aborted unexpectedly: $(cat "${WORK}/leak.log")"
+grep -qF "(${FIRMWARE_SIZE} bytes)" "${WORK}/leak.log" \
+    || FAIL "the success log did not carry the expected size"
+if grep -qF "${VICTIM_SHA}" "${WORK}/leak.log"; then
+    FAIL "the caller disclosed a root-only victim's digest after the writer returned"
+fi
+if grep -qF "(${VICTIM_SIZE} bytes)" "${WORK}/leak.log"; then
+    FAIL "the caller disclosed a root-only victim's size after the writer returned"
+fi
+[ "$(cat "${WORK}/leak.victim")" = "root-only victim content" ] \
+    || FAIL "the post-writer swap modified the victim"
 
 # Mismatched (legacy-sized) firmware is replaced by the verified download.
 mkdir -p "${WORK}/upgrade"

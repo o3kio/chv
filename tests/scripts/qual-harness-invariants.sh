@@ -1009,6 +1009,116 @@ fi
 # Running without booting the stock cloud image. Pin the edk2 UEFI artifact
 # and require the size/digest gates so the lane cannot silently regress.
 preflight="${QUAL}/env-preflight.sh"
+
+# The VMM itself is root code execution: never install/execute it from the
+# chv-writable qual tree. Pin the static digest and require a root-only temp as
+# the source for root-owned /usr/bin/cloud-hypervisor.
+grep -q '^CHV_STATIC_SHA256="448af3d4e59b22c2987f7df94c213ad40fb53a10d437e42b5ee6c4fce7c29ecc"$' "$preflight" \
+    && pass "env-preflight pins the cloud-hypervisor v53.0 static digest" \
+    || fail "env-preflight no longer pins the cloud-hypervisor static digest"
+grep -q '^qual_install_cloud_hypervisor()' "$preflight" \
+    && pass "env-preflight defines a verified cloud-hypervisor installer" \
+    || fail "env-preflight has no verified cloud-hypervisor installer"
+grep -qF 'tmp="$(mktemp)"' "$preflight" \
+    && grep -qF 'install -m 0755 "$tmp" /usr/bin/cloud-hypervisor' "$preflight" \
+    && pass "env-preflight installs cloud-hypervisor from a root-only temp" \
+    || fail "env-preflight does not install cloud-hypervisor from a root-only temp"
+grep -qF 'cloud-hypervisor ${CHV_VERSION} digest mismatch: expected ${CHV_STATIC_SHA256}' "$preflight" \
+    && grep -qF 'sha256_of "$tmp"' "$preflight" \
+    && pass "env-preflight verifies the cloud-hypervisor digest before installing" \
+    || fail "env-preflight can install an unverified cloud-hypervisor"
+if grep -qF '${CHV_QUAL_ROOT}/bin/cloud-hypervisor' "$preflight"; then
+    fail "env-preflight still uses the chv-writable cache as a cloud-hypervisor source"
+else
+    pass "env-preflight never uses the chv-writable cache as a cloud-hypervisor source"
+fi
+if grep -qE 'install -m 0[0-9]+ "?[^ ]*CHV_QUAL_ROOT[^ ]*cloud-hypervisor' "$preflight"; then
+    fail "env-preflight still copies cloud-hypervisor from the chv-writable tree"
+else
+    pass "env-preflight does not copy cloud-hypervisor from the chv-writable tree"
+fi
+
+# Behavioural check: the cloud-hypervisor installer must feed /usr/bin from the
+# root-only temp and remove the temp, and must refuse a wrong digest.
+chv_install_fn="$(sed -n '/^qual_install_cloud_hypervisor()/,/^}/p' "$preflight")"
+if [ -z "$chv_install_fn" ]; then
+    fail "could not extract qual_install_cloud_hypervisor()"
+else
+    chv_case="$(mktemp -d)"
+    set +e
+    chv_out="$(CHV_CASE="${chv_case}" bash -c '
+        set -euo pipefail
+        CHV_URL="https://example.invalid/cloud-hypervisor-static"
+        CHV_VERSION="v53.0"
+        CHV_STATIC_SHA256="448af3d4e59b22c2987f7df94c213ad40fb53a10d437e42b5ee6c4fce7c29ecc"
+        qual_info() { :; }
+        qual_die() { printf "%s\n" "$*" >&2; exit 1; }
+        mktemp() { printf "%s\n" "${CHV_CASE}/chv.tmp"; : > "${CHV_CASE}/chv.tmp"; }
+        curl() {
+            local out=""
+            while [ "$#" -gt 0 ]; do
+                case "$1" in
+                    -o) out="$2"; shift 2 ;;
+                    *) shift ;;
+                esac
+            done
+            printf "binary\n" > "$out"
+        }
+        sha256_of() { printf "%s\n" "${CHV_STATIC_SHA256}"; }
+        install() { printf "%s\n" "$*" > "${CHV_CASE}/install.args"; }
+        eval "$1"
+        qual_install_cloud_hypervisor
+        [ ! -e "${CHV_CASE}/chv.tmp" ] || { echo "temp leaked" >&2; exit 9; }
+    ' _ "$chv_install_fn" 2>&1)"
+    chv_rc=$?
+    set -e
+    [ "$chv_rc" -eq 0 ] \
+        && pass "qual_install_cloud_hypervisor installs from the root temp and removes it" \
+        || fail "qual_install_cloud_hypervisor failed: ${chv_out}"
+    grep -qF -- '-m 0755 ' "${chv_case}/install.args" 2>/dev/null \
+        && grep -qF "/usr/bin/cloud-hypervisor" "${chv_case}/install.args" 2>/dev/null \
+        && grep -qF "${chv_case}/chv.tmp" "${chv_case}/install.args" 2>/dev/null \
+        && pass "qual_install_cloud_hypervisor installs the root temp to /usr/bin" \
+        || fail "qual_install_cloud_hypervisor did not install the root temp"
+
+    set +e
+    chv_bad_out="$(CHV_CASE="${chv_case}" bash -c '
+        set -euo pipefail
+        CHV_URL="https://example.invalid/cloud-hypervisor-static"
+        CHV_VERSION="v53.0"
+        CHV_STATIC_SHA256="448af3d4e59b22c2987f7df94c213ad40fb53a10d437e42b5ee6c4fce7c29ecc"
+        qual_info() { :; }
+        qual_die() { printf "%s\n" "$*" >&2; exit 1; }
+        mktemp() { printf "%s\n" "${CHV_CASE}/chv-bad.tmp"; : > "${CHV_CASE}/chv-bad.tmp"; }
+        curl() {
+            local out=""
+            while [ "$#" -gt 0 ]; do
+                case "$1" in
+                    -o) out="$2"; shift 2 ;;
+                    *) shift ;;
+                esac
+            done
+            printf "binary\n" > "$out"
+        }
+        sha256_of() { printf "%s\n" "0000000000000000000000000000000000000000000000000000000000000000"; }
+        install() { printf "%s\n" "$*" > "${CHV_CASE}/bad-install.args"; }
+        eval "$1"
+        qual_install_cloud_hypervisor
+    ' _ "$chv_install_fn" 2>&1)"
+    chv_bad_rc=$?
+    set -e
+    [ "$chv_bad_rc" -ne 0 ] \
+        && pass "qual_install_cloud_hypervisor refuses a wrong digest" \
+        || fail "qual_install_cloud_hypervisor accepted a wrong digest: ${chv_bad_out}"
+    [ ! -e "${chv_case}/chv-bad.tmp" ] \
+        && pass "qual_install_cloud_hypervisor removes the temp on digest failure" \
+        || fail "qual_install_cloud_hypervisor leaked the temp on digest failure"
+    [ ! -e "${chv_case}/bad-install.args" ] \
+        && pass "qual_install_cloud_hypervisor installs nothing on digest failure" \
+        || fail "qual_install_cloud_hypervisor installed a wrong-digest binary"
+    rm -rf -- "$chv_case"
+fi
+
 grep -q '^FW_RELEASE="ch-97eeb7b09"$' "$preflight" \
     && pass "env-preflight pins the Cloud Hypervisor edk2 release" \
     || fail "env-preflight no longer pins ch-97eeb7b09"
@@ -1051,8 +1161,8 @@ grep -qF 'FW_TMP="$(mktemp)"' "$preflight" \
 grep -qF 'cat -- "$FW_PATH" > "$FW_TMP"' "$preflight" \
     && pass "env-preflight copies a matching cache into the root-only temp before installing" \
     || fail "env-preflight may use the chv-writable cache as the root install source"
-grep -qF 'qual_atomic_install "$FW_TMP" "$FW_PATH"' "$preflight" \
-    && grep -qF 'qual_atomic_install "$FW_TMP" /var/lib/chv/hypervisor-fw 1' "$preflight" \
+grep -qF 'qual_atomic_install "$FW_TMP" "$FW_PATH" 0 "$FW_SIZE" "$FW_SHA256"' "$preflight" \
+    && grep -qF 'qual_atomic_install "$FW_TMP" /var/lib/chv/hypervisor-fw 1 "$FW_SIZE" "$FW_SHA256"' "$preflight" \
     && pass "env-preflight installs both the cache and /var/lib/chv/hypervisor-fw from the root-only temp" \
     || fail "env-preflight firmware installs do not both use the root-only temp"
 if grep -qF 'qual_atomic_install "$FW_PATH" /var/lib/chv/hypervisor-fw' "$preflight"; then
@@ -1060,10 +1170,16 @@ if grep -qF 'qual_atomic_install "$FW_PATH" /var/lib/chv/hypervisor-fw' "$prefli
 else
     pass "env-preflight never copies the chv-writable cache into the system firmware path"
 fi
-grep -qF 'INSTALLED_FW_SHA' "$preflight" \
-    && grep -qF 'rm -f -- /var/lib/chv/hypervisor-fw' "$preflight" \
-    && pass "env-preflight re-verifies and removes a bad installed /var/lib/chv/hypervisor-fw" \
-    || fail "env-preflight no longer verifies/removes the installed /var/lib/chv/hypervisor-fw"
+grep -qF 'does not match the expected ${expected_size}-byte artifact' "$preflight" \
+    && grep -qF 'does not match the expected sha256 ${expected_sha}' "$preflight" \
+    && pass "env-preflight verifies firmware through the writer's held descriptor" \
+    || fail "env-preflight does not verify firmware through the writer's descriptor"
+if grep -qE 'INSTALLED_FW_SHA|cached firmware digest mismatch after install' "$preflight" \
+    || grep -qF 'sha256_of "$FW_PATH"' "$preflight"; then
+    fail "env-preflight reopens an installed/cache pathname for size/digest"
+else
+    pass "env-preflight does not re-hash an installed/cache pathname after the write"
+fi
 if grep -qF 'FW_PATH}.part' "$preflight"; then
     fail "env-preflight still uses the predictable chv-writable .part temp"
 else

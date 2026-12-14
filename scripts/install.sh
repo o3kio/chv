@@ -1716,13 +1716,17 @@ firmware_reject_non_regular_destination() {
 ## chv service user, so no path-based staging (mktemp directory, `$dest.new.$$`)
 ## is safe: the user can rename a root-owned path away and substitute a symlink.
 ## Instead unlink $dest, create it with an exclusive (O_EXCL via noclobber)
-## descriptor, write the source through that descriptor, and chown/chmod
-## through /proc/self/fd so only the open inode is touched. After closing,
-## fail closed unless $dest is still the same regular non-symlink inode.
-## remove_src=1 deletes a caller-owned download temp after it is written.
+## descriptor, write the source through that descriptor, and verify/chown/chmod
+## through /proc/self/fd so only the open inode is touched. expected_size and
+## expected_sha (optional) are checked through the held descriptor before any
+## privileged metadata operation; failure messages print only the expected
+## value, never content read back from an attacker-swappable pathname. After
+## closing, fail closed unless $dest is still the same regular non-symlink
+## inode. remove_src=1 deletes a caller-owned download temp after it is valid.
 firmware_atomic_install() {
     local src="$1" dest="$2" remove_src="${3:-0}"
-    local fd ino now had_noclobber
+    local expected_size="${4:-}" expected_sha="${5:-}"
+    local fd ino now actual had_noclobber
 
     if { [ -e "$dest" ] || [ -L "$dest" ]; } && [ ! -f "$dest" ]; then
         if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
@@ -1755,6 +1759,37 @@ firmware_atomic_install() {
         if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
         fatal "Failed to write firmware to ${dest}; aborting install"
     fi
+
+    # Verify through the held descriptor: the destination pathname can already
+    # point somewhere else (a root-only victim), so never stat/hash it here.
+    if [ -n "$expected_size" ]; then
+        if ! actual=$(stat -Lc '%s' "/proc/self/fd/$fd"); then
+            exec {fd}>&-
+            rm -f -- "$dest"
+            if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
+            fatal "Failed to stat the firmware written to ${dest}; aborting install"
+        fi
+        if [ "$actual" -ne "$expected_size" ]; then
+            exec {fd}>&-
+            rm -f -- "$dest"
+            if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
+            fatal "Firmware written to ${dest} does not match the expected ${expected_size}-byte artifact; aborting install"
+        fi
+    fi
+    if [ -n "$expected_sha" ]; then
+        if ! actual=$(sha256sum "/proc/self/fd/$fd" | awk '{print $1}'); then
+            exec {fd}>&-
+            rm -f -- "$dest"
+            if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
+            fatal "Failed to digest the firmware written to ${dest}; aborting install"
+        fi
+        if [ "$actual" != "$expected_sha" ]; then
+            exec {fd}>&-
+            rm -f -- "$dest"
+            if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
+            fatal "Firmware written to ${dest} does not match the expected sha256 ${expected_sha}; aborting install"
+        fi
+    fi
     if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
 
     if ! ino=$(stat -Lc '%d:%i' "/proc/self/fd/$fd"); then
@@ -1774,7 +1809,9 @@ firmware_atomic_install() {
     fi
     exec {fd}>&-
 
-    # Fail closed if the destination was renamed/replaced while we wrote.
+    # Fail closed if the destination was renamed/replaced while we wrote. Only
+    # the inode identity is compared; with the content already verified through
+    # the descriptor, do not reopen the pathname for size/digest.
     if [ -L "$dest" ] || [ ! -f "$dest" ]; then
         rm -f -- "$dest"
         fatal "Firmware destination ${dest} was replaced during install; aborting"
@@ -1795,42 +1832,37 @@ firmware_atomic_install() {
 # shellcheck disable=SC2120  # install uses the default; tests pass a path.
 copy_firmware() {
     local override="${1:-/root/CLOUDHV.fd}"
-    local ov_size dest_size
+    local ov_size
     if [ -f "$override" ]; then
         info "Using local firmware override ${override} -> ${FIRMWARE_PATH} (unchecked local override)"
         warn "The ${override} override is not digest-checked; it wins over the pinned ${FIRMWARE_ASSET} (${FIRMWARE_RELEASE})."
         firmware_reject_non_regular_destination "$FIRMWARE_PATH"
-        # Same atomic path as the pinned download: a symlink at the
-        # destination is replaced as a link, never written through.
-        firmware_atomic_install "$override" "$FIRMWARE_PATH"
         # The override is deliberately not digest-checked, but it must be a
-        # complete regular file matching the source size.
-        if [ -L "$FIRMWARE_PATH" ] || [ ! -f "$FIRMWARE_PATH" ]; then
-            fatal "Installed firmware override at ${FIRMWARE_PATH} is not a regular file; aborting install"
-        fi
+        # complete regular file. Its size is checked through the writer's held
+        # descriptor (the source is root-only), and the destination identity is
+        # checked after close; do not reopen the pathname for size/digest.
         if ! ov_size=$(stat -c%s "$override"); then
             fatal "Failed to stat the firmware override ${override}; aborting install"
         fi
-        if ! dest_size=$(stat -c%s "$FIRMWARE_PATH"); then
-            fatal "Failed to stat the installed firmware override at ${FIRMWARE_PATH}; aborting install"
-        fi
-        if [ "$ov_size" -ne "$dest_size" ]; then
-            fatal "Firmware override copy size mismatch at ${FIRMWARE_PATH}: source ${ov_size} bytes, installed ${dest_size} bytes; aborting install"
-        fi
+        # Same atomic path as the pinned download: a symlink at the
+        # destination is replaced as a link, never written through.
+        firmware_atomic_install "$override" "$FIRMWARE_PATH" 0 "$ov_size"
         FIRMWARE_OVERRIDE_USED=1
     else
         info "No local firmware override at ${override}; using the pinned download."
     fi
 }
 
-## Descriptor-based keep path. Open the candidate once, verify type/size/digest
-## through the held descriptor, and on a match chown/chmod that same inode via
-## /proc/self/fd. A pathname swapped after the check cannot redirect the
-## privileged operations, and a swap before/during the check fails the type,
-## size or digest test. Returns 0 when kept; the caller must (re)install
-## otherwise. Symlinks are never kept.
+## Descriptor-based keep path. Open the candidate once and verify type, size
+## and digest through the held descriptor. A file is kept only when it already
+## has the exact service metadata (`chv:chv 0644`), so this path performs no
+## privileged chown/chmod at all: a matching but wrongly-owned/moded file is
+## returned as "not kept" and the caller reinstalls through the exclusive
+## writer, which normalises the new inode. A pathname swapped before/during the
+## check fails the type, size, digest or metadata test; the post-close inode
+## check rejects a swap after it. Symlinks are never kept.
 firmware_keep_if_matching() {
-    local path="$1" fd actual_size actual_sha ino now
+    local path="$1" fd actual_size actual_sha ino now want_uid want_gid
     [ -n "$FIRMWARE_SHA256" ] && [ -n "$FIRMWARE_SIZE" ] || return 1
     [ ! -L "$path" ] || return 1
     [ -f "$path" ] || return 1
@@ -1861,13 +1893,18 @@ firmware_keep_if_matching() {
         exec {fd}<&-
         return 1
     fi
-    if ! chown "${CHV_USER}:${CHV_USER}" "/proc/self/fd/$fd"; then
+    # Metadata gate only; no chown/chmod from this pathname.
+    if ! want_uid=$(id -u "$CHV_USER" 2>/dev/null); then
         exec {fd}<&-
-        fatal "Failed to set firmware ownership ${CHV_USER}:${CHV_USER} on ${path}; VMs cannot start until it is readable"
+        return 1
     fi
-    if ! chmod 0644 "/proc/self/fd/$fd"; then
+    if ! want_gid=$(id -g "$CHV_USER" 2>/dev/null); then
         exec {fd}<&-
-        fatal "Failed to set firmware mode 0644 on ${path}; VMs cannot start until it is readable"
+        return 1
+    fi
+    if [ "$(stat -Lc '%u:%g:%a' "/proc/self/fd/$fd" 2>/dev/null)" != "${want_uid}:${want_gid}:644" ]; then
+        exec {fd}<&-
+        return 1
     fi
     exec {fd}<&-
     # If the pathname was swapped while we held the file, do not claim a keep;
@@ -1907,7 +1944,7 @@ download_firmware() {
             return
         fi
         replace_mismatch=1
-        warn "Firmware at ${FIRMWARE_PATH} does not match the pinned ${FIRMWARE_RELEASE} (${FIRMWARE_ASSET})."
+        warn "Firmware at ${FIRMWARE_PATH} is not the pinned ${FIRMWARE_RELEASE} (${FIRMWARE_ASSET}) with ${CHV_USER}:${CHV_USER} 0644."
         warn "Expected ${FIRMWARE_SIZE} bytes with sha256 ${FIRMWARE_SHA256};"
         warn "replacing it with the verified pinned artifact."
     fi
@@ -1937,38 +1974,15 @@ download_firmware() {
             rm -f "$fw_tmp"
             fatal "Firmware ${FIRMWARE_RELEASE} (${FIRMWARE_ASSET}) digest mismatch (expected ${FIRMWARE_SHA256}); aborting install"
         fi
-        # Exclusive descriptor write (no path an attacker can swap); it also
-        # removes the download temp after writing.
-        firmware_atomic_install "$fw_tmp" "$FIRMWARE_PATH" 1
-        # Re-check the destination itself: cheap for 4 MiB and catches any
-        # decode/write surprise or a replacement after the inode check.
-        local fw_dest_bytes fw_dest_sha
-        if [ -L "$FIRMWARE_PATH" ] || [ ! -f "$FIRMWARE_PATH" ]; then
-            rm -f "$FIRMWARE_PATH"
-            fatal "Installed firmware at ${FIRMWARE_PATH} is not a regular non-symlink file; aborting install"
-        fi
-        if ! fw_dest_bytes=$(stat -c%s "$FIRMWARE_PATH"); then
-            rm -f "$FIRMWARE_PATH"
-            fatal "Failed to stat the installed firmware at ${FIRMWARE_PATH}; aborting install"
-        fi
-        if [ "$fw_dest_bytes" -ne "$FIRMWARE_SIZE" ]; then
-            rm -f "$FIRMWARE_PATH"
-            fatal "Installed firmware at ${FIRMWARE_PATH} has size ${fw_dest_bytes}, expected ${FIRMWARE_SIZE}; aborting install"
-        fi
-        fw_dest_sha=$(sha256sum "$FIRMWARE_PATH" | awk '{print $1}') || {
-            rm -f "$FIRMWARE_PATH"
-            fatal "Failed to digest the installed firmware at ${FIRMWARE_PATH}; aborting install"
-        }
-        if [ "$fw_dest_sha" != "$FIRMWARE_SHA256" ]; then
-            rm -f "$FIRMWARE_PATH"
-            fatal "Installed firmware at ${FIRMWARE_PATH} has sha256 ${fw_dest_sha}, expected ${FIRMWARE_SHA256}; aborting install"
-        fi
-        local fw_size
-        fw_size=$(du -h "$FIRMWARE_PATH" | cut -f1)
+        # Exclusive descriptor write: expected size and digest are verified
+        # through the held descriptor, and the download temp is removed after
+        # the content is valid. The destination pathname is never reopened for
+        # size/digest (it is chv-writable and could point at a root-only file).
+        firmware_atomic_install "$fw_tmp" "$FIRMWARE_PATH" 1 "$FIRMWARE_SIZE" "$FIRMWARE_SHA256"
         if [ "$replace_mismatch" = "1" ]; then
-            info "Mismatched firmware replaced with the verified pin (${fw_size}) -> ${FIRMWARE_PATH}"
+            info "Mismatched firmware replaced with the verified pin (${FIRMWARE_SIZE} bytes) -> ${FIRMWARE_PATH}"
         else
-            info "Firmware downloaded and verified (${fw_size}) -> ${FIRMWARE_PATH}"
+            info "Firmware downloaded and verified (${FIRMWARE_SIZE} bytes) -> ${FIRMWARE_PATH}"
         fi
     else
         rm -f "$fw_tmp"

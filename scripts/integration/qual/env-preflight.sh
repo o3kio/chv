@@ -41,6 +41,11 @@ CHV_VERSION="${CHV_VERSION:-v53.0}"
 GUEST_IMAGE="${GUEST_IMAGE:-noble-server-cloudimg-amd64.img}"
 
 CHV_URL="https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/${CHV_VERSION}/cloud-hypervisor-static"
+# Cloud Hypervisor v53.0 static-binary digest; same qualified pin as
+# scripts/install.sh (docs/evidence/vmm-requalification/v53.0/). The binary is
+# verified in a root-only temp before it is installed under root-owned
+# /usr/bin, so the chv-writable qual tree is never used as a root source.
+CHV_STATIC_SHA256="448af3d4e59b22c2987f7df94c213ad40fb53a10d437e42b5ee6c4fce7c29ecc"
 # Cloud Hypervisor edk2 UEFI firmware pin (#1002). The qualification lanes
 # are x86_64, so only the CLOUDHV.fd asset is pinned here. Size and digest
 # move with the release tag; both are verified before any artifact is used.
@@ -120,10 +125,35 @@ fi
 # ---------------------------------------------------------------------------
 mkdir -p "$IMAGES_DIR" "${CHV_QUAL_ROOT}/bin"
 
+# Download to a root-only 0600 temp, verify the pinned static digest, then
+# install under root-owned /usr/bin. A cache under CHV_QUAL_ROOT is chv-writable
+# and must never be a root source (or a file copied into /usr/bin): a swap
+# would give the chv user root code execution or disclose a root-only file.
+qual_install_cloud_hypervisor() {
+    local tmp chv_sha
+    tmp="$(mktemp)"
+    if ! curl -fsSL --retry 3 -o "$tmp" "$CHV_URL"; then
+        rm -f -- "$tmp"
+        qual_die "failed to download cloud-hypervisor ${CHV_VERSION}; refusing to install an unverified binary"
+    fi
+    if ! chv_sha="$(sha256_of "$tmp")"; then
+        rm -f -- "$tmp"
+        qual_die "failed to digest the cloud-hypervisor download"
+    fi
+    if [ "$chv_sha" != "$CHV_STATIC_SHA256" ]; then
+        rm -f -- "$tmp"
+        qual_die "cloud-hypervisor ${CHV_VERSION} digest mismatch: expected ${CHV_STATIC_SHA256}"
+    fi
+    if ! install -m 0755 "$tmp" /usr/bin/cloud-hypervisor; then
+        rm -f -- "$tmp"
+        qual_die "failed to install cloud-hypervisor to /usr/bin/cloud-hypervisor"
+    fi
+    rm -f -- "$tmp"
+}
+
 if [ ! -x /usr/bin/cloud-hypervisor ]; then
     qual_info "downloading cloud-hypervisor ${CHV_VERSION} ..."
-    curl -fsSL --retry 3 -o "${CHV_QUAL_ROOT}/bin/cloud-hypervisor" "$CHV_URL"
-    install -m 0755 "${CHV_QUAL_ROOT}/bin/cloud-hypervisor" /usr/bin/cloud-hypervisor
+    qual_install_cloud_hypervisor
 fi
 
 CHV_INSTALLED="$(/usr/bin/cloud-hypervisor --version 2>/dev/null | head -1 || true)"
@@ -131,8 +161,7 @@ case "$CHV_INSTALLED" in
     *"$CHV_VERSION"*) qual_pass "cloud-hypervisor pinned version: ${CHV_INSTALLED}" ;;
     *)
         qual_info "installed cloud-hypervisor is '${CHV_INSTALLED}' — reinstalling pinned ${CHV_VERSION}"
-        curl -fsSL --retry 3 -o "${CHV_QUAL_ROOT}/bin/cloud-hypervisor" "$CHV_URL"
-        install -m 0755 "${CHV_QUAL_ROOT}/bin/cloud-hypervisor" /usr/bin/cloud-hypervisor
+        qual_install_cloud_hypervisor
         CHV_INSTALLED="$(/usr/bin/cloud-hypervisor --version 2>/dev/null | head -1)"
         case "$CHV_INSTALLED" in
             *"$CHV_VERSION"*) qual_pass "cloud-hypervisor pinned version: ${CHV_INSTALLED}" ;;
@@ -161,11 +190,14 @@ qual_firmware_matches_pin() {
 # chv service user can write, so a predictable `.part` path or an
 # `install` copy can be swapped/raced. Unlink the destination, create it with
 # an exclusive descriptor (noclobber => O_EXCL), write through the descriptor,
-# chmod through /proc/self/fd, then verify the destination is the same inode.
-# remove_src=1 deletes a caller-owned download temp after it is written.
+# verify expected size/digest through the held descriptor, chmod through
+# /proc/self/fd, then compare the destination inode. Failure messages print
+# only expected values, never content read from a swappable pathname.
+# remove_src=1 deletes a caller-owned download temp after it is valid.
 qual_atomic_install() {
     local src="$1" dest="$2" remove_src="${3:-0}"
-    local fd ino now had_noclobber
+    local expected_size="${4:-}" expected_sha="${5:-}"
+    local fd ino now actual had_noclobber
 
     if { [ -e "$dest" ] || [ -L "$dest" ]; } && [ ! -f "$dest" ]; then
         if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
@@ -194,6 +226,35 @@ qual_atomic_install() {
         rm -f -- "$dest"
         if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
         qual_die "failed to write firmware to ${dest}"
+    fi
+
+    if [ -n "$expected_size" ]; then
+        if ! actual=$(stat -Lc '%s' "/proc/self/fd/$fd"); then
+            exec {fd}>&-
+            rm -f -- "$dest"
+            if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
+            qual_die "failed to stat the firmware written to ${dest}"
+        fi
+        if [ "$actual" -ne "$expected_size" ]; then
+            exec {fd}>&-
+            rm -f -- "$dest"
+            if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
+            qual_die "firmware written to ${dest} does not match the expected ${expected_size}-byte artifact"
+        fi
+    fi
+    if [ -n "$expected_sha" ]; then
+        if ! actual=$(sha256sum "/proc/self/fd/$fd" | awk '{print $1}'); then
+            exec {fd}>&-
+            rm -f -- "$dest"
+            if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
+            qual_die "failed to digest the firmware written to ${dest}"
+        fi
+        if [ "$actual" != "$expected_sha" ]; then
+            exec {fd}>&-
+            rm -f -- "$dest"
+            if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
+            qual_die "firmware written to ${dest} does not match the expected sha256 ${expected_sha}"
+        fi
     fi
     if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
 
@@ -261,28 +322,14 @@ fi
 qual_pass "firmware temp verified (${FW_RELEASE}, ${FW_ASSET}, size ${FW_SIZE}, sha256 ${FW_SHA256})"
 
 mkdir -p /var/lib/chv
-# Cache first (keep the temp), then the system copy (removes the temp).
-qual_atomic_install "$FW_TMP" "$FW_PATH"
-qual_atomic_install "$FW_TMP" /var/lib/chv/hypervisor-fw 1
-
-if ! FW_SHA="$(sha256_of "$FW_PATH")"; then
-    rm -f -- "$FW_PATH" /var/lib/chv/hypervisor-fw
-    qual_die "failed to digest the cached firmware at ${FW_PATH}"
-fi
-if [ "$FW_SHA" != "$FW_SHA256" ]; then
-    rm -f -- "$FW_PATH" /var/lib/chv/hypervisor-fw
-    qual_die "cached firmware digest mismatch after install: expected ${FW_SHA256}, got ${FW_SHA}"
-fi
-qual_pass "firmware digest matches the pinned ${FW_RELEASE} record (${FW_SHA256})"
-if ! INSTALLED_FW_SHA="$(sha256_of /var/lib/chv/hypervisor-fw)"; then
-    rm -f -- /var/lib/chv/hypervisor-fw
-    qual_die "failed to digest installed /var/lib/chv/hypervisor-fw"
-fi
-if [ "$INSTALLED_FW_SHA" != "$FW_SHA256" ]; then
-    rm -f -- /var/lib/chv/hypervisor-fw
-    qual_die "installed /var/lib/chv/hypervisor-fw digest mismatch: expected ${FW_SHA256}, got ${INSTALLED_FW_SHA}"
-fi
-qual_pass "installed verified firmware to /var/lib/chv/hypervisor-fw (sha256 ${INSTALLED_FW_SHA})"
+# Both installs are content-verified through the writer's held descriptor. The
+# cache is a convenience for the next run, never a root source, and neither
+# installed pathname is re-hashed after the write (it is chv-writable and could
+# point at a root-only file).
+qual_atomic_install "$FW_TMP" "$FW_PATH" 0 "$FW_SIZE" "$FW_SHA256"
+qual_atomic_install "$FW_TMP" /var/lib/chv/hypervisor-fw 1 "$FW_SIZE" "$FW_SHA256"
+qual_pass "firmware cache updated from the verified temp (${FW_PATH})"
+qual_pass "installed verified firmware to /var/lib/chv/hypervisor-fw (sha256 ${FW_SHA256})"
 
 # ---------------------------------------------------------------------------
 # 5. Guest seed image (Ubuntu noble cloud image)
