@@ -509,7 +509,17 @@ class CellHvCorePackagingTests(unittest.TestCase):
         self.assertIn('"/usr/bin/${b}" --version', body)
         self.assertIn('"/usr/bin/chvctl" version', body)
         self.assertEqual(body.count('"/usr/bin/chvctl"'), 1)
-        self.assertIn("assert_binary_build_line chvctl", body)
+        self.assertIn(
+            'assert_binary_build_line "$b" "$v" "$expect_version" "$short_sha"',
+            body,
+        )
+        # Pin the candidate-SHA argument too: passing "" here would silently
+        # disable the chvctl commit assertion while every other check stayed
+        # green.
+        self.assertIn(
+            'assert_binary_build_line chvctl "$v" "$expect_version" "$short_sha"',
+            body,
+        )
 
         helper_match = re.search(
             r"^assert_binary_build_line\(\) \{(.*?)^\}", source, re.S | re.M
