@@ -732,3 +732,257 @@ Does not prove:
 - #1015 and #1017 remain open; no fix is claimed here.
 - Guest boot and the tenant data plane remain unproven; no reachability, DHCP,
   DNS or IP claim is made.
+
+## 12. Remaining-defect fixes re-verification (2026-12-14, `c301b30f`/`29bca429`)
+
+Status: **complete; both remaining actionable defects re-verified fixed on the
+lab, the #1005 legacy release regression re-checked, and the D8 sweep clean. One
+authority-flip observation filed as an ops-note follow-up (#1023).**
+
+This section re-runs the two behaviours fixed after §11 on the same three-node
+nested-virt lab: #1015 (a core-managed `CreateVm` whose execution fails after
+the submit ack now releases its never-materialised boot volume) and #1017 (the
+reclaim audit row names the reclaimed volume and the minted operation). It also
+re-checks #1005's legacy release path and the D8 sweep. Lab evidence only: no
+production, KVM-hardware, shared-storage, migration or performance
+qualification is claimed.
+
+### Build under test
+
+- `main` merge SHA `29bca429` (PR #1022, the #1015 fix; first parent
+  `c301b30f`, the PR #1021 / #1017 fix — itself first parent `4074b2fe`).
+- Packages `0.4.0~snapshot.29bca429`, built with `make package-deb` and
+  installed with `dpkg -i --force-confold --force-downgrade` on node1, node2
+  and node3.
+- `chv-controlplane`, `chv-agent`, `chv-stord`, `chv-nwd` report
+  `0.4.0 (commit 29bca429, build 2026-12-14, channel stable)`; `chvctl`
+  package version `0.4.0~snapshot.29bca429`. Migrations apply through `0095`.
+- `chv-controlplane` runs only on node2; the node1/node3 units are inactive and
+  disabled. `/v1/health` returns 200 with auth and 401 without.
+- The lexical snapshot suffix makes `29bca429` sort below `dacc2484`, so
+  `dpkg` treats the install as a downgrade; the packages were installed with
+  `--force-downgrade`. The package version comparison, not the lexical suffix,
+  is the authoritative record, and all three nodes report
+  `0.4.0~snapshot.29bca429`.
+
+### Result summary
+
+| Check | Result | Notes |
+|-------|--------|-------|
+| #1015 core-managed failed create | pass | task/operation `Failed/INVALID_REQUEST` in ~5 s; boot volume released to `Detached` at a fresh generation, no observed row, no artifact; delete converges; 4 GiB control create runs |
+| #1005 legacy release regression | pass | typed `INVALID_ARGUMENT`, boot volume released in the same transaction, no observed row |
+| #1017 reclaim audit subject | pass | successful reclaim audits `volume`/`a1017reclaim` + the minted `op-reclaim-…`; a 404 refusal audits the same subject with no operation id; no new literal route-segment id |
+| D8 regression sweep | pass | health 200/401; both nodes `TenantReady healthy schedulable`; authority `core-managed`; `legacy_copy_replay_v1 = 1`; no VMs; 0 in-flight operations; versions match |
+| Authority-flip delete (new) | observation | a VM created under `legacy` cannot be deleted after a raw flip to `core-managed` (Core store has no journal entry): retries then `DISPATCH_FAILED`; delete succeeds after restoring `legacy`. Filed #1023 as an ops note; not a shipped-migration claim |
+
+### 12.1 #1015 — core-managed failed create releases its boot volume
+
+`node3` was `authority_mode = "core-managed"`; seed
+`/var/lib/chv/images/noble-lab.raw` is 3 758 096 384 bytes (3.5 GiB).
+
+```
+chvctl vm create a1015fail --node node3 --image e01-target-only --disk-size-gb 2
+```
+
+- vm `bd3511210270ee7e47ad76374f969aca`, task
+  `b4bd2959f84c4554daec3ea8124672a7`;
+- `CreateVm` row: `Failed` / `INVALID_REQUEST`, `desired_generation 1`,
+  `requested_at 08:37:13Z`, `updated_at = completed_at 08:37:18Z` — corrected
+  within one tick, as §11's DB re-check predicted;
+- `vm get`: `power_state Failed`, `observed_power_state Failed`,
+  `last_error INVALID_REQUEST`; the task list shows the same code and message
+  (`create effect terminally failed: INVALID_REQUEST; deterministic failures
+  are not re-driven`);
+- CP log at `08:37:18.948`:
+
+  ```text
+  INFO chv_controlplane_service::orchestrator: failed create corrected;
+  never-materialised boot volumes released vm_id="bd3511210270ee7e47ad76374f969aca"
+  operation_id="b4bd2959f84c4554daec3ea8124672a7" detached_volumes=1
+  error_code="INVALID_REQUEST"
+  ```
+
+- the optimistic boot volume `48b6e37f735b2aae7e679843df4eb0ac`
+  (`a1015fail-disk`, 2 GiB) is `Detached`, `attached_vm_id = NULL`,
+  `desired_generation 1797237438947`, with **no** `volume_observed_state` row;
+- no runtime exists on node3: neither
+  `/var/lib/chv/agent/vms/bd3511210270ee7e47ad76374f969aca` nor
+  `/var/lib/chv/agent/volumes/48b6e37f735b2aae7e679843df4eb0ac.img`;
+- `chvctl vm delete` → task `494122bd2beacc08522cdd56feaea397`,
+  `DeleteVm Succeeded`; the volume row is unchanged (same generation, still
+  `Detached`, still no observed row), proving the release happened at create
+  correction and the delete did not have to rescue it. This is the #1005
+  contract restored on the core-managed path.
+
+Control on the same node:
+
+```
+chvctl vm create a1015ok --node node3 --image e01-target-only --disk-size-gb 4
+```
+
+- vm `1ef9eb57933678e3f6e7d3c23d1e479f`, task
+  `f9acc7e8caad44684bde53b2cb2fd9ae` → `CreateVm Succeeded`;
+- a `cloud-hypervisor` process for the VM was resident on node3 (`pid 86016`);
+  the boot volume `ae412c9ad1a6988f4ddc64ad0cbc110b` reached an observed
+  `Attached` row, so the never-materialised predicate cannot release it;
+- `StopVm-02a84098b567f4698d91b0b0aeef3609` and delete task
+  `113ab9e38acc7a1080099ca620acf951` both `Succeeded`; the retained volume is
+  `Detached` at desired generation `1797237527001`, and its observed row still
+  records the earlier `Attached` state.
+
+### 12.2 #1005 — legacy release regression
+
+`node3` was set to `authority_mode = "legacy"` and the agent restarted:
+
+```
+chvctl vm create a1005leg --node node3 --image e01-target-only --disk-size-gb 2
+```
+
+- vm `9f43094ea85a8b9091e8249a4c757116`, task
+  `27df4e924ac0c1dda69d5c08f25b923e` → `CreateVm Failed / INVALID_ARGUMENT`
+  with the typed cause (`requested size_bytes 2147483648 is smaller than the
+  materialized seed image 3758096384 bytes … refusing to materialize more than
+  the recorded capacity`);
+- CP log: `VM create failed; never-materialised boot volumes released …
+  detached_volumes=1 error_code="INVALID_ARGUMENT"`;
+- boot volume `99b201a12969001d58134dceb3915837` (`a1005leg-disk`) is
+  `Detached`, unattached, `desired_generation 1797237559048`, no observed row.
+
+The normal-path release is unchanged by the #1015 store-method split.
+
+### 12.3 #1017 — the reclaim audit row names the reclaimed volume
+
+A successful reclaim needs a terminally failed re-dispatched clone target with
+no carrier. The lab had no natural candidate left after §11 (the D7 target was
+reclaimed and `d7pub`/`d7tgt2` rows were already gone), so the precondition was
+**synthesised in the control-plane database** (direct write, disclosed):
+
+- volume `a1017reclaim` on node3, class `local`, 1 GiB, `desired_status NULL`,
+  no attachment, no observed row, no lease, no artifact;
+- `volume_desired_state.clone_source_volume_id = fb70dbe9…`,
+  `clone_operation_id = CloneVolume-10171017101710171017101710171017`,
+  `desired_generation = 1797237600000`;
+- a `CloneVolume` operation `Failed` / `SNAPSHOT_IN_USE`,
+  `dispatch_attempts = 2`, correlation `source=fb70dbe9…`, same generation.
+
+The route, artifact probe, store guard, row deletion, operation mint and audit
+row all ran for real:
+
+```
+POST /v1/volumes/reclaim-clone-target
+{"volume_id":"a1017reclaim","confirm":true}
+```
+
+- HTTP 200, probe `exists=false part_in_flight=false`, reclaim operation
+  `op-reclaim-33beb06e-5535-4055-a6b5-98470222936a`; the `volumes` and
+  `volume_desired_state` rows are gone and the `ReclaimCloneTarget` operation
+  is `Succeeded` with `correlation_id
+  reclaim_of=CloneVolume-10171017101710171017101710171017`;
+- the audit row (`occurred_at_ms 1797237629131`, actor `admin`) is:
+
+  | action | resource_kind | resource_id | operation_id | outcome | status |
+  |---|---|---|---|---|---|
+  | `volume.reclaim_clone_target` | `volume` | `a1017reclaim` | `op-reclaim-33beb06e-5535-4055-a6b5-98470222936a` | `success` | 200 |
+
+- a second invocation for the now-absent volume returned 404 and wrote a second
+  row (`1797237638529`) with the same `volume`/`a1017reclaim` subject, a NULL
+  operation id and `failed`/404 — the subject is recorded on refusals too;
+- the five historical pre-fix rows from §11.7 (`resource_id =
+  "reclaim-clone-target"`, empty operation id) are left untouched as evidence;
+  no new row uses the route segment as an id.
+
+### 12.4 D8 regression sweep
+
+- `/v1/health`: 200 with the operator token, 401 without.
+- `chvctl node list`: node1 and node3 both `TenantReady`, `healthy`,
+  `schedulable=true`.
+- `node_inventory`: both nodes `authority_mode = "core-managed"`,
+  `legacy_copy_replay_v1 = 1`.
+- `chvctl vm list`: no VMs. `operations` in `Pending`/`Accepted`/`Running`/
+  `RetryPending`: 0.
+- Package versions on node1/node2/node3 all
+  `0.4.0~snapshot.29bca429`; component `--version` output all names commit
+  `29bca429`.
+- No transient `Degraded` state appeared in this rerun; free space on node3
+  stayed above the disk-pressure threshold after the failed creates released
+  their never-materialised volumes (they wrote no carrier).
+
+### 12.5 Observation — raw authority flip with legacy-only state (filed #1023)
+
+The #1005 delete in §12.2 was deliberately deferred until after node3 was
+restored to `core-managed`. That exposed an expected-but-undocumented operator
+trap:
+
+- `chvctl vm delete 9f43094ea85a8b9091e8249a4c757116` →
+  `DeleteVm 82880c6438724018d4eacc4d57ca3799` `RetryPending` / `AGENT_REJECTED`
+  at attempts 2 and 3, then terminal
+  `Failed / DISPATCH_FAILED` at `08:40:56Z`:
+  `permanently failed after 3 retries: … resource vm 9f43094ea85a8b9091e8249a4c757116
+  was not found`;
+- the cause is that the VM was created under `legacy`, so the Core store has no
+  journal entry for it; the core-managed delete asks the Core authority and gets
+  `StoreError::NotFound`, which the dispatcher treats as a retryable refusal;
+- after restoring `legacy` and restarting the agent, `chvctl vm delete` created
+  `DeleteVm 2add20e01b21d937594d9692f48613db` with `retried_after
+  82880c64…` → `Succeeded`; `chvctl vm list` is empty again, and node3 was
+  restored to `core-managed`.
+
+Assessment: the retry budget is bounded and terminal, no row is corrupted, and
+the supported legacy→core transition is the checksum-bound import/cutover path
+(`docs/specs/cellhv-core-startup-authority.md`), not a raw `authority_mode`
+edit. The matrix and ops docs do not currently say that legacy-only VMs must be
+removed before a raw flip; filed as **#1023** (ops note, low). This is a
+lab-device consequence, not a claim that the shipped cutover is broken.
+
+### 12.6 Cleanup and interventions (this rerun)
+
+- **#1017 fixture.** The retained clone-target precondition in §12.3 was
+  inserted directly into the control-plane database (volume, desired state,
+  failed `CloneVolume` operation) because no natural candidate remained. The
+  reclaim itself deleted those rows through the normal store guard; no other
+  CP rows were written by hand.
+- **Authority modes.** node3 was flipped to `legacy` for §12.2, restored to
+  `core-managed`, flipped to `legacy` again only to delete the legacy-created
+  VM (§12.5), and restored to `core-managed` with an agent restart. Final
+  inventory reads `core-managed` for both nodes.
+- **Stray control plane on node1/node3.** The shipped `chv-agent.service`
+  `Wants=` the control plane, so restarting the agent after the package install
+  re-triggered the disabled `chv-controlplane` unit on both nodes; it fails to
+  start there (`Error: Io(… "No such file or directory")`) and enters an
+  auto-restart loop (counters 27 347 on node1 and 8 760 on node3 at the time of
+  the check). The units were stopped again; they are `inactive`/`disabled`, and
+  only node2 runs the CP. Node3's loop had also been stopped before the rerun
+  (counter above 8 670); this rerun's agent restarts re-triggered it.
+- **Retained boot disks.** The three volumes created here —
+  `48b6e37f…` (`a1015fail-disk`), `ae412c9a…` (`a1015ok-disk`) and
+  `99b201a1…` (`a1005leg-disk`) — are `Detached` and retained, consistent with
+  the deliberate detach-and-retain delete contract and the #522 DP6 disclosure.
+  Volume delete is refused on `core-managed` nodes; removing them would require
+  another authority flip and is left to #974's reclamation decision.
+
+### 12.7 What this proves / does not prove
+
+Proves, on this nested-virt lab only:
+
+- A core-managed create whose Core effect fails after the submit ack is
+  terminalised `Failed` in one tick **and** the never-materialised boot volume
+  is released in the same guarded transaction; a materialised volume is not
+  released, and the delete that follows converges without rescuing the volume.
+- The #1005 legacy release path is unchanged.
+- The reclaim audit row is joinable to the reclaimed volume and the minted
+  `ReclaimCloneTarget` operation on success, and records the volume subject on
+  refusal.
+- The D8 sweep is clean at `29bca429`.
+
+Does not prove:
+
+- No production, KVM-hardware, shared-storage, migration or performance
+  qualification; this is a nested-virt lab.
+- Guest boot and the tenant data plane remain unproven; no reachability, DHCP,
+  DNS or IP claim is made (#1002).
+- The #1017 success path used a synthesised retained-target precondition; the
+  natural D7 shape was exercised in §11.7 on the same store/route guard.
+- The raw authority flip in §12.5 is a lab device; the shipped legacy→core
+  import/cutover path was not exercised in this rerun.
+- E04 running-VM snapshot, restart-mid-copy and the 5-node lane remain unrun;
+  E08 remains blocked by #893; the zero-`fsid` witness limitation is unchanged.
