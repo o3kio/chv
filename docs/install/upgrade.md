@@ -212,6 +212,16 @@ Do **not** start `chv-agent` before `chv-nwd`. The agent's startup replay must
 reach the new nwd; this is required for the rc.7 → rc.8+ transition below and
 is the safe order for every later upgrade too.
 
+The control plane and agent must be the **same build**. The create-failure
+contract added with #1036/#1042 relies on both sides understanding
+`BOOT_DID_NOT_EXECUTE`: the agent retains the materialised VMM and its attached
+storage, and the control plane must retain the boot volume instead of releasing
+it as never materialised. An older control plane cannot honour that; it treats
+the failure as generic and detaches the boot volume. Replacing binaries while
+services are still running is therefore unsupported — stop all services first
+(step 1), replace the packages, then restart in the order above. Do not run a
+new agent against an old control plane.
+
 On an `install.sh` host, nginx does not need a restart unless its own
 configuration changed: it proxies to the control plane on `127.0.0.1:8080`.
 On a `quick-install.sh` host there is no nginx.

@@ -127,7 +127,7 @@ pub use operations::{
     CloneRetentionReason, CloneTargetDiscard, CreateVmFailureCompletion, OperationCreateInput,
     OperationRepository, OperationStatusUpdateInput, ReclaimCloneTarget,
     ReclaimCloneTargetCandidate, ReclaimCloneTargetOutcome, SnapshotIntentClear,
-    TerminalCompletion, TerminalStatusGuard, VolumeTopologyRevert,
+    TerminalCompletion, TerminalStatusGuard, VolumeTopologyRevert, BOOT_DID_NOT_EXECUTE_ERROR_CODE,
 };
 pub use placement::{
     PlacementCandidate, PlacementDecision, PlacementError, PlacementPolicy, PlacementRefusal,

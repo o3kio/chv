@@ -413,6 +413,11 @@ pub struct MockCloudHypervisorAdapter {
     /// `stop_vm`/`resume_vm` update it so state-transition tests can assert
     /// the adapter's observed state.
     pub vm_states: Arc<Mutex<HashMap<String, String>>>,
+    /// VM ids passed to `start_vm`, in call order. Records the attempt even
+    /// when an injected `fail_start`/`start_not_found` failure follows, so a
+    /// test can pin that a create with requested `Running` actually issued the
+    /// boot (#1036).
+    pub start_calls: Arc<Mutex<Vec<String>>>,
     /// When true, `snapshot_vm` fails deterministically (generic `Internal`)
     /// without recording the artifact. Lets E04 tests pin that a failed
     /// running-VM snapshot still resumes the guest.
@@ -533,6 +538,7 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
     }
 
     async fn start_vm(&self, vm_id: &str, _operation_id: Option<&str>) -> Result<(), ChvError> {
+        self.start_calls.lock().unwrap().push(vm_id.to_string());
         if std::mem::take(&mut *self.start_not_found.lock().unwrap()) {
             return Err(ChvError::NotFound {
                 resource: "vm".to_string(),

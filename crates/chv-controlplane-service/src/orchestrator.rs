@@ -10,7 +10,7 @@ use chv_controlplane_store::{
     DestroyLeaseClearance, DestroyLeaseRow, HypervisorSettingsRepository, HypervisorSettingsRow,
     NfsMountRecord, NfsMountRepository, NodeRepository, OperationCreateInput, OperationRepository,
     OperationStatusUpdateInput, SnapshotIntentClear, StorePool, TerminalStatusGuard,
-    VolumeLeaseRepository,
+    VolumeLeaseRepository, BOOT_DID_NOT_EXECUTE_ERROR_CODE,
 };
 use chv_controlplane_types::domain::{
     Generation, NodeId, OperationId, OperationStatus, ResourceId, ResourceKind,
@@ -3234,6 +3234,15 @@ impl Orchestrator {
                     error_code,
                     "failed create corrected; never-materialised boot volumes released"
                 );
+            } else if error_code == BOOT_DID_NOT_EXECUTE_ERROR_CODE {
+                info!(
+                    vm_id,
+                    operation_id = create_operation_id,
+                    detached_volumes = 0,
+                    error_code,
+                    "failed create corrected; boot did not execute after materialisation, \
+                     retaining the VMM and attached boot volume for delete"
+                );
             } else {
                 info!(
                     vm_id,
@@ -4850,13 +4859,33 @@ impl Orchestrator {
                 })?;
             applied = completion.status_applied;
             if completion.status_applied {
-                info!(
-                    operation_id = %row.operation_id,
-                    vm_id = %row.resource_id,
-                    detached_volumes = completion.detached_volumes,
-                    error_code = status_update.error_code.as_deref().unwrap_or(""),
-                    "VM create failed; never-materialised boot volumes released"
-                );
+                let error_code = status_update.error_code.as_deref().unwrap_or("");
+                if completion.detached_volumes > 0 {
+                    info!(
+                        operation_id = %row.operation_id,
+                        vm_id = %row.resource_id,
+                        detached_volumes = completion.detached_volumes,
+                        error_code,
+                        "VM create failed; never-materialised boot volumes released"
+                    );
+                } else if error_code == BOOT_DID_NOT_EXECUTE_ERROR_CODE {
+                    info!(
+                        operation_id = %row.operation_id,
+                        vm_id = %row.resource_id,
+                        detached_volumes = 0,
+                        error_code,
+                        "VM create failed after materialisation; boot did not execute, retaining \
+                         the VMM and attached boot volume for delete"
+                    );
+                } else {
+                    info!(
+                        operation_id = %row.operation_id,
+                        vm_id = %row.resource_id,
+                        detached_volumes = 0,
+                        error_code,
+                        "VM create failed; no never-materialised boot volumes to release"
+                    );
+                }
             } else {
                 debug!(
                     operation_id = %row.operation_id,
@@ -14676,6 +14705,167 @@ mod tests {
         assert!(
             recreate_op_rows(&pool, "vm-effect-failed").await.is_empty(),
             "a deterministic failure is never re-driven"
+        );
+    }
+
+    /// #1036/#1015 full-chain regression across the CP seam. The Core runtime
+    /// half (`chv-agent-runtime-ch`) pins that a post-materialisation boot
+    /// failure returns `BOOT_DID_NOT_EXECUTE`; the reconcile half pins that the
+    /// legacy create path records that exact provenance. Here the agent's VM
+    /// report (arriving BEFORE any volume report) enters through the REAL
+    /// telemetry ingestion, then `redrive_failed_creates` corrects the
+    /// submit-acked create with `complete_create_effect_failed`. The boot
+    /// volume must stay Pending/attached: the VMM was materialised, so the
+    /// generic never-materialised release must not run.
+    #[tokio::test]
+    async fn redrive_boot_did_not_execute_after_core_boot_failure_retains_boot_volume() {
+        use crate::telemetry::{TelemetryService, TelemetryServiceImplementation};
+        use chv_controlplane_store::{
+            AlertRepository, EventRepository, NodeRepository, ObservedStateRepository,
+        };
+
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+        seed_vm(&pool, "vm-boot-did-not-execute", "node-a").await;
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
+              desired_generation, error_code, requested_at, updated_at) \
+             VALUES ('op-create-boot-did-not-execute', 'idem-create-boot-did-not-execute', 'vm', \
+                     'vm-boot-did-not-execute', 'CreateVm', 'Succeeded', 1, NULL, \
+                     '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert production create operation");
+
+        for volume_id in ["vol-boot-did-not-execute", "vol-materialised"] {
+            seed_volume(&pool, volume_id, "node-a").await;
+        }
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id) \
+             VALUES ('vol-boot-did-not-execute', 1, 'Pending', 'vm-boot-did-not-execute'), \
+                    ('vol-materialised', 1, 'Attached', 'vm-boot-did-not-execute')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed attached volumes");
+        sqlx::query(
+            "INSERT INTO volume_observed_state \
+             (volume_id, observed_generation, runtime_status, attached_vm_id) \
+             VALUES ('vol-materialised', 1, 'Attached', 'vm-boot-did-not-execute')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed materialised observation");
+
+        // The agent reports only the VM state first: the core create failed
+        // after materialising the VMM/storage. No volume report precedes it.
+        let telemetry = TelemetryServiceImplementation::new(
+            NodeRepository::new(pool.clone()),
+            ObservedStateRepository::new(pool.clone()),
+            EventRepository::new(pool.clone()),
+            AlertRepository::new(pool.clone()),
+        );
+        telemetry
+            .report_vm_state(proto::VmStateReport {
+                node_id: "node-a".to_string(),
+                vm_id: "vm-boot-did-not-execute".to_string(),
+                runtime_status: "Failed".to_string(),
+                observed_generation: "1".to_string(),
+                health_status: "Unknown".to_string(),
+                last_error: BOOT_DID_NOT_EXECUTE_ERROR_CODE.to_string(),
+                reported_unix_ms: 1_759_000_000_000,
+                ..Default::default()
+            })
+            .await
+            .expect("report the post-materialisation boot failure");
+        let boot_observed_before: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM volume_observed_state \
+             WHERE volume_id = 'vol-boot-did-not-execute'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("count boot observations");
+        assert_eq!(
+            boot_observed_before, 0,
+            "the VM report must arrive before any boot-volume report"
+        );
+
+        test_orchestrator(&pool, "")
+            .redrive_failed_creates()
+            .await
+            .expect("re-drive pass over a materialised boot failure");
+
+        let (status, error_code): (String, Option<String>) = sqlx::query_as(
+            "SELECT status, error_code FROM operations \
+             WHERE operation_id = 'op-create-boot-did-not-execute'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read create operation");
+        assert_eq!(status, "Failed", "the failed create task is corrected");
+        assert_eq!(error_code.as_deref(), Some(BOOT_DID_NOT_EXECUTE_ERROR_CODE));
+
+        let (attached, desired_status, generation): (Option<String>, String, i64) = sqlx::query_as(
+            "SELECT attached_vm_id, desired_status, desired_generation \
+             FROM volume_desired_state WHERE volume_id = 'vol-boot-did-not-execute'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read boot volume");
+        assert_eq!(
+            (attached.as_deref(), desired_status.as_str(), generation),
+            (Some("vm-boot-did-not-execute"), "Pending", 1),
+            "a materialised boot volume must stay Pending/attached for the retained VMM"
+        );
+        let boot_observed_after: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM volume_observed_state \
+             WHERE volume_id = 'vol-boot-did-not-execute'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("count boot observations after correction");
+        assert_eq!(
+            boot_observed_after, 0,
+            "the retained volume was never released, so no observation is invented"
+        );
+
+        let (attached, desired_status, generation): (Option<String>, String, i64) = sqlx::query_as(
+            "SELECT attached_vm_id, desired_status, desired_generation \
+             FROM volume_desired_state WHERE volume_id = 'vol-materialised'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read materialised volume");
+        assert_eq!(
+            (attached.as_deref(), desired_status.as_str(), generation),
+            (Some("vm-boot-did-not-execute"), "Attached", 1),
+            "other materialised storage stays attached unchanged"
+        );
+
+        // A second pass is a no-op: no new release generation, no re-drive.
+        test_orchestrator(&pool, "")
+            .redrive_failed_creates()
+            .await
+            .expect("repeat re-drive pass");
+        let replay_generation: i64 = sqlx::query_scalar(
+            "SELECT desired_generation FROM volume_desired_state \
+             WHERE volume_id = 'vol-boot-did-not-execute'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read boot generation after replay");
+        assert_eq!(
+            replay_generation, 1,
+            "a replay must not detach the retained boot volume"
+        );
+        assert!(
+            recreate_op_rows(&pool, "vm-boot-did-not-execute")
+                .await
+                .is_empty(),
+            "a materialised boot failure is terminal, not re-driven"
         );
     }
 

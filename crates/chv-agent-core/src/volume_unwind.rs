@@ -256,6 +256,15 @@ impl PreparedVolumes {
         self.committed = true;
     }
 
+    /// Retain these resources for an explicit later cleanup because the VM
+    /// may still be alive. Used when a compensating VMM delete could not be
+    /// proven: detaching storage from a live guest would be unsafe, so the
+    /// prepared ownership and its cancellation guard are kept instead. Like
+    /// [`Self::commit`], this suppresses the `Drop` unwind.
+    pub fn retain_for_cleanup(mut self) {
+        self.committed = true;
+    }
+
     /// Release everything this path opened, in reverse order. Only logs: an
     /// unwind runs on a failure path and must not mask the original error.
     pub async fn unwind(mut self, context: UnwindContext<'_>) {

@@ -42,12 +42,24 @@ pub enum RuntimeFailure {
     /// the stord session was safely unwound. Distinct from a generic internal
     /// failure to make the cleanup evidence explicit.
     AttachDiskNotApplied,
+    /// #1036/#1032: the create reached the hypervisor and materialised the
+    /// VMM and its attached storage, but the subsequent boot did not execute.
+    /// Distinct from `Internal`: the control plane must NOT treat the boot
+    /// volume as never-materialised and detach it, because the agent retains
+    /// the VMM and open volume session for an explicit delete/retry.
+    BootDidNotExecute,
     RuntimeUnavailable,
     Internal,
 }
 impl RuntimeFailure {
-    fn into_json(self) -> serde_json::Value {
-        let code = match self {
+    /// The stable public failure code carried into the Core ack/journal.
+    ///
+    /// Callers that need to project the code into another surface (for
+    /// example the legacy reconcile path's `vm_observed_state.last_error`)
+    /// use this instead of re-spelling the wire string, so the control
+    /// plane's code-keyed retention cannot drift from the executor.
+    pub const fn code(self) -> &'static str {
+        match self {
             Self::InvalidRequest => "INVALID_REQUEST",
             Self::Unsupported => "UNSUPPORTED",
             Self::NotFound => "NOT_FOUND",
@@ -58,10 +70,14 @@ impl RuntimeFailure {
             Self::AttachDiskLiveSpecUnresolved => "ATTACH_DISK_LIVE_SPEC_UNRESOLVED",
             Self::AttachDiskLiveStateUnknown => "ATTACH_DISK_LIVE_STATE_UNKNOWN",
             Self::AttachDiskNotApplied => "ATTACH_DISK_NOT_APPLIED",
+            Self::BootDidNotExecute => "BOOT_DID_NOT_EXECUTE",
             Self::RuntimeUnavailable => "RUNTIME_UNAVAILABLE",
             Self::Internal => "INTERNAL",
-        };
-        serde_json::json!({"code": code})
+        }
+    }
+
+    fn into_json(self) -> serde_json::Value {
+        serde_json::json!({"code": self.code()})
     }
 }
 
