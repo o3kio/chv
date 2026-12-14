@@ -317,6 +317,28 @@ if grep -qE 'got [0-9]+|has size [0-9]+' "${WORK}/writer-size.log"; then
     FAIL "the writer printed the actual size read from a swappable pathname"
 fi
 
+# Same descriptor-side check for a wrong digest: only the expected digest may
+# be printed, and the wrong body/source must be removed.
+mkdir -p "${WORK}/writer-sha"
+head -c "${FIRMWARE_SIZE}" /dev/zero > "${WORK}/writer-sha/src"
+WRONG_SHA="$(printf 'not-the-pin' | sha256sum | awk '{print $1}')"
+set +e
+(
+    # shellcheck disable=SC2034  # consumed by the sourced installer.
+    CHV_USER="$(id -un)"
+    firmware_atomic_install "${WORK}/writer-sha/src" "${WORK}/writer-sha/dest" 1 "${FIRMWARE_SIZE}" "${WRONG_SHA}"
+) > "${WORK}/writer-sha.log" 2>&1
+status=$?
+set -e
+[ "${status}" -ne 0 ] || FAIL "the writer accepted a wrong-digest body"
+[ ! -e "${WORK}/writer-sha/dest" ] || FAIL "a wrong-digest writer left the destination"
+[ ! -e "${WORK}/writer-sha/src" ] || FAIL "a wrong-digest writer leaked its source temp"
+grep -qF "expected sha256 ${WRONG_SHA}" "${WORK}/writer-sha.log" \
+    || FAIL "the writer did not report the expected digest"
+if grep -qF "${ZERO_SHA}" "${WORK}/writer-sha.log"; then
+    FAIL "the writer printed the actual digest read from a swappable pathname"
+fi
+
 # Post-writer swap regression: the caller must not reopen the destination for
 # size/digest after the writer returns.
 mkdir -p "${WORK}/leak"

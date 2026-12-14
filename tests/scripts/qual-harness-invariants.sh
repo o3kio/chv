@@ -1144,13 +1144,18 @@ if grep -q '4a0a1e97' "$preflight"; then
 else
     pass "env-preflight dropped the stale M2.5 firmware digest assertion"
 fi
-grep -q '^qual_firmware_matches_pin()' "$preflight" \
+grep -q '^qual_stage_cached_firmware()' "$preflight" \
     && pass "env-preflight re-verifies an existing firmware cache" \
     || fail "env-preflight lacks the idempotent firmware match check"
 grep -q 'firmware size mismatch' "$preflight" \
     && grep -q 'firmware digest mismatch' "$preflight" \
     && pass "env-preflight fails closed on firmware size/digest mismatch" \
     || fail "env-preflight can accept an unverified firmware download"
+if grep -qE 'got \$\{FW_BYTES\}|got \$\{FW_SHA\}' "$preflight"; then
+    fail "env-preflight prints cache-derived size/digest values in mismatch messages"
+else
+    pass "env-preflight mismatch messages print expected values only"
+fi
 grep -q '^qual_atomic_install()' "$preflight" \
     && pass "env-preflight defines an exclusive-descriptor firmware writer" \
     || fail "env-preflight lacks the safe exclusive firmware writer"
@@ -1158,9 +1163,16 @@ grep -qF 'FW_TMP="$(mktemp)"' "$preflight" \
     && grep -qF 'trap '\''rm -f -- "${FW_TMP:-}"'\'' EXIT' "$preflight" \
     && pass "env-preflight stages firmware in a root-only temp removed on exit" \
     || fail "env-preflight has no root-only firmware source temp"
-grep -qF 'cat -- "$FW_PATH" > "$FW_TMP"' "$preflight" \
-    && pass "env-preflight copies a matching cache into the root-only temp before installing" \
-    || fail "env-preflight may use the chv-writable cache as the root install source"
+grep -qF 'exec {fd}<"$src"' "$preflight" \
+    && grep -qF 'cat -- "/proc/self/fd/$fd" > "$dest"' "$preflight" \
+    && pass "env-preflight copies a verified cache through its held descriptor" \
+    || fail "env-preflight may reopen the chv-writable cache after verification"
+if grep -qF 'cat -- "$FW_PATH" > "$FW_TMP"' "$preflight" \
+    || grep -qF 'sha256_of "$FW_PATH"' "$preflight"; then
+    fail "env-preflight reopens the chv-writable cache pathname after the check"
+else
+    pass "env-preflight never reopens the chv-writable cache pathname after the check"
+fi
 grep -qF 'qual_atomic_install "$FW_TMP" "$FW_PATH" 0 "$FW_SIZE" "$FW_SHA256"' "$preflight" \
     && grep -qF 'qual_atomic_install "$FW_TMP" /var/lib/chv/hypervisor-fw 1 "$FW_SIZE" "$FW_SHA256"' "$preflight" \
     && pass "env-preflight installs both the cache and /var/lib/chv/hypervisor-fw from the root-only temp" \
@@ -1194,6 +1206,99 @@ grep -qF 'exec {fd}>"$dest"' "$preflight" \
     && grep -qF '/proc/self/fd/$fd' "$preflight" \
     && pass "env-preflight writes/chmods the open inode, not a swappable path" \
     || fail "env-preflight firmware write is path-based"
+
+# Behavioural check: the cache stager must verify and copy through one held
+# descriptor, return a non-zero status without printing cache-derived values on
+# a mismatch, and ignore a cache pathname swapped after verification.
+cache_fn="$(sed -n '/^qual_stage_cached_firmware()/,/^}/p' "$preflight")"
+if [ -z "$cache_fn" ]; then
+    fail "could not extract qual_stage_cached_firmware()"
+else
+    cache_case="$(mktemp -d)"
+    head -c 64 /dev/zero > "${cache_case}/src"
+    cache_size="$(stat -c%s "${cache_case}/src")"
+    cache_sha="$(sha256sum "${cache_case}/src" | awk '{print $1}')"
+    set +e
+    cache_out="$(bash -c '
+        set -euo pipefail
+        eval "$1"
+        FW_SIZE="$4"
+        FW_SHA256="$5"
+        qual_stage_cached_firmware "$2" "$3"
+    ' _ "$cache_fn" "${cache_case}/src" "${cache_case}/dest" "$cache_size" "$cache_sha" 2>&1)"
+    cache_rc=$?
+    set -e
+    [ "$cache_rc" -eq 0 ] \
+        && pass "qual_stage_cached_firmware stages a pinned cache through its descriptor" \
+        || fail "qual_stage_cached_firmware failed on a pinned cache: ${cache_out}"
+    [ "$(sha256sum "${cache_case}/dest" | awk '{print $1}')" = "$cache_sha" ] \
+        && pass "qual_stage_cached_firmware copied the verified body" \
+        || fail "qual_stage_cached_firmware staged the wrong body"
+
+    printf 'short' > "${cache_case}/short"
+    set +e
+    cache_short_out="$(bash -c '
+        set -euo pipefail
+        eval "$1"
+        FW_SIZE="$4"
+        FW_SHA256="$5"
+        qual_stage_cached_firmware "$2" "$3"
+    ' _ "$cache_fn" "${cache_case}/short" "${cache_case}/short-dest" "$cache_size" "$cache_sha" 2>&1)"
+    cache_short_rc=$?
+    set -e
+    [ "$cache_short_rc" -ne 0 ] && [ ! -e "${cache_case}/short-dest" ] \
+        && [ -z "$cache_short_out" ] \
+        && pass "qual_stage_cached_firmware rejects a wrong-size cache silently" \
+        || fail "qual_stage_cached_firmware mishandled a wrong-size cache: ${cache_short_out}"
+
+    head -c 64 /dev/zero | tr '\0' 'x' > "${cache_case}/wrong"
+    set +e
+    cache_wrong_out="$(bash -c '
+        set -euo pipefail
+        eval "$1"
+        FW_SIZE="$4"
+        FW_SHA256="$5"
+        qual_stage_cached_firmware "$2" "$3"
+    ' _ "$cache_fn" "${cache_case}/wrong" "${cache_case}/wrong-dest" "$cache_size" "$cache_sha" 2>&1)"
+    cache_wrong_rc=$?
+    set -e
+    [ "$cache_wrong_rc" -ne 0 ] && [ ! -e "${cache_case}/wrong-dest" ] \
+        && [ -z "$cache_wrong_out" ] \
+        && pass "qual_stage_cached_firmware rejects a wrong-digest cache silently" \
+        || fail "qual_stage_cached_firmware disclosed a wrong-digest cache: ${cache_wrong_out}"
+
+    printf 'victim content\n' > "${cache_case}/victim"
+    victim_before="$(stat -c '%U:%G:%a:%s' "${cache_case}/victim")"
+    set +e
+    cache_swap_out="$(SRC="${cache_case}/src" VICTIM="${cache_case}/victim" SWAPPED="${cache_case}/swapped" bash -c '
+        set -euo pipefail
+        eval "$1"
+        FW_SIZE="$4"
+        FW_SHA256="$5"
+        sha256sum() {
+            command sha256sum "$@"
+            if [ ! -e "$SWAPPED" ]; then
+                : > "$SWAPPED"
+                rm -f -- "$SRC"
+                ln -s "$VICTIM" "$SRC"
+            fi
+        }
+        qual_stage_cached_firmware "$2" "$3"
+    ' _ "$cache_fn" "${cache_case}/src" "${cache_case}/swap-dest" "$cache_size" "$cache_sha" 2>&1)"
+    cache_swap_rc=$?
+    set -e
+    [ "$cache_swap_rc" -eq 0 ] \
+        && pass "qual_stage_cached_firmware survives a cache pathname swap after verification" \
+        || fail "qual_stage_cached_firmware failed after a cache pathname swap: ${cache_swap_out}"
+    [ "$(sha256sum "${cache_case}/swap-dest" | awk '{print $1}')" = "$cache_sha" ] \
+        && pass "qual_stage_cached_firmware copied the verified inode, not the swapped pathname" \
+        || fail "qual_stage_cached_firmware copied the swapped cache pathname"
+    [ "$(cat "${cache_case}/victim")" = "victim content" ] \
+        && [ "$(stat -c '%U:%G:%a:%s' "${cache_case}/victim")" = "$victim_before" ] \
+        && pass "qual_stage_cached_firmware leaves the swapped victim untouched" \
+        || fail "qual_stage_cached_firmware modified the swapped victim"
+    rm -rf -- "$cache_case"
+fi
 
 # Behavioural check: qual_atomic_install() must remove the caller-owned root
 # temp even when the destination is rejected (directory or symlink to a
@@ -1244,17 +1349,120 @@ else
     pass "fresh-host does not stage the unchecked /root/CLOUDHV.fd override"
 fi
 
-# deploy.sh may still point at the qualification cache, but it must assert the
-# pin itself so a stale cache or hand-placed legacy artifact cannot reach a
-# scenario.
+# deploy.sh may use the qualification cache only as an input: the verified
+# firmware must be staged under the root-owned TEST_DIR and the VMM config must
+# point there, never at the chv-writable cache pathname.
 grep -q '^QUAL_FIRMWARE_SIZE=4194304$' "$deploy" \
     && grep -q '^QUAL_FIRMWARE_SHA256="dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624"$' "$deploy" \
     && pass "deploy.sh pins the qualification firmware size and digest" \
     || fail "deploy.sh would accept an unverified qualification firmware cache"
-grep -qF 'firmware size mismatch at' "$deploy" \
-    && grep -qF 'firmware digest mismatch at' "$deploy" \
-    && pass "deploy.sh fails closed on a stale/legacy qualification firmware" \
-    || fail "deploy.sh can deploy a scenario with an unverified firmware cache"
+grep -q '^QUAL_FIRMWARE_STAGED_PATH="${TEST_DIR}/firmware/hypervisor-fw"$' "$deploy" \
+    && pass "deploy.sh stages firmware under the root-owned test directory" \
+    || fail "deploy.sh has no root-owned staged firmware path"
+grep -qF 'firmware_path = "${QUAL_FIRMWARE_STAGED_PATH}"' "$deploy" \
+    && pass "deploy.sh points the VMM config at the staged firmware" \
+    || fail "deploy.sh does not configure the staged firmware path"
+if grep -qF 'firmware_path = "${CHV_QUAL_ROOT}/hypervisor-fw"' "$deploy"; then
+    fail "deploy.sh configures the chv-writable cache as the VMM firmware path"
+else
+    pass "deploy.sh never configures the chv-writable cache as the VMM firmware path"
+fi
+grep -q '^qual_stage_deploy_firmware()' "$deploy" \
+    && grep -qF 'exec {src_fd}<"$src"' "$deploy" \
+    && grep -qF '/proc/self/fd/$src_fd' "$deploy" \
+    && pass "deploy.sh opens the firmware cache once and verifies it through the held descriptor" \
+    || fail "deploy.sh can reopen the chv-writable firmware cache after verification"
+grep -qF 'cat -- "/proc/self/fd/$src_fd" >&"$dest_fd"' "$deploy" \
+    && grep -qF 'chown root:root "/proc/self/fd/$dest_fd"' "$deploy" \
+    && grep -qF 'chmod 0644 "/proc/self/fd/$dest_fd"' "$deploy" \
+    && pass "deploy.sh copies and normalises the staged firmware through its held descriptors" \
+    || fail "deploy.sh stages firmware through a swappable pathname"
+if grep -qF 'sha256_of "$QUAL_FIRMWARE_PATH"' "$deploy" \
+    || grep -qF 'stat -c%s "$QUAL_FIRMWARE_PATH"' "$deploy"; then
+    fail "deploy.sh still relies on a path-based firmware preflight"
+else
+    pass "deploy.sh does not rely on a path-based firmware preflight"
+fi
+
+# Behavioural check: the deploy stager must copy/verify through descriptors,
+# remove the staged file on a digest mismatch, and reject a destination swapped
+# after the write without touching the victim.
+deploy_stage_fn="$(sed -n '/^qual_stage_deploy_firmware()/,/^}/p' "$deploy")"
+if [ -z "$deploy_stage_fn" ]; then
+    fail "could not extract qual_stage_deploy_firmware()"
+else
+    deploy_case="$(mktemp -d)"
+    head -c 64 /dev/zero > "${deploy_case}/src"
+    deploy_size="$(stat -c%s "${deploy_case}/src")"
+    deploy_sha="$(sha256sum "${deploy_case}/src" | awk '{print $1}')"
+    set +e
+    deploy_out="$(bash -c '
+        set -euo pipefail
+        qual_die() { printf "%s\n" "$*" >&2; exit 1; }
+        chown() { :; }
+        eval "$1"
+        qual_stage_deploy_firmware "$2" "$3" "$4" "$5"
+    ' _ "$deploy_stage_fn" "${deploy_case}/src" "${deploy_case}/firmware/hypervisor-fw" "$deploy_size" "$deploy_sha" 2>&1)"
+    deploy_rc=$?
+    set -e
+    [ "$deploy_rc" -eq 0 ] \
+        && pass "qual_stage_deploy_firmware stages a pinned cache" \
+        || fail "qual_stage_deploy_firmware failed on a pinned cache: ${deploy_out}"
+    [ "$(sha256sum "${deploy_case}/firmware/hypervisor-fw" | awk '{print $1}')" = "$deploy_sha" ] \
+        && pass "qual_stage_deploy_firmware copied the verified body" \
+        || fail "qual_stage_deploy_firmware staged the wrong body"
+
+    wrong_sha="$(printf 'not-the-pin' | sha256sum | awk '{print $1}')"
+    rm -f -- "${deploy_case}/firmware/hypervisor-fw"
+    set +e
+    deploy_bad_out="$(bash -c '
+        set -euo pipefail
+        qual_die() { printf "%s\n" "$*" >&2; exit 1; }
+        chown() { :; }
+        eval "$1"
+        qual_stage_deploy_firmware "$2" "$3" "$4" "$5"
+    ' _ "$deploy_stage_fn" "${deploy_case}/src" "${deploy_case}/firmware/hypervisor-fw" "$deploy_size" "$wrong_sha" 2>&1)"
+    deploy_bad_rc=$?
+    set -e
+    [ "$deploy_bad_rc" -ne 0 ] \
+        && pass "qual_stage_deploy_firmware refuses a wrong digest" \
+        || fail "qual_stage_deploy_firmware accepted a wrong digest"
+    [ ! -e "${deploy_case}/firmware/hypervisor-fw" ] \
+        && pass "qual_stage_deploy_firmware removes the staged file on a digest mismatch" \
+        || fail "qual_stage_deploy_firmware left a wrong-digest staged file"
+    grep -qF "expected sha256 ${wrong_sha}" <<< "$deploy_bad_out" \
+        && pass "qual_stage_deploy_firmware reports the expected digest" \
+        || fail "qual_stage_deploy_firmware did not report the expected digest: ${deploy_bad_out}"
+    if grep -qF "$deploy_sha" <<< "$deploy_bad_out"; then
+        fail "qual_stage_deploy_firmware printed the cache-derived digest"
+    fi
+
+    printf 'victim untouched\n' > "${deploy_case}/victim"
+    victim_before="$(stat -c '%U:%G:%a:%s' "${deploy_case}/victim")"
+    set +e
+    deploy_swap_out="$(DEST="${deploy_case}/firmware/hypervisor-fw" VICTIM="${deploy_case}/victim" bash -c '
+        set -euo pipefail
+        qual_die() { printf "%s\n" "$*" >&2; exit 1; }
+        chown() { :; }
+        eval "$1"
+        cat() {
+            command cat "$@"
+            rm -f -- "$DEST"
+            ln -s "$VICTIM" "$DEST"
+        }
+        qual_stage_deploy_firmware "$2" "$3" "$4" "$5"
+    ' _ "$deploy_stage_fn" "${deploy_case}/src" "${deploy_case}/firmware/hypervisor-fw" "$deploy_size" "$deploy_sha" 2>&1)"
+    deploy_swap_rc=$?
+    set -e
+    [ "$deploy_swap_rc" -ne 0 ] \
+        && pass "qual_stage_deploy_firmware rejects a post-writer destination swap" \
+        || fail "qual_stage_deploy_firmware accepted a post-writer destination swap: ${deploy_swap_out}"
+    [ "$(cat "${deploy_case}/victim")" = "victim untouched" ] \
+        && [ "$(stat -c '%U:%G:%a:%s' "${deploy_case}/victim")" = "$victim_before" ] \
+        && pass "qual_stage_deploy_firmware leaves the swapped victim untouched" \
+        || fail "qual_stage_deploy_firmware modified the swapped victim"
+    rm -rf -- "$deploy_case"
+fi
 
 # quick-install.sh is a supported install path and must provision the same pin
 # instead of leaving firmware to the (warning-only) package postinstall.

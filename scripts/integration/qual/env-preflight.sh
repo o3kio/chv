@@ -176,14 +176,45 @@ qual_info "cloud-hypervisor sha256: $(sha256_of /usr/bin/cloud-hypervisor)"
 # ---------------------------------------------------------------------------
 # An upgraded runner may still carry the legacy rust-hypervisor-firmware
 # 0.5.0 artifact (134536 bytes), which reports Running but does not boot the
-# stock cloud image (#1002). Re-verify the cached file on every run: keep a
-# match, replace a mismatch, and fail closed if the replacement cannot be
-# verified.
-qual_firmware_matches_pin() {
-    local path="$1"
-    [ -s "$path" ] || return 1
-    [ "$(stat -c%s "$path")" -eq "$FW_SIZE" ] || return 1
-    [ "$(sha256_of "$path")" = "$FW_SHA256" ]
+# stock cloud image (#1002). The cache path is chv-writable, so open it once,
+# verify size/digest through that descriptor, and copy from the same descriptor
+# into the root-only temp. Reopening the pathname after the check could copy a
+# root-only victim, and mismatch messages must print only expected values.
+# Returns 0 when staged, 1 when the cache is absent, 2 when it is unusable.
+qual_stage_cached_firmware() {
+    local src="$1" dest="$2" fd actual_size actual_sha
+    if [ ! -e "$src" ] && [ ! -L "$src" ]; then
+        return 1
+    fi
+    if ! exec {fd}<"$src"; then
+        return 2
+    fi
+    if [ "$(stat -Lc '%F' "/proc/self/fd/$fd" 2>/dev/null)" != "regular file" ]; then
+        exec {fd}<&-
+        return 2
+    fi
+    if ! actual_size=$(stat -Lc '%s' "/proc/self/fd/$fd" 2>/dev/null); then
+        exec {fd}<&-
+        return 2
+    fi
+    if [ "$actual_size" -ne "$FW_SIZE" ]; then
+        exec {fd}<&-
+        return 2
+    fi
+    if ! actual_sha=$(sha256sum "/proc/self/fd/$fd" 2>/dev/null | awk '{print $1}'); then
+        exec {fd}<&-
+        return 2
+    fi
+    if [ "$actual_sha" != "$FW_SHA256" ]; then
+        exec {fd}<&-
+        return 2
+    fi
+    if ! cat -- "/proc/self/fd/$fd" > "$dest"; then
+        exec {fd}<&-
+        return 2
+    fi
+    exec {fd}<&-
+    return 0
 }
 
 # Descriptor-based atomic write. CHV_QUAL_ROOT is under /var/lib/chv, which the
@@ -290,17 +321,17 @@ fi
 # One root-only 0600 verified source feeds both installs. The cache lives under
 # the chv-writable qual tree, so it is never used directly as the source for
 # the root install: a swap to /etc/shadow after the match check would otherwise
-# be copied to a chv-readable path.
+# be copied to a chv-readable path. The cache is opened and verified once, and
+# copied from that held descriptor; a failure falls back to the pinned download
+# without printing content read from the cache.
 FW_TMP="$(mktemp)"
 trap 'rm -f -- "${FW_TMP:-}"' EXIT
-if qual_firmware_matches_pin "$FW_PATH"; then
-    qual_info "cached firmware matches pinned ${FW_RELEASE}; staging a root-only verified copy"
-    if ! cat -- "$FW_PATH" > "$FW_TMP"; then
-        qual_die "failed to copy cached firmware ${FW_PATH} to the root-only temp"
-    fi
+if qual_stage_cached_firmware "$FW_PATH" "$FW_TMP"; then
+    qual_info "cached firmware matches pinned ${FW_RELEASE}; staged a root-only verified copy"
 else
-    if [ -e "$FW_PATH" ] || [ -L "$FW_PATH" ]; then
-        qual_warn "cached firmware at ${FW_PATH} does not match pinned ${FW_RELEASE}; replacing it"
+    cache_rc=$?
+    if [ "$cache_rc" -eq 2 ]; then
+        qual_warn "could not use the cached firmware at ${FW_PATH} as the pinned ${FW_RELEASE} (${FW_ASSET}); downloading the pin"
     fi
     qual_info "downloading Cloud Hypervisor edk2 UEFI firmware ${FW_RELEASE} (${FW_ASSET}) ..."
     if ! curl -fsSL --retry 3 -o "$FW_TMP" "$FW_URL"; then
@@ -311,13 +342,13 @@ if ! FW_BYTES="$(stat -c%s "$FW_TMP")"; then
     qual_die "failed to stat the firmware temp at ${FW_TMP}"
 fi
 if [ "$FW_BYTES" -ne "$FW_SIZE" ]; then
-    qual_die "firmware size mismatch: expected ${FW_SIZE} bytes, got ${FW_BYTES}"
+    qual_die "firmware size mismatch: expected ${FW_SIZE} bytes"
 fi
 if ! FW_SHA="$(sha256_of "$FW_TMP")"; then
     qual_die "failed to digest the firmware temp at ${FW_TMP}"
 fi
 if [ "$FW_SHA" != "$FW_SHA256" ]; then
-    qual_die "firmware digest mismatch: expected ${FW_SHA256}, got ${FW_SHA}"
+    qual_die "firmware digest mismatch: expected ${FW_SHA256}"
 fi
 qual_pass "firmware temp verified (${FW_RELEASE}, ${FW_ASSET}, size ${FW_SIZE}, sha256 ${FW_SHA256})"
 

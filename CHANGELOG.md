@@ -56,7 +56,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `scripts/quick-install.sh` provisions the same pin through the same
   size/digest/upgrade contract (x86_64; it warns and skips on other arches),
   and the real-KVM `env-preflight.sh` now verifies and installs the same
-  artifact instead of overwriting it with the legacy 0.5.0 file.
+  artifact instead of overwriting it with the legacy 0.5.0 file. The harness
+  reads the chv-writable cache through one held descriptor and stages the
+  verified firmware into a root-owned path under its test directory before
+  configuring the VMM; this does not make the rest of the qual tree a trust
+  boundary.
   Firmware-boot images now need an EFI system partition and bootloader;
   BIOS-only images require explicit direct-kernel boot, with no silent
   fallback.
