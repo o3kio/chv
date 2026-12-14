@@ -1,6 +1,7 @@
 # First test-environment run — wave-3 (2026-12-13)
 
-Status: **complete for the planned sections; guest boot not demonstrated.**
+Status: **complete for the planned sections and the post-merge defect-fix delta
+(§11); guest boot not demonstrated.**
 
 Environment: this repository's nested-virt lab, three L2 nodes on one host. This
 is lab evidence only: no production, KVM-hardware, shared-storage or
@@ -312,3 +313,422 @@ outside.
 - `node1`/`node3` authority was flipped between `legacy` and `core-managed`
   during the run and restored to `core-managed`; both agents ended active and
   re-reported inventory.
+
+## 11. Defect-fix delta — post-merge re-verification (2026-12-14, `fc478869` → `dacc2484`)
+
+Status: **complete; one new defect (#1015), one repair-path defect found and fixed
+(#1014), one audit-subject follow-up (#1017), and the repair path re-verified
+after the fix.**
+
+This section re-runs, on the same three-node nested-virt lab, the behaviours
+whose unit/integration evidence landed in the seven defect-fix PRs
+(`4622ed0f`, `82293f3e`, `c0a980d1`, `0b6385f9`, `a7a0d401`, `a736a417`,
+`fc478869`). It is lab evidence only: no production, KVM-hardware,
+shared-storage or performance qualification is claimed.
+
+### Build under test
+
+- First build: `main` merge SHA `fc478869` (PR 7, audited reclaim of a retained
+  re-dispatched clone target), packages `0.4.0~snapshot.fc478869`.
+- Re-verification build: `main` merge SHA `dacc2484` (PR #1016, the #1014 fix),
+  packages `0.4.0~snapshot.dacc2484`.
+- `chv-controlplane`, `chv-agent`, `chv-stord`, `chv-monitor-agent`, `chvctl`
+  installed with `dpkg -i --force-confold` on node1/node2/node3. All four
+  binaries report `0.4.0 (commit dacc2484, build 2026-12-14, channel stable)`;
+  migrations applied through `0095`; `/v1/health` 200 with auth, 401 without.
+- `chv-controlplane` runs only on node2; the node1/node3 units are disabled (the
+  agents connect to node2). The initial batch install left the old `chvctl` on
+  node1/node3 (`dpkg` called the new build a "downgrade" because `fc478869`
+  sorts above `dacc2484`); all three nodes were explicitly brought to
+  `0.4.0~snapshot.dacc2484` before the re-verification.
+
+### Result summary
+
+| Section | Result | Notes |
+|---------|--------|-------|
+| D1 #1005 legacy undersized create | pass | typed refusal, boot volume released, delete + duplicate delete `Succeeded`, normal create runs |
+| D2 #1005 absent-runtime delete | pass | `RetryPending` ×6 then `Succeeded`, attachments cleared, no `Failed` |
+| D3 #1005 core-managed failed create | **fail (new #1015)** | task/operation `Succeeded`, VM `Failed`, boot volume stays `Pending` attached until the VM is deleted |
+| D4 #981 unmapped stord code | not run | no synthetic-code hook on the lab; covered by `unmapped_stord_code_ack_terminalises_as_invalid_argument` |
+| D5 #1004 nfs attach | pass (happy path) | absolute locator, mount/image_type/migratable, lease witness, detach + delete clean; stale-spec sub-case not run |
+| D6 #993/#996/#994 marker identity | not run | no direct gRPC accept tooling on the lab; covered by the cited service/store tests |
+| D7 #990 retained clone target | pass after #1014 | pre-fix `500`; post-fix clean probe, row deletion, audit row, publish-file and class negatives, unconfirmed refusal, id-reuse re-clone |
+| D8 regression sweep | pass | both nodes healthy/schedulable after cleanup; only the D3 finding; one transient capacity `Degraded` explained below |
+
+### D1. #1005 — legacy create undersized boot disk
+
+`node3` was set to `authority_mode = "legacy"`, then:
+
+```
+chvctl vm create d1small2 --node node3 --image e01-target-only --disk-size-gb 2
+```
+
+- accepted synchronously (vm `4be2769647eb50d5861c5675d7a7193e`, task
+  `7936df28af05291bf8b90b28fc6df0a6`);
+- task terminalised `Failed` / `INVALID_ARGUMENT`:
+  `requested size_bytes 2147483648 is smaller than the materialized seed image
+  3758096384 bytes (/var/lib/chv/images/noble-lab.raw); refusing to materialize
+  more than the recorded capacity`;
+- the VM never materialised: no `/var/lib/chv/agent/vms/<id>`, no fragment,
+  `power_state` remained desired-only;
+- the optimistic boot volume `4417138ed99d9a19e972e7f6f5e8bc02` was released in
+  the same transaction: `volume_desired_state.attached_vm_id = NULL`,
+  `desired_status = Detached`, `desired_generation = 1797221150328`; the CP
+  logged `VM create failed; never-materialised boot volumes released …
+  detached_volumes=1`;
+- `chvctl vm delete` → `DeleteVm Succeeded` (task
+  `3841b66515d76d904a83dc54eb172497`); a duplicate delete returned
+  `recorded_status: Succeeded`; `live_vms` count 0 for the id;
+- a subsequent create with `--disk-size-gb 4` (`d1ok`,
+  `578ecdccfce4fe581d22f2dcc9458119`) reached `Succeeded` and a materialised
+  runtime (VMM started) — the normal path is unaffected.
+
+The first D1 attempt (`d1small`, `356a1159…`, task `8b5cbdf5…`) produced the
+same typed refusal; the create transaction left no `vms`, `vm_desired_state`,
+`volumes` or `operations` row, so it is recorded here only as a second
+observation of the refusal, not of the release.
+
+`node3` was restored to `core-managed` afterwards.
+
+### D2. #1005 — absent-runtime delete converges
+
+With `node1` temporarily `legacy`, VM `d2vm`
+(`0cbcd9777ce4f059bafd26699a535481`) was created and reached a running VMM.
+It was stopped, then `/var/lib/chv/agent/vms/<id>` was removed by hand before
+the delete (the stop had not finished draining), then:
+
+```
+chvctl vm delete 0cbcd9777ce4f059bafd26699a535481
+```
+
+- task `e461b2bed16bffee4ec8be0405bb21c1`: `RetryPending` ×6, then
+  `Succeeded`; no `Failed` operation;
+- boot volume `488c60ef9425464c2899de3b034904b0` `Detached`;
+- `live_vms` count 0 for the id.
+
+`node1` was restored to `core-managed` afterwards.
+
+### D3. #1005 — core-managed failed create (finding: #1015)
+
+With `node3` back in `core-managed`, the same undersized request was issued:
+
+```
+chvctl vm create d3small --node node3 --image e01-target-only --disk-size-gb 2
+```
+
+- task `b0ca357a894c4fbe701d59eea9182d58` → **`Succeeded`**;
+  `operations` row `CreateVm Succeeded`, `error_code NULL`;
+- `vm list` → `d3small` (`b17f62aac9dc7e5a8c2be7c106bf5b96`) `power_state
+  Failed`; `vm_observed_state.runtime_status = Failed`,
+  `last_error = INVALID_REQUEST`;
+- the agent's core ledger has `create_vm failed`
+  (`error_json {"code":"INVALID_REQUEST"}`, `retry_count 1/3`) and the agent
+  logged the typed cause (`InvalidArgument { field: "open_volume", reason: …
+  size_bytes … }`), but no VMM, runtime dir or fragment exists;
+- the boot volume `d7e67d4becd35a059da175204e35f9a2` stays attached to the VM
+  with `desired_status = Pending` and no `volume_observed_state` row.
+
+So the failure is visible only as VM observed state; the operation/task surface
+reports success and #1005's release never runs on this path. Filed as **#1015**
+with the full reproduction.
+
+A control create with `--disk-size-gb 4` on the same node (`d3ok`,
+`e76783ca5b39ecea635166a3da04fe17`) completed normally (core op `succeeded`,
+VMM running), so this is specific to the failed-execution path.
+
+Sweep cleanup added one data point: deleting `d3small` (`DeleteVm Succeeded`,
+task `bb2e4c8f02f5dfcd22c8dc3292b190a2`) released the stuck boot volume to
+`Detached`. The leak is therefore recoverable by deleting the VM, but the create
+still reports a false success.
+
+### D4. #981 — unmapped stord code
+
+Not run on the lab: no synthetic hook or alternate stord build emits an
+unmapped in-band code. Covered by
+`orchestrator::tests::unmapped_stord_code_ack_terminalises_as_invalid_argument`
+(`crates/chv-controlplane-service/src/orchestrator.rs`): one dispatch,
+terminal `Failed/INVALID_ARGUMENT` carrying the code, never `RetryPending`.
+
+### D5. #1004 — nfs attach
+
+With `node1` temporarily `legacy`:
+
+```
+chvctl volume create d5nfs --node node1 --size 1G --storage-class nfs
+```
+
+- `CreateVolume Succeeded` (`73f1b5baa8236eebff470f3785c8630e`), volume
+  `70db69fb28647e48717b979b6c3dc01a` (`data`, class `nfs`, 1 GiB, node1);
+- `POST /v1/volumes/mutate {"action":"attach"}` on running VM `d5vm`
+  (`e6e937a3f8a1d955892c52c2e4d36e45`) → `AttachVolume Succeeded`
+  (`AttachVolume-f55f19bd32466b944893a3e933f0691f`);
+- stord opened the export with the absolute locator:
+  `opening nfs volume on the fenced export … path=/mnt/chv-shared/<id>.img
+  mount=/mnt/chv-shared image_type=Raw migratable=true`, then
+  `attaching local volume … path=/mnt/chv-shared/<id>.img`; no
+  `nfs_mount_path` error, no failed lease release;
+- `volume_lease` epoch 2 `held` for the attach operation; the witness line was
+  written with `export_fsid=0000000000000000` (this lab export's fsid — see
+  the E07 note in the first run);
+- `chvctl volume list` showed the volume `Attached` to `d5vm`;
+- detach (`DetachVolume-9c4f9d855c50dd3db6782030d867a0d1`) → `Succeeded`; stord
+  detached and closed the same absolute path; the witness was marked released
+  (`reason="vm_stop"`);
+- `chvctl volume delete` → `DeleteVolume Succeeded`
+  (`6bc9b9eb54a10a2da390e2e929fc4bba`); stord
+  `destroyed local volume file … path=/mnt/chv-shared/<id>.img`; the file is
+  gone from the export.
+
+The stale/partial nfs-spec sub-case was not run: the attach spec's `nfs` block
+is built server-side from fresh node facts, and there is no operator surface to
+submit a partial block; the agent-side parse refusal is covered by unit tests.
+
+`node1` was restored to `core-managed` afterwards.
+
+### D6. #993/#996/#994 — marker identity and attribution
+
+Not run on the lab: no direct gRPC accept client (or grpcurl with the node
+service descriptors) is available on the nodes, and the BFF always mints a
+fresh `meta.operation_id`, so the same-generation / cross-RPC replay shapes are
+unreachable through the operator surface. Covered by
+`snapshot_family_null_correlation_replay_race_loser_writes_no_marker`,
+`terminal_snapshot_accept_replay_writes_no_marker_and_spares_the_new_owner` and
+the store's snapshot-marker tests.
+
+### D7. #990 — retained re-dispatched clone target
+
+Reproduced on `fc478869` (core-managed `node3`): VM `d7vm`
+(`22384ae8182b3b8c7670eb72641e1cba`) running with boot volume
+`fb70dbe95fcd80b7131ea9bc37722eb3`; the agent was stopped so the clone's first
+dispatches failed transport, then restarted:
+
+```
+chvctl volume clone fb70dbe95fcd80b7131ea9bc37722eb3 --name d7tgt3
+```
+
+- final attempt refused `SNAPSHOT_IN_USE`; operation
+  `CloneVolume-2a39545159b246c4e2c05a9473aee863` `Failed`, `dispatch_attempts 9`,
+  `desired_generation 1797221282905`;
+- the target was retained: `volumes` + `volume_desired_state` rows for
+  `d7tgt3` (source and clone-operation columns set, `desired_status` empty), no
+  `d7tgt3.img`, no `.part`; no `ReclaimCloneTarget` operation row; CP logged
+  `target retained: … retention=Some(Redispatched)`.
+
+First `force-reclaim-clone-target` attempt (pre-#1014):
+
+- `chvctl volume force-reclaim-clone-target d7tgt3 --confirm` →
+  `HTTP 500 INTERNAL_ERROR`; rows unchanged, no `ReclaimCloneTarget` operation
+  row (the BFF wrote a failed-500 audit row); the volume row survived;
+- CP log: agent probe failed with `stord stat_volume failed (code
+  INVALID_ARGUMENT): … read-only artifact stat is not supported for class
+  'local' by the local backend`;
+- root cause: the `chv-stord` boxed-backend wrapper dropped
+  `stat_artifact`/`supports_artifact_stat`; filed as **#1014**, fixed in §11.7.
+
+Post-fix results are recorded in §11.7 (same retained target, new build).
+
+### D8. Regression sweep
+
+Final state after cleanup (all components `dacc2484`):
+
+- `chvctl health check`: database reachable, monitoring ok, status ok.
+- `chvctl health cluster`: control plane `Healthy`; nodes `Healthy` 2/2 (node2
+  is the CP and not an enrolled node), `healthy: 2`, `degraded: 0`; storage,
+  network and migrations remain `Unknown` (no observer until E07/E03/E09). The
+  top-level alert field reports `Unknown` while the aggregated status is
+  `healthy`; that is the existing no-cluster-SLI shape, not a failure.
+- `chvctl node list`: node1 and node3 `TenantReady healthy schedulable`; `vm
+  list` empty.
+- Failed operations since the delta began are exactly the expected test
+  refusals: `CloneVolume`/`SNAPSHOT_IN_USE` for `d7tgt2` (single-dispatch
+  discard), `d7tgt3` (retained, then reclaimed), `d7pub` (publish-file
+  negative), plus `CreateVm`/`INVALID_ARGUMENT` (D1) and
+  `CreateVm`/`INVALID_REQUEST` (D3, #1015). No other `Failed` operation.
+- Transient capacity degradation: after several 4 GiB carriers the node3 agent
+  reported `disk pressure detected: available space below threshold
+  disk_available_bytes=4644773888 threshold_bytes=5368709120`, moved to
+  `Degraded`/`schedulable=false`, and recovered within the same tick; the CP
+  surfaced `degraded` until the carriers were reclaimed. Free space returned to
+  13 GiB and both nodes to `TenantReady healthy`. This is the health model
+  behaving as designed, not a service regression.
+
+Only defect reproduced by the sweep: the D3 operation/task surface (#1015).
+
+### 11.7 The #1014 fix and the repair-path re-verification
+
+**Fix.** #1014 (the boxed stord backend dropped `stat_artifact`/
+`supports_artifact_stat`, so every local-class probe was refused and the #990
+reclaim returned 500) is fixed by PR #1016 on branch `fix/boxed-stat-forwarding`:
+
+- head `8d10d5a0`, merge commit `dacc2484`; first parent `fc478869`; merge tree
+  `dc8212d1…` equals the pre-merge `git merge-tree`; merge commit signature
+  verified; merged through the temporary bypass-actor cycle and the ruleset
+  restored by the merge script.
+- `impl StorageBackend for Box<dyn StorageBackend>` now forwards both methods;
+  all 26 trait methods were checked against the forwarding impl. Review
+  fold-in: the empty class (`""`) is a local alias the concrete backend accepts,
+  but the handler's path-allowlist gate omitted it, so forwarding would have
+  made an absolute-locator `""` probe skip containment. `""` now takes the same
+  gate.
+- Tests: `stat_volume_reports_absent_through_a_boxed_backend` (the production
+  `Arc<Box<dyn StorageBackend>>` shape: typed `OK`, `exists=false`,
+  `part_in_flight=false`, no carrier created) and
+  `stat_volume_empty_class_absolute_locator_hits_the_path_allowlist`
+  (`ACCESS_DENIED`, no carrier). Negative controls: stashing only the
+  `trait.rs` forwarding fails the first; removing the `""` arm fails the second.
+- Targeted checks green: `cargo build --workspace`, `cargo nextest run -p
+  chv-stord-backends -p chv-stord-core` (381 passed / 14 skipped), clippy
+  `-D warnings`, fmt, doctests; PR CI green (0 non-pass, KVM smoke skipped).
+
+**Build.** `0.4.0~snapshot.dacc2484` installed on all three nodes; all
+components report commit `dacc2484`; both agents healthy; the retained
+`d7tgt3` rows and the failed `CloneVolume-2a395451…` row survived the upgrade
+unchanged.
+
+**Post-fix reclaim of the same retained target.** Pre-probe confirmed no
+`d7tgt3.img` and no `.part` anywhere under `/var/lib/chv`. Then:
+
+```
+chvctl volume force-reclaim-clone-target d7tgt3 --confirm
+```
+
+- `HTTP 200`; response probe `exists=false`, `part_in_flight=false`,
+  `size_bytes=0`, `backend_class="local"`, locator `d7tgt3.img`, node `node3`;
+  `removed_rows: ["d7tgt3"]`;
+- reclaim operation `op-reclaim-8ce3af64-64ca-4bfc-ad0e-75a837fd7345`
+  (`ReclaimCloneTarget`) `Succeeded`, `resource_id=d7tgt3`;
+- `volumes` and `volume_desired_state` counts for `d7tgt3` both 0;
+- `audit_log` row `volume.reclaim_clone_target`, `outcome=success`,
+  `status_code=200`, actor `admin`; the generic BFF row records
+  `resource_id=reclaim-clone-target` and an empty `operation_id` (follow-up
+  **#1017**; the operation row names the volume).
+
+**Unconfirmed invocation (post-fix).** Against the still-existing boot volume
+`fb70…`:
+
+```
+chvctl volume force-reclaim-clone-target fb70dbe95fcd80b7131ea9bc37722eb3
+```
+
+exits `1` with the usage refusal (`refusing to reclaim a retained clone target
+without --confirm; the server first runs a read-only artifact probe …`); the
+audit-row count is unchanged and the volume row survives, proving no request is
+sent.
+
+**Publish-file negative.** A second retained target `d7pub` was produced the
+same way (agent stopped, clone accepted, restarted): operation
+`CloneVolume-dabdee2fbd3d87254d8c08408673ec91` `Failed/SNAPSHOT_IN_USE`,
+`dispatch_attempts 2`, rows retained. A 4096-byte `d7pub.img` was created at
+the carrier locator, then:
+
+```
+chvctl volume force-reclaim-clone-target d7pub --confirm
+```
+
+→ `HTTP 409 CONFLICT`: `artifact probe reported exists=true
+part_in_flight=false size_bytes=4096 at d7pub.img on node node3`; rows retained,
+no deletion, failed-409 audit row. The file was removed and the same command
+then returned `HTTP 200` with a clean probe and `removed_rows: ["d7pub"]`
+(operation `op-reclaim-827ceb06-ae0e-48d0-a52d-46c557f7c09c` `Succeeded`,
+rows 0).
+
+**Non-local-class negative.** With `d7pub` retained (before the successful
+reclaim), its `volumes.storage_class` was set to `nfs` in the CP database (a
+disclosed fixture) and the confirmed command returned `HTTP 409 CONFLICT`:
+`refusing to reclaim clone target d7pub: class 'nfs' keeps its carrier outside
+the local runtime dir, and its export locator is not recorded on the target row
+without a session; this repair supports local-carrier clone targets only`.
+No stord probe was issued; rows were retained; the audit row is a failed 409.
+The fixture was cleared (`storage_class=NULL`) before the successful reclaim.
+
+**Re-clone and target-id reuse.** With `d7vm` stopped (`StopVm Succeeded`,
+`vm_observed_state.runtime_status = Stopped`), the freed id was cloned again:
+
+```
+chvctl volume clone fb70dbe95fcd80b7131ea9bc37722eb3 --name d7tgt3
+```
+
+- `CloneVolume-3df4f63a1f27bb2ec191af502c7eac7a` `Succeeded` after 6 dispatch
+  attempts; `d7tgt3.img` materialised at 4294967296 bytes on node3; volume row
+  4 GiB with `clone_source_volume_id` and `clone_operation_id` recorded, not
+  attached.
+- The reclaim therefore freed the target id and left the normal clone path
+  intact. (The `--no-shutdown` VMM process remained resident after the graceful
+  stop while the observed state was `Stopped`; the clone succeeded, so the
+  volume session was released. Not treated as a finding.)
+
+### 11.8 Cleanup and interventions (delta)
+
+- **VM deletes.** `d3ok`, `d7vm` and `d3small` were deleted at the end:
+  tasks `af366e0e941f9c59342ab7421b7f5344`,
+  `28f4d2bc80742f1b8c9493b52f607ee1`, `bb2e4c8f02f5dfcd22c8dc3292b190a2`,
+  all `DeleteVm Succeeded`; `d3small`'s stuck `Pending` boot volume was released
+  to `Detached` by the delete (see D3).
+- **Retained boot disks.** VM delete is implemented as “detach and retain”
+  (`orchestrator.rs`: `VM delete succeeded; volumes detached and retained`),
+  and the design document for the volume-delete gate explicitly discloses that
+  “boot disks … today they do NOT die with their VM” and that no reclassify
+  surface exists. The boot-volume rows and the runtime dirs
+  `agent/vms/{22384ae8…,e76783ca…,578ecdcc…}` (~3.6 GiB each; the `578ecdcc…`
+  `d1ok` VM row was already absent) were therefore left in place.
+- **Capacity recovery.** The two D7 clone carriers (`d7tgt.img`,
+  `d7tgt3.img`, 8.2 GB) were the delta's own artifacts and were deleted; free
+  space went from 4.4 GiB to 13 GiB and node3 returned to `TenantReady
+  healthy`. The temporary `Degraded` state was disk pressure, not a service
+  fault.
+- **Clone-delete fixture.** `d7tgt`/`d7tgt3` are NULL-kind embedded clones,
+  which the DP6 kind gate deliberately refuses to delete. Their
+  `volumes.volume_kind` was set to `data` in the CP database (direct write,
+  disclosed) so the existing audited `DeleteVolume` path could remove them:
+  operations `0b5eccc20a80200c435196bc87632038` and
+  `6218c980ec9a9c66244a429bfcb1f0c9` both `Succeeded`, carriers destroyed,
+  rows left as `Deleting` tombstones and hidden from the list. No new delete
+  capability was exercised; only the documented standalone-data contract on
+  reclassified lab rows.
+- **Other fixtures / reads.** `d7pub.storage_class` was set to `nfs` and then
+  cleared for the class negative; some CP reads used copies of the live WAL
+  descriptors (`/proc/<pid>/fd/…`) because the on-disk WAL inode is unlinked;
+  no writes went through that path.
+- **`d7tgt2`.** An earlier failed clone (`CloneVolume-4b0c916f…`,
+  `SNAPSHOT_IN_USE`, one dispatch) left no retained rows and no carrier — the
+  single-dispatch discard path, nothing to clean.
+- **Orphan `2f44be0b…`.** Its runtime dir was removed and, after the
+  `dacc2484` agent restart, the pending `VmStateReport` for it is gone (0
+  mentions; no `vms` row).
+- **Authority modes.** node1 was flipped to `legacy` for D2/D5 and node3 for
+  D1/D5/cleanup; both were restored to `core-managed` and their agents
+  restarted. Final check: `authority_mode = "core-managed"` on both.
+- **Issues.** #1014 is closed by #1016; #1015 (false create success / boot
+  volume leak) remains open; #1017 (reclaim audit row names the route, not the
+  volume) is filed from this run as a low-severity audit-subject follow-up.
+
+### 11.9 What this proves / does not prove (delta)
+
+Proves, on this nested-virt lab only:
+
+- The #1014 forwarding fix restores the operator reclaim in the shipped boxed
+  backend shape: clean probe, row removal, `ReclaimCloneTarget` operation, audit
+  row; an existing carrier or in-flight publish is refused before mutation; a
+  non-local class is refused before probing; an unconfirmed invocation never
+  reaches the server.
+- The reclaimed target id is reusable, and the normal clone path completes once
+  the source VM is stopped.
+- #1005's release/delete convergence works on the legacy path; the core-managed
+  failed-create path still reports success while the VM is `Failed` (#1015),
+  and the boot volume is only released by deleting the VM.
+- No new lifecycle regression appeared in the D1/D2/D5/D8 paths; the only
+  transient health change was disk capacity, and it recovered.
+
+Does not prove:
+
+- No production, KVM-hardware, shared-storage, migration or performance
+  qualification; this is a nested-virt lab.
+- D4 and D6 were not run on the lab (no synthetic-code hook / direct gRPC
+  accept tooling); only the cited unit and service tests cover them.
+- The D5 stale/partial nfs-spec sub-case was not run.
+- Reclaim of a shared/remote-class target is refused by design and was not
+  otherwise exercised; the nfs negative used a row fixture, not a real nfs
+  clone target.
+- #1015 and #1017 remain open; no fix is claimed here.
+- Guest boot and the tenant data plane remain unproven; no reachability, DHCP,
+  DNS or IP claim is made.

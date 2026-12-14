@@ -51,7 +51,7 @@ qualification lane.
 | File | Content | Lane |
 |---|---|---|
 | [`E12-nested-lab.md`](E12-nested-lab.md) | three nested L2 nodes on dedicated management/storage/migration networks, host SSH, nested `svm` + `KVM_CREATE_VM`, an L3 CHV guest boot proof, a managed tenant VM booting through the lifecycle path to a login prompt (tenant data plane still policy-gated), and `0.4.0` package install / single-host enrollment status | lab-only |
-| [`2026-12-13-first-test-environment.md`](2026-12-13-first-test-environment.md) | first test-environment run at `44b9a837`: pre-run cleanup, #970/#969/#968/#967 rechecks, #978/#979/#974/#972 checks, core lifecycle / volume / nfs / BFF restore; typed legacy refusals, single-dispatch target discard, unique+monotonic generations and the durable-floor term observed; #974, #990 and #969 reproduced; new defects #1001–#1005; guest boot through the create path **not** demonstrated (#1002) | lab-only |
+| [`2026-12-13-first-test-environment.md`](2026-12-13-first-test-environment.md) | first test-environment run at `44b9a837`: pre-run cleanup, #970/#969/#968/#967 rechecks, #978/#979/#974/#972 checks, core lifecycle / volume / nfs / BFF restore; typed legacy refusals, single-dispatch target discard, unique+monotonic generations and the durable-floor term observed; #974, #990 and #969 reproduced; new defects #1001–#1005; guest boot through the create path **not** demonstrated (#1002); §11 (2026-12-14) re-verifies the seven defect-fix merges at `fc478869`/`dacc2484`: D1/D2/D5 pass, D3 files #1015, D7 reclaim fixed by #1014/PR #1016 and re-verified (clean probe, publish-file/class negatives, unconfirmed refusal, id-reuse re-clone), D8 clean after capacity cleanup; #1017 filed | lab-only |
 
 ## Cross-references
 
