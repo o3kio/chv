@@ -36,9 +36,12 @@
 #                                 resulting install is OFF-PIN and UNQUALIFIED.
 #   INSTALL_CHV_FIRMWARE_OVERRIDE - Explicit path to a local firmware image to
 #                                 install instead of the pinned edk2 download.
-#                                 The override is recorded in a provenance file
-#                                 next to the firmware and is compared with the
-#                                 pin, but custom firmware is UNQUALIFIED.
+#                                 Must be the regular file itself (no symlinks).
+#                                 Once set, a missing/unreadable/non-regular
+#                                 path is fatal; it never falls back to the pin.
+#                                 The image is compared with the pin and recorded
+#                                 in root-owned /etc/chv/firmware-provenance.json,
+#                                 but custom firmware is UNQUALIFIED.
 #                                 /root/CLOUDHV.fd is ignored unless this is set.
 #   INSTALL_CHV_BRIDGE_IFACE    - Host interface to attach to bridge (default: ens19)
 #   INSTALL_CHV_BRIDGE_NAME     - Bridge name (default: chvbr0)
@@ -1582,7 +1585,24 @@ FIRMWARE_PATH="${CHV_DATA_DIR}/hypervisor-fw"
 # INSTALL_CHV_FIRMWARE_OVERRIDE. Kept as an assignable global so tests can
 # point the implicit-ignore path at a temporary directory.
 FIRMWARE_IMPLICIT_OVERRIDE_PATH="/root/CLOUDHV.fd"
-FIRMWARE_PROVENANCE_SUFFIX=".provenance.json"
+# Audit provenance lives in root-owned config, not beside the chv-writable
+# firmware image: /var/lib/chv is writable by the service user, so a record
+# stored there could be replaced by the user whose firmware it describes.
+FIRMWARE_PROVENANCE_PATH="${CHV_CONFIG_DIR}/firmware-provenance.json"
+FIRMWARE_PROVENANCE_OWNER="root"
+FIRMWARE_PROVENANCE_GROUP="root"
+FIRMWARE_PROVENANCE_MODE="0644"
+# Root-only staging, never TMPDIR. Tests may point this at a sandbox.
+FIRMWARE_PROVENANCE_STAGE_ROOT="/root"
+FIRMWARE_PROVENANCE_STAGE_DIR=""
+FIRMWARE_PROVENANCE_STAGE_FILE=""
+FIRMWARE_PROVENANCE_STAGE_SIZE=""
+FIRMWARE_PROVENANCE_STAGE_SHA=""
+# Populated by the atomic writer and by firmware_keep_if_matching().
+FIRMWARE_LAST_INODE=""
+FIRMWARE_KEEP_SIZE=""
+FIRMWARE_KEEP_SHA=""
+FIRMWARE_KEEP_INODE=""
 case "$FIRMWARE_ARCH" in
     x86_64)
         FIRMWARE_ASSET="CLOUDHV.fd"
@@ -1753,11 +1773,16 @@ firmware_reject_non_regular_destination() {
 firmware_atomic_install() {
     local src="$1" dest="$2" remove_src="${3:-0}"
     local expected_size="${4:-}" expected_sha="${5:-}"
+    local owner="${6:-${CHV_USER}:${CHV_USER}}"
+    local mode="${7:-0644}"
+    local label="${8:-firmware}"
     local fd ino now actual had_noclobber
+
+    FIRMWARE_LAST_INODE=""
 
     if { [ -e "$dest" ] || [ -L "$dest" ]; } && [ ! -f "$dest" ]; then
         if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
-        fatal "Firmware destination ${dest} exists but is not a regular file; refusing to replace it. Remove it or point it at a regular file."
+        fatal "${label} destination ${dest} exists but is not a regular file; refusing to replace it. Remove it or point it at a regular file."
     fi
 
     # Replace a symlink or regular file by unlinking it; the exclusive create
@@ -1765,7 +1790,7 @@ firmware_atomic_install() {
     if [ -e "$dest" ] || [ -L "$dest" ]; then
         if ! rm -f -- "$dest"; then
             if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
-            fatal "Failed to remove the existing firmware at ${dest}; aborting install"
+            fatal "Failed to remove the existing ${label} at ${dest}; aborting install"
         fi
     fi
 
@@ -1784,7 +1809,7 @@ firmware_atomic_install() {
         exec {fd}>&-
         rm -f -- "$dest"
         if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
-        fatal "Failed to write firmware to ${dest}; aborting install"
+        fatal "Failed to write ${label} to ${dest}; aborting install"
     fi
 
     # Verify through the held descriptor: the destination pathname can already
@@ -1794,13 +1819,13 @@ firmware_atomic_install() {
             exec {fd}>&-
             rm -f -- "$dest"
             if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
-            fatal "Failed to stat the firmware written to ${dest}; aborting install"
+            fatal "Failed to stat the ${label} written to ${dest}; aborting install"
         fi
         if [ "$actual" -ne "$expected_size" ]; then
             exec {fd}>&-
             rm -f -- "$dest"
             if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
-            fatal "Firmware written to ${dest} does not match the expected ${expected_size}-byte artifact; aborting install"
+            fatal "${label} written to ${dest} does not match the expected ${expected_size}-byte artifact; aborting install"
         fi
     fi
     if [ -n "$expected_sha" ]; then
@@ -1808,13 +1833,13 @@ firmware_atomic_install() {
             exec {fd}>&-
             rm -f -- "$dest"
             if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
-            fatal "Failed to digest the firmware written to ${dest}; aborting install"
+            fatal "Failed to digest the ${label} written to ${dest}; aborting install"
         fi
         if [ "$actual" != "$expected_sha" ]; then
             exec {fd}>&-
             rm -f -- "$dest"
             if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
-            fatal "Firmware written to ${dest} does not match the expected sha256 ${expected_sha}; aborting install"
+            fatal "${label} written to ${dest} does not match the expected sha256 ${expected_sha}; aborting install"
         fi
     fi
     if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
@@ -1822,17 +1847,17 @@ firmware_atomic_install() {
     if ! ino=$(stat -Lc '%d:%i' "/proc/self/fd/$fd"); then
         exec {fd}>&-
         rm -f -- "$dest"
-        fatal "Failed to stat the open firmware file for ${dest}; aborting install"
+        fatal "Failed to stat the open ${label} file for ${dest}; aborting install"
     fi
-    if ! chown "${CHV_USER}:${CHV_USER}" "/proc/self/fd/$fd"; then
+    if ! chown "${owner}" "/proc/self/fd/$fd"; then
         exec {fd}>&-
         rm -f -- "$dest"
-        fatal "Failed to set firmware ownership ${CHV_USER}:${CHV_USER} on ${dest}; aborting install"
+        fatal "Failed to set ${label} ownership ${owner} on ${dest}; aborting install"
     fi
-    if ! chmod 0644 "/proc/self/fd/$fd"; then
+    if ! chmod "${mode}" "/proc/self/fd/$fd"; then
         exec {fd}>&-
         rm -f -- "$dest"
-        fatal "Failed to set firmware mode 0644 on ${dest}; aborting install"
+        fatal "Failed to set ${label} mode ${mode} on ${dest}; aborting install"
     fi
     exec {fd}>&-
 
@@ -1841,40 +1866,119 @@ firmware_atomic_install() {
     # the descriptor, do not reopen the pathname for size/digest.
     if [ -L "$dest" ] || [ ! -f "$dest" ]; then
         rm -f -- "$dest"
-        fatal "Firmware destination ${dest} was replaced during install; aborting"
+        fatal "${label} destination ${dest} was replaced during install; aborting"
     fi
     if ! now=$(stat -c '%d:%i' "$dest" 2>/dev/null); then
         rm -f -- "$dest"
-        fatal "Firmware destination ${dest} disappeared during install; aborting"
+        fatal "${label} destination ${dest} disappeared during install; aborting"
     fi
     if [ "$now" != "$ino" ]; then
-        fatal "Firmware destination ${dest} changed identity during install; aborting (inspect it manually)"
+        fatal "${label} destination ${dest} changed identity during install; aborting (inspect it manually)"
     fi
+    FIRMWARE_LAST_INODE="$ino"
 }
 
-## Escape a value for the small JSON provenance document below.
+## Escape a value for the small JSON provenance document below. ASCII control
+## bytes are emitted as JSON escapes so a hostile path cannot make the record
+## invalid or ambiguous.
 firmware_json_escape() {
-    local value="$1"
+    local value="$1" out="" ch code hex i
     value=${value//\\/\\\\}
     value=${value//\"/\\\"}
-    value=${value//$'\n'/\\n}
-    value=${value//$'\r'/\\r}
-    value=${value//$'\t'/\\t}
-    printf '%s' "$value"
+    for ((i = 0; i < ${#value}; i++)); do
+        ch="${value:i:1}"
+        printf -v code '%d' "'$ch"
+        if [ "$code" -lt 32 ] || [ "$code" -eq 127 ]; then
+            case "$code" in
+                9) out+='\t' ;;
+                10) out+='\n' ;;
+                13) out+='\r' ;;
+                *)
+                    printf -v hex '%02X' "$code"
+                    out+="\\u00${hex}"
+                    ;;
+            esac
+        else
+            out+="$ch"
+        fi
+    done
+    printf '%s' "$out"
 }
 
-## Record firmware provenance next to the installed image. The JSON is built in
-## a root-only mktemp file and installed through firmware_atomic_install(), so
-## the chv-writable destination is never opened for writing directly and a
-## symlink at ${FIRMWARE_PATH}.provenance.json is unlinked, not followed.
-## Failing to record provenance aborts the install: it is audit evidence.
-firmware_write_provenance() {
-    local source="$1" source_path="$2" size="$3" sha="$4" pin_match="$5"
-    local prov="${FIRMWARE_PATH}${FIRMWARE_PROVENANCE_SUFFIX}"
-    local tmp tmp_size tmp_sha
-    if ! tmp=$(mktemp); then
-        fatal "Failed to create a root-only firmware provenance temp file; aborting install"
+## Remove the root-only provenance stage, if any. Called on success and from the
+## installer's EXIT cleanup so a fatal after staging cannot leak the payload.
+firmware_provenance_stage_cleanup() {
+    if [ -n "${FIRMWARE_PROVENANCE_STAGE_DIR:-}" ] && [ -d "${FIRMWARE_PROVENANCE_STAGE_DIR}" ]; then
+        rm -rf -- "${FIRMWARE_PROVENANCE_STAGE_DIR}" 2>/dev/null || true
     fi
+    FIRMWARE_PROVENANCE_STAGE_DIR=""
+    FIRMWARE_PROVENANCE_STAGE_FILE=""
+    FIRMWARE_PROVENANCE_STAGE_SIZE=""
+    FIRMWARE_PROVENANCE_STAGE_SHA=""
+}
+
+## Abort without leaving a provenance record that could be mistaken for the
+## firmware currently installed. Used for every provenance-stage/install error.
+firmware_provenance_fail() {
+    firmware_provenance_stage_cleanup
+    if [ -L "${FIRMWARE_PROVENANCE_PATH}" ] || [ -e "${FIRMWARE_PROVENANCE_PATH}" ]; then
+        rm -f -- "${FIRMWARE_PROVENANCE_PATH}" 2>/dev/null || true
+    fi
+    fatal "$*"
+}
+
+## Remove any existing provenance record before the firmware it describes is
+## replaced. A directory at the record path is refused rather than removed.
+firmware_provenance_discard() {
+    local prov="${FIRMWARE_PROVENANCE_PATH}"
+    if [ -L "$prov" ]; then
+        if ! rm -f -- "$prov"; then
+            firmware_provenance_fail "Failed to remove existing firmware provenance ${prov}; aborting install"
+        fi
+        return
+    fi
+    if [ -e "$prov" ]; then
+        if [ -d "$prov" ]; then
+            firmware_provenance_fail "Firmware provenance path ${prov} is a directory; refusing to continue"
+        fi
+        if ! rm -f -- "$prov"; then
+            firmware_provenance_fail "Failed to remove existing firmware provenance ${prov}; aborting install"
+        fi
+    fi
+}
+
+## /etc/chv is root-owned; create it as root:root if this is the first record.
+firmware_ensure_provenance_dir() {
+    local dir
+    dir=$(dirname -- "${FIRMWARE_PROVENANCE_PATH}")
+    if [ -L "$dir" ] || { [ -e "$dir" ] && [ ! -d "$dir" ]; }; then
+        firmware_provenance_fail "Firmware provenance directory ${dir} is not a directory; aborting install"
+    fi
+    if [ ! -d "$dir" ]; then
+        if ! install -d -m 0755 -o "${FIRMWARE_PROVENANCE_OWNER}" -g "${FIRMWARE_PROVENANCE_GROUP}" -- "$dir"; then
+            firmware_provenance_fail "Failed to create ${dir} for firmware provenance; aborting install"
+        fi
+    fi
+}
+
+## Build and fully validate the provenance payload in a root-only stage before
+## any firmware or existing provenance is touched. The staged size/digest are
+## what the atomic writer later verifies through its held descriptor.
+firmware_stage_provenance() {
+    local source="$1" source_path="$2" size="$3" sha="$4" pin_match="$5"
+    local dir file actual_size actual_sha now
+    firmware_provenance_stage_cleanup
+    if ! dir=$(mktemp -d "${FIRMWARE_PROVENANCE_STAGE_ROOT}/.chv-fwprov.XXXXXX"); then
+        firmware_provenance_fail "Failed to create a root-only firmware provenance stage under ${FIRMWARE_PROVENANCE_STAGE_ROOT}; aborting install"
+    fi
+    FIRMWARE_PROVENANCE_STAGE_DIR="$dir"
+    if ! chmod 0700 "$dir"; then
+        firmware_provenance_fail "Failed to secure the firmware provenance stage ${dir}; aborting install"
+    fi
+    if ! now=$(date +%s); then
+        firmware_provenance_fail "Failed to timestamp the firmware provenance record; aborting install"
+    fi
+    file="${dir}/provenance.json"
     if ! {
         printf '{\n'
         printf '  "source": "%s",\n' "$(firmware_json_escape "$source")"
@@ -1887,22 +1991,87 @@ firmware_write_provenance() {
         printf '  "firmware_asset": "%s",\n' "$(firmware_json_escape "$FIRMWARE_ASSET")"
         printf '  "firmware_release": "%s",\n' "$(firmware_json_escape "$FIRMWARE_RELEASE")"
         printf '  "firmware_url": "%s",\n' "$(firmware_json_escape "$FIRMWARE_URL")"
-        printf '  "installed_at_unix": %s\n' "$(date +%s)"
+        printf '  "installed_at_unix": %s\n' "$now"
         printf '}\n'
-    } > "$tmp"; then
-        rm -f -- "$tmp"
-        fatal "Failed to write firmware provenance for ${prov}; aborting install"
+    } > "$file"; then
+        firmware_provenance_fail "Failed to write the firmware provenance payload; aborting install"
     fi
-    if ! tmp_size=$(stat -c%s "$tmp"); then
-        rm -f -- "$tmp"
-        fatal "Failed to stat the firmware provenance temp file; aborting install"
+    if [ ! -f "$file" ]; then
+        firmware_provenance_fail "Failed to write the firmware provenance payload; aborting install"
     fi
-    if ! tmp_sha=$(sha256sum "$tmp" | awk '{print $1}'); then
-        rm -f -- "$tmp"
-        fatal "Failed to digest the firmware provenance temp file; aborting install"
+    if ! actual_size=$(stat -c%s "$file"); then
+        firmware_provenance_fail "Failed to stat the firmware provenance payload; aborting install"
     fi
-    firmware_atomic_install "$tmp" "$prov" 1 "$tmp_size" "$tmp_sha"
+    if ! actual_sha=$(sha256sum "$file" | awk '{print $1}'); then
+        firmware_provenance_fail "Failed to digest the firmware provenance payload; aborting install"
+    fi
+    FIRMWARE_PROVENANCE_STAGE_FILE="$file"
+    FIRMWARE_PROVENANCE_STAGE_SIZE="$actual_size"
+    FIRMWARE_PROVENANCE_STAGE_SHA="$actual_sha"
+}
+
+## Install the already-validated payload through the exclusive writer. The
+## writer runs in a subshell so its fatal cannot bypass our cleanup: on any
+## failure the old/new record is removed and the install aborts.
+firmware_install_staged_provenance() {
+    local prov="${FIRMWARE_PROVENANCE_PATH}"
+    if [ -z "${FIRMWARE_PROVENANCE_STAGE_FILE:-}" ] || [ ! -f "${FIRMWARE_PROVENANCE_STAGE_FILE}" ]; then
+        firmware_provenance_fail "Firmware provenance payload is not staged; aborting install"
+    fi
+    firmware_ensure_provenance_dir
+    if ! ( firmware_atomic_install \
+        "${FIRMWARE_PROVENANCE_STAGE_FILE}" "$prov" 1 \
+        "${FIRMWARE_PROVENANCE_STAGE_SIZE}" "${FIRMWARE_PROVENANCE_STAGE_SHA}" \
+        "${FIRMWARE_PROVENANCE_OWNER}:${FIRMWARE_PROVENANCE_GROUP}" \
+        "${FIRMWARE_PROVENANCE_MODE}" "provenance" ); then
+        firmware_provenance_fail "Failed to install firmware provenance ${prov}; aborting install"
+    fi
+    firmware_provenance_stage_cleanup
     info "Wrote firmware provenance -> ${prov}"
+}
+
+## Revalidate the exact firmware inode observed by the verifier/writer before
+## recording provenance. A chv-writable /var/lib/chv means the pathname can be
+## swapped after a successful read; a changed inode must abort the install.
+firmware_assert_firmware_inode() {
+    local path="$1" want="$2" now
+    if [ -z "$want" ]; then
+        firmware_provenance_fail "No verified firmware inode is available for ${path}; refusing to record provenance"
+    fi
+    if [ -L "$path" ] || [ ! -f "$path" ]; then
+        firmware_provenance_fail "Firmware ${path} is no longer a regular file; refusing to record provenance"
+    fi
+    if ! now=$(stat -c '%d:%i' "$path" 2>/dev/null); then
+        firmware_provenance_fail "Failed to stat firmware ${path}; refusing to record provenance"
+    fi
+    if [ "$now" != "$want" ]; then
+        firmware_provenance_fail "Firmware ${path} changed identity after verification; refusing to record stale provenance"
+    fi
+}
+
+## Stage before touching firmware, then invalidate the old record. If staging
+## fails, firmware_provenance_fail removes the old record too: an aborted run
+## must not leave a record that could be read as describing a later install.
+firmware_prepare_provenance() {
+    firmware_stage_provenance "$@"
+    firmware_provenance_discard
+}
+
+## Revalidate the firmware inode, install the staged record, then revalidate
+## again so a swap during the write also removes the misleading record.
+firmware_commit_provenance() {
+    local inode="$1"
+    firmware_assert_firmware_inode "$FIRMWARE_PATH" "$inode"
+    firmware_install_staged_provenance
+    firmware_assert_firmware_inode "$FIRMWARE_PATH" "$inode"
+}
+
+## Pinned-existing keep path: use the size/digest/inode observed through the
+## held descriptor, not constants, so a swap between keep and provenance fails.
+firmware_record_existing_provenance() {
+    local inode="$1"
+    firmware_prepare_provenance "pinned-existing" "$FIRMWARE_PATH" "$FIRMWARE_KEEP_SIZE" "$FIRMWARE_KEEP_SHA" true
+    firmware_commit_provenance "$inode"
 }
 
 ## Explicit local firmware override. The path comes from
@@ -1917,9 +2086,20 @@ copy_firmware() {
     local ov_size ov_sha pin_match=false
 
     if [ -n "$override" ]; then
+        # Once the operator names an override, never silently install a
+        # different image. A missing path, directory, symlink, or unreadable
+        # file is a fatal configuration error, not a fallback to the pin.
+        if [ -L "$override" ]; then
+            fatal "Firmware override ${override} is a symbolic link; provide the firmware file itself, not a link"
+        fi
+        if [ ! -e "$override" ]; then
+            fatal "Firmware override ${override} does not exist; unset INSTALL_CHV_FIRMWARE_OVERRIDE to use the pinned download"
+        fi
         if [ ! -f "$override" ]; then
-            warn "Configured firmware override ${override} is not a readable regular file; ignoring it and using the pinned download."
-            return
+            fatal "Firmware override ${override} is not a regular file; provide the firmware image itself"
+        fi
+        if [ ! -r "$override" ]; then
+            fatal "Firmware override ${override} is not readable; fix its permissions or unset INSTALL_CHV_FIRMWARE_OVERRIDE"
         fi
         info "Using explicit local firmware override ${override} -> ${FIRMWARE_PATH} (unchecked local override)"
         warn "The ${override} override is not the pinned ${FIRMWARE_ASSET} (${FIRMWARE_RELEASE}) artifact; custom firmware is unqualified."
@@ -1938,13 +2118,17 @@ copy_firmware() {
             warn "Firmware override ${override} is CUSTOM/UNVERIFIED: ${ov_size} bytes, sha256 ${ov_sha}."
             warn "Pinned ${FIRMWARE_ASSET:-firmware} (${FIRMWARE_RELEASE:-unpinned}) is ${FIRMWARE_SIZE:-<none>} bytes, sha256 ${FIRMWARE_SHA256:-<none>}; pinned-firmware qualification does not apply."
         fi
+        # Stage and validate the provenance payload, and remove any old record,
+        # BEFORE replacing the firmware it describes. If a later step fails,
+        # the abort leaves no provenance rather than a stale claim.
+        firmware_prepare_provenance "local-override" "$override" "$ov_size" "$ov_sha" "$pin_match"
         # Same atomic path as the pinned download: a symlink at the
         # destination is replaced as a link, never written through. Passing the
         # digest also makes the writer fail closed if the source changes
         # between hashing and copying.
         firmware_atomic_install "$override" "$FIRMWARE_PATH" 0 "$ov_size" "$ov_sha"
         FIRMWARE_OVERRIDE_USED=1
-        firmware_write_provenance "local-override" "$override" "$ov_size" "$ov_sha" "$pin_match"
+        firmware_commit_provenance "${FIRMWARE_LAST_INODE}"
         return
     fi
 
@@ -1967,6 +2151,9 @@ copy_firmware() {
 ## check rejects a swap after it. Symlinks are never kept.
 firmware_keep_if_matching() {
     local path="$1" fd actual_size actual_sha ino now want_uid want_gid
+    FIRMWARE_KEEP_SIZE=""
+    FIRMWARE_KEEP_SHA=""
+    FIRMWARE_KEEP_INODE=""
     [ -n "$FIRMWARE_SHA256" ] && [ -n "$FIRMWARE_SIZE" ] || return 1
     [ ! -L "$path" ] || return 1
     [ -f "$path" ] || return 1
@@ -2018,6 +2205,12 @@ firmware_keep_if_matching() {
         return 1
     fi
     [ "$now" = "$ino" ] || return 1
+    # Publish the values observed through the held descriptor. The caller
+    # records these, not the architecture constants, so a later swap cannot be
+    # mislabeled as a verified pinned artifact.
+    FIRMWARE_KEEP_SIZE="$actual_size"
+    FIRMWARE_KEEP_SHA="$actual_sha"
+    FIRMWARE_KEEP_INODE="$ino"
     return 0
 }
 
@@ -2045,7 +2238,7 @@ download_firmware() {
         fi
         if firmware_keep_if_matching "$FIRMWARE_PATH"; then
             info "Firmware at ${FIRMWARE_PATH} matches the pinned ${FIRMWARE_RELEASE} (${FIRMWARE_ASSET}); keeping it (${CHV_USER}:${CHV_USER} 0644)."
-            firmware_write_provenance "pinned-existing" "$FIRMWARE_PATH" "$FIRMWARE_SIZE" "$FIRMWARE_SHA256" true
+            firmware_record_existing_provenance "${FIRMWARE_KEEP_INODE}"
             return
         fi
         replace_mismatch=1
@@ -2079,6 +2272,11 @@ download_firmware() {
             rm -f "$fw_tmp"
             fatal "Firmware ${FIRMWARE_RELEASE} (${FIRMWARE_ASSET}) digest mismatch (expected ${FIRMWARE_SHA256}); aborting install"
         fi
+        # Stage and validate the provenance payload, and remove any old record,
+        # BEFORE replacing the firmware it describes. If the firmware write or
+        # the provenance install then fails, the install aborts with no record
+        # rather than leaving the previous record beside a new image.
+        firmware_prepare_provenance "pinned-download" "$FIRMWARE_URL" "$FIRMWARE_SIZE" "$FIRMWARE_SHA256" true
         # Exclusive descriptor write: expected size and digest are verified
         # through the held descriptor, and the download temp is removed after
         # the content is valid. The destination pathname is never reopened for
@@ -2089,7 +2287,7 @@ download_firmware() {
         else
             info "Firmware downloaded and verified (${FIRMWARE_SIZE} bytes) -> ${FIRMWARE_PATH}"
         fi
-        firmware_write_provenance "pinned-download" "$FIRMWARE_URL" "$FIRMWARE_SIZE" "$FIRMWARE_SHA256" true
+        firmware_commit_provenance "${FIRMWARE_LAST_INODE}"
     else
         rm -f "$fw_tmp"
         if [ "$replace_mismatch" = "1" ]; then
@@ -3463,6 +3661,7 @@ cleanup() {
     if [ -n "${RELEASE_GPG_HOME:-}" ] && [ -d "$RELEASE_GPG_HOME" ]; then
         rm -rf "$RELEASE_GPG_HOME"
     fi
+    firmware_provenance_stage_cleanup
     reset_must_change_password
 }
 
