@@ -508,10 +508,11 @@ prepare_root() {
     if [ -s "$cached_image" ]; then
         cp "$cached_image" "${CURRENT_ROOT}/root/noble-server-cloudimg-amd64.img"
     fi
-    # Do NOT stage the cached firmware as /root/CLOUDHV.fd: install.sh treats
-    # that as the unchecked winning override, so the fresh-host lane would
-    # never exercise the installer's pinned download/size/digest path (#1002).
-    # The container has network; install.sh fetches and verifies the pin.
+    # Do NOT stage the cached firmware as /root/CLOUDHV.fd: install.sh now
+    # ignores that bare path, and staging it would only create a misleading
+    # file. The fresh-host lane must leave it absent so the installer's pinned
+    # download/size/digest path is exercised (#1002). The container has
+    # network; install.sh fetches and verifies the pin.
     # deploy.sh uses ${CHV_QUAL_ROOT}/hypervisor-fw only as an input: it reads
     # it in a timeout-bounded child, verifies the copy, and stages a root-owned
     # copy in a dedicated /tmp/chv-qual-fw.* dir for the VMM. The cache input

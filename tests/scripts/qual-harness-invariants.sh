@@ -1478,13 +1478,13 @@ else
     done
 fi
 
-# The fresh-host lane must exercise the installer's pinned download, not the
-# unchecked /root/CLOUDHV.fd override. A staged override silently bypasses the
-# size/digest verification the installer now performs.
+# The fresh-host lane must exercise the installer's pinned download. The bare
+# /root/CLOUDHV.fd is now ignored by install.sh, but staging it would leave a
+# misleading file and the lane must still not use it as an implicit override.
 if grep -nE '^[[:space:]]*[^#[:space:]].*root/CLOUDHV\.fd' "$fresh" >/dev/null 2>&1; then
-    fail "fresh-host stages /root/CLOUDHV.fd and bypasses the installer's pinned firmware path"
+    fail "fresh-host stages /root/CLOUDHV.fd instead of exercising the pinned firmware download"
 else
-    pass "fresh-host does not stage the unchecked /root/CLOUDHV.fd override"
+    pass "fresh-host does not stage the ignored /root/CLOUDHV.fd override"
 fi
 
 # deploy.sh may use the qualification cache only as an input: the verified

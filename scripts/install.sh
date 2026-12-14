@@ -34,6 +34,15 @@
 #                                 replacing them with the pinned,
 #                                 digest-verified static binaries. The
 #                                 resulting install is OFF-PIN and UNQUALIFIED.
+#   INSTALL_CHV_FIRMWARE_OVERRIDE - Explicit path to a local firmware image to
+#                                 install instead of the pinned edk2 download.
+#                                 Must be the regular file itself (no symlinks).
+#                                 Once set, a missing/unreadable/non-regular
+#                                 path is fatal; it never falls back to the pin.
+#                                 The image is compared with the pin and recorded
+#                                 in root-owned /etc/chv/firmware-provenance.json,
+#                                 but custom firmware is UNQUALIFIED.
+#                                 /root/CLOUDHV.fd is ignored unless this is set.
 #   INSTALL_CHV_BRIDGE_IFACE    - Host interface to attach to bridge (default: ens19)
 #   INSTALL_CHV_BRIDGE_NAME     - Bridge name (default: chvbr0)
 #   INSTALL_CHV_BRIDGE_CIDR     - Bridge CIDR (default: 10.200.0.1/24)
@@ -60,6 +69,7 @@ INSTALL_CHV_GPG_PUBKEY_FILE="${INSTALL_CHV_GPG_PUBKEY_FILE:-}"
 INSTALL_CHV_BASE_IMAGE_SHA256="${INSTALL_CHV_BASE_IMAGE_SHA256:-}"
 INSTALL_CHV_SKIP_DEPS="${INSTALL_CHV_SKIP_DEPS:-0}"
 INSTALL_CHV_SKIP_CLOUD_HV="${INSTALL_CHV_SKIP_CLOUD_HV:-0}"
+INSTALL_CHV_FIRMWARE_OVERRIDE="${INSTALL_CHV_FIRMWARE_OVERRIDE:-}"
 INSTALL_CHV_NO_SEED="${INSTALL_CHV_NO_SEED:-0}"
 INSTALL_CHV_NO_BRIDGE="${INSTALL_CHV_NO_BRIDGE:-0}"
 INSTALL_CHV_WIPE="${INSTALL_CHV_WIPE:-0}"
@@ -429,6 +439,69 @@ warn() { echo "[WARN] $*" >&2; }
 fatal() { echo "[ERROR] $*" >&2; exit 1; }
 cmd_exists() { command -v "$1" &>/dev/null; }
 
+## Print the sha256 of an already-open descriptor. /proc/self/fd/N is a
+## fixed-shape pathname, so sha256sum cannot escape or backslash-prefix it.
+sha256_fd() {
+    local fd="$1" digest
+    if ! digest=$(sha256sum "/proc/self/fd/$fd" 2>/dev/null); then
+        return 1
+    fi
+    digest="${digest%% *}"
+    [ -n "$digest" ] || return 1
+    printf '%s' "$digest"
+}
+
+## Print the sha256 of a regular file by opening it once and hashing the held
+## descriptor. Never parse a path-derived sha256sum line: GNU sha256sum
+## prefixes a backslash and escapes backslash/newline in the filename, which
+## would corrupt the first field of its normal output.
+sha256_file() {
+    local path="$1" fd digest
+    if ! exec {fd}<"$path"; then
+        return 1
+    fi
+    if ! digest=$(sha256_fd "$fd"); then
+        exec {fd}<&-
+        return 1
+    fi
+    exec {fd}<&-
+    printf '%s' "$digest"
+}
+
+## Set TRUSTED_DIR_ERROR to an actionable reason and return 1 when $1 is not a
+## real directory owned by the installer's effective user with no group/other
+## write bits. main() refuses non-root invocations, so in production the owner
+## must be root; sourcing tests run as their own uid against sandbox dirs.
+## This never changes ownership or mode: an insecure directory fails closed
+## instead of being silently "fixed".
+TRUSTED_DIR_ERROR=""
+trusted_install_dir_error() {
+    local dir="$1" owner mode euid
+    TRUSTED_DIR_ERROR=""
+    if [ -L "$dir" ] || [ ! -d "$dir" ]; then
+        TRUSTED_DIR_ERROR="${dir} is not a real directory"
+        return 1
+    fi
+    if ! owner=$(stat -c '%u' -- "$dir" 2>/dev/null); then
+        TRUSTED_DIR_ERROR="cannot inspect the owner of ${dir}"
+        return 1
+    fi
+    if ! mode=$(stat -c '%a' -- "$dir" 2>/dev/null); then
+        TRUSTED_DIR_ERROR="cannot inspect the mode of ${dir}"
+        return 1
+    fi
+    euid="$(id -u)"
+    if [ "$owner" != "$euid" ]; then
+        TRUSTED_DIR_ERROR="${dir} is owned by uid ${owner}, not the installer (uid ${euid}); fix it with: chown root:root ${dir} && chmod 0755 ${dir}"
+        return 1
+    fi
+    if (( (8#$mode & 8#022) != 0 )); then
+        TRUSTED_DIR_ERROR="${dir} is group/other-writable (mode ${mode}); fix it with: chown root:root ${dir} && chmod 0755 ${dir}"
+        return 1
+    fi
+    return 0
+}
+
 # Run sqlite3 as the CHV service user for every write to the live WAL
 # database. The controlplane owns the database as ${CHV_USER}; a root-run
 # sqlite3 leaves root-owned -wal/-shm files behind and the service then fails
@@ -762,12 +835,15 @@ remove_chv_bridge_and_nat() {
         fi
 
         if [ -f "$rules_file" ]; then
-            awk -v d="-A POSTROUTING -s $cidr ! -d $cidr -j MASQUERADE" \
+            if awk -v d="-A POSTROUTING -s $cidr ! -d $cidr -j MASQUERADE" \
                 -v o="-A POSTROUTING -s $cidr ! -o $bridge -j MASQUERADE" \
                 '$0 != d && $0 != o' "$rules_file" \
                 > "${rules_file}.chv-clean" \
-                && mv "${rules_file}.chv-clean" "$rules_file" \
-                || rm -f "${rules_file}.chv-clean"
+                && mv "${rules_file}.chv-clean" "$rules_file"; then
+                :
+            else
+                rm -f "${rules_file}.chv-clean"
+            fi
         fi
     done
 
@@ -913,6 +989,25 @@ install_dependencies() {
 # -----------------------------------------------------------------------------
 # Create user and directories
 # -----------------------------------------------------------------------------
+## Create /etc/chv as root:root 0755 when absent, but never normalise a
+## pre-existing directory: a chv-owned or group/other-writable /etc/chv would
+## let the service user replace root-written config and the firmware audit
+## record. Fail closed with remediation instead of a recursive chown.
+ensure_chv_config_dir() {
+    local dir="$1"
+    if [ -L "$dir" ] || { [ -e "$dir" ] && [ ! -d "$dir" ]; }; then
+        fatal "${dir} is not a real directory; refusing to use it for CHV configuration"
+    fi
+    if [ ! -d "$dir" ]; then
+        if ! install -d -m 0755 -o root -g root -- "$dir"; then
+            fatal "Failed to create ${dir} as root:root 0755"
+        fi
+    fi
+    if ! trusted_install_dir_error "$dir"; then
+        fatal "Refusing to use an insecure CHV configuration directory: ${TRUSTED_DIR_ERROR}. Config and the firmware provenance record must not be replaceable by another user."
+    fi
+}
+
 setup_user_and_dirs() {
     info "Setting up user and directories..."
 
@@ -929,6 +1024,7 @@ setup_user_and_dirs() {
     usermod -aG chv chv-stord 2>/dev/null || true
     usermod -aG chv-stord "$CHV_USER" 2>/dev/null || true
 
+    ensure_chv_config_dir "$CHV_CONFIG_DIR"
     mkdir -p "$CHV_CONFIG_DIR"/certs
     mkdir -p "$CHV_DATA_DIR"/{cache,images,storage/localdisk,storage/lvm}
     # 0700 chv:chv matches the deb postinst and the packaged tmpfiles entry
@@ -1220,7 +1316,7 @@ verify_local_tarball_digest() {
     if [ "${#expected}" -ne 64 ] || [ -n "${expected//[0-9a-f]/}" ]; then
         fatal "INSTALL_CHV_TARBALL_SHA256 must be exactly 64 hexadecimal characters."
     fi
-    actual="$(sha256sum "$tarball" | awk '{print $1}')"
+    actual="$(sha256_file "$tarball")" || fatal "Failed to digest the local tarball ${tarball}."
     if [ "$actual" != "$expected" ]; then
         fatal "Local tarball checksum mismatch: expected ${expected}, got ${actual}. Refusing to install an unverified tarball."
     fi
@@ -1505,7 +1601,7 @@ install_cloud_hypervisor() {
         chv_tmp="$(mktemp)"
         curl -fsSL "https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/v${chv_version}/cloud-hypervisor-static" \
             -o "${chv_tmp}"
-        if ! echo "${chv_sha256}  ${chv_tmp}" | sha256sum -c - >/dev/null 2>&1; then
+        if [ "$(sha256_file "${chv_tmp}")" != "${chv_sha256}" ]; then
             rm -f "${chv_tmp}"
             fatal "Cloud Hypervisor v${chv_version} digest mismatch (expected ${chv_sha256}); aborting install"
         fi
@@ -1541,7 +1637,7 @@ install_cloud_hypervisor() {
         chv_remote_tmp="$(mktemp)"
         curl -fsSL "https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/v${chv_version}/ch-remote-static" \
             -o "${chv_remote_tmp}"
-        if ! echo "${chv_remote_sha256}  ${chv_remote_tmp}" | sha256sum -c - >/dev/null 2>&1; then
+        if [ "$(sha256_file "${chv_remote_tmp}")" != "${chv_remote_sha256}" ]; then
             rm -f "${chv_remote_tmp}"
             fatal "ch-remote v${chv_version} digest mismatch (expected ${chv_remote_sha256}); aborting install"
         fi
@@ -1567,6 +1663,32 @@ BASE_IMAGE_PATH="${CHV_DATA_DIR}/images/ubuntu-noble-${CHV_ARCH}.img"
 FIRMWARE_ARCH="${ARCH}"
 FIRMWARE_RELEASE="ch-97eeb7b09"
 FIRMWARE_PATH="${CHV_DATA_DIR}/hypervisor-fw"
+# Historical implicit override location. It is NEVER used implicitly: the
+# installer only warns that it is being ignored. An operator must opt in with
+# INSTALL_CHV_FIRMWARE_OVERRIDE. Kept as an assignable global so tests can
+# point the implicit-ignore path at a temporary directory.
+FIRMWARE_IMPLICIT_OVERRIDE_PATH="/root/CLOUDHV.fd"
+# Audit provenance lives in root-owned config, not beside the chv-writable
+# firmware image: /var/lib/chv is writable by the service user, so a record
+# stored there could be replaced by the user whose firmware it describes.
+FIRMWARE_PROVENANCE_PATH="${CHV_CONFIG_DIR}/firmware-provenance.json"
+FIRMWARE_PROVENANCE_OWNER="root"
+FIRMWARE_PROVENANCE_GROUP="root"
+FIRMWARE_PROVENANCE_MODE="0644"
+# Root-only staging, never TMPDIR. Tests may point this at a sandbox.
+FIRMWARE_PROVENANCE_STAGE_ROOT="/root"
+FIRMWARE_PROVENANCE_STAGE_DIR=""
+FIRMWARE_PROVENANCE_STAGE_FILE=""
+FIRMWARE_PROVENANCE_STAGE_SIZE=""
+FIRMWARE_PROVENANCE_STAGE_SHA=""
+# Set while a downloaded firmware temp file is on disk so every error/EXIT
+# path can remove it. Only this exact path is ever removed.
+FIRMWARE_DOWNLOAD_TMP=""
+# Populated by the atomic writer and by firmware_keep_if_matching().
+FIRMWARE_LAST_INODE=""
+FIRMWARE_KEEP_SIZE=""
+FIRMWARE_KEEP_SHA=""
+FIRMWARE_KEEP_INODE=""
 case "$FIRMWARE_ARCH" in
     x86_64)
         FIRMWARE_ASSET="CLOUDHV.fd"
@@ -1601,7 +1723,7 @@ download_base_image() {
         if [ "${#expected}" -ne 64 ] || [ -n "${expected//[0-9a-f]/}" ]; then
             fatal "INSTALL_CHV_BASE_IMAGE_SHA256 must be exactly 64 hexadecimal characters."
         fi
-        actual="$(sha256sum "$image" | awk '{print $1}')"
+        actual="$(sha256_file "$image")" || fatal "Failed to digest the base image ${image}."
         if [ "$actual" != "$expected" ]; then
             fatal "Base image checksum mismatch for ${image}: expected ${expected}, got ${actual}. Refusing to use an unverified image."
         fi
@@ -1707,9 +1829,9 @@ download_base_image() {
     fi
 }
 
-# Set only after a successful /root/CLOUDHV.fd copy; download_firmware() then
-# leaves the override alone (the explicit override wins over the pin). Always
-# reset here: an environment-supplied value must not skip firmware provisioning.
+# Set only after a successful explicit-override copy; download_firmware() then
+# leaves the override (and its provenance) alone. Always reset here: an
+# environment-supplied value must not skip firmware provisioning.
 FIRMWARE_OVERRIDE_USED=0
 
 ## Reject a firmware destination that exists but is not a regular file
@@ -1737,11 +1859,16 @@ firmware_reject_non_regular_destination() {
 firmware_atomic_install() {
     local src="$1" dest="$2" remove_src="${3:-0}"
     local expected_size="${4:-}" expected_sha="${5:-}"
+    local owner="${6:-${CHV_USER}:${CHV_USER}}"
+    local mode="${7:-0644}"
+    local label="${8:-firmware}"
     local fd ino now actual had_noclobber
+
+    FIRMWARE_LAST_INODE=""
 
     if { [ -e "$dest" ] || [ -L "$dest" ]; } && [ ! -f "$dest" ]; then
         if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
-        fatal "Firmware destination ${dest} exists but is not a regular file; refusing to replace it. Remove it or point it at a regular file."
+        fatal "${label} destination ${dest} exists but is not a regular file; refusing to replace it. Remove it or point it at a regular file."
     fi
 
     # Replace a symlink or regular file by unlinking it; the exclusive create
@@ -1749,7 +1876,7 @@ firmware_atomic_install() {
     if [ -e "$dest" ] || [ -L "$dest" ]; then
         if ! rm -f -- "$dest"; then
             if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
-            fatal "Failed to remove the existing firmware at ${dest}; aborting install"
+            fatal "Failed to remove the existing ${label} at ${dest}; aborting install"
         fi
     fi
 
@@ -1768,7 +1895,7 @@ firmware_atomic_install() {
         exec {fd}>&-
         rm -f -- "$dest"
         if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
-        fatal "Failed to write firmware to ${dest}; aborting install"
+        fatal "Failed to write ${label} to ${dest}; aborting install"
     fi
 
     # Verify through the held descriptor: the destination pathname can already
@@ -1778,27 +1905,27 @@ firmware_atomic_install() {
             exec {fd}>&-
             rm -f -- "$dest"
             if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
-            fatal "Failed to stat the firmware written to ${dest}; aborting install"
+            fatal "Failed to stat the ${label} written to ${dest}; aborting install"
         fi
         if [ "$actual" -ne "$expected_size" ]; then
             exec {fd}>&-
             rm -f -- "$dest"
             if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
-            fatal "Firmware written to ${dest} does not match the expected ${expected_size}-byte artifact; aborting install"
+            fatal "${label} written to ${dest} does not match the expected ${expected_size}-byte artifact; aborting install"
         fi
     fi
     if [ -n "$expected_sha" ]; then
-        if ! actual=$(sha256sum "/proc/self/fd/$fd" | awk '{print $1}'); then
+        if ! actual=$(sha256_fd "$fd"); then
             exec {fd}>&-
             rm -f -- "$dest"
             if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
-            fatal "Failed to digest the firmware written to ${dest}; aborting install"
+            fatal "Failed to digest the ${label} written to ${dest}; aborting install"
         fi
         if [ "$actual" != "$expected_sha" ]; then
             exec {fd}>&-
             rm -f -- "$dest"
             if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
-            fatal "Firmware written to ${dest} does not match the expected sha256 ${expected_sha}; aborting install"
+            fatal "${label} written to ${dest} does not match the expected sha256 ${expected_sha}; aborting install"
         fi
     fi
     if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
@@ -1806,17 +1933,17 @@ firmware_atomic_install() {
     if ! ino=$(stat -Lc '%d:%i' "/proc/self/fd/$fd"); then
         exec {fd}>&-
         rm -f -- "$dest"
-        fatal "Failed to stat the open firmware file for ${dest}; aborting install"
+        fatal "Failed to stat the open ${label} file for ${dest}; aborting install"
     fi
-    if ! chown "${CHV_USER}:${CHV_USER}" "/proc/self/fd/$fd"; then
+    if ! chown "${owner}" "/proc/self/fd/$fd"; then
         exec {fd}>&-
         rm -f -- "$dest"
-        fatal "Failed to set firmware ownership ${CHV_USER}:${CHV_USER} on ${dest}; aborting install"
+        fatal "Failed to set ${label} ownership ${owner} on ${dest}; aborting install"
     fi
-    if ! chmod 0644 "/proc/self/fd/$fd"; then
+    if ! chmod "${mode}" "/proc/self/fd/$fd"; then
         exec {fd}>&-
         rm -f -- "$dest"
-        fatal "Failed to set firmware mode 0644 on ${dest}; aborting install"
+        fatal "Failed to set ${label} mode ${mode} on ${dest}; aborting install"
     fi
     exec {fd}>&-
 
@@ -1825,42 +1952,339 @@ firmware_atomic_install() {
     # the descriptor, do not reopen the pathname for size/digest.
     if [ -L "$dest" ] || [ ! -f "$dest" ]; then
         rm -f -- "$dest"
-        fatal "Firmware destination ${dest} was replaced during install; aborting"
+        fatal "${label} destination ${dest} was replaced during install; aborting"
     fi
     if ! now=$(stat -c '%d:%i' "$dest" 2>/dev/null); then
         rm -f -- "$dest"
-        fatal "Firmware destination ${dest} disappeared during install; aborting"
+        fatal "${label} destination ${dest} disappeared during install; aborting"
     fi
     if [ "$now" != "$ino" ]; then
-        fatal "Firmware destination ${dest} changed identity during install; aborting (inspect it manually)"
+        fatal "${label} destination ${dest} changed identity during install; aborting (inspect it manually)"
+    fi
+    FIRMWARE_LAST_INODE="$ino"
+}
+
+## Escape a value for the small JSON provenance document below. ASCII control
+## bytes are emitted as JSON escapes so a hostile path cannot make the record
+## invalid or ambiguous.
+firmware_json_escape() {
+    local value="$1" out="" ch code hex i
+    value=${value//\\/\\\\}
+    value=${value//\"/\\\"}
+    for ((i = 0; i < ${#value}; i++)); do
+        ch="${value:i:1}"
+        printf -v code '%d' "'$ch"
+        if [ "$code" -lt 32 ] || [ "$code" -eq 127 ]; then
+            case "$code" in
+                9) out+='\t' ;;
+                10) out+='\n' ;;
+                13) out+='\r' ;;
+                *)
+                    printf -v hex '%02X' "$code"
+                    out+="\\u00${hex}"
+                    ;;
+            esac
+        else
+            out+="$ch"
+        fi
+    done
+    printf '%s' "$out"
+}
+
+## Return 0 when $1 is valid UTF-8. The provenance record is JSON, so a
+## non-UTF-8 byte in a path would make it unparseable. Prefer iconv, then a
+## python decode, then an ASCII-only fallback; never emit invalid bytes.
+firmware_value_is_utf8() {
+    local value="$1"
+    if cmd_exists iconv; then
+        printf '%s' "$value" | iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1
+        return
+    fi
+    if cmd_exists python3; then
+        printf '%s' "$value" | python3 -c 'import sys; sys.stdin.buffer.read().decode("utf-8")' >/dev/null 2>&1
+        return
+    fi
+    # Dependency-light fallback: no validator available, so accept ASCII only.
+    [ -z "$(printf '%s' "$value" | LC_ALL=C tr -d '\000-\177')" ]
+}
+
+## Reject a value that cannot be represented in the JSON audit record before
+## the firmware it describes is replaced.
+firmware_require_utf8() {
+    local field="$1" value="$2"
+    if ! firmware_value_is_utf8 "$value"; then
+        firmware_provenance_fail "Firmware provenance ${field} is not valid UTF-8; refusing to replace firmware or write an unparseable audit record. Rename the path to valid UTF-8 and re-run install.sh"
     fi
 }
 
-## Explicit local firmware override. A firmware build dropped at
-## /root/CLOUDHV.fd wins over the pinned download in download_firmware(),
-## which leaves it in place. The override is not digest-checked. The optional
-## argument exists so tests can exercise the copy without writing /root.
-# shellcheck disable=SC2120  # install uses the default; tests pass a path.
+## Remove the tracked firmware download temp, if any. The path is created by
+## mktemp(), so remove exactly that path (rm -f unlinks a symlink rather than
+## following it) and clear the tracker.
+firmware_download_cleanup() {
+    if [ -n "${FIRMWARE_DOWNLOAD_TMP:-}" ]; then
+        rm -f -- "${FIRMWARE_DOWNLOAD_TMP}" 2>/dev/null || true
+    fi
+    FIRMWARE_DOWNLOAD_TMP=""
+}
+
+## Remove the root-only provenance stage, if any. Called on success and from the
+## installer's EXIT cleanup so a fatal after staging cannot leak the payload.
+firmware_provenance_stage_cleanup() {
+    if [ -n "${FIRMWARE_PROVENANCE_STAGE_DIR:-}" ] && [ -d "${FIRMWARE_PROVENANCE_STAGE_DIR}" ]; then
+        rm -rf -- "${FIRMWARE_PROVENANCE_STAGE_DIR}" 2>/dev/null || true
+    fi
+    FIRMWARE_PROVENANCE_STAGE_DIR=""
+    FIRMWARE_PROVENANCE_STAGE_FILE=""
+    FIRMWARE_PROVENANCE_STAGE_SIZE=""
+    FIRMWARE_PROVENANCE_STAGE_SHA=""
+}
+
+## Abort without leaving a provenance record that could be mistaken for the
+## firmware currently installed. Used for every provenance-stage/install error.
+firmware_provenance_fail() {
+    firmware_provenance_stage_cleanup
+    firmware_download_cleanup
+    if [ -L "${FIRMWARE_PROVENANCE_PATH}" ] || [ -e "${FIRMWARE_PROVENANCE_PATH}" ]; then
+        rm -f -- "${FIRMWARE_PROVENANCE_PATH}" 2>/dev/null || true
+    fi
+    fatal "$*"
+}
+
+## Remove any existing provenance record before the firmware it describes is
+## replaced. A directory at the record path is refused rather than removed.
+firmware_provenance_discard() {
+    local prov="${FIRMWARE_PROVENANCE_PATH}"
+    if [ -L "$prov" ]; then
+        if ! rm -f -- "$prov"; then
+            firmware_provenance_fail "Failed to remove existing firmware provenance ${prov}; aborting install"
+        fi
+        return
+    fi
+    if [ -e "$prov" ]; then
+        if [ -d "$prov" ]; then
+            firmware_provenance_fail "Firmware provenance path ${prov} is a directory; refusing to continue"
+        fi
+        if ! rm -f -- "$prov"; then
+            firmware_provenance_fail "Failed to remove existing firmware provenance ${prov}; aborting install"
+        fi
+    fi
+}
+
+## /etc/chv is root-owned; create it as root:root if this is the first record.
+## An existing directory is validated, never normalised: a non-root owner or
+## group/other-writable mode would let the audited user replace the record.
+firmware_ensure_provenance_dir() {
+    local dir
+    dir=$(dirname -- "${FIRMWARE_PROVENANCE_PATH}")
+    if [ -L "$dir" ] || { [ -e "$dir" ] && [ ! -d "$dir" ]; }; then
+        firmware_provenance_fail "Firmware provenance directory ${dir} is not a directory; aborting install"
+    fi
+    if [ ! -d "$dir" ]; then
+        if ! install -d -m 0755 -o "${FIRMWARE_PROVENANCE_OWNER}" -g "${FIRMWARE_PROVENANCE_GROUP}" -- "$dir"; then
+            firmware_provenance_fail "Failed to create ${dir} for firmware provenance; aborting install"
+        fi
+    fi
+    if ! trusted_install_dir_error "$dir"; then
+        firmware_provenance_fail "Refusing to write firmware provenance in an insecure directory: ${TRUSTED_DIR_ERROR}. A non-root owner or group/other-writable directory would let another user replace the audit record"
+    fi
+}
+
+## Build and fully validate the provenance payload in a root-only stage before
+## any firmware or existing provenance is touched. The staged size/digest are
+## what the atomic writer later verifies through its held descriptor.
+firmware_stage_provenance() {
+    local source="$1" source_path="$2" size="$3" sha="$4" pin_match="$5"
+    local dir file actual_size actual_sha now
+    firmware_provenance_stage_cleanup
+    # Validate the destination directory and every interpolated string before
+    # any firmware replacement. A chv-owned directory or a non-UTF-8 path must
+    # abort now, not leave a new image with no trustworthy record.
+    firmware_ensure_provenance_dir
+    firmware_require_utf8 "source" "$source"
+    firmware_require_utf8 "source_path" "$source_path"
+    firmware_require_utf8 "firmware_path" "$FIRMWARE_PATH"
+    firmware_require_utf8 "sha256" "$sha"
+    firmware_require_utf8 "pinned_sha256" "$FIRMWARE_SHA256"
+    firmware_require_utf8 "firmware_asset" "$FIRMWARE_ASSET"
+    firmware_require_utf8 "firmware_release" "$FIRMWARE_RELEASE"
+    firmware_require_utf8 "firmware_url" "$FIRMWARE_URL"
+    if ! dir=$(mktemp -d "${FIRMWARE_PROVENANCE_STAGE_ROOT}/.chv-fwprov.XXXXXX"); then
+        firmware_provenance_fail "Failed to create a root-only firmware provenance stage under ${FIRMWARE_PROVENANCE_STAGE_ROOT}; aborting install"
+    fi
+    FIRMWARE_PROVENANCE_STAGE_DIR="$dir"
+    if ! chmod 0700 "$dir"; then
+        firmware_provenance_fail "Failed to secure the firmware provenance stage ${dir}; aborting install"
+    fi
+    if ! now=$(date +%s); then
+        firmware_provenance_fail "Failed to timestamp the firmware provenance record; aborting install"
+    fi
+    file="${dir}/provenance.json"
+    if ! {
+        printf '{\n'
+        printf '  "source": "%s",\n' "$(firmware_json_escape "$source")"
+        printf '  "source_path": "%s",\n' "$(firmware_json_escape "$source_path")"
+        printf '  "firmware_path": "%s",\n' "$(firmware_json_escape "$FIRMWARE_PATH")"
+        printf '  "size_bytes": %s,\n' "${size:-0}"
+        printf '  "sha256": "%s",\n' "$(firmware_json_escape "$sha")"
+        printf '  "pinned_sha256": "%s",\n' "$(firmware_json_escape "$FIRMWARE_SHA256")"
+        printf '  "pin_match": %s,\n' "$pin_match"
+        printf '  "firmware_asset": "%s",\n' "$(firmware_json_escape "$FIRMWARE_ASSET")"
+        printf '  "firmware_release": "%s",\n' "$(firmware_json_escape "$FIRMWARE_RELEASE")"
+        printf '  "firmware_url": "%s",\n' "$(firmware_json_escape "$FIRMWARE_URL")"
+        printf '  "installed_at_unix": %s\n' "$now"
+        printf '}\n'
+    } > "$file"; then
+        firmware_provenance_fail "Failed to write the firmware provenance payload; aborting install"
+    fi
+    if [ ! -f "$file" ]; then
+        firmware_provenance_fail "Failed to write the firmware provenance payload; aborting install"
+    fi
+    if ! actual_size=$(stat -c%s "$file"); then
+        firmware_provenance_fail "Failed to stat the firmware provenance payload; aborting install"
+    fi
+    if ! actual_sha=$(sha256_file "$file"); then
+        firmware_provenance_fail "Failed to digest the firmware provenance payload; aborting install"
+    fi
+    FIRMWARE_PROVENANCE_STAGE_FILE="$file"
+    FIRMWARE_PROVENANCE_STAGE_SIZE="$actual_size"
+    FIRMWARE_PROVENANCE_STAGE_SHA="$actual_sha"
+}
+
+## Install the already-validated payload through the exclusive writer. The
+## writer runs in a subshell so its fatal cannot bypass our cleanup: on any
+## failure the old/new record is removed and the install aborts.
+firmware_install_staged_provenance() {
+    local prov="${FIRMWARE_PROVENANCE_PATH}"
+    if [ -z "${FIRMWARE_PROVENANCE_STAGE_FILE:-}" ] || [ ! -f "${FIRMWARE_PROVENANCE_STAGE_FILE}" ]; then
+        firmware_provenance_fail "Firmware provenance payload is not staged; aborting install"
+    fi
+    firmware_ensure_provenance_dir
+    if ! ( firmware_atomic_install \
+        "${FIRMWARE_PROVENANCE_STAGE_FILE}" "$prov" 1 \
+        "${FIRMWARE_PROVENANCE_STAGE_SIZE}" "${FIRMWARE_PROVENANCE_STAGE_SHA}" \
+        "${FIRMWARE_PROVENANCE_OWNER}:${FIRMWARE_PROVENANCE_GROUP}" \
+        "${FIRMWARE_PROVENANCE_MODE}" "provenance" ); then
+        firmware_provenance_fail "Failed to install firmware provenance ${prov}; aborting install"
+    fi
+    firmware_provenance_stage_cleanup
+    info "Wrote firmware provenance -> ${prov}"
+}
+
+## Revalidate the exact firmware inode observed by the verifier/writer before
+## recording provenance. A chv-writable /var/lib/chv means the pathname can be
+## swapped after a successful read; a changed inode must abort the install.
+firmware_assert_firmware_inode() {
+    local path="$1" want="$2" now
+    if [ -z "$want" ]; then
+        firmware_provenance_fail "No verified firmware inode is available for ${path}; refusing to record provenance"
+    fi
+    if [ -L "$path" ] || [ ! -f "$path" ]; then
+        firmware_provenance_fail "Firmware ${path} is no longer a regular file; refusing to record provenance"
+    fi
+    if ! now=$(stat -c '%d:%i' "$path" 2>/dev/null); then
+        firmware_provenance_fail "Failed to stat firmware ${path}; refusing to record provenance"
+    fi
+    if [ "$now" != "$want" ]; then
+        firmware_provenance_fail "Firmware ${path} changed identity after verification; refusing to record stale provenance"
+    fi
+}
+
+## Stage before touching firmware, then invalidate the old record. If staging
+## fails, firmware_provenance_fail removes the old record too: an aborted run
+## must not leave a record that could be read as describing a later install.
+firmware_prepare_provenance() {
+    firmware_stage_provenance "$@"
+    firmware_provenance_discard
+}
+
+## Revalidate the firmware inode, install the staged record, then revalidate
+## again so a swap during the write also removes the misleading record.
+firmware_commit_provenance() {
+    local inode="$1"
+    firmware_assert_firmware_inode "$FIRMWARE_PATH" "$inode"
+    firmware_install_staged_provenance
+    firmware_assert_firmware_inode "$FIRMWARE_PATH" "$inode"
+}
+
+## Pinned-existing keep path: use the size/digest/inode observed through the
+## held descriptor, not constants, so a swap between keep and provenance fails.
+firmware_record_existing_provenance() {
+    local inode="$1"
+    firmware_prepare_provenance "pinned-existing" "$FIRMWARE_PATH" "$FIRMWARE_KEEP_SIZE" "$FIRMWARE_KEEP_SHA" true
+    firmware_commit_provenance "$inode"
+}
+
+## Explicit local firmware override. The path comes from
+## INSTALL_CHV_FIRMWARE_OVERRIDE (or the optional test argument), never from a
+## file merely present at /root/CLOUDHV.fd. download_firmware() leaves the
+## installed override in place when FIRMWARE_OVERRIDE_USED=1. The override is
+## hashed for provenance and compared with the pin, but a locally supplied file
+## is not qualified even when its digest happens to match.
+# shellcheck disable=SC2120  # install uses the env default; tests pass a path.
 copy_firmware() {
-    local override="${1:-/root/CLOUDHV.fd}"
-    local ov_size
-    if [ -f "$override" ]; then
-        info "Using local firmware override ${override} -> ${FIRMWARE_PATH} (unchecked local override)"
-        warn "The ${override} override is not digest-checked; it wins over the pinned ${FIRMWARE_ASSET} (${FIRMWARE_RELEASE})."
+    local override="${1-${INSTALL_CHV_FIRMWARE_OVERRIDE}}"
+    local ov_size ov_sha pin_match=false
+
+    if [ -n "$override" ]; then
+        # Once the operator names an override, never silently install a
+        # different image. A missing path, directory, symlink, or unreadable
+        # file is a fatal configuration error, not a fallback to the pin.
+        if [ -L "$override" ]; then
+            fatal "Firmware override ${override} is a symbolic link; provide the firmware file itself, not a link"
+        fi
+        if [ ! -e "$override" ]; then
+            fatal "Firmware override ${override} does not exist; unset INSTALL_CHV_FIRMWARE_OVERRIDE to use the pinned download"
+        fi
+        if [ ! -f "$override" ]; then
+            fatal "Firmware override ${override} is not a regular file; provide the firmware image itself"
+        fi
+        if [ ! -r "$override" ]; then
+            fatal "Firmware override ${override} is not readable; fix its permissions or unset INSTALL_CHV_FIRMWARE_OVERRIDE"
+        fi
+        info "Using explicit local firmware override ${override} -> ${FIRMWARE_PATH} (unchecked local override)"
+        warn "The ${override} override is not the pinned ${FIRMWARE_ASSET} (${FIRMWARE_RELEASE}) artifact; custom firmware is unqualified."
         firmware_reject_non_regular_destination "$FIRMWARE_PATH"
-        # The override is deliberately not digest-checked, but it must be a
-        # complete regular file. Its size is checked through the writer's held
-        # descriptor (the source is root-only), and the destination identity is
-        # checked after close; do not reopen the pathname for size/digest.
+        # The exclusive writer unlinks the destination before reading the
+        # source. If both name the same inode, that unlink destroys the bytes
+        # the writer is about to copy (and the post-write check then removes
+        # the empty destination). Refuse before any destructive step.
+        if [ "$override" -ef "$FIRMWARE_PATH" ]; then
+            fatal "Firmware override ${override} is the installed firmware destination; refusing to replace the firmware with itself. Unset INSTALL_CHV_FIRMWARE_OVERRIDE to keep the existing firmware, or point it at a different file"
+        fi
         if ! ov_size=$(stat -c%s "$override"); then
             fatal "Failed to stat the firmware override ${override}; aborting install"
         fi
+        if ! ov_sha=$(sha256_file "$override"); then
+            fatal "Failed to digest the firmware override ${override}; aborting install"
+        fi
+        if [ -n "$FIRMWARE_SHA256" ] && [ -n "$FIRMWARE_SIZE" ] \
+            && [ "$ov_size" = "$FIRMWARE_SIZE" ] && [ "$ov_sha" = "$FIRMWARE_SHA256" ]; then
+            pin_match=true
+            info "Firmware override ${override} matches the pinned firmware (${FIRMWARE_SIZE} bytes, sha256 ${FIRMWARE_SHA256})."
+        else
+            warn "Firmware override ${override} is CUSTOM/UNVERIFIED: ${ov_size} bytes, sha256 ${ov_sha}."
+            warn "Pinned ${FIRMWARE_ASSET:-firmware} (${FIRMWARE_RELEASE:-unpinned}) is ${FIRMWARE_SIZE:-<none>} bytes, sha256 ${FIRMWARE_SHA256:-<none>}; pinned-firmware qualification does not apply."
+        fi
+        # Stage and validate the provenance payload, and remove any old record,
+        # BEFORE replacing the firmware it describes. If a later step fails,
+        # the abort leaves no provenance rather than a stale claim.
+        firmware_prepare_provenance "local-override" "$override" "$ov_size" "$ov_sha" "$pin_match"
         # Same atomic path as the pinned download: a symlink at the
-        # destination is replaced as a link, never written through.
-        firmware_atomic_install "$override" "$FIRMWARE_PATH" 0 "$ov_size"
+        # destination is replaced as a link, never written through. Passing the
+        # digest also makes the writer fail closed if the source changes
+        # between hashing and copying.
+        firmware_atomic_install "$override" "$FIRMWARE_PATH" 0 "$ov_size" "$ov_sha"
         FIRMWARE_OVERRIDE_USED=1
+        firmware_commit_provenance "${FIRMWARE_LAST_INODE}"
+        return
+    fi
+
+    if [ -e "$FIRMWARE_IMPLICIT_OVERRIDE_PATH" ] || [ -L "$FIRMWARE_IMPLICIT_OVERRIDE_PATH" ]; then
+        warn "Ignoring the unchecked firmware file at ${FIRMWARE_IMPLICIT_OVERRIDE_PATH}: it is no longer used implicitly."
+        warn "Set INSTALL_CHV_FIRMWARE_OVERRIDE=${FIRMWARE_IMPLICIT_OVERRIDE_PATH} to opt in to this custom firmware."
+        warn "Custom firmware is NOT pin-verified; pinned-firmware qualification does not apply."
     else
-        info "No local firmware override at ${override}; using the pinned download."
+        info "No explicit firmware override configured; using the pinned download."
     fi
 }
 
@@ -1874,6 +2298,9 @@ copy_firmware() {
 ## check rejects a swap after it. Symlinks are never kept.
 firmware_keep_if_matching() {
     local path="$1" fd actual_size actual_sha ino now want_uid want_gid
+    FIRMWARE_KEEP_SIZE=""
+    FIRMWARE_KEEP_SHA=""
+    FIRMWARE_KEEP_INODE=""
     [ -n "$FIRMWARE_SHA256" ] && [ -n "$FIRMWARE_SIZE" ] || return 1
     [ ! -L "$path" ] || return 1
     [ -f "$path" ] || return 1
@@ -1892,7 +2319,7 @@ firmware_keep_if_matching() {
         exec {fd}<&-
         return 1
     fi
-    if ! actual_sha=$(sha256sum "/proc/self/fd/$fd" 2>/dev/null | awk '{print $1}'); then
+    if ! actual_sha=$(sha256_fd "$fd" 2>/dev/null); then
         exec {fd}<&-
         return 1
     fi
@@ -1925,6 +2352,12 @@ firmware_keep_if_matching() {
         return 1
     fi
     [ "$now" = "$ino" ] || return 1
+    # Publish the values observed through the held descriptor. The caller
+    # records these, not the architecture constants, so a later swap cannot be
+    # mislabeled as a verified pinned artifact.
+    FIRMWARE_KEEP_SIZE="$actual_size"
+    FIRMWARE_KEEP_SHA="$actual_sha"
+    FIRMWARE_KEEP_INODE="$ino"
     return 0
 }
 
@@ -1936,7 +2369,7 @@ download_firmware() {
     info "Checking for cloud-hypervisor firmware..."
 
     if [ "${FIRMWARE_OVERRIDE_USED:-0}" = "1" ]; then
-        info "Firmware came from the /root/CLOUDHV.fd override; leaving it at ${FIRMWARE_PATH}."
+        info "Firmware came from the explicit local override; leaving it and its provenance at ${FIRMWARE_PATH}."
         return
     fi
 
@@ -1952,6 +2385,7 @@ download_firmware() {
         fi
         if firmware_keep_if_matching "$FIRMWARE_PATH"; then
             info "Firmware at ${FIRMWARE_PATH} matches the pinned ${FIRMWARE_RELEASE} (${FIRMWARE_ASSET}); keeping it (${CHV_USER}:${CHV_USER} 0644)."
+            firmware_record_existing_provenance "${FIRMWARE_KEEP_INODE}"
             return
         fi
         replace_mismatch=1
@@ -1970,33 +2404,43 @@ download_firmware() {
     fi
 
     local fw_tmp
-    fw_tmp=$(mktemp)
+    if ! fw_tmp=$(mktemp); then
+        fatal "Failed to create a temporary file for the firmware download; aborting install"
+    fi
+    FIRMWARE_DOWNLOAD_TMP="$fw_tmp"
     if curl -fsSL --retry 3 --retry-delay 5 "$FIRMWARE_URL" -o "$fw_tmp"; then
         local fw_bytes
         if ! fw_bytes=$(stat -c%s "$fw_tmp"); then
-            rm -f "$fw_tmp"
+            firmware_download_cleanup
             fatal "Failed to stat the firmware download at ${fw_tmp}; aborting install"
         fi
         if [ "$fw_bytes" -ne "$FIRMWARE_SIZE" ]; then
-            rm -f "$fw_tmp"
+            firmware_download_cleanup
             fatal "Firmware ${FIRMWARE_RELEASE} (${FIRMWARE_ASSET}) size mismatch: expected ${FIRMWARE_SIZE} bytes, got ${fw_bytes}; aborting install"
         fi
-        if ! echo "${FIRMWARE_SHA256}  ${fw_tmp}" | sha256sum -c - >/dev/null 2>&1; then
-            rm -f "$fw_tmp"
+        if [ "$(sha256_file "${fw_tmp}")" != "${FIRMWARE_SHA256}" ]; then
+            firmware_download_cleanup
             fatal "Firmware ${FIRMWARE_RELEASE} (${FIRMWARE_ASSET}) digest mismatch (expected ${FIRMWARE_SHA256}); aborting install"
         fi
+        # Stage and validate the provenance payload, and remove any old record,
+        # BEFORE replacing the firmware it describes. If the firmware write or
+        # the provenance install then fails, the install aborts with no record
+        # rather than leaving the previous record beside a new image.
+        firmware_prepare_provenance "pinned-download" "$FIRMWARE_URL" "$FIRMWARE_SIZE" "$FIRMWARE_SHA256" true
         # Exclusive descriptor write: expected size and digest are verified
         # through the held descriptor, and the download temp is removed after
         # the content is valid. The destination pathname is never reopened for
         # size/digest (it is chv-writable and could point at a root-only file).
         firmware_atomic_install "$fw_tmp" "$FIRMWARE_PATH" 1 "$FIRMWARE_SIZE" "$FIRMWARE_SHA256"
+        FIRMWARE_DOWNLOAD_TMP=""
         if [ "$replace_mismatch" = "1" ]; then
             info "Mismatched firmware replaced with the verified pin (${FIRMWARE_SIZE} bytes) -> ${FIRMWARE_PATH}"
         else
             info "Firmware downloaded and verified (${FIRMWARE_SIZE} bytes) -> ${FIRMWARE_PATH}"
         fi
+        firmware_commit_provenance "${FIRMWARE_LAST_INODE}"
     else
-        rm -f "$fw_tmp"
+        firmware_download_cleanup
         if [ "$replace_mismatch" = "1" ]; then
             fatal "Failed to download the pinned firmware from ${FIRMWARE_URL}; the existing firmware at ${FIRMWARE_PATH} is not the pinned ${FIRMWARE_RELEASE} artifact and was left untouched. Fix network access and re-run install.sh"
         fi
@@ -2348,7 +2792,7 @@ resolve_node_id() {
     # Persist it before any certificate is minted. The file survives the
     # config removal in clean_previous_install; --wipe removes /etc/chv as a
     # whole and therefore starts a genuinely new identity.
-    mkdir -p "$CHV_CONFIG_DIR"
+    ensure_chv_config_dir "$CHV_CONFIG_DIR"
     printf '%s\n' "$CHV_NODE_ID" > "$CHV_CONFIG_DIR/node-id"
     chmod 0644 "$CHV_CONFIG_DIR/node-id"
     chown root:"$CHV_USER" "$CHV_CONFIG_DIR/node-id" 2>/dev/null || true
@@ -3368,6 +3812,8 @@ cleanup() {
     if [ -n "${RELEASE_GPG_HOME:-}" ] && [ -d "$RELEASE_GPG_HOME" ]; then
         rm -rf "$RELEASE_GPG_HOME"
     fi
+    firmware_provenance_stage_cleanup
+    firmware_download_cleanup
     reset_must_change_password
 }
 
@@ -4332,7 +4778,7 @@ if [ "$INSTALL_CHV_ROLE" != "all-in-one" ]; then
             ;;
         node)
             install_cloud_hypervisor
-            copy_firmware        # explicit local override wins (/root/CLOUDHV.fd)
+            copy_firmware        # explicit INSTALL_CHV_FIRMWARE_OVERRIDE wins if set
             download_firmware    # otherwise fetch the pinned firmware into ${FIRMWARE_PATH}
             install_node_role
             ;;
@@ -4347,7 +4793,7 @@ download_release
 install_binaries_and_assets
 install_cloud_hypervisor
 download_base_image
-copy_firmware        # explicit local override wins (/root/CLOUDHV.fd)
+copy_firmware        # explicit INSTALL_CHV_FIRMWARE_OVERRIDE wins if set
 download_firmware    # otherwise fetch the pinned firmware into ${FIRMWARE_PATH}
 generate_certs
 setup_network

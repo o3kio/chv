@@ -8,6 +8,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- **Firmware overrides are explicit and recorded (#1032).** `scripts/install.sh`
+  no longer picks up `/root/CLOUDHV.fd` merely because it exists; that path is
+  now ignored with a warning unless the operator opts in with
+  `INSTALL_CHV_FIRMWARE_OVERRIDE`. Once that variable is set, a missing,
+  symlinked, non-regular, or unreadable source is fatal instead of silently
+  falling back to the pinned download. An explicit override is still installed
+  through the unlink/exclusive-descriptor writer, but its size and SHA-256 are
+  recorded and compared with the architecture pin. Every installed firmware
+  (override, pinned download, or kept pinned artifact) now writes root-owned
+  `/etc/chv/firmware-provenance.json` (not the `chv`-writable
+  `/var/lib/chv`) with `source`, `source_path`, `size_bytes`, `sha256`,
+  `pinned_sha256`, `pin_match`, firmware release/asset/URL, and
+  `installed_at_unix`. The payload is staged and digested in a root-only
+  directory, and any old record is removed before the firmware is replaced, so
+  an abort leaves no stale record beside a new image; the kept-artifact path
+  records the values observed through its held descriptor and revalidates that
+  inode before and after writing. `/etc/chv` must be a real directory owned by
+  the installer (root) and not group/other-writable; an insecure existing
+  directory aborts with remediation instead of being silently chowned, and the
+  installer no longer lets an earlier `mkdir -p` create it with umask-derived
+  ownership/mode. Provenance values must be valid UTF-8, and the tracked
+  root-only firmware download temp is removed on every failure and EXIT path.
+  Provenance or old-record removal failure aborts the install. Custom firmware
+  remains **unqualified**: provenance proves what was installed, not that it
+  boots or is supported, and it does not re-pin the firmware release.
 - **Qualification artifacts no longer live under the `chv`-owned runtime tree
   (#1033).** Root-run qualification artifacts now default to
   `/var/lib/chv-qual` instead of `/var/lib/chv/qual`, and the harness refuses a

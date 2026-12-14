@@ -39,6 +39,13 @@ the no-nginx lab variant, read the
 | Firmware | Cloud Hypervisor edk2 UEFI `ch-97eeb7b09` (`CLOUDHV.fd`, 4194304 bytes, SHA-256 verified) at `/var/lib/chv/hypervisor-fw`; a mismatch is replaced, and a failed verified replacement aborts the install |
 | Console | Serial console through the `:80` edge only |
 
+A local firmware image is never picked up implicitly from `/root/CLOUDHV.fd`.
+Set `INSTALL_CHV_FIRMWARE_OVERRIDE` explicitly to use one (the regular file
+itself, not a symlink; a bad path is fatal); the installer records its
+size/digest in root-owned `/etc/chv/firmware-provenance.json` and warns that
+custom firmware is unqualified. See
+[the installer reference](installer-reference.md#trust-and-verification).
+
 Nothing else is a support claim; see [the compatibility matrix](README.md#compatibility-matrix)
 and [`docs/DEPLOYMENT-ARCHITECTURE.md` §7](../DEPLOYMENT-ARCHITECTURE.md#7-supported-envelope).
 

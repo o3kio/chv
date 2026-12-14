@@ -27,7 +27,7 @@ final step.
 | Resource | `install.sh --wipe` | `quick-install.sh --uninstall` | `quick-install.sh --uninstall --purge` |
 |---|---|---|---|
 | Users/groups `chv`, `chv-stord` | Preserved | Preserved | Preserved |
-| `/etc/chv` (configs, certs, secrets, bootstrap token) | Removed | Preserved | Removed |
+| `/etc/chv` (configs, certs, secrets, bootstrap token, firmware provenance) | Removed | Preserved | Removed |
 | `/var/lib/chv` (DB, VM/agent state, images) | Partly: agent VM state (`agent/vms`, `agent/*.img`), cache, storage, control-plane DB, monitoring DB, and agent certs removed; images, `hypervisor-fw`, and pre-migration DB backups preserved | Preserved | Removed |
 | Core authority state (`core.db*`, lease, node-cache) | Removed | Preserved | Removed with `/var/lib/chv` |
 | `/var/log/chv` | Removed | Preserved | Removed |
@@ -45,7 +45,7 @@ final step.
 |---|---|---|---|
 | Users/groups `chv`, `chv-stord` | Preserved | Preserved | Preserved |
 | `/etc/chv/controlplane.toml`, `agent.toml`, `stord.toml`, `nwd.toml`, `chv.yaml` (registered conffiles) | Preserved | Removed | Modified files saved as `.rpmsave`; unmodified files removed |
-| `/etc/chv` generated files (certs, `encryption.key`, `encryption.env`, bootstrap token, admin password) | Preserved | Preserved | Preserved |
+| `/etc/chv` generated files (certs, `encryption.key`, `encryption.env`, bootstrap token, admin password, `firmware-provenance.json`) | Preserved | Preserved | Preserved |
 | `/var/lib/chv` | Preserved (nwd network journal cleared) | Preserved (same) | Preserved (same) |
 | Core authority state (`core.db*`, lease, node-cache) | Preserved | Preserved | Preserved |
 | `/var/log/chv` | Preserved | Preserved | Preserved |
@@ -92,7 +92,7 @@ After standard removal, the following remain on disk:
 |------|----------|------------|
 | `/var/lib/chv` | SQLite database, agent cache, storage volumes, images | ✅ Yes (the `chv-nwd` network journal is cleared) |
 | `/etc/chv` conffiles | `*.toml` and `chv.yaml` | ✅ Yes on `dpkg -r`; RPM leaves modified files as `.rpmsave` |
-| `/etc/chv` generated files | Certs, `encryption.key`, `encryption.env`, bootstrap token, admin password | ✅ Yes |
+| `/etc/chv` generated files | Certs, `encryption.key`, `encryption.env`, bootstrap token, admin password, `firmware-provenance.json` | ✅ Yes |
 | `/var/log/chv` | Service logs | ✅ Yes |
 | `chv` user and group | System user | ✅ Yes |
 | `chv-stord` user and group | Reserved system user | ✅ Yes |
@@ -130,8 +130,8 @@ remove:
 - `/var/lib/chv` (database, agent state, images, volumes);
 - `/var/log/chv`;
 - non-conffile generated files under `/etc/chv`, including `certs/`,
-  `encryption.key`, `encryption.env`, `bootstrap.token`, and
-  `initial_admin_password`.
+  `encryption.key`, `encryption.env`, `bootstrap.token`,
+  `initial_admin_password`, and `firmware-provenance.json`.
 
 So `dpkg -P` is not a full wipe: it removes the packaged configuration files
 but leaves the state and secrets you must delete explicitly. RPM has no
@@ -150,8 +150,8 @@ ls -la /var/lib/chv   # should show contents
 ls -la /etc/chv       # should show contents after dpkg -r
 
 # After dpkg -P, /etc/chv may hold only generated files (certs,
-# encryption.key, encryption.env, bootstrap.token) or be absent if none were
-# created.
+# encryption.key, encryption.env, bootstrap.token, firmware-provenance.json)
+# or be absent if none were created.
 
 # User should still exist
 getent passwd chv     # should show chv user
