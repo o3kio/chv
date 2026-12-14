@@ -36,6 +36,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   still race the freed id.
 
 ### Fixed
+- **The audited clone-target reclaim works through the shipped `chv-stord`
+  backend shape (#1014).** `chv-stord` erases the selected backend to
+  `Box<dyn StorageBackend>`, and the blanket forwarding impl did not forward
+  `stat_artifact`/`supports_artifact_stat`. Every local-class probe was refused
+  as an unsupported class, so `chvctl volume force-reclaim-clone-target …
+  --confirm` returned `500` and the #990 repair path was unusable in a real
+  deployment. Both methods now forward, and the empty class (a local alias)
+  takes the same path-allowlist gate as the named aliases. A boxed-shape
+  `StatVolume` test pins both the clean-absence result and the empty-class
+  allowlist refusal.
 - **Detached volumes can be restored and have snapshots deleted without a
   session (#1003).** stord's `restore_snapshot`/`delete_snapshot` now use the
   same detached-local fallback as `prepare_snapshot`/`prepare_clone`, so a

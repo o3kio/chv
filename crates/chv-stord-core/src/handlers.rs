@@ -1561,9 +1561,14 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
                 ),
             }));
         }
+        // #1014 review: the empty class is a local alias
+        // (`LocalFileBackend::supports_artifact_stat` accepts it), so it must
+        // take the same path-allowlist gate as the named aliases — otherwise a
+        // `""` probe with an absolute locator would resolve verbatim in
+        // `resolve_path` and inspect a path outside the allowlist.
         if matches!(
             locator.backend_class.as_str(),
-            "local" | "local-file" | "localdisk"
+            "" | "local" | "local-file" | "localdisk"
         ) {
             if let Err(e) = self.check_path_allowlist(&locator.locator) {
                 return Ok(failure(e));
@@ -2168,6 +2173,92 @@ mod tests {
         assert!(
             std::fs::read_dir(dir.path()).unwrap().next().is_none(),
             "stat_volume must not create the carrier"
+        );
+    }
+
+    /// #1014: production erases the selected backend to
+    /// `Box<dyn StorageBackend>` (`chv-stord`). The blanket impl must forward
+    /// both `supports_artifact_stat` and `stat_artifact`; otherwise the
+    /// handler's capability gate refuses every local-class probe even though
+    /// the concrete backend supports it.
+    #[tokio::test]
+    async fn stat_volume_reports_absent_through_a_boxed_backend() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = make_boxed_service(dir.path(), vec![dir.path().to_path_buf()]);
+        let resp = proto::storage_service_server::StorageService::stat_volume(
+            &svc,
+            Request::new(proto::StatVolumeRequest {
+                volume_id: "vol-stat-boxed".to_string(),
+                locator: "vol-stat-boxed.img".to_string(),
+                backend_class: "local".to_string(),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        let result = resp.result.expect("a stat response carries a typed result");
+        assert_eq!(
+            result.error_code,
+            ErrorCode::OK.to_string(),
+            "the boxed production shape must not refuse a supported class: {}",
+            result.human_summary
+        );
+        assert!(!resp.exists);
+        assert!(!resp.part_in_flight);
+        assert_eq!(resp.size_bytes, 0);
+        assert!(
+            std::fs::read_dir(dir.path()).unwrap().next().is_none(),
+            "the boxed probe must not create the carrier"
+        );
+    }
+
+    /// #1014 review: the empty class is a local alias for the concrete
+    /// backend, so the handler must route it through the path allowlist too.
+    /// Without that, a `""` probe with an absolute locator would resolve
+    /// verbatim (`LocalFileBackend::resolve_path`) and inspect a file outside
+    /// the allowlist.
+    #[tokio::test]
+    async fn stat_volume_empty_class_absolute_locator_hits_the_path_allowlist() {
+        let dir = tempfile::tempdir().unwrap();
+        // The empty backend allowlist mirrors a deployment that does not pin
+        // classes: `check_allowlist` then accepts `""`, so only the path gate
+        // stands between an absolute locator and an arbitrary file.
+        let backend: Box<dyn StorageBackend> =
+            Box::new(LocalFileBackend::new(dir.path().to_path_buf()));
+        let svc = StorageServiceImpl::new(
+            Arc::new(backend),
+            Arc::new(SessionTable::new()),
+            Arc::new(Metrics::new()),
+            dir.path().to_path_buf(),
+            vec![],
+            vec![dir.path().to_path_buf()],
+            vec![],
+            vec![],
+            None,
+        );
+        let outside = dir.path().parent().unwrap().join("outside-allowlist.img");
+        let resp = proto::storage_service_server::StorageService::stat_volume(
+            &svc,
+            Request::new(proto::StatVolumeRequest {
+                volume_id: "vol-stat-empty-class".to_string(),
+                locator: outside.to_string_lossy().into_owned(),
+                backend_class: String::new(),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        let result = resp.result.expect("a stat response carries a typed result");
+        assert_eq!(
+            result.error_code,
+            ErrorCode::ACCESS_DENIED.to_string(),
+            "an empty-class absolute locator must be refused by the allowlist: {}",
+            result.human_summary
+        );
+        assert!(!resp.exists);
+        assert!(
+            std::fs::read_dir(dir.path()).unwrap().next().is_none(),
+            "the refused probe must not create the carrier"
         );
     }
 
