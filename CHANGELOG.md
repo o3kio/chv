@@ -8,6 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- **Firmware overrides are explicit and recorded (#1032).** `scripts/install.sh`
+  no longer picks up `/root/CLOUDHV.fd` merely because it exists; that path is
+  now ignored with a warning unless the operator opts in with
+  `INSTALL_CHV_FIRMWARE_OVERRIDE`. An explicit override is still installed
+  through the unlink/exclusive-descriptor writer, but its size and SHA-256 are
+  recorded and compared with the architecture pin. Every installed firmware
+  (override, pinned download, or kept pinned artifact) now writes
+  `/var/lib/chv/hypervisor-fw.provenance.json` with `source`, `source_path`,
+  `size_bytes`, `sha256`, `pinned_sha256`, `pin_match`, firmware
+  release/asset/URL, and `installed_at_unix`; a provenance write failure aborts
+  the install. Custom firmware remains **unqualified**: provenance proves what
+  was installed, not that it boots or is supported, and it does not re-pin the
+  firmware release.
 - **Qualification artifacts no longer live under the `chv`-owned runtime tree
   (#1033).** Root-run qualification artifacts now default to
   `/var/lib/chv-qual` instead of `/var/lib/chv/qual`, and the harness refuses a

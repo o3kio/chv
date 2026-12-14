@@ -40,6 +40,7 @@ step-by-step path, see the [Quickstart](quickstart.md).
 | `INSTALL_CHV_SKIP_DEPS` | `0` | Set to `1` to skip apt dependency installation. | The operator must supply every dependency; a missing dependency surfaces later as a service failure. |
 | `INSTALL_CHV_SKIP_CLOUD_HV` | `0` | Set to `1` to skip the pinned Cloud Hypervisor and `ch-remote` install entirely. | No version gate runs on this path. The host must already provide compatible binaries; otherwise VMs fail later at runtime. |
 | `INSTALL_CHV_ALLOW_VMM_MISMATCH` | `0` | Set to `1` to keep host Cloud Hypervisor / `ch-remote` binaries whose major.minor differs from the qualified pin (v53.0). | The resulting install is **OFF-PIN and UNQUALIFIED**. The installer replaces mismatched binaries with pinned, digest-verified static binaries by default. |
+| `INSTALL_CHV_FIRMWARE_OVERRIDE` | unset | Explicit path to a local firmware image to install instead of the pinned edk2 download. | The image is hashed and recorded in `/var/lib/chv/hypervisor-fw.provenance.json`, but custom firmware is **UNQUALIFIED**; it is not proof that the image is bootable or supported. A bare `/root/CLOUDHV.fd` is ignored unless this is set. |
 | `INSTALL_CHV_BRIDGE_IFACE` | `ens19` | Host interface used by the legacy bridge/NAT bootstrap. | Only used on the legacy `INSTALL_CHV_NO_SEED=1` path; the default seeded network is owned by `chv-nwd` and NAT is subnet-wide, so this variable does not select the seeded path's uplink. |
 | `INSTALL_CHV_BRIDGE_NAME` | `chvbr0` | Name of the legacy bridge. On the seeded path it is the bridge the installer cleans up. | Dev convenience only; qualified networks are created through the API and managed by `chv-nwd` as `br-<id>` (or `br-<first8><hash>` past 15 characters). |
 | `INSTALL_CHV_BRIDGE_CIDR` | `10.200.0.1/24` | Gateway CIDR for the seeded default network; the same value configures the legacy bridge/NAT path when seeding is disabled. | Must not collide with an existing network or gateway owner. The seeded network uses the derived subnet (for the default, `10.200.0.0/24`). |
@@ -178,9 +179,31 @@ The key, fingerprint, download commands, and expected output are in
 edk2 UEFI firmware (`ch-97eeb7b09`: `CLOUDHV.fd` on x86_64, `CLOUDHV_EFI.fd` on
 aarch64) to `/var/lib/chv/hypervisor-fw` and verifies it against a pinned
 SHA-256 **and** expected size. A size or digest mismatch fails the install and
-leaves no firmware at the destination. A firmware build placed at
-`/root/CLOUDHV.fd` wins over the pinned download and is copied **without a
-digest check** (the installer logs it as an unchecked local override).
+leaves no firmware at the destination.
+
+**Firmware overrides are explicit and recorded.** A firmware file merely
+placed at `/root/CLOUDHV.fd` is **ignored**. If no override is configured and
+that path exists, the installer warns once that the unchecked file is being
+ignored and prints the opt-in:
+`INSTALL_CHV_FIRMWARE_OVERRIDE=/root/CLOUDHV.fd`. To install a local image, set
+`INSTALL_CHV_FIRMWARE_OVERRIDE` to its path. The installer requires a regular
+file, hashes it, compares its size and SHA-256 with the architecture's pin, and
+logs either `matches the pinned firmware` or a loud `CUSTOM/UNVERIFIED`
+warning that pinned-firmware qualification does not apply. A matching digest
+does **not** make a locally supplied image qualified: an override is not proof
+that the image is bootable, tested, or supported, and it does not re-pin the
+firmware release.
+
+Every installed firmware writes an audit record next to it at
+`/var/lib/chv/hypervisor-fw.provenance.json`. The JSON is built in a root-only
+temporary file and installed through the same unlink/exclusive-descriptor
+writer as the firmware, so a symlink at the provenance path is replaced rather
+than followed and the result is service-readable (`0644`). It contains at least
+`source` (`local-override`, `pinned-download`, or `pinned-existing`),
+`source_path`, `firmware_path`, `size_bytes`, `sha256`, `pinned_sha256`,
+`pin_match`, `firmware_asset`, `firmware_release`, `firmware_url`, and
+`installed_at_unix`. If the provenance record cannot be written, the install
+aborts: it is audit evidence, not a best-effort log.
 
 An existing `/var/lib/chv/hypervisor-fw` is re-verified on every run: it is
 opened once and its type, size and digest are checked through that held
@@ -204,9 +227,12 @@ host with no firmware, a failed download still only
 warns; VMs that request firmware then fail to start with
 `firmware not found: /var/lib/chv/hypervisor-fw`.
 
-The `/root/CLOUDHV.fd` override uses the same exclusive writer: its source size
-is checked through the held destination descriptor, with no digest check and no
-pathname re-stat after close.
+An explicit override uses the same exclusive writer. The installer passes the
+size and digest it recorded into the writer, so the installed bytes are
+verified against the values in the provenance record and a source swapped
+between hashing and copying fails closed. The source must be a regular file;
+symlinks at the firmware destination are replaced as links, never written
+through.
 
 `scripts/quick-install.sh` provisions the same artifact through the same
 contract: it pins `ch-97eeb7b09` / `CLOUDHV.fd` / 4194304 bytes / the SHA-256
@@ -216,7 +242,7 @@ same exclusive-descriptor write with descriptor-side size/digest verification
 and a post-close inode check, aborting if a replacement cannot be verified. The pin is
 the x86_64 asset, so quick install warns and skips firmware provisioning on
 non-amd64 hosts instead of installing a wrong-architecture file; it does not
-honour the `/root/CLOUDHV.fd` override (that is an `install.sh` escape hatch).
+honour `INSTALL_CHV_FIRMWARE_OVERRIDE` (that is an `install.sh` escape hatch).
 
 Firmware boot is UEFI: the image must carry an EFI system partition and a
 bootloader. Images that only have a BIOS boot partition need explicit

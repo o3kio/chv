@@ -149,8 +149,9 @@ but `install.sh` still installs apt dependencies and fetches Cloud Hypervisor,
 host needs those pre-staged: place the base image at
 `/root/noble-server-cloudimg-amd64.img` or `/root/ubuntu-noble-amd64.img`
 (`/tmp` is not accepted), the pinned Cloud Hypervisor edk2 UEFI firmware
-(`CLOUDHV.fd`, or `CLOUDHV_EFI.fd` on aarch64) — which `install.sh` also
-accepts as `/root/CLOUDHV.fd` — and the
+(`CLOUDHV.fd`, or `CLOUDHV_EFI.fd` on aarch64) — which `install.sh` installs
+from `INSTALL_CHV_FIRMWARE_OVERRIDE=/root/CLOUDHV.fd` (a bare
+`/root/CLOUDHV.fd` is ignored) — and the
 Cloud Hypervisor VMM plus `ch-remote` client at the v53.0 pin; set
 `INSTALL_CHV_SKIP_DEPS=1` for the apt step. There is no single offline bundle.
 

@@ -34,6 +34,12 @@
 #                                 replacing them with the pinned,
 #                                 digest-verified static binaries. The
 #                                 resulting install is OFF-PIN and UNQUALIFIED.
+#   INSTALL_CHV_FIRMWARE_OVERRIDE - Explicit path to a local firmware image to
+#                                 install instead of the pinned edk2 download.
+#                                 The override is recorded in a provenance file
+#                                 next to the firmware and is compared with the
+#                                 pin, but custom firmware is UNQUALIFIED.
+#                                 /root/CLOUDHV.fd is ignored unless this is set.
 #   INSTALL_CHV_BRIDGE_IFACE    - Host interface to attach to bridge (default: ens19)
 #   INSTALL_CHV_BRIDGE_NAME     - Bridge name (default: chvbr0)
 #   INSTALL_CHV_BRIDGE_CIDR     - Bridge CIDR (default: 10.200.0.1/24)
@@ -60,6 +66,7 @@ INSTALL_CHV_GPG_PUBKEY_FILE="${INSTALL_CHV_GPG_PUBKEY_FILE:-}"
 INSTALL_CHV_BASE_IMAGE_SHA256="${INSTALL_CHV_BASE_IMAGE_SHA256:-}"
 INSTALL_CHV_SKIP_DEPS="${INSTALL_CHV_SKIP_DEPS:-0}"
 INSTALL_CHV_SKIP_CLOUD_HV="${INSTALL_CHV_SKIP_CLOUD_HV:-0}"
+INSTALL_CHV_FIRMWARE_OVERRIDE="${INSTALL_CHV_FIRMWARE_OVERRIDE:-}"
 INSTALL_CHV_NO_SEED="${INSTALL_CHV_NO_SEED:-0}"
 INSTALL_CHV_NO_BRIDGE="${INSTALL_CHV_NO_BRIDGE:-0}"
 INSTALL_CHV_WIPE="${INSTALL_CHV_WIPE:-0}"
@@ -762,12 +769,15 @@ remove_chv_bridge_and_nat() {
         fi
 
         if [ -f "$rules_file" ]; then
-            awk -v d="-A POSTROUTING -s $cidr ! -d $cidr -j MASQUERADE" \
+            if awk -v d="-A POSTROUTING -s $cidr ! -d $cidr -j MASQUERADE" \
                 -v o="-A POSTROUTING -s $cidr ! -o $bridge -j MASQUERADE" \
                 '$0 != d && $0 != o' "$rules_file" \
                 > "${rules_file}.chv-clean" \
-                && mv "${rules_file}.chv-clean" "$rules_file" \
-                || rm -f "${rules_file}.chv-clean"
+                && mv "${rules_file}.chv-clean" "$rules_file"; then
+                :
+            else
+                rm -f "${rules_file}.chv-clean"
+            fi
         fi
     done
 
@@ -1567,6 +1577,12 @@ BASE_IMAGE_PATH="${CHV_DATA_DIR}/images/ubuntu-noble-${CHV_ARCH}.img"
 FIRMWARE_ARCH="${ARCH}"
 FIRMWARE_RELEASE="ch-97eeb7b09"
 FIRMWARE_PATH="${CHV_DATA_DIR}/hypervisor-fw"
+# Historical implicit override location. It is NEVER used implicitly: the
+# installer only warns that it is being ignored. An operator must opt in with
+# INSTALL_CHV_FIRMWARE_OVERRIDE. Kept as an assignable global so tests can
+# point the implicit-ignore path at a temporary directory.
+FIRMWARE_IMPLICIT_OVERRIDE_PATH="/root/CLOUDHV.fd"
+FIRMWARE_PROVENANCE_SUFFIX=".provenance.json"
 case "$FIRMWARE_ARCH" in
     x86_64)
         FIRMWARE_ASSET="CLOUDHV.fd"
@@ -1707,9 +1723,9 @@ download_base_image() {
     fi
 }
 
-# Set only after a successful /root/CLOUDHV.fd copy; download_firmware() then
-# leaves the override alone (the explicit override wins over the pin). Always
-# reset here: an environment-supplied value must not skip firmware provisioning.
+# Set only after a successful explicit-override copy; download_firmware() then
+# leaves the override (and its provenance) alone. Always reset here: an
+# environment-supplied value must not skip firmware provisioning.
 FIRMWARE_OVERRIDE_USED=0
 
 ## Reject a firmware destination that exists but is not a regular file
@@ -1836,31 +1852,108 @@ firmware_atomic_install() {
     fi
 }
 
-## Explicit local firmware override. A firmware build dropped at
-## /root/CLOUDHV.fd wins over the pinned download in download_firmware(),
-## which leaves it in place. The override is not digest-checked. The optional
-## argument exists so tests can exercise the copy without writing /root.
-# shellcheck disable=SC2120  # install uses the default; tests pass a path.
+## Escape a value for the small JSON provenance document below.
+firmware_json_escape() {
+    local value="$1"
+    value=${value//\\/\\\\}
+    value=${value//\"/\\\"}
+    value=${value//$'\n'/\\n}
+    value=${value//$'\r'/\\r}
+    value=${value//$'\t'/\\t}
+    printf '%s' "$value"
+}
+
+## Record firmware provenance next to the installed image. The JSON is built in
+## a root-only mktemp file and installed through firmware_atomic_install(), so
+## the chv-writable destination is never opened for writing directly and a
+## symlink at ${FIRMWARE_PATH}.provenance.json is unlinked, not followed.
+## Failing to record provenance aborts the install: it is audit evidence.
+firmware_write_provenance() {
+    local source="$1" source_path="$2" size="$3" sha="$4" pin_match="$5"
+    local prov="${FIRMWARE_PATH}${FIRMWARE_PROVENANCE_SUFFIX}"
+    local tmp tmp_size tmp_sha
+    if ! tmp=$(mktemp); then
+        fatal "Failed to create a root-only firmware provenance temp file; aborting install"
+    fi
+    if ! {
+        printf '{\n'
+        printf '  "source": "%s",\n' "$(firmware_json_escape "$source")"
+        printf '  "source_path": "%s",\n' "$(firmware_json_escape "$source_path")"
+        printf '  "firmware_path": "%s",\n' "$(firmware_json_escape "$FIRMWARE_PATH")"
+        printf '  "size_bytes": %s,\n' "${size:-0}"
+        printf '  "sha256": "%s",\n' "$(firmware_json_escape "$sha")"
+        printf '  "pinned_sha256": "%s",\n' "$(firmware_json_escape "$FIRMWARE_SHA256")"
+        printf '  "pin_match": %s,\n' "$pin_match"
+        printf '  "firmware_asset": "%s",\n' "$(firmware_json_escape "$FIRMWARE_ASSET")"
+        printf '  "firmware_release": "%s",\n' "$(firmware_json_escape "$FIRMWARE_RELEASE")"
+        printf '  "firmware_url": "%s",\n' "$(firmware_json_escape "$FIRMWARE_URL")"
+        printf '  "installed_at_unix": %s\n' "$(date +%s)"
+        printf '}\n'
+    } > "$tmp"; then
+        rm -f -- "$tmp"
+        fatal "Failed to write firmware provenance for ${prov}; aborting install"
+    fi
+    if ! tmp_size=$(stat -c%s "$tmp"); then
+        rm -f -- "$tmp"
+        fatal "Failed to stat the firmware provenance temp file; aborting install"
+    fi
+    if ! tmp_sha=$(sha256sum "$tmp" | awk '{print $1}'); then
+        rm -f -- "$tmp"
+        fatal "Failed to digest the firmware provenance temp file; aborting install"
+    fi
+    firmware_atomic_install "$tmp" "$prov" 1 "$tmp_size" "$tmp_sha"
+    info "Wrote firmware provenance -> ${prov}"
+}
+
+## Explicit local firmware override. The path comes from
+## INSTALL_CHV_FIRMWARE_OVERRIDE (or the optional test argument), never from a
+## file merely present at /root/CLOUDHV.fd. download_firmware() leaves the
+## installed override in place when FIRMWARE_OVERRIDE_USED=1. The override is
+## hashed for provenance and compared with the pin, but a locally supplied file
+## is not qualified even when its digest happens to match.
+# shellcheck disable=SC2120  # install uses the env default; tests pass a path.
 copy_firmware() {
-    local override="${1:-/root/CLOUDHV.fd}"
-    local ov_size
-    if [ -f "$override" ]; then
-        info "Using local firmware override ${override} -> ${FIRMWARE_PATH} (unchecked local override)"
-        warn "The ${override} override is not digest-checked; it wins over the pinned ${FIRMWARE_ASSET} (${FIRMWARE_RELEASE})."
+    local override="${1-${INSTALL_CHV_FIRMWARE_OVERRIDE}}"
+    local ov_size ov_sha pin_match=false
+
+    if [ -n "$override" ]; then
+        if [ ! -f "$override" ]; then
+            warn "Configured firmware override ${override} is not a readable regular file; ignoring it and using the pinned download."
+            return
+        fi
+        info "Using explicit local firmware override ${override} -> ${FIRMWARE_PATH} (unchecked local override)"
+        warn "The ${override} override is not the pinned ${FIRMWARE_ASSET} (${FIRMWARE_RELEASE}) artifact; custom firmware is unqualified."
         firmware_reject_non_regular_destination "$FIRMWARE_PATH"
-        # The override is deliberately not digest-checked, but it must be a
-        # complete regular file. Its size is checked through the writer's held
-        # descriptor (the source is root-only), and the destination identity is
-        # checked after close; do not reopen the pathname for size/digest.
         if ! ov_size=$(stat -c%s "$override"); then
             fatal "Failed to stat the firmware override ${override}; aborting install"
         fi
+        if ! ov_sha=$(sha256sum "$override" | awk '{print $1}'); then
+            fatal "Failed to digest the firmware override ${override}; aborting install"
+        fi
+        if [ -n "$FIRMWARE_SHA256" ] && [ -n "$FIRMWARE_SIZE" ] \
+            && [ "$ov_size" = "$FIRMWARE_SIZE" ] && [ "$ov_sha" = "$FIRMWARE_SHA256" ]; then
+            pin_match=true
+            info "Firmware override ${override} matches the pinned firmware (${FIRMWARE_SIZE} bytes, sha256 ${FIRMWARE_SHA256})."
+        else
+            warn "Firmware override ${override} is CUSTOM/UNVERIFIED: ${ov_size} bytes, sha256 ${ov_sha}."
+            warn "Pinned ${FIRMWARE_ASSET:-firmware} (${FIRMWARE_RELEASE:-unpinned}) is ${FIRMWARE_SIZE:-<none>} bytes, sha256 ${FIRMWARE_SHA256:-<none>}; pinned-firmware qualification does not apply."
+        fi
         # Same atomic path as the pinned download: a symlink at the
-        # destination is replaced as a link, never written through.
-        firmware_atomic_install "$override" "$FIRMWARE_PATH" 0 "$ov_size"
+        # destination is replaced as a link, never written through. Passing the
+        # digest also makes the writer fail closed if the source changes
+        # between hashing and copying.
+        firmware_atomic_install "$override" "$FIRMWARE_PATH" 0 "$ov_size" "$ov_sha"
         FIRMWARE_OVERRIDE_USED=1
+        firmware_write_provenance "local-override" "$override" "$ov_size" "$ov_sha" "$pin_match"
+        return
+    fi
+
+    if [ -e "$FIRMWARE_IMPLICIT_OVERRIDE_PATH" ] || [ -L "$FIRMWARE_IMPLICIT_OVERRIDE_PATH" ]; then
+        warn "Ignoring the unchecked firmware file at ${FIRMWARE_IMPLICIT_OVERRIDE_PATH}: it is no longer used implicitly."
+        warn "Set INSTALL_CHV_FIRMWARE_OVERRIDE=${FIRMWARE_IMPLICIT_OVERRIDE_PATH} to opt in to this custom firmware."
+        warn "Custom firmware is NOT pin-verified; pinned-firmware qualification does not apply."
     else
-        info "No local firmware override at ${override}; using the pinned download."
+        info "No explicit firmware override configured; using the pinned download."
     fi
 }
 
@@ -1936,7 +2029,7 @@ download_firmware() {
     info "Checking for cloud-hypervisor firmware..."
 
     if [ "${FIRMWARE_OVERRIDE_USED:-0}" = "1" ]; then
-        info "Firmware came from the /root/CLOUDHV.fd override; leaving it at ${FIRMWARE_PATH}."
+        info "Firmware came from the explicit local override; leaving it and its provenance at ${FIRMWARE_PATH}."
         return
     fi
 
@@ -1952,6 +2045,7 @@ download_firmware() {
         fi
         if firmware_keep_if_matching "$FIRMWARE_PATH"; then
             info "Firmware at ${FIRMWARE_PATH} matches the pinned ${FIRMWARE_RELEASE} (${FIRMWARE_ASSET}); keeping it (${CHV_USER}:${CHV_USER} 0644)."
+            firmware_write_provenance "pinned-existing" "$FIRMWARE_PATH" "$FIRMWARE_SIZE" "$FIRMWARE_SHA256" true
             return
         fi
         replace_mismatch=1
@@ -1995,6 +2089,7 @@ download_firmware() {
         else
             info "Firmware downloaded and verified (${FIRMWARE_SIZE} bytes) -> ${FIRMWARE_PATH}"
         fi
+        firmware_write_provenance "pinned-download" "$FIRMWARE_URL" "$FIRMWARE_SIZE" "$FIRMWARE_SHA256" true
     else
         rm -f "$fw_tmp"
         if [ "$replace_mismatch" = "1" ]; then
@@ -4332,7 +4427,7 @@ if [ "$INSTALL_CHV_ROLE" != "all-in-one" ]; then
             ;;
         node)
             install_cloud_hypervisor
-            copy_firmware        # explicit local override wins (/root/CLOUDHV.fd)
+            copy_firmware        # explicit INSTALL_CHV_FIRMWARE_OVERRIDE wins if set
             download_firmware    # otherwise fetch the pinned firmware into ${FIRMWARE_PATH}
             install_node_role
             ;;
@@ -4347,7 +4442,7 @@ download_release
 install_binaries_and_assets
 install_cloud_hypervisor
 download_base_image
-copy_firmware        # explicit local override wins (/root/CLOUDHV.fd)
+copy_firmware        # explicit INSTALL_CHV_FIRMWARE_OVERRIDE wins if set
 download_firmware    # otherwise fetch the pinned firmware into ${FIRMWARE_PATH}
 generate_certs
 setup_network
