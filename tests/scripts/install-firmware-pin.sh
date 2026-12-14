@@ -631,13 +631,15 @@ set +e
     chmod() { :; }
     # shellcheck disable=SC2317  # invoked indirectly by download_firmware.
     curl() { echo "curl must not run" >&2; return 1; }
-    # Fail only for the staged provenance payload; the keep check still works.
+    # Fail only when the staged provenance payload is digested; the keep
+    # check hashes through sha256_fd and still works.
+    eval "$(declare -f sha256_file | sed '1s/^sha256_file/real_sha256_file/')"
     # shellcheck disable=SC2317  # invoked indirectly by download_firmware.
-    sha256sum() {
-        case "$*" in
+    sha256_file() {
+        case "$1" in
             *chv-fwprov*) return 1 ;;
         esac
-        command sha256sum "$@"
+        real_sha256_file "$@"
     }
     download_firmware
 ) > "${WORK}/prov-digest-fail.log" 2>&1
@@ -1573,6 +1575,91 @@ set -e
     || FAIL "the abrupt-exit ordering test changed the firmware"
 if [ -e "${WORK}/order-abrupt/firmware-provenance.json" ]; then
     FAIL "an abrupt exit after discard left a stale provenance record"
+fi
+
+# Hash through the held descriptor, not the pathname: a pin-identical override
+# whose name contains a backslash or newline must still be recognized as the
+# pin. GNU sha256sum escapes such names and prefixes the line with '\', which
+# would corrupt a first-field parse and then fail the writer's digest check.
+run_pinned_override_path() {
+    local name="$1" path="$2"
+    local root="${WORK}/${name}"
+    mkdir -p "${root}"
+    head -c "${FIRMWARE_SIZE}" /dev/zero > "$path"
+    set +e
+    (
+        # shellcheck disable=SC2034  # consumed by the sourced installer.
+        CHV_DATA_DIR="${root}"
+        # shellcheck disable=SC2034  # consumed by the sourced installer.
+        FIRMWARE_PATH="${root}/hypervisor-fw"
+        # shellcheck disable=SC2034  # consumed by the sourced installer.
+        FIRMWARE_SHA256="${ZERO_SHA}"
+        set_firmware_provenance_env "${root}"
+        # shellcheck disable=SC2317  # invoked indirectly by copy_firmware.
+        chown() { :; }
+        # shellcheck disable=SC2317  # invoked indirectly by copy_firmware.
+        chmod() { :; }
+        # shellcheck disable=SC2317  # invoked indirectly by copy_firmware.
+        curl() { echo "curl must not run" >&2; return 1; }
+        copy_firmware "$path"
+    ) > "${root}.log" 2>&1
+    status=$?
+    set -e
+    [ "${status}" -eq 0 ] \
+        || FAIL "pin-identical override path ${name} was rejected: $(cat "${root}.log")"
+    case "$(cat "${root}.log")" in
+        *"matches the pinned firmware"*) ;;
+        *) FAIL "override path ${name} was not recognized as the pin; output: $(cat "${root}.log")" ;;
+    esac
+    [ "$(sha256sum "${root}/hypervisor-fw" | awk '{print $1}')" = "${ZERO_SHA}" ] \
+        || FAIL "override path ${name} did not install the pinned bytes"
+    assert_json_string "${root}/firmware-provenance.json" source_path "$path"
+    assert_provenance_literal "${root}/firmware-provenance.json" pin_match "true"
+}
+
+backslash_path="${WORK}/override-backslash/fw\\name.fd"
+run_pinned_override_path override-backslash "${backslash_path}"
+
+newline_path="${WORK}/override-newline/fw"$'\n'"line.fd"
+mkdir -p "${WORK}/override-newline"
+if head -c "${FIRMWARE_SIZE}" /dev/zero > "${newline_path}" 2>/dev/null; then
+    run_pinned_override_path override-newline "${newline_path}"
+else
+    echo "SKIP: filesystem rejects a newline in a filename." >&2
+fi
+
+# An override that names the installed destination must abort before the
+# writer unlinks it; otherwise the writer would copy from the empty file it
+# just created and destroy the existing firmware.
+mkdir -p "${WORK}/override-self"
+printf 'existing firmware bytes\n' > "${WORK}/override-self/hypervisor-fw"
+SELF_BEFORE="$(sha256sum "${WORK}/override-self/hypervisor-fw" | awk '{print $1}')"
+set +e
+(
+    # shellcheck disable=SC2034  # consumed by the sourced installer.
+    CHV_DATA_DIR="${WORK}/override-self"
+    # shellcheck disable=SC2034  # consumed by the sourced installer.
+    FIRMWARE_PATH="${WORK}/override-self/hypervisor-fw"
+    set_firmware_provenance_env "${WORK}/override-self"
+    # shellcheck disable=SC2317  # invoked indirectly by copy_firmware.
+    chown() { :; }
+    # shellcheck disable=SC2317  # invoked indirectly by copy_firmware.
+    chmod() { :; }
+    # shellcheck disable=SC2317  # invoked indirectly by copy_firmware.
+    curl() { echo "curl must not run" >&2; return 1; }
+    copy_firmware "${FIRMWARE_PATH}"
+) > "${WORK}/override-self.log" 2>&1
+status=$?
+set -e
+[ "${status}" -ne 0 ] || FAIL "an override naming the destination did not abort"
+case "$(cat "${WORK}/override-self.log")" in
+    *"is the installed firmware destination"*) ;;
+    *) FAIL "the self-override did not explain the aliased destination; output: $(cat "${WORK}/override-self.log")" ;;
+esac
+[ "$(sha256sum "${WORK}/override-self/hypervisor-fw" | awk '{print $1}')" = "${SELF_BEFORE}" ] \
+    || FAIL "the self-override destroyed the existing firmware"
+if [ -e "${WORK}/override-self/firmware-provenance.json" ]; then
+    FAIL "the self-override wrote a provenance record"
 fi
 
 if [ "${failures}" -ne 0 ]; then

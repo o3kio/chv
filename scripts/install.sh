@@ -439,6 +439,35 @@ warn() { echo "[WARN] $*" >&2; }
 fatal() { echo "[ERROR] $*" >&2; exit 1; }
 cmd_exists() { command -v "$1" &>/dev/null; }
 
+## Print the sha256 of an already-open descriptor. /proc/self/fd/N is a
+## fixed-shape pathname, so sha256sum cannot escape or backslash-prefix it.
+sha256_fd() {
+    local fd="$1" digest
+    if ! digest=$(sha256sum "/proc/self/fd/$fd" 2>/dev/null); then
+        return 1
+    fi
+    digest="${digest%% *}"
+    [ -n "$digest" ] || return 1
+    printf '%s' "$digest"
+}
+
+## Print the sha256 of a regular file by opening it once and hashing the held
+## descriptor. Never parse a path-derived sha256sum line: GNU sha256sum
+## prefixes a backslash and escapes backslash/newline in the filename, which
+## would corrupt the first field of its normal output.
+sha256_file() {
+    local path="$1" fd digest
+    if ! exec {fd}<"$path"; then
+        return 1
+    fi
+    if ! digest=$(sha256_fd "$fd"); then
+        exec {fd}<&-
+        return 1
+    fi
+    exec {fd}<&-
+    printf '%s' "$digest"
+}
+
 ## Set TRUSTED_DIR_ERROR to an actionable reason and return 1 when $1 is not a
 ## real directory owned by the installer's effective user with no group/other
 ## write bits. main() refuses non-root invocations, so in production the owner
@@ -1287,7 +1316,7 @@ verify_local_tarball_digest() {
     if [ "${#expected}" -ne 64 ] || [ -n "${expected//[0-9a-f]/}" ]; then
         fatal "INSTALL_CHV_TARBALL_SHA256 must be exactly 64 hexadecimal characters."
     fi
-    actual="$(sha256sum "$tarball" | awk '{print $1}')"
+    actual="$(sha256_file "$tarball")" || fatal "Failed to digest the local tarball ${tarball}."
     if [ "$actual" != "$expected" ]; then
         fatal "Local tarball checksum mismatch: expected ${expected}, got ${actual}. Refusing to install an unverified tarball."
     fi
@@ -1572,7 +1601,7 @@ install_cloud_hypervisor() {
         chv_tmp="$(mktemp)"
         curl -fsSL "https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/v${chv_version}/cloud-hypervisor-static" \
             -o "${chv_tmp}"
-        if ! echo "${chv_sha256}  ${chv_tmp}" | sha256sum -c - >/dev/null 2>&1; then
+        if [ "$(sha256_file "${chv_tmp}")" != "${chv_sha256}" ]; then
             rm -f "${chv_tmp}"
             fatal "Cloud Hypervisor v${chv_version} digest mismatch (expected ${chv_sha256}); aborting install"
         fi
@@ -1608,7 +1637,7 @@ install_cloud_hypervisor() {
         chv_remote_tmp="$(mktemp)"
         curl -fsSL "https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/v${chv_version}/ch-remote-static" \
             -o "${chv_remote_tmp}"
-        if ! echo "${chv_remote_sha256}  ${chv_remote_tmp}" | sha256sum -c - >/dev/null 2>&1; then
+        if [ "$(sha256_file "${chv_remote_tmp}")" != "${chv_remote_sha256}" ]; then
             rm -f "${chv_remote_tmp}"
             fatal "ch-remote v${chv_version} digest mismatch (expected ${chv_remote_sha256}); aborting install"
         fi
@@ -1694,7 +1723,7 @@ download_base_image() {
         if [ "${#expected}" -ne 64 ] || [ -n "${expected//[0-9a-f]/}" ]; then
             fatal "INSTALL_CHV_BASE_IMAGE_SHA256 must be exactly 64 hexadecimal characters."
         fi
-        actual="$(sha256sum "$image" | awk '{print $1}')"
+        actual="$(sha256_file "$image")" || fatal "Failed to digest the base image ${image}."
         if [ "$actual" != "$expected" ]; then
             fatal "Base image checksum mismatch for ${image}: expected ${expected}, got ${actual}. Refusing to use an unverified image."
         fi
@@ -1886,7 +1915,7 @@ firmware_atomic_install() {
         fi
     fi
     if [ -n "$expected_sha" ]; then
-        if ! actual=$(sha256sum "/proc/self/fd/$fd" | awk '{print $1}'); then
+        if ! actual=$(sha256_fd "$fd"); then
             exec {fd}>&-
             rm -f -- "$dest"
             if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
@@ -2113,7 +2142,7 @@ firmware_stage_provenance() {
     if ! actual_size=$(stat -c%s "$file"); then
         firmware_provenance_fail "Failed to stat the firmware provenance payload; aborting install"
     fi
-    if ! actual_sha=$(sha256sum "$file" | awk '{print $1}'); then
+    if ! actual_sha=$(sha256_file "$file"); then
         firmware_provenance_fail "Failed to digest the firmware provenance payload; aborting install"
     fi
     FIRMWARE_PROVENANCE_STAGE_FILE="$file"
@@ -2215,10 +2244,17 @@ copy_firmware() {
         info "Using explicit local firmware override ${override} -> ${FIRMWARE_PATH} (unchecked local override)"
         warn "The ${override} override is not the pinned ${FIRMWARE_ASSET} (${FIRMWARE_RELEASE}) artifact; custom firmware is unqualified."
         firmware_reject_non_regular_destination "$FIRMWARE_PATH"
+        # The exclusive writer unlinks the destination before reading the
+        # source. If both name the same inode, that unlink destroys the bytes
+        # the writer is about to copy (and the post-write check then removes
+        # the empty destination). Refuse before any destructive step.
+        if [ "$override" -ef "$FIRMWARE_PATH" ]; then
+            fatal "Firmware override ${override} is the installed firmware destination; refusing to replace the firmware with itself. Unset INSTALL_CHV_FIRMWARE_OVERRIDE to keep the existing firmware, or point it at a different file"
+        fi
         if ! ov_size=$(stat -c%s "$override"); then
             fatal "Failed to stat the firmware override ${override}; aborting install"
         fi
-        if ! ov_sha=$(sha256sum "$override" | awk '{print $1}'); then
+        if ! ov_sha=$(sha256_file "$override"); then
             fatal "Failed to digest the firmware override ${override}; aborting install"
         fi
         if [ -n "$FIRMWARE_SHA256" ] && [ -n "$FIRMWARE_SIZE" ] \
@@ -2283,7 +2319,7 @@ firmware_keep_if_matching() {
         exec {fd}<&-
         return 1
     fi
-    if ! actual_sha=$(sha256sum "/proc/self/fd/$fd" 2>/dev/null | awk '{print $1}'); then
+    if ! actual_sha=$(sha256_fd "$fd" 2>/dev/null); then
         exec {fd}<&-
         return 1
     fi
@@ -2382,7 +2418,7 @@ download_firmware() {
             firmware_download_cleanup
             fatal "Firmware ${FIRMWARE_RELEASE} (${FIRMWARE_ASSET}) size mismatch: expected ${FIRMWARE_SIZE} bytes, got ${fw_bytes}; aborting install"
         fi
-        if ! echo "${FIRMWARE_SHA256}  ${fw_tmp}" | sha256sum -c - >/dev/null 2>&1; then
+        if [ "$(sha256_file "${fw_tmp}")" != "${FIRMWARE_SHA256}" ]; then
             firmware_download_cleanup
             fatal "Firmware ${FIRMWARE_RELEASE} (${FIRMWARE_ASSET}) digest mismatch (expected ${FIRMWARE_SHA256}); aborting install"
         fi

@@ -209,9 +209,10 @@ user whose firmware it describes. The JSON is built and digested in a root-only
 `mktemp -d` stage outside `TMPDIR`, then installed through the same
 unlink/exclusive-descriptor writer as the firmware, so a symlink at the
 provenance path is replaced rather than followed. ASCII control bytes in
-recorded values are escaped as JSON `\u00XX` sequences, and every interpolated
-value must be valid UTF-8; a path containing invalid bytes aborts before the
-firmware is replaced instead of writing an unparseable record.
+recorded values are escaped as JSON escapes (`\t`, `\n`, `\r`, or `\u00XX`),
+and every interpolated value must be valid UTF-8; a path containing invalid
+bytes aborts before the firmware is replaced instead of writing an unparseable
+record.
 
 The installer stages and validates the new provenance payload, then removes any
 existing record, **before** replacing the firmware it describes. It then
