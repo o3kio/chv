@@ -75,6 +75,29 @@ of performing its legacy side effect.
   directives (documented in the same spec). The stock unit does not make the
   process contact Controller, but it does request that Controller be started.
 
+### Changing `authority_mode` on an existing node
+
+The mode is read when the agent starts. A raw `authority_mode` edit changes
+which authority the agent consults; it does **not** run the supported
+legacy→Core import/cutover and does not import legacy-only VMs or state.
+
+- A VM created while the node was `legacy` has no Core journal entry. If the
+  node is flipped to `core-managed` and the agent restarted, a `DeleteVm` for
+  that VM is dispatched to the Core authority, refused as not found, retried
+  within the normal bounded budget, and then terminalised `DISPATCH_FAILED`.
+  That is the retry policy, not a stuck operation, and it does not repair the
+  state.
+- Delete legacy-only VMs while the node is still `legacy`, or make the
+  transition through the checksum-bound
+  [import/cutover path](../cellhv-core-startup-authority.md) rather than a raw
+  configuration edit.
+- The same rule applies before selecting `core-native`, which refuses to
+  activate while a legacy cache is present.
+
+Lab observation and command output:
+[`docs/evidence/cluster-1.0/2026-12-13-first-test-environment.md` §12.5](../../evidence/cluster-1.0/2026-12-13-first-test-environment.md).
+This is an operator note; no code change is implied.
+
 ## Evidence map
 
 | Claim | Evidence |
