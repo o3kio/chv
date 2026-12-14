@@ -5639,6 +5639,58 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         }))
     }
 
+    /// #990: read-only artifact probe for the operator clone-target reclaim.
+    ///
+    /// It forwards the class/locator to stord and returns the observed facts.
+    /// Deliberately no cache mutation and no generation write: the probe is
+    /// not a reconcile observation of the volume. A stord/agent transport
+    /// failure is a retryable gRPC status, so the caller can never mistake an
+    /// unreachable backend for `exists=false`.
+    async fn probe_volume_artifact(
+        &self,
+        req: Request<proto::ProbeVolumeArtifactRequest>,
+    ) -> Result<Response<proto::ProbeVolumeArtifactResponse>, Status> {
+        self.ensure_request_targets_this_node(&req.get_ref().node_id, "probe_volume_artifact")
+            .await?;
+        let inner = req.into_inner();
+        let meta = inner
+            .meta
+            .as_ref()
+            .ok_or_else(|| Status::invalid_argument("missing meta"))?;
+
+        let mut stord = crate::daemon_clients::StordClient::connect(&self.stord_socket)
+            .await
+            .map_err(|e| Status::unavailable(format!("stord unavailable: {}", e)))?;
+        let stat = stord
+            .stat_volume(
+                &inner.volume_id,
+                &inner.backend_class,
+                &inner.locator,
+                Some(&meta.operation_id),
+            )
+            .await
+            .map_err(|e| match e {
+                // A transport/backend outage stays retryable: the caller
+                // must not free a target id on an unknown artifact state.
+                ChvError::BackendUnavailable { .. } => Status::unavailable(e.to_string()),
+                other => Status::failed_precondition(other.to_string()),
+            })?;
+
+        Ok(Response::new(proto::ProbeVolumeArtifactResponse {
+            result: Some(proto::ResultMeta {
+                operation_id: meta.operation_id.clone(),
+                status: "ok".to_string(),
+                node_observed_generation: self.cache.lock().await.observed_generation.clone(),
+                error_code: "".to_string(),
+                human_summary: "volume artifact probed".to_string(),
+                receiver_url: String::new(),
+            }),
+            exists: stat.exists,
+            part_in_flight: stat.part_in_flight,
+            size_bytes: stat.size_bytes,
+        }))
+    }
+
     async fn pause_node_scheduling(
         &self,
         req: Request<proto::PauseNodeSchedulingRequest>,
@@ -9458,6 +9510,13 @@ mod tests {
         /// pinned.
         destroy_options: Arc<std::sync::Mutex<Vec<std::collections::HashMap<String, String>>>>,
         clones: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+        /// #990: `stat_volume` calls as `(volume_id, backend_class, locator)`.
+        stats: Arc<std::sync::Mutex<Vec<(String, String, String)>>>,
+        /// #990: the facts the next `stat_volume` reports. Default absent.
+        stat_response: Arc<std::sync::Mutex<(bool, bool, u64)>>,
+        /// #990: when set, `stat_volume` answers a retryable transport error
+        /// so the agent-level mapping can be pinned.
+        stat_transport_error: Arc<std::sync::atomic::AtomicBool>,
         events: Arc<std::sync::Mutex<Vec<String>>>,
         /// When set, `attach_volume_to_vm` answers RPC-OK with an in-band
         /// error, the way stord reports a backend attach failure (#711).
@@ -9766,6 +9825,38 @@ mod tests {
             }))
         }
 
+        async fn stat_volume(
+            &self,
+            req: Request<chv_stord_api::chv_stord_api::StatVolumeRequest>,
+        ) -> Result<Response<chv_stord_api::chv_stord_api::StatVolumeResponse>, Status> {
+            let inner = req.into_inner();
+            self.opens.stats.lock().unwrap().push((
+                inner.volume_id.clone(),
+                inner.backend_class.clone(),
+                inner.locator.clone(),
+            ));
+            if self
+                .opens
+                .stat_transport_error
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(Status::unavailable("simulated stord transport failure"));
+            }
+            let (exists, part_in_flight, size_bytes) = *self.opens.stat_response.lock().unwrap();
+            Ok(Response::new(
+                chv_stord_api::chv_stord_api::StatVolumeResponse {
+                    result: Some(chv_stord_api::chv_stord_api::Result {
+                        status: "ok".to_string(),
+                        error_code: "".to_string(),
+                        human_summary: "".to_string(),
+                    }),
+                    exists,
+                    part_in_flight,
+                    size_bytes,
+                },
+            ))
+        }
+
         async fn get_volume_health(
             &self,
             _req: Request<chv_stord_api::chv_stord_api::VolumeHealthRequest>,
@@ -10013,6 +10104,13 @@ mod tests {
             &self,
             _req: Request<chv_stord_api::chv_stord_api::DestroyVolumeRequest>,
         ) -> Result<Response<chv_stord_api::chv_stord_api::Result>, Status> {
+            Err(Status::unimplemented(""))
+        }
+
+        async fn stat_volume(
+            &self,
+            _req: Request<chv_stord_api::chv_stord_api::StatVolumeRequest>,
+        ) -> Result<Response<chv_stord_api::chv_stord_api::StatVolumeResponse>, Status> {
             Err(Status::unimplemented(""))
         }
 
@@ -11110,6 +11208,77 @@ mod tests {
             dir.path().to_path_buf(),
         );
         (server, opens, dir)
+    }
+
+    /// #990: the probe forwards the target's class/locator to stord and
+    /// writes no cache/generation observation.
+    #[tokio::test]
+    async fn probe_volume_artifact_forwards_class_and_locator_without_cache_write() {
+        let (server, opens, _dir) = create_volume_test_server().await;
+        *opens.stat_response.lock().unwrap() = (false, true, 1234);
+        let before = server.cache.lock().await.observed_generation.clone();
+
+        let resp = proto::lifecycle_service_server::LifecycleService::probe_volume_artifact(
+            &server,
+            Request::new(proto::ProbeVolumeArtifactRequest {
+                meta: Some(test_meta("1")),
+                node_id: "node-1".to_string(),
+                volume_id: "vol-probe".to_string(),
+                locator: "vol-probe.img".to_string(),
+                backend_class: "local".to_string(),
+            }),
+        )
+        .await
+        .expect("the probe must succeed")
+        .into_inner();
+
+        assert!(!resp.exists);
+        assert!(resp.part_in_flight);
+        assert_eq!(resp.size_bytes, 1234);
+        assert_eq!(
+            opens.stats.lock().unwrap().as_slice(),
+            [(
+                "vol-probe".to_string(),
+                "local".to_string(),
+                "vol-probe.img".to_string()
+            )],
+            "the class and locator must reach stord verbatim"
+        );
+        assert_eq!(
+            server.cache.lock().await.observed_generation,
+            before,
+            "the read-only probe must not write an observation/generation"
+        );
+    }
+
+    /// #990: a stord transport failure surfaces as a retryable status, never
+    /// as a fabricated `exists=false`.
+    #[tokio::test]
+    async fn probe_volume_artifact_maps_transport_failure_to_unavailable() {
+        let (server, opens, _dir) = create_volume_test_server().await;
+        opens
+            .stat_transport_error
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let err = proto::lifecycle_service_server::LifecycleService::probe_volume_artifact(
+            &server,
+            Request::new(proto::ProbeVolumeArtifactRequest {
+                meta: Some(test_meta("1")),
+                node_id: "node-1".to_string(),
+                volume_id: "vol-probe".to_string(),
+                locator: "vol-probe.img".to_string(),
+                backend_class: "local".to_string(),
+            }),
+        )
+        .await
+        .expect_err("a transport failure must not become an absent observation");
+
+        assert_eq!(err.code(), tonic::Code::Unavailable);
+        assert!(
+            err.message().contains("simulated stord transport failure"),
+            "the retryable status must preserve the transport cause: {}",
+            err.message()
+        );
     }
 
     fn snapshot_calls(opens: &StordOpenLog) -> usize {

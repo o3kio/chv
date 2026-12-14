@@ -903,6 +903,55 @@ pub async fn clone_volume(
     })))
 }
 
+/// #990: admin-only audited reclaim of a retained re-dispatched clone
+/// target. The route is deliberately not exposed in the UI: it is an
+/// operator repair behind an explicit `confirm: true`, and the service
+/// probes the node's artifact before the guarded delete.
+pub async fn reclaim_clone_target(
+    crate::auth::BearerToken(claims): crate::auth::BearerToken,
+    State(state): State<AppState>,
+    ticket: AuditTicket,
+    axum::Json(payload): axum::Json<Value>,
+) -> Result<Json<Value>, BffError> {
+    crate::auth::require_admin(&claims)?;
+    let volume_id = payload
+        .get("volume_id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| BffError::BadRequest("missing volume_id".into()))?
+        .to_string();
+    if payload.get("confirm").and_then(|v| v.as_bool()) != Some(true) {
+        return Err(BffError::BadRequest(
+            "confirm: true is required; the service first probes the target artifact \
+             and refuses when it exists or a .part publish is in flight"
+                .into(),
+        ));
+    }
+
+    let response = state
+        .mutations
+        .reclaim_clone_target_with_audit(volume_id, claims.sub, ticket.as_ref())
+        .await?;
+
+    state.cache.invalidate("volumes:").await;
+    state.cache.invalidate("overview").await;
+    Ok(Json(json!({
+        "accepted": true,
+        "task_id": response.reclaim_operation_id,
+        "volume_id": response.volume_id,
+        "node_id": response.node_id,
+        "backend_class": response.backend_class,
+        "locator": response.locator,
+        "probe": {
+            "exists": response.exists,
+            "part_in_flight": response.part_in_flight,
+            "size_bytes": response.size_bytes,
+        },
+        "removed_rows": [response.volume_id.clone()],
+        "reclaim_operation_id": response.reclaim_operation_id,
+        "summary": response.summary,
+    })))
+}
+
 /// #522 PR 2 (the adopted design's DP1/DP5–DP10): the volume-delete
 /// route — the first producer of the PR 1 `DeleteVolume` dispatch
 /// carrier (#534). The platform's first data-destroying operator

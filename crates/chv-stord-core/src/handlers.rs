@@ -1513,6 +1513,76 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
         Ok(Response::new(Self::ok_result()))
     }
 
+    /// #990: read-only carrier probe for the operator clone-target reclaim.
+    ///
+    /// No lease, no session, no cache/generation write. The backend stat is
+    /// the authority: a refusal is a typed error (never `NOT_FOUND` for an
+    /// unsupported class), and only a successful stat can report absence.
+    async fn stat_volume(
+        &self,
+        request: Request<proto::StatVolumeRequest>,
+    ) -> Result<Response<proto::StatVolumeResponse>, Status> {
+        self.metrics.increment_counter("stord_stat_volume_total");
+        let req = request.into_inner();
+        let _span = operation_span(&req.volume_id);
+
+        let failure = |error: ChvError| {
+            Response::new(proto::StatVolumeResponse {
+                result: Some(error.to_proto_result()),
+                exists: false,
+                part_in_flight: false,
+                size_bytes: 0,
+            })
+        };
+
+        if req.volume_id.is_empty() {
+            return Ok(failure(ChvError::InvalidArgument {
+                field: "volume_id".to_string(),
+                reason: "volume_id must not be empty".to_string(),
+            }));
+        }
+
+        let locator = BackendLocator {
+            backend_class: req.backend_class,
+            locator: req.locator,
+            options: Default::default(),
+        };
+
+        if let Err(e) = self.check_allowlist(&locator.backend_class) {
+            return Ok(failure(e));
+        }
+        if !self.backend.supports_artifact_stat(&locator.backend_class) {
+            return Ok(failure(ChvError::InvalidArgument {
+                field: "backend_class".to_string(),
+                reason: format!(
+                    "read-only artifact stat is not supported for class '{}' by the {} backend",
+                    locator.backend_class,
+                    self.backend.backend_id()
+                ),
+            }));
+        }
+        if matches!(
+            locator.backend_class.as_str(),
+            "local" | "local-file" | "localdisk"
+        ) {
+            if let Err(e) = self.check_path_allowlist(&locator.locator) {
+                return Ok(failure(e));
+            }
+        }
+
+        let stat = match self.backend.stat_artifact(&req.volume_id, &locator).await {
+            Ok(stat) => stat,
+            Err(e) => return Ok(failure(e)),
+        };
+
+        Ok(Response::new(proto::StatVolumeResponse {
+            result: Some(Self::ok_result()),
+            exists: stat.exists,
+            part_in_flight: stat.part_in_flight,
+            size_bytes: stat.size_bytes,
+        }))
+    }
+
     async fn set_device_policy(
         &self,
         request: Request<proto::SetDevicePolicyRequest>,
@@ -2072,6 +2142,66 @@ mod tests {
             vec![],
             None,
         )
+    }
+
+    /// #990: the read-only stat handler reports absence as a successful
+    /// observation and creates nothing.
+    #[tokio::test]
+    async fn stat_volume_reports_absent_without_creating() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = make_service(dir.path(), vec![dir.path().to_path_buf()]);
+        let resp = proto::storage_service_server::StorageService::stat_volume(
+            &svc,
+            Request::new(proto::StatVolumeRequest {
+                volume_id: "vol-stat-absent".to_string(),
+                locator: "vol-stat-absent.img".to_string(),
+                backend_class: "local".to_string(),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert!(!resp.exists);
+        assert!(!resp.part_in_flight);
+        assert_eq!(resp.size_bytes, 0);
+        assert_eq!(resp.result.unwrap().error_code, ErrorCode::OK.to_string());
+        assert!(
+            std::fs::read_dir(dir.path()).unwrap().next().is_none(),
+            "stat_volume must not create the carrier"
+        );
+    }
+
+    /// #990: a backend that does not implement artifact stat returns a typed
+    /// capability refusal, never `NOT_FOUND`.
+    #[tokio::test]
+    async fn stat_volume_unsupported_class_is_a_typed_refusal_not_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, _backend) = make_witness_service(dir.path());
+        let resp = proto::storage_service_server::StorageService::stat_volume(
+            &svc,
+            Request::new(proto::StatVolumeRequest {
+                volume_id: "vol-stat-unsupported".to_string(),
+                locator: "/definitely/not/local.img".to_string(),
+                backend_class: "local".to_string(),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        let result = resp.result.expect("a refusal carries a typed result");
+        assert_ne!(result.error_code, ErrorCode::OK.to_string());
+        assert_ne!(
+            result.error_code,
+            ErrorCode::NOT_FOUND.to_string(),
+            "an unsupported backend is a capability refusal, not a missing artifact"
+        );
+        assert!(
+            result.human_summary.contains("not supported"),
+            "the refusal must name the unsupported capability: {}",
+            result.human_summary
+        );
+        assert!(!resp.exists);
+        assert!(!resp.part_in_flight);
     }
 
     /// #983: a sessionless `nfs` volume that recently refused a write for

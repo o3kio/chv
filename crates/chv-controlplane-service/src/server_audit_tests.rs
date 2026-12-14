@@ -9,7 +9,7 @@ use crate::enrollment::{
     IssuedNodeIdentities,
 };
 use crate::error::ControlPlaneServiceError;
-use crate::lifecycle::LifecycleService;
+use crate::lifecycle::{LifecycleService, ReclaimCloneTargetReport};
 use crate::peer_identity::{InsecurePeer, PeerCertificateSerial, PeerNodeId};
 use crate::reconcile::{ReconcileService, ReconcileServiceImplementation};
 use crate::revocation::RevocationSnapshot;
@@ -143,6 +143,16 @@ macro_rules! mock_lifecycle_impl {
                 audit.mark_committed();
                 Err(ControlPlaneServiceError::Internal(
                     "post-commit failure".into(),
+                ))
+            }
+
+            async fn reclaim_clone_target(
+                &self,
+                _volume_id: &str,
+                _requested_by: &str,
+            ) -> Result<ReclaimCloneTargetReport, ControlPlaneServiceError> {
+                Err(ControlPlaneServiceError::Unsupported(
+                    "unused in audit tests".into(),
                 ))
             }
         }

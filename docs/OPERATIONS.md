@@ -608,6 +608,56 @@ snapshot bytes) → delete-snapshot (artifact gone, carrier intact).
 
 ---
 
+## Retained Re-dispatched Clone Targets (#990)
+
+A `CloneVolume` that fails after a re-dispatch is deliberately retained. The
+target `volumes` row was materialized before the copy, and an earlier attempt
+may already have published `{target_id}.img`; the control-plane cannot tell
+from the node's filesystem whether it did. The Failed operation row and the
+retained target id are the operator-visible evidence. Do **not** assume the id
+is free, and do not hand-delete the row.
+
+### Inspect and repair
+
+`chvctl volume force-reclaim-clone-target <volume-id> --confirm` is the
+admin-only repair. It first asks the owning node's agent for a read-only
+artifact probe:
+
+- the carrier (`{volume-id}.img` under the local runtime dir) and any
+  in-flight `.{volume-id}.img.{pid}.part` sibling in the same directory;
+- no lease, no session, no cache/generation write.
+
+Only a local-carrier clone target can be probed: its carrier path is recorded
+implicitly by the target id. A non-local class (for example `nfs`) keeps its
+carrier on an export path that the retained row does not record without a
+session, so the command refuses it with `409 Conflict` rather than inspect the
+wrong filesystem. The service also refuses with `409 Conflict` when `exists` or
+`part_in_flight` is true, or when the stored operation is not terminal `Failed`
+with `dispatch_attempts >= 2`. A probe transport failure is a retryable
+`NODE_UNAVAILABLE` (HTTP 503) and removes nothing. Only a clean probe reaches
+the store's `BEGIN IMMEDIATE` transaction, which re-checks the same guards as
+the ordinary refusal discard plus the re-dispatch class: matching clone source
+and the retaining operation's acceptance generation, no observed state, no
+lease, no child clone intent, no live dependent operation, and no other
+non-terminal/Succeeded operation on the target. The delete and the
+`ReclaimCloneTarget` audit operation commit together.
+
+The command prints the node, locator, probe facts, removed row id, and the
+audit operation id. Without `--confirm` it refuses locally and explains the
+probe.
+
+### Residual race (important)
+
+The probe is point-in-time. A clone retry that starts **after** the probe can
+still publish into the freed id, because the store transaction cannot observe
+node artifacts. The guard set requires a terminal operation and no live
+dependency, but it cannot make a future retry impossible, and `--confirm` is
+consent to the repair — not proof of quiescence. If the failed operation could
+still be replayed, stop or remove it first and make the node quiescent, then
+run the reclaim.
+
+---
+
 ## Troubleshooting Quick Reference
 
 ### Agent Fails to Enroll

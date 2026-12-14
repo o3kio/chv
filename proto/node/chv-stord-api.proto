@@ -172,6 +172,25 @@ message SetDevicePolicyRequest {
   DevicePolicy policy = 3;
 }
 
+// #990: read-only artifact probe used by the operator clone-target reclaim.
+// It carries the target carrier's class and locator, opens no session and
+// acquires no lease. `exists` and `part_in_flight` describe the filesystem
+// state at action time: a published artifact is `exists`, and an in-flight
+// `.{dest}.{pid}.part` sibling is `part_in_flight`. Absent is a successful
+// observation (`exists=false`), never an unreachable-backend error.
+message StatVolumeRequest {
+  string volume_id = 1;
+  string locator = 2;
+  string backend_class = 3;
+}
+
+message StatVolumeResponse {
+  Result result = 1;
+  bool exists = 2;
+  bool part_in_flight = 3;
+  uint64 size_bytes = 4;
+}
+
 message VolumeHealthRequest {
   string volume_id = 1;
 }
@@ -280,6 +299,11 @@ service StorageService {
   rpc RestoreSnapshot(RestoreSnapshotRequest) returns (Result);
   rpc DeleteSnapshot(DeleteSnapshotRequest) returns (Result);
   rpc DestroyVolume(DestroyVolumeRequest) returns (Result);
+  // #990: read-only artifact stat for the operator clone-target reclaim.
+  // No lease, no session, no mutation: it never creates, truncates, renames
+  // or deletes the carrier or its `.part` siblings. Absent is a successful
+  // observation, not an unreachable backend.
+  rpc StatVolume(StatVolumeRequest) returns (StatVolumeResponse);
   rpc SetDevicePolicy(SetDevicePolicyRequest) returns (Result);
   rpc GetVolumeHealth(VolumeHealthRequest) returns (VolumeHealthResponse);
   rpc ListVolumeSessions(ListVolumeSessionsRequest) returns (ListVolumeSessionsResponse);

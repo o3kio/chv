@@ -188,7 +188,7 @@ use chv_controlplane_store::{
     NetworkRepository, NodeRepository, NotificationOutboxRepository, ObservedStateRepository,
     OperationRepository, TopologyRepository,
 };
-use chv_webui_bff::mutations::MutationService;
+use chv_webui_bff::mutations::{MutationService, ReclaimCloneTargetResponse};
 use chv_webui_bff::{AppState, BffError};
 use chvctl::client::{BffClient, CliError};
 use chvctl::commands::{auth, health, image, migrate, network, node, task, user, vm, volume};
@@ -431,6 +431,26 @@ impl MutationService for RecordingMutations {
             "clone_volume:{source_volume_id}:{target_volume_id}"
         ));
         Ok(volume_response(&target_volume_id))
+    }
+
+    async fn reclaim_clone_target_with_audit(
+        &self,
+        volume_id: String,
+        _requested_by: String,
+        _audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<ReclaimCloneTargetResponse, BffError> {
+        self.record(format!("reclaim_clone_target:{volume_id}"));
+        Ok(ReclaimCloneTargetResponse {
+            volume_id: volume_id.clone(),
+            node_id: "node-1".to_string(),
+            backend_class: "local".to_string(),
+            locator: format!("{volume_id}.img"),
+            exists: false,
+            part_in_flight: false,
+            size_bytes: 0,
+            reclaim_operation_id: format!("op-reclaim-{volume_id}"),
+            summary: "recorded".to_string(),
+        })
     }
     async fn mutate_network(
         &self,
@@ -2515,6 +2535,50 @@ async fn volume_clone_row() {
     .await
     .expect("chvctl volume clone against POST /v1/volumes/clone");
     h.mutations.assert_recorded("clone_volume:vol-1:vol-2");
+}
+
+/// #990: `chvctl volume force-reclaim-clone-target <id> --confirm` is an
+/// admin-only audited repair. Without `--confirm` the CLI refuses locally
+/// (nothing reaches the BFF); with it the route forwards the volume id to
+/// the mutation service.
+#[tokio::test]
+async fn volume_force_reclaim_clone_target_row() {
+    let h = Harness::start().await;
+    h.seed_node().await;
+    let token = h.seed_jwt_as("admin").await;
+    let client = h.client(Some(token));
+
+    let refused = volume::execute(
+        &client,
+        volume::VolumeCommands::ForceReclaimCloneTarget {
+            volume_id: "vol-2".to_string(),
+            confirm: false,
+        },
+        &OutputFormat::Json,
+    )
+    .await;
+    assert!(
+        matches!(refused, Err(CliError::Usage(_))),
+        "without --confirm the CLI must refuse before any request: {refused:?}"
+    );
+    assert!(
+        h.mutations.calls().is_empty(),
+        "the unconfirmed invocation must not reach the BFF"
+    );
+
+    volume::execute(
+        &client,
+        volume::VolumeCommands::ForceReclaimCloneTarget {
+            volume_id: "vol-2".to_string(),
+            confirm: true,
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect(
+        "chvctl volume force-reclaim-clone-target against POST /v1/volumes/reclaim-clone-target",
+    );
+    h.mutations.assert_recorded("reclaim_clone_target:vol-2");
 }
 
 /// `chvctl volume create <name> --node --size [--storage-class]` —

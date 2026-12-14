@@ -819,6 +819,12 @@ mod tests {
         ) -> Result<Response<stord_proto::Result>, Status> {
             Err(Status::unimplemented(""))
         }
+        async fn stat_volume(
+            &self,
+            _req: Request<stord_proto::StatVolumeRequest>,
+        ) -> Result<Response<stord_proto::StatVolumeResponse>, Status> {
+            Err(Status::unimplemented(""))
+        }
         async fn get_volume_health(
             &self,
             _req: Request<stord_proto::VolumeHealthRequest>,

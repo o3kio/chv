@@ -482,6 +482,10 @@ pub fn bff_router_unaudited(state: AppState) -> Router<AppState> {
             post(crate::handlers::volumes::clone_volume),
         )
         .route(
+            "/v1/volumes/reclaim-clone-target",
+            post(crate::handlers::volumes::reclaim_clone_target),
+        )
+        .route(
             "/v1/vm-templates",
             post(crate::handlers::templates::create_vm_template),
         )

@@ -525,7 +525,76 @@ WHERE volume_id = $1
   )
 "#;
 
-/// #855: a succeeded `DeleteVm` leaves the `vms` row as an internal
+/// #990: operator reclaim of a retained re-dispatched clone target.
+///
+/// This is the explicit repair path for the #979 conservative retention: a
+/// target whose clone was refused after a re-dispatch is kept because an
+/// earlier attempt may have published `{target}.img`. The operator runs the
+/// agent artifact probe first (no `exists`, no in-flight `.part`), then this
+/// guarded delete frees the id. The ONLY relaxation from
+/// [`DISCARD_UNMATERIALIZED_CLONE_TARGET_SQL`] is `dispatch_attempts`: the
+/// reclaim requires `>= 2` (the `CloneRetentionReason::Redispatched` class)
+/// instead of exactly 1, because the operator's probe — not the dispatch
+/// history — is the proof that nothing was published. Every other guard is
+/// the same: no observed state, no lease, no child clone intent, no live
+/// source operation, no other non-terminal/Succeeded operation on the target,
+/// the VDS intent still names this Failed clone and its source at the
+/// operation's own acceptance generation (the #979 incarnation guard, so a row
+/// advanced to a later generation under the same clone identity is not
+/// deleted), and the
+/// operation correlation names that same source. Deleting the parent cascades
+/// the VDS/observed/lease rows; nothing is deleted when any guard fails.
+const RECLAIM_REDISPATCHED_CLONE_TARGET_SQL: &str = r#"
+DELETE FROM volumes
+WHERE volume_id = $1
+  AND EXISTS (
+      SELECT 1 FROM volume_desired_state vds
+      WHERE vds.volume_id = volumes.volume_id
+        AND vds.clone_source_volume_id = $2
+        AND vds.clone_operation_id = $3
+        AND vds.desired_generation = $4
+        AND vds.desired_status IS NULL
+        AND vds.attached_vm_id IS NULL
+  )
+  AND EXISTS (
+      SELECT 1 FROM operations o
+      WHERE o.operation_id = $3
+        AND o.operation_type = 'CloneVolume'
+        AND o.resource_id = volumes.volume_id
+        AND o.status = 'Failed'
+        AND o.dispatch_attempts >= 2
+        AND COALESCE(o.correlation_id, '') = 'source=' || $2
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM volume_desired_state d
+      WHERE d.clone_source_volume_id = volumes.volume_id
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM operations o
+      WHERE o.resource_kind = 'volume'
+        AND COALESCE(o.correlation_id, '') = 'source=' || volumes.volume_id
+        AND o.status IN ('Pending', 'Accepted', 'Running', 'RetryPending')
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM operations o
+      WHERE o.resource_kind = 'volume'
+        AND o.resource_id = volumes.volume_id
+        AND o.operation_id <> $3
+        AND o.status NOT IN ('Failed', 'Rejected', 'Cancelled', 'Stale', 'Conflict')
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM volume_observed_state vos
+      WHERE vos.volume_id = volumes.volume_id
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM volume_lease l
+      WHERE l.volume_id = volumes.volume_id
+  )
+"#;
+
+/// #990: the audit operation type written in the reclaim transaction.
+pub const RECLAIM_CLONE_TARGET_OPERATION_TYPE: &str = "ReclaimCloneTarget";
+
 /// tombstone, so its `vm_observed_state` row must not stay `Running` at the
 /// pre-delete generation. Stamp it `Deleted` and converge the observed
 /// generation to the delete's desired generation in the same transaction
@@ -609,14 +678,133 @@ pub struct CloneRefusalCompletion {
     pub retention: Option<CloneRetentionReason>,
 }
 
+/// #990: inputs for [`OperationRepository::complete_reclaimed_clone_target`].
+///
+/// `clone_operation_id` is the terminal `Failed` `CloneVolume` operation that
+/// retained the target, and `source_volume_id` is the clone source the VDS
+/// intent and operation correlation must still name. `actor` is the
+/// authenticated operator recorded on the audit row.
+#[derive(Debug, Clone, Copy)]
+pub struct ReclaimCloneTarget<'a> {
+    pub volume_id: &'a str,
+    pub source_volume_id: &'a str,
+    pub clone_operation_id: &'a str,
+    /// The retaining clone operation's acceptance-time desired generation
+    /// (#979's fence). Deliberately the operation column, not the mutable VDS
+    /// row: a later failed resize can advance the VDS generation while the
+    /// clone identity remains, and binding the current VDS value would be
+    /// tautological.
+    pub desired_generation: i64,
+    pub actor: &'a str,
+    pub now_unix_ms: i64,
+}
+
+/// Outcome of [`OperationRepository::complete_reclaimed_clone_target`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReclaimCloneTargetOutcome {
+    /// The row was deleted and this audit operation was journaled with it.
+    Reclaimed { audit_operation_id: String },
+    /// A guard refused the reclaim; nothing was deleted or journaled.
+    Retained(CloneRetentionReason),
+}
+
 #[derive(Clone)]
 pub struct OperationRepository {
     pool: StorePool,
 }
 
+/// #990: the materialized clone target plus the terminal operation that
+/// retained it, as read before the artifact probe.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReclaimCloneTargetCandidate {
+    pub volume_id: String,
+    pub source_volume_id: String,
+    pub clone_operation_id: String,
+    /// The retaining clone's acceptance-time generation from the `operations`
+    /// row. The reclaim binds it so the delete cannot act on a VDS row that
+    /// advanced to a later incarnation.
+    pub operation_desired_generation: Option<i64>,
+    pub node_id: Option<String>,
+    pub storage_class: Option<String>,
+    pub dispatch_attempts: i64,
+    pub operation_status: String,
+    pub error_code: Option<String>,
+}
+
 impl OperationRepository {
     pub fn new(pool: StorePool) -> Self {
         Self { pool }
+    }
+
+    /// #990: read the clone target's VDS intent and the operation that
+    /// created it. Used by the operator reclaim to choose the probe's node,
+    /// class and locator; the authoritative eligibility checks still run in
+    /// [`Self::complete_reclaimed_clone_target`]'s transaction.
+    pub async fn get_reclaim_clone_target_candidate(
+        &self,
+        volume_id: &str,
+    ) -> Result<Option<ReclaimCloneTargetCandidate>, StoreError> {
+        type CandidateRow = (
+            String,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+            Option<String>,
+            Option<String>,
+            i64,
+            String,
+            Option<String>,
+        );
+        let row: Option<CandidateRow> = sqlx::query_as(
+            r#"
+            SELECT
+                v.volume_id,
+                vds.clone_source_volume_id,
+                vds.clone_operation_id,
+                o.desired_generation,
+                v.node_id,
+                v.storage_class,
+                o.dispatch_attempts,
+                o.status,
+                o.error_code
+            FROM volumes v
+            JOIN volume_desired_state vds ON vds.volume_id = v.volume_id
+            JOIN operations o ON o.operation_id = vds.clone_operation_id
+            WHERE v.volume_id = $1
+              AND vds.clone_source_volume_id IS NOT NULL
+              AND vds.clone_operation_id IS NOT NULL
+              AND o.operation_type = 'CloneVolume'
+            "#,
+        )
+        .bind(volume_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        Ok(row.and_then(
+            |(
+                volume_id,
+                source_volume_id,
+                clone_operation_id,
+                operation_desired_generation,
+                node_id,
+                storage_class,
+                dispatch_attempts,
+                operation_status,
+                error_code,
+            )| {
+                Some(ReclaimCloneTargetCandidate {
+                    volume_id,
+                    source_volume_id: source_volume_id?,
+                    clone_operation_id: clone_operation_id?,
+                    operation_desired_generation,
+                    node_id,
+                    storage_class,
+                    dispatch_attempts,
+                    operation_status,
+                    error_code,
+                })
+            },
+        ))
     }
 
     pub fn pool(&self) -> &StorePool {
@@ -1295,6 +1483,106 @@ impl OperationRepository {
             target_discarded,
             retention,
         })
+    }
+
+    /// #990: reclaim a retained re-dispatched clone target after the operator
+    /// has proved (via the agent artifact probe) that nothing is published.
+    ///
+    /// The single `BEGIN IMMEDIATE` transaction either deletes the target's
+    /// `volumes` row (cascading its VDS/observed/lease rows) and journals a
+    /// `ReclaimCloneTarget` audit operation, or deletes nothing and reports
+    /// why. The `dispatch_attempts >= 2` relaxation is the only difference
+    /// from [`Self::complete_clone_refusal_and_discard_target`]; every other
+    /// structural guard — source and operation-acceptance-generation match, no observed state, no
+    /// lease, no child clone intent, no live dependent operation, no other
+    /// non-terminal/Succeeded target operation — is unchanged.
+    ///
+    /// The audit row is inserted with the delete so the two facts are atomic:
+    /// a replay that finds the target gone writes no second audit row, and a
+    /// failed insert rolls the delete back. `requested_by`/`updated_by` name
+    /// the authenticated operator; the audit row is terminal `Succeeded` and
+    /// carries `reclaim_of={clone_operation_id}` as its correlation.
+    pub async fn complete_reclaimed_clone_target(
+        &self,
+        reclaim: &ReclaimCloneTarget<'_>,
+    ) -> Result<ReclaimCloneTargetOutcome, StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
+
+        let deleted = sqlx::query(RECLAIM_REDISPATCHED_CLONE_TARGET_SQL)
+            .bind(reclaim.volume_id)
+            .bind(reclaim.source_volume_id)
+            .bind(reclaim.clone_operation_id)
+            .bind(reclaim.desired_generation)
+            .execute(&mut *tx)
+            .await?;
+
+        if deleted.rows_affected() == 0 {
+            let attempts: Option<i64> = sqlx::query_scalar(
+                "SELECT dispatch_attempts FROM operations WHERE operation_id = $1",
+            )
+            .bind(reclaim.clone_operation_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let reason = match attempts {
+                Some(attempts) if attempts >= 2 => {
+                    let dependent: i64 = sqlx::query_scalar(
+                        "SELECT CASE WHEN \
+                             EXISTS (SELECT 1 FROM volume_desired_state d \
+                                     WHERE d.clone_source_volume_id = $1) \
+                          OR EXISTS (SELECT 1 FROM operations o \
+                                     WHERE o.resource_kind = 'volume' \
+                                       AND COALESCE(o.correlation_id, '') = 'source=' || $1 \
+                                       AND o.status IN ('Pending', 'Accepted', 'Running', 'RetryPending')) \
+                          OR EXISTS (SELECT 1 FROM operations o \
+                                     WHERE o.resource_kind = 'volume' \
+                                       AND o.resource_id = $1 \
+                                       AND o.operation_id <> $2 \
+                                       AND o.status NOT IN ('Failed', 'Rejected', 'Cancelled', 'Stale', 'Conflict')) \
+                         THEN 1 ELSE 0 END",
+                    )
+                    .bind(reclaim.volume_id)
+                    .bind(reclaim.clone_operation_id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    if dependent != 0 {
+                        CloneRetentionReason::Dependent
+                    } else {
+                        CloneRetentionReason::Guarded
+                    }
+                }
+                // A target that is not a re-dispatch is not this repair's
+                // concern: the ordinary refusal path owns it.
+                Some(_) => CloneRetentionReason::Guarded,
+                None => CloneRetentionReason::UnknownDispatchHistory,
+            };
+            tx.rollback().await?;
+            return Ok(ReclaimCloneTargetOutcome::Retained(reason));
+        }
+
+        let audit_operation_id = format!("op-reclaim-{}", uuid::Uuid::new_v4());
+        let correlation = format!("reclaim_of={}", reclaim.clone_operation_id);
+        sqlx::query(INSERT_OPERATION_SQL)
+            .bind(&audit_operation_id)
+            .bind(format!(
+                "reclaim-clone-target:{}:{}",
+                reclaim.volume_id, reclaim.clone_operation_id
+            ))
+            .bind("volume")
+            .bind(reclaim.volume_id)
+            .bind(RECLAIM_CLONE_TARGET_OPERATION_TYPE)
+            .bind(OperationStatus::Succeeded.as_str())
+            .bind(reclaim.actor)
+            .bind(reclaim.actor)
+            .bind(None::<i64>)
+            .bind(None::<i64>)
+            .bind(&correlation)
+            .bind(reclaim.now_unix_ms)
+            .bind(None::<&str>)
+            .execute(&mut *tx)
+            .await?;
+
+        tx.commit().await?;
+        Ok(ReclaimCloneTargetOutcome::Reclaimed { audit_operation_id })
     }
 
     /// Terminal-complete a cleanup operation that removal may have failed

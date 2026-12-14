@@ -15161,3 +15161,330 @@ async fn concurrent_null_correlation_replay_race_never_fails_the_shared_operatio
         "the race must not journal a second operation"
     );
 }
+
+// ---------------------------------------------------------------------------
+// #990: audited operator reclaim of a retained re-dispatched clone target.
+// ---------------------------------------------------------------------------
+
+struct FixedArtifactProbe {
+    facts: crate::lifecycle::ArtifactProbeFacts,
+    error: Option<&'static str>,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl FixedArtifactProbe {
+    fn clean() -> Arc<Self> {
+        Arc::new(Self {
+            facts: crate::lifecycle::ArtifactProbeFacts::default(),
+            error: None,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn with_facts(facts: crate::lifecycle::ArtifactProbeFacts) -> Arc<Self> {
+        Arc::new(Self {
+            facts,
+            error: None,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    fn unavailable() -> Arc<Self> {
+        Arc::new(Self {
+            facts: crate::lifecycle::ArtifactProbeFacts::default(),
+            error: Some("simulated agent transport failure"),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::lifecycle::CloneTargetArtifactProbe for FixedArtifactProbe {
+    async fn probe(
+        &self,
+        _node_id: &str,
+        _volume_id: &str,
+        _backend_class: &str,
+        _locator: &str,
+        _operation_id: &str,
+    ) -> Result<crate::lifecycle::ArtifactProbeFacts, ControlPlaneServiceError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        match self.error {
+            Some(message) => Err(ControlPlaneServiceError::NodeUnavailable(message.into())),
+            None => Ok(self.facts),
+        }
+    }
+}
+
+async fn seed_reclaim_service_target(pool: &StorePool, status: &str, attempts: i64) {
+    sqlx::query(
+        "INSERT OR IGNORE INTO nodes (node_id, hostname, display_name) \
+         VALUES ('node-990', 'node-990', 'node-990')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    for (volume_id, display_name) in [("vol-990-svc-src", "source"), ("vol-990-svc-dst", "target")]
+    {
+        sqlx::query(
+            "INSERT INTO volumes \
+             (volume_id, node_id, display_name, capacity_bytes, storage_class) \
+             VALUES (?, 'node-990', ?, 4096, 'local')",
+        )
+        .bind(volume_id)
+        .bind(display_name)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO volume_desired_state \
+         (volume_id, desired_generation, clone_source_volume_id, clone_operation_id) \
+         VALUES ('vol-990-svc-dst', 7, 'vol-990-svc-src', 'op-990-svc')",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+          status, dispatch_attempts, desired_generation, correlation_id) \
+         VALUES ('op-990-svc', 'idem-op-990-svc', 'volume', 'vol-990-svc-dst', \
+                 'CloneVolume', ?, ?, 7, 'source=vol-990-svc-src')",
+    )
+    .bind(status)
+    .bind(attempts)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+fn reclaim_service(
+    pool: &StorePool,
+    probe: Arc<FixedArtifactProbe>,
+) -> LifecycleServiceImplementation {
+    LifecycleServiceImplementation::new(
+        NodeRepository::new(pool.clone()),
+        OperationRepository::new(pool.clone()),
+        EventRepository::new(pool.clone()),
+        DesiredStateRepository::new(pool.clone()),
+    )
+    .with_artifact_probe(probe)
+}
+
+async fn reclaim_audit_rows(pool: &StorePool) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM operations WHERE operation_type = 'ReclaimCloneTarget'",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn reclaim_clone_target_probes_then_deletes_and_audits() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_reclaim_service_target(&pool, "Failed", 2).await;
+    let probe = FixedArtifactProbe::clean();
+    let service = reclaim_service(&pool, probe.clone());
+
+    let report = service
+        .reclaim_clone_target("vol-990-svc-dst", "admin-990")
+        .await
+        .expect("a clean probe must let the guarded reclaim proceed");
+
+    assert_eq!(report.volume_id, "vol-990-svc-dst");
+    assert_eq!(report.node_id, "node-990");
+    assert_eq!(report.backend_class, "local");
+    assert_eq!(report.locator, "vol-990-svc-dst.img");
+    assert!(!report.exists);
+    assert!(!report.part_in_flight);
+    assert_eq!(
+        probe.calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the probe must run exactly once"
+    );
+    let target: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM volumes WHERE volume_id = 'vol-990-svc-dst'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(target, 0, "the target row must be gone");
+    assert_eq!(
+        reclaim_audit_rows(&pool).await,
+        1,
+        "the audit row must exist"
+    );
+    let audit_actor: String =
+        sqlx::query_scalar("SELECT requested_by FROM operations WHERE operation_id = ?")
+            .bind(&report.reclaim_operation_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(audit_actor, "admin-990");
+}
+
+#[tokio::test]
+async fn reclaim_clone_target_refuses_a_published_or_in_flight_artifact() {
+    for (exists, part_in_flight) in [(true, false), (false, true)] {
+        let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+        let pool = test_db.pool.clone();
+        seed_reclaim_service_target(&pool, "Failed", 2).await;
+        let probe = FixedArtifactProbe::with_facts(crate::lifecycle::ArtifactProbeFacts {
+            exists,
+            part_in_flight,
+            size_bytes: if exists { 4096 } else { 0 },
+        });
+        let service = reclaim_service(&pool, probe);
+
+        let err = service
+            .reclaim_clone_target("vol-990-svc-dst", "admin-990")
+            .await
+            .expect_err("an artifact or live .part must refuse the reclaim");
+        assert!(matches!(err, ControlPlaneServiceError::Conflict(_)));
+        let target: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM volumes WHERE volume_id = 'vol-990-svc-dst'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(target, 1, "nothing may be removed on a refusal");
+        assert_eq!(reclaim_audit_rows(&pool).await, 0);
+    }
+}
+
+#[tokio::test]
+async fn reclaim_clone_target_transport_failure_removes_nothing() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_reclaim_service_target(&pool, "Failed", 2).await;
+    let service = reclaim_service(&pool, FixedArtifactProbe::unavailable());
+
+    let err = service
+        .reclaim_clone_target("vol-990-svc-dst", "admin-990")
+        .await
+        .expect_err("an unreachable probe must not be read as absence");
+    assert!(
+        matches!(err, ControlPlaneServiceError::NodeUnavailable(_)),
+        "the probe transport failure must stay retryable, got {err:?}"
+    );
+    let target: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM volumes WHERE volume_id = 'vol-990-svc-dst'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        target, 1,
+        "nothing may be removed when the probe is unknown"
+    );
+    assert_eq!(reclaim_audit_rows(&pool).await, 0);
+}
+
+#[tokio::test]
+async fn reclaim_clone_target_refuses_a_non_local_class_before_probing() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_reclaim_service_target(&pool, "Failed", 2).await;
+    sqlx::query("UPDATE volumes SET storage_class = 'nfs' WHERE volume_id = 'vol-990-svc-dst'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let probe = FixedArtifactProbe::clean();
+    let service = reclaim_service(&pool, probe.clone());
+
+    let err = service
+        .reclaim_clone_target("vol-990-svc-dst", "admin-990")
+        .await
+        .expect_err("a class whose carrier is outside the runtime dir must not be probed");
+    assert!(
+        matches!(err, ControlPlaneServiceError::Conflict(_)),
+        "{err:?}"
+    );
+    assert!(
+        err.to_string().contains("local-carrier"),
+        "the refusal must explain the supported classes: {err}"
+    );
+    assert_eq!(
+        probe.calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the probe must not run for a class it cannot resolve"
+    );
+    let target: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM volumes WHERE volume_id = 'vol-990-svc-dst'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(target, 1, "nothing may be removed on the class refusal");
+    assert_eq!(reclaim_audit_rows(&pool).await, 0);
+}
+
+#[tokio::test]
+async fn reclaim_clone_target_fences_on_the_operation_acceptance_generation() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_reclaim_service_target(&pool, "Failed", 2).await;
+    // Model a later failed resize/re-upsert that advanced the VDS row while
+    // the clone operation still records the generation it was accepted at.
+    sqlx::query(
+        "UPDATE volume_desired_state SET desired_generation = 8 \
+         WHERE volume_id = 'vol-990-svc-dst'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let probe = FixedArtifactProbe::clean();
+    let service = reclaim_service(&pool, probe.clone());
+
+    let err = service
+        .reclaim_clone_target("vol-990-svc-dst", "admin-990")
+        .await
+        .expect_err("the store must fence the row to the operation's acceptance generation");
+    assert!(
+        matches!(err, ControlPlaneServiceError::Conflict(_)),
+        "a clean probe on a later incarnation must still be retained, got {err:?}"
+    );
+    assert_eq!(
+        probe.calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the probe runs; the store, not the probe, must reject the wrong incarnation"
+    );
+    let target: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM volumes WHERE volume_id = 'vol-990-svc-dst'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(target, 1, "the later incarnation must not be deleted");
+    assert_eq!(reclaim_audit_rows(&pool).await, 0);
+}
+
+#[tokio::test]
+async fn reclaim_clone_target_accepts_a_fresh_clone_id_after_reclaim() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_reclaim_service_target(&pool, "Failed", 2).await;
+    let service = reclaim_service(&pool, FixedArtifactProbe::clean());
+    service
+        .reclaim_clone_target("vol-990-svc-dst", "admin-990")
+        .await
+        .expect("the reclaim must succeed");
+
+    let materialized = DesiredStateRepository::new(pool.clone())
+        .materialize_clone_target(
+            &ResourceId::new("vol-990-svc-src").unwrap(),
+            &chv_controlplane_store::CloneTargetSpec {
+                target_volume_id: ResourceId::new("vol-990-svc-dst").unwrap(),
+                operation_id: chv_controlplane_types::domain::OperationId::new("op-990-svc-fresh")
+                    .unwrap(),
+                placement_node_id: Some(NodeId::new("node-990").unwrap()),
+                display_name: "fresh target".into(),
+                desired_generation: chv_controlplane_types::domain::Generation::new(9),
+                requested_by: Some("admin-990".into()),
+                requested_unix_ms: 4000,
+            },
+            false,
+            None,
+        )
+        .await
+        .expect("the reclaimed id must be reusable by a fresh clone operation");
+    assert!(materialized.created);
+}

@@ -1,6 +1,7 @@
 use crate::r#trait::{
-    validate_write_bounds, BackendHealth, StorageBackend, VolumeExport, WriteCanaryCapability,
-    WriteCanaryFingerprint, DIRTY_TRACKING_BLOCK_SIZE, MAX_DIRTY_TRACKING_VOLUME_SIZE_BYTES,
+    validate_write_bounds, ArtifactStat, BackendHealth, StorageBackend, VolumeExport,
+    WriteCanaryCapability, WriteCanaryFingerprint, DIRTY_TRACKING_BLOCK_SIZE,
+    MAX_DIRTY_TRACKING_VOLUME_SIZE_BYTES,
 };
 use async_trait::async_trait;
 use chv_common::types::{BackendLocator, DevicePolicy};
@@ -1915,6 +1916,108 @@ impl StorageBackend for LocalFileBackend {
         // under `runtime_dir`, so a detached standalone volume is resolvable
         // without a session.
         true
+    }
+
+    /// #990: stat the carrier and any in-flight `.{dest}.{pid}.part` sibling.
+    ///
+    /// Resolution is the open path's rule exactly (absolute locators verbatim,
+    /// relative ones under `runtime_dir`). The probe is read-only by
+    /// construction: it only calls `metadata` and `read_dir`; it never opens a
+    /// write handle, creates, truncates, renames or unlinks. An absent carrier
+    /// is a successful `exists=false`, while any other stat/scan failure is a
+    /// typed backend error so the caller cannot mistake an unreachable
+    /// filesystem for an absent artifact.
+    async fn stat_artifact(
+        &self,
+        _volume_id: &str,
+        locator: &BackendLocator,
+    ) -> Result<ArtifactStat, ChvError> {
+        let path = self.resolve_path(locator);
+        let dest_file = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if dest_file.is_empty() {
+            return Err(ChvError::InvalidArgument {
+                field: "locator".to_string(),
+                reason: "artifact stat locator has no file name".to_string(),
+            });
+        }
+        let dir = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.runtime_dir.clone());
+
+        tokio::task::spawn_blocking(move || {
+            let (exists, size_bytes) = match std::fs::metadata(&path) {
+                Ok(meta) if meta.file_type().is_file() => (true, meta.len()),
+                Ok(_) => (false, 0),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (false, 0),
+                Err(error) => {
+                    return Err(ChvError::BackendUnavailable {
+                        backend: "local".to_string(),
+                        reason: format!("failed to stat artifact {}: {}", path.display(), error),
+                    });
+                }
+            };
+
+            // The publisher's temp name is `.{dest_file}.{pid}.part`. Match
+            // the dest prefix and the `.part` suffix on a regular file in the
+            // same directory; no other entry can be that in-flight publish.
+            let prefix = format!(".{dest_file}.");
+            let mut part_in_flight = false;
+            match std::fs::read_dir(&dir) {
+                Ok(entries) => {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name();
+                        let name = name.to_string_lossy();
+                        if !name.starts_with(&prefix) || !name.ends_with(".part") {
+                            continue;
+                        }
+                        if entry
+                            .file_type()
+                            .map(|kind| kind.is_file())
+                            .unwrap_or(false)
+                        {
+                            part_in_flight = true;
+                            break;
+                        }
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Err(ChvError::BackendUnavailable {
+                        backend: "local".to_string(),
+                        reason: format!(
+                            "failed to scan artifact directory {}: {}",
+                            dir.display(),
+                            error
+                        ),
+                    });
+                }
+            }
+
+            Ok(ArtifactStat {
+                exists,
+                part_in_flight,
+                size_bytes,
+            })
+        })
+        .await
+        .map_err(|error| ChvError::BackendUnavailable {
+            backend: "local".to_string(),
+            reason: format!("spawn_blocking join error: {error}"),
+        })?
+    }
+
+    fn supports_artifact_stat(&self, backend_class: &str) -> bool {
+        // The local file backend serves the canonical local class and its
+        // legacy aliases, whose carriers are runtime-dir-relative. `nfs` is
+        // deliberately excluded: its carrier is an export path the control
+        // plane does not record on the retained target row, so resolving
+        // `{id}.img` under runtime_dir could report a false absence.
+        matches!(backend_class, "" | "local" | "local-file" | "localdisk")
     }
 
     fn backend_id(&self) -> &'static str {
@@ -5584,6 +5687,90 @@ mod tests {
             reason.starts_with("NFS_EXPORT_IDENTITY_MISMATCH:"),
             "unexpected reason: {reason}"
         );
+    }
+
+    fn artifact_locator(locator: &str) -> BackendLocator {
+        BackendLocator {
+            backend_class: "local".to_string(),
+            locator: locator.to_string(),
+            options: HashMap::new(),
+        }
+    }
+
+    /// #990: an absent carrier is a successful observation, and the probe
+    /// must not create anything on disk.
+    #[tokio::test]
+    async fn stat_artifact_reports_absent_without_creating() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        let stat = backend
+            .stat_artifact("vol-stat-absent", &artifact_locator("vol-stat-absent.img"))
+            .await
+            .unwrap();
+        assert!(!stat.exists);
+        assert!(!stat.part_in_flight);
+        assert_eq!(stat.size_bytes, 0);
+        assert!(
+            dir_entries(dir.path()).is_empty(),
+            "the read-only probe must not create the carrier"
+        );
+    }
+
+    /// #990: a published carrier is reported with its size and is left
+    /// byte-identical.
+    #[tokio::test]
+    async fn stat_artifact_reports_a_published_carrier() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vol-stat-present.img");
+        std::fs::write(&path, vec![7u8; 4096]).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        let stat = backend
+            .stat_artifact(
+                "vol-stat-present",
+                &artifact_locator("vol-stat-present.img"),
+            )
+            .await
+            .unwrap();
+        assert!(stat.exists);
+        assert!(!stat.part_in_flight);
+        assert_eq!(stat.size_bytes, 4096);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    /// #990: a `.{dest}.{pid}.part` sibling is an in-flight publish. The probe
+    /// reports it and never renames or deletes it.
+    #[tokio::test]
+    async fn stat_artifact_reports_an_in_flight_part_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join(".vol-stat-part.img.4321.part");
+        std::fs::write(&part, vec![1u8; 16]).unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        let stat = backend
+            .stat_artifact("vol-stat-part", &artifact_locator("vol-stat-part.img"))
+            .await
+            .unwrap();
+        assert!(!stat.exists);
+        assert!(stat.part_in_flight);
+        assert_eq!(stat.size_bytes, 0);
+        assert!(part.exists(), "the probe must not delete a .part sibling");
+    }
+
+    /// #990: a non-local class is never interpreted as a local path by the
+    /// local backend. `nfs` is included: its carrier lives on an export path
+    /// that the control plane does not record on the target row, so a
+    /// relative `{id}.img` probe would inspect the wrong filesystem and could
+    /// report a false absence. The service refuses that class before probing.
+    #[tokio::test]
+    async fn stat_artifact_refuses_a_foreign_backend_class() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        assert!(backend.supports_artifact_stat("local"));
+        assert!(backend.supports_artifact_stat("local-file"));
+        assert!(backend.supports_artifact_stat("localdisk"));
+        assert!(!backend.supports_artifact_stat("nfs"));
+        assert!(!backend.supports_artifact_stat("lvm"));
+        assert!(!backend.supports_artifact_stat("ceph"));
     }
 
     #[test]

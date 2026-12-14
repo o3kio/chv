@@ -47,6 +47,17 @@ pub enum VolumeCommands {
         #[arg(long)]
         name: String,
     },
+    /// Reclaim a retained re-dispatched clone target after an operator
+    /// artifact probe (admin-only). Refuses without --confirm.
+    ForceReclaimCloneTarget {
+        /// Retained clone target volume identifier
+        volume_id: String,
+        /// Required explicit confirmation; the server also probes the
+        /// target artifact and refuses if it exists or a publish is in
+        /// flight.
+        #[arg(long)]
+        confirm: bool,
+    },
     /// Delete a standalone data volume
     Delete {
         /// Volume identifier
@@ -178,6 +189,69 @@ pub async fn execute(
             let body = json!({ "source_volume_id": volume_id, "target_volume_id": name });
             let resp = client.post("/v1/volumes/clone", &body).await?;
             println!("Volume cloned.");
+            output::print_value(&resp, format);
+        }
+        VolumeCommands::ForceReclaimCloneTarget { volume_id, confirm } => {
+            // #990: an audited operator repair, not a routine lifecycle
+            // verb. Fail closed client-side before any probe: without the
+            // explicit flag nothing is sent.
+            if !confirm {
+                return Err(CliError::Usage(
+                    "refusing to reclaim a retained clone target without --confirm; \
+                     the server first runs a read-only artifact probe on the target's \
+                     node and refuses when the carrier exists or a .part publish is \
+                     in flight"
+                        .to_string(),
+                ));
+            }
+            let resp = client
+                .post(
+                    "/v1/volumes/reclaim-clone-target",
+                    &json!({ "volume_id": volume_id, "confirm": true }),
+                )
+                .await?;
+            let node_id = resp
+                .get("node_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let locator = resp
+                .get("locator")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let exists = resp
+                .pointer("/probe/exists")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let part_in_flight = resp
+                .pointer("/probe/part_in_flight")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let size_bytes = resp
+                .pointer("/probe/size_bytes")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let reclaim_operation_id = resp
+                .get("reclaim_operation_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let removed = resp
+                .get("removed_rows")
+                .and_then(serde_json::Value::as_array)
+                .map(|rows| {
+                    rows.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .unwrap_or_default();
+            println!("Reclaimed clone target {volume_id}.");
+            println!("  node: {node_id}");
+            println!("  locator: {locator}");
+            println!(
+                "  probe: exists={exists} part_in_flight={part_in_flight} size_bytes={size_bytes}"
+            );
+            println!("  removed rows: {removed}");
+            println!("  audit operation: {reclaim_operation_id}");
             output::print_value(&resp, format);
         }
         VolumeCommands::Delete { volume_id } => {

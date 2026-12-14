@@ -1570,6 +1570,17 @@ impl proto::lifecycle_service_server::LifecycleService for LifecycleServer {
         )
     }
 
+    /// #990: the read-only artifact probe is an agent-side relay. The
+    /// control plane does not serve it to nodes.
+    async fn probe_volume_artifact(
+        &self,
+        _request: Request<proto::ProbeVolumeArtifactRequest>,
+    ) -> Result<Response<proto::ProbeVolumeArtifactResponse>, Status> {
+        Err(Status::unimplemented(
+            "probe_volume_artifact is served by the node agent",
+        ))
+    }
+
     async fn pause_node_scheduling(
         &self,
         request: Request<proto::PauseNodeSchedulingRequest>,

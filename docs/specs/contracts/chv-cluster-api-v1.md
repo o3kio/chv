@@ -158,6 +158,48 @@ delta are derived from the resolved pair — an omitted dimension contributes a
 zero delta, never a fabricated `0` — and the response `summary` names only
 the dimensions the resize actually changes.
 
+### 3.5.2 Clone-target reclaim (`POST /v1/volumes/reclaim-clone-target`)
+
+Admin-only audited repair for a retained clone target whose `CloneVolume`
+operation terminally failed after a re-dispatch (#990):
+
+```json
+{"volume_id":"vol-target","confirm":true}
+```
+
+`volume_id` is required and `confirm` MUST be `true`; a missing/false
+`confirm` is `BAD_REQUEST` and reaches no store mutation. The handler loads the
+target's node, backend class, and carrier locator, then asks that node's agent
+for a read-only artifact probe (see the volume-backend contract, §4.7.1). The
+probe performs no lease/session acquisition and writes no cache or generation
+observation.
+
+- `exists = true` or `part_in_flight = true` → `409 Conflict` (`CONFLICT`);
+  nothing is removed.
+- a non-local `backend_class` (for example `nfs`) → `409 Conflict`
+  (`CONFLICT`): its carrier path is not recorded on the retained row without a
+  session, so this repair cannot prove absence and refuses.
+- probe transport failure → `503 NODE_UNAVAILABLE` (`NODE_UNAVAILABLE`); the
+  request is retryable and nothing is removed.
+- a clean probe → one `BEGIN IMMEDIATE` store transaction re-checks the
+  #979/#990 guard set (terminal `Failed` operation with `dispatch_attempts >=
+  2`, matching clone source and the retaining operation's acceptance
+  generation, no observed state, no live dependent, no other non-terminal
+  operation on the target), deletes the target `volumes` +
+  `volume_desired_state` rows, and inserts a `ReclaimCloneTarget` audit
+  operation (`Succeeded`, `correlation_id = "reclaim_of=<clone_operation_id>"`)
+  atomically.
+
+The response reports `node_id`, `backend_class`, `locator`, the probe facts
+(`exists`, `part_in_flight`, `size_bytes`), `removed_rows`, and
+`reclaim_operation_id`. A replay after the target is gone is an idempotent
+refusal, not a second audit row.
+
+The probe is point-in-time: a retry that starts **after** it can still publish
+into the freed id. `confirm` records the operator's consent; it is not proof
+that no copy is in flight. The operator must stop or remove any replayable
+operation and make the node quiescent before reclaiming.
+
 ### 3.6 Placement
 
 `POST /v1/vms` and template instantiation accept a placement block:
