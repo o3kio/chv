@@ -11,6 +11,12 @@
 use chv_errors::ChvError;
 use std::path::Path;
 
+/// The four-byte qcow2 container magic (`QFI\xfb`).
+///
+/// Shared by every image inspection path so a qcow2 container is recognised
+/// (and therefore not mistaken for a raw partition table) from one constant.
+pub const QCOW2_MAGIC: &[u8; 4] = b"QFI\xfb";
+
 /// Detect a seed image's container kind from its four-byte magic.
 ///
 /// Only the qcow2 magic (`QFI\xfb`) is recognised; everything else
@@ -19,11 +25,8 @@ use std::path::Path;
 pub fn detect_kind(path: &Path) -> String {
     if let Ok(mut f) = std::fs::File::open(path) {
         let mut buf = [0u8; 4];
-        if std::io::Read::read_exact(&mut f, &mut buf).is_ok() {
-            // QCOW magic: 'Q', 'F', 'I', 0xfb
-            if &buf == b"QFI\xfb" {
-                return "qcow2".to_string();
-            }
+        if std::io::Read::read_exact(&mut f, &mut buf).is_ok() && &buf == QCOW2_MAGIC {
+            return "qcow2".to_string();
         }
     }
     "raw".to_string()

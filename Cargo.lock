@@ -1411,6 +1411,7 @@ dependencies = [
  "async-trait",
  "chv-common",
  "chv-errors",
+ "crc32fast",
  "nix",
  "serde",
  "serde_json",

@@ -14,6 +14,7 @@ use tokio::process::Child;
 use tracing::{debug, error, info, warn};
 
 use crate::core_runtime::is_safe_resource_id;
+use chv_hypervisor_api::boot_image::validate_firmware_boot_target;
 use chv_hypervisor_api::resources::{
     rotate_console_log, vm_config_file, vm_console_log, vm_pid_file,
 };
@@ -5288,12 +5289,19 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         // create runs must not interleave process spawns and socket
         // cleanups for the same runtime dir.
         let _lifecycle = self.vm_op_lock(&config.vm_id).lock_owned().await;
+        self.validate_vm_config(config)?;
+        // #1032: firmware boot needs an EFI system partition on the guest
+        // image. Inspect the declared artifacts before the VMM process or its
+        // API socket is created. The Core runtime may already have prepared
+        // the transient runtime dir and volume/NIC sessions; a refusal unwinds
+        // them, so no VMM or attachment is left behind. This is an
+        // artifact-shape preflight, not a boot guarantee.
+        validate_firmware_boot_target(config)?;
         if !std::path::Path::new("/dev/kvm").exists() {
             return Err(ChvError::Internal {
                 reason: "Host does not have KVM capability (/dev/kvm missing). VMs require hardware virtualization.".into(),
             });
         }
-        self.validate_vm_config(config)?;
         self.ensure_no_live_vmm(config).await?;
         if config.api_socket_path.exists() {
             tokio::fs::remove_file(&config.api_socket_path)
@@ -15047,6 +15055,64 @@ mod tests {
             vsock: None,
         };
         adapter.validate_vm_config(&cfg).unwrap();
+    }
+
+    /// #1032: the firmware-boot image-shape preflight runs before any VM
+    /// directory/socket/VMM side effect. A raw MBR image with only a Linux
+    /// data partition (no ESP) is a typed refusal, and the VM runtime dir is
+    /// never created. This holds with or without `/dev/kvm` because the
+    /// preflight precedes the host-capability check.
+    #[tokio::test]
+    async fn firmware_create_preflight_rejects_raw_ext4_disk_before_creating_vm_dir() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let chv_bin = dir.path().join("cloud-hypervisor");
+        let firmware = dir.path().join("CLOUDHV.fd");
+        let disk = dir.path().join("root.img");
+        std::fs::write(&chv_bin, b"#!/bin/true").unwrap();
+        std::fs::write(&firmware, b"firmware").unwrap();
+
+        // Raw MBR fixture: one 0x83 (Linux data) partition, no 0xEF.
+        let mut image = vec![0u8; 512];
+        image[446 + 4] = 0x83;
+        image[510] = 0x55;
+        image[511] = 0xAA;
+        std::fs::write(&disk, &image).unwrap();
+
+        let vm_dir = dir.path().join("vms").join("vm-no-esp");
+        let cfg = VmConfig {
+            vm_id: "vm-no-esp".to_string(),
+            cpus: 1,
+            memory_bytes: 512 * 1024 * 1024,
+            kernel_path: dir.path().join("kernel-unused-by-firmware-boot"),
+            firmware_path: Some(firmware),
+            disks: vec![VmDiskConfig {
+                path: disk,
+                read_only: false,
+                id: None,
+                image_type: None,
+                direct: false,
+            }],
+            nics: vec![],
+            api_socket_path: vm_dir.join("vm.sock"),
+            cloud_init_userdata: None,
+            hypervisor_overrides: None,
+            vsock: None,
+        };
+
+        let adapter = ProcessCloudHypervisorAdapter::new(chv_bin);
+        let err = adapter.create_vm(&cfg, None).await.unwrap_err();
+        assert_eq!(
+            err.error_code(),
+            chv_errors::ErrorCode::BOOT_ARTIFACT_MISSING_ESP
+        );
+        assert!(
+            !vm_dir.exists(),
+            "the preflight must reject before creating the VM runtime directory"
+        );
+        assert!(
+            !cfg.api_socket_path.exists(),
+            "the preflight must reject before any API socket side effect"
+        );
     }
 
     #[test]

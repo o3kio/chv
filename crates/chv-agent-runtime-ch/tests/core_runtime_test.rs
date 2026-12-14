@@ -1161,6 +1161,54 @@ async fn create_vm_failure_midway_unwinds() {
     );
 }
 
+/// #1032 review: a typed adapter refusal (the firmware-boot ESP preflight)
+/// happens after the Core runtime has prepared the runtime dir and volume
+/// session. The refusal must keep its stable code and unwind that prepared
+/// state, leaving no VMM, no open session and no VM dir behind.
+#[tokio::test]
+async fn create_vm_esp_preflight_refusal_unwinds_prepared_resources() {
+    let h = harness(None);
+    let vm_id = "vm-no-esp";
+    h.adapter
+        .fail_next_create_with(ChvError::BootArtifactMissingEsp {
+            detail: "fixture: raw image proves no ESP".to_string(),
+        });
+    let command = MutationCommand::CreateVm {
+        definition: definition(vm_id, 1, 0),
+    };
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::CreateVm,
+            vm_id,
+            "op-no-esp",
+            envelope(command),
+        ))
+        .await;
+    assert_eq!(
+        result.expect_err("the ESP refusal must fail the create"),
+        RuntimeFailure::BootArtifactMissingEsp,
+        "the adapter's typed refusal must survive the runtime error mapping"
+    );
+
+    assert!(
+        !h.adapter.vms.lock().expect("vms lock").contains_key(vm_id),
+        "no VMM may exist after an ESP refusal"
+    );
+    let log = calls(&h.controller);
+    assert!(
+        is_subsequence(
+            &log,
+            &["open:vol-0", "attach:vol-0", "detach:vol-0", "close:vol-0",]
+        ),
+        "the prepared volume session must be unwound: {log:?}"
+    );
+    assert!(
+        !vm_dir_path(&h, vm_id).exists(),
+        "the transient VM runtime dir must be removed"
+    );
+}
+
 /// Finding E: a vsock-device preparation failure happens after every volume
 /// and NIC is already attached. It must run the same partial-create teardown
 /// as a failed adapter create — not leave the sessions/NICs behind.

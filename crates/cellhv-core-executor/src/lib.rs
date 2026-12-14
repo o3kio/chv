@@ -48,6 +48,16 @@ pub enum RuntimeFailure {
     /// volume as never-materialised and detach it, because the agent retains
     /// the VMM and open volume session for an explicit delete/retry.
     BootDidNotExecute,
+    /// #1032: the firmware-boot image-shape preflight proved the raw boot
+    /// image has no EFI system partition. A deterministic refusal that occurs
+    /// before the VMM process or its API socket is created; any prepared
+    /// runtime dir and volume/NIC sessions are unwound.
+    BootArtifactMissingEsp,
+    /// #1032: the firmware-boot image-shape preflight could not inspect the
+    /// image (unreadable or malformed partition table) and no other disk
+    /// exposed an ESP. Fail closed; the image shape is unknown, so no VMM is
+    /// created.
+    BootArtifactProbeFailed,
     RuntimeUnavailable,
     Internal,
 }
@@ -71,6 +81,8 @@ impl RuntimeFailure {
             Self::AttachDiskLiveStateUnknown => "ATTACH_DISK_LIVE_STATE_UNKNOWN",
             Self::AttachDiskNotApplied => "ATTACH_DISK_NOT_APPLIED",
             Self::BootDidNotExecute => "BOOT_DID_NOT_EXECUTE",
+            Self::BootArtifactMissingEsp => "BOOT_ARTIFACT_MISSING_ESP",
+            Self::BootArtifactProbeFailed => "BOOT_ARTIFACT_PROBE_FAILED",
             Self::RuntimeUnavailable => "RUNTIME_UNAVAILABLE",
             Self::Internal => "INTERNAL",
         }

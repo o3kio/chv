@@ -390,6 +390,11 @@ pub struct MockCloudHypervisorAdapter {
     /// path unwinds the volumes it already opened+attached when the runtime
     /// never takes ownership. Per-instance state; never a shared static.
     pub fail_create: Arc<Mutex<bool>>,
+    /// A typed one-shot `create_vm` failure. Used to pin that a deterministic
+    /// adapter refusal (for example the firmware-boot ESP preflight) keeps its
+    /// stable code through the runtime and unwinds already-prepared
+    /// resources. Consumed on use.
+    pub next_create_error: Arc<Mutex<Option<ChvError>>>,
     /// Injected `vm_counters` return value (PR-2 sample-path tests):
     /// `None` ⇒ the all-default counters (nothing measured, no epoch —
     /// the honest "VM just started / identity unknown" shape).
@@ -470,6 +475,13 @@ impl MockCloudHypervisorAdapter {
         *self.next_add_disk_error.lock().unwrap() = Some(error);
     }
 
+    /// Arm a one-shot typed `create_vm` failure, so a deterministic adapter
+    /// refusal (for example the ESP preflight) keeps its code and unwinds the
+    /// already-prepared resources.
+    pub fn fail_next_create_with(&self, error: ChvError) {
+        *self.next_create_error.lock().unwrap() = Some(error);
+    }
+
     /// Arm a one-shot typed `remove_device` failure, so the detach path can
     /// prove that a failed removal still fails closed without a live VMM.
     pub fn fail_next_remove_device_with(&self, error: ChvError) {
@@ -520,6 +532,9 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
         if std::mem::take(&mut *self.park_create.lock().unwrap()) {
             self.create_parked.notify_one();
             std::future::pending::<()>().await;
+        }
+        if let Some(error) = self.next_create_error.lock().unwrap().take() {
+            return Err(error);
         }
         if *self.fail_create.lock().unwrap() {
             return Err(ChvError::Internal {

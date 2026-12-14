@@ -2348,6 +2348,22 @@ struct ReconcileResult {
     remove_state: bool,
 }
 
+/// The legacy `last_error` value for a create failure.
+///
+/// Telemetry persists this verbatim, and `redrive_failed_creates` treats the
+/// whole string as the stable code and copies it into
+/// `operations.error_code`. The boot-artifact refusals therefore record the
+/// exact code (matching the #1042 convention); every other `ChvError` keeps
+/// its historical Display text. The full detail stays in the `warn!` log.
+fn create_failure_last_error(error: &ChvError) -> String {
+    match error {
+        ChvError::BootArtifactMissingEsp { .. } | ChvError::BootArtifactProbeFailed { .. } => {
+            error.error_code().to_string()
+        }
+        _ => error.to_string(),
+    }
+}
+
 /// Per-VM CREATE worker. Runs in parallel with up to
 /// `VM_RECONCILE_CONCURRENCY-1` peers. Opens its own short-lived stord/nwd
 /// clients so it does not contend with sibling slots on a shared connection.
@@ -2478,7 +2494,11 @@ async fn create_one_vm(
             .await;
         warn!(vm_id = %vm_id, error = %e, "failed to create vm");
         vm_runtime
-            .record_failure(vm_id.clone(), generation.clone(), e.to_string())
+            .record_failure(
+                vm_id.clone(),
+                generation.clone(),
+                create_failure_last_error(&e),
+            )
             .await;
         return;
     }
@@ -2736,7 +2756,11 @@ async fn reconcile_one_vm(
                 .await;
             warn!(vm_id = %vm_id, error = %e, "failed to re-create vm during recovery");
             vm_runtime
-                .record_failure(vm_id.clone(), generation.clone(), e.to_string())
+                .record_failure(
+                    vm_id.clone(),
+                    generation.clone(),
+                    create_failure_last_error(&e),
+                )
                 .await;
             return result;
         }
@@ -2880,7 +2904,11 @@ async fn reconcile_one_vm(
                         .await;
                     warn!(vm_id = %vm_id, error = %e, "failed to re-create vm");
                     vm_runtime
-                        .record_failure(vm_id.clone(), generation.clone(), e.to_string())
+                        .record_failure(
+                            vm_id.clone(),
+                            generation.clone(),
+                            create_failure_last_error(&e),
+                        )
                         .await;
                     return result;
                 }
@@ -5196,6 +5224,95 @@ mod tests {
             "the retry must not freeze the power-op generation for pre-existing disks"
         );
         assert_pre_existing_disks_report_empty(&cache);
+    }
+
+    /// #1032 review: the legacy authority must surface the adapter's stable
+    /// ESP refusal code, not only the display text. The exact code is stored
+    /// in the runtime `last_error`, which the control plane's
+    /// `redrive_failed_creates()` copies verbatim into
+    /// `operations.error_code`; a prefixed string would corrupt that field.
+    #[tokio::test]
+    async fn failed_create_records_the_typed_boot_artifact_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let stord_socket = dir.path().join("stord.sock");
+        let nwd_socket = dir.path().join("nwd.sock");
+        start_mock_stord(&stord_socket).await;
+        start_mock_nwd(&nwd_socket).await;
+
+        let cache = Arc::new(tokio::sync::Mutex::new(test_cache()));
+        let spec_raw = {
+            let cache = cache.lock().await;
+            cache
+                .vm_fragments
+                .get("vm-1")
+                .expect("fragment")
+                .spec_json
+                .clone()
+        };
+        let mock =
+            std::sync::Arc::new(chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default());
+        mock.fail_next_create_with(ChvError::BootArtifactMissingEsp {
+            detail: "fixture: raw image proves no ESP".to_string(),
+        });
+        let vm_runtime = VmRuntime::new(mock.clone());
+        // record_failure updates an existing record rather than creating a
+        // phantom, so model the VM/record an adopted VMM would have.
+        vm_runtime
+            .record_adopted("vm-1", "1".to_string(), 1, 1024, "Created")
+            .await;
+
+        create_one_vm(
+            CreateInput {
+                vm_id: "vm-1".to_string(),
+                generation: "1".to_string(),
+                spec_raw,
+            },
+            cache,
+            vm_runtime.clone(),
+            Arc::new(stord_socket),
+            Arc::new(nwd_socket),
+            Arc::new(dir.path().to_path_buf()),
+            1,
+            Arc::new(crate::stord_backend::StordBackendInfo::default()),
+            None,
+        )
+        .await;
+
+        assert!(
+            !mock.vms.lock().unwrap().contains_key("vm-1"),
+            "the ESP refusal must not materialise a VMM"
+        );
+        let record = vm_runtime.get("vm-1").await.expect("runtime record");
+        assert_eq!(record.runtime_status, "Failed");
+        let last_error = record.last_error.expect("recorded failure");
+        assert_eq!(
+            last_error, "BOOT_ARTIFACT_MISSING_ESP",
+            "redrive_failed_creates treats last_error as the exact operation error_code"
+        );
+    }
+
+    #[test]
+    fn create_failure_last_error_keeps_the_exact_boot_artifact_codes() {
+        assert_eq!(
+            create_failure_last_error(&ChvError::BootArtifactMissingEsp {
+                detail: "no ESP".to_string(),
+            }),
+            "BOOT_ARTIFACT_MISSING_ESP"
+        );
+        assert_eq!(
+            create_failure_last_error(&ChvError::BootArtifactProbeFailed {
+                reason: "unreadable".to_string(),
+            }),
+            "BOOT_ARTIFACT_PROBE_FAILED"
+        );
+        let other = ChvError::Internal {
+            reason: "generic failure".to_string(),
+        };
+        assert_eq!(
+            create_failure_last_error(&other),
+            other.to_string(),
+            "non-boot errors keep their historical Display text"
+        );
     }
 
     /// #876 review: a failed create must not downgrade a known per-disk
