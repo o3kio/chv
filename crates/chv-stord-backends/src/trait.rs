@@ -605,6 +605,25 @@ impl StorageBackend for Box<dyn StorageBackend> {
         (**self).write_canary_probe(volume_id, handle).await
     }
 
+    async fn stat_artifact(
+        &self,
+        volume_id: &str,
+        locator: &BackendLocator,
+    ) -> Result<ArtifactStat, ChvError> {
+        // #1014: same forwarding rule as below. `chv-stord` erases the
+        // selected backend to `Box<dyn StorageBackend>`; without this the
+        // boxed impl falls back to the trait default and every local-class
+        // artifact probe is refused as unsupported.
+        (**self).stat_artifact(volume_id, locator).await
+    }
+
+    fn supports_artifact_stat(&self, backend_class: &str) -> bool {
+        // #1014: `stat_artifact` alone is not enough — the handler asks this
+        // before dispatching, so a missing forward turns a clean absence into
+        // a typed capability refusal in the production shape.
+        (**self).supports_artifact_stat(backend_class)
+    }
+
     fn serves_detached_local_carrier(&self) -> bool {
         // #967: must be forwarded. Production erases the selected backend to
         // `Box<dyn StorageBackend>` in `chv-stord`, so a default `false` here
