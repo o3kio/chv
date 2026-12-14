@@ -1041,10 +1041,30 @@ grep -q 'firmware size mismatch' "$preflight" \
     && grep -q 'firmware digest mismatch' "$preflight" \
     && pass "env-preflight fails closed on firmware size/digest mismatch" \
     || fail "env-preflight can accept an unverified firmware download"
-grep -qF 'install -m 0644 "$FW_PATH" /var/lib/chv/hypervisor-fw' "$preflight" \
-    && grep -qF 'INSTALLED_FW_SHA' "$preflight" \
-    && pass "env-preflight installs and re-verifies /var/lib/chv/hypervisor-fw" \
+grep -q '^qual_atomic_install()' "$preflight" \
+    && pass "env-preflight defines an exclusive-descriptor firmware writer" \
+    || fail "env-preflight lacks the safe exclusive firmware writer"
+grep -qF 'qual_atomic_install "$FW_TMP" "$FW_PATH" 1' "$preflight" \
+    && grep -qF 'qual_atomic_install "$FW_PATH" /var/lib/chv/hypervisor-fw' "$preflight" \
+    && pass "env-preflight installs both the cache and /var/lib/chv/hypervisor-fw through the safe writer" \
+    || fail "env-preflight can write the qualification firmware through a swappable path"
+grep -qF 'INSTALLED_FW_SHA' "$preflight" \
+    && pass "env-preflight re-verifies the installed /var/lib/chv/hypervisor-fw" \
     || fail "env-preflight no longer verifies the installed /var/lib/chv/hypervisor-fw"
+if grep -qF 'FW_PATH}.part' "$preflight"; then
+    fail "env-preflight still uses the predictable chv-writable .part temp"
+else
+    pass "env-preflight does not use a predictable .part temp in the chv-writable tree"
+fi
+if grep -qE 'install -m 0[0-9]+ "?\$FW_PATH"?' "$preflight"; then
+    fail "env-preflight still copies firmware with install instead of the exclusive writer"
+else
+    pass "env-preflight does not copy firmware with a path-based install"
+fi
+grep -qF 'exec {fd}>"$dest"' "$preflight" \
+    && grep -qF '/proc/self/fd/$fd' "$preflight" \
+    && pass "env-preflight writes/chmods the open inode, not a swappable path" \
+    || fail "env-preflight firmware write is path-based"
 
 # The fresh-host lane must exercise the installer's pinned download, not the
 # unchecked /root/CLOUDHV.fd override. A staged override silently bypasses the

@@ -147,7 +147,7 @@ run_download() {
         # shellcheck disable=SC2317  # invoked indirectly by download_firmware.
         curl() {
             case "${mode}" in
-                good) curl_write_body "$@" ;;
+                good|race) curl_write_body "$@" ;;
                 wrong-size) head -c 16 /dev/zero > "${@: -1}" ;;
                 wrong-digest) head -c "${FIRMWARE_SIZE}" /dev/zero | tr '\0' 'x' > "${@: -1}" ;;
                 fail) return 1 ;;
@@ -155,6 +155,16 @@ run_download() {
             esac
             return 0
         }
+        if [ "${mode}" = "race" ]; then
+            # Simulate an attacker recreating the destination after the helper
+            # unlinks it: the post-write inode check must fail closed.
+            # shellcheck disable=SC2317  # invoked indirectly by download_firmware.
+            cat() {
+                rm -f -- "${dest}"
+                ln -s "${WORK}/${name}.race-target" "${dest}"
+                return 0
+            }
+        fi
         download_firmware
     ) > "${WORK}/${name}.log" 2>&1
     status=$?
@@ -273,7 +283,7 @@ esac
 [ -z "$(find "${WORK}/dir-dest" -name 'hypervisor-fw.new.*' -print -quit)" ] \
     || FAIL "a directory destination left a staged file behind"
 
-# A symlink to a directory is rejected the same way.
+# A symlink to a directory is rejected the same way and its target is untouched.
 prepare_link_dest() { mkdir -p real-dir; ln -s real-dir hypervisor-fw; }
 out=""
 run_download link-dest good prepare_link_dest
@@ -283,11 +293,11 @@ case "${out}" in
     *) FAIL "symlink-to-directory destination did not explain the refusal; output: ${out}" ;;
 esac
 [ -L "${WORK}/link-dest/hypervisor-fw" ] || FAIL "symlink-to-directory destination was modified"
-[ -z "$(find "${WORK}/link-dest" -name 'hypervisor-fw.new.*' -print -quit)" ] \
-    || FAIL "a symlink-to-directory destination left a staged file behind"
+[ -z "$(find "${WORK}/link-dest/real-dir" -mindepth 1 -print -quit)" ] \
+    || FAIL "symlink-to-directory destination target was written through"
 
 # A symlink to a regular file is accepted as a destination and replaced by the
-# pinned regular file: mv -fT replaces the link, never its target.
+# pinned regular file: the exclusive write unlinks the link, never its target.
 prepare_link_file_dest() {
     printf 'link target untouched\n' > target.fd
     ln -s target.fd hypervisor-fw
@@ -302,40 +312,29 @@ run_download link-file-dest good prepare_link_file_dest
 [ "$(cat "${WORK}/link-file-dest/target.fd")" = "link target untouched" ] \
     || FAIL "symlink-to-file replacement modified the link target"
 
-# Predictable-name staging attack (#1002 delta review): /var/lib/chv is owned
-# by the chv service user, so a pre-created ${FIRMWARE_PATH}.new.$$ directory
-# must never be used as the staging target. The installer now uses a fresh
-# root-only mktemp directory; the attacker-controlled path stays untouched and
-# no staging directory is left behind.
-PREDICTABLE="$$"
-prepare_predictable_dir() { mkdir -p "hypervisor-fw.new.${PREDICTABLE}"; }
-out=""
-run_download predictable-dir good prepare_predictable_dir
-[ "${status}" -eq 0 ] || FAIL "a pre-created predictable staging directory broke the install: ${out}"
-[ -d "${WORK}/predictable-dir/hypervisor-fw.new.${PREDICTABLE}" ] \
-    || FAIL "installer removed the pre-created predictable path instead of ignoring it"
-[ -z "$(find "${WORK}/predictable-dir/hypervisor-fw.new.${PREDICTABLE}" -mindepth 1 -print -quit)" ] \
-    || FAIL "installer wrote through the pre-created predictable staging directory"
-[ "$(sha256sum "${WORK}/predictable-dir/hypervisor-fw" | awk '{print $1}')" = "${ZERO_SHA}" ] \
-    || FAIL "install did not land the verified firmware beside the predictable path"
-[ -z "$(find "${WORK}/predictable-dir" -maxdepth 1 -name '.chv-fw.*' -print -quit)" ] \
-    || FAIL "install left a root-only firmware staging directory behind"
+# No path-based staging may exist at all: nothing ending in .chv-fw.* or
+# hypervisor-fw.new.$$ may be created in the destination directory, because a
+# chv-writable parent lets the service user swap such a path.
+[ -z "$(find "${WORK}/good" -maxdepth 1 \( -name '.chv-fw.*' -o -name 'hypervisor-fw.new.*' \) -print -quit)" ] \
+    || FAIL "a path-based firmware staging artifact was created"
 
-# The same pre-created name as a symlink to a directory must not be written
-# through either.
-prepare_predictable_link() {
-    mkdir -p predictable-target
-    ln -s predictable-target "hypervisor-fw.new.${PREDICTABLE}"
-}
+# Destination recreated after the helper's unlink (simulated attacker win):
+# the write must fail closed via the inode check, not install the attacker's
+# symlink, and the symlink target must be untouched.
+printf 'race target untouched\n' > "${WORK}/race.race-target"
 out=""
-run_download predictable-link good prepare_predictable_link
-[ "${status}" -eq 0 ] || FAIL "a pre-created predictable staging symlink broke the install: ${out}"
-[ -z "$(find "${WORK}/predictable-link/predictable-target" -mindepth 1 -print -quit)" ] \
-    || FAIL "installer wrote through the predictable staging symlink target"
-[ "$(sha256sum "${WORK}/predictable-link/hypervisor-fw" | awk '{print $1}')" = "${ZERO_SHA}" ] \
-    || FAIL "install did not land the verified firmware beside the predictable symlink"
-[ -z "$(find "${WORK}/predictable-link" -maxdepth 1 -name '.chv-fw.*' -print -quit)" ] \
-    || FAIL "install left a root-only firmware staging directory behind"
+run_download race race
+[ "${status}" -ne 0 ] || FAIL "a destination replaced during install was accepted"
+case "${out}" in
+    *"was replaced during install"*) ;;
+    *) FAIL "a raced destination did not fail closed; output: ${out}" ;;
+esac
+[ ! -e "${WORK}/race/hypervisor-fw" ] && [ ! -L "${WORK}/race/hypervisor-fw" ] \
+    || FAIL "a raced destination left the attacker's path installed"
+[ "$(cat "${WORK}/race.race-target")" = "race target untouched" ] \
+    || FAIL "a raced install wrote through the attacker symlink"
+[ -z "$(find "${WORK}/race" -maxdepth 1 -name '.chv-fw.*' -print -quit)" ] \
+    || FAIL "a raced install left a path-based staging artifact"
 
 # copy_firmware(): an explicitly supplied override wins, is logged as
 # unchecked, and download_firmware() leaves it alone (curl must not run).

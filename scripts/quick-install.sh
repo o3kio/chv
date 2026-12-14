@@ -961,52 +961,74 @@ firmware_reject_non_regular_destination() {
     fi
 }
 
-## Atomically install a firmware source at $dest. CHV_DATA_DIR is owned and
-## writable by the chv service user, so a predictable `$dest.new.$$` staging
-## name lets that user pre-create a symlink to a directory and make
-## install/chown/chmod/mv write through it. Create a fresh root-only (0700)
-## staging directory with mktemp -d on the destination filesystem instead,
-## stage a validated regular non-symlink file inside it, and rename with -T.
-## The staging directory is removed on every success and failure path.
-## remove_src=1 deletes a caller-owned download temp file after staging.
+## Descriptor-based atomic install. CHV_DATA_DIR is owned and writable by the
+## chv service user, so no path-based staging (mktemp directory, `$dest.new.$$`)
+## is safe: the user can rename a root-owned path away and substitute a symlink.
+## Instead unlink $dest, create it with an exclusive (O_EXCL via noclobber)
+## descriptor, write the source through that descriptor, and chown/chmod
+## through /proc/self/fd so only the open inode is touched. After closing,
+## fail closed unless $dest is still the same regular non-symlink inode.
+## remove_src=1 deletes a caller-owned download temp after it is written.
 firmware_atomic_install() {
     local src="$1" dest="$2" remove_src="${3:-0}"
-    local dest_dir stage_dir stage
-    dest_dir="${dest%/*}"
-    [ "$dest_dir" != "$dest" ] || dest_dir="."
-    if ! stage_dir=$(mktemp -d "${dest_dir}/.chv-fw.XXXXXXXX"); then
-        if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
-        fatal "Failed to create a staging directory beside ${dest}; aborting install."
+    local fd ino now had_noclobber
+
+    firmware_reject_non_regular_destination "$dest"
+
+    if [ -e "$dest" ] || [ -L "$dest" ]; then
+        if ! rm -f -- "$dest"; then
+            if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
+            fatal "Failed to remove the existing firmware at ${dest}; aborting install."
+        fi
     fi
-    if ! chmod 0700 "$stage_dir"; then
-        rm -rf -- "$stage_dir"
+
+    case $- in
+        *C*) had_noclobber=1 ;;
+        *) had_noclobber=0; set -C ;;
+    esac
+    if ! exec {fd}>"$dest"; then
+        [ "$had_noclobber" = "1" ] || set +C
         if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
-        fatal "Failed to restrict the firmware staging directory ${stage_dir}; aborting install."
+        fatal "Failed to create ${dest} exclusively (a file or symlink appeared); aborting install."
     fi
-    stage="${stage_dir}/hypervisor-fw"
-    if ! install -m 0644 -T -- "$src" "$stage"; then
-        rm -rf -- "$stage_dir"
+    [ "$had_noclobber" = "1" ] || set +C
+
+    if ! cat -- "$src" >&"$fd"; then
+        exec {fd}>&-
+        rm -f -- "$dest"
         if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
-        fatal "Failed to stage firmware at ${stage}; aborting install."
+        fatal "Failed to write firmware to ${dest}; aborting install."
     fi
     if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
-    if [ -L "$stage" ] || [ ! -f "$stage" ]; then
-        rm -rf -- "$stage_dir"
-        fatal "Staged firmware ${stage} is not a regular file; aborting install."
+
+    if ! ino=$(stat -Lc '%d:%i' "/proc/self/fd/$fd"); then
+        exec {fd}>&-
+        rm -f -- "$dest"
+        fatal "Failed to stat the open firmware file for ${dest}; aborting install."
     fi
-    if ! chown "${CHV_USER}:${CHV_USER}" "$stage"; then
-        rm -rf -- "$stage_dir"
-        fatal "Failed to set firmware ownership ${CHV_USER}:${CHV_USER} on ${stage}; aborting install."
+    if ! chown "${CHV_USER}:${CHV_USER}" "/proc/self/fd/$fd"; then
+        exec {fd}>&-
+        rm -f -- "$dest"
+        fatal "Failed to set firmware ownership ${CHV_USER}:${CHV_USER} on ${dest}; aborting install."
     fi
-    if ! chmod 0644 "$stage"; then
-        rm -rf -- "$stage_dir"
-        fatal "Failed to set firmware mode 0644 on ${stage}; aborting install."
+    if ! chmod 0644 "/proc/self/fd/$fd"; then
+        exec {fd}>&-
+        rm -f -- "$dest"
+        fatal "Failed to set firmware mode 0644 on ${dest}; aborting install."
     fi
-    if ! mv -fT -- "$stage" "$dest"; then
-        rm -rf -- "$stage_dir"
-        fatal "Failed to install firmware at ${dest} (for example a bind-mounted destination returning EBUSY); the staging directory was removed and the install aborted."
+    exec {fd}>&-
+
+    if [ -L "$dest" ] || [ ! -f "$dest" ]; then
+        rm -f -- "$dest"
+        fatal "Firmware destination ${dest} was replaced during install; aborting."
     fi
-    rm -rf -- "$stage_dir"
+    if ! now=$(stat -c '%d:%i' "$dest" 2>/dev/null); then
+        rm -f -- "$dest"
+        fatal "Firmware destination ${dest} disappeared during install; aborting."
+    fi
+    if [ "$now" != "$ino" ]; then
+        fatal "Firmware destination ${dest} changed identity during install; aborting (inspect it manually)."
+    fi
 }
 
 install_firmware() {
@@ -1021,8 +1043,8 @@ install_firmware() {
     info "Checking for Cloud Hypervisor edk2 UEFI firmware..."
 
     # A directory, symlink to a directory, broken symlink, device or socket is
-    # not a usable firmware file. Refuse instead of moving a staged file
-    # inside it; a symlink to a regular file is replaced by the pin (-T below).
+    # not a usable firmware file. Refuse instead of unlinking/replacing it; a
+    # symlink to a regular file is replaced as a link by the exclusive write.
     firmware_reject_non_regular_destination "$FIRMWARE_PATH"
 
     local replace_mismatch=0
@@ -1054,21 +1076,51 @@ install_firmware() {
     fi
 
     local fw_bytes
-    fw_bytes=$(stat -c%s "$fw_tmp")
+    if ! fw_bytes=$(stat -c%s "$fw_tmp"); then
+        rm -f "$fw_tmp"
+        fatal "Failed to stat the firmware download at ${fw_tmp}; aborting install."
+    fi
     if [ "$fw_bytes" -ne "$FIRMWARE_SIZE" ]; then
         rm -f "$fw_tmp"
         fatal "Firmware ${FIRMWARE_RELEASE} (${FIRMWARE_ASSET}) size mismatch: expected ${FIRMWARE_SIZE} bytes, got ${fw_bytes}; aborting install."
     fi
     local fw_sha
-    fw_sha=$(sha256sum "$fw_tmp" | awk '{print $1}')
+    if ! fw_sha=$(sha256sum "$fw_tmp" | awk '{print $1}'); then
+        rm -f "$fw_tmp"
+        fatal "Failed to digest the firmware download at ${fw_tmp}; aborting install."
+    fi
     if [ "$fw_sha" != "$FIRMWARE_SHA256" ]; then
         rm -f "$fw_tmp"
         fatal "Firmware ${FIRMWARE_RELEASE} (${FIRMWARE_ASSET}) digest mismatch (expected ${FIRMWARE_SHA256}, got ${fw_sha}); aborting install."
     fi
 
-    # Install through a root-only staging directory (no predictable name in
-    # the chv-writable data directory); it removes the download temp.
+    # Exclusive descriptor write (no path an attacker can swap); it also
+    # removes the download temp after writing.
     firmware_atomic_install "$fw_tmp" "$FIRMWARE_PATH" 1
+
+    # Re-check the destination itself: cheap for 4 MiB and catches any
+    # decode/write surprise or a replacement after the inode check.
+    local dest_bytes dest_sha
+    if [ -L "$FIRMWARE_PATH" ] || [ ! -f "$FIRMWARE_PATH" ]; then
+        rm -f "$FIRMWARE_PATH"
+        fatal "Installed firmware at ${FIRMWARE_PATH} is not a regular non-symlink file; aborting install."
+    fi
+    if ! dest_bytes=$(stat -c%s "$FIRMWARE_PATH"); then
+        rm -f "$FIRMWARE_PATH"
+        fatal "Failed to stat the installed firmware at ${FIRMWARE_PATH}; aborting install."
+    fi
+    if [ "$dest_bytes" -ne "$FIRMWARE_SIZE" ]; then
+        rm -f "$FIRMWARE_PATH"
+        fatal "Installed firmware at ${FIRMWARE_PATH} has size ${dest_bytes}, expected ${FIRMWARE_SIZE}; aborting install."
+    fi
+    if ! dest_sha=$(sha256sum "$FIRMWARE_PATH" | awk '{print $1}'); then
+        rm -f "$FIRMWARE_PATH"
+        fatal "Failed to digest the installed firmware at ${FIRMWARE_PATH}; aborting install."
+    fi
+    if [ "$dest_sha" != "$FIRMWARE_SHA256" ]; then
+        rm -f "$FIRMWARE_PATH"
+        fatal "Installed firmware at ${FIRMWARE_PATH} has sha256 ${dest_sha}, expected ${FIRMWARE_SHA256}; aborting install."
+    fi
 
     if [ "$replace_mismatch" = "1" ]; then
         info "Mismatched firmware replaced with the verified pin -> ${FIRMWARE_PATH}"

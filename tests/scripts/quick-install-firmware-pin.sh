@@ -83,7 +83,7 @@ run_install() {
                 esac
             done
             case "${mode}" in
-                good) head -c "${FIRMWARE_SIZE}" /dev/zero > "${out}" ;;
+                good|race) head -c "${FIRMWARE_SIZE}" /dev/zero > "${out}" ;;
                 wrong-size) head -c 16 /dev/zero > "${out}" ;;
                 wrong-digest) head -c "${FIRMWARE_SIZE}" /dev/zero | tr '\0' 'x' > "${out}" ;;
                 fail) return 1 ;;
@@ -91,6 +91,16 @@ run_install() {
             esac
             return 0
         }
+        if [ "${mode}" = "race" ]; then
+            # Simulate an attacker recreating the destination after the helper
+            # unlinks it: the post-write inode check must fail closed.
+            # shellcheck disable=SC2317  # invoked indirectly by install_firmware.
+            cat() {
+                rm -f -- "${dest}"
+                ln -s "${WORK}/${name}.race-target" "${dest}"
+                return 0
+            }
+        fi
         install_firmware
     ) > "${WORK}/${name}.log" 2>&1
     local status=$?
@@ -209,7 +219,7 @@ fi
 [ -z "$(find "${WORK}/dir-dest" -name 'hypervisor-fw.new.*' -print -quit)" ] \
     || FAIL "a directory destination left a staged file behind"
 
-# A symlink to a directory is rejected the same way.
+# A symlink to a directory is rejected the same way and its target is untouched.
 prepare_link_dest() { mkdir -p real-dir; ln -s real-dir hypervisor-fw; }
 out=""
 if run_install link-dest amd64 good prepare_link_dest; then
@@ -221,9 +231,11 @@ else
     esac
 fi
 [ -L "${WORK}/link-dest/hypervisor-fw" ] || FAIL "symlink-to-directory destination was modified"
+[ -z "$(find "${WORK}/link-dest/real-dir" -mindepth 1 -print -quit)" ] \
+    || FAIL "symlink-to-directory destination target was written through"
 
-# A symlink to a regular file is replaced by the pinned regular file: mv -fT
-# replaces the link itself, never its target.
+# A symlink to a regular file is replaced by the pinned regular file: the
+# exclusive write unlinks the link, never its target.
 prepare_link_file_dest() {
     printf 'link target untouched\n' > target.fd
     ln -s target.fd hypervisor-fw
@@ -240,41 +252,30 @@ else
     FAIL "a symlink-to-regular-file destination failed: ${out}"
 fi
 
-# Predictable-name staging attack (#1002 delta review): pre-create
-# ${FIRMWARE_PATH}.new.$$ as a directory and as a symlink-to-directory. The
-# installer must use a root-only mktemp directory instead, leave the
-# attacker's path untouched, and remove its own staging directory.
-PREDICTABLE="$$"
-prepare_predictable_dir() { mkdir -p "hypervisor-fw.new.${PREDICTABLE}"; }
-out=""
-if run_install predictable-dir amd64 good prepare_predictable_dir; then
-    [ -d "${WORK}/predictable-dir/hypervisor-fw.new.${PREDICTABLE}" ] \
-        || FAIL "installer removed the pre-created predictable path instead of ignoring it"
-    [ -z "$(find "${WORK}/predictable-dir/hypervisor-fw.new.${PREDICTABLE}" -mindepth 1 -print -quit)" ] \
-        || FAIL "installer wrote through the pre-created predictable staging directory"
-    [ "$(sha256sum "${WORK}/predictable-dir/hypervisor-fw" | awk '{print $1}')" = "${ZERO_SHA}" ] \
-        || FAIL "install did not land the verified firmware beside the predictable path"
-    [ -z "$(find "${WORK}/predictable-dir" -maxdepth 1 -name '.chv-fw.*' -print -quit)" ] \
-        || FAIL "install left a root-only firmware staging directory behind"
-else
-    FAIL "a pre-created predictable staging directory broke the install: ${out}"
-fi
+# No path-based staging may exist at all: nothing ending in .chv-fw.* or
+# hypervisor-fw.new.$$ may be created in the destination directory.
+[ -z "$(find "${WORK}/good" -maxdepth 1 \( -name '.chv-fw.*' -o -name 'hypervisor-fw.new.*' \) -print -quit)" ] \
+    || FAIL "a path-based firmware staging artifact was created"
 
-prepare_predictable_link() {
-    mkdir -p predictable-target
-    ln -s predictable-target "hypervisor-fw.new.${PREDICTABLE}"
-}
+# Destination recreated after the helper's unlink (simulated attacker win):
+# the write must fail closed via the inode check, not install the attacker's
+# symlink, and the symlink target must be untouched.
+printf 'race target untouched\n' > "${WORK}/race.race-target"
 out=""
-if run_install predictable-link amd64 good prepare_predictable_link; then
-    [ -z "$(find "${WORK}/predictable-link/predictable-target" -mindepth 1 -print -quit)" ] \
-        || FAIL "installer wrote through the predictable staging symlink target"
-    [ "$(sha256sum "${WORK}/predictable-link/hypervisor-fw" | awk '{print $1}')" = "${ZERO_SHA}" ] \
-        || FAIL "install did not land the verified firmware beside the predictable symlink"
-    [ -z "$(find "${WORK}/predictable-link" -maxdepth 1 -name '.chv-fw.*' -print -quit)" ] \
-        || FAIL "install left a root-only firmware staging directory behind"
+if run_install race amd64 race; then
+    FAIL "a destination replaced during install was accepted"
 else
-    FAIL "a pre-created predictable staging symlink broke the install: ${out}"
+    case "${out}" in
+        *"was replaced during install"*) ;;
+        *) FAIL "a raced destination did not fail closed; output: ${out}" ;;
+    esac
 fi
+[ ! -e "${WORK}/race/hypervisor-fw" ] && [ ! -L "${WORK}/race/hypervisor-fw" ] \
+    || FAIL "a raced destination left the attacker's path installed"
+[ "$(cat "${WORK}/race.race-target")" = "race target untouched" ] \
+    || FAIL "a raced install wrote through the attacker symlink"
+[ -z "$(find "${WORK}/race" -maxdepth 1 -name '.chv-fw.*' -print -quit)" ] \
+    || FAIL "a raced install left a path-based staging artifact"
 
 if [ "${failures}" -ne 0 ]; then
     echo "${failures} quick-install firmware pin contract failure(s)." >&2

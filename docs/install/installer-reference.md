@@ -185,19 +185,22 @@ digest check** (the installer logs it as an unchecked local override).
 An existing `/var/lib/chv/hypervisor-fw` is re-verified on every run: if it
 matches the pinned size and digest it is kept, and if it does not (for example
 the legacy 134536-byte rust-hypervisor-firmware artifact from an older install)
-the installer replaces it with the verified pinned download, staged in a fresh
-root-only (`0700`) temporary directory beside the destination and renamed into
-place (`mv -fT`), so it never follows a pre-created symlink in the
-`chv`-writable data directory. If that replacement cannot be downloaded
-and verified, the install aborts with an explicit error rather than keeping an
-unknown firmware. On a host with no firmware, a failed download still only
+the installer replaces it with the verified pinned download, written through an
+exclusive (O_EXCL) descriptor: the destination is unlinked, recreated
+exclusively, written and chmodded through the open descriptor, and the
+installer fails closed if the destination inode changed during the write. The
+`chv`-writable data directory therefore has no staging path to rename or
+replace. If that replacement cannot be downloaded and verified, the install
+aborts with an explicit error rather than keeping an unknown firmware. On a
+host with no firmware, a failed download still only
 warns; VMs that request firmware then fail to start with
 `firmware not found: /var/lib/chv/hypervisor-fw`.
 
 `scripts/quick-install.sh` provisions the same artifact through the same
 contract: it pins `ch-97eeb7b09` / `CLOUDHV.fd` / 4194304 bytes / the SHA-256
-above, keeps a matching file (normalising it to `chv:chv` `0644`), atomically
-replaces a mismatch, and aborts if a replacement cannot be verified. The pin is
+above, keeps a matching file (normalising it to `chv:chv` `0644`), replaces a
+mismatch through the same exclusive-descriptor write with an inode check, and
+aborts if a replacement cannot be verified. The pin is
 the x86_64 asset, so quick install warns and skips firmware provisioning on
 non-amd64 hosts instead of installing a wrong-architecture file; it does not
 honour the `/root/CLOUDHV.fd` override (that is an `install.sh` escape hatch).

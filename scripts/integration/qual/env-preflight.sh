@@ -157,6 +157,67 @@ qual_firmware_matches_pin() {
     [ "$(sha256_of "$path")" = "$FW_SHA256" ]
 }
 
+# Descriptor-based atomic write. CHV_QUAL_ROOT is under /var/lib/chv, which the
+# chv service user can write, so a predictable `.part` path or an
+# `install` copy can be swapped/raced. Unlink the destination, create it with
+# an exclusive descriptor (noclobber => O_EXCL), write through the descriptor,
+# chmod through /proc/self/fd, then verify the destination is the same inode.
+# remove_src=1 deletes a caller-owned download temp after it is written.
+qual_atomic_install() {
+    local src="$1" dest="$2" remove_src="${3:-0}"
+    local fd ino now had_noclobber
+
+    if { [ -e "$dest" ] || [ -L "$dest" ]; } && [ ! -f "$dest" ]; then
+        qual_die "firmware destination ${dest} is not a regular file; refusing to replace it"
+    fi
+    if [ -e "$dest" ] || [ -L "$dest" ]; then
+        rm -f -- "$dest" || qual_die "failed to remove existing firmware at ${dest}"
+    fi
+
+    case $- in
+        *C*) had_noclobber=1 ;;
+        *) had_noclobber=0; set -C ;;
+    esac
+    if ! exec {fd}>"$dest"; then
+        [ "$had_noclobber" = 1 ] || set +C
+        if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
+        qual_die "failed to create ${dest} exclusively (a file or symlink appeared)"
+    fi
+    [ "$had_noclobber" = "1" ] || set +C
+
+    if ! cat -- "$src" >&"$fd"; then
+        exec {fd}>&-
+        rm -f -- "$dest"
+        if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
+        qual_die "failed to write firmware to ${dest}"
+    fi
+    if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
+
+    if ! ino=$(stat -Lc '%d:%i' "/proc/self/fd/$fd"); then
+        exec {fd}>&-
+        rm -f -- "$dest"
+        qual_die "failed to stat the open firmware file for ${dest}"
+    fi
+    if ! chmod 0644 "/proc/self/fd/$fd"; then
+        exec {fd}>&-
+        rm -f -- "$dest"
+        qual_die "failed to set firmware mode 0644 on ${dest}"
+    fi
+    exec {fd}>&-
+
+    if [ -L "$dest" ] || [ ! -f "$dest" ]; then
+        rm -f -- "$dest"
+        qual_die "firmware destination ${dest} was replaced during install"
+    fi
+    if ! now=$(stat -c '%d:%i' "$dest" 2>/dev/null); then
+        rm -f -- "$dest"
+        qual_die "firmware destination ${dest} disappeared during install"
+    fi
+    if [ "$now" != "$ino" ]; then
+        qual_die "firmware destination ${dest} changed identity during install (inspect it manually)"
+    fi
+}
+
 FW_PATH="${CHV_QUAL_ROOT}/hypervisor-fw"
 if [ "$(uname -m)" != "x86_64" ]; then
     qual_die "the qualification firmware pin (${FW_ASSET} ${FW_RELEASE}) is x86_64-only"
@@ -167,35 +228,44 @@ else
     if [ -e "$FW_PATH" ]; then
         qual_warn "cached firmware at ${FW_PATH} does not match pinned ${FW_RELEASE}; replacing it"
     fi
-    FW_TMP="${FW_PATH}.part"
-    rm -f "$FW_TMP"
+    # Root-only 0600 temp, not a predictable name in the chv-writable tree.
+    FW_TMP="$(mktemp)"
     qual_info "downloading Cloud Hypervisor edk2 UEFI firmware ${FW_RELEASE} (${FW_ASSET}) ..."
     if ! curl -fsSL --retry 3 -o "$FW_TMP" "$FW_URL"; then
         rm -f "$FW_TMP"
         qual_die "failed to download pinned firmware ${FW_URL}; refusing to continue with an unverified artifact"
     fi
-    FW_BYTES="$(stat -c%s "$FW_TMP")"
+    if ! FW_BYTES="$(stat -c%s "$FW_TMP")"; then
+        rm -f "$FW_TMP"
+        qual_die "failed to stat the firmware download at ${FW_TMP}"
+    fi
     if [ "$FW_BYTES" -ne "$FW_SIZE" ]; then
         rm -f "$FW_TMP"
         qual_die "firmware size mismatch: expected ${FW_SIZE} bytes, got ${FW_BYTES}"
     fi
-    FW_SHA="$(sha256_of "$FW_TMP")"
+    if ! FW_SHA="$(sha256_of "$FW_TMP")"; then
+        rm -f "$FW_TMP"
+        qual_die "failed to digest the firmware download at ${FW_TMP}"
+    fi
     if [ "$FW_SHA" != "$FW_SHA256" ]; then
         rm -f "$FW_TMP"
         qual_die "firmware digest mismatch: expected ${FW_SHA256}, got ${FW_SHA}"
     fi
-    chmod 0644 "$FW_TMP"
-    mv -f "$FW_TMP" "$FW_PATH"
+    qual_atomic_install "$FW_TMP" "$FW_PATH" 1
     qual_pass "firmware downloaded and verified (${FW_RELEASE}, ${FW_ASSET}, size ${FW_SIZE})"
 fi
-FW_SHA="$(sha256_of "$FW_PATH")"
+if ! FW_SHA="$(sha256_of "$FW_PATH")"; then
+    qual_die "failed to digest the cached firmware at ${FW_PATH}"
+fi
 case "$FW_SHA" in
     "$FW_SHA256") qual_pass "firmware digest matches the pinned ${FW_RELEASE} record (${FW_SHA256})" ;;
     *) qual_die "firmware digest mismatch: expected ${FW_SHA256}, got ${FW_SHA}" ;;
 esac
 mkdir -p /var/lib/chv
-install -m 0644 "$FW_PATH" /var/lib/chv/hypervisor-fw
-INSTALLED_FW_SHA="$(sha256_of /var/lib/chv/hypervisor-fw)"
+qual_atomic_install "$FW_PATH" /var/lib/chv/hypervisor-fw
+if ! INSTALLED_FW_SHA="$(sha256_of /var/lib/chv/hypervisor-fw)"; then
+    qual_die "failed to digest installed /var/lib/chv/hypervisor-fw"
+fi
 [ "$INSTALLED_FW_SHA" = "$FW_SHA256" ] \
     || qual_die "installed /var/lib/chv/hypervisor-fw digest mismatch: expected ${FW_SHA256}, got ${INSTALLED_FW_SHA}"
 qual_pass "installed verified firmware to /var/lib/chv/hypervisor-fw (sha256 ${INSTALLED_FW_SHA})"
