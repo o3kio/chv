@@ -5227,9 +5227,10 @@ mod tests {
     }
 
     /// #1032 review: the legacy authority must surface the adapter's stable
-    /// ESP refusal code, not only the display text. The code is prefixed into
-    /// the runtime `last_error` so the control plane's operation message
-    /// carries it (a tonic status cannot carry a machine-typed field).
+    /// ESP refusal code, not only the display text. The exact code is stored
+    /// in the runtime `last_error`, which the control plane's
+    /// `redrive_failed_creates()` copies verbatim into
+    /// `operations.error_code`; a prefixed string would corrupt that field.
     #[tokio::test]
     async fn failed_create_records_the_typed_boot_artifact_code() {
         let dir = tempfile::tempdir().unwrap();
