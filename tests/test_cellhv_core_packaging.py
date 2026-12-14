@@ -742,6 +742,60 @@ class CellHvCorePackagingTests(unittest.TestCase):
         )
         self.assertIn("required before replacing binaries", docs)
 
+    def test_chv_unit_active_state_fails_closed_for_every_state(self):
+        # Behavioral table for the probe that gates binary replacement. A
+        # stubbed systemctl lets every state (and a failed query) run through
+        # the real helper; a missing state arm or a swallowed failure would
+        # otherwise reopen the mixed-build window.
+        quick = (ROOT / "scripts/quick-install.sh").read_text()
+        helper = re.search(
+            r"^chv_unit_active_state\(\) \{(.*?)^\}", quick, re.S | re.M
+        )
+        self.assertIsNotNone(helper, "chv_unit_active_state() not found")
+        script = (
+            "chv_unit_active_state() {" + helper.group(1) + "}\n"
+            "chv_unit_active_state chv-agent\n"
+        )
+        cases = [
+            ("active", "0", "busy", 0),
+            ("activating", "0", "busy", 0),
+            ("deactivating", "0", "busy", 0),
+            ("reloading", "0", "busy", 0),
+            ("refreshing", "0", "busy", 0),
+            ("maintenance", "0", "busy", 0),
+            ("inactive", "0", "idle", 0),
+            ("failed", "0", "idle", 0),
+            # Unknown/empty successful output and a failed query are all
+            # "cannot determine", never "safe to continue".
+            ("unknown", "0", "", 1),
+            ("", "0", "", 1),
+            ("active", "1", "", 1),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            bin_dir = pathlib.Path(td, "bin")
+            bin_dir.mkdir()
+            stub = bin_dir / "systemctl"
+            stub.write_text(
+                '#!/bin/sh\nprintf "%s\\n" "${STUB_STATE:-}"\nexit "${STUB_RC:-0}"\n'
+            )
+            stub.chmod(0o755)
+            env = dict(os.environ)
+            env["PATH"] = f"{bin_dir}:{env['PATH']}"
+            for state, rc, want_out, want_rc in cases:
+                env["STUB_STATE"] = state
+                env["STUB_RC"] = rc
+                result = subprocess.run(
+                    ["bash", "-c", script],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(
+                    result.returncode, want_rc, (state, rc, result.stderr)
+                )
+                self.assertEqual(result.stdout.strip(), want_out, (state, rc))
+
     def test_removal_paths_terminate_vms_left_running_by_the_agent(self):
         # `KillMode=process` lets VMMs outlive chv-agent by design, so every
         # final removal path (install.sh wipe/uninstall, quick-install
