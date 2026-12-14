@@ -131,7 +131,7 @@ mkdir -p "$IMAGES_DIR" "${CHV_QUAL_ROOT}/bin"
 # would give the chv user root code execution or disclose a root-only file.
 qual_install_cloud_hypervisor() {
     local tmp chv_sha
-    tmp="$(mktemp)"
+    tmp="$(mktemp /tmp/chv-qual-ch.XXXXXXXX)"
     if ! curl -fsSL --retry 3 -o "$tmp" "$CHV_URL"; then
         rm -f -- "$tmp"
         qual_die "failed to download cloud-hypervisor ${CHV_VERSION}; refusing to install an unverified binary"
@@ -185,6 +185,12 @@ qual_stage_cached_firmware() {
     local src="$1" dest="$2" fd actual_size actual_sha
     if [ ! -e "$src" ] && [ ! -L "$src" ]; then
         return 1
+    fi
+    # Check type before the open: opening a chv-owned FIFO with no writer would
+    # block root indefinitely. The /proc/self/fd type check below remains the
+    # race backstop for a pathname swapped between stat and open.
+    if [ "$(stat -Lc '%F' "$src" 2>/dev/null)" != "regular file" ]; then
+        return 2
     fi
     if ! exec {fd}<"$src"; then
         return 2
@@ -324,7 +330,7 @@ fi
 # be copied to a chv-readable path. The cache is opened and verified once, and
 # copied from that held descriptor; a failure falls back to the pinned download
 # without printing content read from the cache.
-FW_TMP="$(mktemp)"
+FW_TMP="$(mktemp /tmp/chv-qual-fw.XXXXXXXX)"
 trap 'rm -f -- "${FW_TMP:-}"' EXIT
 if qual_stage_cached_firmware "$FW_PATH" "$FW_TMP"; then
     qual_info "cached firmware matches pinned ${FW_RELEASE}; staged a root-only verified copy"

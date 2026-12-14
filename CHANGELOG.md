@@ -57,10 +57,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   size/digest/upgrade contract (x86_64; it warns and skips on other arches),
   and the real-KVM `env-preflight.sh` now verifies and installs the same
   artifact instead of overwriting it with the legacy 0.5.0 file. The harness
-  reads the chv-writable cache through one held descriptor and stages the
-  verified firmware into a root-owned path under its test directory before
-  configuring the VMM; this does not make the rest of the qual tree a trust
-  boundary.
+  reads the chv-writable cache through one held descriptor (rejecting a
+  non-regular file before the open) and stages the verified firmware into a
+  dedicated root-only `mktemp -d /tmp/chv-qual-fw.*` directory before
+  configuring the VMM, so firmware staging no longer depends on the ownership
+  or symlink state of a caller-supplied test directory. This does not make the
+  rest of the qualification tree a trust boundary: candidate daemons are still
+  staged under the chv-writable qual tree and executed as root, and the
+  guest-image `.part` path is unchanged. Deferred to #1033 (qualification tree
+  is chv-writable while root stages/executes artifacts).
   Firmware-boot images now need an EFI system partition and bootloader;
   BIOS-only images require explicit direct-kernel boot, with no silent
   fallback.

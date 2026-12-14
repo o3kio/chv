@@ -473,8 +473,8 @@ prepare_root() {
     # The container has network; install.sh fetches and verifies the pin.
     # deploy.sh uses ${CHV_QUAL_ROOT}/hypervisor-fw only as an input: it opens
     # the cache once, verifies it through that descriptor, and stages a
-    # root-owned copy under its TEST_DIR for the VMM; none of the pre-existing
-    # qual-tree staging exposure is addressed here.
+    # root-owned copy in a dedicated /tmp/chv-qual-fw.* dir for the VMM; the
+    # pre-existing qual-tree staging exposure is deferred to #1033.
     # The uninstall/purge leg uses the candidate's own quick-install.sh; the
     # #556 leg uses the separately pinned published copy.
     cp "${REPO_ROOT}/scripts/quick-install.sh" "${CURRENT_ROOT}/root/fresh-host/quick-install-local.sh"

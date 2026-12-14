@@ -1019,7 +1019,7 @@ grep -q '^CHV_STATIC_SHA256="448af3d4e59b22c2987f7df94c213ad40fb53a10d437e42b5ee
 grep -q '^qual_install_cloud_hypervisor()' "$preflight" \
     && pass "env-preflight defines a verified cloud-hypervisor installer" \
     || fail "env-preflight has no verified cloud-hypervisor installer"
-grep -qF 'tmp="$(mktemp)"' "$preflight" \
+grep -qF 'tmp="$(mktemp /tmp/chv-qual-ch.XXXXXXXX)"' "$preflight" \
     && grep -qF 'install -m 0755 "$tmp" /usr/bin/cloud-hypervisor' "$preflight" \
     && pass "env-preflight installs cloud-hypervisor from a root-only temp" \
     || fail "env-preflight does not install cloud-hypervisor from a root-only temp"
@@ -1159,14 +1159,22 @@ fi
 grep -q '^qual_atomic_install()' "$preflight" \
     && pass "env-preflight defines an exclusive-descriptor firmware writer" \
     || fail "env-preflight lacks the safe exclusive firmware writer"
-grep -qF 'FW_TMP="$(mktemp)"' "$preflight" \
+grep -qF 'FW_TMP="$(mktemp /tmp/chv-qual-fw.XXXXXXXX)"' "$preflight" \
     && grep -qF 'trap '\''rm -f -- "${FW_TMP:-}"'\'' EXIT' "$preflight" \
     && pass "env-preflight stages firmware in a root-only temp removed on exit" \
     || fail "env-preflight has no root-only firmware source temp"
+if grep -qE '\$\(mktemp\)' "$preflight"; then
+    fail "env-preflight uses a bare mktemp that trusts TMPDIR"
+else
+    pass "env-preflight uses explicit /tmp mktemp templates"
+fi
 grep -qF 'exec {fd}<"$src"' "$preflight" \
     && grep -qF 'cat -- "/proc/self/fd/$fd" > "$dest"' "$preflight" \
     && pass "env-preflight copies a verified cache through its held descriptor" \
     || fail "env-preflight may reopen the chv-writable cache after verification"
+grep -qF 'stat -Lc '\''%F'\'' "$src"' "$preflight" \
+    && pass "env-preflight checks the cache type before opening it" \
+    || fail "env-preflight opens the cache before its regular-file check"
 if grep -qF 'cat -- "$FW_PATH" > "$FW_TMP"' "$preflight" \
     || grep -qF 'sha256_of "$FW_PATH"' "$preflight"; then
     fail "env-preflight reopens the chv-writable cache pathname after the check"
@@ -1297,6 +1305,24 @@ else
         && [ "$(stat -c '%U:%G:%a:%s' "${cache_case}/victim")" = "$victim_before" ] \
         && pass "qual_stage_cached_firmware leaves the swapped victim untouched" \
         || fail "qual_stage_cached_firmware modified the swapped victim"
+
+    # A chv-owned FIFO with no writer must return 2 before the open, or root
+    # blocks forever. Timeout-bounded so a regression fails instead of hanging.
+    mkfifo "${cache_case}/fifo"
+    set +e
+    cache_fifo_out="$(timeout 3 bash -c '
+        set -euo pipefail
+        eval "$1"
+        FW_SIZE="$4"
+        FW_SHA256="$5"
+        qual_stage_cached_firmware "$2" "$3"
+    ' _ "$cache_fn" "${cache_case}/fifo" "${cache_case}/fifo-dest" "$cache_size" "$cache_sha" 2>&1)"
+    cache_fifo_rc=$?
+    set -e
+    [ "$cache_fifo_rc" -eq 2 ] && [ ! -e "${cache_case}/fifo-dest" ] \
+        && [ -z "$cache_fifo_out" ] \
+        && pass "qual_stage_cached_firmware rejects a FIFO without blocking" \
+        || fail "qual_stage_cached_firmware blocked on or accepted a FIFO (rc=${cache_fifo_rc}): ${cache_fifo_out}"
     rm -rf -- "$cache_case"
 fi
 
@@ -1350,15 +1376,27 @@ else
 fi
 
 # deploy.sh may use the qualification cache only as an input: the verified
-# firmware must be staged under the root-owned TEST_DIR and the VMM config must
-# point there, never at the chv-writable cache pathname.
+# firmware must be staged in a dedicated root-only mktemp -d directory under
+# sticky /tmp and the VMM config must point there, never at the chv-writable
+# cache pathname or a caller-supplied test directory.
 grep -q '^QUAL_FIRMWARE_SIZE=4194304$' "$deploy" \
     && grep -q '^QUAL_FIRMWARE_SHA256="dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624"$' "$deploy" \
     && pass "deploy.sh pins the qualification firmware size and digest" \
     || fail "deploy.sh would accept an unverified qualification firmware cache"
-grep -q '^QUAL_FIRMWARE_STAGED_PATH="${TEST_DIR}/firmware/hypervisor-fw"$' "$deploy" \
-    && pass "deploy.sh stages firmware under the root-owned test directory" \
-    || fail "deploy.sh has no root-owned staged firmware path"
+grep -q '^QUAL_FIRMWARE_STAGE_DIR="$(mktemp -d /tmp/chv-qual-fw.XXXXXXXX)"$' "$deploy" \
+    && pass "deploy.sh creates a dedicated root-only /tmp firmware stage dir" \
+    || fail "deploy.sh has no dedicated root-only firmware stage dir"
+grep -q '^QUAL_FIRMWARE_STAGED_PATH="${QUAL_FIRMWARE_STAGE_DIR}/hypervisor-fw"$' "$deploy" \
+    && pass "deploy.sh stages firmware under the root-only stage dir" \
+    || fail "deploy.sh does not stage firmware under the root-only stage dir"
+if grep -qF 'QUAL_FIRMWARE_STAGED_PATH="${TEST_DIR}/' "$deploy"; then
+    fail "deploy.sh still stages firmware inside the caller-supplied test dir"
+else
+    pass "deploy.sh does not stage firmware inside the caller-supplied test dir"
+fi
+grep -qF 'rm -rf -- "$QUAL_FIRMWARE_STAGE_DIR"' "$deploy" \
+    && pass "deploy.sh removes the firmware stage dir on cleanup" \
+    || fail "deploy.sh leaks the firmware stage dir"
 grep -qF 'firmware_path = "${QUAL_FIRMWARE_STAGED_PATH}"' "$deploy" \
     && pass "deploy.sh points the VMM config at the staged firmware" \
     || fail "deploy.sh does not configure the staged firmware path"
@@ -1372,6 +1410,9 @@ grep -q '^qual_stage_deploy_firmware()' "$deploy" \
     && grep -qF '/proc/self/fd/$src_fd' "$deploy" \
     && pass "deploy.sh opens the firmware cache once and verifies it through the held descriptor" \
     || fail "deploy.sh can reopen the chv-writable firmware cache after verification"
+grep -qF 'stat -Lc '\''%F'\'' "$src"' "$deploy" \
+    && pass "deploy.sh checks the cache type before opening it" \
+    || fail "deploy.sh opens the cache before its regular-file check"
 grep -qF 'cat -- "/proc/self/fd/$src_fd" >&"$dest_fd"' "$deploy" \
     && grep -qF 'chown root:root "/proc/self/fd/$dest_fd"' "$deploy" \
     && grep -qF 'chmod 0644 "/proc/self/fd/$dest_fd"' "$deploy" \
@@ -1392,6 +1433,7 @@ if [ -z "$deploy_stage_fn" ]; then
     fail "could not extract qual_stage_deploy_firmware()"
 else
     deploy_case="$(mktemp -d)"
+    mkdir -p -- "${deploy_case}/firmware"
     head -c 64 /dev/zero > "${deploy_case}/src"
     deploy_size="$(stat -c%s "${deploy_case}/src")"
     deploy_sha="$(sha256sum "${deploy_case}/src" | awk '{print $1}')"
@@ -1461,6 +1503,29 @@ else
         && [ "$(stat -c '%U:%G:%a:%s' "${deploy_case}/victim")" = "$victim_before" ] \
         && pass "qual_stage_deploy_firmware leaves the swapped victim untouched" \
         || fail "qual_stage_deploy_firmware modified the swapped victim"
+
+    # A chv-owned FIFO with no writer must be rejected before the open, or root
+    # blocks forever. Timeout-bounded so a regression fails instead of hanging.
+    mkfifo "${deploy_case}/fifo"
+    set +e
+    deploy_fifo_out="$(timeout 3 bash -c '
+        set -euo pipefail
+        qual_die() { printf "%s\n" "$*" >&2; exit 1; }
+        chown() { :; }
+        eval "$1"
+        qual_stage_deploy_firmware "$2" "$3" "$4" "$5"
+    ' _ "$deploy_stage_fn" "${deploy_case}/fifo" "${deploy_case}/firmware/fifo-fw" "$deploy_size" "$deploy_sha" 2>&1)"
+    deploy_fifo_rc=$?
+    set -e
+    [ "$deploy_fifo_rc" -ne 0 ] && [ "$deploy_fifo_rc" -ne 124 ] \
+        && pass "qual_stage_deploy_firmware rejects a FIFO without blocking" \
+        || fail "qual_stage_deploy_firmware blocked on a FIFO (rc=${deploy_fifo_rc})"
+    grep -qF "not a regular file" <<< "$deploy_fifo_out" \
+        && pass "qual_stage_deploy_firmware explains the FIFO rejection" \
+        || fail "qual_stage_deploy_firmware FIFO rejection did not explain itself: ${deploy_fifo_out}"
+    [ ! -e "${deploy_case}/firmware/fifo-fw" ] \
+        && pass "qual_stage_deploy_firmware writes nothing for a FIFO cache" \
+        || fail "qual_stage_deploy_firmware staged a FIFO cache"
     rm -rf -- "$deploy_case"
 fi
 
