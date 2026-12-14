@@ -287,15 +287,25 @@ A strictly read-only probe of a clone/snapshot carrier, used by the control
 plane to decide whether a retained clone target's artifact can be reclaimed.
 
 - **Input:** `volume_id`, `backend_class`, `locator`.
+- **Supported classes:** the local file backend answers `""`, `local`,
+  `local-file`, and `localdisk`. Relative locators resolve under its runtime
+  dir; absolute locators are used verbatim. `nfs` is **not** supported: its
+  carrier lives on an export path that a retained clone-target row does not
+  record without a session, so a relative `{id}.img` probe would inspect the
+  wrong filesystem. Every other class is a device/object locator. An
+  unsupported class MUST be refused with a typed capability error naming it,
+  never `NOT_FOUND`.
+- **Path policy:** the local classes use the same allowlist and regular-file
+  rules as the open path. A directory or symlink resolving to a non-file reads
+  as absent; a symlink resolving to a regular file reads as present (the
+  conservative direction — it blocks reclaim).
 - **Postcondition:** returns whether the published carrier exists, whether an
-  in-flight temporary sibling exists (`.{dest}.{pid}.part` in the same
-  directory), and the carrier size. Absence is a successful observation, not
-  `NOT_FOUND`.
+  in-flight temporary sibling exists (`.{dest}.{pid}.part`, a regular file in
+  the same directory), and the carrier size. An absent carrier or directory is
+  a successful `exists = false`; any other stat/scan failure is a typed
+  backend error so unreachable is never mistaken for absent.
 - **MUST NOT:** create, truncate, rename, or delete anything; acquire a lease
   or session; write a cache entry or advance a volume generation.
-- A backend that cannot enumerate artifacts MUST refuse with a typed
-  capability error naming the unsupported class — never `NOT_FOUND`, which
-  would read as "absent".
 
 ### 4.8 `report_attachment_state`
 

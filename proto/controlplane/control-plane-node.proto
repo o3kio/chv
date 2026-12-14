@@ -569,10 +569,10 @@ message CloneVolumeRequest {
 
 // #990: read-only artifact probe for the operator clone-target reclaim.
 // It names the clone target's carrier (class + locator) and forwards to
-// stord's `StatVolume`; the agent writes no cache row and no generation.
-// `result` reports the probe outcome, `exists`/`part_in_flight` are the
-// artifact facts at action time, and an unreachable stord/agent is a
-// retryable status, never `exists=false`.
+// stord's `StatVolume`; the agent writes no cache row and no generation, and
+// acquires no lease or session. `result` reports the probe outcome,
+// `exists`/`part_in_flight` are the artifact facts at action time, and an
+// unreachable stord/agent is a retryable status, never `exists=false`.
 message ProbeVolumeArtifactRequest {
   RequestMeta meta = 1;
   string node_id = 2;

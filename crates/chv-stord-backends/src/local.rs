@@ -2012,14 +2012,12 @@ impl StorageBackend for LocalFileBackend {
     }
 
     fn supports_artifact_stat(&self, backend_class: &str) -> bool {
-        // The local file backend serves the canonical local class, its legacy
-        // aliases, and `nfs` (an absolute export path). Every other class is
-        // a device/object locator this probe must refuse, never treat as a
-        // local path.
-        matches!(
-            backend_class,
-            "" | "local" | "local-file" | "localdisk" | "nfs"
-        )
+        // The local file backend serves the canonical local class and its
+        // legacy aliases, whose carriers are runtime-dir-relative. `nfs` is
+        // deliberately excluded: its carrier is an export path the control
+        // plane does not record on the retained target row, so resolving
+        // `{id}.img` under runtime_dir could report a false absence.
+        matches!(backend_class, "" | "local" | "local-file" | "localdisk")
     }
 
     fn backend_id(&self) -> &'static str {
@@ -5759,13 +5757,18 @@ mod tests {
     }
 
     /// #990: a non-local class is never interpreted as a local path by the
-    /// local backend.
+    /// local backend. `nfs` is included: its carrier lives on an export path
+    /// that the control plane does not record on the target row, so a
+    /// relative `{id}.img` probe would inspect the wrong filesystem and could
+    /// report a false absence. The service refuses that class before probing.
     #[tokio::test]
     async fn stat_artifact_refuses_a_foreign_backend_class() {
         let dir = tempfile::tempdir().unwrap();
         let backend = LocalFileBackend::new(dir.path().to_path_buf());
         assert!(backend.supports_artifact_stat("local"));
-        assert!(backend.supports_artifact_stat("nfs"));
+        assert!(backend.supports_artifact_stat("local-file"));
+        assert!(backend.supports_artifact_stat("localdisk"));
+        assert!(!backend.supports_artifact_stat("nfs"));
         assert!(!backend.supports_artifact_stat("lvm"));
         assert!(!backend.supports_artifact_stat("ceph"));
     }

@@ -4555,9 +4555,25 @@ impl LifecycleService for LifecycleServiceImplementation {
             .storage_class
             .clone()
             .unwrap_or_else(|| "local".to_string());
-        // The clone carrier is `{target_id}.img` for the local/NFS clone
-        // path; the agent resolves a relative locator under its runtime
-        // directory (or the NFS mount for an `nfs` class).
+        // #990 review: the probe resolves a relative locator under the local
+        // backend's runtime dir. A non-local class (for example `nfs`) keeps
+        // its carrier on an export path that the retained target row does not
+        // record without a session, so probing `{id}.img` would inspect the
+        // wrong filesystem and could report a false absence. Freeing the id
+        // is never worth an unproven artifact: refuse the classes this
+        // action cannot prove.
+        if !matches!(
+            backend_class.as_str(),
+            "" | "local" | "local-file" | "localdisk"
+        ) {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "refusing to reclaim clone target {volume_id}: class '{backend_class}' keeps its \
+                 carrier outside the local runtime dir, and its export locator is not recorded \
+                 on the target row without a session; this repair supports local-carrier clone \
+                 targets only"
+            )));
+        }
+        // The local-carrier clone destination is `{target_id}.img`.
         let locator = format!("{volume_id}.img");
 
         let probe = self

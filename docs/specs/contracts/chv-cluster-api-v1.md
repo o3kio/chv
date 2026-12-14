@@ -174,8 +174,11 @@ for a read-only artifact probe (see the volume-backend contract, §4.7.1). The
 probe performs no lease/session acquisition and writes no cache or generation
 observation.
 
-- `exists = true` or `part_in_flight = true` → `409 Conflict`
-  (`CLONE_TARGET_ARTIFACT_PRESENT`); nothing is removed.
+- `exists = true` or `part_in_flight = true` → `409 Conflict` (`CONFLICT`);
+  nothing is removed.
+- a non-local `backend_class` (for example `nfs`) → `409 Conflict`
+  (`CONFLICT`): its carrier path is not recorded on the retained row without a
+  session, so this repair cannot prove absence and refuses.
 - probe transport failure → `503 NODE_UNAVAILABLE` (`NODE_UNAVAILABLE`); the
   request is retryable and nothing is removed.
 - a clean probe → one `BEGIN IMMEDIATE` store transaction re-checks the
@@ -192,8 +195,9 @@ The response reports `node_id`, `backend_class`, `locator`, the probe facts
 refusal, not a second audit row.
 
 The probe is point-in-time: a retry that starts **after** it can still publish
-into the freed id, so the operator must confirm the failed operation can no
-longer be replayed before reclaiming.
+into the freed id. `confirm` records the operator's consent; it is not proof
+that no copy is in flight. The operator must stop or remove any replayable
+operation and make the node quiescent before reclaiming.
 
 ### 3.6 Placement
 

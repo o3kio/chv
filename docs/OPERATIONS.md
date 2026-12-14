@@ -623,13 +623,17 @@ is free, and do not hand-delete the row.
 admin-only repair. It first asks the owning node's agent for a read-only
 artifact probe:
 
-- the carrier (`{volume-id}.img` for a local/NFS clone) and any in-flight
-  `.{volume-id}.img.{pid}.part` sibling in the same directory;
+- the carrier (`{volume-id}.img` under the local runtime dir) and any
+  in-flight `.{volume-id}.img.{pid}.part` sibling in the same directory;
 - no lease, no session, no cache/generation write.
 
-The service refuses with `409 Conflict` when `exists` or `part_in_flight` is
-true, or when the stored operation is not terminal `Failed` with
-`dispatch_attempts >= 2`. A probe transport failure is a retryable
+Only a local-carrier clone target can be probed: its carrier path is recorded
+implicitly by the target id. A non-local class (for example `nfs`) keeps its
+carrier on an export path that the retained row does not record without a
+session, so the command refuses it with `409 Conflict` rather than inspect the
+wrong filesystem. The service also refuses with `409 Conflict` when `exists` or
+`part_in_flight` is true, or when the stored operation is not terminal `Failed`
+with `dispatch_attempts >= 2`. A probe transport failure is a retryable
 `NODE_UNAVAILABLE` (HTTP 503) and removes nothing. Only a clean probe reaches
 the store's `BEGIN IMMEDIATE` transaction, which re-checks the same guards as
 the ordinary refusal discard plus the re-dispatch class: matching clone source,
@@ -645,10 +649,11 @@ probe.
 
 The probe is point-in-time. A clone retry that starts **after** the probe can
 still publish into the freed id, because the store transaction cannot observe
-node artifacts. The guard set requires a terminal operation, no live
-dependency, and an explicit operator confirmation that no `.part` is in flight;
-it cannot make a future retry impossible. If the failed operation could still
-be replayed, stop/remove that operation first, then run the reclaim.
+node artifacts. The guard set requires a terminal operation and no live
+dependency, but it cannot make a future retry impossible, and `--confirm` is
+consent to the repair — not proof of quiescence. If the failed operation could
+still be replayed, stop or remove it first and make the node quiescent, then
+run the reclaim.
 
 ---
 

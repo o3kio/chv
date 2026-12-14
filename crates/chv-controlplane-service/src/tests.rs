@@ -15381,6 +15381,44 @@ async fn reclaim_clone_target_transport_failure_removes_nothing() {
 }
 
 #[tokio::test]
+async fn reclaim_clone_target_refuses_a_non_local_class_before_probing() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_reclaim_service_target(&pool, "Failed", 2).await;
+    sqlx::query("UPDATE volumes SET storage_class = 'nfs' WHERE volume_id = 'vol-990-svc-dst'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let probe = FixedArtifactProbe::clean();
+    let service = reclaim_service(&pool, probe.clone());
+
+    let err = service
+        .reclaim_clone_target("vol-990-svc-dst", "admin-990")
+        .await
+        .expect_err("a class whose carrier is outside the runtime dir must not be probed");
+    assert!(
+        matches!(err, ControlPlaneServiceError::Conflict(_)),
+        "{err:?}"
+    );
+    assert!(
+        err.to_string().contains("local-carrier"),
+        "the refusal must explain the supported classes: {err}"
+    );
+    assert_eq!(
+        probe.calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the probe must not run for a class it cannot resolve"
+    );
+    let target: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM volumes WHERE volume_id = 'vol-990-svc-dst'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(target, 1, "nothing may be removed on the class refusal");
+    assert_eq!(reclaim_audit_rows(&pool).await, 0);
+}
+
+#[tokio::test]
 async fn reclaim_clone_target_accepts_a_fresh_clone_id_after_reclaim() {
     let test_db = chv_controlplane_store::test_util::TestDb::new().await;
     let pool = test_db.pool.clone();
