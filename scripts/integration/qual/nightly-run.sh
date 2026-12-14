@@ -335,6 +335,12 @@ list_failed_dirs() {
 # post-mortem, but the workflow artifact only carries QUAL_ARTIFACT_ROOT, so
 # without this the per-VM console and daemon logs that explain a boot or
 # volume failure never leave the runner. Text files only, capped per file.
+#
+# The selector below is an allowlist of non-secret diagnostics. `deployment.map`
+# (ADMIN_PASSWORD) and `*.toml` (shared JWT secret) are deliberately absent.
+# A copy-site denylist rejects secret-bearing names anyway, so a future selector
+# cannot reintroduce them into the world-readable artifact (nightly chmods the
+# artifact a+rX for the upload step).
 preserve_failed_dirs() {
     local before="$1" scenario="$2" d f rel out dest
     while IFS= read -r d; do
@@ -352,6 +358,14 @@ preserve_failed_dirs() {
         qual_ensure_root_dir "$dest" "failed test tree destination"
         while IFS= read -r f; do
             [ -n "$f" ] || continue
+            # Copy-site denylist: never publish credentials/key material even
+            # if a future selector (or a crafted filename) asks for it.
+            case "$(basename "$f")" in
+                deployment.map | *.toml | *.key | *.pem | *.crt | *.p12 | \
+                    id_* | *secret* | *token*)
+                    continue
+                    ;;
+            esac
             rel="${f#"$d"/}"
             out="${dest}/${rel}"
             mkdir -p "$(dirname "$out")"
@@ -359,8 +373,8 @@ preserve_failed_dirs() {
             # tree; `find -type f` does not follow symlinks.
             head -c 2097152 "$f" > "$out" 2>/dev/null || true
         done < <(find "$d" -type f \
-            \( -name '*.log' -o -name '*.toml' -o -name 'deployment.map' \
-               -o -name 'pids.current' -o -name 'host-state.txt' -o -name '*.jsonl' \) \
+            \( -name '*.log' -o -name 'pids.current' \
+               -o -name 'host-state.txt' -o -name '*.jsonl' \) \
             -print 2>/dev/null)
         echo "::warning::nightly-run: preserved failed test tree for ${scenario}: ${dest}" >&2
     done < <(list_failed_dirs)
@@ -492,6 +506,8 @@ for scenario in $SCENARIOS; do
 
     # Make this scenario's logs/evidence readable now, not only when the
     # whole loop finishes: a timeout or hang must not lose earlier evidence.
+    # preserve_failed_dirs only copied non-secret diagnostics (logs/jsonl/
+    # state); deployment.map and *.toml credentials are never published here.
     chmod -R a+rX "$QUAL_ARTIFACT_ROOT" 2>/dev/null || true
 
     # Keep the tail in the job log so a failure is visible without opening

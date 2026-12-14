@@ -2208,6 +2208,79 @@ else
     rm -rf -- "$probe_dir" "${probe_dir}.link"
 fi
 
+# Behavioural check: preserve_failed_dirs must keep non-secret diagnostics but
+# never publish deployment.map (ADMIN_PASSWORD), *.toml (JWT secret), or key
+# material into the world-readable artifact. The copy filter runs against a
+# user-owned temp tree by stubbing list_failed_dirs/qual_ensure_root_dir, so it
+# is exercised in hosted CI (uid 1001) as well as on the root runner.
+preserve_fn="$(sed -n '/^preserve_failed_dirs()/,/^}/p' "$nightly")"
+if [ -z "$preserve_fn" ]; then
+    fail "could not extract preserve_failed_dirs for the secret-exclusion check"
+else
+    preserve_base="$(mktemp -d "${REPO_ROOT}/.qual-invariants.XXXXXX")"
+    failed_tree="${preserve_base}/chv-qual-failed-probe"
+    preserve_artifacts="${preserve_base}/artifacts"
+    mkdir -p "$failed_tree" "$preserve_artifacts"
+    printf 'ADMIN_PASSWORD=TOPSECRET\n' > "$failed_tree/deployment.map"
+    printf 'jwt_secret=SECRET\n' > "$failed_tree/controlplane.toml"
+    printf 'vm boot log\n' > "$failed_tree/vm.log"
+    printf '{"result":"ok"}\n' > "$failed_tree/results.jsonl"
+    printf 'state\n' > "$failed_tree/host-state.txt"
+    # Denylist probes that would match the selector by extension but must be
+    # filtered by the copy-site name check regardless of the selector.
+    printf 'denylisted-secret-log\n' > "$failed_tree/secret.log"
+    printf 'denylisted-token-jsonl\n' > "$failed_tree/agent-token.jsonl"
+    printf 'denylisted-id-log\n' > "$failed_tree/id_ed25519.log"
+    printf 'key\n' > "$failed_tree/tls.key"
+    printf 'pem\n' > "$failed_tree/client.pem"
+    printf 'cert\n' > "$failed_tree/client.crt"
+    printf 'p12\n' > "$failed_tree/bundle.p12"
+    bash -c '
+        eval "$1"
+        failed_dir="$2"
+        QUAL_ARTIFACT_ROOT="$3"
+        list_failed_dirs() { printf "%s\n" "$failed_dir"; }
+        qual_ensure_root_dir() { mkdir -p -- "$1"; }
+        preserve_failed_dirs "" "probe"
+    ' _ "$preserve_fn" "$failed_tree" "$preserve_artifacts" >/dev/null 2>&1
+    preserve_dest="${preserve_artifacts}/failed/probe/$(basename "$failed_tree")"
+    if [ -f "$preserve_dest/vm.log" ] \
+        && grep -qx 'vm boot log' "$preserve_dest/vm.log" \
+        && [ -f "$preserve_dest/results.jsonl" ] \
+        && grep -q '"result":"ok"' "$preserve_dest/results.jsonl" \
+        && [ -f "$preserve_dest/host-state.txt" ]; then
+        pass "failed-tree preservation keeps non-secret logs/state"
+    else
+        fail "failed-tree preservation dropped non-secret logs/state"
+    fi
+    if [ -e "$preserve_dest/deployment.map" ] \
+        || find "$preserve_artifacts" \
+            \( -name 'deployment.map' -o -name '*.toml' \) -print -quit 2>/dev/null \
+            | grep -q . \
+        || grep -Rq 'TOPSECRET' "$preserve_artifacts" 2>/dev/null \
+        || grep -Rq 'jwt_secret=SECRET' "$preserve_artifacts" 2>/dev/null; then
+        fail "failed-tree preservation published deployment.map/TOML secrets"
+    else
+        pass "failed-tree preservation excludes deployment.map/TOML secrets"
+    fi
+    preserve_leak=false
+    for secret_name in tls.key client.pem client.crt bundle.p12 id_ed25519.log \
+        secret.log agent-token.jsonl; do
+        if [ -e "$preserve_dest/$secret_name" ]; then
+            preserve_leak=true
+            fail "failed-tree preservation published key/secret material ${secret_name}"
+        fi
+    done
+    if grep -Rq -- 'denylisted-' "$preserve_artifacts" 2>/dev/null; then
+        preserve_leak=true
+        fail "failed-tree copy-site denylist accepted a secret-named selector match"
+    fi
+    if [ "$preserve_leak" = false ]; then
+        pass "failed-tree copy-site denylist excludes key/token/secret names"
+    fi
+    rm -rf -- "$preserve_base"
+fi
+
 # Behavioural check: qual_assert_root_owned_file refuses a wrong-owner file, a
 # symlink, and a group/other-writable file.
 if [ "$(id -u)" -eq 0 ] && id nobody >/dev/null 2>&1; then
