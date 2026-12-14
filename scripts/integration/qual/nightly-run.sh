@@ -14,12 +14,13 @@
 # outcome (success or failure).
 #
 # Usage (root):
-#   sudo env "PATH=$PATH" CHV_QUAL_ROOT=/var/lib/chv/qual \
-#     QUAL_ARTIFACT_ROOT=/var/lib/chv/qual/ci-artifacts/run-123 \
+#   sudo env "PATH=$PATH" CHV_QUAL_ROOT=/var/lib/chv-qual \
+#     QUAL_ARTIFACT_ROOT=/var/lib/chv-qual/ci-artifacts/run-123 \
 #     ./nightly-run.sh --scenarios "m4.7-faults"
 #
 # Environment:
-#   CHV_QUAL_ROOT       persistent qual root (default /var/lib/chv/qual)
+#   CHV_QUAL_ROOT       persistent qual root (default /var/lib/chv-qual; must
+#                       not be under a chv-writable ancestor)
 #   QUAL_ARTIFACT_ROOT  artifact/log root (default: ./qual-artifacts)
 #   STOCK_GUEST_IMAGE   stock seed used to build the patched image
 #                       (default: noble-server-cloudimg-amd64.img)
@@ -32,7 +33,7 @@ umask 022
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib.sh
 source "${SCRIPT_DIR}/lib.sh"
-CHV_QUAL_ROOT="${CHV_QUAL_ROOT:-/var/lib/chv/qual}"
+CHV_QUAL_ROOT="${CHV_QUAL_ROOT:-/var/lib/chv-qual}"
 QUAL_ARTIFACT_ROOT="${QUAL_ARTIFACT_ROOT:-${PWD}/qual-artifacts}"
 SCENARIOS=""
 
@@ -64,7 +65,37 @@ esac
 LOG_DIR="${QUAL_ARTIFACT_ROOT}/logs"
 RESULT_FILE="${QUAL_ARTIFACT_ROOT}/results.tsv"
 SUMMARY_FILE="${QUAL_ARTIFACT_ROOT}/summary.md"
-mkdir -p "$LOG_DIR"
+[ "$(id -u)" -eq 0 ] \
+    || { echo "::error::nightly-run: must run as root on the self-hosted KVM runner" >&2; exit 1; }
+# Issue #1033: every root-written output root must itself be in a root-owned
+# tree with no group/other write. This covers the default qual root, a custom
+# CHV_QUAL_ROOT, and the artifact/log root (a custom QUAL_ARTIFACT_ROOT used to
+# be created with `mkdir -p` before any check). Validate before the first
+# results/log/summary write.
+qual_check_path "$CHV_QUAL_ROOT" "CHV_QUAL_ROOT"
+qual_check_path "$QUAL_ARTIFACT_ROOT" "QUAL_ARTIFACT_ROOT"
+# A pre-existing artifact root may have been chowned to root after a run in
+# which chv could write it, leaving chv-planted symlinks/files. Tighten the
+# leaf to root:root 0700 first, then recursively refuse any planted entry
+# before an output path is truncated; a clean root-created artifact tree still
+# passes.
+artifact_root_existed=false
+if [ -d "$QUAL_ARTIFACT_ROOT" ]; then
+    artifact_root_existed=true
+fi
+qual_ensure_root_dir "$CHV_QUAL_ROOT" "qualification root"
+qual_ensure_root_dir "$QUAL_ARTIFACT_ROOT" "artifact root"
+if [ "$artifact_root_existed" = true ]; then
+    qual_assert_tree_root_owned "$QUAL_ARTIFACT_ROOT" "artifact root"
+fi
+qual_ensure_root_dir "${QUAL_ARTIFACT_ROOT}/failed" "failed-artifact root"
+# results/summary and the per-run log directory are regenerated every lane.
+# Unlink the fixed output files and replace logs/ so a surviving symlink can
+# never redirect the first root write.
+qual_unlink_output "$RESULT_FILE" "results file"
+qual_unlink_output "$SUMMARY_FILE" "summary file"
+rm -rf -- "$LOG_DIR"
+qual_ensure_root_dir "$LOG_DIR" "artifact log dir"
 
 write_summary() {
     local status="$1"
@@ -290,11 +321,26 @@ snapshot_host_state() {
     } > "$out" 2>&1
 }
 
+# Only root-owned, exactly-0700 directory entries under sticky /tmp are
+# candidates. A chv-supplied `/tmp/chv-qual-failed-*` (or a symlink, or a
+# root-owned dir with extra access) is never read or copied as root. This is
+# the same filter used for the before/after snapshots.
+list_failed_dirs() {
+    find /tmp -maxdepth 1 -type d -name 'chv-qual-failed-*' \
+        -user 0 -perm 0700 -printf '%p\n' 2>/dev/null
+}
+
 # Copy the log/state files from each NEWLY preserved failed test tree into the
 # uploaded artifact. The deploy teardown keeps those trees on the runner for
 # post-mortem, but the workflow artifact only carries QUAL_ARTIFACT_ROOT, so
 # without this the per-VM console and daemon logs that explain a boot or
 # volume failure never leave the runner. Text files only, capped per file.
+#
+# The selector below is an allowlist of non-secret diagnostics. `deployment.map`
+# (ADMIN_PASSWORD) and `*.toml` (shared JWT secret) are deliberately absent.
+# A copy-site denylist rejects secret-bearing names anyway, so a future selector
+# cannot reintroduce them into the world-readable artifact (nightly chmods the
+# artifact a+rX for the upload step).
 preserve_failed_dirs() {
     local before="$1" scenario="$2" d f rel out dest
     while IFS= read -r d; do
@@ -302,20 +348,36 @@ preserve_failed_dirs() {
         if [ -n "$before" ] && printf '%s\n' "$before" | grep -Fxq -- "$d"; then
             continue
         fi
+        # The destination base must be under the verified root-owned artifact
+        # tree, and a pre-existing symlink/foreign-owned destination is
+        # refused (qual_ensure_root_dir) rather than written through. Clear
+        # root-owned stale content only after that ownership check.
         dest="${QUAL_ARTIFACT_ROOT}/failed/${scenario}/$(basename "$d")"
-        mkdir -p "$dest"
+        qual_ensure_root_dir "$dest" "failed test tree destination"
+        rm -rf -- "$dest"
+        qual_ensure_root_dir "$dest" "failed test tree destination"
         while IFS= read -r f; do
             [ -n "$f" ] || continue
+            # Copy-site denylist: never publish credentials/key material even
+            # if a future selector (or a crafted filename) asks for it.
+            case "$(basename "$f")" in
+                deployment.map | *.toml | *.key | *.pem | *.crt | *.p12 | \
+                    id_* | *secret* | *token*)
+                    continue
+                    ;;
+            esac
             rel="${f#"$d"/}"
             out="${dest}/${rel}"
             mkdir -p "$(dirname "$out")"
+            # Source f is a regular file inside a verified root:root 0700
+            # tree; `find -type f` does not follow symlinks.
             head -c 2097152 "$f" > "$out" 2>/dev/null || true
         done < <(find "$d" -type f \
-            \( -name '*.log' -o -name '*.toml' -o -name 'deployment.map' \
-               -o -name 'pids.current' -o -name 'host-state.txt' -o -name '*.jsonl' \) \
+            \( -name '*.log' -o -name 'pids.current' \
+               -o -name 'host-state.txt' -o -name '*.jsonl' \) \
             -print 2>/dev/null)
         echo "::warning::nightly-run: preserved failed test tree for ${scenario}: ${dest}" >&2
-    done < <(ls -1d /tmp/chv-qual-failed-* 2>/dev/null || true)
+    done < <(list_failed_dirs)
 }
 
 [ "$(id -u)" -eq 0 ] || fail "must run as root on the self-hosted KVM runner"
@@ -331,8 +393,18 @@ printf 'scenario\tstatus\trc\tduration_s\tlog\tevidence\n' > "$RESULT_FILE"
 # canceled job's orphaned children (the sweep below kills those). This lock
 # makes a second *live* lane fail fast instead of letting its sweep kill the
 # first lane's daemons mid-run.
-mkdir -p "$CHV_QUAL_ROOT" || fail "cannot create ${CHV_QUAL_ROOT}"
+qual_ensure_root_dir "$CHV_QUAL_ROOT" "qualification root"
 LANE_LOCK="${CHV_QUAL_ROOT}/.nightly-run.lock"
+# Do not unlink the lock: an active lane holds fd 9 on this inode and removing
+# it would defeat mutual exclusion. Refuse a pre-existing symlink/special file
+# instead (the parent is root-owned, so a non-root writer cannot swap it after
+# this check).
+if [ -L "$LANE_LOCK" ] || { [ -e "$LANE_LOCK" ] && [ ! -f "$LANE_LOCK" ]; }; then
+    fail "lane lock ${LANE_LOCK} is a symlink or not a regular file"
+fi
+if [ -e "$LANE_LOCK" ]; then
+    qual_assert_root_owned_file "$LANE_LOCK" "lane lock file"
+fi
 if command -v flock >/dev/null 2>&1; then
     exec 9>>"$LANE_LOCK"
     if ! flock -n 9; then
@@ -394,7 +466,7 @@ for scenario in $SCENARIOS; do
 
     echo "[qual-nightly] running ${scenario}"
     started="$(date +%s)"
-    failed_before="$(ls -1d /tmp/chv-qual-failed-* 2>/dev/null || true)"
+    failed_before="$(list_failed_dirs)"
     # Do NOT let the scenario/deploy tree inherit the lane lock (fd 9). A
     # canceled job can leave deploy.sh + daemons alive; if they held the lock
     # the next lane could never acquire it and could not sweep them. Closing
@@ -434,6 +506,8 @@ for scenario in $SCENARIOS; do
 
     # Make this scenario's logs/evidence readable now, not only when the
     # whole loop finishes: a timeout or hang must not lose earlier evidence.
+    # preserve_failed_dirs only copied non-secret diagnostics (logs/jsonl/
+    # state); deployment.map and *.toml credentials are never published here.
     chmod -R a+rX "$QUAL_ARTIFACT_ROOT" 2>/dev/null || true
 
     # Keep the tail in the job log so a failure is visible without opening

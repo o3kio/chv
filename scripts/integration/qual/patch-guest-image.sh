@@ -35,7 +35,7 @@
 # Usage: sudo ./patch-guest-image.sh [--force]
 #
 # Environment:
-#   CHV_QUAL_ROOT   persistent root (default: /var/lib/chv/qual)
+#   CHV_QUAL_ROOT   persistent root (default: /var/lib/chv-qual)
 #   GUEST_IMAGE     stock seed filename (default:
 #                   noble-server-cloudimg-amd64.img)
 
@@ -45,7 +45,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib.sh
 source "${SCRIPT_DIR}/lib.sh"
 
-CHV_QUAL_ROOT="${CHV_QUAL_ROOT:-/var/lib/chv/qual}"
+CHV_QUAL_ROOT="${CHV_QUAL_ROOT:-/var/lib/chv-qual}"
 GUEST_IMAGE="${GUEST_IMAGE:-noble-server-cloudimg-amd64.img}"
 PATCHED_IMAGE="noble-qual-patched.img"
 
@@ -58,18 +58,33 @@ for arg in "$@"; do
 done
 
 [ "$(id -u)" -eq 0 ] || qual_die "must run as root (loop mounts)"
+# Issue #1033: the patched image is consumed by root-run VMMs, so refuse a
+# chv/group/other-writable qual tree and keep the images dir root-owned.
+qual_check_path "$CHV_QUAL_ROOT" "CHV_QUAL_ROOT"
+qual_ensure_root_dir "$CHV_QUAL_ROOT" "qualification root"
+qual_ensure_root_dir "${CHV_QUAL_ROOT}/images" "qualification images dir"
 
 IMAGES_DIR="${CHV_QUAL_ROOT}/images"
 SEED="${IMAGES_DIR}/${GUEST_IMAGE}"
 OUT="${IMAGES_DIR}/${PATCHED_IMAGE}"
+[ ! -L "$SEED" ] || qual_die "stock seed image ${SEED} is a symlink"
+[ ! -L "$OUT" ] || qual_die "patched image ${OUT} is a symlink"
 
 [ -s "$SEED" ] || qual_die "stock seed image missing: ${SEED} — run env-preflight.sh first"
+qual_assert_root_owned_file "$SEED" "stock seed image"
 command -v qemu-img >/dev/null 2>&1 \
     || qual_die "qemu-img missing — install qemu-utils (apt-get install -y qemu-utils)"
 
 if [ -s "$OUT" ] && [ "$FORCE" != true ]; then
+    qual_assert_root_owned_file "$OUT" "patched guest image"
     qual_pass "patched image already present: ${OUT} (sha256 $(sha256_of "$OUT" | cut -c1-16)…; use --force to rebuild)"
     exit 0
+fi
+if [ -e "$OUT" ] || [ -L "$OUT" ]; then
+    # --force rebuild: refuse to write through a pre-existing symlink or
+    # foreign-owned output; the exclusive descriptor writer is not used by
+    # qemu-img, so check before it truncates.
+    qual_assert_root_owned_file "$OUT" "patched guest image"
 fi
 
 # /boot/efi guard (see header): record the current mount source so it can
@@ -147,5 +162,6 @@ LOOPDEV=""
 
 qemu-img convert -O qcow2 "${WORK}/seed.raw" "$OUT"
 rm -f "${WORK}/seed.raw"
+qual_assert_root_owned_file "$OUT" "patched guest image"
 qual_pass "patched image written: ${OUT} ($(du -h "$OUT" | cut -f1), sha256 $(sha256_of "$OUT" | cut -c1-16)…)"
 qual_info "use it via: GUEST_IMAGE=${PATCHED_IMAGE} ./deploy.sh --exec ./m4.3-lifecycle.sh"

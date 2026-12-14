@@ -9,7 +9,7 @@
 # THE M4.8 MANDATE (plan §M4.8): "Measure, don't guess, all labeled with
 # the exact hardware and 'baseline measurement, not a scale claim'." This
 # is a MEASUREMENT milestone, not a feature milestone: every number the
-# scenario produces lands in /var/lib/chv/qual/m4.8-artifacts/ and in the
+# scenario produces lands in /var/lib/chv-qual/m4.8-artifacts/ and in the
 # evidence doc labeled
 #   "baseline measurement on the qualification host (16 vCPU, 31 GiB RAM,
 #    nested KVM), not a scale claim".
@@ -176,7 +176,7 @@ VMS_DIR="${QUAL_AGENT_DIR}/vms"
 CORE_DB="${QUAL_AGENT_DIR}/core.db"
 STORD_DIR="${QUAL_TEST_DIR}/stord"
 DEFAULT_NET="default"
-GUEST_IMAGE_PATH="${QUAL_GUEST_IMAGE_PATH:-/var/lib/chv/qual/images/noble-qual-patched.img}"
+GUEST_IMAGE_PATH="${QUAL_GUEST_IMAGE_PATH:-/var/lib/chv-qual/images/noble-qual-patched.img}"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 
 # --- N choices (see header) ------------------------------------------------
@@ -230,8 +230,8 @@ GRPCURL_BASE="https://github.com/fullstorydev/grpcurl/releases/download/v${GRPCU
 M48_PIDS=()             # every scenario-owned process (standalone stords)
 
 # Persistent evidence artifacts (deploy.sh removes TEST_DIR on success).
-EVIDENCE_DIR="${CHV_QUAL_ROOT:-/var/lib/chv/qual}/m4.8-artifacts"
-mkdir -p "$EVIDENCE_DIR"
+EVIDENCE_DIR="${CHV_QUAL_ROOT:-/var/lib/chv-qual}/m4.8-artifacts"
+qual_ensure_root_dir "$EVIDENCE_DIR" "scenario evidence dir"
 
 LIFECYCLE_CSV="${EVIDENCE_DIR}/lifecycle-latency.csv"
 READS_CSV="${EVIDENCE_DIR}/read-latency.csv"

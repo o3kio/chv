@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- **Qualification artifacts no longer live under the `chv`-owned runtime tree
+  (#1033).** Root-run qualification artifacts now default to
+  `/var/lib/chv-qual` instead of `/var/lib/chv/qual`, and the harness refuses a
+  qualification root, staged binary directory, output/evidence directory, or
+  cached base tarball when any path component is not root-owned, is
+  group-writable, is other-writable, or is a symlink/non-directory.
+  Non-root-owned components are refused even when the current mode looks
+  unwritable, because the owner can `chmod` its own entry. Existing
+  `/var/lib/chv/qual` caches are not reused: migrated cache content must be
+  rebuilt or independently verified after moving; `chown` alone does not make
+  previously `chv`-controlled content trustworthy. A reused `--test-dir`,
+  `--evidence-dir`, or `QUAL_ARTIFACT_ROOT` is additionally validated
+  recursively before the first write: every existing entry must be root-owned,
+  not group/other-writable, and not a symlink, so a tree that `chv` could write
+  before it was chowned to root is refused rather than written through. The
+  candidate's own root:chv-stord 0775 VM runtime dirs under `agent/vms` are the
+  one documented group-writable exception (symlinks, foreign ownership, and
+  other-writable entries are still refused there).
+  Root-generated outputs (`deployment.map`, configs, tokens, baselines,
+  `results.tsv`, `summary.md`, logs, and evidence files) are unlinked or
+  replaced before they are created, and an empty or dangling cached-base
+  symlink is rejected before `tar` can follow it. A clean root-created
+  deployment tree remains reusable with `--reuse-test-dir`. See
+  [`docs/release/self-hosted-runner-requirements.md`](docs/release/self-hosted-runner-requirements.md#qualification-root-trust-boundary-1033).
+
 ### Fixed
 
 - **The agent retries enrollment instead of requiring a restart (#1035).**

@@ -60,11 +60,11 @@ jobs:
     runs-on: [self-hosted, linux, x64, chv-kvm]
     timeout-minutes: 300
     env:
-      CHV_QUAL_ROOT: /var/lib/chv/qual
+      CHV_QUAL_ROOT: /var/lib/chv-qual
       GITHUB_REPO: ${{ github.repository }}
       PREVIOUS_RELEASE: ${{ inputs.previous_release }}
       QUICK_INSTALL_VERSION: ${{ inputs.quick_install_version }}
-      EVIDENCE_DIR: /var/lib/chv/qual/ci-artifacts/fresh-host-${{ github.run_id }}
+      EVIDENCE_DIR: /var/lib/chv-qual/ci-artifacts/fresh-host-${{ github.run_id }}
       GH_TOKEN: ${{ github.token }}
       CHV_GIT_SHA: ${{ github.sha }}
     steps:

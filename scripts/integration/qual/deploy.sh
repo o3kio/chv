@@ -23,8 +23,9 @@
 #   sudo ./deploy.sh [OPTIONS]
 #
 # Options:
-#   --binary-dir DIR   staged binaries (default: /var/lib/chv/qual/bin —
-#                      produced by env-preflight.sh --stage-binaries)
+#   --binary-dir DIR   staged binaries (default: /var/lib/chv-qual/bin —
+#                      produced by env-preflight.sh --stage-binaries; must be a
+#                      root-owned tree with no chv/group/other-writable ancestor)
 #   --test-dir DIR     deployment dir (default: mktemp /tmp/chv-qual-XXXXXX;
 #                      an existing non-empty DIR is refused)
 #   --reuse-test-dir   allow --test-dir DIR to be non-empty (enrollment
@@ -51,7 +52,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib.sh
 source "${SCRIPT_DIR}/lib.sh"
 
-CHV_QUAL_ROOT="${CHV_QUAL_ROOT:-/var/lib/chv/qual}"
+CHV_QUAL_ROOT="${CHV_QUAL_ROOT:-/var/lib/chv-qual}"
 BINARY_DIR="${CHV_QUAL_ROOT}/bin"
 # Per-service log level for the generated configs (default: info — the
 # evidence shape). CHV_QUAL_LOG_LEVEL=debug is the diagnosis shape: the
@@ -88,24 +89,38 @@ done
 [ "$(id -u)" -eq 0 ] || qual_die "must run as root"
 [ -e /dev/kvm ] || qual_die "/dev/kvm missing — run env-preflight.sh on a KVM host"
 [ -x /usr/bin/cloud-hypervisor ] || qual_die "/usr/bin/cloud-hypervisor missing — run env-preflight.sh"
-# Firmware cache presence. Content verification happens after start-up: the
-# cache is chv-writable, so deploy.sh opens and reads it in a timeout-bounded
-# child and stages a root-owned, non-chv-writable copy in a dedicated
-# /tmp/chv-qual-fw.* directory before configuring the VMM. Nothing in the
-# control-plane config points at the cache pathname.
+# Issue #1033: this process executes the staged daemons as root. Neither the
+# qual root nor the binary directory may sit under a chv-writable ancestor, and
+# every candidate binary must be a root-owned regular file that is not
+# group/other-writable. A compromised chv account could otherwise rename the
+# tree or swap a daemon between staging and exec (root code execution).
+qual_check_path "$CHV_QUAL_ROOT" "CHV_QUAL_ROOT"
+qual_check_path "$BINARY_DIR" "BINARY_DIR"
+# Firmware cache presence. Content verification happens after start-up: a
+# future operator override can still point CHV_QUAL_ROOT at a writable tree,
+# so deploy.sh opens and reads the cache in a timeout-bounded child and stages
+# a root-owned, non-chv-writable copy in a dedicated /tmp/chv-qual-fw.*
+# directory before configuring the VMM. Nothing in the control-plane config
+# points at the cache pathname.
 QUAL_FIRMWARE_PATH="${CHV_QUAL_ROOT}/hypervisor-fw"
 QUAL_FIRMWARE_SIZE=4194304
 QUAL_FIRMWARE_SHA256="dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624"
 { [ -e "$QUAL_FIRMWARE_PATH" ] || [ -L "$QUAL_FIRMWARE_PATH" ]; } \
     || qual_die "firmware missing — run env-preflight.sh"
 [ -s "${CHV_QUAL_ROOT}/images/${GUEST_IMAGE}" ] || qual_die "guest image missing — run env-preflight.sh"
+qual_assert_root_owned_file "${CHV_QUAL_ROOT}/images/${GUEST_IMAGE}" "guest image"
 for b in chv-controlplane chv-agent chv-stord chv-nwd chvctl; do
     [ -x "${BINARY_DIR}/${b}" ] || qual_die "binary missing: ${BINARY_DIR}/${b} — run env-preflight.sh --stage-binaries"
+    qual_assert_root_owned_file "${BINARY_DIR}/${b}" "candidate binary ${b}"
 done
+if [ -e "${BINARY_DIR}/CANDIDATE_SHA" ] || [ -L "${BINARY_DIR}/CANDIDATE_SHA" ]; then
+    qual_assert_root_owned_file "${BINARY_DIR}/CANDIDATE_SHA" "candidate SHA marker"
+fi
 CANDIDATE_SHA="$(cat "${BINARY_DIR}/CANDIDATE_SHA" 2>/dev/null || echo unknown)"
 qual_info "candidate SHA: ${CANDIDATE_SHA}"
 
-## Stage the chv-writable qualification firmware cache into a dedicated
+## Stage the qualification firmware cache (root-owned by default, but still an
+## operator-overridable path) into a dedicated
 ## root-only staging directory (mktemp -d under sticky /tmp) before the VMM
 ## config is generated. A pathname stat followed by an open is racy, and a
 ## racing symlink-to-FIFO with no writer would otherwise block root, so the
@@ -223,33 +238,65 @@ case "$run_now_ns" in
 esac
 
 if [ -z "$TEST_DIR" ]; then
+    # mktemp gives us an atomically-created unique 0700 directory under the
+    # root-owned sticky /tmp. The sticky bit prevents another user from
+    # replacing this root-owned entry; assert/re-assert the leaf without
+    # rejecting /tmp itself (a caller-supplied test dir is checked strictly
+    # below, including --reuse-test-dir).
     TEST_DIR="$(mktemp -d /tmp/chv-qual-XXXXXX)"
+    qual_assert_private_dir "$TEST_DIR" "test directory" 0700
 else
-    # Reject a symlinked test dir before mkdir/find/chmod follow it. The
-    # harness writes identity material and later deletes the tree on teardown;
-    # following an attacker-controlled link would move that authority (and the
-    # cleanup) outside the operator's chosen path.
-    [ ! -L "$TEST_DIR" ] || qual_die "test directory ${TEST_DIR} must not be a symlink"
-    mkdir -p "$TEST_DIR"
-    if [ "$REUSE_TEST_DIR" != true ] &&
+    # Issue #1033: a custom --test-dir may be chv-owned or sit under a
+    # writable ancestor while root writes admin passwords, keys, and configs
+    # there. Check every existing component (root-owned, not group/other
+    # writable, no symlinks), refuse a non-empty dir unless reuse is explicit,
+    # then create/re-assert it root:root 0700. The reuse flag does NOT bypass
+    # the ownership check.
+    qual_check_path "$TEST_DIR" "test directory"
+    if [ -d "$TEST_DIR" ]; then
+        # Tighten the leaf to root:root 0700 first so no other user can add
+        # entries while the scan below runs. A pre-existing tree may have been
+        # chowned to root after a run in which chv could write it, leaving
+        # chv-planted symlinks/files behind. The leaf check cannot see them,
+        # and root would follow/truncate them when writing deployment.map,
+        # certs, configs, and the admin password. Refuse every
+        # symlink/non-root-owned/group- or other-writable entry before the
+        # non-empty/reuse check and before the first write. A clean
+        # root-created deployment tree passes (apart from the candidate's
+        # root:chv-stord 0775 agent/vms VM dirs, the documented exception), so
+        # legitimate reuse still works.
+        qual_ensure_root_dir "$TEST_DIR" "test directory" 0700
+        # The one documented exception is ${TEST_DIR}/agent/vms: the candidate
+        # agent chmods each VM runtime dir to root:chv-stord 0775 by design, so
+        # strict group-write refusal would break a legitimate reuse. Symlinks,
+        # foreign ownership, and other-writable entries are still refused there.
+        qual_assert_tree_root_owned "$TEST_DIR" "test directory" \
+            "${TEST_DIR}/agent/vms"
+    fi
+    if [ -d "$TEST_DIR" ] && [ "$REUSE_TEST_DIR" != true ] &&
         [ -n "$(find "$TEST_DIR" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ]; then
         qual_die "test directory ${TEST_DIR} is not empty; pass --reuse-test-dir to reuse a prior deployment (enrollment evidence must still be minted by this run)"
     fi
+    qual_ensure_root_dir "$TEST_DIR" "test directory" 0700
 fi
-chmod 0700 "$TEST_DIR"
 MAP_FILE="${TEST_DIR}/deployment.map"
 qual_info "test directory: $TEST_DIR"
 
 # Baseline snapshot for teardown residue assertions: host links + nft tables
 # that exist BEFORE the deployment must all exist AFTER teardown, and no new
-# ones may remain.
+# ones may remain. Unlink each fixed-name output first: a pre-existing symlink
+# must never redirect a root write (the tree check above already refuses one,
+# but this keeps the first write independent of that ordering).
+qual_unlink_output "${TEST_DIR}/links.before" "links baseline"
 ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | awk '{print $1}' \
     | sort > "${TEST_DIR}/links.before"
+qual_unlink_output "${TEST_DIR}/nft-tables.before" "nft baseline"
 nft list tables 2>/dev/null | sort > "${TEST_DIR}/nft-tables.before" || true
 # Baseline for the nwd dnsmasq runtime dir: the candidate hardcodes it to
 # /run/chv/nwd (chv-nwd-core dhcp.rs/dns.rs/executor.rs — NOT the nwd.toml
 # runtime_dir), so teardown must restore it only if this deployment created
 # it. A pre-existing dir (another CHV install) is left untouched.
+qual_unlink_output "${TEST_DIR}/nwd-runtime-dir.before" "nwd runtime-dir baseline"
 if [ -d /run/chv/nwd ]; then
     echo yes > "${TEST_DIR}/nwd-runtime-dir.before"
 fi
@@ -261,6 +308,10 @@ fi
 # Snapshot early: a dirty host must fail in seconds, not after the control
 # plane has booted and seeded.
 NWD_SNAPSHOT="${TEST_DIR}/nwd-state-before"
+# Baselines are regenerated every run; clear a prior tree so a planted
+# directory/symlink cannot be written through. rm -rf removes a symlink itself.
+rm -rf -- "$NWD_SNAPSHOT"
+qual_ensure_root_dir "$NWD_SNAPSHOT" "nwd state baseline dir" 0700
 nwd_state_snapshot "$NWD_SNAPSHOT" \
     || qual_die "could not snapshot nwd durable state under ${NWD_STATE_ROOT}"
 if ! nwd_state_is_empty; then
@@ -268,6 +319,7 @@ if ! nwd_state_is_empty; then
 fi
 # Namespaces are cleaned at teardown by baseline diff (nwd creates one per
 # topology and removes it only on network delete / last-detach).
+qual_unlink_output "${TEST_DIR}/netns.before" "netns baseline"
 nwd_netns_snapshot "${TEST_DIR}/netns.before" \
     || qual_die "could not snapshot CHV network namespaces"
 
@@ -387,8 +439,10 @@ cleanup() {
     # teardown left chvbr0 behind because the pattern only covered br-/tap-).
     # Scoped by the baseline diff so pre-existing host links are never
     # touched.
+    qual_unlink_output "${TEST_DIR}/links.mid" "links mid snapshot"
     ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | awk '{print $1}' \
         | sort > "${TEST_DIR}/links.mid" || true
+    qual_unlink_output "${TEST_DIR}/links.owned" "owned links list"
     comm -13 "${TEST_DIR}/links.before" "${TEST_DIR}/links.mid" \
         | grep -E '^(br-|tap-|chvbr)' | grep -v '^$' > "${TEST_DIR}/links.owned" || true
     while IFS= read -r iface; do
@@ -410,6 +464,7 @@ cleanup() {
     # shutdown removes them; when it cannot (a CH process still held the
     # bridge, as in run 4), this fallback must — scoped by the baseline
     # diff so pre-existing host tables are never touched.
+    qual_unlink_output "${TEST_DIR}/nft-tables.mid" "nft mid snapshot"
     nft list tables 2>/dev/null | sort > "${TEST_DIR}/nft-tables.mid" || true
     while IFS= read -r table; do
         [ -n "$table" ] || continue
@@ -466,6 +521,7 @@ cleanup() {
             qual_error "teardown: FORBIDDEN new nwd journal entries remain: ${new_nwd_state}"
         fi
     fi
+    qual_unlink_output "${TEST_DIR}/links.after" "links after snapshot"
     ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | awk '{print $1}' \
         | sort > "${TEST_DIR}/links.after" || true
     local new_links
@@ -485,6 +541,7 @@ cleanup() {
             qual_error "teardown: FORBIDDEN new CHV network namespaces remain: $(echo "$new_netns" | tr '\n' ' ')"
         fi
     fi
+    qual_unlink_output "${TEST_DIR}/nft-tables.after" "nft after snapshot"
     nft list tables 2>/dev/null | sort > "${TEST_DIR}/nft-tables.after" || true
     local new_tables
     new_tables="$(comm -13 "${TEST_DIR}/nft-tables.before" "${TEST_DIR}/nft-tables.after" | grep -v '^$' || true)"
@@ -504,7 +561,12 @@ cleanup() {
     if [ "${QUAL_ERRORS}" -gt 0 ]; then
         local kept
         kept="/tmp/chv-qual-failed-$(basename "$TEST_DIR")"
-        mv "$TEST_DIR" "$kept" 2>/dev/null || kept="$TEST_DIR"
+        if [ -e "$kept" ] || [ -L "$kept" ]; then
+            qual_error "teardown: refusing pre-existing failed-test destination ${kept}; leaving the test dir at ${TEST_DIR}"
+            kept="$TEST_DIR"
+        else
+            mv "$TEST_DIR" "$kept" 2>/dev/null || kept="$TEST_DIR"
+        fi
         qual_error "teardown: test dir preserved for post-mortem: ${kept}"
     else
         rm -rf "$TEST_DIR"
@@ -517,8 +579,8 @@ trap cleanup EXIT
 # Stage the verified firmware into a dedicated root-only directory under sticky
 # /tmp, independent of --test-dir ownership or symlink handling. mktemp -d
 # creates it 0700 and owned by the deploy user (root here); the sticky /tmp bit
-# prevents another user from renaming or replacing it. The chv-writable cache is
-# only an input here and is never used by the VMM. cleanup removes the stage dir.
+# prevents another user from renaming or replacing it. The cache is only an
+# input here (its path is never used by the VMM) and cleanup removes the stage dir.
 QUAL_FIRMWARE_STAGE_DIR="$(mktemp -d /tmp/chv-qual-fw.XXXXXXXX)"
 [ ! -L "$QUAL_FIRMWARE_STAGE_DIR" ] \
     || qual_die "firmware staging directory must not be a symlink"
@@ -540,7 +602,14 @@ certs_dir="${TEST_DIR}/certs"; logs_dir="${TEST_DIR}/logs"
 cp_dir="${TEST_DIR}/controlplane"; agent_dir="${TEST_DIR}/agent"
 stord_dir="${TEST_DIR}/stord"; nwd_dir="${TEST_DIR}/nwd"
 images_dir="${CHV_QUAL_ROOT}/images"
-mkdir -p "$certs_dir" "$logs_dir" "$cp_dir" "$stord_dir" "$nwd_dir" "${agent_dir}/storage"
+# Persistent service state (controlplane/agent/stord/nwd) may be reused: the
+# recursive check above already refused planted symlinks/foreign entries.
+# certs and logs are regenerated every run, so replace the whole directory:
+# a planted certs/logs symlink or file can then never be written through.
+mkdir -p "$cp_dir" "$stord_dir" "$nwd_dir" "${agent_dir}/storage"
+rm -rf -- "$certs_dir" "$logs_dir"
+qual_ensure_root_dir "$certs_dir" "certificate dir" 0755
+qual_ensure_root_dir "$logs_dir" "log dir" 0755
 
 # CA (2-day validity — long enough for a qualification run, short enough to
 # be obviously throwaway).
@@ -590,8 +659,7 @@ chmod 600 "$certs_dir"/*.key
 # One-time bootstrap token (value only in this file, mode 0600; the DB gets
 # the sha256 hash — same as the production validate_and_consume path).
 BOOTSTRAP_TOKEN="$(openssl rand -hex 24)"
-install -m 0600 /dev/null "${agent_dir}/bootstrap-token"
-printf '%s\n' "$BOOTSTRAP_TOKEN" > "${agent_dir}/bootstrap-token"
+qual_write_root_file "${agent_dir}/bootstrap-token" "$BOOTSTRAP_TOKEN" 0600
 
 # Admin credential (fresh per run; must_change_password=0).
 ADMIN_PASSWORD="$(openssl rand -hex 12)"
@@ -619,8 +687,8 @@ JWT_SECRET="qual-$(openssl rand -hex 32)-jwt-secret"
 # 32 random bytes (64 hex chars) meets the codec's minimum. The file is
 # trimmed by both readers.
 MIGRATION_SIGNING_SECRET_FILE="${TEST_DIR}/migration-signing.key"
-install -m 0600 /dev/null "$MIGRATION_SIGNING_SECRET_FILE"
-openssl rand -hex 32 > "$MIGRATION_SIGNING_SECRET_FILE"
+qual_write_root_file "$MIGRATION_SIGNING_SECRET_FILE" \
+    "$(openssl rand -hex 32)" 0600
 [ "$(tr -d '\n' < "$MIGRATION_SIGNING_SECRET_FILE" | wc -c)" -ge 32 ] \
     || qual_die "generated migration signing secret is shorter than 32 bytes"
 
@@ -635,8 +703,9 @@ openssl rand -hex 32 > "$MIGRATION_SIGNING_SECRET_FILE"
 # operation, so the gap was invisible). Firmware boot is the qualified
 # path (M2.5); kernel_path stays default because it is unused when the
 # spec carries a firmware. firmware_path points at the root-only staged
-# copy under /tmp/chv-qual-fw.*, never at the chv-writable qualification
-# cache and never inside a caller-supplied test directory.
+# copy under /tmp/chv-qual-fw.*, never at the (operator-overridable)
+# qualification cache and never inside a caller-supplied test directory.
+qual_unlink_output "${TEST_DIR}/controlplane.toml" "control-plane config"
 cat > "${TEST_DIR}/controlplane.toml" <<EOF
 grpc_bind = "127.0.0.1:8443"
 http_bind = "127.0.0.1:8080"
@@ -671,6 +740,7 @@ token_ttl_seconds = 300
 EOF
 
 # --- agent.toml (core-managed authority) ---
+qual_unlink_output "${TEST_DIR}/agent.toml" "agent config"
 cat > "${TEST_DIR}/agent.toml" <<EOF
 socket_path = "${agent_dir}/api.sock"
 runtime_dir = "${agent_dir}"
@@ -717,6 +787,7 @@ jwt_secret = "${JWT_SECRET}"
 EOF
 
 # --- stord.toml (operator-shaped path allowlist) ---
+qual_unlink_output "${TEST_DIR}/stord.toml" "stord config"
 cat > "${TEST_DIR}/stord.toml" <<EOF
 socket_path = "${stord_dir}/api.sock"
 runtime_dir = "${stord_dir}"
@@ -734,6 +805,7 @@ device_allowlist = ["/dev/dm-*", "/dev/mapper/*"]
 EOF
 
 # --- nwd.toml ---
+qual_unlink_output "${TEST_DIR}/nwd.toml" "nwd config"
 cat > "${TEST_DIR}/nwd.toml" <<EOF
 socket_path = "${nwd_dir}/api.sock"
 runtime_dir = "${nwd_dir}"
@@ -764,6 +836,7 @@ qual_pass "configs generated (core-managed authority, real mTLS, 0700 runtime di
 # 2. Start control-plane, wait for migrations, seed admin + bootstrap token
 # ---------------------------------------------------------------------------
 qual_info "starting chv-controlplane (first pass: run migrations)"
+qual_assert_root_owned_file "${BINARY_DIR}/chv-controlplane" "control-plane candidate"
 "${BINARY_DIR}/chv-controlplane" "${TEST_DIR}/controlplane.toml" \
     > "${logs_dir}/controlplane.log" 2>&1 &
 CP_PID=$!
@@ -826,6 +899,7 @@ sqlite_exec "$DB" "INSERT INTO bootstrap_tokens (token_hash, description, one_ti
 qual_pass "one-time bootstrap token seeded"
 
 qual_info "restarting chv-controlplane (seeded DB)"
+qual_assert_root_owned_file "${BINARY_DIR}/chv-controlplane" "control-plane candidate"
 "${BINARY_DIR}/chv-controlplane" "${TEST_DIR}/controlplane.toml" \
     >> "${logs_dir}/controlplane.log" 2>&1 &
 CP_PID=$!
@@ -844,6 +918,7 @@ assert_file_contains "control plane mints migration authorizations (dedicated si
 # 3. Start stord + nwd, then the agent (enrolls at startup)
 # ---------------------------------------------------------------------------
 qual_info "starting chv-stord"
+qual_assert_root_owned_file "${BINARY_DIR}/chv-stord" "stord candidate"
 "${BINARY_DIR}/chv-stord" "${TEST_DIR}/stord.toml" \
     > "${logs_dir}/stord.log" 2>&1 &
 STORD_PID=$!
@@ -852,6 +927,7 @@ wait_for "stord socket up" 20 test -S "${stord_dir}/api.sock" \
     || qual_die "stord did not come up — log: $(tail -20 "${logs_dir}/stord.log" 2>/dev/null)"
 
 qual_info "starting chv-nwd"
+qual_assert_root_owned_file "${BINARY_DIR}/chv-nwd" "nwd candidate"
 "${BINARY_DIR}/chv-nwd" "${TEST_DIR}/nwd.toml" \
     > "${logs_dir}/nwd.log" 2>&1 &
 NWD_PID=$!
@@ -863,6 +939,7 @@ wait_for "nwd socket up" 20 test -S "${nwd_dir}/api.sock" \
     || qual_die "nwd did not come up — log: $(tail -20 "${logs_dir}/nwd.log" 2>/dev/null)"
 
 qual_info "starting chv-agent (authority_mode=core-managed; enrolls at startup)"
+qual_assert_root_owned_file "${BINARY_DIR}/chv-agent" "agent candidate"
 "${BINARY_DIR}/chv-agent" "${TEST_DIR}/agent.toml" \
     > "${logs_dir}/agent.log" 2>&1 &
 AGENT_PID=$!
@@ -982,9 +1059,14 @@ fi
 # 4. Management-plane verification via chvctl (BFF → control-plane)
 # ---------------------------------------------------------------------------
 QUAL_CHVCTL="${BINARY_DIR}/chvctl"
+qual_assert_root_owned_file "$QUAL_CHVCTL" "chvctl candidate"
 QUAL_BFF_URL="http://127.0.0.1:8080"
 QUAL_CHVCTL_CONFIG_DIR="${TEST_DIR}/chvctl-config"
-mkdir -p "${QUAL_CHVCTL_CONFIG_DIR}/chvctl"
+# Fresh credential/token store per run; replace any surviving tree so a
+# planted symlink cannot capture the login token.
+rm -rf -- "$QUAL_CHVCTL_CONFIG_DIR"
+qual_ensure_root_dir "$QUAL_CHVCTL_CONFIG_DIR" "chvctl config dir" 0700
+qual_ensure_root_dir "${QUAL_CHVCTL_CONFIG_DIR}/chvctl" "chvctl config store" 0700
 
 qual_chvctl login --username admin --password "$ADMIN_PASSWORD" >/dev/null \
     && qual_pass "chvctl login (bcrypt admin over BFF)" \
@@ -1038,6 +1120,7 @@ qual_info "node health report: $(qual_chvctl --output json health report "$NODE_
 # ---------------------------------------------------------------------------
 # 5. Deployment map (for scenario scripts) + summary
 # ---------------------------------------------------------------------------
+qual_unlink_output "$MAP_FILE" "deployment map"
 cat > "$MAP_FILE" <<EOF
 TEST_DIR=${TEST_DIR}
 CANDIDATE_SHA=${CANDIDATE_SHA}
@@ -1057,6 +1140,7 @@ BFF_URL=${QUAL_BFF_URL}
 CHVCTL_CONFIG_DIR=${QUAL_CHVCTL_CONFIG_DIR}
 EOF
 chmod 0600 "$MAP_FILE"
+qual_assert_root_owned_file "$MAP_FILE" "deployment map"
 
 qual_info "deployment map: ${MAP_FILE}"
 qual_info "stack running: CP=${CP_PID} STORD=${STORD_PID} NWD=${NWD_PID} AGENT=${AGENT_PID}"

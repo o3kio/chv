@@ -16668,8 +16668,8 @@ mod tests {
     ///
     /// ```sh
     /// CHV_G1_VMM_BINARY=/path/to/cloud-hypervisor-v53.0 \
-    /// CHV_G1_FIRMWARE=/var/lib/chv/qual/hypervisor-fw \
-    /// CHV_G1_IMAGE=/var/lib/chv/qual/images/noble-qual-patched.img \
+    /// CHV_G1_FIRMWARE=/var/lib/chv-qual/hypervisor-fw \
+    /// CHV_G1_IMAGE=/var/lib/chv-qual/images/noble-qual-patched.img \
     /// cargo test -p chv-agent-runtime-ch --lib g1_real_vmm -- --nocapture
     /// ```
     ///

@@ -197,7 +197,7 @@ CP_CONFIG="${QUAL_TEST_DIR}/controlplane.toml"
 AGENT_CONFIG="${QUAL_TEST_DIR}/agent.toml"
 STORD_DIR="${QUAL_TEST_DIR}/stord"
 DEFAULT_NET="default"
-GUEST_IMAGE_PATH="${QUAL_GUEST_IMAGE_PATH:-/var/lib/chv/qual/images/noble-qual-patched.img}"
+GUEST_IMAGE_PATH="${QUAL_GUEST_IMAGE_PATH:-/var/lib/chv-qual/images/noble-qual-patched.img}"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 
 BOOT_TIMEOUT=420        # kernel banner after vm start (nested-virt margin)
@@ -234,8 +234,8 @@ GRPCURL_BASE="https://github.com/fullstorydev/grpcurl/releases/download/v${GRPCU
 M47_PIDS=()             # every scenario-owned process (standalone stords)
 
 # Persistent evidence artifacts (deploy.sh removes TEST_DIR on success).
-EVIDENCE_DIR="${CHV_QUAL_ROOT:-/var/lib/chv/qual}/m4.7-artifacts"
-mkdir -p "$EVIDENCE_DIR"
+EVIDENCE_DIR="${CHV_QUAL_ROOT:-/var/lib/chv-qual}/m4.7-artifacts"
+qual_ensure_root_dir "$EVIDENCE_DIR" "scenario evidence dir"
 
 # --- scenario-owned expectation bookkeeping -----------------------------
 # Forbidden-outcome checkers compare host truth against what the scenario

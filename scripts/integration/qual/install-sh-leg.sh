@@ -40,7 +40,7 @@
 #   sudo ./install-sh-leg.sh --tarball dist/chv-0.2.0-linux-amd64.tar.gz
 #
 # Environment:
-#   CHV_QUAL_ROOT  qualification state dir (default /var/lib/chv/qual)
+#   CHV_QUAL_ROOT  qualification state dir (default /var/lib/chv-qual)
 #   CHV_QUAL_FAIL_FAST  set to abort on the first failed assertion
 
 set -uo pipefail
@@ -70,13 +70,18 @@ TARBALL="$(realpath "$TARBALL")"
 TARBALL_BASE="$(basename "$TARBALL")"
 TARBALL_NAME="${TARBALL_BASE%.tar.gz}"
 
-CHV_QUAL_ROOT="${CHV_QUAL_ROOT:-/var/lib/chv/qual}"
+CHV_QUAL_ROOT="${CHV_QUAL_ROOT:-/var/lib/chv-qual}"
 BASE_TARBALL="${CHV_QUAL_ROOT}/nspawn-base-${SUITE}.tar.gz"
 ROOT="${CHV_QUAL_ROOT}/installsh-root"
 MACHINE="chv-installsh-qual"
 
 [ "$(id -u)" -eq 0 ] || qual_die "must run as root (sudo)"
+# Issue #1033: the nspawn root is written and booted by root; refuse a
+# chv/group/other-writable qual tree.
+qual_check_path "$CHV_QUAL_ROOT" "CHV_QUAL_ROOT"
+qual_ensure_root_dir "$CHV_QUAL_ROOT" "qualification root"
 [ -s "$BASE_TARBALL" ] || qual_die "base tarball missing: ${BASE_TARBALL} (run clean-install.sh once to build it)"
+qual_assert_root_owned_file "$BASE_TARBALL" "cached base tarball"
 [ -x "$(command -v systemd-nspawn)" ] || qual_die "systemd-nspawn not available"
 command -v bootctl >/dev/null 2>&1 || true
 
@@ -93,7 +98,8 @@ qual_pass "host port 80 free for the container leg"
 # ---------------------------------------------------------------------------
 qual_info "preparing clean container from ${BASE_TARBALL}"
 rm -rf "$ROOT"
-mkdir -p "$ROOT"
+qual_ensure_root_dir "$ROOT" "install.sh nspawn root"
+qual_assert_root_owned_file "$BASE_TARBALL" "cached base tarball"
 tar -C "$ROOT" -xzf "$BASE_TARBALL"
 rm -rf "${ROOT}/dev/.static/" 2>/dev/null || true
 cp "$TARBALL" "${ROOT}/root/"
@@ -198,7 +204,13 @@ PACKAGING_DIR="${SCRIPT_DIR}/../../../packaging"
 [ -d "${PACKAGING_DIR}/systemd" ] || qual_die "packaging/ source of truth not found at ${PACKAGING_DIR} (run this leg from a repository checkout)"
 tmpdir="$(mktemp -d)"
 trap 'rm -rf "${tmpdir}"' EXIT
-tar -xzf "$TARBALL" -C "$tmpdir"
+# Extract the root-owned copy staged into the container root, not the
+# operator-supplied path: the copy is root:root under ${ROOT} (which was
+# path-checked and re-created above), so this root-side tar cannot be swapped
+# by a non-root writer. A $TARBALL outside the qual tree is still read to
+# compute the copy, but it never reaches this extraction.
+qual_assert_root_owned_file "${ROOT}/root/${TARBALL_BASE}" "staged release tarball"
+tar -xzf "${ROOT}/root/${TARBALL_BASE}" -C "$tmpdir"
 for f in chv-controlplane.service chv-agent.service chv-stord.service chv-nwd.service; do
     if diff -q "${tmpdir}/${TARBALL_NAME}/systemd/${f}" "${PACKAGING_DIR}/systemd/${f}" >/dev/null 2>&1; then
         qual_pass "tarball systemd/${f} matches packaging/ (source of truth)"

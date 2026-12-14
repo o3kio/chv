@@ -1195,7 +1195,7 @@ grep -q '^qual_atomic_install()' "$preflight" \
     && pass "env-preflight defines an exclusive-descriptor firmware writer" \
     || fail "env-preflight lacks the safe exclusive firmware writer"
 grep -qF 'FW_TMP="$(mktemp /tmp/chv-qual-fw.XXXXXXXX)"' "$preflight" \
-    && grep -qF 'trap '\''rm -f -- "${FW_TMP:-}"'\'' EXIT' "$preflight" \
+    && grep -qF 'trap '\''rm -f -- "${FW_TMP:-}"; [ -z "${GUEST_TMP_DIR:-}" ] || rm -rf -- "${GUEST_TMP_DIR}"'\'' EXIT' "$preflight" \
     && pass "env-preflight stages firmware in a root-only temp removed on exit" \
     || fail "env-preflight has no root-only firmware source temp"
 if grep -oE '\$\(mktemp[^)]*\)' "$preflight" | grep -vE '\$\(mktemp .*/tmp/' | grep -q .; then
@@ -1689,6 +1689,302 @@ EOF
     rm -rf -- "$deploy_case"
 fi
 
+# ---------------------------------------------------------------------------
+# Qualification-tree trust boundary (#1033)
+# ---------------------------------------------------------------------------
+# Root-run artifacts used to live under /var/lib/chv/qual. /var/lib/chv is
+# chv:chv 0750, so that account could rename the qual tree and swap a staged
+# daemon before deploy.sh executed it as root (root code execution), or swap a
+# cached image/firmware before root consumed it (file disclosure). The default
+# is now /var/lib/chv-qual, every root-run path is checked component by
+# component, and staged artifacts are installed root-owned.
+expected_root="/var/lib/chv-qual"
+
+for f in env-preflight.sh deploy.sh nightly-run.sh clean-install.sh fresh-host.sh \
+    install-sh-leg.sh patch-guest-image.sh host-safety.sh; do
+    grep -qF "CHV_QUAL_ROOT=\"\${CHV_QUAL_ROOT:-${expected_root}}\"" "${QUAL}/${f}" \
+        && pass "${f} defaults CHV_QUAL_ROOT to ${expected_root}" \
+        || fail "${f} does not default CHV_QUAL_ROOT to ${expected_root}"
+done
+for f in m4.3-lifecycle.sh m4.4-network.sh m4.5-storage.sh m4.6-migration.sh \
+    m4.7-faults.sh m4.8-perf-soak.sh; do
+    grep -qF "\${CHV_QUAL_ROOT:-${expected_root}}" "${QUAL}/${f}" \
+        && pass "${f} resolves its evidence/guest paths under ${expected_root}" \
+        || fail "${f} still resolves a path against the old/default-without-relocation root"
+done
+for wf in nightly-kvm-qualification.yml fresh-host-qualification.yml; do
+    grep -q "CHV_QUAL_ROOT: ${expected_root}$" "${REPO_ROOT}/.github/workflows/${wf}" \
+        && pass "${wf} sets CHV_QUAL_ROOT=${expected_root}" \
+        || fail "${wf} does not set CHV_QUAL_ROOT=${expected_root}"
+done
+old_root_hits="$(grep -rnE '\$\{CHV_QUAL_ROOT:-/var/lib/chv/qual\}|CHV_QUAL_ROOT: /var/lib/chv/qual|CHV_QUAL_ROOT=/var/lib/chv/qual' \
+    "$QUAL" "${REPO_ROOT}/.github/workflows/nightly-kvm-qualification.yml" \
+    "${REPO_ROOT}/.github/workflows/fresh-host-qualification.yml" 2>/dev/null || true)"
+if [ -n "$old_root_hits" ]; then
+    fail "a normative script/workflow still defaults to /var/lib/chv/qual: ${old_root_hits}"
+else
+    pass "no normative qual script or workflow defaults to /var/lib/chv/qual"
+fi
+
+grep -q '^qual_component_unsafe_reason()' "${QUAL}/lib.sh" \
+    && pass "lib.sh defines the pure unsafe-owner decision helper" \
+    || fail "lib.sh lacks qual_component_unsafe_reason"
+grep -q '^qual_check_path()' "${QUAL}/lib.sh" \
+    && pass "lib.sh defines the ancestor path checker" \
+    || fail "lib.sh lacks qual_check_path"
+grep -q '^qual_ensure_root_dir()' "${QUAL}/lib.sh" \
+    && grep -qF 'install -d -m "$mode" -o root -g root -- "$dir"' "${QUAL}/lib.sh" \
+    && grep -qF 'chown root:root -- "$dir"' "${QUAL}/lib.sh" \
+    && grep -qF 'chmod "$mode" -- "$dir"' "${QUAL}/lib.sh" \
+    && grep -qF 'qual_check_path "$dir" "$label"' "${QUAL}/lib.sh" \
+    && pass "qual_ensure_root_dir creates/re-asserts root:root MODE and rechecks the path" \
+    || fail "qual_ensure_root_dir does not create/re-assert root:root MODE"
+grep -q '^qual_assert_private_dir()' "${QUAL}/lib.sh" \
+    && pass "lib.sh defines the mktemp/sticky-parent private-dir assertion" \
+    || fail "lib.sh lacks qual_assert_private_dir"
+grep -q '^qual_assert_root_owned_file()' "${QUAL}/lib.sh" \
+    && grep -qF 'qual_check_path "$parent" "${label} parent"' "${QUAL}/lib.sh" \
+    && pass "qual_assert_root_owned_file checks the file and its ancestors" \
+    || fail "lib.sh lacks the root-owned executable assertion"
+
+# Unit-test the pure decision helper with synthetic identities (no chv account
+# needed). 0 = unsafe with a reason; 1 = safe with no output.
+unit_fn="$(sed -n '/^qual_component_unsafe_reason()/,/^}/p' "${QUAL}/lib.sh")"
+if [ -z "$unit_fn" ]; then
+    fail "could not extract qual_component_unsafe_reason for the unit matrix"
+else
+    run_component() {
+        bash -c '
+            set -u
+            eval "$1"
+            shift
+            qual_component_unsafe_reason "$@"
+        ' _ "$unit_fn" "$@"
+    }
+    expect_unsafe() {
+        local desc="$1" out rc
+        shift
+        if out="$(run_component "$@" 2>&1)"; then
+            rc=0
+        else
+            rc=$?
+        fi
+        if [ "$rc" -eq 0 ] && [ -n "$out" ]; then
+            pass "component decision: ${desc} is unsafe (${out})"
+        else
+            fail "component decision: ${desc} was accepted (rc=${rc}, output='${out}')"
+        fi
+    }
+    expect_safe() {
+        local desc="$1" out rc
+        shift
+        if out="$(run_component "$@" 2>&1)"; then
+            rc=0
+        else
+            rc=$?
+        fi
+        if [ "$rc" -eq 1 ] && [ -z "$out" ]; then
+            pass "component decision: ${desc} is safe"
+        else
+            fail "component decision: ${desc} was rejected (rc=${rc}, output='${out}')"
+        fi
+    }
+    expect_unsafe "chv owner 0550 (non-root owner)" 997 997 0550 directory 997 997
+    expect_unsafe "chv owner 0555 (non-root owner)" 997 997 0555 directory 997 997
+    expect_unsafe "chv owner 0000 (non-root owner)" 997 997 0000 directory 997 997
+    expect_unsafe "nobody owner 0755 (non-root owner)" 65534 65534 0755 directory 997
+    expect_unsafe "group-write via a chv group" 0 997 0775 directory 997 997
+    expect_unsafe "other-write" 0 0 0757 directory 997
+    expect_safe "root-owned 0755 directory" 0 0 0755 directory 997 997
+    expect_unsafe "root-owned 0775 group-write" 0 0 0775 directory 997
+    expect_unsafe "symlink component" 0 0 0777 "symbolic link" 997
+
+    # Policy messages must name the owner and call out chv specifically.
+    chv_msg="$(run_component 997 997 0555 directory 997 997 2>&1 || true)"
+    case "$chv_msg" in
+        *'non-root chv'*) pass "component decision names a non-root chv owner" ;;
+        *) fail "component decision did not name a non-root chv owner: ${chv_msg}" ;;
+    esac
+    other_msg="$(run_component 65534 65534 0755 directory 997 2>&1 || true)"
+    case "$other_msg" in
+        *'non-root uid 65534'*) pass "component decision names a non-root owner uid" ;;
+        *) fail "component decision did not name a non-root owner uid: ${other_msg}" ;;
+    esac
+fi
+
+# Regression for the #1033 review blocker: qual_check_path used to assign the
+# helper's output in a bare command substitution. The helper returns 1 for a
+# SAFE component, so every `set -e` entrypoint aborted silently at the first
+# safe ancestor. Source the real library under `set -euo pipefail` and walk a
+# known root-owned path; it must survive.
+if set_e_out="$(bash -euo pipefail -c '
+        set -e
+        source "$1"
+        qual_check_path /var/lib "set-e safe probe"
+    ' _ "${QUAL}/lib.sh" 2>&1)"; then
+    pass "qual_check_path survives a safe component under set -euo pipefail"
+else
+    set_e_rc=$?
+    fail "qual_check_path aborted on a safe component under set -euo pipefail (rc=${set_e_rc}): ${set_e_out}"
+fi
+
+# Integration-test the path checker against the real filesystem. With the
+# root-owner policy a runner-owned temp dir (GitHub-hosted uid 1001) must be
+# refused as non-root-owned; only a root-owned 0755 dir may pass. A
+# nobody-owned 0755/0777 dir must also fail when running as root.
+path_fn="$(sed -n '/^qual_component_unsafe_reason()/,/^}/p; /^qual_chv_identity()/,/^}/p; /^qual_check_path()/,/^}/p' "${QUAL}/lib.sh")"
+if [ -z "$path_fn" ]; then
+    fail "could not extract qual_check_path for the integration check"
+else
+    check_path() {
+        bash -c '
+            set -u
+            qual_die() { printf "%s\n" "$*" >&2; exit 1; }
+            eval "$1"
+            qual_check_path "$2" "test path"
+        ' _ "$path_fn" "$1" 2>&1
+    }
+    good_dir="$(mktemp -d "${REPO_ROOT}/.qual-invariants.XXXXXX")"
+    chmod 0755 "$good_dir"
+    set +e
+    good_out="$(check_path "$good_dir")"
+    good_rc=$?
+    set -e
+    owner_uid="$(stat -c '%u' "$good_dir")"
+    if [ "$owner_uid" = "0" ]; then
+        if [ "$good_rc" -eq 0 ]; then
+            pass "path checker accepts a root-owned 0755 temp dir"
+        else
+            fail "path checker rejected a root-owned 0755 dir ${good_dir}: ${good_out}"
+        fi
+    elif [ "$good_rc" -ne 0 ] \
+        && printf '%s' "$good_out" | grep -qE 'non-root (chv|uid)'; then
+        # GitHub-hosted runners have no chv account and run the harness as a
+        # non-root uid. The runner-owned temp dir must be refused by the
+        # root-owner rule, not accepted as "non-chv 0755".
+        pass "path checker fails closed for a runner-owned non-root 0755 dir"
+    else
+        fail "path checker did not refuse a runner-owned non-root dir (rc=${good_rc}): ${good_out}"
+    fi
+    rm -rf -- "$good_dir"
+
+    # Entrypoint-level smoke: the extracted function must also survive a safe
+    # path under plain `bash -e` (no harness `if` wrapper hiding the status).
+    if smoke_out="$(bash -e -c '
+            qual_die() { printf "%s\n" "$*" >&2; exit 1; }
+            eval "$1"
+            qual_check_path /var/lib "set-e entrypoint smoke"
+        ' _ "$path_fn" 2>&1)"; then
+        pass "extracted qual_check_path survives a safe path under bash -e"
+    else
+        smoke_rc=$?
+        fail "extracted qual_check_path aborted on a safe path under bash -e (rc=${smoke_rc}): ${smoke_out}"
+    fi
+
+    if [ "$(id -u)" -eq 0 ] && id nobody >/dev/null 2>&1; then
+        bad_dir="$(mktemp -d "${REPO_ROOT}/.qual-invariants.XXXXXX")"
+        chown nobody:nogroup "$bad_dir" 2>/dev/null || chown nobody:nobody "$bad_dir"
+        chmod 0755 "$bad_dir"
+        set +e
+        bad_out="$(check_path "$bad_dir")"
+        bad_rc=$?
+        set -e
+        if [ "$bad_rc" -ne 0 ] && printf '%s' "$bad_out" | grep -q 'non-root uid'; then
+            pass "path checker refuses a nobody-owned 0755 dir even though it is not writable"
+        else
+            fail "path checker accepted a nobody-owned 0755 dir (rc=${bad_rc}): ${bad_out}"
+        fi
+        # qual_ensure_root_dir must also refuse to adopt a pre-existing
+        # wrong-owner dir (the exact --test-dir/evidence-dir regression).
+        set +e
+        ensure_out="$(bash -c '
+                qual_die() { printf "%s\n" "$*" >&2; exit 1; }
+                source "$1"
+                qual_ensure_root_dir "$2" "pre-existing dir test" 0700
+            ' _ "${QUAL}/lib.sh" "$bad_dir" 2>&1)"
+        ensure_rc=$?
+        set -e
+        if [ "$ensure_rc" -ne 0 ] \
+            && printf '%s' "$ensure_out" | grep -q 'pre-existing directory is not root-owned'; then
+            pass "qual_ensure_root_dir refuses a pre-existing wrong-owner dir"
+        else
+            fail "qual_ensure_root_dir adopted a pre-existing wrong-owner dir (rc=${ensure_rc}): ${ensure_out}"
+        fi
+        rm -rf -- "$bad_dir"
+    else
+        printf 'skip: nobody-owned wrong-owner legs require root (current uid %s)\n' "$(id -u)" >&2
+    fi
+fi
+
+# Every root-run script that creates the qual tree (or a subdir) must use the
+# checked/root-owned creator, and the scenarios must create evidence the same
+# way.
+for f in env-preflight.sh nightly-run.sh clean-install.sh fresh-host.sh \
+    install-sh-leg.sh patch-guest-image.sh; do
+    grep -qF 'qual_ensure_root_dir "$CHV_QUAL_ROOT" "qualification root"' "${QUAL}/${f}" \
+        && pass "${f} creates the qual root through qual_ensure_root_dir" \
+        || fail "${f} creates the qual root without the root-owned invariant"
+done
+grep -qF 'qual_ensure_root_dir "${CHV_QUAL_ROOT}/bin" "qualification bin dir"' "$preflight" \
+    && grep -qF 'qual_ensure_root_dir "${CHV_QUAL_ROOT}/images" "qualification images dir"' "$preflight" \
+    && grep -qF 'qual_ensure_root_dir "${CHV_QUAL_ROOT}/target" "qualification target dir"' "$preflight" \
+    && pass "env-preflight root-owns bin, images, and target before staging" \
+    || fail "env-preflight does not root-own bin/images/target"
+for f in m4.3-lifecycle.sh m4.4-network.sh m4.5-storage.sh m4.6-migration.sh \
+    m4.7-faults.sh m4.8-perf-soak.sh; do
+    grep -qF 'qual_ensure_root_dir "$EVIDENCE_DIR" "scenario evidence dir"' "${QUAL}/${f}" \
+        && pass "${f} creates its evidence dir root-owned" \
+        || fail "${f} creates its evidence dir with a bare mkdir"
+done
+
+# deploy.sh must check BINARY_DIR and each staged binary before execution.
+grep -qF 'qual_check_path "$CHV_QUAL_ROOT" "CHV_QUAL_ROOT"' "$deploy" \
+    && grep -qF 'qual_check_path "$BINARY_DIR" "BINARY_DIR"' "$deploy" \
+    && pass "deploy.sh path-checks CHV_QUAL_ROOT and BINARY_DIR before start" \
+    || fail "deploy.sh does not path-check the qual/binary roots"
+check_line="$(grep -n 'qual_check_path "$BINARY_DIR"' "$deploy" | head -1 | cut -d: -f1)"
+first_exec_line="$(grep -n '^"\${BINARY_DIR}/chv-controlplane"' "$deploy" | head -1 | cut -d: -f1)"
+if [ -n "$check_line" ] && [ -n "$first_exec_line" ] && [ "$check_line" -lt "$first_exec_line" ]; then
+    pass "deploy.sh checks BINARY_DIR before the first candidate exec"
+else
+    fail "deploy.sh can exec a candidate before checking BINARY_DIR"
+fi
+assert_calls="$(grep -c 'qual_assert_root_owned_file' "$deploy" || true)"
+if [ "$assert_calls" -ge 6 ]; then
+    pass "deploy.sh asserts root ownership before staged-binary execution (${assert_calls} call sites)"
+else
+    fail "deploy.sh has only ${assert_calls} root-owned binary assertions"
+fi
+grep -qF 'install -m 0755 -o root -g root "${CHV_QUAL_ROOT}/target/release/${b}"' "$preflight" \
+    && grep -qF 'qual_write_root_file "${CHV_QUAL_ROOT}/bin/CANDIDATE_SHA" "$REPO_SHA"' "$preflight" \
+    && pass "env-preflight installs candidates and CANDIDATE_SHA root-owned" \
+    || fail "env-preflight staging is not root-owned"
+
+# Guest image: no predictable .part under the qual tree; download in a
+# root-only mktemp -d and install through the exclusive-descriptor writer.
+if grep -qF 'GUEST_PATH}.part' "$preflight"; then
+    fail "env-preflight still stages the guest image at a predictable .part path"
+else
+    pass "env-preflight no longer uses a predictable guest-image .part path"
+fi
+grep -qF 'GUEST_TMP_DIR="$(mktemp -d /tmp/chv-qual-guest.XXXXXXXX)"' "$preflight" \
+    && grep -qF 'chmod 0700 "$GUEST_TMP_DIR"' "$preflight" \
+    && pass "env-preflight downloads the guest image into a root-only 0700 temp dir" \
+    || fail "env-preflight has no root-only guest-image temp dir"
+grep -qF 'qual_atomic_install "$GUEST_TMP" "$GUEST_PATH" 1 "" "$GUEST_SHA"' "$preflight" \
+    && pass "env-preflight installs the verified guest image through the exclusive writer" \
+    || fail "env-preflight does not install the guest image through the exclusive writer"
+if grep -qE 'curl .*-o "\$GUEST_PATH"' "$preflight"; then
+    fail "env-preflight lets curl write the guest image directly"
+else
+    pass "env-preflight never lets curl write the final guest image path"
+fi
+grep -qF 'GUEST_SHA256="${GUEST_SHA256:-}"' "$preflight" \
+    && grep -qF 'guest seed image digest mismatch: expected ${GUEST_SHA256}' "$preflight" \
+    && pass "env-preflight supports an optional GUEST_SHA256 pin" \
+    || fail "env-preflight lacks the optional guest-image digest pin"
+
+
 # quick-install.sh is a supported install path and must provision the same pin
 # instead of leaving firmware to the (warning-only) package postinstall.
 grep -q '^install_firmware()' "$quick_installer" \
@@ -1706,6 +2002,685 @@ if grep -q 'rust-hypervisor-firmware/releases' "$quick_installer"; then
     fail "quick install still downloads rust-hypervisor-firmware"
 else
     pass "quick install does not download rust-hypervisor-firmware"
+fi
+
+# ---------------------------------------------------------------------------
+# Review hardening (#1044): root-owner policy, output roots, cache inputs
+# ---------------------------------------------------------------------------
+# Blocker: qual_component_unsafe_reason returns 1 for a SAFE component. A bare
+# `reason=$(...)` assignment aborts every `set -e` entrypoint at the first safe
+# ancestor, which is exactly what happened to env-preflight.sh. Only the
+# if-wrapped form is allowed.
+if grep -qE '^[[:space:]]*reason="\$\(qual_component_unsafe_reason' "${QUAL}/lib.sh"; then
+    fail "qual_check_path still assigns the safe-returning helper outside an if (set -e abort)"
+else
+    pass "qual_check_path has no bare safe-returning helper assignment"
+fi
+grep -q 'if reason="$(qual_component_unsafe_reason' "${QUAL}/lib.sh" \
+    && pass "qual_check_path keeps the helper call in an if condition" \
+    || fail "qual_check_path lost the if-wrapped helper call"
+
+# The policy is now owner-based: a non-root owner is unsafe no matter what the
+# mode says, because the owner can chmod its own entry.
+grep -qF 'if [ "$uid" != "0" ]; then' "${QUAL}/lib.sh" \
+    && pass "component policy refuses every non-root owner regardless of mode" \
+    || fail "component policy still permits a non-root owner"
+
+# Major: failed-test evidence must only come from root-owned 0700 dirs under
+# sticky /tmp; never from a chv-planted name or a followed symlink.
+grep -q '^list_failed_dirs()' "$nightly" \
+    && grep -qF 'find /tmp -maxdepth 1 -type d -name '\''chv-qual-failed-*'\''' "$nightly" \
+    && grep -qF -- '-user 0 -perm 0700 -printf' "$nightly" \
+    && pass "nightly failed-evidence discovery is limited to root-owned 0700 dirs" \
+    || fail "nightly failed-evidence discovery lost the root-owned 0700 filter"
+if grep -qF 'ls -1d /tmp/chv-qual-failed-*' "$nightly"; then
+    fail "nightly still globs /tmp/chv-qual-failed-* with ls"
+else
+    pass "nightly never lists attacker-plantable /tmp/chv-qual-failed-* names"
+fi
+grep -qF 'failed_before="$(list_failed_dirs)"' "$nightly" \
+    && pass "nightly before-snapshot uses the same verified failed-dir filter" \
+    || fail "nightly before-snapshot bypasses the failed-dir filter"
+[ "$(grep -cF 'qual_ensure_root_dir "$dest" "failed test tree destination"' "$nightly" || true)" -ge 2 ] \
+    && pass "nightly refuses a foreign/symlinked failed-artifact destination before and after clearing" \
+    || fail "nightly does not re-verify the failed-artifact destination"
+grep -qF 'qual_check_path "$QUAL_ARTIFACT_ROOT" "QUAL_ARTIFACT_ROOT"' "$nightly" \
+    && grep -qF 'qual_ensure_root_dir "$QUAL_ARTIFACT_ROOT" "artifact root"' "$nightly" \
+    && grep -qF 'qual_ensure_root_dir "${QUAL_ARTIFACT_ROOT}/failed" "failed-artifact root"' "$nightly" \
+    && pass "nightly validates/creates the artifact root and failed dir root-owned" \
+    || fail "nightly creates a custom QUAL_ARTIFACT_ROOT without the root-owned check"
+artifact_check_line="$(grep -n 'qual_check_path "$QUAL_ARTIFACT_ROOT"' "$nightly" | head -1 | cut -d: -f1)"
+first_result_write="$(grep -n '> "$RESULT_FILE"' "$nightly" | head -1 | cut -d: -f1)"
+if [ -n "$artifact_check_line" ] && [ -n "$first_result_write" ] \
+    && [ "$artifact_check_line" -lt "$first_result_write" ]; then
+    pass "nightly validates the artifact root before the first results write"
+else
+    fail "nightly can write results before validating QUAL_ARTIFACT_ROOT"
+fi
+
+# Major: deploy's test dir is a root-written identity/config tree. The default
+# mktemp leaf is asserted 0700; a custom --test-dir (including
+# --reuse-test-dir) is path-checked and re-created root-owned.
+grep -qF 'qual_assert_private_dir "$TEST_DIR" "test directory" 0700' "$deploy" \
+    && pass "deploy asserts the default mktemp test dir root:root 0700" \
+    || fail "deploy trusts the default mktemp test dir without asserting ownership"
+grep -qF 'qual_check_path "$TEST_DIR" "test directory"' "$deploy" \
+    && grep -qF 'qual_ensure_root_dir "$TEST_DIR" "test directory" 0700' "$deploy" \
+    && pass "deploy path-checks and root-creates a custom test dir" \
+    || fail "deploy creates a custom test dir without the root-owned invariant"
+if grep -qF 'if [ "$REUSE_TEST_DIR" = true ]' "$deploy"; then
+    fail "deploy lets --reuse-test-dir bypass the test-dir ownership check"
+else
+    pass "deploy does not exempt --reuse-test-dir from ownership checks"
+fi
+if grep -qF 'chmod 0700 "$TEST_DIR"' "$deploy"; then
+    fail "deploy still relies on a bare chmod for the test dir"
+else
+    pass "deploy no longer relies on a bare chmod for the test dir"
+fi
+grep -qF 'if [ -e "$kept" ] || [ -L "$kept" ]; then' "$deploy" \
+    && pass "deploy refuses a pre-existing failed-test destination instead of writing through it" \
+    || fail "deploy can write through a pre-existing /tmp/chv-qual-failed-* entry"
+
+# Major: fresh-host must validate a custom --evidence-dir before the first
+# results write, and every base tarball extraction is root-owned.
+grep -qF 'qual_check_path "$EVIDENCE_DIR" "evidence dir"' "$fresh" \
+    && grep -qF 'qual_ensure_root_dir "$EVIDENCE_DIR" "evidence dir"' "$fresh" \
+    && pass "fresh-host path-checks and root-creates the evidence dir" \
+    || fail "fresh-host accepts an arbitrary --evidence-dir"
+evidence_check_line="$(grep -n 'qual_check_path "$EVIDENCE_DIR"' "$fresh" | head -1 | cut -d: -f1)"
+first_results_write="$(grep -n '> "$RESULTS"' "$fresh" | head -1 | cut -d: -f1)"
+if [ -n "$evidence_check_line" ] && [ -n "$first_results_write" ] \
+    && [ "$evidence_check_line" -lt "$first_results_write" ]; then
+    pass "fresh-host validates the evidence dir before the first results write"
+else
+    fail "fresh-host writes results before validating --evidence-dir"
+fi
+if grep -qF 'mkdir -p "$EVIDENCE_DIR"' "$fresh"; then
+    fail "fresh-host still creates --evidence-dir with a bare mkdir"
+else
+    pass "fresh-host never creates --evidence-dir with a bare mkdir"
+fi
+fresh_asserts="$(grep -cF 'qual_assert_root_owned_file "$BASE_TARBALL"' "$fresh" || true)"
+if [ "$fresh_asserts" -ge 3 ]; then
+    pass "fresh-host asserts the cached base tarball before every tar read/extract"
+else
+    fail "fresh-host has only ${fresh_asserts} cached-base assertions"
+fi
+clean_asserts="$(grep -cF 'qual_assert_root_owned_file "$BASE_TARBALL"' "${QUAL}/clean-install.sh" || true)"
+if [ "$clean_asserts" -ge 2 ]; then
+    pass "clean-install asserts the cached base tarball after creating and before extracting it"
+else
+    fail "clean-install has only ${clean_asserts} cached-base assertions"
+fi
+grep -qF 'qual_assert_root_owned_file "$BASE_TARBALL" "cached base tarball"' "${QUAL}/install-sh-leg.sh" \
+    && grep -qF 'tar -C "$ROOT" -xzf "$BASE_TARBALL"' "${QUAL}/install-sh-leg.sh" \
+    && pass "install-sh-leg asserts the cached base tarball before extraction" \
+    || fail "install-sh-leg extracts the cached base tarball without an ownership check"
+grep -qF 'qual_assert_root_owned_file "${ROOT}/root/${TARBALL_BASE}" "staged release tarball"' "${QUAL}/install-sh-leg.sh" \
+    && grep -qF 'tar -xzf "${ROOT}/root/${TARBALL_BASE}" -C "$tmpdir"' "${QUAL}/install-sh-leg.sh" \
+    && pass "install-sh-leg extracts the root-owned staged release tarball for parity" \
+    || fail "install-sh-leg extracts an operator path as root for the parity check"
+
+# Major: host-safety's --dump and CANDIDATE_SHA inputs.
+host_safety="${QUAL}/host-safety.sh"
+grep -qF 'DUMP_DIR="$(dirname -- "$DUMP_PATH")"' "$host_safety" \
+    && grep -qF 'qual_check_path "$DUMP_DIR" "host-safety dump dir"' "$host_safety" \
+    && grep -qF 'qual_ensure_root_dir "$DUMP_DIR" "host-safety evidence dir" 0755' "$host_safety" \
+    && pass "host-safety validates and root-creates a custom dump directory" \
+    || fail "host-safety creates a custom --dump directory without validation"
+grep -qF 'qual_assert_root_owned_file "$DUMP_PATH" "host-safety dump"' "$host_safety" \
+    && grep -qF 'qual_write_root_file "$DUMP_PATH" ""' "$host_safety" \
+    && pass "host-safety refuses a foreign dump file and writes it root-owned" \
+    || fail "host-safety writes a pre-existing --dump path directly"
+grep -qF 'qual_assert_root_owned_file "${CHV_QUAL_ROOT}/bin/CANDIDATE_SHA" "candidate SHA marker"' "$host_safety" \
+    && pass "host-safety asserts the CANDIDATE_SHA marker root-owned before reading it" \
+    || fail "host-safety reads CANDIDATE_SHA without an ownership check"
+if grep -qF 'mkdir -p "$(dirname "$DUMP_PATH")"' "$host_safety"; then
+    fail "host-safety still creates the dump dir with a bare mkdir"
+else
+    pass "host-safety never creates the dump dir with a bare mkdir"
+fi
+
+# Minor: the patched guest image is root-written from a root-owned seed.
+patch_script="${QUAL}/patch-guest-image.sh"
+grep -qF 'qual_assert_root_owned_file "$SEED" "stock seed image"' "$patch_script" \
+    && grep -qF 'qual_assert_root_owned_file "$OUT" "patched guest image"' "$patch_script" \
+    && pass "patch-guest-image asserts the seed and reused output root-owned" \
+    || fail "patch-guest-image consumes a seed/output without an ownership check"
+[ "$(grep -cF 'qual_assert_root_owned_file "$OUT" "patched guest image"' "$patch_script" || true)" -ge 3 ] \
+    && pass "patch-guest-image re-asserts the output after writing it" \
+    || fail "patch-guest-image does not re-assert the written output"
+
+# Nit: the staging comment must describe the new cache-input guarantee.
+if grep -qF 'the pre-existing' "$fresh" && grep -qF 'deferred to #1033' "$fresh"; then
+    fail "fresh-host still claims the qual-tree staging exposure is deferred"
+else
+    pass "fresh-host staging comment no longer defers the cache-input exposure"
+fi
+grep -qF 'cache input' "$fresh" \
+    && pass "fresh-host comment describes the root-owned cache-input boundary" \
+    || fail "fresh-host comment does not describe the cache-input boundary"
+
+# Docs/CHANGELOG must state the owner-based policy and the cache caveat.
+grep -qF 'not root-owned' "${REPO_ROOT}/CHANGELOG.md" \
+    && pass "CHANGELOG records that any non-root-owned component is refused" \
+    || fail "CHANGELOG still describes only chv-owned/chv-writable components"
+grep -qF 'not owned by root' "${REPO_ROOT}/docs/release/self-hosted-runner-requirements.md" \
+    && grep -qF 'does' "${REPO_ROOT}/docs/release/self-hosted-runner-requirements.md" \
+    && grep -qF 'not** make previously `chv`-controlled bytes trustworthy' "${REPO_ROOT}/docs/release/self-hosted-runner-requirements.md" \
+    && pass "runner requirements document the owner policy and non-trustworthy migrated caches" \
+    || fail "runner requirements do not document the cache-ownership caveat"
+
+# Behavioural check: list_failed_dirs must ignore runner-owned entries and
+# root-owned dirs that are not exactly 0700.
+list_fn="$(sed -n '/^list_failed_dirs()/,/^}/p' "$nightly")"
+if [ -z "$list_fn" ]; then
+    fail "could not extract list_failed_dirs for the behavioural check"
+else
+    probe="chv-qual-failed-invariants-$$-${RANDOM:-0}"
+    probe_dir="/tmp/${probe}"
+    mkdir -m 0700 "$probe_dir" 2>/dev/null
+    list_out="$(bash -c 'eval "$1"; list_failed_dirs' _ "$list_fn" 2>/dev/null)"
+    if [ "$(stat -c '%u' "$probe_dir" 2>/dev/null)" = "0" ]; then
+        printf '%s\n' "$list_out" | grep -Fxq -- "$probe_dir" \
+            && pass "failed-dir discovery accepts a root-owned 0700 directory" \
+            || fail "failed-dir discovery ignored a root-owned 0700 directory"
+        chmod 0755 "$probe_dir"
+        list_out="$(bash -c 'eval "$1"; list_failed_dirs' _ "$list_fn" 2>/dev/null)"
+        printf '%s\n' "$list_out" | grep -Fxq -- "$probe_dir" \
+            && fail "failed-dir discovery accepted a root-owned 0755 directory" \
+            || pass "failed-dir discovery refuses a root-owned directory with extra access"
+    else
+        if printf '%s\n' "$list_out" | grep -Fxq -- "$probe_dir"; then
+            fail "failed-dir discovery accepted a runner-owned directory"
+        else
+            pass "failed-dir discovery refuses a runner-owned directory"
+        fi
+    fi
+    ln -s /etc/passwd "${probe_dir}.link" 2>/dev/null || true
+    list_out="$(bash -c 'eval "$1"; list_failed_dirs' _ "$list_fn" 2>/dev/null)"
+    if printf '%s\n' "$list_out" | grep -Fq -- "${probe_dir}.link"; then
+        fail "failed-dir discovery followed a symlink"
+    else
+        pass "failed-dir discovery never follows a symlink entry"
+    fi
+    rm -rf -- "$probe_dir" "${probe_dir}.link"
+fi
+
+# Behavioural check: preserve_failed_dirs must keep non-secret diagnostics but
+# never publish deployment.map (ADMIN_PASSWORD), *.toml (JWT secret), or key
+# material into the world-readable artifact. The copy filter runs against a
+# user-owned temp tree by stubbing list_failed_dirs/qual_ensure_root_dir, so it
+# is exercised in hosted CI (uid 1001) as well as on the root runner.
+preserve_fn="$(sed -n '/^preserve_failed_dirs()/,/^}/p' "$nightly")"
+if [ -z "$preserve_fn" ]; then
+    fail "could not extract preserve_failed_dirs for the secret-exclusion check"
+else
+    preserve_base="$(mktemp -d "${REPO_ROOT}/.qual-invariants.XXXXXX")"
+    failed_tree="${preserve_base}/chv-qual-failed-probe"
+    preserve_artifacts="${preserve_base}/artifacts"
+    mkdir -p "$failed_tree" "$preserve_artifacts"
+    printf 'ADMIN_PASSWORD=TOPSECRET\n' > "$failed_tree/deployment.map"
+    printf 'jwt_secret=SECRET\n' > "$failed_tree/controlplane.toml"
+    printf 'vm boot log\n' > "$failed_tree/vm.log"
+    printf '{"result":"ok"}\n' > "$failed_tree/results.jsonl"
+    printf 'state\n' > "$failed_tree/host-state.txt"
+    # Denylist probes that would match the selector by extension but must be
+    # filtered by the copy-site name check regardless of the selector.
+    printf 'denylisted-secret-log\n' > "$failed_tree/secret.log"
+    printf 'denylisted-token-jsonl\n' > "$failed_tree/agent-token.jsonl"
+    printf 'denylisted-id-log\n' > "$failed_tree/id_ed25519.log"
+    printf 'key\n' > "$failed_tree/tls.key"
+    printf 'pem\n' > "$failed_tree/client.pem"
+    printf 'cert\n' > "$failed_tree/client.crt"
+    printf 'p12\n' > "$failed_tree/bundle.p12"
+    bash -c '
+        eval "$1"
+        failed_dir="$2"
+        QUAL_ARTIFACT_ROOT="$3"
+        list_failed_dirs() { printf "%s\n" "$failed_dir"; }
+        qual_ensure_root_dir() { mkdir -p -- "$1"; }
+        preserve_failed_dirs "" "probe"
+    ' _ "$preserve_fn" "$failed_tree" "$preserve_artifacts" >/dev/null 2>&1
+    preserve_dest="${preserve_artifacts}/failed/probe/$(basename "$failed_tree")"
+    if [ -f "$preserve_dest/vm.log" ] \
+        && grep -qx 'vm boot log' "$preserve_dest/vm.log" \
+        && [ -f "$preserve_dest/results.jsonl" ] \
+        && grep -q '"result":"ok"' "$preserve_dest/results.jsonl" \
+        && [ -f "$preserve_dest/host-state.txt" ]; then
+        pass "failed-tree preservation keeps non-secret logs/state"
+    else
+        fail "failed-tree preservation dropped non-secret logs/state"
+    fi
+    if [ -e "$preserve_dest/deployment.map" ] \
+        || find "$preserve_artifacts" \
+            \( -name 'deployment.map' -o -name '*.toml' \) -print -quit 2>/dev/null \
+            | grep -q . \
+        || grep -Rq 'TOPSECRET' "$preserve_artifacts" 2>/dev/null \
+        || grep -Rq 'jwt_secret=SECRET' "$preserve_artifacts" 2>/dev/null; then
+        fail "failed-tree preservation published deployment.map/TOML secrets"
+    else
+        pass "failed-tree preservation excludes deployment.map/TOML secrets"
+    fi
+    preserve_leak=false
+    for secret_name in tls.key client.pem client.crt bundle.p12 id_ed25519.log \
+        secret.log agent-token.jsonl; do
+        if [ -e "$preserve_dest/$secret_name" ]; then
+            preserve_leak=true
+            fail "failed-tree preservation published key/secret material ${secret_name}"
+        fi
+    done
+    if grep -Rq -- 'denylisted-' "$preserve_artifacts" 2>/dev/null; then
+        preserve_leak=true
+        fail "failed-tree copy-site denylist accepted a secret-named selector match"
+    fi
+    if [ "$preserve_leak" = false ]; then
+        pass "failed-tree copy-site denylist excludes key/token/secret names"
+    fi
+    rm -rf -- "$preserve_base"
+fi
+
+# Behavioural check: qual_assert_root_owned_file refuses a wrong-owner file, a
+# symlink, and a group/other-writable file.
+if [ "$(id -u)" -eq 0 ] && id nobody >/dev/null 2>&1; then
+    assert_probe="$(mktemp -d "${REPO_ROOT}/.qual-invariants.XXXXXX")"
+    bad_file="${assert_probe}/foreign"
+    : > "$bad_file"
+    chown nobody:nogroup "$bad_file" 2>/dev/null || chown nobody:nobody "$bad_file"
+    chmod 0644 "$bad_file"
+    set +e
+    assert_out="$(bash -c '
+            qual_die() { printf "%s\n" "$*" >&2; exit 1; }
+            source "$1"
+            qual_assert_root_owned_file "$2" "probe"
+        ' _ "${QUAL}/lib.sh" "$bad_file" 2>&1)"
+    assert_rc=$?
+    set -e
+    if [ "$assert_rc" -ne 0 ] && printf '%s' "$assert_out" | grep -q 'not root-owned'; then
+        pass "root-owned artifact assertion refuses a foreign-owned file"
+    else
+        fail "root-owned artifact assertion accepted a foreign-owned file (rc=${assert_rc}): ${assert_out}"
+    fi
+    ln -s /etc/passwd "${assert_probe}/link"
+    set +e
+    assert_out="$(bash -c '
+            qual_die() { printf "%s\n" "$*" >&2; exit 1; }
+            source "$1"
+            qual_assert_root_owned_file "$2" "probe"
+        ' _ "${QUAL}/lib.sh" "${assert_probe}/link" 2>&1)"
+    assert_rc=$?
+    set -e
+    if [ "$assert_rc" -ne 0 ] && printf '%s' "$assert_out" | grep -q 'not a regular file'; then
+        pass "root-owned artifact assertion refuses a symlink"
+    else
+        fail "root-owned artifact assertion accepted a symlink (rc=${assert_rc}): ${assert_out}"
+    fi
+    good_file="${assert_probe}/root-file"
+    : > "$good_file"
+    chmod 0644 "$good_file"
+    set +e
+    assert_out="$(bash -c '
+            qual_die() { printf "%s\n" "$*" >&2; exit 1; }
+            source "$1"
+            qual_assert_root_owned_file "$2" "probe"
+        ' _ "${QUAL}/lib.sh" "$good_file" 2>&1)"
+    assert_rc=$?
+    set -e
+    if [ "$assert_rc" -eq 0 ] && [ -z "$assert_out" ]; then
+        pass "root-owned artifact assertion accepts a root:root 0644 file in a root-owned tree"
+    else
+        fail "root-owned artifact assertion rejected a valid root-owned file (rc=${assert_rc}): ${assert_out}"
+    fi
+    rm -rf -- "$assert_probe"
+else
+    printf 'skip: foreign-owner/symlink artifact legs require root and a nobody account\n' >&2
+fi
+
+# Behavioural check: qual_ensure_root_dir creates the whole missing chain
+# root:root with the requested mode and rejects a symlink leaf.
+if [ "$(id -u)" -eq 0 ]; then
+    ensure_base="$(mktemp -d "${REPO_ROOT}/.qual-invariants.XXXXXX")"
+    set +e
+    ensure_out="$(bash -c '
+            qual_die() { printf "%s\n" "$*" >&2; exit 1; }
+            source "$1"
+            qual_ensure_root_dir "$2" "probe chain" 0700
+        ' _ "${QUAL}/lib.sh" "${ensure_base}/a/b" 2>&1)"
+    ensure_rc=$?
+    set -e
+    parent_mode="$(stat -c '%a' "${ensure_base}/a" 2>/dev/null || true)"
+    if [ "$ensure_rc" -eq 0 ] \
+        && [ "$(stat -c '%u' "${ensure_base}/a")" = "0" ] \
+        && [ -n "$parent_mode" ] && (( (8#$parent_mode & 8#022) == 0 )) \
+        && [ "$(stat -c '%u:%g:%a' "${ensure_base}/a/b")" = "0:0:700" ]; then
+        pass "qual_ensure_root_dir creates root-owned non-writable parents and a root:root 0700 leaf"
+    else
+        fail "qual_ensure_root_dir chain creation failed (rc=${ensure_rc}): ${ensure_out}"
+    fi
+    ln -s /etc "${ensure_base}/link"
+    set +e
+    ensure_out="$(bash -c '
+            qual_die() { printf "%s\n" "$*" >&2; exit 1; }
+            source "$1"
+            qual_ensure_root_dir "$2" "probe symlink" 0700
+        ' _ "${QUAL}/lib.sh" "${ensure_base}/link" 2>&1)"
+    ensure_rc=$?
+    set -e
+    if [ "$ensure_rc" -ne 0 ] && printf '%s' "$ensure_out" | grep -q 'symlink'; then
+        pass "qual_ensure_root_dir refuses a symlink leaf"
+    else
+        fail "qual_ensure_root_dir accepted a symlink leaf (rc=${ensure_rc}): ${ensure_out}"
+    fi
+    rm -rf -- "$ensure_base"
+else
+    printf 'skip: root:root chain-creation leg requires root\n' >&2
+fi
+
+# ---------------------------------------------------------------------------
+# Re-review (#1044 round 3): reused-dir symlink write-through, artifact roots,
+# dangling base-tarball symlinks
+# ---------------------------------------------------------------------------
+grep -q '^qual_assert_tree_root_owned()' "${QUAL}/lib.sh" \
+    && pass "lib.sh defines the recursive root-owned tree assertion" \
+    || fail "lib.sh lacks qual_assert_tree_root_owned"
+grep -q '^qual_unlink_output()' "${QUAL}/lib.sh" \
+    && pass "lib.sh defines the unlink-before-write output helper" \
+    || fail "lib.sh lacks qual_unlink_output"
+grep -qF 'local dest="$1" content="$2" mode="${3:-0644}"' "${QUAL}/lib.sh" \
+    && pass "qual_write_root_file supports a caller-selected mode (0600 secrets)" \
+    || fail "qual_write_root_file cannot write a 0600 secret"
+
+# deploy.sh must recursively validate a pre-existing custom TEST_DIR before the
+# non-empty/reuse check and before any output is written.
+grep -qF 'qual_assert_tree_root_owned "$TEST_DIR" "test directory"' "$deploy" \
+    && pass "deploy recursively validates an existing/reused test dir" \
+    || fail "deploy trusts an existing/reused test dir with planted entries"
+tree_line="$(grep -n 'qual_assert_tree_root_owned "$TEST_DIR"' "$deploy" | head -1 | cut -d: -f1)"
+reuse_line="$(grep -n 'if \[ -d "$TEST_DIR" \] && \[ "$REUSE_TEST_DIR" != true \]' "$deploy" | head -1 | cut -d: -f1)"
+baseline_line="$(grep -n 'qual_unlink_output "${TEST_DIR}/links.before"' "$deploy" | head -1 | cut -d: -f1)"
+if [ -n "$tree_line" ] && [ -n "$reuse_line" ] && [ -n "$baseline_line" ] \
+    && [ "$tree_line" -lt "$reuse_line" ] && [ "$tree_line" -lt "$baseline_line" ]; then
+    pass "deploy tree validation precedes the reuse check and the first output write"
+else
+    fail "deploy can reuse/write a test dir before the recursive validation"
+fi
+
+# Root-generated files are unlinked before the first truncating write.
+deploy_unlinks="deployment.map controlplane.toml agent.toml stord.toml nwd.toml \
+links.before nft-tables.before nwd-runtime-dir.before netns.before"
+if grep -qF 'qual_unlink_output "$MAP_FILE" "deployment map"' "$deploy" \
+    && grep -qF 'qual_unlink_output "${TEST_DIR}/controlplane.toml" "control-plane config"' "$deploy" \
+    && grep -qF 'qual_unlink_output "${TEST_DIR}/agent.toml" "agent config"' "$deploy" \
+    && grep -qF 'qual_unlink_output "${TEST_DIR}/stord.toml" "stord config"' "$deploy" \
+    && grep -qF 'qual_unlink_output "${TEST_DIR}/nwd.toml" "nwd config"' "$deploy" \
+    && grep -qF 'qual_unlink_output "${TEST_DIR}/links.before" "links baseline"' "$deploy" \
+    && grep -qF 'qual_unlink_output "${TEST_DIR}/nft-tables.before" "nft baseline"' "$deploy" \
+    && grep -qF 'qual_unlink_output "${TEST_DIR}/nwd-runtime-dir.before" "nwd runtime-dir baseline"' "$deploy" \
+    && grep -qF 'qual_unlink_output "${TEST_DIR}/netns.before" "netns baseline"' "$deploy"; then
+    pass "deploy unlinks every fixed-name root output before writing it (${deploy_unlinks})"
+else
+    fail "deploy can truncate a pre-existing symlink at a fixed output path"
+fi
+grep -qF 'rm -rf -- "$certs_dir" "$logs_dir"' "$deploy" \
+    && grep -qF 'qual_ensure_root_dir "$certs_dir" "certificate dir" 0755' "$deploy" \
+    && grep -qF 'qual_ensure_root_dir "$logs_dir" "log dir" 0755' "$deploy" \
+    && pass "deploy recreates certs/logs root-owned instead of writing through leftovers" \
+    || fail "deploy writes certs/logs into a pre-existing directory"
+grep -qF 'qual_write_root_file "${agent_dir}/bootstrap-token" "$BOOTSTRAP_TOKEN" 0600' "$deploy" \
+    && grep -qF 'qual_write_root_file "$MIGRATION_SIGNING_SECRET_FILE"' "$deploy" \
+    && pass "deploy writes bootstrap/migration secrets exclusively as root 0600" \
+    || fail "deploy still writes a secret through a pre-existing path"
+grep -qF 'qual_assert_root_owned_file "$MAP_FILE" "deployment map"' "$deploy" \
+    && pass "deploy asserts the final deployment map root-owned 0600" \
+    || fail "deploy does not assert the deployment map after writing"
+grep -qF 'rm -rf -- "$QUAL_CHVCTL_CONFIG_DIR"' "$deploy" \
+    && grep -qF 'qual_ensure_root_dir "$QUAL_CHVCTL_CONFIG_DIR" "chvctl config dir" 0700' "$deploy" \
+    && pass "deploy replaces the chvctl credential store root-owned 0700" \
+    || fail "deploy reuses a pre-existing chvctl credential store"
+
+# nightly-run.sh: recursive artifact-root validation + unlink/recreate outputs.
+grep -qF 'qual_assert_tree_root_owned "$QUAL_ARTIFACT_ROOT" "artifact root"' "$nightly" \
+    && pass "nightly recursively validates an existing artifact root" \
+    || fail "nightly trusts an existing artifact root with planted entries"
+nightly_tree_line="$(grep -n 'qual_assert_tree_root_owned "$QUAL_ARTIFACT_ROOT"' "$nightly" | head -1 | cut -d: -f1)"
+nightly_results_line="$(grep -n 'qual_unlink_output "$RESULT_FILE"' "$nightly" | head -1 | cut -d: -f1)"
+if [ -n "$nightly_tree_line" ] && [ -n "$nightly_results_line" ] \
+    && [ "$nightly_tree_line" -lt "$nightly_results_line" ]; then
+    pass "nightly validates the artifact tree before unlinking/writing outputs"
+else
+    fail "nightly writes an artifact output before the recursive tree check"
+fi
+grep -qF 'qual_unlink_output "$RESULT_FILE" "results file"' "$nightly" \
+    && grep -qF 'qual_unlink_output "$SUMMARY_FILE" "summary file"' "$nightly" \
+    && grep -qF 'rm -rf -- "$LOG_DIR"' "$nightly" \
+    && grep -qF 'qual_ensure_root_dir "$LOG_DIR" "artifact log dir"' "$nightly" \
+    && pass "nightly unlinks results/summary and recreates logs before writing" \
+    || fail "nightly can truncate planted results/summary/log entries"
+grep -qF 'if [ -L "$LANE_LOCK" ] || { [ -e "$LANE_LOCK" ] && [ ! -f "$LANE_LOCK" ]; }; then' "$nightly" \
+    && grep -qF 'qual_assert_root_owned_file "$LANE_LOCK" "lane lock file"' "$nightly" \
+    && pass "nightly refuses a symlinked/special lane lock without unlinking the live lock" \
+    || fail "nightly follows a pre-existing lane-lock symlink"
+
+# Cached base tarball: assert any existing entry (including empty/dangling)
+# before the create branch, and unlink before the create itself.
+for f in clean-install.sh fresh-host.sh; do
+    grep -qF 'if [ -e "$BASE_TARBALL" ] || [ -L "$BASE_TARBALL" ]; then' "${QUAL}/${f}" \
+        && grep -qF 'qual_assert_root_owned_file "$BASE_TARBALL" "cached base tarball"' "${QUAL}/${f}" \
+        && pass "${f} asserts an empty/dangling cached base tarball before creating" \
+        || fail "${f} gates the base-tarball assertion on [ -s ]"
+    grep -qF 'qual_unlink_output "$BASE_TARBALL" "cached base tarball"' "${QUAL}/${f}" \
+        && pass "${f} unlinks the cached base path before tar creates it" \
+        || fail "${f} can create the cached base through a planted symlink"
+    grep -qF 'rm -rf -- "${CHV_QUAL_ROOT}/nspawn-base"' "${QUAL}/${f}" \
+        && pass "${f} clears the debootstrap staging tree before writing it" \
+        || fail "${f} can debootstrap through a planted nspawn-base entry"
+done
+
+# Behavioural: recursive tree validation refuses planted deployment.map/certs
+# symlinks, and unlink-before-write never touches the victim.
+if [ "$(id -u)" -eq 0 ]; then
+    tree_base="$(mktemp -d "${REPO_ROOT}/.qual-invariants.XXXXXX")"
+    victim="${tree_base}/victim"
+    printf 'do-not-touch\n' > "$victim"
+    tree_dir="${tree_base}/reused"
+    mkdir -p "$tree_dir/certs-root" "$tree_dir/guide"
+    : > "$tree_dir/certs-root/ca.crt"
+    : > "$tree_dir/links.before"
+    chmod 0644 "$tree_dir/certs-root/ca.crt" "$tree_dir/links.before"
+    run_tree_check() {
+        bash -c '
+            qual_die() { printf "%s\n" "$*" >&2; exit 1; }
+            source "$1"
+            qual_assert_tree_root_owned "$2" "reused test dir"
+        ' _ "${QUAL}/lib.sh" "$1" 2>&1
+    }
+    if run_tree_check "$tree_dir" >/dev/null 2>&1; then
+        pass "recursive tree check accepts a clean root-owned reused deployment tree"
+    else
+        fail "recursive tree check rejected a clean root-owned deployment tree"
+    fi
+    ln -s "$victim" "$tree_dir/deployment.map"
+    set +e
+    tree_out="$(run_tree_check "$tree_dir")"
+    tree_rc=$?
+    set -e
+    if [ "$tree_rc" -ne 0 ] && printf '%s' "$tree_out" | grep -q 'deployment.map.*symlink'; then
+        pass "recursive tree check refuses a reused-dir deployment.map symlink"
+    else
+        fail "recursive tree check accepted a deployment.map symlink (rc=${tree_rc}): ${tree_out}"
+    fi
+    rm -f "$tree_dir/deployment.map"
+    ln -s "$victim" "$tree_dir/certs"
+    set +e
+    tree_out="$(run_tree_check "$tree_dir")"
+    tree_rc=$?
+    set -e
+    if [ "$tree_rc" -ne 0 ] && printf '%s' "$tree_out" | grep -q 'certs.*symlink'; then
+        pass "recursive tree check refuses a reused-dir certs symlink"
+    else
+        fail "recursive tree check accepted a certs symlink (rc=${tree_rc}): ${tree_out}"
+    fi
+    rm -f "$tree_dir/certs"
+    : > "$tree_dir/group-writable"
+    chmod 0664 "$tree_dir/group-writable"
+    set +e
+    tree_out="$(run_tree_check "$tree_dir")"
+    tree_rc=$?
+    set -e
+    if [ "$tree_rc" -ne 0 ] && printf '%s' "$tree_out" | grep -q 'group-writable'; then
+        pass "recursive tree check refuses a group-writable reused-dir entry"
+    else
+        fail "recursive tree check accepted a group-writable entry (rc=${tree_rc}): ${tree_out}"
+    fi
+    rm -f "$tree_dir/group-writable"
+    : > "$tree_dir/other-writable"
+    chmod 0646 "$tree_dir/other-writable"
+    set +e
+    tree_out="$(run_tree_check "$tree_dir")"
+    tree_rc=$?
+    set -e
+    if [ "$tree_rc" -ne 0 ] && printf '%s' "$tree_out" | grep -q 'other-writable'; then
+        pass "recursive tree check refuses an other-writable reused-dir entry"
+    else
+        fail "recursive tree check accepted an other-writable entry (rc=${tree_rc}): ${tree_out}"
+    fi
+    rm -f "$tree_dir/other-writable"
+    # Candidate-owned VM runtime dirs are root:chv-stord 0775 by design. The
+    # documented agent/vms exception keeps legitimate reuse working while
+    # still refusing symlinks inside it.
+    run_candidate_tree_check() {
+        bash -c '
+            qual_die() { printf "%s\n" "$*" >&2; exit 1; }
+            source "$1"
+            qual_assert_tree_root_owned "$2" "reused test dir" "$3"
+        ' _ "${QUAL}/lib.sh" "$1" "$2" 2>&1
+    }
+    mkdir -p "$tree_dir/agent/vms/vm-1"
+    chmod 0775 "$tree_dir/agent/vms/vm-1"
+    set +e
+    tree_out="$(run_tree_check "$tree_dir")"
+    tree_rc=$?
+    set -e
+    if [ "$tree_rc" -ne 0 ]; then
+        pass "strict tree check still refuses a group-writable candidate VM dir"
+    else
+        fail "strict tree check accepted a group-writable candidate VM dir"
+    fi
+    if run_candidate_tree_check "$tree_dir" "${tree_dir}/agent/vms" >/dev/null 2>&1; then
+        pass "documented agent/vms exception accepts a clean root:chv-stord 0775 VM dir"
+    else
+        fail "documented agent/vms exception rejected a legitimate candidate VM dir"
+    fi
+    ln -s "$victim" "$tree_dir/agent/vms/vm-1/disk.img"
+    set +e
+    tree_out="$(run_candidate_tree_check "$tree_dir" "${tree_dir}/agent/vms")"
+    tree_rc=$?
+    set -e
+    if [ "$tree_rc" -ne 0 ] && printf '%s' "$tree_out" | grep -q 'symlink'; then
+        pass "agent/vms exception still refuses a symlink inside the VM dir"
+    else
+        fail "agent/vms exception accepted a symlink (rc=${tree_rc}): ${tree_out}"
+    fi
+    rm -f "$tree_dir/agent/vms/vm-1/disk.img"
+    rm -rf "$tree_dir/agent"
+    if id nobody >/dev/null 2>&1; then
+        : > "$tree_dir/foreign"
+        chown nobody:nogroup "$tree_dir/foreign" 2>/dev/null || chown nobody:nobody "$tree_dir/foreign"
+        chmod 0644 "$tree_dir/foreign"
+        set +e
+        tree_out="$(run_tree_check "$tree_dir")"
+        tree_rc=$?
+        set -e
+        if [ "$tree_rc" -ne 0 ] && printf '%s' "$tree_out" | grep -q 'not root-owned'; then
+            pass "recursive tree check refuses a foreign-owned reused-dir entry"
+        else
+            fail "recursive tree check accepted a foreign-owned entry (rc=${tree_rc}): ${tree_out}"
+        fi
+        rm -f "$tree_dir/foreign"
+    fi
+    if [ "$(cat "$victim")" = "do-not-touch" ]; then
+        pass "recursive tree refusal never writes through the planted symlinks"
+    else
+        fail "recursive tree refusal modified the symlink victim"
+    fi
+    rm -rf -- "$tree_base"
+else
+    printf 'skip: recursive reused-tree behavioural legs require root\n' >&2
+fi
+
+# Behavioural: unlink-before-write and the 0600 writer never follow a symlink.
+out_base="$(mktemp -d "${REPO_ROOT}/.qual-invariants.XXXXXX")"
+out_victim="${out_base}/victim"
+printf 'victim-original\n' > "$out_victim"
+out_link="${out_base}/summary.md"
+ln -s "$out_victim" "$out_link"
+set +e
+bash -c '
+    qual_die() { printf "%s\n" "$*" >&2; exit 1; }
+    source "$1"
+    qual_unlink_output "$2" "summary file"
+' _ "${QUAL}/lib.sh" "$out_link" 2>/dev/null
+unlink_rc=$?
+set -e
+printf '# new summary\n' > "$out_link"
+if [ "$unlink_rc" -eq 0 ] && [ ! -L "$out_link" ] \
+    && [ "$(cat "$out_victim")" = "victim-original" ] \
+    && grep -q 'new summary' "$out_link"; then
+    pass "unlinking summary.md before writing leaves a symlink victim untouched"
+else
+    fail "unlink-before-write followed the summary.md symlink victim (rc=${unlink_rc})"
+fi
+mkdir -p "${out_base}/dir-output"
+set +e
+bash -c '
+    qual_die() { printf "%s\n" "$*" >&2; exit 1; }
+    source "$1"
+    qual_unlink_output "$2" "dir output"
+' _ "${QUAL}/lib.sh" "${out_base}/dir-output" >/dev/null 2>&1
+dir_rc=$?
+set -e
+if [ "$dir_rc" -ne 0 ]; then
+    pass "unlink-before-write refuses a directory where a file is expected"
+else
+    fail "unlink-before-write accepted a directory output path"
+fi
+rm -rf -- "$out_base"
+
+if [ "$(id -u)" -eq 0 ]; then
+    secret_base="$(mktemp -d "${REPO_ROOT}/.qual-invariants.XXXXXX")"
+    secret_path="${secret_base}/token"
+    bash -c '
+        qual_die() { printf "%s\n" "$*" >&2; exit 1; }
+        source "$1"
+        qual_write_root_file "$2" "s3cret" 0600
+    ' _ "${QUAL}/lib.sh" "$secret_path" || fail "qual_write_root_file 0600 failed"
+    if [ "$(stat -c '%u:%g:%a' "$secret_path" 2>/dev/null)" = "0:0:600" ] \
+        && [ "$(cat "$secret_path")" = "s3cret" ]; then
+        pass "qual_write_root_file writes a root:root 0600 secret"
+    else
+        fail "qual_write_root_file did not produce a root:root 0600 secret"
+    fi
+    # Dangling cached-base symlink: assert refuses instead of following/creating
+    # the target.
+    dangling_victim="${secret_base}/missing-victim"
+    ln -s "$dangling_victim" "${secret_base}/base.tar.gz"
+    set +e
+    bash -c '
+        qual_die() { printf "%s\n" "$*" >&2; exit 1; }
+        source "$1"
+        qual_assert_root_owned_file "$2" "cached base tarball"
+    ' _ "${QUAL}/lib.sh" "${secret_base}/base.tar.gz" >/dev/null 2>&1
+    dangling_rc=$?
+    set -e
+    if [ "$dangling_rc" -ne 0 ] && [ ! -e "$dangling_victim" ]; then
+        pass "a dangling cached-base symlink is refused and its target is not created"
+    else
+        fail "a dangling cached-base symlink was accepted or its target was created"
+    fi
+    rm -rf -- "$secret_base"
+else
+    printf 'skip: 0600 writer/dangling-symlink legs require root\n' >&2
 fi
 
 exit "$rc"

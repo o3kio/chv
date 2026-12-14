@@ -382,6 +382,376 @@ bcrypt_hash() {
 }
 
 # ---------------------------------------------------------------------------
+# Qualification-tree trust boundary (issue #1033)
+# ---------------------------------------------------------------------------
+# Root-run qualification artifacts must not live in a tree the unprivileged
+# `chv` service user can rename or write. `chv` owns /var/lib/chv (0750), so
+# the historical default qualification root under /var/lib/chv let that
+# account swap a staged daemon before deploy.sh executed it as root (root code
+# execution) and swap cached images/firmware before root consumed them
+# (root-only file disclosure). The default root is now /var/lib/chv-qual, and
+# every root-run path is checked component by component before use.
+
+# qual_component_unsafe_reason UID GID MODE TYPE CHV_UID [CHV_GID...]
+#
+# Pure decision helper: no filesystem or user-database access, so the unsafe
+# owner/group/mode matrix is unit-testable without a chv account. Prints the
+# reason a path component is unsafe and returns 0; prints nothing and returns
+# 1 when safe. TYPE is stat(1)'s %F ("directory", "symbolic link", ...); MODE
+# is the octal permission string (e.g. 755 or 0755).
+#
+# Unsafe when:
+#   - the component is not a directory (symlink, file, FIFO, ...)
+#   - the owner is not root (uid 0); a chv-owned component is called out by
+#     name because chv can `chmod u+w` even when the current mode looks
+#     unwritable
+#   - any group-write bit is set (a group containing chv is the named threat;
+#     other group-writable ancestors are refused too because root-run
+#     artifacts must stay 0755 and group members can rename content)
+#   - any other-write bit is set
+qual_component_unsafe_reason() {
+    local uid="$1" gid="$2" mode="$3" type="$4" chv_uid="$5"
+    shift 5
+    local bits g
+
+    if [ "$type" != "directory" ]; then
+        printf '%s, not a directory' "$type"
+        return 0
+    fi
+    case "$mode" in
+        '' | *[!0-7]*)
+            printf 'unparseable mode %s' "$mode"
+            return 0
+            ;;
+    esac
+    # Every component of a root-run qualification tree must be root-owned. A
+    # non-root owner can chmod its own entry, so a currently non-writable chv
+    # component is still attacker-controlled.
+    if [ "$uid" != "0" ]; then
+        if [ -n "$chv_uid" ] && [ "$uid" = "$chv_uid" ]; then
+            printf 'owned by non-root chv (uid %s, mode %s)' "$uid" "$mode"
+        else
+            printf 'owned by non-root uid %s (mode %s)' "$uid" "$mode"
+        fi
+        return 0
+    fi
+    # 8#$mode keeps a leading zero (0755) from being read as decimal.
+    bits=$((8#$mode))
+    if ((bits & 8#0020)); then
+        for g in "$@"; do
+            if [ "$gid" = "$g" ]; then
+                printf 'group %s contains chv and is group-writable (mode %s)' "$gid" "$mode"
+                return 0
+            fi
+        done
+        printf 'group-writable (gid %s, mode %s)' "$gid" "$mode"
+        return 0
+    fi
+    if ((bits & 8#0002)); then
+        printf 'other-writable (mode %s)' "$mode"
+        return 0
+    fi
+    return 1
+}
+
+# qual_component_is_safe UID GID MODE TYPE CHV_UID [CHV_GID...] — 0 if safe.
+qual_component_is_safe() {
+    if qual_component_unsafe_reason "$@" >/dev/null; then
+        return 1
+    fi
+    return 0
+}
+
+# qual_chv_identity — populate QUAL_CHV_UID/QUAL_CHV_GIDS from the account
+# database. Returns 1 (leaving both empty) when the chv user is absent.
+qual_chv_identity() {
+    QUAL_CHV_UID=""
+    QUAL_CHV_GIDS=""
+    if ! QUAL_CHV_UID="$(id -u chv 2>/dev/null)"; then
+        QUAL_CHV_UID=""
+        return 1
+    fi
+    QUAL_CHV_GIDS="$(id -G chv 2>/dev/null || id -g chv 2>/dev/null || true)"
+    return 0
+}
+
+# qual_check_path TARGET [LABEL] — walk every ancestor from / to TARGET and
+# die on the first unsafe component. Every existing component must be
+# root-owned; a not-yet-created TARGET stops at its nearest existing ancestor
+# (the remaining components are created by qual_ensure_root_dir as root).
+# Pathnames are never resolved through symlinks: realpath would follow exactly
+# the links this check exists to reject, so components are lstat'ed from / and
+# a symlink component is fatal.
+qual_check_path() {
+    local target="$1" label="${2:-qualification path}"
+    local chv_uid="" chv_gids="" rest comp prefix type uid gid mode reason
+
+    [ -n "$target" ] || qual_die "${label} is empty"
+    case "$target" in
+        /*) ;;
+        *) qual_die "${label} '${target}' must be an absolute path" ;;
+    esac
+    case "/${target}/" in
+        *'/./'* | *'/../'*)
+            qual_die "${label} '${target}' is not a normalised path ('.'/'..' components are refused)"
+            ;;
+    esac
+
+    if qual_chv_identity; then
+        chv_uid="$QUAL_CHV_UID"
+        chv_gids="$QUAL_CHV_GIDS"
+    fi
+
+    rest="${target#/}"
+    prefix=""
+    while [ -n "$rest" ]; do
+        comp="${rest%%/*}"
+        if [ "$comp" = "$rest" ]; then
+            rest=""
+        else
+            rest="${rest#*/}"
+        fi
+        [ -n "$comp" ] || continue
+        prefix="${prefix}/${comp}"
+        uid="" gid="" mode=""
+        if [ -L "$prefix" ]; then
+            type="symbolic link"
+        elif [ ! -e "$prefix" ]; then
+            break
+        else
+            if ! read -r uid gid mode type <<< "$(stat -c '%u %g %a %F' -- "$prefix" 2>/dev/null)"; then
+                qual_die "cannot stat ${label} component '${prefix}'"
+            fi
+        fi
+        # Keep the call in an `if` condition: the helper returns 1 for a safe
+        # component, and a bare assignment would abort every `set -e`
+        # entrypoint at the first safe ancestor.
+        # shellcheck disable=SC2086  # chv_gids is deliberately a gid list
+        if reason="$(qual_component_unsafe_reason "$uid" "$gid" "$mode" "$type" "$chv_uid" $chv_gids)"; then
+            qual_die "refusing ${label} '${target}': component '${prefix}' is unsafe (${reason}); use a root-owned path outside /var/lib/chv"
+        fi
+    done
+}
+
+# qual_ensure_root_dir DIR [LABEL] [MODE] — fail closed on a symlink or a
+# pre-existing directory with a non-root owner, then create it with
+# `install -d -m MODE -o root -g root` (default 0755) and re-assert
+# root:root MODE after creation (a pathname can be swapped between mkdir and
+# chmod). The full existing path is checked again after creation so parents
+# created by `install -d` are covered too.
+qual_ensure_root_dir() {
+    local dir="$1" label="${2:-qualification directory}" mode="${3:-0755}"
+    local want_mode uid gid actual_mode type
+
+    [ "$(id -u)" -eq 0 ] || qual_die "qual_ensure_root_dir(${dir}) must run as root"
+    [ -n "$dir" ] || qual_die "${label} path is empty"
+    case "$mode" in
+        '' | *[!0-7]*) qual_die "${label} mode '${mode}' is not octal" ;;
+    esac
+    want_mode="$(printf '%o' "$((8#$mode))")"
+    if [ -z "$want_mode" ]; then
+        qual_die "${label} mode '${mode}' is not a usable directory mode"
+    fi
+    if [ -L "$dir" ]; then
+        qual_die "refusing ${label} '${dir}': it is a symlink"
+    fi
+    if [ -e "$dir" ]; then
+        [ -d "$dir" ] || qual_die "refusing ${label} '${dir}': it exists and is not a directory"
+        if ! read -r uid gid actual_mode type <<< "$(stat -c '%u %g %a %F' -- "$dir" 2>/dev/null)"; then
+            qual_die "cannot stat ${label} '${dir}'"
+        fi
+        if [ "$uid" != "0" ]; then
+            qual_die "refusing ${label} '${dir}': pre-existing directory is not root-owned (uid ${uid})"
+        fi
+    fi
+    qual_check_path "$dir" "$label"
+    if [ ! -d "$dir" ]; then
+        install -d -m "$mode" -o root -g root -- "$dir" \
+            || qual_die "failed to create ${label} '${dir}' as root:root ${want_mode}"
+    fi
+    if [ -L "$dir" ] || [ ! -d "$dir" ]; then
+        qual_die "${label} '${dir}' was replaced while it was created"
+    fi
+    chown root:root -- "$dir" \
+        || qual_die "failed to assert root:root ownership on ${label} '${dir}'"
+    chmod "$mode" -- "$dir" \
+        || qual_die "failed to assert mode ${want_mode} on ${label} '${dir}'"
+    qual_check_path "$dir" "$label"
+    if ! read -r uid gid actual_mode type <<< "$(stat -c '%u %g %a %F' -- "$dir" 2>/dev/null)"; then
+        qual_die "cannot stat ${label} '${dir}' after creation"
+    fi
+    if [ "${uid}:${gid}:${actual_mode}:${type}" != "0:0:${want_mode}:directory" ]; then
+        qual_die "${label} '${dir}' is not root:root ${want_mode} directory after creation (got ${uid}:${gid} ${actual_mode} ${type})"
+    fi
+}
+
+# qual_assert_private_dir DIR [LABEL] [MODE] — assert/re-assert a directory
+# that was created atomically by mktemp (default 0700) under a trusted sticky
+# parent such as /tmp. Unlike qual_ensure_root_dir this does not walk
+# ancestors: /tmp is root-owned but 1777, and the sticky bit prevents another
+# user from replacing a root-owned entry, so the freshly-created unique leaf is
+# safe. Used only for deploy's default mktemp test dir; caller-supplied paths
+# must go through qual_check_path + qual_ensure_root_dir.
+qual_assert_private_dir() {
+    local dir="$1" label="${2:-private directory}" mode="${3:-0700}"
+    local want_mode uid gid actual_mode type
+
+    [ "$(id -u)" -eq 0 ] || qual_die "qual_assert_private_dir(${dir}) must run as root"
+    [ -n "$dir" ] || qual_die "${label} path is empty"
+    case "$mode" in
+        '' | *[!0-7]*) qual_die "${label} mode '${mode}' is not octal" ;;
+    esac
+    want_mode="$(printf '%o' "$((8#$mode))")"
+    if [ -L "$dir" ] || [ ! -d "$dir" ]; then
+        qual_die "refusing ${label} '${dir}': not a directory (symlink or missing)"
+    fi
+    chown root:root -- "$dir" \
+        || qual_die "failed to assert root:root ownership on ${label} '${dir}'"
+    chmod "$mode" -- "$dir" \
+        || qual_die "failed to assert mode ${want_mode} on ${label} '${dir}'"
+    if ! read -r uid gid actual_mode type <<< "$(stat -c '%u %g %a %F' -- "$dir" 2>/dev/null)"; then
+        qual_die "cannot stat ${label} '${dir}' after creation"
+    fi
+    if [ "${uid}:${gid}:${actual_mode}:${type}" != "0:0:${want_mode}:directory" ]; then
+        qual_die "${label} '${dir}' is not root:root ${want_mode} directory (got ${uid}:${gid} ${actual_mode} ${type})"
+    fi
+}
+
+# qual_assert_root_owned_file FILE [LABEL] — a root-run artifact must be a
+# regular file (not a symlink/special file), root-owned, not group/other
+# writable, and must not sit under a chv-writable ancestor.
+qual_assert_root_owned_file() {
+    local file="$1" label="${2:-root-run artifact}"
+    local uid _gid mode type parent
+
+    if [ -L "$file" ] || [ ! -f "$file" ]; then
+        qual_die "refusing ${label} '${file}': not a regular file (symlink or special file)"
+    fi
+    if ! read -r uid _gid mode type <<< "$(stat -c '%u %g %a %F' -- "$file" 2>/dev/null)"; then
+        qual_die "cannot stat ${label} '${file}'"
+    fi
+    if [ "$uid" != "0" ]; then
+        qual_die "refusing ${label} '${file}': not root-owned (uid ${uid})"
+    fi
+    case "$mode" in
+        '' | *[!0-7]*) qual_die "refusing ${label} '${file}': unparseable mode ${mode}" ;;
+    esac
+    if ((8#$mode & 8#0022)); then
+        qual_die "refusing ${label} '${file}': group/other-writable (mode ${mode})"
+    fi
+    parent="$(dirname -- "$file")"
+    qual_check_path "$parent" "${label} parent"
+}
+
+# qual_assert_tree_root_owned DIR [LABEL] [GROUP_WRITABLE_SUBTREE] —
+# recursively validate a directory tree that root is about to write into (an
+# existing/reused --test-dir or artifact root). Every entry must be root-owned,
+# not group/other-writable, and no entry may be a symlink. `find` does not
+# follow symlinks, so a planted `deployment.map -> victim` or `certs -> victim`
+# is reported as the symlink it is instead of being traversed.
+#
+# Policy for root-created subdirectories (certs/, logs/, agent/, controlplane/,
+# stord/, nwd/, evidence dirs): there is no symlink allowlist. A clean
+# root-created tree (root-owned dirs/files, no group/other write) passes and
+# may be reused; anything else is refused and must be rebuilt by root. This is
+# intentionally recursive because a leaf-only check cannot see a planted entry
+# inside a directory that was later chowned to root.
+#
+# GROUP_WRITABLE_SUBTREE is the one documented exception: deploy passes
+# `${TEST_DIR}/agent/vms`, where the candidate agent chmods each VM runtime dir
+# to root:chv-stord 0775 by design (crates/chv-agent-core/src/reconcile.rs).
+# Legitimate reuse would otherwise be refused. Symlinks, foreign ownership, and
+# other-writable entries are still refused inside that subtree; the harness
+# never writes its own outputs there.
+qual_assert_tree_root_owned() {
+    local dir="$1" label="${2:-root-owned tree}" group_ok="${3:-}" bad pattern=""
+
+    if [ -L "$dir" ] || [ ! -d "$dir" ]; then
+        qual_die "refusing ${label} '${dir}': not a directory (symlink or missing)"
+    fi
+    qual_check_path "$dir" "$label"
+    if ! bad="$(find "$dir" -mindepth 1 -type l -print -quit 2>/dev/null)"; then
+        qual_die "cannot inspect ${label} '${dir}'"
+    fi
+    if [ -n "$bad" ]; then
+        qual_die "refusing ${label} '${dir}': entry '${bad}' is a symlink"
+    fi
+    if ! bad="$(find "$dir" -mindepth 1 ! -user 0 -print -quit 2>/dev/null)"; then
+        qual_die "cannot inspect ${label} '${dir}'"
+    fi
+    if [ -n "$bad" ]; then
+        qual_die "refusing ${label} '${dir}': entry '${bad}' is not root-owned"
+    fi
+    if ! bad="$(find "$dir" -mindepth 1 -perm /002 -print -quit 2>/dev/null)"; then
+        qual_die "cannot inspect ${label} '${dir}'"
+    fi
+    if [ -n "$bad" ]; then
+        qual_die "refusing ${label} '${dir}': entry '${bad}' is other-writable"
+    fi
+    if [ -n "$group_ok" ]; then
+        # Escape find glob metacharacters so the operator-controlled path is
+        # matched literally (worst case it fails closed and refuses a clean
+        # tree rather than silently widening the exception).
+        pattern="$group_ok"
+        pattern="${pattern//\\/\\\\}"
+        pattern="${pattern//\*/\\*}"
+        pattern="${pattern//\?/\\?}"
+        pattern="${pattern//\[/\\[}"
+        pattern="${pattern//\]/\\]}"
+        if ! bad="$(find "$dir" -mindepth 1 -perm /020 \
+            ! -path "$pattern" ! -path "${pattern}/*" -print -quit 2>/dev/null)"; then
+            qual_die "cannot inspect ${label} '${dir}'"
+        fi
+    elif ! bad="$(find "$dir" -mindepth 1 -perm /020 -print -quit 2>/dev/null)"; then
+        qual_die "cannot inspect ${label} '${dir}'"
+    fi
+    if [ -n "$bad" ]; then
+        qual_die "refusing ${label} '${dir}': entry '${bad}' is group-writable"
+    fi
+}
+
+# qual_unlink_output FILE [LABEL] — remove a pre-existing output path before
+# the caller truncates/creates it. `rm -f` removes a symlink itself, never the
+# target, so a surviving `summary.md -> victim` cannot redirect a root write.
+# A directory where a file is expected is refused rather than removed.
+qual_unlink_output() {
+    local path="$1" label="${2:-output}"
+
+    [ -n "$path" ] || qual_die "${label} path is empty"
+    if [ -L "$path" ]; then
+        rm -f -- "$path" || qual_die "failed to remove symlink ${label} '${path}'"
+        return 0
+    fi
+    if [ -e "$path" ]; then
+        [ ! -d "$path" ] || qual_die "refusing ${label} '${path}': expected a file but found a directory"
+        rm -f -- "$path" || qual_die "failed to remove ${label} '${path}'"
+    fi
+}
+
+# qual_write_root_file FILE CONTENT [MODE] — write a root-owned regular file
+# (default 0644) without following a pre-planted symlink (noclobber => O_EXCL),
+# then assert the ownership/mode. The parent must already be a root-owned tree.
+# MODE=0600 is used for secrets (admin/bootstrap/token files).
+qual_write_root_file() {
+    local dest="$1" content="$2" mode="${3:-0644}" want_mode
+
+    [ "$(id -u)" -eq 0 ] || qual_die "qual_write_root_file(${dest}) must run as root"
+    case "$mode" in
+        '' | *[!0-7]*) qual_die "qual_write_root_file(${dest}) mode '${mode}' is not octal" ;;
+    esac
+    want_mode="$(printf '%o' "$((8#$mode))")"
+    rm -f -- "$dest" || qual_die "failed to clear ${dest}"
+    if ! (set -C && printf '%s\n' "$content" > "$dest"); then
+        qual_die "failed to create ${dest} exclusively"
+    fi
+    chown root:root -- "$dest" || qual_die "failed to set root:root on ${dest}"
+    chmod "$mode" -- "$dest" || qual_die "failed to set mode ${want_mode} on ${dest}"
+    if [ "$(stat -c '%u:%g:%a' -- "$dest" 2>/dev/null)" != "0:0:${want_mode}" ]; then
+        qual_die "${dest} is not root:root ${want_mode} after creation"
+    fi
+}
+
+# ---------------------------------------------------------------------------
 # nwd durable-journal isolation
 # ---------------------------------------------------------------------------
 # nwd hardcodes its durable state roots to /var/lib/chv/nwd/{topologies,
