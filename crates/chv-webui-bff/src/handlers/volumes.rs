@@ -919,6 +919,11 @@ pub async fn reclaim_clone_target(
         .and_then(|v| v.as_str())
         .ok_or_else(|| BffError::BadRequest("missing volume_id".into()))?
         .to_string();
+    // #1017: the route segment is an action word, so the middleware cannot
+    // derive the subject from the path. Name the reclaimed volume before the
+    // confirm gate and the mutation call, so a refusal still audits the real
+    // subject. (The admin gate runs earlier and has no parsed subject.)
+    ticket.set_resource(Some("volume"), Some(&volume_id));
     if payload.get("confirm").and_then(|v| v.as_bool()) != Some(true) {
         return Err(BffError::BadRequest(
             "confirm: true is required; the service first probes the target artifact \
@@ -931,6 +936,9 @@ pub async fn reclaim_clone_target(
         .mutations
         .reclaim_clone_target_with_audit(volume_id, claims.sub, ticket.as_ref())
         .await?;
+    // The reclaim journals its own durable operation; link the audit row to
+    // it so the audit trail can be joined back to the state change.
+    ticket.set_operation_id(&response.reclaim_operation_id);
 
     state.cache.invalidate("volumes:").await;
     state.cache.invalidate("overview").await;
