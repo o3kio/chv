@@ -2304,4 +2304,310 @@ else
     printf 'skip: root:root chain-creation leg requires root\n' >&2
 fi
 
+# ---------------------------------------------------------------------------
+# Re-review (#1044 round 3): reused-dir symlink write-through, artifact roots,
+# dangling base-tarball symlinks
+# ---------------------------------------------------------------------------
+grep -q '^qual_assert_tree_root_owned()' "${QUAL}/lib.sh" \
+    && pass "lib.sh defines the recursive root-owned tree assertion" \
+    || fail "lib.sh lacks qual_assert_tree_root_owned"
+grep -q '^qual_unlink_output()' "${QUAL}/lib.sh" \
+    && pass "lib.sh defines the unlink-before-write output helper" \
+    || fail "lib.sh lacks qual_unlink_output"
+grep -qF 'local dest="$1" content="$2" mode="${3:-0644}"' "${QUAL}/lib.sh" \
+    && pass "qual_write_root_file supports a caller-selected mode (0600 secrets)" \
+    || fail "qual_write_root_file cannot write a 0600 secret"
+
+# deploy.sh must recursively validate a pre-existing custom TEST_DIR before the
+# non-empty/reuse check and before any output is written.
+grep -qF 'qual_assert_tree_root_owned "$TEST_DIR" "test directory"' "$deploy" \
+    && pass "deploy recursively validates an existing/reused test dir" \
+    || fail "deploy trusts an existing/reused test dir with planted entries"
+tree_line="$(grep -n 'qual_assert_tree_root_owned "$TEST_DIR"' "$deploy" | head -1 | cut -d: -f1)"
+reuse_line="$(grep -n 'if \[ -d "$TEST_DIR" \] && \[ "$REUSE_TEST_DIR" != true \]' "$deploy" | head -1 | cut -d: -f1)"
+baseline_line="$(grep -n 'qual_unlink_output "${TEST_DIR}/links.before"' "$deploy" | head -1 | cut -d: -f1)"
+if [ -n "$tree_line" ] && [ -n "$reuse_line" ] && [ -n "$baseline_line" ] \
+    && [ "$tree_line" -lt "$reuse_line" ] && [ "$tree_line" -lt "$baseline_line" ]; then
+    pass "deploy tree validation precedes the reuse check and the first output write"
+else
+    fail "deploy can reuse/write a test dir before the recursive validation"
+fi
+
+# Root-generated files are unlinked before the first truncating write.
+deploy_unlinks="deployment.map controlplane.toml agent.toml stord.toml nwd.toml \
+links.before nft-tables.before nwd-runtime-dir.before netns.before"
+if grep -qF 'qual_unlink_output "$MAP_FILE" "deployment map"' "$deploy" \
+    && grep -qF 'qual_unlink_output "${TEST_DIR}/controlplane.toml" "control-plane config"' "$deploy" \
+    && grep -qF 'qual_unlink_output "${TEST_DIR}/agent.toml" "agent config"' "$deploy" \
+    && grep -qF 'qual_unlink_output "${TEST_DIR}/stord.toml" "stord config"' "$deploy" \
+    && grep -qF 'qual_unlink_output "${TEST_DIR}/nwd.toml" "nwd config"' "$deploy" \
+    && grep -qF 'qual_unlink_output "${TEST_DIR}/links.before" "links baseline"' "$deploy" \
+    && grep -qF 'qual_unlink_output "${TEST_DIR}/nft-tables.before" "nft baseline"' "$deploy" \
+    && grep -qF 'qual_unlink_output "${TEST_DIR}/nwd-runtime-dir.before" "nwd runtime-dir baseline"' "$deploy" \
+    && grep -qF 'qual_unlink_output "${TEST_DIR}/netns.before" "netns baseline"' "$deploy"; then
+    pass "deploy unlinks every fixed-name root output before writing it (${deploy_unlinks})"
+else
+    fail "deploy can truncate a pre-existing symlink at a fixed output path"
+fi
+grep -qF 'rm -rf -- "$certs_dir" "$logs_dir"' "$deploy" \
+    && grep -qF 'qual_ensure_root_dir "$certs_dir" "certificate dir" 0755' "$deploy" \
+    && grep -qF 'qual_ensure_root_dir "$logs_dir" "log dir" 0755' "$deploy" \
+    && pass "deploy recreates certs/logs root-owned instead of writing through leftovers" \
+    || fail "deploy writes certs/logs into a pre-existing directory"
+grep -qF 'qual_write_root_file "${agent_dir}/bootstrap-token" "$BOOTSTRAP_TOKEN" 0600' "$deploy" \
+    && grep -qF 'qual_write_root_file "$MIGRATION_SIGNING_SECRET_FILE"' "$deploy" \
+    && pass "deploy writes bootstrap/migration secrets exclusively as root 0600" \
+    || fail "deploy still writes a secret through a pre-existing path"
+grep -qF 'qual_assert_root_owned_file "$MAP_FILE" "deployment map"' "$deploy" \
+    && pass "deploy asserts the final deployment map root-owned 0600" \
+    || fail "deploy does not assert the deployment map after writing"
+grep -qF 'rm -rf -- "$QUAL_CHVCTL_CONFIG_DIR"' "$deploy" \
+    && grep -qF 'qual_ensure_root_dir "$QUAL_CHVCTL_CONFIG_DIR" "chvctl config dir" 0700' "$deploy" \
+    && pass "deploy replaces the chvctl credential store root-owned 0700" \
+    || fail "deploy reuses a pre-existing chvctl credential store"
+
+# nightly-run.sh: recursive artifact-root validation + unlink/recreate outputs.
+grep -qF 'qual_assert_tree_root_owned "$QUAL_ARTIFACT_ROOT" "artifact root"' "$nightly" \
+    && pass "nightly recursively validates an existing artifact root" \
+    || fail "nightly trusts an existing artifact root with planted entries"
+nightly_tree_line="$(grep -n 'qual_assert_tree_root_owned "$QUAL_ARTIFACT_ROOT"' "$nightly" | head -1 | cut -d: -f1)"
+nightly_results_line="$(grep -n 'qual_unlink_output "$RESULT_FILE"' "$nightly" | head -1 | cut -d: -f1)"
+if [ -n "$nightly_tree_line" ] && [ -n "$nightly_results_line" ] \
+    && [ "$nightly_tree_line" -lt "$nightly_results_line" ]; then
+    pass "nightly validates the artifact tree before unlinking/writing outputs"
+else
+    fail "nightly writes an artifact output before the recursive tree check"
+fi
+grep -qF 'qual_unlink_output "$RESULT_FILE" "results file"' "$nightly" \
+    && grep -qF 'qual_unlink_output "$SUMMARY_FILE" "summary file"' "$nightly" \
+    && grep -qF 'rm -rf -- "$LOG_DIR"' "$nightly" \
+    && grep -qF 'qual_ensure_root_dir "$LOG_DIR" "artifact log dir"' "$nightly" \
+    && pass "nightly unlinks results/summary and recreates logs before writing" \
+    || fail "nightly can truncate planted results/summary/log entries"
+grep -qF 'if [ -L "$LANE_LOCK" ] || { [ -e "$LANE_LOCK" ] && [ ! -f "$LANE_LOCK" ]; }; then' "$nightly" \
+    && grep -qF 'qual_assert_root_owned_file "$LANE_LOCK" "lane lock file"' "$nightly" \
+    && pass "nightly refuses a symlinked/special lane lock without unlinking the live lock" \
+    || fail "nightly follows a pre-existing lane-lock symlink"
+
+# Cached base tarball: assert any existing entry (including empty/dangling)
+# before the create branch, and unlink before the create itself.
+for f in clean-install.sh fresh-host.sh; do
+    grep -qF 'if [ -e "$BASE_TARBALL" ] || [ -L "$BASE_TARBALL" ]; then' "${QUAL}/${f}" \
+        && grep -qF 'qual_assert_root_owned_file "$BASE_TARBALL" "cached base tarball"' "${QUAL}/${f}" \
+        && pass "${f} asserts an empty/dangling cached base tarball before creating" \
+        || fail "${f} gates the base-tarball assertion on [ -s ]"
+    grep -qF 'qual_unlink_output "$BASE_TARBALL" "cached base tarball"' "${QUAL}/${f}" \
+        && pass "${f} unlinks the cached base path before tar creates it" \
+        || fail "${f} can create the cached base through a planted symlink"
+    grep -qF 'rm -rf -- "${CHV_QUAL_ROOT}/nspawn-base"' "${QUAL}/${f}" \
+        && pass "${f} clears the debootstrap staging tree before writing it" \
+        || fail "${f} can debootstrap through a planted nspawn-base entry"
+done
+
+# Behavioural: recursive tree validation refuses planted deployment.map/certs
+# symlinks, and unlink-before-write never touches the victim.
+if [ "$(id -u)" -eq 0 ]; then
+    tree_base="$(mktemp -d "${REPO_ROOT}/.qual-invariants.XXXXXX")"
+    victim="${tree_base}/victim"
+    printf 'do-not-touch\n' > "$victim"
+    tree_dir="${tree_base}/reused"
+    mkdir -p "$tree_dir/certs-root" "$tree_dir/guide"
+    : > "$tree_dir/certs-root/ca.crt"
+    : > "$tree_dir/links.before"
+    chmod 0644 "$tree_dir/certs-root/ca.crt" "$tree_dir/links.before"
+    run_tree_check() {
+        bash -c '
+            qual_die() { printf "%s\n" "$*" >&2; exit 1; }
+            source "$1"
+            qual_assert_tree_root_owned "$2" "reused test dir"
+        ' _ "${QUAL}/lib.sh" "$1" 2>&1
+    }
+    if run_tree_check "$tree_dir" >/dev/null 2>&1; then
+        pass "recursive tree check accepts a clean root-owned reused deployment tree"
+    else
+        fail "recursive tree check rejected a clean root-owned deployment tree"
+    fi
+    ln -s "$victim" "$tree_dir/deployment.map"
+    set +e
+    tree_out="$(run_tree_check "$tree_dir")"
+    tree_rc=$?
+    set -e
+    if [ "$tree_rc" -ne 0 ] && printf '%s' "$tree_out" | grep -q 'deployment.map.*symlink'; then
+        pass "recursive tree check refuses a reused-dir deployment.map symlink"
+    else
+        fail "recursive tree check accepted a deployment.map symlink (rc=${tree_rc}): ${tree_out}"
+    fi
+    rm -f "$tree_dir/deployment.map"
+    ln -s "$victim" "$tree_dir/certs"
+    set +e
+    tree_out="$(run_tree_check "$tree_dir")"
+    tree_rc=$?
+    set -e
+    if [ "$tree_rc" -ne 0 ] && printf '%s' "$tree_out" | grep -q 'certs.*symlink'; then
+        pass "recursive tree check refuses a reused-dir certs symlink"
+    else
+        fail "recursive tree check accepted a certs symlink (rc=${tree_rc}): ${tree_out}"
+    fi
+    rm -f "$tree_dir/certs"
+    : > "$tree_dir/group-writable"
+    chmod 0664 "$tree_dir/group-writable"
+    set +e
+    tree_out="$(run_tree_check "$tree_dir")"
+    tree_rc=$?
+    set -e
+    if [ "$tree_rc" -ne 0 ] && printf '%s' "$tree_out" | grep -q 'group-writable'; then
+        pass "recursive tree check refuses a group-writable reused-dir entry"
+    else
+        fail "recursive tree check accepted a group-writable entry (rc=${tree_rc}): ${tree_out}"
+    fi
+    rm -f "$tree_dir/group-writable"
+    : > "$tree_dir/other-writable"
+    chmod 0646 "$tree_dir/other-writable"
+    set +e
+    tree_out="$(run_tree_check "$tree_dir")"
+    tree_rc=$?
+    set -e
+    if [ "$tree_rc" -ne 0 ] && printf '%s' "$tree_out" | grep -q 'other-writable'; then
+        pass "recursive tree check refuses an other-writable reused-dir entry"
+    else
+        fail "recursive tree check accepted an other-writable entry (rc=${tree_rc}): ${tree_out}"
+    fi
+    rm -f "$tree_dir/other-writable"
+    # Candidate-owned VM runtime dirs are root:chv-stord 0775 by design. The
+    # documented agent/vms exception keeps legitimate reuse working while
+    # still refusing symlinks inside it.
+    run_candidate_tree_check() {
+        bash -c '
+            qual_die() { printf "%s\n" "$*" >&2; exit 1; }
+            source "$1"
+            qual_assert_tree_root_owned "$2" "reused test dir" "$3"
+        ' _ "${QUAL}/lib.sh" "$1" "$2" 2>&1
+    }
+    mkdir -p "$tree_dir/agent/vms/vm-1"
+    chmod 0775 "$tree_dir/agent/vms/vm-1"
+    set +e
+    tree_out="$(run_tree_check "$tree_dir")"
+    tree_rc=$?
+    set -e
+    if [ "$tree_rc" -ne 0 ]; then
+        pass "strict tree check still refuses a group-writable candidate VM dir"
+    else
+        fail "strict tree check accepted a group-writable candidate VM dir"
+    fi
+    if run_candidate_tree_check "$tree_dir" "${tree_dir}/agent/vms" >/dev/null 2>&1; then
+        pass "documented agent/vms exception accepts a clean root:chv-stord 0775 VM dir"
+    else
+        fail "documented agent/vms exception rejected a legitimate candidate VM dir"
+    fi
+    ln -s "$victim" "$tree_dir/agent/vms/vm-1/disk.img"
+    set +e
+    tree_out="$(run_candidate_tree_check "$tree_dir" "${tree_dir}/agent/vms")"
+    tree_rc=$?
+    set -e
+    if [ "$tree_rc" -ne 0 ] && printf '%s' "$tree_out" | grep -q 'symlink'; then
+        pass "agent/vms exception still refuses a symlink inside the VM dir"
+    else
+        fail "agent/vms exception accepted a symlink (rc=${tree_rc}): ${tree_out}"
+    fi
+    rm -f "$tree_dir/agent/vms/vm-1/disk.img"
+    rm -rf "$tree_dir/agent"
+    if id nobody >/dev/null 2>&1; then
+        : > "$tree_dir/foreign"
+        chown nobody:nogroup "$tree_dir/foreign" 2>/dev/null || chown nobody:nobody "$tree_dir/foreign"
+        chmod 0644 "$tree_dir/foreign"
+        set +e
+        tree_out="$(run_tree_check "$tree_dir")"
+        tree_rc=$?
+        set -e
+        if [ "$tree_rc" -ne 0 ] && printf '%s' "$tree_out" | grep -q 'not root-owned'; then
+            pass "recursive tree check refuses a foreign-owned reused-dir entry"
+        else
+            fail "recursive tree check accepted a foreign-owned entry (rc=${tree_rc}): ${tree_out}"
+        fi
+        rm -f "$tree_dir/foreign"
+    fi
+    if [ "$(cat "$victim")" = "do-not-touch" ]; then
+        pass "recursive tree refusal never writes through the planted symlinks"
+    else
+        fail "recursive tree refusal modified the symlink victim"
+    fi
+    rm -rf -- "$tree_base"
+else
+    printf 'skip: recursive reused-tree behavioural legs require root\n' >&2
+fi
+
+# Behavioural: unlink-before-write and the 0600 writer never follow a symlink.
+out_base="$(mktemp -d "${REPO_ROOT}/.qual-invariants.XXXXXX")"
+out_victim="${out_base}/victim"
+printf 'victim-original\n' > "$out_victim"
+out_link="${out_base}/summary.md"
+ln -s "$out_victim" "$out_link"
+set +e
+bash -c '
+    qual_die() { printf "%s\n" "$*" >&2; exit 1; }
+    source "$1"
+    qual_unlink_output "$2" "summary file"
+' _ "${QUAL}/lib.sh" "$out_link" 2>/dev/null
+unlink_rc=$?
+set -e
+printf '# new summary\n' > "$out_link"
+if [ "$unlink_rc" -eq 0 ] && [ ! -L "$out_link" ] \
+    && [ "$(cat "$out_victim")" = "victim-original" ] \
+    && grep -q 'new summary' "$out_link"; then
+    pass "unlinking summary.md before writing leaves a symlink victim untouched"
+else
+    fail "unlink-before-write followed the summary.md symlink victim (rc=${unlink_rc})"
+fi
+mkdir -p "${out_base}/dir-output"
+set +e
+bash -c '
+    qual_die() { printf "%s\n" "$*" >&2; exit 1; }
+    source "$1"
+    qual_unlink_output "$2" "dir output"
+' _ "${QUAL}/lib.sh" "${out_base}/dir-output" >/dev/null 2>&1
+dir_rc=$?
+set -e
+if [ "$dir_rc" -ne 0 ]; then
+    pass "unlink-before-write refuses a directory where a file is expected"
+else
+    fail "unlink-before-write accepted a directory output path"
+fi
+rm -rf -- "$out_base"
+
+if [ "$(id -u)" -eq 0 ]; then
+    secret_base="$(mktemp -d "${REPO_ROOT}/.qual-invariants.XXXXXX")"
+    secret_path="${secret_base}/token"
+    bash -c '
+        qual_die() { printf "%s\n" "$*" >&2; exit 1; }
+        source "$1"
+        qual_write_root_file "$2" "s3cret" 0600
+    ' _ "${QUAL}/lib.sh" "$secret_path" || fail "qual_write_root_file 0600 failed"
+    if [ "$(stat -c '%u:%g:%a' "$secret_path" 2>/dev/null)" = "0:0:600" ] \
+        && [ "$(cat "$secret_path")" = "s3cret" ]; then
+        pass "qual_write_root_file writes a root:root 0600 secret"
+    else
+        fail "qual_write_root_file did not produce a root:root 0600 secret"
+    fi
+    # Dangling cached-base symlink: assert refuses instead of following/creating
+    # the target.
+    dangling_victim="${secret_base}/missing-victim"
+    ln -s "$dangling_victim" "${secret_base}/base.tar.gz"
+    set +e
+    bash -c '
+        qual_die() { printf "%s\n" "$*" >&2; exit 1; }
+        source "$1"
+        qual_assert_root_owned_file "$2" "cached base tarball"
+    ' _ "${QUAL}/lib.sh" "${secret_base}/base.tar.gz" >/dev/null 2>&1
+    dangling_rc=$?
+    set -e
+    if [ "$dangling_rc" -ne 0 ] && [ ! -e "$dangling_victim" ]; then
+        pass "a dangling cached-base symlink is refused and its target is not created"
+    else
+        fail "a dangling cached-base symlink was accepted or its target was created"
+    fi
+    rm -rf -- "$secret_base"
+else
+    printf 'skip: 0600 writer/dangling-symlink legs require root\n' >&2
+fi
+
 exit "$rc"

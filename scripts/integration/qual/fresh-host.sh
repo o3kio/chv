@@ -159,11 +159,27 @@ esac
     || { echo "fresh-host: must run as root (sudo)" >&2; exit 1; }
 qual_check_path "$CHV_QUAL_ROOT" "CHV_QUAL_ROOT"
 qual_check_path "$EVIDENCE_DIR" "evidence dir"
+# A custom --evidence-dir may pre-exist. Tighten the leaf to root:root 0700
+# first, then refuse chv-planted symlinks/foreign or writable entries before
+# root writes results/summary/digests through them; a clean root-created
+# evidence tree still passes (e.g. a deliberate re-run).
+evidence_dir_existed=false
+if [ -d "$EVIDENCE_DIR" ]; then
+    evidence_dir_existed=true
+fi
 qual_ensure_root_dir "$CHV_QUAL_ROOT" "qualification root"
 qual_ensure_root_dir "$EVIDENCE_DIR" "evidence dir"
+if [ "$evidence_dir_existed" = true ]; then
+    qual_assert_tree_root_owned "$EVIDENCE_DIR" "evidence dir"
+fi
 RESULTS="${EVIDENCE_DIR}/results.tsv"
 SUMMARY="${EVIDENCE_DIR}/summary.md"
 ARTIFACT_DIGESTS="${EVIDENCE_DIR}/artifacts.sha256"
+# Fixed-name outputs are regenerated; unlink before the first write so a
+# surviving entry is never followed.
+qual_unlink_output "$RESULTS" "results file"
+qual_unlink_output "$SUMMARY" "summary file"
+qual_unlink_output "$ARTIFACT_DIGESTS" "artifact digest file"
 printf 'leg\tstatus\trc\tduration_s\tlog\tevidence\n' > "$RESULTS"
 
 write_summary() {
@@ -348,6 +364,7 @@ if [ -n "$QUICK_REF" ]; then
     QUICK_URL_REF="${QUICK_REF#refs/tags/}"
     QUICK_SCRIPT="${EVIDENCE_DIR}/quick-install-${QUICK_URL_REF}.sh"
     qual_info "fetching quick-install.sh from pinned ref ${QUICK_REF}"
+    qual_unlink_output "$QUICK_SCRIPT" "quick-install script"
     curl -fsSL --retry 3 \
         "https://raw.githubusercontent.com/${GITHUB_REPO}/${QUICK_URL_REF}/scripts/quick-install.sh" \
         -o "$QUICK_SCRIPT" \
@@ -395,7 +412,7 @@ fi
 # or corrupt cache must fail here with a clear message instead of producing an
 # opaque "no transcript" for every leg. A pre-existing cache is extracted as
 # root, so it must be a root-owned regular file in the root-owned qual tree.
-if [ -s "$BASE_TARBALL" ]; then
+if [ -e "$BASE_TARBALL" ] || [ -L "$BASE_TARBALL" ]; then
     qual_assert_root_owned_file "$BASE_TARBALL" "cached base tarball"
 fi
 if [ -s "$BASE_TARBALL" ] && ! tar -tzf "$BASE_TARBALL" >/dev/null 2>&1; then
@@ -404,6 +421,10 @@ if [ -s "$BASE_TARBALL" ] && ! tar -tzf "$BASE_TARBALL" >/dev/null 2>&1; then
 fi
 if [ ! -s "$BASE_TARBALL" ]; then
     qual_info "debootstrap ${SUITE} base (one-time, cached)"
+    # Recreate the staging tree and log from scratch: a dangling/empty symlink
+    # must not redirect root's debootstrap write or the tar creation below.
+    rm -rf -- "${CHV_QUAL_ROOT}/nspawn-base"
+    qual_unlink_output "${CHV_QUAL_ROOT}/fresh-host-debootstrap.log" "debootstrap log"
     # curl is needed by quick-install.sh before it installs its own deps; the
     # shared base may have been cached by clean-install.sh without it, so the
     # quick leg also installs it defensively.
@@ -412,6 +433,7 @@ if [ ! -s "$BASE_TARBALL" ]; then
         >"${CHV_QUAL_ROOT}/fresh-host-debootstrap.log" 2>&1 \
         || preflight_fail "debootstrap failed — see ${CHV_QUAL_ROOT}/fresh-host-debootstrap.log"
     rm -rf "${CHV_QUAL_ROOT}/nspawn-base/dev/.static/"
+    qual_unlink_output "$BASE_TARBALL" "cached base tarball"
     tar -C "${CHV_QUAL_ROOT}/nspawn-base" -czf "$BASE_TARBALL" . \
         || preflight_fail "failed to write cached base ${BASE_TARBALL}"
     rm -rf "${CHV_QUAL_ROOT}/nspawn-base"
@@ -1035,6 +1057,10 @@ write_leg_script() {
 
 run_boot_leg() {
     local leg="$1" timeout="$2" body="$3"
+    # Fixed-name evidence outputs are regenerated per leg; unlink first so a
+    # pre-existing symlink can never redirect the boot-log or transcript copy.
+    qual_unlink_output "${EVIDENCE_DIR}/${leg}-boot.log" "boot log"
+    qual_unlink_output "${EVIDENCE_DIR}/${leg}-results.txt" "results transcript"
     prepare_root "$leg" || return 1
     write_common
     write_leg_script "$leg" "$body"

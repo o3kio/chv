@@ -74,10 +74,28 @@ SUMMARY_FILE="${QUAL_ARTIFACT_ROOT}/summary.md"
 # results/log/summary write.
 qual_check_path "$CHV_QUAL_ROOT" "CHV_QUAL_ROOT"
 qual_check_path "$QUAL_ARTIFACT_ROOT" "QUAL_ARTIFACT_ROOT"
+# A pre-existing artifact root may have been chowned to root after a run in
+# which chv could write it, leaving chv-planted symlinks/files. Tighten the
+# leaf to root:root 0700 first, then recursively refuse any planted entry
+# before an output path is truncated; a clean root-created artifact tree still
+# passes.
+artifact_root_existed=false
+if [ -d "$QUAL_ARTIFACT_ROOT" ]; then
+    artifact_root_existed=true
+fi
 qual_ensure_root_dir "$CHV_QUAL_ROOT" "qualification root"
 qual_ensure_root_dir "$QUAL_ARTIFACT_ROOT" "artifact root"
-qual_ensure_root_dir "$LOG_DIR" "artifact log dir"
+if [ "$artifact_root_existed" = true ]; then
+    qual_assert_tree_root_owned "$QUAL_ARTIFACT_ROOT" "artifact root"
+fi
 qual_ensure_root_dir "${QUAL_ARTIFACT_ROOT}/failed" "failed-artifact root"
+# results/summary and the per-run log directory are regenerated every lane.
+# Unlink the fixed output files and replace logs/ so a surviving symlink can
+# never redirect the first root write.
+qual_unlink_output "$RESULT_FILE" "results file"
+qual_unlink_output "$SUMMARY_FILE" "summary file"
+rm -rf -- "$LOG_DIR"
+qual_ensure_root_dir "$LOG_DIR" "artifact log dir"
 
 write_summary() {
     local status="$1"
@@ -363,6 +381,16 @@ printf 'scenario\tstatus\trc\tduration_s\tlog\tevidence\n' > "$RESULT_FILE"
 # first lane's daemons mid-run.
 qual_ensure_root_dir "$CHV_QUAL_ROOT" "qualification root"
 LANE_LOCK="${CHV_QUAL_ROOT}/.nightly-run.lock"
+# Do not unlink the lock: an active lane holds fd 9 on this inode and removing
+# it would defeat mutual exclusion. Refuse a pre-existing symlink/special file
+# instead (the parent is root-owned, so a non-root writer cannot swap it after
+# this check).
+if [ -L "$LANE_LOCK" ] || { [ -e "$LANE_LOCK" ] && [ ! -f "$LANE_LOCK" ]; }; then
+    fail "lane lock ${LANE_LOCK} is a symlink or not a regular file"
+fi
+if [ -e "$LANE_LOCK" ]; then
+    qual_assert_root_owned_file "$LANE_LOCK" "lane lock file"
+fi
 if command -v flock >/dev/null 2>&1; then
     exec 9>>"$LANE_LOCK"
     if ! flock -n 9; then

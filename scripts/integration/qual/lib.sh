@@ -643,21 +643,111 @@ qual_assert_root_owned_file() {
     qual_check_path "$parent" "${label} parent"
 }
 
-# qual_write_root_file FILE CONTENT — write a root-owned 0644 regular file
-# without following a pre-planted symlink (noclobber => O_EXCL), then assert
-# the ownership/mode. The parent must already be a root-owned tree.
+# qual_assert_tree_root_owned DIR [LABEL] [GROUP_WRITABLE_SUBTREE] —
+# recursively validate a directory tree that root is about to write into (an
+# existing/reused --test-dir or artifact root). Every entry must be root-owned,
+# not group/other-writable, and no entry may be a symlink. `find` does not
+# follow symlinks, so a planted `deployment.map -> victim` or `certs -> victim`
+# is reported as the symlink it is instead of being traversed.
+#
+# Policy for root-created subdirectories (certs/, logs/, agent/, controlplane/,
+# stord/, nwd/, evidence dirs): there is no symlink allowlist. A clean
+# root-created tree (root-owned dirs/files, no group/other write) passes and
+# may be reused; anything else is refused and must be rebuilt by root. This is
+# intentionally recursive because a leaf-only check cannot see a planted entry
+# inside a directory that was later chowned to root.
+#
+# GROUP_WRITABLE_SUBTREE is the one documented exception: deploy passes
+# `${TEST_DIR}/agent/vms`, where the candidate agent chmods each VM runtime dir
+# to root:chv-stord 0775 by design (crates/chv-agent-core/src/reconcile.rs).
+# Legitimate reuse would otherwise be refused. Symlinks, foreign ownership, and
+# other-writable entries are still refused inside that subtree; the harness
+# never writes its own outputs there.
+qual_assert_tree_root_owned() {
+    local dir="$1" label="${2:-root-owned tree}" group_ok="${3:-}" bad pattern=""
+
+    if [ -L "$dir" ] || [ ! -d "$dir" ]; then
+        qual_die "refusing ${label} '${dir}': not a directory (symlink or missing)"
+    fi
+    qual_check_path "$dir" "$label"
+    if ! bad="$(find "$dir" -mindepth 1 -type l -print -quit 2>/dev/null)"; then
+        qual_die "cannot inspect ${label} '${dir}'"
+    fi
+    if [ -n "$bad" ]; then
+        qual_die "refusing ${label} '${dir}': entry '${bad}' is a symlink"
+    fi
+    if ! bad="$(find "$dir" -mindepth 1 ! -user 0 -print -quit 2>/dev/null)"; then
+        qual_die "cannot inspect ${label} '${dir}'"
+    fi
+    if [ -n "$bad" ]; then
+        qual_die "refusing ${label} '${dir}': entry '${bad}' is not root-owned"
+    fi
+    if ! bad="$(find "$dir" -mindepth 1 -perm /002 -print -quit 2>/dev/null)"; then
+        qual_die "cannot inspect ${label} '${dir}'"
+    fi
+    if [ -n "$bad" ]; then
+        qual_die "refusing ${label} '${dir}': entry '${bad}' is other-writable"
+    fi
+    if [ -n "$group_ok" ]; then
+        # Escape find glob metacharacters so the operator-controlled path is
+        # matched literally (worst case it fails closed and refuses a clean
+        # tree rather than silently widening the exception).
+        pattern="$group_ok"
+        pattern="${pattern//\\/\\\\}"
+        pattern="${pattern//\*/\\*}"
+        pattern="${pattern//\?/\\?}"
+        pattern="${pattern//\[/\\[}"
+        pattern="${pattern//\]/\\]}"
+        if ! bad="$(find "$dir" -mindepth 1 -perm /020 \
+            ! -path "$pattern" ! -path "${pattern}/*" -print -quit 2>/dev/null)"; then
+            qual_die "cannot inspect ${label} '${dir}'"
+        fi
+    elif ! bad="$(find "$dir" -mindepth 1 -perm /020 -print -quit 2>/dev/null)"; then
+        qual_die "cannot inspect ${label} '${dir}'"
+    fi
+    if [ -n "$bad" ]; then
+        qual_die "refusing ${label} '${dir}': entry '${bad}' is group-writable"
+    fi
+}
+
+# qual_unlink_output FILE [LABEL] — remove a pre-existing output path before
+# the caller truncates/creates it. `rm -f` removes a symlink itself, never the
+# target, so a surviving `summary.md -> victim` cannot redirect a root write.
+# A directory where a file is expected is refused rather than removed.
+qual_unlink_output() {
+    local path="$1" label="${2:-output}"
+
+    [ -n "$path" ] || qual_die "${label} path is empty"
+    if [ -L "$path" ]; then
+        rm -f -- "$path" || qual_die "failed to remove symlink ${label} '${path}'"
+        return 0
+    fi
+    if [ -e "$path" ]; then
+        [ ! -d "$path" ] || qual_die "refusing ${label} '${path}': expected a file but found a directory"
+        rm -f -- "$path" || qual_die "failed to remove ${label} '${path}'"
+    fi
+}
+
+# qual_write_root_file FILE CONTENT [MODE] — write a root-owned regular file
+# (default 0644) without following a pre-planted symlink (noclobber => O_EXCL),
+# then assert the ownership/mode. The parent must already be a root-owned tree.
+# MODE=0600 is used for secrets (admin/bootstrap/token files).
 qual_write_root_file() {
-    local dest="$1" content="$2"
+    local dest="$1" content="$2" mode="${3:-0644}" want_mode
 
     [ "$(id -u)" -eq 0 ] || qual_die "qual_write_root_file(${dest}) must run as root"
+    case "$mode" in
+        '' | *[!0-7]*) qual_die "qual_write_root_file(${dest}) mode '${mode}' is not octal" ;;
+    esac
+    want_mode="$(printf '%o' "$((8#$mode))")"
     rm -f -- "$dest" || qual_die "failed to clear ${dest}"
     if ! (set -C && printf '%s\n' "$content" > "$dest"); then
         qual_die "failed to create ${dest} exclusively"
     fi
     chown root:root -- "$dest" || qual_die "failed to set root:root on ${dest}"
-    chmod 0644 -- "$dest" || qual_die "failed to set mode 0644 on ${dest}"
-    if [ "$(stat -c '%u:%g:%a' -- "$dest" 2>/dev/null)" != "0:0:644" ]; then
-        qual_die "${dest} is not root:root 0644 after creation"
+    chmod "$mode" -- "$dest" || qual_die "failed to set mode ${want_mode} on ${dest}"
+    if [ "$(stat -c '%u:%g:%a' -- "$dest" 2>/dev/null)" != "0:0:${want_mode}" ]; then
+        qual_die "${dest} is not root:root ${want_mode} after creation"
     fi
 }
 

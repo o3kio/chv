@@ -103,13 +103,24 @@ trap cleanup EXIT
 # ---------------------------------------------------------------------------
 # 1. Clean base system (cached debootstrap tarball; unpacked fresh per run)
 # ---------------------------------------------------------------------------
+# Assert any pre-existing cache (including an empty file or dangling symlink)
+# before the create branch can follow it; `[ -s ]` alone would skip both the
+# assertion and the rebuild, then `tar -czf` would write through the symlink.
+if [ -e "$BASE_TARBALL" ] || [ -L "$BASE_TARBALL" ]; then
+    qual_assert_root_owned_file "$BASE_TARBALL" "cached base tarball"
+fi
 if [ ! -s "$BASE_TARBALL" ]; then
     qual_info "debootstrapping ${SUITE} base (one-time, cached)..."
+    # Recreate the staging tree and log from scratch: a dangling/empty symlink
+    # must not redirect root's debootstrap write or the tar creation below.
+    rm -rf -- "${CHV_QUAL_ROOT}/nspawn-base"
+    qual_unlink_output "${CHV_QUAL_ROOT}/debootstrap.log" "debootstrap log"
     debootstrap --include=systemd,systemd-sysv,procps,iproute2,wireguard-tools,libssl3t64 \
         "$SUITE" "${CHV_QUAL_ROOT}/nspawn-base" http://archive.ubuntu.com/ubuntu \
         >"${CHV_QUAL_ROOT}/debootstrap.log" 2>&1 \
         || qual_die "debootstrap failed — see ${CHV_QUAL_ROOT}/debootstrap.log"
     rm -rf "${CHV_QUAL_ROOT}/nspawn-base/dev/.static/"
+    qual_unlink_output "$BASE_TARBALL" "cached base tarball"
     tar -C "${CHV_QUAL_ROOT}/nspawn-base" -czf "$BASE_TARBALL" .
     rm -rf "${CHV_QUAL_ROOT}/nspawn-base"
     qual_assert_root_owned_file "$BASE_TARBALL" "cached base tarball"

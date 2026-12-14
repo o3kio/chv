@@ -210,6 +210,22 @@ that root, when any path component is:
 - group-writable; or
 - other-writable.
 
+An existing custom `--test-dir`, `--evidence-dir`, or `QUAL_ARTIFACT_ROOT` is
+also scanned recursively before the first write: every entry in the tree must
+be root-owned, not group/other-writable, and not a symlink. This catches a tree
+that was writable by `chv` before it was chowned to root — a leaf-only check
+would miss a planted `deployment.map -> …` or `certs -> …`. The candidate's
+root:chv-stord 0775 VM runtime dirs under `agent/vms` are the single documented
+group-writable exception (symlinks, foreign ownership, and other-writable
+entries are still refused there; the harness never writes its own outputs
+there). Fixed-name outputs
+(`deployment.map`, configs, tokens, baseline snapshots, `results.tsv`,
+`summary.md`, logs, and evidence files) are unlinked or replaced before they
+are created, and a cached base tarball that is an empty file or dangling
+symlink is rejected before `tar` can follow it. A clean root-created deployment
+tree is still reusable with `--reuse-test-dir`; a tree containing any planted,
+foreign-owned, or group/other-writable entry must be rebuilt as root.
+
 The historical default `/var/lib/chv/qual` is now refused explicitly:
 `/var/lib/chv` is `chv:chv 0750`, so `chv` could rename the tree and swap a
 staged daemon before `deploy.sh` executed it as root.
