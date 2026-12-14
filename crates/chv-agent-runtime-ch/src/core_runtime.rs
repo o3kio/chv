@@ -513,6 +513,17 @@ impl CloudHypervisorCoreRuntime {
                 return Err(RuntimeFailure::InvalidRequest);
             }
         }
+        // #1036/#1015 review: resolve the journal's authoritative VM subject
+        // BEFORE any side effect. This used to run only while recording the
+        // side-effect map, after the VMM and storage were materialised; a
+        // malformed journal then returned `InvalidRequest`, which the control
+        // plane treats as releasable, stranding a real VMM/attachment. Now a
+        // bad subject is refused while nothing exists.
+        let journal_vm_id = operation
+            .operation
+            .require_vm_id()
+            .map_err(|_| RuntimeFailure::InvalidRequest)?
+            .clone();
         let vm_id = definition.id.as_str();
         // #1036/#1015 review: boot-on-create must not bypass the lease fence.
         // Consult it BEFORE any side effect so a fenced create never
@@ -657,29 +668,30 @@ impl CloudHypervisorCoreRuntime {
             return Err(Self::map_err(e));
         }
 
-        // Record the in-memory handle map so a later delete can drain it. A
-        // poisoned mutex here is an internal bug; fail the op rather than drop
-        // the create's side-effect bookkeeping silently.
+        // Record the in-memory handle map so a later delete can drain it.
+        //
+        // #1036/#1015 review: the VMM and its attached storage are already
+        // materialised here. A poisoned mutex is an internal bug, but returning
+        // a releasable code (`Internal`) would let the control plane detach the
+        // boot volume while the VMM is live. Report the post-materialisation
+        // code instead; the delete arm falls back to the durable observed
+        // attachments when the in-memory entry could not be recorded.
         {
             let Ok(mut map) = self.side_effects.lock() else {
                 warn!(
                     vm_id,
                     operation_id = op_id,
-                    "side-effects mutex poisoned; refusing to record handles"
+                    "side-effects mutex poisoned after materialising the VMM and storage; \
+                     reporting BOOT_DID_NOT_EXECUTE so the control plane retains the boot volume"
                 );
-                return Err(RuntimeFailure::Internal);
+                return Err(RuntimeFailure::BootDidNotExecute);
             };
             // Key by the operation's authoritative `vm_id` (equal to
             // definition.id by authority construction, but keeping the map
             // keyed on the operation makes the runtime robust to an
             // inconsistent journal).
             map.insert(
-                operation
-                    .operation
-                    .require_vm_id()
-                    .map_err(|_| RuntimeFailure::InvalidRequest)?
-                    .as_str()
-                    .to_string(),
+                journal_vm_id.as_str().to_string(),
                 VmSideEffects {
                     volumes: opened_volumes,
                     nics: attached_nic_ids,
@@ -1873,6 +1885,20 @@ impl CloudHypervisorCoreRuntime {
             Ok(guard) => guard.len(),
             Err(_) => 0,
         }
+    }
+
+    /// Poison the side-effect mutex so integration tests can exercise the
+    /// post-materialisation bookkeeping failure. The panic is contained here;
+    /// only the poisoned guard escapes.
+    #[doc(hidden)]
+    pub fn debug_poison_side_effects(&self) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = self
+                .side_effects
+                .lock()
+                .expect("side-effects mutex must be healthy before poisoning");
+            panic!("intentional side-effects mutex poison for test");
+        }));
     }
 }
 

@@ -5,6 +5,7 @@ use crate::state_machine::NodeState;
 use crate::vm_runtime::VmRuntime;
 use crate::volume_lease_client::{VolumeLeaseManager, REASON_RECONCILE_REPAIR, REASON_VM_DELETE};
 use crate::volume_unwind::{PreparedVolumes, UnwindContext};
+use cellhv_core_executor::RuntimeFailure;
 use chv_errors::ChvError;
 use chv_hypervisor_api::{NetworkL2Spec, VmConfig, VmDiskConfig, VmNicConfig};
 use futures_util::stream::{self, StreamExt};
@@ -2491,9 +2492,22 @@ async fn create_one_vm(
         }
         let start_op_id = format!("{}-start", op_id);
         if let Err(e) = vm_runtime.start_vm(&vm_id, Some(&start_op_id)).await {
-            warn!(vm_id = %vm_id, error = %e, "failed to start vm");
+            // #1036/#1015: the VM and its storage were materialised before the
+            // boot failed. Report the typed provenance (the control plane's
+            // correction path keys retention on it) and log the real adapter
+            // error. A raw `e.to_string()` would look like a generic failure
+            // and the control plane would detach the live boot volume.
+            warn!(
+                vm_id = %vm_id,
+                error = %e,
+                "failed to start vm after create; retaining the materialised VM and storage for delete"
+            );
             vm_runtime
-                .record_failure(vm_id.clone(), generation.clone(), e.to_string())
+                .record_failure(
+                    vm_id.clone(),
+                    generation.clone(),
+                    RuntimeFailure::BootDidNotExecute.code(),
+                )
                 .await;
         }
     }
@@ -2735,9 +2749,21 @@ async fn reconcile_one_vm(
             }
             let start_op_id = format!("{}-start", recover_op_id);
             if let Err(e) = vm_runtime.start_vm(&vm_id, Some(&start_op_id)).await {
-                warn!(vm_id = %vm_id, error = %e, "failed to start vm after recovery");
+                // #1036/#1015: the recovery re-created the VM and re-attached
+                // its storage before this boot failed. Report the typed
+                // post-materialisation code so the control-plane correction
+                // retains the boot volume until a delete drains it.
+                warn!(
+                    vm_id = %vm_id,
+                    error = %e,
+                    "failed to start vm after recovery; retaining the materialised VM and storage for delete"
+                );
                 vm_runtime
-                    .record_failure(vm_id.clone(), generation.clone(), e.to_string())
+                    .record_failure(
+                        vm_id.clone(),
+                        generation.clone(),
+                        RuntimeFailure::BootDidNotExecute.code(),
+                    )
                     .await;
             }
         }
@@ -2868,9 +2894,20 @@ async fn reconcile_one_vm(
                 }
                 let start_op_id = format!("{}-start", recreate_op_id);
                 if let Err(e) = vm_runtime.start_vm(&vm_id, Some(&start_op_id)).await {
-                    warn!(vm_id = %vm_id, error = %e, "failed to start re-created vm");
+                    // #1036/#1015: same post-materialisation rule as the
+                    // create/recovery arms — the re-created VMM and storage
+                    // exist, so report the typed code the CP retains on.
+                    warn!(
+                        vm_id = %vm_id,
+                        error = %e,
+                        "failed to start re-created vm; retaining the materialised VM and storage for delete"
+                    );
                     vm_runtime
-                        .record_failure(vm_id.clone(), generation.clone(), e.to_string())
+                        .record_failure(
+                            vm_id.clone(),
+                            generation.clone(),
+                            RuntimeFailure::BootDidNotExecute.code(),
+                        )
                         .await;
                 }
             } else {
@@ -5820,6 +5857,96 @@ mod tests {
         assert!(
             cache.vm_attachment_state("vm-1").is_none(),
             "the unwound attachment record must not claim the volumes/NIC"
+        );
+    }
+
+    /// #1036/#1015: a legacy reconcile create whose VM was materialised but
+    /// whose boot failed must record the typed `BOOT_DID_NOT_EXECUTE`
+    /// provenance, not the raw adapter error. The control plane's create
+    /// correction keys its retention predicate on that exact code, so a raw
+    /// string would detach a live boot volume. The materialised resources are
+    /// retained here: the VM/attachments stay, nothing is detached/closed and
+    /// no lease is released.
+    #[tokio::test]
+    async fn create_one_vm_boot_failure_records_typed_provenance_and_retains_resources() {
+        let dir = tempfile::tempdir().unwrap();
+        let stord_socket = dir.path().join("stord.sock");
+        let nwd_socket = dir.path().join("nwd.sock");
+        let opens = start_mock_stord(&stord_socket).await;
+        let nwd_calls = start_mock_nwd(&nwd_socket).await;
+
+        let mut raw_cache = direct_test_cache();
+        let fragment = raw_cache.vm_fragments.get_mut("vm-1").expect("vm fragment");
+        let mut spec: serde_json::Value =
+            serde_json::from_slice(&fragment.spec_json).expect("parse spec");
+        spec["desired_state"] = serde_json::json!("Running");
+        fragment.spec_json = serde_json::to_vec(&spec).expect("encode spec");
+        let spec_raw = fragment.spec_json.clone();
+        let cache = Arc::new(tokio::sync::Mutex::new(raw_cache));
+
+        let (manager, lease_log) =
+            test_volume_leases_recording(stord_socket.clone(), cache.clone());
+        let mock = Arc::new(chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default());
+        *mock.fail_start.lock().unwrap() = true;
+        let vm_runtime = VmRuntime::new(mock.clone());
+        create_one_vm(
+            CreateInput {
+                vm_id: "vm-1".to_string(),
+                generation: "1".to_string(),
+                spec_raw,
+            },
+            cache.clone(),
+            vm_runtime.clone(),
+            Arc::new(stord_socket),
+            Arc::new(nwd_socket),
+            Arc::new(dir.path().to_path_buf()),
+            1,
+            Arc::new(crate::stord_backend::StordBackendInfo::default()),
+            Some(manager),
+        )
+        .await;
+
+        assert_eq!(
+            mock.start_calls.lock().unwrap().as_slice(),
+            ["vm-1"],
+            "the create must have attempted the boot"
+        );
+        assert!(
+            mock.vms.lock().unwrap().contains_key("vm-1"),
+            "the materialised VMM is retained for delete"
+        );
+        let record = vm_runtime.get("vm-1").await.expect("runtime record");
+        assert_eq!(record.runtime_status, "Failed");
+        assert_eq!(
+            record.last_error.as_deref(),
+            Some(RuntimeFailure::BootDidNotExecute.code()),
+            "the recorded provenance must be the CP retention code, not the raw adapter error"
+        );
+
+        assert!(
+            opens.detaches.lock().unwrap().is_empty(),
+            "a materialised VM's disks must not be detached on a boot failure"
+        );
+        assert!(
+            opens.closes.lock().unwrap().is_empty(),
+            "its stord sessions must stay open for the retained VM"
+        );
+        assert!(
+            nwd_calls.detached_nics.lock().unwrap().is_empty(),
+            "its NICs must stay attached for the retained VM"
+        );
+        assert!(
+            lease_log.cp_releases.lock().unwrap().is_empty(),
+            "its volume leases must stay held for the retained VM"
+        );
+        let cache = cache.lock().await;
+        assert!(
+            !cache.volume_handles.is_empty(),
+            "the retained attachment keeps its handles"
+        );
+        assert!(
+            cache.vm_attachment_state("vm-1").is_some(),
+            "the retained VM attachment stays visible for delete"
         );
     }
 

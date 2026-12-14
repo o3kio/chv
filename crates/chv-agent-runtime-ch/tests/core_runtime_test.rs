@@ -468,6 +468,76 @@ async fn create_vm_boot_failure_fails_and_keeps_handles_for_delete() {
     );
 }
 
+/// #1036/#1015 review: the side-effect bookkeeping runs AFTER the VMM and
+/// storage exist. A failure to record it must not be reported with a
+/// releasable code (`Internal`), because the control plane would detach the
+/// live boot volume. It must report the materialised-boot code instead.
+#[tokio::test]
+async fn create_side_effect_bookkeeping_failure_reports_boot_did_not_execute() {
+    let h = harness(None);
+    let vm_id = "vm-poisoned-bookkeeping";
+    let mut def = definition(vm_id, 1, 1);
+    def.requested_power_state = RequestedPowerState::Running;
+    // Materialise the VMM and storage, then make the side-effect map
+    // unavailable exactly like an internal poisoned-lock bug.
+    h.runtime.debug_poison_side_effects();
+
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::CreateVm,
+            vm_id,
+            "op-create-poisoned",
+            envelope(MutationCommand::CreateVm { definition: def }),
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::BootDidNotExecute)),
+        "a post-materialisation bookkeeping failure must use the retained-storage code: {result:?}"
+    );
+    assert!(
+        h.adapter.vms.lock().expect("vms lock").contains_key(vm_id),
+        "the VMM was already materialised and is retained"
+    );
+    assert!(
+        !calls(&h.controller).is_empty(),
+        "the create performed its volume/NIC side effects before the bookkeeping failed"
+    );
+    // The poisoned lock also makes the test observer read 0; the durable
+    // observed-attachment fallback is the delete path's remaining source.
+    assert_eq!(h.runtime.debug_side_effects_len(), 0);
+}
+
+/// #1036/#1015 review: the journal VM subject is validated before any side
+/// effect. A CreateVm entry whose subject is not a VM must be refused while
+/// nothing exists, not after the adapter created a VMM.
+#[tokio::test]
+async fn create_without_a_vm_subject_is_refused_before_materialising_anything() {
+    let h = harness(None);
+    let def = definition("vm-subject-mismatch", 1, 1);
+    let result = h
+        .runtime
+        .execute(volume_entry(
+            OperationKind::CreateVm,
+            "vol-subject",
+            "op-create-no-vm-subject",
+            envelope(MutationCommand::CreateVm { definition: def }),
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::InvalidRequest)),
+        "a create without a VM subject is an invalid request: {result:?}"
+    );
+    assert!(
+        h.controller.calls.lock().expect("calls").is_empty(),
+        "no volume/NIC side effect may run for an invalid journal subject"
+    );
+    assert!(
+        h.adapter.vms.lock().expect("vms lock").is_empty(),
+        "no VMM may be created for an invalid journal subject"
+    );
+}
+
 /// #1036/#1015 review: the create-time boot must not bypass the lease fence,
 /// and a fenced create must be refused BEFORE it materialises anything — no
 /// VM directory, no volume/NIC attach, no adapter create, no boot.

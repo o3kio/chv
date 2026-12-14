@@ -52,8 +52,14 @@ pub enum RuntimeFailure {
     Internal,
 }
 impl RuntimeFailure {
-    fn into_json(self) -> serde_json::Value {
-        let code = match self {
+    /// The stable public failure code carried into the Core ack/journal.
+    ///
+    /// Callers that need to project the code into another surface (for
+    /// example the legacy reconcile path's `vm_observed_state.last_error`)
+    /// use this instead of re-spelling the wire string, so the control
+    /// plane's code-keyed retention cannot drift from the executor.
+    pub const fn code(self) -> &'static str {
+        match self {
             Self::InvalidRequest => "INVALID_REQUEST",
             Self::Unsupported => "UNSUPPORTED",
             Self::NotFound => "NOT_FOUND",
@@ -67,8 +73,11 @@ impl RuntimeFailure {
             Self::BootDidNotExecute => "BOOT_DID_NOT_EXECUTE",
             Self::RuntimeUnavailable => "RUNTIME_UNAVAILABLE",
             Self::Internal => "INTERNAL",
-        };
-        serde_json::json!({"code": code})
+        }
+    }
+
+    fn into_json(self) -> serde_json::Value {
+        serde_json::json!({"code": self.code()})
     }
 }
 
