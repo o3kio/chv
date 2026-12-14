@@ -4777,6 +4777,7 @@ fn reclaim_input<'a>(operation_id: &'a str) -> ReclaimCloneTarget<'a> {
         volume_id: "vol-990-dst",
         source_volume_id: "vol-990-src",
         clone_operation_id: operation_id,
+        desired_generation: 7,
         actor: "admin-990",
         now_unix_ms: 3000,
     }
@@ -4874,6 +4875,7 @@ async fn test_complete_reclaimed_clone_target_guard_matrix_retains_everything() 
         "operation-still-running",
         "single-dispatch",
         "source-mismatch",
+        "vds-generation-differs",
         "target-has-observed-state",
         "child-clone-intent-exists",
         "live-dependent-clone-operation",
@@ -4904,6 +4906,18 @@ async fn test_complete_reclaimed_clone_target_guard_matrix_retains_everything() 
                     .unwrap();
             }
             "source-mismatch" => input.source_volume_id = "vol-990-other",
+            // #990 review: the retaining clone wrote VDS generation 7; a row
+            // advanced to 8 is a later incarnation and must not be deleted as
+            // the old one (#979's generation guard).
+            "vds-generation-differs" => {
+                sqlx::query(
+                    "UPDATE volume_desired_state SET desired_generation = 8 \
+                     WHERE volume_id = 'vol-990-dst'",
+                )
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
             "target-has-observed-state" => {
                 sqlx::query(
                     "INSERT INTO volume_observed_state \

@@ -4604,6 +4604,7 @@ impl LifecycleService for LifecycleServiceImplementation {
                 volume_id,
                 source_volume_id: &candidate.source_volume_id,
                 clone_operation_id: &candidate.clone_operation_id,
+                desired_generation: candidate.desired_generation,
                 actor,
                 now_unix_ms: Self::now_ms(),
             })

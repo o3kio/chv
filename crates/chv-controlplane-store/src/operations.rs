@@ -538,7 +538,9 @@ WHERE volume_id = $1
 /// history — is the proof that nothing was published. Every other guard is
 /// the same: no observed state, no lease, no child clone intent, no live
 /// source operation, no other non-terminal/Succeeded operation on the target,
-/// the VDS intent still names this Failed clone and its source, and the
+/// the VDS intent still names this Failed clone, its source and its
+/// generation (the #979 incarnation guard, so a row advanced to a later
+/// generation under the same clone identity is not deleted), and the
 /// operation correlation names that same source. Deleting the parent cascades
 /// the VDS/observed/lease rows; nothing is deleted when any guard fails.
 const RECLAIM_REDISPATCHED_CLONE_TARGET_SQL: &str = r#"
@@ -549,6 +551,7 @@ WHERE volume_id = $1
       WHERE vds.volume_id = volumes.volume_id
         AND vds.clone_source_volume_id = $2
         AND vds.clone_operation_id = $3
+        AND vds.desired_generation = $4
         AND vds.desired_status IS NULL
         AND vds.attached_vm_id IS NULL
   )
@@ -685,6 +688,10 @@ pub struct ReclaimCloneTarget<'a> {
     pub volume_id: &'a str,
     pub source_volume_id: &'a str,
     pub clone_operation_id: &'a str,
+    /// The VDS generation the retaining clone wrote. Bound in the DELETE so a
+    /// row advanced to a later incarnation under the same clone identity is
+    /// not deleted as the old one (#979's generation guard).
+    pub desired_generation: i64,
     pub actor: &'a str,
     pub now_unix_ms: i64,
 }
@@ -710,6 +717,9 @@ pub struct ReclaimCloneTargetCandidate {
     pub volume_id: String,
     pub source_volume_id: String,
     pub clone_operation_id: String,
+    /// The VDS generation the retaining clone wrote; the reclaim binds it so
+    /// the delete cannot act on a later incarnation of the id.
+    pub desired_generation: i64,
     pub node_id: Option<String>,
     pub storage_class: Option<String>,
     pub dispatch_attempts: i64,
@@ -734,6 +744,7 @@ impl OperationRepository {
             String,
             Option<String>,
             Option<String>,
+            i64,
             Option<String>,
             Option<String>,
             i64,
@@ -746,6 +757,7 @@ impl OperationRepository {
                 v.volume_id,
                 vds.clone_source_volume_id,
                 vds.clone_operation_id,
+                vds.desired_generation,
                 v.node_id,
                 v.storage_class,
                 o.dispatch_attempts,
@@ -769,6 +781,7 @@ impl OperationRepository {
                 volume_id,
                 source_volume_id,
                 clone_operation_id,
+                desired_generation,
                 node_id,
                 storage_class,
                 dispatch_attempts,
@@ -779,6 +792,7 @@ impl OperationRepository {
                     volume_id,
                     source_volume_id: source_volume_id?,
                     clone_operation_id: clone_operation_id?,
+                    desired_generation,
                     node_id,
                     storage_class,
                     dispatch_attempts,
@@ -1494,6 +1508,7 @@ impl OperationRepository {
             .bind(reclaim.volume_id)
             .bind(reclaim.source_volume_id)
             .bind(reclaim.clone_operation_id)
+            .bind(reclaim.desired_generation)
             .execute(&mut *tx)
             .await?;
 
