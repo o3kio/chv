@@ -122,6 +122,11 @@ listener and console are absent. Do not expect a legacy task record.
    - `failed to start vm` — the legacy reconciler path's provider start
      failed; inspect the wrapped error in the same event. Executor-mode
      failures are reported through the operation journal, not this marker.
+   - `guest execution was not observed on the serial console within the boot
+     liveness window` — the fresh boot was accepted by the VMM but no Linux
+     kernel banner appeared within 15 s. The start fails with the typed
+     `BOOT_DID_NOT_EXECUTE` code; the VM and its attached storage are retained
+     for delete or retry. Inspect `console.log` below.
    - `vmm process exited, re-spawning` — the VMM died; the adapter is trying
      to recover.
    - `cannot determine vmm liveness; refusing to re-spawn` — the retry is
@@ -183,19 +188,28 @@ listener and console are absent. Do not expect a legacy task record.
 2. **Terminal `failed` operation:** read its `error` code, fix the cause, then
    submit the mutation again. A terminal operation is never re-run in place.
    Use a fresh idempotency key/operation identity for a genuinely new attempt.
-3. **`unsupported`:** do not retry. Use the supported lifecycle surface for
+3. **`BOOT_DID_NOT_EXECUTE`:** the VMM is deliberately left running because
+   the boot may still complete. First read `console.log` and `vm.info`: a
+   delayed kernel banner means the console/storage path is slow; no banner at
+   all means the guest never started executing (for example a firmware-only or
+   unbootable disk). Do not assume the Running VMM is healthy. Decide between
+   retrying the start (which re-probes once for the same generation) and
+   deleting the retained VM and its attached storage. In `core-managed` mode
+   the control plane retains the boot volume; the VM's observed health remains
+   `Unknown`.
+4. **`unsupported`:** do not retry. Use the supported lifecycle surface for
    the mode. In `core-managed`, resize/spec updates are refused until the
    executor implements `UpdateVm`; in `core-native`, power actions are
    deliberately unsupported in v1.
-4. **InspectRequired:** verify the real-world VM state, then resolve with the
+5. **InspectRequired:** verify the real-world VM state, then resolve with the
    matching disposition (`succeeded` when the intent happened, `failed` when
    it did not). Follow
    [Stuck Operations After Agent Crash](../OPERATIONS.md#stuck-operations-after-agent-crash-inspectrequired).
    The resolution is replay-idempotent and records your note.
-5. **Executor fatal / agent exit:** let systemd restart the agent. Then check
+6. **Executor fatal / agent exit:** let systemd restart the agent. Then check
    the new startup classification; any operation that was running becomes
    InspectRequired. Do not loop-restart the unit.
-6. **Storage data-loss risk:** stop destructive retries, preserve the volume
+7. **Storage data-loss risk:** stop destructive retries, preserve the volume
    and stord session state, and escalate to the storage owner before
    attempting delete again.
 

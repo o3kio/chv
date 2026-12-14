@@ -410,6 +410,9 @@ VMM respawn MUST reconstruct the same logical boot payload.
 
 A missing required artifact after restart produces a recoverable precondition failure. It does not authorize fallback.
 
+A respawn is a fresh boot. It MUST also satisfy the guest-execution liveness
+gate in §20.1 before the start is reported successful.
+
 ## 15. Snapshot and restore
 
 A snapshot that claims VM recreation support MUST preserve the boot identity.
@@ -519,9 +522,48 @@ The implementation SHOULD distinguish these failures:
 | artifact integrity failure | resolved bytes do not match digest |
 | architecture mismatch | artifact architecture differs from execution architecture |
 | VMM boot payload rejected | Cloud Hypervisor rejects an otherwise resolved payload |
+| guest execution not observed | VMM accepted the boot and reports Running/Paused, but no Linux kernel banner appeared on the serial console within the liveness window (`BOOT_DID_NOT_EXECUTE`) |
 | legacy boot state incomplete | old direct-kernel record lacks required v1 data |
 
 Errors MUST fail closed before VMM mutation when the failure is known before mutation.
+
+### 20.1 Guest-execution liveness
+
+A successful `vm.boot` request, and a VMM that reports `Running`/`Paused`, prove
+only that Cloud Hypervisor accepted the request. They do not prove the guest
+executed. After a fresh boot — the normal start path and a VMM respawn — the
+agent MUST observe guest execution on the serial console before reporting the
+start successful.
+
+The observation is a bounded liveness proof:
+
+- the console log must contain a Linux kernel banner (`Linux version`);
+- the banner must appear at or after the watermark recorded immediately before
+  `vm.boot`, so output from an earlier boot generation is not evidence;
+- the agent polls the console for a bounded window of 15 seconds. This is a
+  liveness gate, not a boot-time SLO, and the window is not a qualified
+  latency.
+
+If no banner is observed within the window, the start MUST fail with the typed
+`BOOT_DID_NOT_EXECUTE` code (`FAILED_PRECONDITION`; Core
+`RuntimeFailure::BootDidNotExecute`). The VMM and its attached storage are
+retained for an explicit delete or retry; the VM MUST NOT be reported as a
+healthy `Running` guest.
+
+The gate does not require a userspace or `systemd-logind` marker. A kernel
+banner proves the guest began executing; it does not prove userspace readiness
+or application health.
+
+An already-running or adopted VM keeps idempotent start success. Only a
+previous start of the same VMM generation (identified by the VMM pid and boot
+watermark) that timed out makes a repeated start re-check once, without
+blocking: a banner that appeared after the window clears the pending state;
+otherwise the same typed failure is returned.
+
+Legacy telemetry reports the runtime record's observed health (`Unknown` before
+a start is observed, `Healthy` after a successful start, `Unhealthy` after a
+recorded failure). Core-managed telemetry continues to report observed health
+as `Unknown`; it does not infer health from the gate.
 
 ## 21. Observability
 
@@ -541,6 +583,11 @@ Do not use these as metric labels:
 - kernel release.
 
 Logs MAY include a shortened digest for correlation. Security-sensitive paths SHOULD remain out of user-facing errors.
+
+A boot-liveness failure is logged with the VM id, boot watermark and bounded
+window. The typed code `BOOT_DID_NOT_EXECUTE` is stable across the agent and
+the Core executor; the human-readable message says the guest execution was not
+observed.
 
 ## 22. Qualification contract
 
@@ -598,6 +645,8 @@ This contract does not define:
 - a general-purpose artifact registry;
 - automatic in-VM kernel package tracking;
 - a boot-time service-level objective;
+- a guest userspace or application readiness probe (the liveness gate stops at
+  the Linux kernel banner);
 - Windows direct kernel boot;
 - arbitrary host-path injection;
 - another VMM backend.

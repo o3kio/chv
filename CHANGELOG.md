@@ -82,15 +82,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Startup uses bounded backoff and network deadlines, and the first control-plane
   connection retries a pending enrollment; the qual deploy now waits for the
   control-plane gRPC listener on `127.0.0.1:8443` before starting the agent.
+- **A start no longer reports `Running` without observing guest execution
+  (#1032).** After a fresh boot — the normal start path and a VMM respawn — the
+  agent now waits up to 15 s for a Linux kernel banner (`Linux version`) at or
+  after the boot watermark on the serial console. Timeout fails the start with
+  the typed `BOOT_DID_NOT_EXECUTE` code (`FAILED_PRECONDITION`; Core
+  `RuntimeFailure::BootDidNotExecute`) instead of a healthy success. The VMM
+  and attached storage are retained for delete or retry; legacy observed health
+  reports `Running`/`Unhealthy` with the exact code, while Core observed health
+  remains `Unknown`. An already-running VM keeps idempotent success unless a
+  previous start of the same VMM generation timed out, in which case one
+  non-blocking re-probe runs. The 15 s window is a liveness gate, not a boot
+  SLO or userspace-readiness check, and this is not a production/KVM
+  qualification claim.
 
 ### Known issues
 
-- **A create can report `Running` without booting the guest (#1036).** A
-  create lands with `desired_power_state = Running` and the API reports
-  `Running`, but no `vm.boot` is issued: Cloud Hypervisor stays in `Created`,
-  the console is empty, and the guest only executes after an explicit
-  `chvctl vm start`. Pre-existing (not an rc.19 regression); the liveness
-  policy is #1032. Verify a VM by starting it and checking the console.
+- **The #1032 gate proves a kernel banner, not userspace readiness.** A VM may
+  be reported `Healthy` after a successful start while cloud-init, networking,
+  or sshd are still failing. Verify in-guest health separately; the gate does
+  not replace guest-level monitoring.
 - **The all-in-one tarball install does not install or refresh `chvctl`
   (#1037).** The four daemons are replaced; `/usr/bin/chvctl` keeps the
   previous commit (or is absent on a fresh host) until installed manually.

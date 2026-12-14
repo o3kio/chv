@@ -685,6 +685,16 @@ in [`docs/runbooks/multi-host-pki.md`](runbooks/multi-host-pki.md).
 | Volume prepared by stord | `journalctl -u chv-stord -n 50` |
 | Network bridge up | `ip addr show chvbr0` |
 
+A start that fails with `BOOT_DID_NOT_EXECUTE` means the VMM accepted the boot
+and reports Running/Paused, but no Linux kernel banner (`Linux version`)
+appeared on the serial console within the 15 s liveness window. The VMM and its
+attached storage are retained; the start is not a healthy success. Check
+`/var/lib/chv/agent/vms/<VM_ID>/console.log` and `vm.info`, then either retry
+the start (a same-generation retry re-probes once without blocking) or delete
+the retained VM. The banner proves guest execution began; it is not a userspace
+readiness check. In `core-managed` mode the control plane retains the boot
+volume and the VM's observed health remains `Unknown`.
+
 For a sustained p99 start-latency alert (`VmStartLatencyHighP99`) use
 [VM Start Latency](runbooks/vm-start-slow.md); for lifecycle errors
 (`VmOpFailureRateHigh`) use [VM Operation Failures](runbooks/vm-op-failures.md).
