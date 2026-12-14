@@ -40,6 +40,27 @@ pub fn snapshot_name_from_correlation(correlation_id: Option<&str>) -> Option<&s
     Some(value)
 }
 
+/// #1036: the Core runtime's typed code for "the create materialised the VMM
+/// and its attached storage, but the subsequent boot did not execute".
+///
+/// The runtime deliberately retains the VMM and open volume sessions so a
+/// later delete can drain them. The control plane must therefore NOT treat the
+/// create's `Pending`, unobserved boot volume as never materialised: releasing
+/// it would detach storage the agent still has open (and may re-project after
+/// a restart), leaving CP and agent disagreeing.
+pub const BOOT_DID_NOT_EXECUTE_ERROR_CODE: &str = "BOOT_DID_NOT_EXECUTE";
+
+/// #1036: may a failed create release its optimistic boot volumes?
+///
+/// Only a failure that proves no storage was materialised may. A
+/// `BOOT_DID_NOT_EXECUTE` failure is explicitly post-materialisation, so it is
+/// excluded along with every other code that did not come from the
+/// never-materialised create-failure class. Callers keep the operation and VM
+/// rows; the retained volume is drained by the later `DeleteVm`.
+fn create_may_release_boot_volumes(error_code: Option<&str>) -> bool {
+    error_code != Some(BOOT_DID_NOT_EXECUTE_ERROR_CODE)
+}
+
 /// Clear one operation's exact in-flight volume-snapshot marker.
 ///
 /// Four predicates make this safe to invoke from a late terminal path:
@@ -1853,6 +1874,12 @@ impl OperationRepository {
     /// silently detach it, so it stays attached for explicit repair/delete.
     /// See [`UNMATERIALIZED_ATTACHED_VOLUME_IDS_SQL`].
     ///
+    /// #1036: `BOOT_DID_NOT_EXECUTE` is the one failure that proves the
+    /// opposite — the create reached the hypervisor and materialised the VMM
+    /// and its attached storage before the boot failed. The agent retains those
+    /// handles for delete, so this path records the failure but releases
+    /// nothing; see [`create_may_release_boot_volumes`].
+    ///
     /// The detach is a generation-minting acceptance, exactly like
     /// [`Self::complete_delete_vm_succeeded`] (#972): each released volume
     /// reserves its own value from the durable sequence inside this
@@ -1910,13 +1937,20 @@ impl OperationRepository {
             });
         }
 
-        let detached_volumes = Self::release_unmaterialized_create_volumes(
-            &mut tx,
-            vm_id,
-            input.updated_by.as_deref(),
-            input.updated_unix_ms,
-        )
-        .await?;
+        let detached_volumes = if create_may_release_boot_volumes(input.error_code.as_deref()) {
+            Self::release_unmaterialized_create_volumes(
+                &mut tx,
+                vm_id,
+                input.updated_by.as_deref(),
+                input.updated_unix_ms,
+            )
+            .await?
+        } else {
+            // #1036: post-materialisation boot failure. The agent retains the
+            // VMM and its open volume sessions, so leave the boot volume
+            // attached to the VM for the later delete to drain.
+            0
+        };
 
         tx.commit().await?;
         Ok(CreateVmFailureCompletion {
@@ -1947,6 +1981,10 @@ impl OperationRepository {
     /// volume with no `volume_observed_state` row is detached. Observed or
     /// already-non-Pending storage stays attached under the #792 retention
     /// contract.
+    ///
+    /// #1036: a `BOOT_DID_NOT_EXECUTE` correction likewise releases nothing:
+    /// the VMM and its storage were materialised before the boot failed, and
+    /// the agent retains the handles for delete.
     pub async fn complete_create_effect_failed(
         &self,
         input: &OperationStatusUpdateInput,
@@ -1989,13 +2027,20 @@ impl OperationRepository {
             });
         }
 
-        let detached_volumes = Self::release_unmaterialized_create_volumes(
-            &mut tx,
-            vm_id,
-            input.updated_by.as_deref(),
-            input.updated_unix_ms,
-        )
-        .await?;
+        let detached_volumes = if create_may_release_boot_volumes(input.error_code.as_deref()) {
+            Self::release_unmaterialized_create_volumes(
+                &mut tx,
+                vm_id,
+                input.updated_by.as_deref(),
+                input.updated_unix_ms,
+            )
+            .await?
+        } else {
+            // #1036: the boot ran after the VMM and storage were materialised
+            // and failed. The agent retains the handles; do not detach the
+            // boot volume behind it.
+            0
+        };
 
         tx.commit().await?;
         Ok(CreateVmFailureCompletion {
@@ -2800,6 +2845,13 @@ mod tests {
         }
     }
 
+    fn create_failure_input_with_code(error_code: &str) -> OperationStatusUpdateInput {
+        let mut input = create_failure_input();
+        input.error_code = Some(error_code.to_string());
+        input.error_message = Some(format!("{error_code} create failure"));
+        input
+    }
+
     async fn create_volume_row(pool: &StorePool, volume_id: &str) -> (Option<String>, String, i64) {
         sqlx::query_as(
             "SELECT attached_vm_id, desired_status, desired_generation \
@@ -2906,6 +2958,73 @@ mod tests {
                 "{volume_id}: real storage must stay attached unchanged"
             );
         }
+    }
+
+    /// #1036/#1005: a boot failure is POST-materialisation — the Core runtime
+    /// already created the VMM and attached/open the storage, and retains the
+    /// handles for delete. The accept-time completion must record the failure
+    /// but keep the `Pending`/unobserved boot volume attached so the later
+    /// delete can drain it; releasing it would detach storage the agent still
+    /// owns.
+    #[tokio::test]
+    async fn complete_create_vm_failed_keeps_boot_volume_for_boot_did_not_execute() {
+        let pool = create_test_pool().await;
+        seed_create_failed_case(&pool, "Running").await;
+        seed_create_attached_volume(&pool, "vol-boot-materialised", "Pending").await;
+        let repo = OperationRepository::new(pool.clone());
+
+        let completion = repo
+            .complete_create_vm_failed(
+                &create_failure_input_with_code(BOOT_DID_NOT_EXECUTE_ERROR_CODE),
+                CREATE_VM_ID,
+            )
+            .await
+            .expect("create failure completion");
+        assert!(completion.status_applied, "this call won the transition");
+        assert_eq!(
+            completion.detached_volumes, 0,
+            "a post-materialisation boot failure must not release the boot volume"
+        );
+
+        let (status, error_code): (String, Option<String>) = sqlx::query_as(
+            "SELECT status, error_code FROM operations WHERE operation_id = 'op-create-fail'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read operation");
+        assert_eq!(status, "Failed");
+        assert_eq!(error_code.as_deref(), Some(BOOT_DID_NOT_EXECUTE_ERROR_CODE));
+
+        let (attached, desired_status, generation) =
+            create_volume_row(&pool, "vol-boot-materialised").await;
+        assert_eq!(
+            (attached.as_deref(), desired_status.as_str(), generation),
+            (Some(CREATE_VM_ID), "Pending", 5),
+            "the materialised boot volume stays attached and unminted for delete"
+        );
+    }
+
+    /// #1036/#1005: generic failures still prove nothing was materialised and
+    /// keep the existing release behavior.
+    #[tokio::test]
+    async fn complete_create_vm_failed_releases_boot_volume_for_generic_internal_failure() {
+        let pool = create_test_pool().await;
+        seed_create_failed_case(&pool, "Running").await;
+        seed_create_attached_volume(&pool, "vol-boot-unmaterialised", "Pending").await;
+        let repo = OperationRepository::new(pool.clone());
+
+        let completion = repo
+            .complete_create_vm_failed(&create_failure_input_with_code("INTERNAL"), CREATE_VM_ID)
+            .await
+            .expect("create failure completion");
+        assert!(completion.status_applied);
+        assert_eq!(completion.detached_volumes, 1);
+
+        let (attached, desired_status, generation) =
+            create_volume_row(&pool, "vol-boot-unmaterialised").await;
+        assert_eq!(attached, None, "the boot volume no longer points at the VM");
+        assert_eq!(desired_status, "Detached");
+        assert!(generation > 5, "the release mints a fresh generation");
     }
 
     /// #1005: a terminal writer that lost the race (the operation is already
@@ -3024,6 +3143,107 @@ mod tests {
             (Some(CREATE_VM_ID), "Pending", 5),
             "observed storage stays attached unchanged"
         );
+    }
+
+    /// #1036/#1015: the correction lane must apply the same materialisation
+    /// distinction. A `BOOT_DID_NOT_EXECUTE` terminal failure records the
+    /// Failed row but leaves the `Pending`/unobserved boot volume attached for
+    /// the delete the agent still owes.
+    #[tokio::test]
+    async fn complete_create_effect_failed_keeps_boot_volume_for_boot_did_not_execute() {
+        let pool = create_test_pool().await;
+        seed_create_failed_case(&pool, "Succeeded").await;
+        seed_create_attached_volume(&pool, "vol-boot-materialised", "Pending").await;
+        let repo = OperationRepository::new(pool.clone());
+
+        let completion = repo
+            .complete_create_effect_failed(
+                &create_failure_input_with_code(BOOT_DID_NOT_EXECUTE_ERROR_CODE),
+                CREATE_VM_ID,
+            )
+            .await
+            .expect("create effect failure completion");
+        assert!(completion.status_applied, "this call won the correction");
+        assert_eq!(
+            completion.detached_volumes, 0,
+            "a post-materialisation boot failure must not release the boot volume"
+        );
+
+        let (status, error_code): (String, Option<String>) = sqlx::query_as(
+            "SELECT status, error_code FROM operations WHERE operation_id = 'op-create-fail'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read operation");
+        assert_eq!(status, "Failed");
+        assert_eq!(error_code.as_deref(), Some(BOOT_DID_NOT_EXECUTE_ERROR_CODE));
+
+        let (attached, desired_status, generation) =
+            create_volume_row(&pool, "vol-boot-materialised").await;
+        assert_eq!(
+            (attached.as_deref(), desired_status.as_str(), generation),
+            (Some(CREATE_VM_ID), "Pending", 5),
+            "the materialised boot volume stays attached and unminted for delete"
+        );
+    }
+
+    /// #1036/#1015: a replay of the same `BOOT_DID_NOT_EXECUTE` correction is
+    /// a no-op and still never releases the attached boot volume.
+    #[tokio::test]
+    async fn complete_create_effect_failed_boot_did_not_execute_replay_detaches_nothing() {
+        let pool = create_test_pool().await;
+        seed_create_failed_case(&pool, "Succeeded").await;
+        seed_create_attached_volume(&pool, "vol-boot-materialised", "Pending").await;
+        let repo = OperationRepository::new(pool.clone());
+        let input = create_failure_input_with_code(BOOT_DID_NOT_EXECUTE_ERROR_CODE);
+
+        let first = repo
+            .complete_create_effect_failed(&input, CREATE_VM_ID)
+            .await
+            .expect("first correction");
+        assert!(first.status_applied);
+        assert_eq!(first.detached_volumes, 0);
+
+        let replay = repo
+            .complete_create_effect_failed(&input, CREATE_VM_ID)
+            .await
+            .expect("a replay is a safe no-op");
+        assert!(!replay.status_applied);
+        assert_eq!(replay.detached_volumes, 0);
+
+        let (attached, desired_status, generation) =
+            create_volume_row(&pool, "vol-boot-materialised").await;
+        assert_eq!(
+            (attached.as_deref(), desired_status.as_str(), generation),
+            (Some(CREATE_VM_ID), "Pending", 5),
+            "neither the correction nor its replay may release or re-mint the volume"
+        );
+    }
+
+    /// #1036/#1015: a generic effect failure still releases a
+    /// never-materialised boot volume.
+    #[tokio::test]
+    async fn complete_create_effect_failed_releases_boot_volume_for_generic_internal_failure() {
+        let pool = create_test_pool().await;
+        seed_create_failed_case(&pool, "Succeeded").await;
+        seed_create_attached_volume(&pool, "vol-boot-unmaterialised", "Pending").await;
+        let repo = OperationRepository::new(pool.clone());
+
+        let completion = repo
+            .complete_create_effect_failed(
+                &create_failure_input_with_code("INTERNAL"),
+                CREATE_VM_ID,
+            )
+            .await
+            .expect("create effect failure completion");
+        assert!(completion.status_applied);
+        assert_eq!(completion.detached_volumes, 1);
+
+        let (attached, desired_status, generation) =
+            create_volume_row(&pool, "vol-boot-unmaterialised").await;
+        assert_eq!(attached, None, "the boot volume no longer points at the VM");
+        assert_eq!(desired_status, "Detached");
+        assert!(generation > 5, "the release mints a fresh generation");
     }
 
     /// #1015: the correction runs on every relevant pass; a replay sees the

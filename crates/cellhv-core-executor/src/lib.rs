@@ -42,6 +42,12 @@ pub enum RuntimeFailure {
     /// the stord session was safely unwound. Distinct from a generic internal
     /// failure to make the cleanup evidence explicit.
     AttachDiskNotApplied,
+    /// #1036/#1032: the create reached the hypervisor and materialised the
+    /// VMM and its attached storage, but the subsequent boot did not execute.
+    /// Distinct from `Internal`: the control plane must NOT treat the boot
+    /// volume as never-materialised and detach it, because the agent retains
+    /// the VMM and open volume session for an explicit delete/retry.
+    BootDidNotExecute,
     RuntimeUnavailable,
     Internal,
 }
@@ -58,6 +64,7 @@ impl RuntimeFailure {
             Self::AttachDiskLiveSpecUnresolved => "ATTACH_DISK_LIVE_SPEC_UNRESOLVED",
             Self::AttachDiskLiveStateUnknown => "ATTACH_DISK_LIVE_STATE_UNKNOWN",
             Self::AttachDiskNotApplied => "ATTACH_DISK_NOT_APPLIED",
+            Self::BootDidNotExecute => "BOOT_DID_NOT_EXECUTE",
             Self::RuntimeUnavailable => "RUNTIME_UNAVAILABLE",
             Self::Internal => "INTERNAL",
         };

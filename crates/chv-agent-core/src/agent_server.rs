@@ -3521,24 +3521,61 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             self.persist_cache_after_unwind().await;
             return Err(Status::internal(e.to_string()));
         }
-        // The runtime now owns the VM and its attached resources. Commit
-        // before the boot so a boot failure keeps the bookkeeping coherent
-        // for the explicit delete path (the same shape the Core runtime uses
-        // in #1036): a start error can be ambiguous, and tearing the VM down
-        // here could destroy a guest that actually booted.
-        prepared.commit();
         // #1036: a create whose spec requests `Running` must issue the boot
         // before the operation reports success. The runtime create only spawns
         // the VMM (CH state `Created`); this is the same call the explicit
         // StartVm path makes. A failure is surfaced, never a false success.
+        //
+        // #1015/#1036 review: the legacy handler answers with a tonic
+        // `Status`, which cannot carry the Core typed `BOOT_DID_NOT_EXECUTE`
+        // code. The control plane therefore terminalises this create as a
+        // generic failure and releases the still-`Pending`, unobserved boot
+        // volume as never materialised. Retaining a legacy VM whose storage
+        // the CP just detached would leave the two sides disagreeing, so
+        // compensate here: delete the VMM and unwind the prepared
+        // volumes/NICs before returning the error. This is safe only because
+        // the resources are still owned by `prepared` (not yet committed);
+        // commit after a successful boot.
         if vm_spec.desired_state == "Running" {
             if let Err(e) = self.vm_runtime.start_vm(&vm.vm_id, Some(op_id)).await {
+                warn!(
+                    vm_id = %vm.vm_id,
+                    operation_id = op_id,
+                    error = %e,
+                    "vm created but boot failed; compensating before the control plane releases \
+                     the boot volume"
+                );
+                if let Err(cleanup_error) = self.vm_runtime.delete_vm(&vm.vm_id, Some(op_id)).await
+                {
+                    warn!(
+                        vm_id = %vm.vm_id,
+                        operation_id = op_id,
+                        error = %cleanup_error,
+                        "boot failure compensation could not delete the VMM; unwinding the \
+                         prepared resources anyway so no retained guest is left attached to \
+                         storage the control plane will release"
+                    );
+                }
+                prepared
+                    .unwind(UnwindContext {
+                        stord: stord_client.as_mut(),
+                        nwd: nwd_client.as_mut(),
+                        cache: &self.cache,
+                        leases: self.volume_leases.as_ref(),
+                        vm_id: &vm.vm_id,
+                        operation_id: op_id,
+                        reason: REASON_VM_DELETE,
+                    })
+                    .await;
+                self.persist_cache_after_unwind().await;
                 return Err(Status::internal(format!(
                     "vm created but boot failed: {}",
                     e
                 )));
             }
         }
+        // The runtime now owns the VM and its attached resources.
+        prepared.commit();
         let observed_generation = self.cache.lock().await.observed_generation.clone();
         Ok(Response::new(proto::AckResponse {
             result: Some(proto::ResultMeta {
@@ -9462,17 +9499,94 @@ mod tests {
         );
     }
 
-    /// #1036: a failed boot must fail the create. The VM and its committed
-    /// resources are deliberately retained (not unwound): a start error can be
-    /// ambiguous, so the failure path must not destroy a possibly-booted
-    /// guest, and an explicit delete remains the coherent cleanup.
+    /// #1036/#1015 review: the legacy handler answers with a tonic `Status`,
+    /// which cannot carry the Core typed `BOOT_DID_NOT_EXECUTE` code, so the
+    /// control plane terminalises the create as a generic failure and releases
+    /// the still-`Pending`, unobserved boot volume. The create path must
+    /// therefore compensate on a boot failure: delete the VMM and unwind the
+    /// prepared disk/NIC so no legacy VM or handle outlives the volume row the
+    /// CP just detached. (The production create path is Core-managed and
+    /// carries the typed code; this is the non-production legacy lane.)
     #[tokio::test]
-    async fn create_vm_boot_failure_fails_without_unwinding_the_vm() {
-        let (server, mock, _dir) = test_server_with_mock_runtime();
-        *mock.fail_start.lock().unwrap() = true;
+    async fn create_vm_boot_failure_compensates_and_leaves_no_vm_or_handles() {
+        let dir = tempfile::tempdir().unwrap();
+        let stord_socket = dir.path().join("stord.sock");
+        let nwd_socket = dir.path().join("nwd.sock");
+        let opens = StordOpenLog::default();
+        {
+            let opens = opens.clone();
+            let uds = tokio::net::UnixListener::bind(&stord_socket).unwrap();
+            tokio::spawn(async move {
+                tonic::transport::Server::builder()
+                    .add_service(
+                        chv_stord_api::chv_stord_api::storage_service_server::StorageServiceServer::new(
+                            MockStord { opens },
+                        ),
+                    )
+                    .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
+                    .await
+                    .ok();
+            });
+        }
+        let tracker = CleanupTracker::default();
+        {
+            let tracker = tracker.clone();
+            let uds = tokio::net::UnixListener::bind(&nwd_socket).unwrap();
+            tokio::spawn(async move {
+                tonic::transport::Server::builder()
+                    .add_service(
+                        chv_nwd_api::chv_nwd_api::network_service_server::NetworkServiceServer::new(
+                            MockCleanupNwd {
+                                tracker,
+                                fail_attach: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                            },
+                        ),
+                    )
+                    .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
+                    .await
+                    .ok();
+            });
+        }
+
+        let mut cache = NodeCache::new("node-1");
+        cache.node_state = crate::state_machine::NodeState::TenantReady
+            .as_str()
+            .to_string();
+        cache.connectivity_state = crate::connectivity::ConnectivityState::Connected;
+        let cache = Arc::new(tokio::sync::Mutex::new(cache));
+        let authority = MockLeaseAuthority::granting(5);
+        let manager = crate::volume_lease_client::VolumeLeaseManager::new(
+            authority.clone(),
+            Arc::new(crate::volume_lease_client::StordLeaseWitness::new(
+                stord_socket.clone(),
+            )),
+            "node-1",
+            cache.clone(),
+            None,
+        );
+        let adapter = Arc::new(MockCloudHypervisorAdapter::default());
+        *adapter.fail_start.lock().unwrap() = true;
+        let server = AgentServer::new(
+            cache.clone(),
+            VmRuntime::new(adapter.clone()),
+            stord_socket,
+            nwd_socket,
+            None,
+            dir.path().to_path_buf(),
+        )
+        .with_volume_leases(manager);
+
+        let spec_json = r#"{"name":"vm-boot-fail","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","desired_state":"Running","disks":[{"volume_id":"vol-boot","backend_class":"nfs","nfs":{"mount_path":"/mnt/chv-shared","fsid":"00000000000000ab","image_type":"raw","migratable":true}}],"nics":[{"network_id":"net-1","mac_address":"00:00:00:00:00:01","ip_address":"10.0.0.2"}]}"#;
         let error = proto::lifecycle_service_server::LifecycleService::create_vm(
             &server,
-            Request::new(create_vm_request("vm-boot-fail", "Running")),
+            Request::new(proto::CreateVmRequest {
+                meta: Some(test_meta("1")),
+                node_id: "node-1".to_string(),
+                vm: Some(proto::VmMutationSpec {
+                    vm_id: "vm-boot-fail".to_string(),
+                    vm_spec_json: spec_json.as_bytes().to_vec(),
+                }),
+            }),
         )
         .await
         .expect_err("a failed boot must fail the create");
@@ -9483,27 +9597,42 @@ mod tests {
             error.message()
         );
         assert_eq!(
-            mock.start_calls.lock().unwrap().as_slice(),
+            adapter.start_calls.lock().unwrap().as_slice(),
             ["vm-boot-fail"],
             "the create must have attempted the boot"
         );
-        assert!(
-            server.vm_runtime.get("vm-boot-fail").await.is_some(),
-            "the created VM is retained for explicit retry/delete"
-        );
-        assert!(
-            mock.vms.lock().unwrap().contains_key("vm-boot-fail"),
-            "the adapter VM entry is retained for explicit delete"
-        );
 
-        // The retained VM can be reclaimed by the ordinary delete path.
-        server
-            .vm_runtime
-            .delete_vm("vm-boot-fail", Some("op-delete"))
-            .await
-            .expect("delete after a failed boot must succeed");
-        assert!(server.vm_runtime.get("vm-boot-fail").await.is_none());
-        assert!(!mock.vms.lock().unwrap().contains_key("vm-boot-fail"));
+        assert!(
+            server.vm_runtime.list().await.is_empty(),
+            "the failed boot must not leave a runtime VM record"
+        );
+        assert!(
+            !adapter.vms.lock().unwrap().contains_key("vm-boot-fail"),
+            "the compensating delete must remove the adapter VM"
+        );
+        assert_eq!(
+            tracker.detached_nics.lock().unwrap().as_slice(),
+            ["vm-boot-fail-net-1".to_string()],
+            "the attached NIC must be detached"
+        );
+        assert_eq!(
+            opens.detaches.lock().unwrap().as_slice(),
+            [("vol-boot".to_string(), "vm-boot-fail".to_string())],
+            "the attached disk must be detached"
+        );
+        assert_eq!(
+            opens.closes.lock().unwrap().as_slice(),
+            [("vol-boot".to_string(), "handle-1".to_string())],
+            "its session must be closed"
+        );
+        assert_eq!(
+            authority.releases.lock().unwrap().as_slice(),
+            [("vol-boot".to_string(), 5, "vm_delete".to_string())],
+            "the lease is released after the confirmed close"
+        );
+        let cache = cache.lock().await;
+        assert!(cache.volume_handles.is_empty());
+        assert!(cache.vm_attachment_state("vm-boot-fail").is_none());
     }
 
     #[tokio::test]

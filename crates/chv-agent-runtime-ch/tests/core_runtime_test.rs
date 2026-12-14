@@ -419,8 +419,8 @@ async fn create_vm_boot_failure_fails_and_keeps_handles_for_delete() {
         ))
         .await;
     assert!(
-        result.is_err(),
-        "a failed boot must fail the create: {result:?}"
+        matches!(result, Err(RuntimeFailure::BootDidNotExecute)),
+        "a failed boot must fail the create with the materialised-boot code: {result:?}"
     );
     assert_eq!(
         h.adapter
@@ -466,6 +466,63 @@ async fn create_vm_boot_failure_fails_and_keeps_handles_for_delete() {
         0,
         "the delete must drain the retained entry"
     );
+}
+
+/// #1036/#1015 review: the create-time boot must not bypass the lease fence,
+/// and a fenced create must be refused BEFORE it materialises anything — no
+/// VM directory, no volume/NIC attach, no adapter create, no boot.
+#[tokio::test]
+async fn lease_fenced_create_is_refused_before_materialising_anything() {
+    let h = harness(None);
+    let oracle = RecordingFenceOracle::fenced_with_authorization(None);
+    let runtime = fenced_runtime(&h, oracle.clone());
+    let vm_id = "vm-fenced-create";
+    let mut def = definition(vm_id, 1, 1);
+    def.requested_power_state = RequestedPowerState::Running;
+
+    let result = runtime
+        .execute(entry(
+            OperationKind::CreateVm,
+            vm_id,
+            "op-create-fenced",
+            envelope(MutationCommand::CreateVm { definition: def }),
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::Conflict)),
+        "a fenced create must be refused with Conflict, got {result:?}"
+    );
+    assert!(
+        h.controller.calls.lock().expect("calls").is_empty(),
+        "a refused create must not open/attach a volume or NIC"
+    );
+    assert!(
+        h.adapter.vms.lock().expect("vms").is_empty(),
+        "a refused create must not reach adapter.create_vm"
+    );
+    assert!(
+        h.adapter.start_calls.lock().expect("starts").is_empty(),
+        "a refused create must not reach adapter.start_vm"
+    );
+    assert_eq!(
+        runtime.debug_side_effects_len(),
+        0,
+        "a refused create records no drain handles"
+    );
+    assert!(
+        !vm_dir_path(&h, vm_id).exists(),
+        "a refused create must not create the VM runtime directory"
+    );
+    assert_eq!(
+        oracle.refusals.lock().unwrap().len(),
+        1,
+        "the create consulted the fence before any side effect"
+    );
+    assert!(
+        oracle.admitted.lock().unwrap().is_empty(),
+        "a refused create never reports an admitted start"
+    );
+    assert!(oracle.is_fenced(), "the fence survives a refused create");
 }
 
 #[tokio::test]

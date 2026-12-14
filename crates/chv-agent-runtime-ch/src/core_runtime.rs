@@ -514,6 +514,14 @@ impl CloudHypervisorCoreRuntime {
             }
         }
         let vm_id = definition.id.as_str();
+        // #1036/#1015 review: boot-on-create must not bypass the lease fence.
+        // Consult it BEFORE any side effect so a fenced create never
+        // materialises a VM directory, an attached volume, or a VMM. The
+        // create-time boot re-consults it below through
+        // `boot_guest_with_fence`; this early check is what keeps a refusal
+        // free of side effects. The check is unconditional: even a `Stopped`
+        // create would open and attach storage on behalf of a fenced VM.
+        self.consult_start_fence(vm_id, op_id).await?;
         let vm_dir = vm_runtime_dir(&self.runtime_dir, vm_id);
         ensure_vm_runtime_dir(&vm_dir)
             .await
@@ -693,14 +701,28 @@ impl CloudHypervisorCoreRuntime {
         // #1036: a create whose definition requests `Running` must actually
         // boot the guest before the operation reports Succeeded. The adapter
         // create only spawns the VMM (CH state `Created`); the explicit
-        // StartVm path issues this same boot. The side-effect entry above is
-        // deliberately kept on boot failure so a later delete can still drain
-        // the volumes/NICs the failed create owns.
+        // StartVm path issues this same boot. Go through the fence-aware
+        // helper so the create-time boot is held to the same authorization
+        // (`start_refusal`/`start_admitted`) as an explicit start.
+        //
+        // The side-effect entry above is deliberately kept on boot failure so
+        // a later delete can still drain the volumes/NICs the failed create
+        // owns. The boot's underlying adapter error is logged in
+        // `boot_guest_with_fence`; the create does not surface its mapped code.
+        // The materialised VMM and open volume sessions exist, so the control
+        // plane must see the distinct `BOOT_DID_NOT_EXECUTE` code and must
+        // not release the boot volume as "never materialised" (#1036/#1015).
         if definition.requested_power_state == RequestedPowerState::Running {
-            self.adapter
-                .start_vm(vm_id, Some(op_id))
-                .await
-                .map_err(Self::map_err)?;
+            if let Err(failure) = self.boot_guest_with_fence(vm_id, op_id).await {
+                warn!(
+                    vm_id,
+                    operation_id = op_id,
+                    error = ?failure,
+                    "VM create materialised the VMM and storage but the boot did not execute; \
+                     retaining the side-effect handles for delete and reporting BOOT_DID_NOT_EXECUTE"
+                );
+                return Err(RuntimeFailure::BootDidNotExecute);
+            }
         }
         Ok(None)
     }
@@ -1855,11 +1877,69 @@ impl CloudHypervisorCoreRuntime {
 }
 
 impl CloudHypervisorCoreRuntime {
-    /// Consult the durable lease fence, call the adapter, then report the
-    /// admitted start. A refusal is a `Conflict` (the operation is terminally
-    /// refused, matching the explicit handler's `FAILED_PRECONDITION` family)
-    /// and never reaches the adapter. A failed adapter call never reaches
-    /// `start_admitted`, so the fence survives.
+    /// Consult the durable lease fence for a start-family effect.
+    ///
+    /// A refusal is a `Conflict` (the operation is terminally refused, matching
+    /// the explicit handler's `FAILED_PRECONDITION` family) and never reaches
+    /// the adapter. Shared by the explicit `StartVm`/`RebootVm` path and the
+    /// create-time boot; create also calls it before materialising anything.
+    async fn consult_start_fence(
+        &self,
+        vm_id: &str,
+        op_id: &str,
+    ) -> std::result::Result<(), RuntimeFailure> {
+        if let Some(oracle) = &self.lease_fence {
+            if let Some(reason) = oracle.start_refusal(vm_id, op_id).await {
+                warn!(
+                    marker = "NFS_LEASE_FENCED_VM:",
+                    vm_id,
+                    operation_id = op_id,
+                    reason,
+                    "refusing to start, reboot, or materialise a lease-fenced VM in the Core executor"
+                );
+                return Err(RuntimeFailure::Conflict);
+            }
+        }
+        Ok(())
+    }
+
+    /// Report an admitted start-family effect back to the fence. Called only
+    /// after the adapter call succeeded; an implementation clears the fence
+    /// only when this operation still owns the authorization.
+    async fn admit_start(&self, vm_id: &str, op_id: &str) {
+        if let Some(oracle) = &self.lease_fence {
+            oracle.start_admitted(vm_id, op_id).await;
+        }
+    }
+
+    /// Fence-checked guest boot shared by the explicit `StartVm` path and the
+    /// create-time boot (#1036). A refusal or a failed adapter call never
+    /// reaches `start_admitted`, so the fence survives.
+    async fn boot_guest_with_fence(
+        &self,
+        vm_id: &str,
+        op_id: &str,
+    ) -> std::result::Result<(), RuntimeFailure> {
+        self.consult_start_fence(vm_id, op_id).await?;
+        if let Err(error) = self.adapter.start_vm(vm_id, Some(op_id)).await {
+            // Keep the adapter's own error visible before it is collapsed to a
+            // runtime-neutral code. For a create this is the underlying cause
+            // behind `BOOT_DID_NOT_EXECUTE`.
+            warn!(
+                vm_id,
+                operation_id = op_id,
+                error = %error,
+                "adapter boot failed"
+            );
+            return Err(Self::map_err(error));
+        }
+        self.admit_start(vm_id, op_id).await;
+        Ok(())
+    }
+
+    /// Fence-checked start/reboot for the explicit operations. A refusal is a
+    /// `Conflict` and never reaches the adapter; a failed adapter call never
+    /// reaches `start_admitted`, so the fence survives.
     async fn start_with_fence(
         &self,
         operation: &OperationJournalEntry,
@@ -1870,36 +1950,21 @@ impl CloudHypervisorCoreRuntime {
             .require_vm_id()
             .map_err(|_| RuntimeFailure::InvalidRequest)?
             .as_str();
-        if let Some(oracle) = &self.lease_fence {
-            if let Some(reason) = oracle.start_refusal(vm_id, op_id).await {
-                warn!(
-                    marker = "NFS_LEASE_FENCED_VM:",
-                    vm_id,
-                    operation_id = op_id,
-                    reason,
-                    "refusing to start or reboot a lease-fenced VM in the Core executor"
-                );
-                return Err(RuntimeFailure::Conflict);
-            }
-        }
         match operation.operation.kind {
-            OperationKind::StartVm => {
-                self.adapter
-                    .start_vm(vm_id, Some(op_id))
-                    .await
-                    .map_err(Self::map_err)?;
+            // `execute` calls this for the start-family kinds; `CreateVm` is
+            // accepted so a caller can reuse the same fence-checked boot.
+            OperationKind::StartVm | OperationKind::CreateVm => {
+                self.boot_guest_with_fence(vm_id, op_id).await?;
             }
             OperationKind::RebootVm => {
+                self.consult_start_fence(vm_id, op_id).await?;
                 self.adapter
                     .reboot_vm(vm_id, Some(op_id))
                     .await
                     .map_err(Self::map_err)?;
+                self.admit_start(vm_id, op_id).await;
             }
-            // `execute` calls this only for the two start-family kinds.
             _ => return Err(RuntimeFailure::InvalidRequest),
-        }
-        if let Some(oracle) = &self.lease_fence {
-            oracle.start_admitted(vm_id, op_id).await;
         }
         Ok(())
     }

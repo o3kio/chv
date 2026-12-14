@@ -303,6 +303,10 @@ fn results_and_runtime_errors_are_publicly_bounded() {
         RuntimeFailure::ResourceExhausted.into_json(),
         serde_json::json!({"code":"RESOURCE_EXHAUSTED"})
     );
+    assert_eq!(
+        RuntimeFailure::BootDidNotExecute.into_json(),
+        serde_json::json!({"code":"BOOT_DID_NOT_EXECUTE"})
+    );
     assert_ne!(
         RuntimeFailure::ResourceExhausted.into_json(),
         serde_json::json!({"code":"RUNTIME_UNAVAILABLE"})

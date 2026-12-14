@@ -10,7 +10,7 @@ use chv_controlplane_store::{
     DestroyLeaseClearance, DestroyLeaseRow, HypervisorSettingsRepository, HypervisorSettingsRow,
     NfsMountRecord, NfsMountRepository, NodeRepository, OperationCreateInput, OperationRepository,
     OperationStatusUpdateInput, SnapshotIntentClear, StorePool, TerminalStatusGuard,
-    VolumeLeaseRepository,
+    VolumeLeaseRepository, BOOT_DID_NOT_EXECUTE_ERROR_CODE,
 };
 use chv_controlplane_types::domain::{
     Generation, NodeId, OperationId, OperationStatus, ResourceId, ResourceKind,
@@ -3233,6 +3233,15 @@ impl Orchestrator {
                     detached_volumes = completion.detached_volumes,
                     error_code,
                     "failed create corrected; never-materialised boot volumes released"
+                );
+            } else if error_code == BOOT_DID_NOT_EXECUTE_ERROR_CODE {
+                info!(
+                    vm_id,
+                    operation_id = create_operation_id,
+                    detached_volumes = 0,
+                    error_code,
+                    "failed create corrected; boot did not execute after materialisation, \
+                     retaining the VMM and attached boot volume for delete"
                 );
             } else {
                 info!(
