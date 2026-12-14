@@ -10,6 +10,10 @@
 # installed firmware writes a root-owned /etc/chv/firmware-provenance.json
 # audit record. An explicitly named override that is missing, a directory, a
 # symlink, or unreadable is fatal; it never falls back to the pinned download.
+# A pre-existing provenance/config directory that is not owned by the
+# installer or is group/other-writable is fatal, non-UTF-8 provenance values
+# are rejected before firmware replacement, and a failed download/provenance
+# step removes the root-only download temp.
 # The pin block is extracted rather than sourced so the aarch64 row stays
 # testable on x86_64 hosts (install.sh intentionally refuses arm64 at startup,
 # #647). Behaviour is exercised against the real download_firmware() with a
@@ -61,6 +65,32 @@ set_firmware_provenance_env() {
     FIRMWARE_PROVENANCE_PATH="${dir}/firmware-provenance.json"
     # shellcheck disable=SC2034  # consumed by the sourced installer.
     FIRMWARE_PROVENANCE_STAGE_ROOT="${WORK}"
+}
+
+# Parse the emitted record with a real JSON parser and compare a top-level
+# string field. Text-shape assertions above stay for the fixed layout; this
+# catches invalid escaping/UTF-8 that grep cannot.
+assert_json_string() {
+    local file="$1" field="$2" want="$3"
+    if ! command -v python3 >/dev/null 2>&1; then
+        FAIL "python3 is required to validate provenance JSON"
+        return
+    fi
+    if ! PYTHONUTF8=1 python3 -c '
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as fh:
+        record = json.load(fh)
+    value = record[sys.argv[2]]
+except Exception as exc:  # noqa: BLE001 - report any parse/shape failure
+    sys.stderr.write("%s\n" % exc)
+    raise SystemExit(1)
+if value != sys.argv[3]:
+    sys.stderr.write("field %s is %r, expected %r\n" % (sys.argv[2], value, sys.argv[3]))
+    raise SystemExit(1)
+' "$file" "$field" "$want"; then
+        FAIL "provenance ${file} is not valid JSON or ${field} is not ${want}"
+    fi
 }
 
 # An explicitly named override must fail closed. Run one case and assert the
@@ -264,6 +294,7 @@ case "${out}" in
     *) FAIL "wrong-size body did not report a size mismatch; output: ${out}" ;;
 esac
 [ ! -e "${WORK}/wrong-size/hypervisor-fw" ] || FAIL "wrong-size body left firmware at the destination"
+[ ! -e "${WORK}/wrong-size.src" ] || FAIL "wrong-size body left the download temp behind"
 
 out=""
 run_download wrong-digest wrong-digest
@@ -273,6 +304,7 @@ case "${out}" in
     *) FAIL "wrong-digest body did not report a digest mismatch; output: ${out}" ;;
 esac
 [ ! -e "${WORK}/wrong-digest/hypervisor-fw" ] || FAIL "wrong-digest body left firmware at the destination"
+[ ! -e "${WORK}/wrong-digest.src" ] || FAIL "wrong-digest body left the download temp behind"
 
 # A fresh install whose download fails warns and continues (VMs can use
 # direct-kernel boot); this also proves the normal download path still runs
@@ -285,6 +317,7 @@ case "${out}" in
     *) FAIL "fresh-install download failure did not warn; output: ${out}" ;;
 esac
 [ ! -e "${WORK}/no-firmware/hypervisor-fw" ] || FAIL "failed fresh download created firmware"
+[ ! -e "${WORK}/no-firmware.src" ] || FAIL "failed fresh download left the download temp behind"
 
 # Verified success installs the staged file at the destination.
 out=""
@@ -293,6 +326,7 @@ run_download good good
 [ -f "${WORK}/good/hypervisor-fw" ] || FAIL "a verified firmware body was not installed"
 [ "$(sha256sum "${WORK}/good/hypervisor-fw" | awk '{print $1}')" = "${ZERO_SHA}" ] \
     || FAIL "the installed firmware does not match the verified body"
+[ ! -e "${WORK}/good.src" ] || FAIL "a successful install left the download temp behind"
 
 # The pinned download path records root-owned audit provenance.
 GOOD_PROV="${WORK}/good/firmware-provenance.json"
@@ -448,6 +482,90 @@ esac
     || FAIL "a failed provenance stage left the old record in place"
 [ "$(sha256sum "${WORK}/prov-stage-fail/hypervisor-fw" | awk '{print $1}')" = "${ZERO_SHA}" ] \
     || FAIL "a failed provenance stage changed the kept firmware"
+
+# A real download that fails while staging provenance must not leak the
+# root-owned download temp: the path is tracked and removed by the provenance
+# failure/cleanup path.
+mkdir -p "${WORK}/dl-prov-stage-fail"
+set +e
+(
+    # shellcheck disable=SC2034  # consumed by the sourced installer.
+    CHV_DATA_DIR="${WORK}/dl-prov-stage-fail"
+    FIRMWARE_PATH="${WORK}/dl-prov-stage-fail/hypervisor-fw"
+    # shellcheck disable=SC2034  # consumed by the sourced installer.
+    FIRMWARE_SHA256="${ZERO_SHA}"
+    set_firmware_provenance_env "${WORK}/dl-prov-stage-fail"
+    # shellcheck disable=SC2317  # invoked indirectly by download_firmware.
+    chown() { :; }
+    # shellcheck disable=SC2317  # invoked indirectly by download_firmware.
+    chmod() { :; }
+    # Fail only the provenance stage; the download temp must still be created.
+    # shellcheck disable=SC2317  # invoked indirectly by download_firmware.
+    mktemp() {
+        if [ "${1:-}" = "-d" ]; then
+            return 1
+        fi
+        printf '%s\n' "${WORK}/dl-prov-stage-fail.src"
+    }
+    # shellcheck disable=SC2317  # invoked indirectly by download_firmware.
+    curl() { curl_write_body "$@"; }
+    download_firmware
+) > "${WORK}/dl-prov-stage-fail.log" 2>&1
+status=$?
+set -e
+[ "${status}" -ne 0 ] || FAIL "a provenance stage failure after download did not abort"
+case "$(cat "${WORK}/dl-prov-stage-fail.log")" in
+    *"Failed to create a root-only firmware provenance stage"*) ;;
+    *) FAIL "download stage failure did not explain the provenance stage; output: $(cat "${WORK}/dl-prov-stage-fail.log")" ;;
+esac
+[ ! -e "${WORK}/dl-prov-stage-fail.src" ] \
+    || FAIL "a provenance stage failure left the downloaded temp behind"
+[ ! -e "${WORK}/dl-prov-stage-fail/hypervisor-fw" ] \
+    || FAIL "a provenance stage failure installed the downloaded firmware"
+[ ! -e "${WORK}/dl-prov-stage-fail/firmware-provenance.json" ] \
+    || FAIL "a provenance stage failure wrote a record"
+
+# A real download whose old-record discard fails (directory at the record
+# path) must also remove the download temp and leave no firmware.
+mkdir -p "${WORK}/dl-prov-discard-fail/firmware-provenance.json"
+set +e
+(
+    # shellcheck disable=SC2034  # consumed by the sourced installer.
+    CHV_DATA_DIR="${WORK}/dl-prov-discard-fail"
+    FIRMWARE_PATH="${WORK}/dl-prov-discard-fail/hypervisor-fw"
+    # shellcheck disable=SC2034  # consumed by the sourced installer.
+    FIRMWARE_SHA256="${ZERO_SHA}"
+    set_firmware_provenance_env "${WORK}/dl-prov-discard-fail"
+    # shellcheck disable=SC2317  # invoked indirectly by download_firmware.
+    chown() { :; }
+    # shellcheck disable=SC2317  # invoked indirectly by download_firmware.
+    chmod() { :; }
+    # Stage for real; only the download temp is redirected.
+    # shellcheck disable=SC2317  # invoked indirectly by download_firmware.
+    mktemp() {
+        if [ "${1:-}" = "-d" ]; then
+            command mktemp -d "${WORK}/dl-prov-discard-fail.prov.XXXXXX"
+        else
+            printf '%s\n' "${WORK}/dl-prov-discard-fail.src"
+        fi
+    }
+    # shellcheck disable=SC2317  # invoked indirectly by download_firmware.
+    curl() { curl_write_body "$@"; }
+    download_firmware
+) > "${WORK}/dl-prov-discard-fail.log" 2>&1
+status=$?
+set -e
+[ "${status}" -ne 0 ] || FAIL "a provenance discard failure after download did not abort"
+case "$(cat "${WORK}/dl-prov-discard-fail.log")" in
+    *"is a directory"*) ;;
+    *) FAIL "download discard failure did not explain the refused record; output: $(cat "${WORK}/dl-prov-discard-fail.log")" ;;
+esac
+[ ! -e "${WORK}/dl-prov-discard-fail.src" ] \
+    || FAIL "a provenance discard failure left the downloaded temp behind"
+[ ! -e "${WORK}/dl-prov-discard-fail/hypervisor-fw" ] \
+    || FAIL "a provenance discard failure installed the downloaded firmware"
+[ -z "$(find "${WORK}" -maxdepth 1 -name 'dl-prov-discard-fail.prov.*' -print -quit)" ] \
+    || FAIL "a provenance discard failure left the provenance stage behind"
 
 # Payload write failure: the stage exists but the payload path is not a regular
 # file. The old record is removed and the firmware is not replaced.
@@ -624,6 +742,52 @@ esac
     || FAIL "the keep/provenance swap simulation did not replace the firmware"
 if [ -e "${WORK}/keep-swap/firmware-provenance.json" ]; then
     FAIL "the keep/provenance swap left a false provenance record"
+fi
+
+# Post-write swap: a chv-user swap after the record is installed but before the
+# final inode recheck must remove the record rather than leave pin_match true
+# for bytes the installer did not verify. This is deliberately later than the
+# keep-swap case above (which exercises the pre-write recheck).
+mkdir -p "${WORK}/keep-swap-post"
+head -c "${FIRMWARE_SIZE}" /dev/zero > "${WORK}/keep-swap-post/hypervisor-fw"
+chmod 0644 "${WORK}/keep-swap-post/hypervisor-fw"
+set +e
+(
+    # shellcheck disable=SC2034  # consumed by the sourced installer.
+    CHV_USER="$(id -un)"
+    CHV_DATA_DIR="${WORK}/keep-swap-post"
+    FIRMWARE_PATH="${WORK}/keep-swap-post/hypervisor-fw"
+    # shellcheck disable=SC2034  # consumed by the sourced installer.
+    FIRMWARE_SHA256="${ZERO_SHA}"
+    set_firmware_provenance_env "${WORK}/keep-swap-post"
+    # shellcheck disable=SC2317  # invoked indirectly by download_firmware.
+    chown() { :; }
+    # shellcheck disable=SC2317  # invoked indirectly by download_firmware.
+    chmod() { :; }
+    # shellcheck disable=SC2317  # invoked indirectly by download_firmware.
+    curl() { echo "curl must not run" >&2; return 1; }
+    # Let the real installer write the record, then swap the firmware before
+    # the final inode recheck runs.
+    eval "$(declare -f firmware_install_staged_provenance | sed '1s/^firmware_install_staged_provenance/real_firmware_install_staged_provenance/')"
+    # shellcheck disable=SC2317  # invoked indirectly by firmware_commit_provenance.
+    firmware_install_staged_provenance() {
+        real_firmware_install_staged_provenance "$@"
+        printf 'swapped after provenance\n' > "${FIRMWARE_PATH}.swap"
+        mv -f -- "${FIRMWARE_PATH}.swap" "$FIRMWARE_PATH"
+    }
+    download_firmware
+) > "${WORK}/keep-swap-post.log" 2>&1
+status=$?
+set -e
+[ "${status}" -ne 0 ] || FAIL "a post-provenance firmware swap did not abort the install"
+case "$(cat "${WORK}/keep-swap-post.log")" in
+    *"changed identity after verification"*) ;;
+    *) FAIL "the post-provenance swap did not report the changed inode; output: $(cat "${WORK}/keep-swap-post.log")" ;;
+esac
+[ "$(cat "${WORK}/keep-swap-post/hypervisor-fw")" = "swapped after provenance" ] \
+    || FAIL "the post-provenance swap simulation did not replace the firmware"
+if [ -e "${WORK}/keep-swap-post/firmware-provenance.json" ]; then
+    FAIL "a post-provenance swap left a pin_match record for unverified bytes"
 fi
 
 # Review regression: a symlink at the destination (even to a pin-identical
@@ -1205,6 +1369,211 @@ set -e
     || FAIL "override did not install its content over the link"
 [ "$(cat "${WORK}/override-link/target.fd")" = "override target untouched" ] \
     || FAIL "override wrote through the symlink into its target"
+
+# An insecure provenance/config directory must abort before the firmware is
+# replaced, with actionable remediation. A chv-owned or group/other-writable
+# /etc/chv lets the audited user replace the root-owned record.
+run_insecure_config_dir() {
+    local name="$1" mode="$2" owner="${3:-}"
+    local root="${WORK}/${name}"
+    mkdir -p "${root}/config" "${root}/data"
+    printf 'old firmware\n' > "${root}/data/hypervisor-fw"
+    printf '{"source": "old"}\n' > "${root}/config/firmware-provenance.json"
+    printf 'new override\n' > "${root}/override.fd"
+    chmod "${mode}" "${root}/config"
+    if [ -n "${owner}" ]; then
+        chown "${owner}" "${root}/config"
+    fi
+    set +e
+    (
+        # shellcheck disable=SC2034  # consumed by the sourced installer.
+        CHV_CONFIG_DIR="${root}/config"
+        # shellcheck disable=SC2034  # consumed by the sourced installer.
+        CHV_DATA_DIR="${root}/data"
+        FIRMWARE_PATH="${root}/data/hypervisor-fw"
+        set_firmware_provenance_env "${root}/config"
+        # shellcheck disable=SC2317  # invoked indirectly by copy_firmware.
+        chown() { :; }
+        # shellcheck disable=SC2317  # invoked indirectly by copy_firmware.
+        chmod() { :; }
+        # shellcheck disable=SC2317  # invoked indirectly by copy_firmware.
+        curl() { echo "curl must not run" >&2; return 1; }
+        copy_firmware "${root}/override.fd"
+    ) > "${root}.log" 2>&1
+    status=$?
+    set -e
+    [ "${status}" -ne 0 ] || FAIL "insecure config dir ${name} did not abort"
+    case "$(cat "${root}.log")" in
+        *"insecure"*|*"group/other-writable"*|*"owned by uid"*) ;;
+        *) FAIL "insecure config dir ${name} did not explain the refusal; output: $(cat "${root}.log")" ;;
+    esac
+    [ "$(cat "${root}/data/hypervisor-fw")" = "old firmware" ] \
+        || FAIL "insecure config dir ${name} replaced firmware before validation"
+    if [ -e "${root}/config/firmware-provenance.json" ]; then
+        FAIL "insecure config dir ${name} left a provenance record"
+    fi
+}
+
+run_insecure_config_dir insecure-config-group-writable 0775
+if [ "$(id -u)" -eq 0 ]; then
+    run_insecure_config_dir insecure-config-chv-owned 0755 65534:65534
+else
+    echo "SKIP: cannot create a chv-owned config dir without root." >&2
+fi
+
+# The emitted record must parse as real JSON for ASCII and valid multibyte
+# UTF-8 paths, and a non-UTF-8 path must abort before firmware replacement.
+assert_json_string "${WORK}/override/firmware-provenance.json" \
+    source_path "${WORK}/override/CLOUDHV.fd"
+
+mkdir -p "${WORK}/override-utf8"
+utf8_path="${WORK}/override-utf8/fw-é-你好.fd"
+printf 'utf8 firmware\n' > "${utf8_path}"
+set +e
+(
+    # shellcheck disable=SC2034  # consumed by the sourced installer.
+    CHV_DATA_DIR="${WORK}/override-utf8"
+    # shellcheck disable=SC2034  # consumed by the sourced installer.
+    FIRMWARE_PATH="${WORK}/override-utf8/hypervisor-fw"
+    set_firmware_provenance_env "${WORK}/override-utf8"
+    # shellcheck disable=SC2317  # invoked indirectly by copy_firmware.
+    chown() { :; }
+    # shellcheck disable=SC2317  # invoked indirectly by copy_firmware.
+    chmod() { :; }
+    # shellcheck disable=SC2317  # invoked indirectly by copy_firmware.
+    curl() { echo "curl must not run" >&2; return 1; }
+    copy_firmware "${utf8_path}"
+) > "${WORK}/override-utf8.log" 2>&1
+status=$?
+set -e
+[ "${status}" -eq 0 ] || FAIL "a valid multibyte UTF-8 override path was rejected: $(cat "${WORK}/override-utf8.log")"
+assert_json_string "${WORK}/override-utf8/firmware-provenance.json" \
+    source_path "${utf8_path}"
+
+mkdir -p "${WORK}/override-badutf8"
+badutf8_path="${WORK}/override-badutf8/fw-"$'\xff'".fd"
+printf 'bad utf8 firmware\n' > "${badutf8_path}"
+set +e
+(
+    # shellcheck disable=SC2034  # consumed by the sourced installer.
+    CHV_DATA_DIR="${WORK}/override-badutf8"
+    # shellcheck disable=SC2034  # consumed by the sourced installer.
+    FIRMWARE_PATH="${WORK}/override-badutf8/hypervisor-fw"
+    set_firmware_provenance_env "${WORK}/override-badutf8"
+    # shellcheck disable=SC2317  # invoked indirectly by copy_firmware.
+    chown() { :; }
+    # shellcheck disable=SC2317  # invoked indirectly by copy_firmware.
+    chmod() { :; }
+    # shellcheck disable=SC2317  # invoked indirectly by copy_firmware.
+    curl() { echo "curl must not run" >&2; return 1; }
+    copy_firmware "${badutf8_path}"
+) > "${WORK}/override-badutf8.log" 2>&1
+status=$?
+set -e
+[ "${status}" -ne 0 ] || FAIL "a non-UTF-8 override path was accepted"
+case "$(cat "${WORK}/override-badutf8.log")" in
+    *"not valid UTF-8"*) ;;
+    *) FAIL "a non-UTF-8 path did not explain the refusal; output: $(cat "${WORK}/override-badutf8.log")" ;;
+esac
+[ ! -e "${WORK}/override-badutf8/hypervisor-fw" ] \
+    || FAIL "a non-UTF-8 override path installed firmware"
+if [ -e "${WORK}/override-badutf8/firmware-provenance.json" ]; then
+    FAIL "a non-UTF-8 override path wrote an unparseable record"
+fi
+
+# Swap the override source between hashing and the exclusive write. The writer
+# must fail closed on the expected size or digest through its held descriptor.
+run_override_source_swap() {
+    local name="$1" replacement="$2" want="$3"
+    local root="${WORK}/${name}"
+    mkdir -p "${root}"
+    printf 'original override' > "${root}/src.fd"
+    set +e
+    (
+        # shellcheck disable=SC2034  # consumed by the sourced installer.
+        CHV_DATA_DIR="${root}"
+        # shellcheck disable=SC2034  # consumed by the sourced installer.
+        FIRMWARE_PATH="${root}/hypervisor-fw"
+        set_firmware_provenance_env "${root}"
+        # shellcheck disable=SC2317  # invoked indirectly by copy_firmware.
+        chown() { :; }
+        # shellcheck disable=SC2317  # invoked indirectly by copy_firmware.
+        chmod() { :; }
+        # shellcheck disable=SC2317  # invoked indirectly by copy_firmware.
+        curl() { echo "curl must not run" >&2; return 1; }
+        # Stage the record for the original bytes, then swap the source before
+        # the writer reads it.
+        # shellcheck disable=SC2317  # invoked indirectly by copy_firmware.
+        firmware_prepare_provenance() {
+            firmware_stage_provenance "$@"
+            firmware_provenance_discard
+            printf '%s' "${replacement}" > "${root}/src.fd"
+        }
+        copy_firmware "${root}/src.fd"
+    ) > "${root}.log" 2>&1
+    status=$?
+    set -e
+    [ "${status}" -ne 0 ] || FAIL "override source swap ${name} was accepted"
+    case "$(cat "${root}.log")" in
+        *"${want}"*) ;;
+        *) FAIL "override source swap ${name} did not report '${want}'; output: $(cat "${root}.log")" ;;
+    esac
+    [ ! -e "${root}/hypervisor-fw" ] || FAIL "override source swap ${name} installed unverified bytes"
+    if [ -e "${root}/firmware-provenance.json" ]; then
+        FAIL "override source swap ${name} left a provenance record"
+    fi
+}
+
+run_override_source_swap override-swap-size "short" "does not match the expected"
+same_size_swap="$(printf '%*s' 17 '' | tr ' ' 'Z')"
+run_override_source_swap override-swap-digest "${same_size_swap}" \
+    "does not match the expected sha256"
+
+# Ordering: the old record must be gone before the firmware writer runs, even
+# if the writer exits abruptly. A stale record beside a new image is the
+# failure mode this ordering exists to prevent.
+mkdir -p "${WORK}/order-abrupt"
+printf 'old firmware\n' > "${WORK}/order-abrupt/hypervisor-fw"
+printf '{"source": "old"}\n' > "${WORK}/order-abrupt/firmware-provenance.json"
+printf 'new override\n' > "${WORK}/order-abrupt/override.fd"
+set +e
+(
+    # shellcheck disable=SC2034  # consumed by the sourced installer.
+    CHV_DATA_DIR="${WORK}/order-abrupt"
+    # shellcheck disable=SC2034  # consumed by the sourced installer.
+    FIRMWARE_PATH="${WORK}/order-abrupt/hypervisor-fw"
+    set_firmware_provenance_env "${WORK}/order-abrupt"
+    # shellcheck disable=SC2317  # invoked indirectly by copy_firmware.
+    chown() { :; }
+    # shellcheck disable=SC2317  # invoked indirectly by copy_firmware.
+    chmod() { :; }
+    # shellcheck disable=SC2317  # invoked indirectly by copy_firmware.
+    curl() { echo "curl must not run" >&2; return 1; }
+    # Abrupt success-side exit. If the old record is still present at this
+    # point, ordering regressed; return a distinct status so the test fails.
+    # shellcheck disable=SC2317  # invoked indirectly by copy_firmware.
+    firmware_atomic_install() {
+        if [ "$2" = "${FIRMWARE_PATH}" ]; then
+            if [ -e "${FIRMWARE_PROVENANCE_PATH}" ]; then
+                echo "old provenance was not discarded before firmware replacement" >&2
+                return 77
+            fi
+            exit 9
+        fi
+        echo "unexpected writer call" >&2
+        return 78
+    }
+    copy_firmware "${WORK}/order-abrupt/override.fd"
+) > "${WORK}/order-abrupt.log" 2>&1
+status=$?
+set -e
+[ "${status}" -eq 9 ] \
+    || FAIL "old provenance was not discarded before the firmware writer (status ${status}): $(cat "${WORK}/order-abrupt.log")"
+[ "$(cat "${WORK}/order-abrupt/hypervisor-fw")" = "old firmware" ] \
+    || FAIL "the abrupt-exit ordering test changed the firmware"
+if [ -e "${WORK}/order-abrupt/firmware-provenance.json" ]; then
+    FAIL "an abrupt exit after discard left a stale provenance record"
+fi
 
 if [ "${failures}" -ne 0 ]; then
     echo "${failures} firmware pin contract failure(s)." >&2

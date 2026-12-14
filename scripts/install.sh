@@ -439,6 +439,40 @@ warn() { echo "[WARN] $*" >&2; }
 fatal() { echo "[ERROR] $*" >&2; exit 1; }
 cmd_exists() { command -v "$1" &>/dev/null; }
 
+## Set TRUSTED_DIR_ERROR to an actionable reason and return 1 when $1 is not a
+## real directory owned by the installer's effective user with no group/other
+## write bits. main() refuses non-root invocations, so in production the owner
+## must be root; sourcing tests run as their own uid against sandbox dirs.
+## This never changes ownership or mode: an insecure directory fails closed
+## instead of being silently "fixed".
+TRUSTED_DIR_ERROR=""
+trusted_install_dir_error() {
+    local dir="$1" owner mode euid
+    TRUSTED_DIR_ERROR=""
+    if [ -L "$dir" ] || [ ! -d "$dir" ]; then
+        TRUSTED_DIR_ERROR="${dir} is not a real directory"
+        return 1
+    fi
+    if ! owner=$(stat -c '%u' -- "$dir" 2>/dev/null); then
+        TRUSTED_DIR_ERROR="cannot inspect the owner of ${dir}"
+        return 1
+    fi
+    if ! mode=$(stat -c '%a' -- "$dir" 2>/dev/null); then
+        TRUSTED_DIR_ERROR="cannot inspect the mode of ${dir}"
+        return 1
+    fi
+    euid="$(id -u)"
+    if [ "$owner" != "$euid" ]; then
+        TRUSTED_DIR_ERROR="${dir} is owned by uid ${owner}, not the installer (uid ${euid}); fix it with: chown root:root ${dir} && chmod 0755 ${dir}"
+        return 1
+    fi
+    if (( (8#$mode & 8#022) != 0 )); then
+        TRUSTED_DIR_ERROR="${dir} is group/other-writable (mode ${mode}); fix it with: chown root:root ${dir} && chmod 0755 ${dir}"
+        return 1
+    fi
+    return 0
+}
+
 # Run sqlite3 as the CHV service user for every write to the live WAL
 # database. The controlplane owns the database as ${CHV_USER}; a root-run
 # sqlite3 leaves root-owned -wal/-shm files behind and the service then fails
@@ -926,6 +960,25 @@ install_dependencies() {
 # -----------------------------------------------------------------------------
 # Create user and directories
 # -----------------------------------------------------------------------------
+## Create /etc/chv as root:root 0755 when absent, but never normalise a
+## pre-existing directory: a chv-owned or group/other-writable /etc/chv would
+## let the service user replace root-written config and the firmware audit
+## record. Fail closed with remediation instead of a recursive chown.
+ensure_chv_config_dir() {
+    local dir="$1"
+    if [ -L "$dir" ] || { [ -e "$dir" ] && [ ! -d "$dir" ]; }; then
+        fatal "${dir} is not a real directory; refusing to use it for CHV configuration"
+    fi
+    if [ ! -d "$dir" ]; then
+        if ! install -d -m 0755 -o root -g root -- "$dir"; then
+            fatal "Failed to create ${dir} as root:root 0755"
+        fi
+    fi
+    if ! trusted_install_dir_error "$dir"; then
+        fatal "Refusing to use an insecure CHV configuration directory: ${TRUSTED_DIR_ERROR}. Config and the firmware provenance record must not be replaceable by another user."
+    fi
+}
+
 setup_user_and_dirs() {
     info "Setting up user and directories..."
 
@@ -942,6 +995,7 @@ setup_user_and_dirs() {
     usermod -aG chv chv-stord 2>/dev/null || true
     usermod -aG chv-stord "$CHV_USER" 2>/dev/null || true
 
+    ensure_chv_config_dir "$CHV_CONFIG_DIR"
     mkdir -p "$CHV_CONFIG_DIR"/certs
     mkdir -p "$CHV_DATA_DIR"/{cache,images,storage/localdisk,storage/lvm}
     # 0700 chv:chv matches the deb postinst and the packaged tmpfiles entry
@@ -1598,6 +1652,9 @@ FIRMWARE_PROVENANCE_STAGE_DIR=""
 FIRMWARE_PROVENANCE_STAGE_FILE=""
 FIRMWARE_PROVENANCE_STAGE_SIZE=""
 FIRMWARE_PROVENANCE_STAGE_SHA=""
+# Set while a downloaded firmware temp file is on disk so every error/EXIT
+# path can remove it. Only this exact path is ever removed.
+FIRMWARE_DOWNLOAD_TMP=""
 # Populated by the atomic writer and by firmware_keep_if_matching().
 FIRMWARE_LAST_INODE=""
 FIRMWARE_KEEP_SIZE=""
@@ -1905,6 +1962,42 @@ firmware_json_escape() {
     printf '%s' "$out"
 }
 
+## Return 0 when $1 is valid UTF-8. The provenance record is JSON, so a
+## non-UTF-8 byte in a path would make it unparseable. Prefer iconv, then a
+## python decode, then an ASCII-only fallback; never emit invalid bytes.
+firmware_value_is_utf8() {
+    local value="$1"
+    if cmd_exists iconv; then
+        printf '%s' "$value" | iconv -f UTF-8 -t UTF-8 >/dev/null 2>&1
+        return
+    fi
+    if cmd_exists python3; then
+        printf '%s' "$value" | python3 -c 'import sys; sys.stdin.buffer.read().decode("utf-8")' >/dev/null 2>&1
+        return
+    fi
+    # Dependency-light fallback: no validator available, so accept ASCII only.
+    [ -z "$(printf '%s' "$value" | LC_ALL=C tr -d '\000-\177')" ]
+}
+
+## Reject a value that cannot be represented in the JSON audit record before
+## the firmware it describes is replaced.
+firmware_require_utf8() {
+    local field="$1" value="$2"
+    if ! firmware_value_is_utf8 "$value"; then
+        firmware_provenance_fail "Firmware provenance ${field} is not valid UTF-8; refusing to replace firmware or write an unparseable audit record. Rename the path to valid UTF-8 and re-run install.sh"
+    fi
+}
+
+## Remove the tracked firmware download temp, if any. The path is created by
+## mktemp(), so remove exactly that path (rm -f unlinks a symlink rather than
+## following it) and clear the tracker.
+firmware_download_cleanup() {
+    if [ -n "${FIRMWARE_DOWNLOAD_TMP:-}" ]; then
+        rm -f -- "${FIRMWARE_DOWNLOAD_TMP}" 2>/dev/null || true
+    fi
+    FIRMWARE_DOWNLOAD_TMP=""
+}
+
 ## Remove the root-only provenance stage, if any. Called on success and from the
 ## installer's EXIT cleanup so a fatal after staging cannot leak the payload.
 firmware_provenance_stage_cleanup() {
@@ -1921,6 +2014,7 @@ firmware_provenance_stage_cleanup() {
 ## firmware currently installed. Used for every provenance-stage/install error.
 firmware_provenance_fail() {
     firmware_provenance_stage_cleanup
+    firmware_download_cleanup
     if [ -L "${FIRMWARE_PROVENANCE_PATH}" ] || [ -e "${FIRMWARE_PROVENANCE_PATH}" ]; then
         rm -f -- "${FIRMWARE_PROVENANCE_PATH}" 2>/dev/null || true
     fi
@@ -1948,6 +2042,8 @@ firmware_provenance_discard() {
 }
 
 ## /etc/chv is root-owned; create it as root:root if this is the first record.
+## An existing directory is validated, never normalised: a non-root owner or
+## group/other-writable mode would let the audited user replace the record.
 firmware_ensure_provenance_dir() {
     local dir
     dir=$(dirname -- "${FIRMWARE_PROVENANCE_PATH}")
@@ -1959,6 +2055,9 @@ firmware_ensure_provenance_dir() {
             firmware_provenance_fail "Failed to create ${dir} for firmware provenance; aborting install"
         fi
     fi
+    if ! trusted_install_dir_error "$dir"; then
+        firmware_provenance_fail "Refusing to write firmware provenance in an insecure directory: ${TRUSTED_DIR_ERROR}. A non-root owner or group/other-writable directory would let another user replace the audit record"
+    fi
 }
 
 ## Build and fully validate the provenance payload in a root-only stage before
@@ -1968,6 +2067,18 @@ firmware_stage_provenance() {
     local source="$1" source_path="$2" size="$3" sha="$4" pin_match="$5"
     local dir file actual_size actual_sha now
     firmware_provenance_stage_cleanup
+    # Validate the destination directory and every interpolated string before
+    # any firmware replacement. A chv-owned directory or a non-UTF-8 path must
+    # abort now, not leave a new image with no trustworthy record.
+    firmware_ensure_provenance_dir
+    firmware_require_utf8 "source" "$source"
+    firmware_require_utf8 "source_path" "$source_path"
+    firmware_require_utf8 "firmware_path" "$FIRMWARE_PATH"
+    firmware_require_utf8 "sha256" "$sha"
+    firmware_require_utf8 "pinned_sha256" "$FIRMWARE_SHA256"
+    firmware_require_utf8 "firmware_asset" "$FIRMWARE_ASSET"
+    firmware_require_utf8 "firmware_release" "$FIRMWARE_RELEASE"
+    firmware_require_utf8 "firmware_url" "$FIRMWARE_URL"
     if ! dir=$(mktemp -d "${FIRMWARE_PROVENANCE_STAGE_ROOT}/.chv-fwprov.XXXXXX"); then
         firmware_provenance_fail "Failed to create a root-only firmware provenance stage under ${FIRMWARE_PROVENANCE_STAGE_ROOT}; aborting install"
     fi
@@ -2257,19 +2368,22 @@ download_firmware() {
     fi
 
     local fw_tmp
-    fw_tmp=$(mktemp)
+    if ! fw_tmp=$(mktemp); then
+        fatal "Failed to create a temporary file for the firmware download; aborting install"
+    fi
+    FIRMWARE_DOWNLOAD_TMP="$fw_tmp"
     if curl -fsSL --retry 3 --retry-delay 5 "$FIRMWARE_URL" -o "$fw_tmp"; then
         local fw_bytes
         if ! fw_bytes=$(stat -c%s "$fw_tmp"); then
-            rm -f "$fw_tmp"
+            firmware_download_cleanup
             fatal "Failed to stat the firmware download at ${fw_tmp}; aborting install"
         fi
         if [ "$fw_bytes" -ne "$FIRMWARE_SIZE" ]; then
-            rm -f "$fw_tmp"
+            firmware_download_cleanup
             fatal "Firmware ${FIRMWARE_RELEASE} (${FIRMWARE_ASSET}) size mismatch: expected ${FIRMWARE_SIZE} bytes, got ${fw_bytes}; aborting install"
         fi
         if ! echo "${FIRMWARE_SHA256}  ${fw_tmp}" | sha256sum -c - >/dev/null 2>&1; then
-            rm -f "$fw_tmp"
+            firmware_download_cleanup
             fatal "Firmware ${FIRMWARE_RELEASE} (${FIRMWARE_ASSET}) digest mismatch (expected ${FIRMWARE_SHA256}); aborting install"
         fi
         # Stage and validate the provenance payload, and remove any old record,
@@ -2282,6 +2396,7 @@ download_firmware() {
         # the content is valid. The destination pathname is never reopened for
         # size/digest (it is chv-writable and could point at a root-only file).
         firmware_atomic_install "$fw_tmp" "$FIRMWARE_PATH" 1 "$FIRMWARE_SIZE" "$FIRMWARE_SHA256"
+        FIRMWARE_DOWNLOAD_TMP=""
         if [ "$replace_mismatch" = "1" ]; then
             info "Mismatched firmware replaced with the verified pin (${FIRMWARE_SIZE} bytes) -> ${FIRMWARE_PATH}"
         else
@@ -2289,7 +2404,7 @@ download_firmware() {
         fi
         firmware_commit_provenance "${FIRMWARE_LAST_INODE}"
     else
-        rm -f "$fw_tmp"
+        firmware_download_cleanup
         if [ "$replace_mismatch" = "1" ]; then
             fatal "Failed to download the pinned firmware from ${FIRMWARE_URL}; the existing firmware at ${FIRMWARE_PATH} is not the pinned ${FIRMWARE_RELEASE} artifact and was left untouched. Fix network access and re-run install.sh"
         fi
@@ -2641,7 +2756,7 @@ resolve_node_id() {
     # Persist it before any certificate is minted. The file survives the
     # config removal in clean_previous_install; --wipe removes /etc/chv as a
     # whole and therefore starts a genuinely new identity.
-    mkdir -p "$CHV_CONFIG_DIR"
+    ensure_chv_config_dir "$CHV_CONFIG_DIR"
     printf '%s\n' "$CHV_NODE_ID" > "$CHV_CONFIG_DIR/node-id"
     chmod 0644 "$CHV_CONFIG_DIR/node-id"
     chown root:"$CHV_USER" "$CHV_CONFIG_DIR/node-id" 2>/dev/null || true
@@ -3662,6 +3777,7 @@ cleanup() {
         rm -rf "$RELEASE_GPG_HOME"
     fi
     firmware_provenance_stage_cleanup
+    firmware_download_cleanup
     reset_must_change_password
 }
 

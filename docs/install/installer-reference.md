@@ -199,20 +199,27 @@ firmware release.
 
 Every installed firmware writes a root-owned audit record at
 `/etc/chv/firmware-provenance.json` (`root:root` `0644`; `/etc/chv` is created
-`root:root` `0755` if it does not exist). The record is deliberately **not**
-under `/var/lib/chv`: that tree is owned by the `chv` service user, so a record
-stored there would be writable and replaceable by the user whose firmware it
-describes. The JSON is built and digested in a root-only `mktemp -d` stage
-outside `TMPDIR`, then installed through the same unlink/exclusive-descriptor
-writer as the firmware, so a symlink at the provenance path is replaced rather
-than followed. ASCII control bytes in recorded values are escaped as JSON
-`\u00XX` sequences.
+`root:root` `0755` if it does not exist). An existing `/etc/chv` is validated,
+never normalised: a non-root owner or a group/other-writable mode aborts the
+install with `chown root:root /etc/chv && chmod 0755 /etc/chv` as remediation,
+because either condition lets another user replace the record. The record is
+deliberately **not** under `/var/lib/chv`: that tree is owned by the `chv`
+service user, so a record stored there would be writable and replaceable by the
+user whose firmware it describes. The JSON is built and digested in a root-only
+`mktemp -d` stage outside `TMPDIR`, then installed through the same
+unlink/exclusive-descriptor writer as the firmware, so a symlink at the
+provenance path is replaced rather than followed. ASCII control bytes in
+recorded values are escaped as JSON `\u00XX` sequences, and every interpolated
+value must be valid UTF-8; a path containing invalid bytes aborts before the
+firmware is replaced instead of writing an unparseable record.
 
 The installer stages and validates the new provenance payload, then removes any
 existing record, **before** replacing the firmware it describes. It then
 installs the firmware and finally installs the staged provenance. If the
 firmware write or the provenance install fails, the install aborts and leaves
-**no** provenance file rather than an old record beside a new image. The
+**no** provenance file rather than an old record beside a new image; the
+tracked root-only firmware download temp is removed on every failure and EXIT
+path. The
 record contains at least `source` (`local-override`, `pinned-download`, or
 `pinned-existing`), `source_path`, `firmware_path`, `size_bytes`, `sha256`,
 `pinned_sha256`, `pin_match`, `firmware_asset`, `firmware_release`,

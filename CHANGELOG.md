@@ -24,10 +24,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   directory, and any old record is removed before the firmware is replaced, so
   an abort leaves no stale record beside a new image; the kept-artifact path
   records the values observed through its held descriptor and revalidates that
-  inode before writing. Provenance or old-record removal failure aborts the
-  install. Custom firmware remains **unqualified**: provenance proves what was
-  installed, not that it boots or is supported, and it does not re-pin the
-  firmware release.
+  inode before and after writing. `/etc/chv` must be a real directory owned by
+  the installer (root) and not group/other-writable; an insecure existing
+  directory aborts with remediation instead of being silently chowned, and the
+  installer no longer lets an earlier `mkdir -p` create it with umask-derived
+  ownership/mode. Provenance values must be valid UTF-8, and the tracked
+  root-only firmware download temp is removed on every failure and EXIT path.
+  Provenance or old-record removal failure aborts the install. Custom firmware
+  remains **unqualified**: provenance proves what was installed, not that it
+  boots or is supported, and it does not re-pin the firmware release.
 - **Qualification artifacts no longer live under the `chv`-owned runtime tree
   (#1033).** Root-run qualification artifacts now default to
   `/var/lib/chv-qual` instead of `/var/lib/chv/qual`, and the harness refuses a
