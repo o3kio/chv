@@ -693,6 +693,109 @@ class CellHvCorePackagingTests(unittest.TestCase):
         self.assertEqual(len(gates), 2, clean_body)
         self.assertIn('rm -rf "${CHV_DATA_DIR}/monitoring"', gates[1])
 
+    def test_quick_install_upgrade_stops_services_before_replacing_binaries(self):
+        # #1036/#1042: the control plane and agent must be the same build,
+        # because only a same-build CP understands BOOT_DID_NOT_EXECUTE and
+        # retains a materialised boot volume. dpkg/dnf do not stop services on
+        # upgrade, so the documented quick-install re-run must stop all four
+        # before the packages replace the running binaries.
+        quick = (ROOT / "scripts/quick-install.sh").read_text()
+        main_body = re.search(r"^main\(\) \{(.*?)^\}", quick, re.S | re.M)
+        self.assertIsNotNone(main_body, "main() not found")
+        body = main_body.group(1)
+        check = body.index("check_existing_install")
+        deps = body.index("install_dependencies")
+        stop = body.index(
+            "systemctl stop chv-agent chv-stord chv-nwd chv-controlplane"
+        )
+        install = body.index("\n    install_artifacts\n")
+        self.assertLess(check, stop)
+        self.assertLess(deps, stop)
+        self.assertLess(stop, install, "services must stop before install_artifacts")
+        guard = body[max(0, stop - 700):stop]
+        # The stop decision must come from the actual per-unit state, not
+        # FRESH_INSTALL: that flag is also set on the --force live-database
+        # path, where the old units may still be running.
+        self.assertIn('chv_unit_state="$(chv_unit_active_state "$chv_unit")"', guard)
+        self.assertIn("cannot determine whether", guard)
+        after = body[stop:install]
+        self.assertIn('chv_unit_state="$(chv_unit_active_state "$chv_unit")"', after)
+        self.assertIn("cannot determine whether ${chv_unit} stopped", after)
+        self.assertIn("still active after stop", after)
+        self.assertIn("fatal ", after)
+        # The probe itself must fail closed on an unexpected/empty state.
+        helper = re.search(
+            r"^chv_unit_active_state\(\) \{(.*?)^\}", quick, re.S | re.M
+        )
+        self.assertIsNotNone(helper, "chv_unit_active_state() not found")
+        helper_body = helper.group(1)
+        self.assertIn("systemctl show -p ActiveState --value", helper_body)
+        self.assertIn("activating | deactivating | reloading", helper_body)
+        self.assertIn("return 1", helper_body)
+
+        docs = " ".join((ROOT / "docs/install/upgrade.md").read_text().split())
+        self.assertIn("(step 2), replace the packages", docs)
+        self.assertIn(
+            "`scripts/quick-install.sh` stops all four services on the upgrade "
+            "path before installing the new packages",
+            docs,
+        )
+        self.assertIn("required before replacing binaries", docs)
+
+    def test_chv_unit_active_state_fails_closed_for_every_state(self):
+        # Behavioral table for the probe that gates binary replacement. A
+        # stubbed systemctl lets every state (and a failed query) run through
+        # the real helper; a missing state arm or a swallowed failure would
+        # otherwise reopen the mixed-build window.
+        quick = (ROOT / "scripts/quick-install.sh").read_text()
+        helper = re.search(
+            r"^chv_unit_active_state\(\) \{(.*?)^\}", quick, re.S | re.M
+        )
+        self.assertIsNotNone(helper, "chv_unit_active_state() not found")
+        script = (
+            "chv_unit_active_state() {" + helper.group(1) + "}\n"
+            "chv_unit_active_state chv-agent\n"
+        )
+        cases = [
+            ("active", "0", "busy", 0),
+            ("activating", "0", "busy", 0),
+            ("deactivating", "0", "busy", 0),
+            ("reloading", "0", "busy", 0),
+            ("refreshing", "0", "busy", 0),
+            ("maintenance", "0", "busy", 0),
+            ("inactive", "0", "idle", 0),
+            ("failed", "0", "idle", 0),
+            # Unknown/empty successful output and a failed query are all
+            # "cannot determine", never "safe to continue".
+            ("unknown", "0", "", 1),
+            ("", "0", "", 1),
+            ("active", "1", "", 1),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            bin_dir = pathlib.Path(td, "bin")
+            bin_dir.mkdir()
+            stub = bin_dir / "systemctl"
+            stub.write_text(
+                '#!/bin/sh\nprintf "%s\\n" "${STUB_STATE:-}"\nexit "${STUB_RC:-0}"\n'
+            )
+            stub.chmod(0o755)
+            env = dict(os.environ)
+            env["PATH"] = f"{bin_dir}:{env.get('PATH', os.defpath)}"
+            for state, rc, want_out, want_rc in cases:
+                env["STUB_STATE"] = state
+                env["STUB_RC"] = rc
+                result = subprocess.run(
+                    ["bash", "-c", script],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(
+                    result.returncode, want_rc, (state, rc, result.stderr)
+                )
+                self.assertEqual(result.stdout.strip(), want_out, (state, rc))
+
     def test_removal_paths_terminate_vms_left_running_by_the_agent(self):
         # `KillMode=process` lets VMMs outlive chv-agent by design, so every
         # final removal path (install.sh wipe/uninstall, quick-install

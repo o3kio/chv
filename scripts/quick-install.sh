@@ -138,6 +138,27 @@ warn() { echo "[WARN] $*" >&2; }
 fatal() { echo "[ERROR] $*" >&2; exit 1; }
 cmd_exists() { command -v "$1" &>/dev/null; }
 
+# chv_unit_active_state UNIT — print `busy` or `idle`, and return non-zero when
+# the query itself failed. Never report a unit as idle without a successful
+# read: this gates replacement of the running binaries (#1036/#1042).
+chv_unit_active_state() {
+    local unit="$1" state
+    if ! state="$(systemctl show -p ActiveState --value "$unit" 2>/dev/null)"; then
+        return 1
+    fi
+    case "$state" in
+        active | activating | deactivating | reloading | refreshing | maintenance)
+            printf 'busy\n'
+            ;;
+        inactive | failed)
+            printf 'idle\n'
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
 cleanup() {
     if [ -n "${WORK_DIR:-}" ] && [ -d "$WORK_DIR" ]; then
         rm -rf "$WORK_DIR"
@@ -2496,6 +2517,31 @@ main() {
 
     check_existing_install
     install_dependencies
+    # Same-build contract (#1036/#1042): `BOOT_DID_NOT_EXECUTE` is only safe
+    # when the control plane and agent are the same build. Package managers do
+    # not stop services on upgrade, so any active unit must be stopped before
+    # the binaries are replaced; start_services/start_agent restart them in the
+    # documented order afterwards. The active state is queried per unit and a
+    # failed query aborts: a probe error must never be read as "nothing runs".
+    # This also covers the --force live-database/partial-deployment path, where
+    # FRESH_INSTALL=1 but the old units may still be running.
+    chv_units_busy=false
+    for chv_unit in chv-agent chv-stord chv-nwd chv-controlplane; do
+        chv_unit_state="$(chv_unit_active_state "$chv_unit")" \
+            || fatal "cannot determine whether ${chv_unit} is running; refusing to replace binaries and risk a mixed-build window. Stop the CHV services and re-run."
+        [ "$chv_unit_state" = "busy" ] && chv_units_busy=true
+    done
+    if [ "$chv_units_busy" = true ]; then
+        info "Stopping CHV services before replacing the build (same-build contract)..."
+        systemctl stop chv-agent chv-stord chv-nwd chv-controlplane 2>/dev/null || true
+        for chv_unit in chv-agent chv-stord chv-nwd chv-controlplane; do
+            chv_unit_state="$(chv_unit_active_state "$chv_unit")" \
+                || fatal "cannot determine whether ${chv_unit} stopped; refusing to replace binaries. Stop the CHV services and re-run."
+            [ "$chv_unit_state" = "busy" ] \
+                && fatal "${chv_unit} is still active after stop; refusing to replace the binaries and create a mixed-build window. Stop it and re-run."
+        done
+    fi
+    unset chv_unit chv_unit_state chv_units_busy
     install_artifacts
     ensure_runtime_contract
     install_cloud_hypervisor
