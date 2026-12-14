@@ -52,7 +52,7 @@ on:
 permissions:
   contents: read
 
-# Serialize runs: scenario scripts share /var/lib/chv/qual and bind host
+# Serialize runs: scenario scripts share /var/lib/chv-qual and bind host
 # ports; overlapping runs would corrupt each other's evidence and teardown.
 #
 # GitHub keeps at most one running and one pending run per concurrency group.
@@ -73,8 +73,8 @@ jobs:
       (github.event_name == 'workflow_dispatch' && inputs.lane == 'chaos') ||
       (github.event_name == 'schedule' && github.event.schedule == '0 2 * * *')
     env:
-      CHV_QUAL_ROOT: /var/lib/chv/qual
-      QUAL_ARTIFACT_ROOT: /var/lib/chv/qual/ci-artifacts/run-${{ github.run_id }}-chaos
+      CHV_QUAL_ROOT: /var/lib/chv-qual
+      QUAL_ARTIFACT_ROOT: /var/lib/chv-qual/ci-artifacts/run-${{ github.run_id }}-chaos
     steps:
       - name: Verify runner prerequisites
         # Fail with an actionable annotation before checkout, setup, or the
@@ -177,8 +177,8 @@ jobs:
       (github.event_name == 'workflow_dispatch' && inputs.lane == 'full') ||
       (github.event_name == 'schedule' && github.event.schedule == '0 3 * * 1')
     env:
-      CHV_QUAL_ROOT: /var/lib/chv/qual
-      QUAL_ARTIFACT_ROOT: /var/lib/chv/qual/ci-artifacts/run-${{ github.run_id }}-full
+      CHV_QUAL_ROOT: /var/lib/chv-qual
+      QUAL_ARTIFACT_ROOT: /var/lib/chv-qual/ci-artifacts/run-${{ github.run_id }}-full
     steps:
       - name: Verify runner prerequisites
         # Same fail-fast gate as the chaos lane, before checkout/setup/build.

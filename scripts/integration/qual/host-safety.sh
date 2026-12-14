@@ -28,7 +28,7 @@
 #            (HOST_SAFETY_DUMP_PATH; default under the M4.4 artifacts dir)
 #   --sha    candidate commit to prove code identity against. Default:
 #            the pinned candidate SHA from the qualification bin dir
-#            (/var/lib/chv/qual/bin/CANDIDATE_SHA) when present. The
+#            (/var/lib/chv-qual/bin/CANDIDATE_SHA) when present. The
 #            script FAILS if crates/chv-nwd-core differs between that sha
 #            and the working tree — the claim "the candidate passes the
 #            host-safety gate" is only valid for the candidate's code.
@@ -44,7 +44,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/lib.sh"
 
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
-DUMP_PATH="${CHV_QUAL_ROOT:-/var/lib/chv/qual}/m4.4-artifacts/host-safety-ruleset.txt"
+CHV_QUAL_ROOT="${CHV_QUAL_ROOT:-/var/lib/chv-qual}"
+DUMP_PATH="${CHV_QUAL_ROOT}/m4.4-artifacts/host-safety-ruleset.txt"
 CANDIDATE_SHA=""
 
 while [ $# -gt 0 ]; do
@@ -56,12 +57,18 @@ while [ $# -gt 0 ]; do
 done
 
 [ "$(id -u)" -eq 0 ] || qual_die "must run as root — the host-safety tests need real nftables (they self-skip otherwise, which would be a false pass)"
+# Issue #1033: the dump and the CANDIDATE_SHA identity input live under a qual
+# tree that must not be writable by chv or its groups.
+qual_check_path "$CHV_QUAL_ROOT" "CHV_QUAL_ROOT"
 for tool in nft ip cargo; do
     command -v "$tool" >/dev/null 2>&1 \
         || qual_die "required tool missing: ${tool}"
 done
 
-mkdir -p "$(dirname "$DUMP_PATH")"
+case "$DUMP_PATH/" in
+    "${CHV_QUAL_ROOT}"/*) qual_ensure_root_dir "$(dirname "$DUMP_PATH")" "host-safety evidence dir" ;;
+    *) mkdir -p "$(dirname "$DUMP_PATH")" ;;
+esac
 : > "$DUMP_PATH" || qual_die "cannot write dump path: ${DUMP_PATH}"
 
 # ---------------------------------------------------------------------------
@@ -73,8 +80,8 @@ mkdir -p "$(dirname "$DUMP_PATH")"
 # working tree. (Verified for baa20c0e..HEAD at M4.4 time: the diff is
 # empty. If a future candidate differs, build from a worktree of that sha
 # instead — this guard fails loudly rather than let the claim go stale.)
-if [ -z "$CANDIDATE_SHA" ] && [ -f "${CHV_QUAL_ROOT:-/var/lib/chv/qual}/bin/CANDIDATE_SHA" ]; then
-    CANDIDATE_SHA="$(cat "${CHV_QUAL_ROOT:-/var/lib/chv/qual}/bin/CANDIDATE_SHA")"
+if [ -z "$CANDIDATE_SHA" ] && [ -f "${CHV_QUAL_ROOT}/bin/CANDIDATE_SHA" ]; then
+    CANDIDATE_SHA="$(cat "${CHV_QUAL_ROOT}/bin/CANDIDATE_SHA")"
 fi
 if [ -n "$CANDIDATE_SHA" ]; then
     if git -C "$REPO_ROOT" diff --quiet "$CANDIDATE_SHA" HEAD -- crates/chv-nwd-core; then

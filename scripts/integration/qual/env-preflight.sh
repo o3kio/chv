@@ -17,9 +17,13 @@
 #     keep the checkout on the qualification candidate while doing so)
 #
 # Environment:
-#   CHV_QUAL_ROOT   persistent root (default: /var/lib/chv/qual)
+#   CHV_QUAL_ROOT   persistent root (default: /var/lib/chv-qual; must not be
+#                   under a chv-writable ancestor)
 #   CHV_VERSION     pinned cloud-hypervisor version (default: v53.0)
 #   GUEST_IMAGE     guest seed filename (default: noble-server-cloudimg-amd64.img)
+#   GUEST_SHA256    optional pinned digest for the guest seed. Guest images are
+#                   not digest-pinned by default; when set, a mismatch is fatal,
+#                   and the computed digest is recorded in the preflight log.
 
 set -euo pipefail
 
@@ -36,15 +40,17 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 # shellcheck source=lib.sh
 source "${SCRIPT_DIR}/lib.sh"
 
-CHV_QUAL_ROOT="${CHV_QUAL_ROOT:-/var/lib/chv/qual}"
+CHV_QUAL_ROOT="${CHV_QUAL_ROOT:-/var/lib/chv-qual}"
 CHV_VERSION="${CHV_VERSION:-v53.0}"
 GUEST_IMAGE="${GUEST_IMAGE:-noble-server-cloudimg-amd64.img}"
+GUEST_SHA256="${GUEST_SHA256:-}"
 
 CHV_URL="https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/${CHV_VERSION}/cloud-hypervisor-static"
 # Cloud Hypervisor v53.0 static-binary digest; same qualified pin as
 # scripts/install.sh (docs/evidence/vmm-requalification/v53.0/). The binary is
 # verified in a root-only temp before it is installed under root-owned
-# /usr/bin, so the chv-writable qual tree is never used as a root source.
+# /usr/bin, so the qualification cache is never used as a root source (an
+# operator can still point CHV_QUAL_ROOT at a writable tree).
 CHV_STATIC_SHA256="448af3d4e59b22c2987f7df94c213ad40fb53a10d437e42b5ee6c4fce7c29ecc"
 # Cloud Hypervisor edk2 UEFI firmware pin (#1002). The qualification lanes
 # are x86_64, so only the CLOUDHV.fd asset is pinned here. Size and digest
@@ -64,6 +70,14 @@ echo "[QUAL] env-preflight starting (root=${CHV_QUAL_ROOT})"
 # 1. Root + KVM
 # ---------------------------------------------------------------------------
 [ "$(id -u)" -eq 0 ] || qual_die "must run as root (qualification needs /dev/kvm, taps, nft)"
+# Issue #1033: the qual root and every ancestor must be root-owned and free of
+# chv/group/other write. Refuse the historical /var/lib/chv/qual default
+# explicitly instead of creating root-run artifacts inside the chv runtime
+# tree (chv could swap a staged daemon before deploy.sh executed it as root).
+qual_check_path "$CHV_QUAL_ROOT" "CHV_QUAL_ROOT"
+qual_ensure_root_dir "$CHV_QUAL_ROOT" "qualification root"
+qual_ensure_root_dir "${CHV_QUAL_ROOT}/images" "qualification images dir"
+qual_ensure_root_dir "${CHV_QUAL_ROOT}/bin" "qualification bin dir"
 if [ -e /dev/kvm ]; then
     qual_pass "/dev/kvm present"
 else
@@ -123,12 +137,11 @@ fi
 # ---------------------------------------------------------------------------
 # 3. cloud-hypervisor (pinned)
 # ---------------------------------------------------------------------------
-mkdir -p "$IMAGES_DIR" "${CHV_QUAL_ROOT}/bin"
 
 # Download to a root-only 0600 temp, verify the pinned static digest, then
-# install under root-owned /usr/bin. A cache under CHV_QUAL_ROOT is chv-writable
-# and must never be a root source (or a file copied into /usr/bin): a swap
-# would give the chv user root code execution or disclose a root-only file.
+# install under root-owned /usr/bin. The qualification cache is never a root
+# source (or a file copied into /usr/bin): a writable override tree could
+# otherwise swap it for root code execution or disclose a root-only file.
 qual_install_cloud_hypervisor() {
     local tmp chv_sha
     tmp="$(mktemp /tmp/chv-qual-ch.XXXXXXXX)"
@@ -185,14 +198,15 @@ qual_reset_fw_tmp() {
 
 # An upgraded runner may still carry the legacy rust-hypervisor-firmware
 # 0.5.0 artifact (134536 bytes), which reports Running but does not boot the
-# stock cloud image (#1002). The cache path is chv-writable, so the open and
-# read happen in a timeout-bounded child: a pathname stat followed by an open
+# stock cloud image (#1002). The cache path defaults to a root-owned tree but
+# remains overridable, so the open and read happen in a timeout-bounded child:
+# a pathname stat followed by an open
 # is racy, and a racing symlink-to-FIFO with no writer would otherwise block
 # root indefinitely. The child checks the opened descriptor type and writes at
 # most FW_SIZE+1 bytes to the root-only temp. The parent verifies exact
 # size/digest on that temp. On failure the temp is truncated in place, never
 # unlinked: the fallback curl must reuse the mktemp 0600 root-owned inode
-# instead of recreating the path under root's umask. Reopening the chv-writable
+# instead of recreating the path under root's umask. Reopening the cache
 # pathname after the check would copy a root-only victim, and mismatch messages
 # print only expected values.
 # Returns 0 when staged, 1 when the cache is absent, 2 when it is unusable.
@@ -235,14 +249,16 @@ qual_stage_cached_firmware() {
     return 0
 }
 
-# Descriptor-based atomic write. CHV_QUAL_ROOT is under /var/lib/chv, which the
-# chv service user can write, so a predictable `.part` path or an
-# `install` copy can be swapped/raced. Unlink the destination, create it with
-# an exclusive descriptor (noclobber => O_EXCL), write through the descriptor,
-# verify expected size/digest through the held descriptor, chmod through
-# /proc/self/fd, then compare the destination inode. Failure messages print
-# only expected values, never content read from a swappable pathname.
-# remove_src=1 deletes a caller-owned download temp after it is valid.
+# Descriptor-based atomic write for root-owned qualification artifacts.
+# The qual root is now outside /var/lib/chv, but an operator can still point
+# CHV_QUAL_ROOT at a tree with a writable ancestor, so a predictable `.part`
+# path or an `install` copy can be swapped/raced. Unlink the destination,
+# create it with an exclusive descriptor (noclobber => O_EXCL), write through
+# the descriptor, verify expected size/digest through the held descriptor,
+# chmod through /proc/self/fd, then compare the destination inode. Failure
+# messages print only expected values, never content read from a swappable
+# pathname. remove_src=1 deletes a caller-owned download temp after it is
+# valid.
 qual_atomic_install() {
     local src="$1" dest="$2" remove_src="${3:-0}"
     local expected_size="${4:-}" expected_sha="${5:-}"
@@ -250,12 +266,12 @@ qual_atomic_install() {
 
     if { [ -e "$dest" ] || [ -L "$dest" ]; } && [ ! -f "$dest" ]; then
         if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
-        qual_die "firmware destination ${dest} is not a regular file; refusing to replace it"
+        qual_die "artifact destination ${dest} is not a regular file; refusing to replace it"
     fi
     if [ -e "$dest" ] || [ -L "$dest" ]; then
         if ! rm -f -- "$dest"; then
             if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
-            qual_die "failed to remove existing firmware at ${dest}"
+            qual_die "failed to remove existing artifact at ${dest}"
         fi
     fi
 
@@ -274,7 +290,7 @@ qual_atomic_install() {
         exec {fd}>&-
         rm -f -- "$dest"
         if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
-        qual_die "failed to write firmware to ${dest}"
+        qual_die "failed to write artifact to ${dest}"
     fi
 
     if [ -n "$expected_size" ]; then
@@ -282,13 +298,13 @@ qual_atomic_install() {
             exec {fd}>&-
             rm -f -- "$dest"
             if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
-            qual_die "failed to stat the firmware written to ${dest}"
+            qual_die "failed to stat the artifact written to ${dest}"
         fi
         if [ "$actual" -ne "$expected_size" ]; then
             exec {fd}>&-
             rm -f -- "$dest"
             if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
-            qual_die "firmware written to ${dest} does not match the expected ${expected_size}-byte artifact"
+            qual_die "artifact written to ${dest} does not match the expected ${expected_size}-byte artifact"
         fi
     fi
     if [ -n "$expected_sha" ]; then
@@ -296,13 +312,13 @@ qual_atomic_install() {
             exec {fd}>&-
             rm -f -- "$dest"
             if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
-            qual_die "failed to digest the firmware written to ${dest}"
+            qual_die "failed to digest the artifact written to ${dest}"
         fi
         if [ "$actual" != "$expected_sha" ]; then
             exec {fd}>&-
             rm -f -- "$dest"
             if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
-            qual_die "firmware written to ${dest} does not match the expected sha256 ${expected_sha}"
+            qual_die "artifact written to ${dest} does not match the expected sha256 ${expected_sha}"
         fi
     fi
     if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
@@ -310,25 +326,25 @@ qual_atomic_install() {
     if ! ino=$(stat -Lc '%d:%i' "/proc/self/fd/$fd"); then
         exec {fd}>&-
         rm -f -- "$dest"
-        qual_die "failed to stat the open firmware file for ${dest}"
+        qual_die "failed to stat the open artifact file for ${dest}"
     fi
     if ! chmod 0644 "/proc/self/fd/$fd"; then
         exec {fd}>&-
         rm -f -- "$dest"
-        qual_die "failed to set firmware mode 0644 on ${dest}"
+        qual_die "failed to set artifact mode 0644 on ${dest}"
     fi
     exec {fd}>&-
 
     if [ -L "$dest" ] || [ ! -f "$dest" ]; then
         rm -f -- "$dest"
-        qual_die "firmware destination ${dest} was replaced during install"
+        qual_die "artifact destination ${dest} was replaced during install"
     fi
     if ! now=$(stat -c '%d:%i' "$dest" 2>/dev/null); then
         rm -f -- "$dest"
-        qual_die "firmware destination ${dest} disappeared during install"
+        qual_die "artifact destination ${dest} disappeared during install"
     fi
     if [ "$now" != "$ino" ]; then
-        qual_die "firmware destination ${dest} changed identity during install (inspect it manually)"
+        qual_die "artifact destination ${dest} changed identity during install (inspect it manually)"
     fi
 }
 
@@ -336,16 +352,18 @@ FW_PATH="${CHV_QUAL_ROOT}/hypervisor-fw"
 if [ "$(uname -m)" != "x86_64" ]; then
     qual_die "the qualification firmware pin (${FW_ASSET} ${FW_RELEASE}) is x86_64-only"
 fi
-# One root-only 0600 temp feeds both installs. The cache lives under the
-# chv-writable qual tree, so it is read in a timeout-bounded child, the copy is
-# verified in FW_TMP, and the chv-writable pathname is never used directly as
-# the source for the root install: a swap to /etc/shadow after the check would
-# otherwise be copied to a chv-readable path. On a cache failure the mktemp
-# inode is truncated in place, never unlinked, so the pinned download below
-# reuses the same 0600 root-owned file instead of recreating it under root's
-# umask. Mismatch messages print only expected values.
+# One root-only 0600 temp feeds both installs. The qual cache is now under a
+# root-owned tree, but the read still happens in a timeout-bounded child and
+# the copy is verified in FW_TMP so a future operator override (or a pre-fix
+# tree) cannot turn the cache pathname into a root source: a swap to
+# /etc/shadow after the check would otherwise be copied to a chv-readable
+# path. On a cache failure the mktemp inode is truncated in place, never
+# unlinked, so the pinned download below reuses the same 0600 root-owned file
+# instead of recreating it under root's umask. Mismatch messages print only
+# expected values.
 FW_TMP="$(mktemp /tmp/chv-qual-fw.XXXXXXXX)"
-trap 'rm -f -- "${FW_TMP:-}"' EXIT
+GUEST_TMP_DIR=""
+trap 'rm -f -- "${FW_TMP:-}"; [ -z "${GUEST_TMP_DIR:-}" ] || rm -rf -- "${GUEST_TMP_DIR}"' EXIT
 if qual_stage_cached_firmware "$FW_PATH" "$FW_TMP"; then
     qual_info "cached firmware matches pinned ${FW_RELEASE}; staged a root-only verified copy"
 else
@@ -376,8 +394,8 @@ qual_pass "firmware temp verified (${FW_RELEASE}, ${FW_ASSET}, size ${FW_SIZE}, 
 mkdir -p /var/lib/chv
 # Both installs are content-verified through the writer's held descriptor. The
 # cache is a convenience for the next run, never a root source, and neither
-# installed pathname is re-hashed after the write (it is chv-writable and could
-# point at a root-only file).
+# installed pathname is re-hashed after the write (the production runtime path
+# is chv-writable and could point at a root-only file).
 qual_atomic_install "$FW_TMP" "$FW_PATH" 0 "$FW_SIZE" "$FW_SHA256"
 qual_atomic_install "$FW_TMP" /var/lib/chv/hypervisor-fw 1 "$FW_SIZE" "$FW_SHA256"
 qual_pass "firmware cache updated from the verified temp (${FW_PATH})"
@@ -386,13 +404,47 @@ qual_pass "installed verified firmware to /var/lib/chv/hypervisor-fw (sha256 ${F
 # ---------------------------------------------------------------------------
 # 5. Guest seed image (Ubuntu noble cloud image)
 # ---------------------------------------------------------------------------
+# Guest images are not digest-pinned by default (Ubuntu publishes sidecars, but
+# the lane follows `current/`). GUEST_SHA256 optionally pins one; either way the
+# computed digest is recorded. The download never uses a predictable `.part`
+# path under the qual tree: curl writes into a root-only
+# mktemp -d (0700), the digest is verified there, and the verified temp is
+# installed through the exclusive-descriptor writer. The downloaded pathname is
+# never reopened as a root source after verification.
 GUEST_PATH="${IMAGES_DIR}/${GUEST_IMAGE}"
-if [ ! -s "$GUEST_PATH" ]; then
-    qual_info "downloading Ubuntu noble cloud image (~600 MiB) ..."
-    curl -fsSL --retry 3 -o "${GUEST_PATH}.part" "$GUEST_URL"
-    mv "${GUEST_PATH}.part" "$GUEST_PATH"
+if [ -L "$GUEST_PATH" ]; then
+    qual_die "guest seed image ${GUEST_PATH} is a symlink; refusing to use it"
 fi
-qual_pass "guest seed image present: ${GUEST_PATH} ($(du -h "$GUEST_PATH" | cut -f1), sha256 $(sha256_of "$GUEST_PATH" | cut -c1-16)…)"
+if [ -s "$GUEST_PATH" ]; then
+    qual_assert_root_owned_file "$GUEST_PATH" "existing guest seed image"
+    if ! GUEST_SHA="$(sha256_of "$GUEST_PATH")"; then
+        qual_die "failed to digest the existing guest seed image ${GUEST_PATH}"
+    fi
+    if [ -n "$GUEST_SHA256" ] && [ "$GUEST_SHA" != "$GUEST_SHA256" ]; then
+        qual_die "existing guest seed image digest mismatch: expected ${GUEST_SHA256}"
+    fi
+    qual_info "existing guest seed digest (sha256 ${GUEST_SHA})"
+else
+    qual_info "downloading Ubuntu noble cloud image (~600 MiB) ..."
+    GUEST_TMP_DIR="$(mktemp -d /tmp/chv-qual-guest.XXXXXXXX)"
+    chmod 0700 "$GUEST_TMP_DIR"
+    GUEST_TMP="${GUEST_TMP_DIR}/download"
+    if ! curl -fsSL --retry 3 -o "$GUEST_TMP" "$GUEST_URL"; then
+        qual_die "failed to download guest seed image ${GUEST_URL}"
+    fi
+    if ! GUEST_SHA="$(sha256_of "$GUEST_TMP")"; then
+        qual_die "failed to digest the guest seed download"
+    fi
+    if [ -n "$GUEST_SHA256" ] && [ "$GUEST_SHA" != "$GUEST_SHA256" ]; then
+        qual_die "guest seed image digest mismatch: expected ${GUEST_SHA256} (computed ${GUEST_SHA})"
+    fi
+    qual_atomic_install "$GUEST_TMP" "$GUEST_PATH" 1 "" "$GUEST_SHA"
+    rm -rf -- "$GUEST_TMP_DIR"
+    GUEST_TMP_DIR=""
+    qual_assert_root_owned_file "$GUEST_PATH" "guest seed image"
+    qual_info "downloaded guest seed digest (sha256 ${GUEST_SHA})"
+fi
+qual_pass "guest seed image present: ${GUEST_PATH} ($(du -h "$GUEST_PATH" | cut -f1), sha256 ${GUEST_SHA})"
 
 # ---------------------------------------------------------------------------
 # 6. Candidate binaries (optional --stage-binaries)
@@ -404,15 +456,22 @@ if [ "$STAGE_BINARIES" = true ]; then
     if [ "$REPO_DIRTY" != "0" ]; then
         qual_die "repo is dirty (${REPO_DIRTY} modified paths) — qualification binaries must be built from a clean checkout of the candidate SHA"
     fi
+    # Issue #1033: the build output and staged binary directory are executed by
+    # root later (deploy.sh), so they must be root-owned and not writable by
+    # chv, its groups, or anyone else. A pre-existing symlink or foreign-owned
+    # bin/target is refused rather than adopted.
+    qual_ensure_root_dir "${CHV_QUAL_ROOT}/target" "qualification target dir"
+    qual_ensure_root_dir "${CHV_QUAL_ROOT}/bin" "qualification bin dir"
     qual_info "building release binaries from ${REPO_SHA} ..."
     # Isolated target dir: never pollutes target/ and is gitignored (target-*).
     cargo build --release --target-dir "${CHV_QUAL_ROOT}/target" -p chv-controlplane -p chv-agent -p chv-stord -p chv-nwd -p chvctl
     for b in chv-controlplane chv-agent chv-stord chv-nwd chvctl; do
-        install -m 0755 "${CHV_QUAL_ROOT}/target/release/${b}" "${CHV_QUAL_ROOT}/bin/${b}"
+        install -m 0755 -o root -g root "${CHV_QUAL_ROOT}/target/release/${b}" "${CHV_QUAL_ROOT}/bin/${b}"
     done
-    printf '%s\n' "$REPO_SHA" > "${CHV_QUAL_ROOT}/bin/CANDIDATE_SHA"
+    qual_write_root_file "${CHV_QUAL_ROOT}/bin/CANDIDATE_SHA" "$REPO_SHA"
     qual_pass "candidate binaries staged from ${REPO_SHA} into ${CHV_QUAL_ROOT}/bin"
     for b in chv-controlplane chv-agent chv-stord chv-nwd chvctl; do
+        qual_assert_root_owned_file "${CHV_QUAL_ROOT}/bin/${b}" "staged candidate ${b}"
         qual_info "  ${b}: $("${CHV_QUAL_ROOT}/bin/${b}" --version 2>/dev/null | head -1)"
     done
 fi

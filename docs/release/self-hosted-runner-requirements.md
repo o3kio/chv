@@ -113,8 +113,9 @@ Root is required for:
 | OS + dependencies | 10 GB | 20 GB |
 | Rust build cache (`target/`) | 5 GB | 10 GB |
 | CHV runtime state (`/var/lib/chv`) | 2 GB | 5 GB |
+| Qualification root (`/var/lib/chv-qual`) | 5 GB | 15 GB |
 | VM images (future) | 5 GB | 20 GB |
-| **Total** | **22 GB** | **55 GB** |
+| **Total** | **27 GB** | **70 GB** |
 
 ## Network Isolation
 
@@ -182,7 +183,7 @@ Operational requirements:
 - **Disk and time.** The full weekly sequence includes the m4.8 soak and runs
   for hours; keep the disk headroom in the table above and do not run two
   qualification jobs concurrently (the workflow has a concurrency group, and
-  the scenario scripts share `/var/lib/chv/qual` and host ports). GitHub keeps
+  the scenario scripts share `/var/lib/chv-qual` and host ports). GitHub keeps
   at most one running and one pending run per group; a newer scheduled run
   replaces an older **queued** run, while the active run is never cancelled.
 - **Runner ownership and cargo homes.** The driver runs as root while the
@@ -193,6 +194,51 @@ Operational requirements:
   root staging cannot poison later caches or checkouts. `env-preflight.sh`
   builds into the isolated `CHV_QUAL_ROOT/target` (via `--target-dir`), not
   the workspace `target/`.
+
+### Qualification root trust boundary (#1033)
+
+Root-run qualification artifacts live under `CHV_QUAL_ROOT`, which defaults to
+`/var/lib/chv-qual` — outside the `chv`-owned `/var/lib/chv` runtime tree.
+The harness refuses (`[QUAL][FATAL] refusing ... component ... is unsafe`) a
+qualification root or staged binary directory, and every scenario/fresh-host
+evidence directory it creates under that root, when any path component is:
+
+- a symlink or not a directory;
+- owned by `chv` with owner-write;
+- group-writable; or
+- other-writable.
+
+The historical default `/var/lib/chv/qual` is now refused explicitly:
+`/var/lib/chv` is `chv:chv 0750`, so `chv` could rename the tree and swap a
+staged daemon before `deploy.sh` executed it as root.
+
+`CHV_QUAL_ROOT` remains overridable, but the override must be a root-owned path
+with no `chv`/group/other-writable ancestor (for example
+`CHV_QUAL_ROOT=/srv/chv-qual` after `install -d -m 0755 -o root -g root
+/srv/chv-qual`). An existing cache under `/var/lib/chv/qual` is **not**
+reused. To keep cached images, firmware, packages, or a build tree, move them as
+root **after** creating the new root, then re-run preflight so digests are
+re-verified:
+
+```bash
+sudo install -d -m 0755 -o root -g root /var/lib/chv-qual
+sudo mv /var/lib/chv/qual/images /var/lib/chv/qual/hypervisor-fw \
+  /var/lib/chv/qual/bin /var/lib/chv-qual/ 2>/dev/null || true
+sudo chown -R root:root /var/lib/chv-qual
+sudo find /var/lib/chv-qual -type d -exec chmod 0755 {} +
+sudo find /var/lib/chv-qual -type f -exec chmod go-w {} +
+```
+
+Do not `cp` a cached artifact into the new tree and trust it: preflight and
+deploy verify firmware/cloud-hypervisor content, and the guest image digest is
+computed (and checked when `GUEST_SHA256` is set) before the root-owned install.
+Guest images are **not digest-pinned by default** (the lane follows Ubuntu's
+`current/` path); set `GUEST_SHA256` to pin one, or read the computed digest
+from the preflight log.
+
+`--binary-dir`, `--test-dir`, `--evidence-dir`, and `QUAL_ARTIFACT_ROOT` still
+work, but a binary dir under a writable ancestor (for example `/tmp`) is now
+refused because root executes from it.
 
 ## Test User Expectations
 

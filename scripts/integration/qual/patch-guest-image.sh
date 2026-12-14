@@ -35,7 +35,7 @@
 # Usage: sudo ./patch-guest-image.sh [--force]
 #
 # Environment:
-#   CHV_QUAL_ROOT   persistent root (default: /var/lib/chv/qual)
+#   CHV_QUAL_ROOT   persistent root (default: /var/lib/chv-qual)
 #   GUEST_IMAGE     stock seed filename (default:
 #                   noble-server-cloudimg-amd64.img)
 
@@ -45,7 +45,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib.sh
 source "${SCRIPT_DIR}/lib.sh"
 
-CHV_QUAL_ROOT="${CHV_QUAL_ROOT:-/var/lib/chv/qual}"
+CHV_QUAL_ROOT="${CHV_QUAL_ROOT:-/var/lib/chv-qual}"
 GUEST_IMAGE="${GUEST_IMAGE:-noble-server-cloudimg-amd64.img}"
 PATCHED_IMAGE="noble-qual-patched.img"
 
@@ -58,10 +58,17 @@ for arg in "$@"; do
 done
 
 [ "$(id -u)" -eq 0 ] || qual_die "must run as root (loop mounts)"
+# Issue #1033: the patched image is consumed by root-run VMMs, so refuse a
+# chv/group/other-writable qual tree and keep the images dir root-owned.
+qual_check_path "$CHV_QUAL_ROOT" "CHV_QUAL_ROOT"
+qual_ensure_root_dir "$CHV_QUAL_ROOT" "qualification root"
+qual_ensure_root_dir "${CHV_QUAL_ROOT}/images" "qualification images dir"
 
 IMAGES_DIR="${CHV_QUAL_ROOT}/images"
 SEED="${IMAGES_DIR}/${GUEST_IMAGE}"
 OUT="${IMAGES_DIR}/${PATCHED_IMAGE}"
+[ ! -L "$SEED" ] || qual_die "stock seed image ${SEED} is a symlink"
+[ ! -L "$OUT" ] || qual_die "patched image ${OUT} is a symlink"
 
 [ -s "$SEED" ] || qual_die "stock seed image missing: ${SEED} — run env-preflight.sh first"
 command -v qemu-img >/dev/null 2>&1 \

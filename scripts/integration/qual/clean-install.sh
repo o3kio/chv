@@ -21,14 +21,15 @@
 #   sudo ./clean-install.sh [OPTIONS]
 #
 # Options:
-#   --packages DIR      .deb directory (default: /var/lib/chv/qual/packages)
+#   --packages DIR      .deb directory (default: /var/lib/chv-qual/packages)
 #   --expect-version S  substring binaries must report in --version
 #                       (default: fdfe9c3 — the v0.3.0-rc1 candidate)
 #   --keep-root         keep the container root for post-mortem
 #   --skip-boot         run Leg A only
 #
 # Environment:
-#   CHV_QUAL_ROOT       persistent root (default: /var/lib/chv/qual)
+#   CHV_QUAL_ROOT       persistent root (default: /var/lib/chv-qual; must not
+#                       be under a chv-writable ancestor)
 #   SUITE               debootstrap suite (default: noble)
 #   EXPECT_VERSION      same as --expect-version
 
@@ -38,7 +39,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib.sh
 source "${SCRIPT_DIR}/lib.sh"
 
-CHV_QUAL_ROOT="${CHV_QUAL_ROOT:-/var/lib/chv/qual}"
+CHV_QUAL_ROOT="${CHV_QUAL_ROOT:-/var/lib/chv-qual}"
 PKGDIR="${CHV_QUAL_ROOT}/packages"
 SUITE="${SUITE:-noble}"
 # Binaries must report this substring in --version (candidate pin).
@@ -59,7 +60,12 @@ while [ $# -gt 0 ]; do
 done
 
 [ "$(id -u)" -eq 0 ] || qual_die "must run as root"
+# Issue #1033: the nspawn roots and cached base tarball are written and later
+# booted by root; no ancestor may be chv/group/other-writable.
+qual_check_path "$CHV_QUAL_ROOT" "CHV_QUAL_ROOT"
+qual_ensure_root_dir "$CHV_QUAL_ROOT" "qualification root"
 PKGDIR="$(cd "$PKGDIR" 2>/dev/null || qual_die "packages dir not found: $PKGDIR" && pwd)"
+qual_check_path "$PKGDIR" "packages dir"
 ls "$PKGDIR"/chv-controlplane_*.deb "$PKGDIR"/chv-node_*.deb "$PKGDIR"/chvctl_*.deb >/dev/null 2>&1 \
     || qual_die "expected chv-controlplane_*.deb, chv-node_*.deb, chvctl_*.deb in $PKGDIR"
 qual_info "packages: $(find "$PKGDIR" -maxdepth 1 -name '*.deb' -printf '%f ')"
@@ -110,7 +116,7 @@ if [ ! -s "$BASE_TARBALL" ]; then
 fi
 
 rm -rf "$ROOT"
-mkdir -p "$ROOT"
+qual_ensure_root_dir "$ROOT" "nspawn root"
 tar -C "$ROOT" -xzf "$BASE_TARBALL"
 # Minimal machine identity/resolv so systemd boots cleanly (no network needed).
 rm -f "$ROOT/etc/hostname" "$ROOT/etc/machine-id"

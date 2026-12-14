@@ -40,7 +40,7 @@
 #   sudo ./install-sh-leg.sh --tarball dist/chv-0.2.0-linux-amd64.tar.gz
 #
 # Environment:
-#   CHV_QUAL_ROOT  qualification state dir (default /var/lib/chv/qual)
+#   CHV_QUAL_ROOT  qualification state dir (default /var/lib/chv-qual)
 #   CHV_QUAL_FAIL_FAST  set to abort on the first failed assertion
 
 set -uo pipefail
@@ -70,12 +70,16 @@ TARBALL="$(realpath "$TARBALL")"
 TARBALL_BASE="$(basename "$TARBALL")"
 TARBALL_NAME="${TARBALL_BASE%.tar.gz}"
 
-CHV_QUAL_ROOT="${CHV_QUAL_ROOT:-/var/lib/chv/qual}"
+CHV_QUAL_ROOT="${CHV_QUAL_ROOT:-/var/lib/chv-qual}"
 BASE_TARBALL="${CHV_QUAL_ROOT}/nspawn-base-${SUITE}.tar.gz"
 ROOT="${CHV_QUAL_ROOT}/installsh-root"
 MACHINE="chv-installsh-qual"
 
 [ "$(id -u)" -eq 0 ] || qual_die "must run as root (sudo)"
+# Issue #1033: the nspawn root is written and booted by root; refuse a
+# chv/group/other-writable qual tree.
+qual_check_path "$CHV_QUAL_ROOT" "CHV_QUAL_ROOT"
+qual_ensure_root_dir "$CHV_QUAL_ROOT" "qualification root"
 [ -s "$BASE_TARBALL" ] || qual_die "base tarball missing: ${BASE_TARBALL} (run clean-install.sh once to build it)"
 [ -x "$(command -v systemd-nspawn)" ] || qual_die "systemd-nspawn not available"
 command -v bootctl >/dev/null 2>&1 || true
@@ -93,7 +97,7 @@ qual_pass "host port 80 free for the container leg"
 # ---------------------------------------------------------------------------
 qual_info "preparing clean container from ${BASE_TARBALL}"
 rm -rf "$ROOT"
-mkdir -p "$ROOT"
+qual_ensure_root_dir "$ROOT" "install.sh nspawn root"
 tar -C "$ROOT" -xzf "$BASE_TARBALL"
 rm -rf "${ROOT}/dev/.static/" 2>/dev/null || true
 cp "$TARBALL" "${ROOT}/root/"

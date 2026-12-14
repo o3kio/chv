@@ -1170,7 +1170,7 @@ grep -q '^qual_atomic_install()' "$preflight" \
     && pass "env-preflight defines an exclusive-descriptor firmware writer" \
     || fail "env-preflight lacks the safe exclusive firmware writer"
 grep -qF 'FW_TMP="$(mktemp /tmp/chv-qual-fw.XXXXXXXX)"' "$preflight" \
-    && grep -qF 'trap '\''rm -f -- "${FW_TMP:-}"'\'' EXIT' "$preflight" \
+    && grep -qF 'trap '\''rm -f -- "${FW_TMP:-}"; [ -z "${GUEST_TMP_DIR:-}" ] || rm -rf -- "${GUEST_TMP_DIR}"'\'' EXIT' "$preflight" \
     && pass "env-preflight stages firmware in a root-only temp removed on exit" \
     || fail "env-preflight has no root-only firmware source temp"
 if grep -oE '\$\(mktemp[^)]*\)' "$preflight" | grep -vE '\$\(mktemp .*/tmp/' | grep -q .; then
@@ -1663,6 +1663,232 @@ EOF
         || fail "qual_stage_deploy_firmware did not exercise the descriptor check (rc=${deploy_race_rc}, ${race_elapsed_ms}ms): ${deploy_race_out}"
     rm -rf -- "$deploy_case"
 fi
+
+# ---------------------------------------------------------------------------
+# Qualification-tree trust boundary (#1033)
+# ---------------------------------------------------------------------------
+# Root-run artifacts used to live under /var/lib/chv/qual. /var/lib/chv is
+# chv:chv 0750, so that account could rename the qual tree and swap a staged
+# daemon before deploy.sh executed it as root (root code execution), or swap a
+# cached image/firmware before root consumed it (file disclosure). The default
+# is now /var/lib/chv-qual, every root-run path is checked component by
+# component, and staged artifacts are installed root-owned.
+expected_root="/var/lib/chv-qual"
+
+for f in env-preflight.sh deploy.sh nightly-run.sh clean-install.sh fresh-host.sh \
+    install-sh-leg.sh patch-guest-image.sh host-safety.sh; do
+    grep -qF "CHV_QUAL_ROOT=\"\${CHV_QUAL_ROOT:-${expected_root}}\"" "${QUAL}/${f}" \
+        && pass "${f} defaults CHV_QUAL_ROOT to ${expected_root}" \
+        || fail "${f} does not default CHV_QUAL_ROOT to ${expected_root}"
+done
+for f in m4.3-lifecycle.sh m4.4-network.sh m4.5-storage.sh m4.6-migration.sh \
+    m4.7-faults.sh m4.8-perf-soak.sh; do
+    grep -qF "\${CHV_QUAL_ROOT:-${expected_root}}" "${QUAL}/${f}" \
+        && pass "${f} resolves its evidence/guest paths under ${expected_root}" \
+        || fail "${f} still resolves a path against the old/default-without-relocation root"
+done
+for wf in nightly-kvm-qualification.yml fresh-host-qualification.yml; do
+    grep -q "CHV_QUAL_ROOT: ${expected_root}$" "${REPO_ROOT}/.github/workflows/${wf}" \
+        && pass "${wf} sets CHV_QUAL_ROOT=${expected_root}" \
+        || fail "${wf} does not set CHV_QUAL_ROOT=${expected_root}"
+done
+old_root_hits="$(grep -rnE '\$\{CHV_QUAL_ROOT:-/var/lib/chv/qual\}|CHV_QUAL_ROOT: /var/lib/chv/qual|CHV_QUAL_ROOT=/var/lib/chv/qual' \
+    "$QUAL" "${REPO_ROOT}/.github/workflows/nightly-kvm-qualification.yml" \
+    "${REPO_ROOT}/.github/workflows/fresh-host-qualification.yml" 2>/dev/null || true)"
+if [ -n "$old_root_hits" ]; then
+    fail "a normative script/workflow still defaults to /var/lib/chv/qual: ${old_root_hits}"
+else
+    pass "no normative qual script or workflow defaults to /var/lib/chv/qual"
+fi
+
+grep -q '^qual_component_unsafe_reason()' "${QUAL}/lib.sh" \
+    && pass "lib.sh defines the pure unsafe-owner decision helper" \
+    || fail "lib.sh lacks qual_component_unsafe_reason"
+grep -q '^qual_check_path()' "${QUAL}/lib.sh" \
+    && pass "lib.sh defines the ancestor path checker" \
+    || fail "lib.sh lacks qual_check_path"
+grep -q '^qual_ensure_root_dir()' "${QUAL}/lib.sh" \
+    && grep -qF 'install -d -m 0755 -o root -g root -- "$dir"' "${QUAL}/lib.sh" \
+    && grep -qF 'chown root:root -- "$dir"' "${QUAL}/lib.sh" \
+    && grep -qF 'chmod 0755 -- "$dir"' "${QUAL}/lib.sh" \
+    && pass "qual_ensure_root_dir creates and re-asserts root:root 0755" \
+    || fail "qual_ensure_root_dir does not create/re-assert root:root 0755"
+grep -q '^qual_assert_root_owned_file()' "${QUAL}/lib.sh" \
+    && grep -qF 'qual_check_path "$parent" "${label} parent"' "${QUAL}/lib.sh" \
+    && pass "qual_assert_root_owned_file checks the file and its ancestors" \
+    || fail "lib.sh lacks the root-owned executable assertion"
+
+# Unit-test the pure decision helper with synthetic identities (no chv account
+# needed). 0 = unsafe with a reason; 1 = safe with no output.
+unit_fn="$(sed -n '/^qual_component_unsafe_reason()/,/^}/p' "${QUAL}/lib.sh")"
+if [ -z "$unit_fn" ]; then
+    fail "could not extract qual_component_unsafe_reason for the unit matrix"
+else
+    run_component() {
+        bash -c '
+            set -u
+            eval "$1"
+            shift
+            qual_component_unsafe_reason "$@"
+        ' _ "$unit_fn" "$@"
+    }
+    expect_unsafe() {
+        local desc="$1" out rc
+        shift
+        if out="$(run_component "$@" 2>&1)"; then
+            rc=0
+        else
+            rc=$?
+        fi
+        if [ "$rc" -eq 0 ] && [ -n "$out" ]; then
+            pass "component decision: ${desc} is unsafe (${out})"
+        else
+            fail "component decision: ${desc} was accepted (rc=${rc}, output='${out}')"
+        fi
+    }
+    expect_safe() {
+        local desc="$1" out rc
+        shift
+        if out="$(run_component "$@" 2>&1)"; then
+            rc=0
+        else
+            rc=$?
+        fi
+        if [ "$rc" -eq 1 ] && [ -z "$out" ]; then
+            pass "component decision: ${desc} is safe"
+        else
+            fail "component decision: ${desc} was rejected (rc=${rc}, output='${out}')"
+        fi
+    }
+    expect_unsafe "chv owner + owner-write" 997 997 0755 directory 997 997
+    expect_unsafe "group-write via a chv group" 0 997 0775 directory 997 997
+    expect_unsafe "other-write" 0 0 0757 directory 997
+    expect_safe "root-owned 0755 directory" 0 0 0755 directory 997 997
+    expect_unsafe "root-owned 0775 group-write" 0 0 0775 directory 997
+    expect_unsafe "symlink component" 0 0 0777 "symbolic link" 997
+fi
+
+# Integration-test the path checker against the real filesystem. A root-owned
+# 0755 temp dir (created under the repo, because /tmp itself is other-writable
+# and therefore intentionally refused) must pass; a nobody-owned 0777 dir must
+# fail when running as root.
+path_fn="$(sed -n '/^qual_component_unsafe_reason()/,/^}/p; /^qual_chv_identity()/,/^}/p; /^qual_check_path()/,/^}/p' "${QUAL}/lib.sh")"
+if [ -z "$path_fn" ]; then
+    fail "could not extract qual_check_path for the integration check"
+else
+    check_path() {
+        bash -c '
+            set -u
+            qual_die() { printf "%s\n" "$*" >&2; exit 1; }
+            eval "$1"
+            qual_check_path "$2" "test path"
+        ' _ "$path_fn" "$1" 2>&1
+    }
+    good_dir="$(mktemp -d "${REPO_ROOT}/.qual-invariants.XXXXXX")"
+    chmod 0755 "$good_dir"
+    set +e
+    good_out="$(check_path "$good_dir")"
+    good_rc=$?
+    set -e
+    owner_uid="$(stat -c '%u' "$good_dir")"
+    if [ "$good_rc" -eq 0 ]; then
+        if [ "$owner_uid" = "0" ]; then
+            pass "path checker accepts a root-owned 0755 temp dir"
+        else
+            pass "path checker accepts a non-chv-owned 0755 temp dir (non-root run)"
+        fi
+    else
+        fail "path checker rejected a safe 0755 dir ${good_dir}: ${good_out}"
+    fi
+    rm -rf -- "$good_dir"
+
+    if [ "$(id -u)" -eq 0 ] && id nobody >/dev/null 2>&1; then
+        bad_dir="$(mktemp -d "${REPO_ROOT}/.qual-invariants.XXXXXX")"
+        chown nobody:nogroup "$bad_dir" 2>/dev/null || chown nobody:nobody "$bad_dir"
+        chmod 0777 "$bad_dir"
+        set +e
+        bad_out="$(check_path "$bad_dir")"
+        bad_rc=$?
+        set -e
+        if [ "$bad_rc" -ne 0 ] && printf '%s' "$bad_out" | grep -q 'is unsafe'; then
+            pass "path checker refuses a nobody-owned writable dir and names it"
+        else
+            fail "path checker accepted a nobody-owned 0777 dir (rc=${bad_rc}): ${bad_out}"
+        fi
+        rm -rf -- "$bad_dir"
+    else
+        printf 'skip: nobody-owned writable-dir leg requires root (current uid %s)\n' "$(id -u)" >&2
+    fi
+fi
+
+# Every root-run script that creates the qual tree (or a subdir) must use the
+# checked/root-owned creator, and the scenarios must create evidence the same
+# way.
+for f in env-preflight.sh nightly-run.sh clean-install.sh fresh-host.sh \
+    install-sh-leg.sh patch-guest-image.sh; do
+    grep -qF 'qual_ensure_root_dir "$CHV_QUAL_ROOT" "qualification root"' "${QUAL}/${f}" \
+        && pass "${f} creates the qual root through qual_ensure_root_dir" \
+        || fail "${f} creates the qual root without the root-owned invariant"
+done
+grep -qF 'qual_ensure_root_dir "${CHV_QUAL_ROOT}/bin" "qualification bin dir"' "$preflight" \
+    && grep -qF 'qual_ensure_root_dir "${CHV_QUAL_ROOT}/images" "qualification images dir"' "$preflight" \
+    && grep -qF 'qual_ensure_root_dir "${CHV_QUAL_ROOT}/target" "qualification target dir"' "$preflight" \
+    && pass "env-preflight root-owns bin, images, and target before staging" \
+    || fail "env-preflight does not root-own bin/images/target"
+for f in m4.3-lifecycle.sh m4.4-network.sh m4.5-storage.sh m4.6-migration.sh \
+    m4.7-faults.sh m4.8-perf-soak.sh; do
+    grep -qF 'qual_ensure_root_dir "$EVIDENCE_DIR" "scenario evidence dir"' "${QUAL}/${f}" \
+        && pass "${f} creates its evidence dir root-owned" \
+        || fail "${f} creates its evidence dir with a bare mkdir"
+done
+
+# deploy.sh must check BINARY_DIR and each staged binary before execution.
+grep -qF 'qual_check_path "$CHV_QUAL_ROOT" "CHV_QUAL_ROOT"' "$deploy" \
+    && grep -qF 'qual_check_path "$BINARY_DIR" "BINARY_DIR"' "$deploy" \
+    && pass "deploy.sh path-checks CHV_QUAL_ROOT and BINARY_DIR before start" \
+    || fail "deploy.sh does not path-check the qual/binary roots"
+check_line="$(grep -n 'qual_check_path "$BINARY_DIR"' "$deploy" | head -1 | cut -d: -f1)"
+first_exec_line="$(grep -n '^"\${BINARY_DIR}/chv-controlplane"' "$deploy" | head -1 | cut -d: -f1)"
+if [ -n "$check_line" ] && [ -n "$first_exec_line" ] && [ "$check_line" -lt "$first_exec_line" ]; then
+    pass "deploy.sh checks BINARY_DIR before the first candidate exec"
+else
+    fail "deploy.sh can exec a candidate before checking BINARY_DIR"
+fi
+assert_calls="$(grep -c 'qual_assert_root_owned_file' "$deploy" || true)"
+if [ "$assert_calls" -ge 6 ]; then
+    pass "deploy.sh asserts root ownership before staged-binary execution (${assert_calls} call sites)"
+else
+    fail "deploy.sh has only ${assert_calls} root-owned binary assertions"
+fi
+grep -qF 'install -m 0755 -o root -g root "${CHV_QUAL_ROOT}/target/release/${b}"' "$preflight" \
+    && grep -qF 'qual_write_root_file "${CHV_QUAL_ROOT}/bin/CANDIDATE_SHA" "$REPO_SHA"' "$preflight" \
+    && pass "env-preflight installs candidates and CANDIDATE_SHA root-owned" \
+    || fail "env-preflight staging is not root-owned"
+
+# Guest image: no predictable .part under the qual tree; download in a
+# root-only mktemp -d and install through the exclusive-descriptor writer.
+if grep -qF 'GUEST_PATH}.part' "$preflight"; then
+    fail "env-preflight still stages the guest image at a predictable .part path"
+else
+    pass "env-preflight no longer uses a predictable guest-image .part path"
+fi
+grep -qF 'GUEST_TMP_DIR="$(mktemp -d /tmp/chv-qual-guest.XXXXXXXX)"' "$preflight" \
+    && grep -qF 'chmod 0700 "$GUEST_TMP_DIR"' "$preflight" \
+    && pass "env-preflight downloads the guest image into a root-only 0700 temp dir" \
+    || fail "env-preflight has no root-only guest-image temp dir"
+grep -qF 'qual_atomic_install "$GUEST_TMP" "$GUEST_PATH" 1 "" "$GUEST_SHA"' "$preflight" \
+    && pass "env-preflight installs the verified guest image through the exclusive writer" \
+    || fail "env-preflight does not install the guest image through the exclusive writer"
+if grep -qE 'curl .*-o "\$GUEST_PATH"' "$preflight"; then
+    fail "env-preflight lets curl write the guest image directly"
+else
+    pass "env-preflight never lets curl write the final guest image path"
+fi
+grep -qF 'GUEST_SHA256="${GUEST_SHA256:-}"' "$preflight" \
+    && grep -qF 'guest seed image digest mismatch: expected ${GUEST_SHA256}' "$preflight" \
+    && pass "env-preflight supports an optional GUEST_SHA256 pin" \
+    || fail "env-preflight lacks the optional guest-image digest pin"
+
 
 # quick-install.sh is a supported install path and must provision the same pin
 # instead of leaving firmware to the (warning-only) package postinstall.

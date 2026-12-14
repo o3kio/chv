@@ -1090,8 +1090,8 @@ mod tests {
     ///
     /// ```sh
     /// CHV_G1_VMM_BINARY=/tmp/opencode/g0b/cloud-hypervisor \
-    /// CHV_G1_FIRMWARE=/var/lib/chv/qual/hypervisor-fw \
-    /// CHV_G1_IMAGE=/var/lib/chv/qual/images/noble-qual-patched.img \
+    /// CHV_G1_FIRMWARE=/var/lib/chv-qual/hypervisor-fw \
+    /// CHV_G1_IMAGE=/var/lib/chv-qual/images/noble-qual-patched.img \
     /// cargo test -p chv-agent --bin chv-agent g2_real_vmm -- --nocapture
     /// ```
     #[tokio::test]

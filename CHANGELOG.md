@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- **Qualification artifacts no longer live under the `chv`-owned runtime tree
+  (#1033).** Root-run qualification artifacts now default to
+  `/var/lib/chv-qual` instead of `/var/lib/chv/qual`, and the harness refuses a
+  qualification root, staged binary directory, or evidence directory with a
+  `chv`-owned, group-writable, other-writable, or symlink path component.
+  Existing `/var/lib/chv/qual` caches are not reused; see
+  [`docs/release/self-hosted-runner-requirements.md`](docs/release/self-hosted-runner-requirements.md#qualification-root-trust-boundary-1033).
+
 ### Known issues
 
 - **A create can report `Running` without booting the guest (#1036).** A

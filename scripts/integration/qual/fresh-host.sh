@@ -46,7 +46,7 @@
 #     --packages dist/packages \
 #     --quick-install "$GITHUB_SHA" \
 #     --quick-install-version 0.3.0 \
-#     --evidence-dir /var/lib/chv/qual/ci-artifacts/fresh-host
+#     --evidence-dir /var/lib/chv-qual/ci-artifacts/fresh-host
 #
 # Options:
 #   --candidate-tarball PATH    candidate release tarball (required)
@@ -73,7 +73,8 @@
 #   -h, --help                  show this help
 #
 # Environment:
-#   CHV_QUAL_ROOT   persistent qualification root (default /var/lib/chv/qual)
+#   CHV_QUAL_ROOT   persistent qualification root (default /var/lib/chv-qual;
+#                   must not be under a chv-writable ancestor)
 #   SUITE           debootstrap suite (default noble)
 #   GITHUB_REPO     release repository for gh/quick-install (default o3kio/chv)
 
@@ -86,7 +87,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 # shellcheck source=lib.sh
 source "${SCRIPT_DIR}/lib.sh"
 
-CHV_QUAL_ROOT="${CHV_QUAL_ROOT:-/var/lib/chv/qual}"
+CHV_QUAL_ROOT="${CHV_QUAL_ROOT:-/var/lib/chv-qual}"
 SUITE="${SUITE:-noble}"
 GITHUB_REPO="${GITHUB_REPO:-o3kio/chv}"
 
@@ -149,6 +150,15 @@ case "$EVIDENCE_DIR" in
     /*) ;;
     *) EVIDENCE_DIR="${PWD}/${EVIDENCE_DIR}" ;;
 esac
+# Issue #1033: the default evidence dir lives under CHV_QUAL_ROOT, which must
+# not be chv/group/other-writable. Refuse before creating anything there (fail
+# closed: when the qual root itself is unsafe, no results marker is written).
+if [ "$(id -u)" -eq 0 ]; then
+    qual_check_path "$CHV_QUAL_ROOT" "CHV_QUAL_ROOT"
+    case "$EVIDENCE_DIR/" in
+        "${CHV_QUAL_ROOT}"/*) qual_ensure_root_dir "$EVIDENCE_DIR" "evidence dir" ;;
+    esac
+fi
 mkdir -p "$EVIDENCE_DIR" || { echo "fresh-host: cannot create ${EVIDENCE_DIR}" >&2; exit 1; }
 RESULTS="${EVIDENCE_DIR}/results.tsv"
 SUMMARY="${EVIDENCE_DIR}/summary.md"
@@ -219,6 +229,13 @@ preflight_fail() {
 # Input validation
 # ---------------------------------------------------------------------------
 [ "$(id -u)" -eq 0 ] || preflight_fail "must run as root (sudo)"
+# Issue #1033: every container root and cached artifact under CHV_QUAL_ROOT is
+# written and booted by root; refuse a chv/group/other-writable ancestor.
+qual_check_path "$CHV_QUAL_ROOT" "CHV_QUAL_ROOT"
+qual_ensure_root_dir "$CHV_QUAL_ROOT" "qualification root"
+case "$EVIDENCE_DIR/" in
+    "${CHV_QUAL_ROOT}"/*) qual_ensure_root_dir "$EVIDENCE_DIR" "evidence dir" ;;
+esac
 [ -n "$CANDIDATE_TARBALL" ] || preflight_fail "--candidate-tarball is required"
 [ -f "$CANDIDATE_TARBALL" ] || preflight_fail "candidate tarball not found: ${CANDIDATE_TARBALL}"
 CANDIDATE_TARBALL="$(realpath "$CANDIDATE_TARBALL")"
@@ -301,7 +318,7 @@ if [ -n "${GITHUB_WORKSPACE:-}" ] && [ -d "${GITHUB_WORKSPACE}" ]; then
     export GIT_CONFIG_VALUE_0="${GITHUB_WORKSPACE}"
 fi
 
-mkdir -p "$CHV_QUAL_ROOT"
+qual_ensure_root_dir "$CHV_QUAL_ROOT" "qualification root"
 
 # ---------------------------------------------------------------------------
 # Previous release artifact

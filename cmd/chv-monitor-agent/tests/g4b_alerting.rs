@@ -7,8 +7,8 @@
 //!
 //! ```sh
 //! CHV_G1_VMM_BINARY=/tmp/opencode/g0b/cloud-hypervisor \
-//! CHV_G1_FIRMWARE=/var/lib/chv/qual/hypervisor-fw \
-//! CHV_G1_IMAGE=/var/lib/chv/qual/images/noble-qual-patched.img \
+//! CHV_G1_FIRMWARE=/var/lib/chv-qual/hypervisor-fw \
+//! CHV_G1_IMAGE=/var/lib/chv-qual/images/noble-qual-patched.img \
 //! CHV_G4_AGENT_DEB=dist/packages/chv-monitor-agent_<ver>_amd64.deb \
 //! cargo test -p chv-monitor-agent --test g4b_alerting -- --nocapture
 //! ```

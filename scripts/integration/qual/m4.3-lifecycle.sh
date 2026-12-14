@@ -68,7 +68,7 @@ VMS_DIR="${QUAL_AGENT_DIR}/vms"
 # create-time lookup is by image_id UUID, not name; file:// URLs are
 # rejected as remote) — filed as an issue and fixed post-rc1 on main.
 # The harness does not depend on that chain.
-GUEST_IMAGE_PATH="${QUAL_GUEST_IMAGE_PATH:-/var/lib/chv/qual/images/noble-qual-patched.img}"
+GUEST_IMAGE_PATH="${QUAL_GUEST_IMAGE_PATH:-/var/lib/chv-qual/images/noble-qual-patched.img}"
 CORE_DB="${QUAL_AGENT_DIR}/core.db"
 CP_CONFIG="${QUAL_TEST_DIR}/controlplane.toml"
 AGENT_CONFIG="${QUAL_TEST_DIR}/agent.toml"
@@ -82,8 +82,8 @@ RESTART_TIMEOUT=90      # daemon restarts / sockets
 OUTAGE_WINDOW=60        # management-plane outage leg
 
 # Persistent evidence artifacts (deploy.sh removes TEST_DIR on success).
-EVIDENCE_DIR="${CHV_QUAL_ROOT:-/var/lib/chv/qual}/m4.3-artifacts"
-mkdir -p "$EVIDENCE_DIR"
+EVIDENCE_DIR="${CHV_QUAL_ROOT:-/var/lib/chv-qual}/m4.3-artifacts"
+qual_ensure_root_dir "$EVIDENCE_DIR" "scenario evidence dir"
 
 # ---------------------------------------------------------------------------
 # Helpers

@@ -23,8 +23,9 @@
 #   sudo ./deploy.sh [OPTIONS]
 #
 # Options:
-#   --binary-dir DIR   staged binaries (default: /var/lib/chv/qual/bin —
-#                      produced by env-preflight.sh --stage-binaries)
+#   --binary-dir DIR   staged binaries (default: /var/lib/chv-qual/bin —
+#                      produced by env-preflight.sh --stage-binaries; must be a
+#                      root-owned tree with no chv/group/other-writable ancestor)
 #   --test-dir DIR     deployment dir (default: mktemp /tmp/chv-qual-XXXXXX;
 #                      an existing non-empty DIR is refused)
 #   --reuse-test-dir   allow --test-dir DIR to be non-empty (enrollment
@@ -51,7 +52,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib.sh
 source "${SCRIPT_DIR}/lib.sh"
 
-CHV_QUAL_ROOT="${CHV_QUAL_ROOT:-/var/lib/chv/qual}"
+CHV_QUAL_ROOT="${CHV_QUAL_ROOT:-/var/lib/chv-qual}"
 BINARY_DIR="${CHV_QUAL_ROOT}/bin"
 # Per-service log level for the generated configs (default: info — the
 # evidence shape). CHV_QUAL_LOG_LEVEL=debug is the diagnosis shape: the
@@ -88,24 +89,38 @@ done
 [ "$(id -u)" -eq 0 ] || qual_die "must run as root"
 [ -e /dev/kvm ] || qual_die "/dev/kvm missing — run env-preflight.sh on a KVM host"
 [ -x /usr/bin/cloud-hypervisor ] || qual_die "/usr/bin/cloud-hypervisor missing — run env-preflight.sh"
-# Firmware cache presence. Content verification happens after start-up: the
-# cache is chv-writable, so deploy.sh opens and reads it in a timeout-bounded
-# child and stages a root-owned, non-chv-writable copy in a dedicated
-# /tmp/chv-qual-fw.* directory before configuring the VMM. Nothing in the
-# control-plane config points at the cache pathname.
+# Issue #1033: this process executes the staged daemons as root. Neither the
+# qual root nor the binary directory may sit under a chv-writable ancestor, and
+# every candidate binary must be a root-owned regular file that is not
+# group/other-writable. A compromised chv account could otherwise rename the
+# tree or swap a daemon between staging and exec (root code execution).
+qual_check_path "$CHV_QUAL_ROOT" "CHV_QUAL_ROOT"
+qual_check_path "$BINARY_DIR" "BINARY_DIR"
+# Firmware cache presence. Content verification happens after start-up: a
+# future operator override can still point CHV_QUAL_ROOT at a writable tree,
+# so deploy.sh opens and reads the cache in a timeout-bounded child and stages
+# a root-owned, non-chv-writable copy in a dedicated /tmp/chv-qual-fw.*
+# directory before configuring the VMM. Nothing in the control-plane config
+# points at the cache pathname.
 QUAL_FIRMWARE_PATH="${CHV_QUAL_ROOT}/hypervisor-fw"
 QUAL_FIRMWARE_SIZE=4194304
 QUAL_FIRMWARE_SHA256="dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624"
 { [ -e "$QUAL_FIRMWARE_PATH" ] || [ -L "$QUAL_FIRMWARE_PATH" ]; } \
     || qual_die "firmware missing — run env-preflight.sh"
 [ -s "${CHV_QUAL_ROOT}/images/${GUEST_IMAGE}" ] || qual_die "guest image missing — run env-preflight.sh"
+qual_assert_root_owned_file "${CHV_QUAL_ROOT}/images/${GUEST_IMAGE}" "guest image"
 for b in chv-controlplane chv-agent chv-stord chv-nwd chvctl; do
     [ -x "${BINARY_DIR}/${b}" ] || qual_die "binary missing: ${BINARY_DIR}/${b} — run env-preflight.sh --stage-binaries"
+    qual_assert_root_owned_file "${BINARY_DIR}/${b}" "candidate binary ${b}"
 done
+if [ -e "${BINARY_DIR}/CANDIDATE_SHA" ] || [ -L "${BINARY_DIR}/CANDIDATE_SHA" ]; then
+    qual_assert_root_owned_file "${BINARY_DIR}/CANDIDATE_SHA" "candidate SHA marker"
+fi
 CANDIDATE_SHA="$(cat "${BINARY_DIR}/CANDIDATE_SHA" 2>/dev/null || echo unknown)"
 qual_info "candidate SHA: ${CANDIDATE_SHA}"
 
-## Stage the chv-writable qualification firmware cache into a dedicated
+## Stage the qualification firmware cache (root-owned by default, but still an
+## operator-overridable path) into a dedicated
 ## root-only staging directory (mktemp -d under sticky /tmp) before the VMM
 ## config is generated. A pathname stat followed by an open is racy, and a
 ## racing symlink-to-FIFO with no writer would otherwise block root, so the
@@ -517,8 +532,8 @@ trap cleanup EXIT
 # Stage the verified firmware into a dedicated root-only directory under sticky
 # /tmp, independent of --test-dir ownership or symlink handling. mktemp -d
 # creates it 0700 and owned by the deploy user (root here); the sticky /tmp bit
-# prevents another user from renaming or replacing it. The chv-writable cache is
-# only an input here and is never used by the VMM. cleanup removes the stage dir.
+# prevents another user from renaming or replacing it. The cache is only an
+# input here (its path is never used by the VMM) and cleanup removes the stage dir.
 QUAL_FIRMWARE_STAGE_DIR="$(mktemp -d /tmp/chv-qual-fw.XXXXXXXX)"
 [ ! -L "$QUAL_FIRMWARE_STAGE_DIR" ] \
     || qual_die "firmware staging directory must not be a symlink"
@@ -635,8 +650,8 @@ openssl rand -hex 32 > "$MIGRATION_SIGNING_SECRET_FILE"
 # operation, so the gap was invisible). Firmware boot is the qualified
 # path (M2.5); kernel_path stays default because it is unused when the
 # spec carries a firmware. firmware_path points at the root-only staged
-# copy under /tmp/chv-qual-fw.*, never at the chv-writable qualification
-# cache and never inside a caller-supplied test directory.
+# copy under /tmp/chv-qual-fw.*, never at the (operator-overridable)
+# qualification cache and never inside a caller-supplied test directory.
 cat > "${TEST_DIR}/controlplane.toml" <<EOF
 grpc_bind = "127.0.0.1:8443"
 http_bind = "127.0.0.1:8080"
@@ -764,6 +779,7 @@ qual_pass "configs generated (core-managed authority, real mTLS, 0700 runtime di
 # 2. Start control-plane, wait for migrations, seed admin + bootstrap token
 # ---------------------------------------------------------------------------
 qual_info "starting chv-controlplane (first pass: run migrations)"
+qual_assert_root_owned_file "${BINARY_DIR}/chv-controlplane" "control-plane candidate"
 "${BINARY_DIR}/chv-controlplane" "${TEST_DIR}/controlplane.toml" \
     > "${logs_dir}/controlplane.log" 2>&1 &
 CP_PID=$!
@@ -809,6 +825,7 @@ sqlite_exec "$DB" "INSERT INTO bootstrap_tokens (token_hash, description, one_ti
 qual_pass "one-time bootstrap token seeded"
 
 qual_info "restarting chv-controlplane (seeded DB)"
+qual_assert_root_owned_file "${BINARY_DIR}/chv-controlplane" "control-plane candidate"
 "${BINARY_DIR}/chv-controlplane" "${TEST_DIR}/controlplane.toml" \
     >> "${logs_dir}/controlplane.log" 2>&1 &
 CP_PID=$!
@@ -823,6 +840,7 @@ assert_file_contains "control plane mints migration authorizations (dedicated si
 # 3. Start stord + nwd, then the agent (enrolls at startup)
 # ---------------------------------------------------------------------------
 qual_info "starting chv-stord"
+qual_assert_root_owned_file "${BINARY_DIR}/chv-stord" "stord candidate"
 "${BINARY_DIR}/chv-stord" "${TEST_DIR}/stord.toml" \
     > "${logs_dir}/stord.log" 2>&1 &
 STORD_PID=$!
@@ -831,6 +849,7 @@ wait_for "stord socket up" 20 test -S "${stord_dir}/api.sock" \
     || qual_die "stord did not come up — log: $(tail -20 "${logs_dir}/stord.log" 2>/dev/null)"
 
 qual_info "starting chv-nwd"
+qual_assert_root_owned_file "${BINARY_DIR}/chv-nwd" "nwd candidate"
 "${BINARY_DIR}/chv-nwd" "${TEST_DIR}/nwd.toml" \
     > "${logs_dir}/nwd.log" 2>&1 &
 NWD_PID=$!
@@ -842,6 +861,7 @@ wait_for "nwd socket up" 20 test -S "${nwd_dir}/api.sock" \
     || qual_die "nwd did not come up — log: $(tail -20 "${logs_dir}/nwd.log" 2>/dev/null)"
 
 qual_info "starting chv-agent (authority_mode=core-managed; enrolls at startup)"
+qual_assert_root_owned_file "${BINARY_DIR}/chv-agent" "agent candidate"
 "${BINARY_DIR}/chv-agent" "${TEST_DIR}/agent.toml" \
     > "${logs_dir}/agent.log" 2>&1 &
 AGENT_PID=$!
@@ -961,6 +981,7 @@ fi
 # 4. Management-plane verification via chvctl (BFF → control-plane)
 # ---------------------------------------------------------------------------
 QUAL_CHVCTL="${BINARY_DIR}/chvctl"
+qual_assert_root_owned_file "$QUAL_CHVCTL" "chvctl candidate"
 QUAL_BFF_URL="http://127.0.0.1:8080"
 QUAL_CHVCTL_CONFIG_DIR="${TEST_DIR}/chvctl-config"
 mkdir -p "${QUAL_CHVCTL_CONFIG_DIR}/chvctl"

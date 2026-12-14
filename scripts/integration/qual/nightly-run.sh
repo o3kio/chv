@@ -14,12 +14,13 @@
 # outcome (success or failure).
 #
 # Usage (root):
-#   sudo env "PATH=$PATH" CHV_QUAL_ROOT=/var/lib/chv/qual \
-#     QUAL_ARTIFACT_ROOT=/var/lib/chv/qual/ci-artifacts/run-123 \
+#   sudo env "PATH=$PATH" CHV_QUAL_ROOT=/var/lib/chv-qual \
+#     QUAL_ARTIFACT_ROOT=/var/lib/chv-qual/ci-artifacts/run-123 \
 #     ./nightly-run.sh --scenarios "m4.7-faults"
 #
 # Environment:
-#   CHV_QUAL_ROOT       persistent qual root (default /var/lib/chv/qual)
+#   CHV_QUAL_ROOT       persistent qual root (default /var/lib/chv-qual; must
+#                       not be under a chv-writable ancestor)
 #   QUAL_ARTIFACT_ROOT  artifact/log root (default: ./qual-artifacts)
 #   STOCK_GUEST_IMAGE   stock seed used to build the patched image
 #                       (default: noble-server-cloudimg-amd64.img)
@@ -32,7 +33,7 @@ umask 022
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib.sh
 source "${SCRIPT_DIR}/lib.sh"
-CHV_QUAL_ROOT="${CHV_QUAL_ROOT:-/var/lib/chv/qual}"
+CHV_QUAL_ROOT="${CHV_QUAL_ROOT:-/var/lib/chv-qual}"
 QUAL_ARTIFACT_ROOT="${QUAL_ARTIFACT_ROOT:-${PWD}/qual-artifacts}"
 SCENARIOS=""
 
@@ -64,7 +65,17 @@ esac
 LOG_DIR="${QUAL_ARTIFACT_ROOT}/logs"
 RESULT_FILE="${QUAL_ARTIFACT_ROOT}/results.tsv"
 SUMMARY_FILE="${QUAL_ARTIFACT_ROOT}/summary.md"
+# Issue #1033: refuse a chv-writable qual root before creating the artifact
+# tree or the lane lock; the historical /var/lib/chv/qual default fails closed
+# here with the offending component named.
+qual_check_path "$CHV_QUAL_ROOT" "CHV_QUAL_ROOT"
 mkdir -p "$LOG_DIR"
+if [ "$(id -u)" -eq 0 ]; then
+    qual_ensure_root_dir "$CHV_QUAL_ROOT" "qualification root"
+    case "$LOG_DIR/" in
+        "${CHV_QUAL_ROOT}"/*) qual_ensure_root_dir "$LOG_DIR" "artifact log dir" ;;
+    esac
+fi
 
 write_summary() {
     local status="$1"
@@ -331,7 +342,7 @@ printf 'scenario\tstatus\trc\tduration_s\tlog\tevidence\n' > "$RESULT_FILE"
 # canceled job's orphaned children (the sweep below kills those). This lock
 # makes a second *live* lane fail fast instead of letting its sweep kill the
 # first lane's daemons mid-run.
-mkdir -p "$CHV_QUAL_ROOT" || fail "cannot create ${CHV_QUAL_ROOT}"
+qual_ensure_root_dir "$CHV_QUAL_ROOT" "qualification root"
 LANE_LOCK="${CHV_QUAL_ROOT}/.nightly-run.lock"
 if command -v flock >/dev/null 2>&1; then
     exec 9>>"$LANE_LOCK"

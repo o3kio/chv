@@ -94,8 +94,8 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 M46_DIR="${QUAL_TEST_DIR}/m46"          # ALL scenario resources live here
 CERTS_DIR="${M46_DIR}/certs"
 GRPCURL_DIR="${M46_DIR}/grpcurl"
-EVIDENCE_DIR="${CHV_QUAL_ROOT:-/var/lib/chv/qual}/m4.6-artifacts"
-mkdir -p "$EVIDENCE_DIR"
+EVIDENCE_DIR="${CHV_QUAL_ROOT:-/var/lib/chv-qual}/m4.6-artifacts"
+qual_ensure_root_dir "$EVIDENCE_DIR" "scenario evidence dir"
 
 CHV_STORD="${QUAL_BINARY_DIR}/chv-stord"
 DEPLOY_STORD_SOCK="${QUAL_TEST_DIR}/stord/api.sock"

@@ -92,7 +92,7 @@ STORD_DB="${STORD_DIR}/stord.db"
 CORE_DB="${QUAL_AGENT_DIR}/core.db"         # Core authority journal (E04)
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
 DEFAULT_NET="default"                       # network REFERENCE for vm create
-GUEST_IMAGE_PATH="${QUAL_GUEST_IMAGE_PATH:-/var/lib/chv/qual/images/noble-qual-patched.img}"
+GUEST_IMAGE_PATH="${QUAL_GUEST_IMAGE_PATH:-/var/lib/chv-qual/images/noble-qual-patched.img}"
 
 BOOT_TIMEOUT=420        # kernel banner after vm start (nested-virt margin)
 LOGIND_TIMEOUT=180      # logind lines after the banner
@@ -117,8 +117,8 @@ LVM_BACKING_GB_G=6      # Leg G loopback PV size (sparse): the guest image's
                         # for the out-of-band raw convert to fit
 
 # Persistent evidence artifacts (deploy.sh removes TEST_DIR on success).
-EVIDENCE_DIR="${CHV_QUAL_ROOT:-/var/lib/chv/qual}/m4.5-artifacts"
-mkdir -p "$EVIDENCE_DIR"
+EVIDENCE_DIR="${CHV_QUAL_ROOT:-/var/lib/chv-qual}/m4.5-artifacts"
+qual_ensure_root_dir "$EVIDENCE_DIR" "scenario evidence dir"
 
 # Unique per-run marker the guest writes and reads back.
 M45_MARKER="m45-$$-persist"

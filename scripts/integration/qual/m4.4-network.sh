@@ -95,7 +95,7 @@ NWD_PID="$QUAL_NWD_PID"
 AGENT_PID="$QUAL_AGENT_PID"
 
 VMS_DIR="${QUAL_AGENT_DIR}/vms"
-GUEST_IMAGE_PATH="${QUAL_GUEST_IMAGE_PATH:-/var/lib/chv/qual/images/noble-qual-patched.img}"
+GUEST_IMAGE_PATH="${QUAL_GUEST_IMAGE_PATH:-/var/lib/chv-qual/images/noble-qual-patched.img}"
 NWD_RUNTIME_DIR="/run/chv/nwd"       # hardcoded in the candidate (chv-nwd-core dhcp.rs/dns.rs)
 NWD_STATE_DIR="/var/lib/chv/nwd"     # durable topology journal + DHCP reservations
 DEFAULT_NET="default"              # network REFERENCE for vm create (Legs A–D)
@@ -115,8 +115,8 @@ NWD_RESTART_TIMEOUT=90  # supervisor restart of a killed nwd (one tick + margin)
 POLICY_DISPATCH_WAIT=15 # BFF update → (absent) node dispatch observation window
 
 # Persistent evidence artifacts (deploy.sh removes TEST_DIR on success).
-EVIDENCE_DIR="${CHV_QUAL_ROOT:-/var/lib/chv/qual}/m4.4-artifacts"
-mkdir -p "$EVIDENCE_DIR"
+EVIDENCE_DIR="${CHV_QUAL_ROOT:-/var/lib/chv-qual}/m4.4-artifacts"
+qual_ensure_root_dir "$EVIDENCE_DIR" "scenario evidence dir"
 
 # ---------------------------------------------------------------------------
 # Helpers
