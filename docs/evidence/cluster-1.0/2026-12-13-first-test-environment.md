@@ -986,3 +986,136 @@ Does not prove:
   import/cutover path was not exercised in this rerun.
 - E04 running-VM snapshot, restart-mid-copy and the 5-node lane remain unrun;
   E08 remains blocked by #893; the zero-`fsid` witness limitation is unchanged.
+
+## 13. #1002 UEFI firmware pin + rc.19 delta re-check (2026-12-14)
+
+Environment and build:
+
+- same three-node nested-KVM lab (node1/node3 agents, node2 control plane;
+  `192.168.122.11/12/13`), nested virtualization available;
+- `main` at `8e5efaef` (PR #1030 merge: Cloud Hypervisor edk2 UEFI firmware
+  pin, upgrade-safe firmware install, qual-harness hardening);
+- packages `0.4.0~snapshot.8e5efaef` installed on all three nodes; every
+  daemon reports `0.4.0 (commit 8e5efaef, build 2026-12-14, channel stable)`
+  and `chvctl` is the same snapshot. Database migrations remain at `0095`.
+- `/var/lib/chv/hypervisor-fw` on all three nodes is
+  `4194304` bytes, `chv:chv 0644`, sha256
+  `dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624`
+  (Cloud Hypervisor edk2 `CLOUDHV.fd`, release `ch-97eeb7b09`). node2/node3
+  still carried the legacy 134536-byte `rust-hypervisor-firmware` artifact at
+  the start of this run and were upgraded to the pin for the boot lane.
+
+### 13.1 #1002 — firmware boot through the product path
+
+`fw2` was created on **node3**, the node that had the legacy artifact before
+this run, so the lane exercises the upgraded firmware rather than a
+pre-existing file:
+
+```
+chvctl vm create fw2 --node node3 --image e01-target-only --disk-size-gb 4
+→ vm 7f99195bcf063e757e1f5e99b0c42f0b, CreateVm task
+  f046f67d18b31382da29a9edc84ba53c, Succeeded
+chvctl vm start 7f99195bcf063e757e1f5e99b0c42f0b
+→ accepted; cloud-hypervisor --no-shutdown --api-socket .../vm.sock running
+```
+
+After ~90 s the agent serial capture
+`/var/lib/chv/agent/vms/7f99195bcf063e757e1f5e99b0c42f0b/console.log`
+was 68,450 bytes and contained:
+
+- `BdsDxe: loading Boot0002 "UEFI Misc Device" from PciRoot(0x0)/Pci(0x1,0x0)`
+- `BdsDxe: starting Boot0002 ...`
+- `[ 0.000000] Linux version 6.8.0-147-generic ... Ubuntu 6.8.0-147.147-generic`
+- `[ 13.012861] systemd[1]: Detected virtualization kvm.`
+- `Cloud-init v. 26.1-0ubuntu1~24.04.1 running 'init-local' ... Up 19.44 seconds`
+  followed by the network stage.
+
+`vm-config.json` carries `"payload":{"firmware":"/var/lib/chv/hypervisor-fw"}`
+and a Raw boot disk. The boot disk mtime moved to `2026-12-14 14:46:13`
+(size 4,294,967,296 bytes). A read-only mount of partition 1 showed:
+
+- `/var/lib/cloud/instances/7f99195bcf063e757e1f5e99b0c42f0b/` with
+  `boot-finished`, `cloud-config.txt`, `network-config.json`, `obj.pkl`,
+  `scripts/`, `sem/`, `user-data.txt` all written at 14:45;
+- `/var/log/auth.log` at `2026-12-14 14:45:32` (5,475 bytes).
+
+Stop + delete converged (`vm list` empty) and `fw2-disk` volume
+`85246163a3eed8b920b92ee7a52bfb31` remained `Detached`, with its 3.5 GiB
+runtime artifact retained under `vms/7f99195bcf063e757e1f5e99b0c42f0b/`
+(the #792 detach-and-retain contract, unchanged).
+
+Assessment: the pinned Cloud Hypervisor edk2 UEFI firmware boots the stock
+Ubuntu cloud image through `CreateVm` + explicit `StartVm`; the guest reaches
+userspace, runs cloud-init and writes to its boot disk. This is the lab
+firmware-boot lane only. It is **not** a production, bare-metal, KVM-hardware
+or guest-data-plane qualification, and it does not implement or prove the
+boot-liveness / false-`Running` guard tracked by **#1032**.
+
+### 13.2 #974 — rc.19 freezes without row reclamation
+
+The never-materialised boot-volume shape was re-run on node3 with the
+technically invalid request that produced it before:
+
+```
+chvctl vm create fw974fail --node node3 --image e01-target-only --disk-size-gb 2
+→ vm 21ed4bf49631ed238ba9d5f1cd9f3c05, CreateVm task
+  9667425110443878360720d52e1b671f
+```
+
+The task terminalised `Failed / INVALID_REQUEST` (the 2 GiB disk is below the
+3.5 GiB seed image), `observed_power_state` became `Failed`, and no VM runtime
+directory was materialised (`vms/21ed4bf4…` absent). The boot volume
+`9ef0940e3a14e89d81d2c7b5b78eac55` (`fw974fail-disk`, 2 GiB) was released:
+
+- `volume_desired_state`: `Detached`, generation `1797259611539`, no
+  `attached_vm_id`;
+- `volume_observed_state`: no row.
+
+Deleting the failed VM converged (`vm list` empty) and left the volume row
+`Detached`. This is the intended **#1015** release without **#974** row
+reclamation: rc.19 keeps the ownership row and discloses the orphan exactly as
+decided on 2026-12-14. `#974` remains open post-rc.19; the row is not silently
+hard-deleted, because a `Pending` volume with no observation is not proof that
+the Core/stord side never materialised storage.
+
+### 13.3 Regression sweep
+
+After the lanes, at `8e5efaef`:
+
+- node1/node3 `TenantReady`, `healthy`, `schedulable`, `authority_mode =
+  core-managed`; node2 runs the only control plane and node1/node3 CP units
+  are `inactive`/`disabled`;
+- `/health` returns 200 with and without a bearer token; the read endpoints
+  `/api/v1/vms` and `/api/v1/nodes` also return 200 without a token on this
+  lab configuration. This is recorded as observed lab behaviour, not a
+  qualification of the authorization tier.
+- zero in-flight operations, zero `Failed` VMs after cleanup, migrations `0095`;
+- retained volumes are all `Detached` (`fw2-disk`, `fw974fail-disk` and the
+  earlier lane volumes); node3 has 20 GiB free.
+
+### 13.4 What this proves / does not prove
+
+Proves, on this nested-virt lab only:
+
+- The #1030 firmware pin installs as the 4 MiB `CLOUDHV.fd` artifact with the
+  expected digest on the nodes used for the lane, and the product
+  CreateVm/StartVm path boots the stock Ubuntu cloud image through it.
+- The #1015 failed-create release still detaches a never-materialised boot
+  volume at a fresh generation, and rc.19 deliberately does not reclaim the
+  row (#974).
+
+Does not prove:
+
+- Any production, bare-metal, KVM-hardware, 5-node, performance, migration or
+  storage qualification; this is a three-node nested-virt lab.
+- The boot-liveness / typed-boot-failure contract (#1032): a VMM process that
+  never executes a guest can still be reported `Running`.
+- Installer execution on a clean host: the fresh-host lane and the exact-tag
+  real-KVM lane are not run here because no self-hosted GitHub runner is
+  registered; package installation on already-provisioned lab nodes is not a
+  substitute. The installer firmware path is covered offline by
+  `tests/scripts/install-firmware-pin.sh` and
+  `tests/scripts/quick-install-firmware-pin.sh`.
+- The qualification-tree trust boundary filed as **#1033** (root stages and
+  executes candidate daemons under the `chv`-writable `CHV_QUAL_ROOT`); #1030
+  hardened only the firmware and cloud-hypervisor sources.
