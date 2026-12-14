@@ -533,6 +533,20 @@ What the observation means:
   observation", not "healthy".
 - The observation expires ten minutes after the refusal.
 
+How to confirm:
+
+- The agent logs `volume health degraded` (with `health_status` and
+  `last_error`) when it checks a volume's health and it is not `healthy`/`ok`;
+  stord's `GetVolumeHealth` for the volume id answers
+  `degraded`/`backend_state=degraded` with `last_error` beginning
+  `NFS_CAPACITY_EXHAUSTED: …`.
+- Check free space on the export (or the quota) directly; `NFS_LOW_SPACE`
+  warnings may precede the refusal.
+- Match the same `NFS_CAPACITY_EXHAUSTED: …` reason in the stord journal and in
+  the refused operation's terminal error. A fresh observation always
+  corresponds to such a refusal; `unknown` after a restart does not mean
+  healthy.
+
 How it clears:
 
 - Free space on the export, then either reopen the volume (a successful
