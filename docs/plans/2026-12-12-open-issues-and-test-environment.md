@@ -434,6 +434,14 @@ hiding it in the evidence prose.
 | Exact-tag evidence | already recorded; keep the head-lane authorisation separate |
 | Tag | signed annotated tag, release workflow approval, `make_latest` only for stable |
 
+> **2026-12-14 update:** the rc.18 window is **superseded** and is not the
+> operable window. rc.19 replaces it: cut from a frozen tree, exact-tag lanes
+> on the rc.19 ref, then a fresh 21–30 day window opened by a clean rc.19
+> install. See [`docs/release/current-status.md`](../release/current-status.md)
+> and the rc.18 → rc.19 amendment in
+> [`docs/plans/2026-11-05-v0.4.0-field-qualification.md`](2026-11-05-v0.4.0-field-qualification.md).
+> The `rc.18`/`2027-01-02` entries above are retained as the superseded plan.
+
 Day-2+ checks to record on the clean `rc.18` host: VM create/start/stop/delete
 and drift, network create/attach/delete, local volume lifecycle, agent restart
 and adoption, control-plane restart, audit/task visibility, and a fresh

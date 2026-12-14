@@ -7,7 +7,7 @@
 > the known boundaries are in §9. Stale entries that were verified against the
 > code are corrected inline below.
 
-## Current Status (2026-12-12)
+## Current Status (2026-12-14)
 
 **Actual phase:** early-to-MVP transitioning to stability (`AGENTS.md`). This
 section is the current status; the sprint-era plan body below is historical and
@@ -15,14 +15,22 @@ is not a capability claim.
 
 **Release line:** [`VERSION`](VERSION) is `0.4.0`. The latest stable release is
 `v0.3.0` (2026-10-04). The latest published candidate is `v0.4.0-rc.18`
-(published 2026-12-12). Its exact-tag real-KVM full lane passed (m4.3–m4.8),
-and its clean install opened the Stage C window on 2026-12-12; the window has
-not completed and rc.18 is **not qualified**. **No stable `v0.4.0` has been
-published.** The release status page
+(published 2026-12-12); its exact-tag real-KVM full lane passed (m4.3–m4.8) and
+its clean install opened a Stage C window, but it is **superseded as the stable
+base on 2026-12-14**. `main` has moved 188 commits past the rc.18 tag with
+post-rc.18 Phase 0 product work (#1001–#1017 correctness, E04–E07 fixes,
+installer hardening, and dependency updates), so `check-rc-drift` fails from
+rc.18 and the rc.18 window is no longer operable. `v0.4.0-rc.19` is the next
+stable-base candidate and has **not been cut**; it requires a frozen tree,
+exact-tag lanes on rc.19, and a fresh 21–30 day Stage C window opened by a
+clean rc.19 install. **No stable `v0.4.0` has been published.** The release
+status page
 ([`docs/release/current-status.md`](docs/release/current-status.md)) is the
-single source of truth for the current candidate and evidence.
+single source of truth for the current candidate and evidence; the
+[field-qualification plan](docs/plans/2026-11-05-v0.4.0-field-qualification.md)
+records the rc.18 → rc.19 amendment.
 
-The rc.9–rc.17 history below is retained as history and is not a current
+The rc.9–rc.18 history below is retained as history and is not a current
 candidate claim:
 
 `v0.4.0-rc.10`'s Stage C field window was terminated on 2026-12-02 by a
@@ -32,12 +40,12 @@ reopened the window, but `pin-project-lite 0.2.18` was yanked
 ([#803](https://github.com/o3kio/chv/issues/803)). rc.12 carried the one-line
 `Cargo.lock` fix and passed its exact-tag real-KVM (6/6) and fresh-host (4/4)
 lanes, but its window closed on 2026-12-04 when #815/#816 landed. rc.13
-through rc.17 were superseded before completing their windows; rc.9 remains
+through rc.18 were superseded before completing their windows; rc.9 remains
 disqualified by its own §6.4 clean-install drill (the seeded default network
 was never materialized because the single-owner gate ran before the VM
 attach). See the
 [field-qualification plan](docs/plans/2026-11-05-v0.4.0-field-qualification.md)
-for the rc.18 amendment.
+for the rc.19 amendment.
 
 **Shipped through rc.8:**
 

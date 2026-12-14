@@ -90,7 +90,9 @@ sudo cat /etc/chv/initial_admin_password
 documented in the [current release status](docs/release/current-status.md), but
 it predates the binary-served Web UI and the proxy-only nginx shape.
 `v0.4.0-rc.18` is the latest published candidate as of 2026-12-12, but it is
-**not** a qualified release and its Stage C field window has not completed.
+**superseded as the stable base** (2026-12-14) by post-rc.18 product work. It
+is **not** a qualified release and its Stage C field window did not complete;
+`v0.4.0-rc.19` is the next stable-base candidate and has not been cut yet.
 Check the status page before changing the pin.
 
 The full prerequisites, verification steps, and teardown are in the
