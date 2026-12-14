@@ -108,7 +108,7 @@ environment variable is in the [installer reference](docs/install/installer-refe
 | Hypervisor | Cloud Hypervisor v53.0, with KVM and `/dev/kvm`. |
 | Networking | One seeded network on `10.200.0.0/24` by default. Network observed state is not reported yet (#794). |
 | Unsupported / not claimed | Multi-host is implemented and lab-exercised on a three-node nested-KVM lab, but it is **not qualified or supported**; HA, live/concurrent-write migration, and tenant-data backup/restore are not implemented. Pause-first stop-the-world maintenance migration is the only operator-facing mode; backup/restore is hard-fenced with `501 NOT_IMPLEMENTED`. |
-| Support matrix | [v0.4.0-rc.18 support matrix](docs/release/v0.4.0-rc.18-support-matrix.md) — per-row claims and evidence for the current pre-release (not a qualification). |
+| Support matrix | [v0.4.0-rc.18 support matrix](docs/release/v0.4.0-rc.18-support-matrix.md) — per-row claims and evidence for the latest published pre-release (rc.18 artifact only; superseded as the stable base, not a qualification). |
 
 The supported envelope and its exclusions are defined in
 [`docs/DEPLOYMENT-ARCHITECTURE.md` §7](docs/DEPLOYMENT-ARCHITECTURE.md#7-supported-envelope).

@@ -30,14 +30,16 @@ Its product tree is the `931b82db` tree and includes:
 - Qualification-harness fixes: post-restart `TenantReady` gates in m4.4,
   m4.5 and m4.7 (#919, #921).
 
-**rc.18 is superseded as the stable base (2026-12-14).** Since the tag,
-`origin/main` advanced to `c996d9af` with **188 commits** in
-`git rev-list --count 77017121..origin/main`. The delta is not docs-only:
-it carries the #1001–#1017 correctness wave (including #1005, #1014,
-#1015/#1017), the E04–E07 product work (detached snapshot restore/delete,
-partial resize, declared `image_type`, NFS capacity health, copy dispatch),
-volume reclaim/audit (#990), installer hardening (#932, #935–#939), and
-dependency/CI updates (#1018, #1019, #1025, #1026). The in-flight Phase 0
+**rc.18 is superseded as the stable base (2026-12-14).** The commit count is a
+dated snapshot: `git rev-list --count 77017121..origin/main` was **188** at
+`c996d9af` on 2026-12-14, and **190** at `3ab3ff4e` after #1027 merged. The
+delta is not docs-only: it carries the #1001–#1017 correctness wave (including
+#1005, #1014, #1015/#1017), the E04–E07 product work (detached snapshot
+restore/delete, partial resize, declared `image_type`, NFS capacity health,
+copy dispatch), volume reclaim/audit (#990), installer hardening (#932), the
+E04/E07 dispatch, O_DIRECT, snapshot-attribution and copy-time ENOSPC fixes
+(#935–#939), and dependency/CI updates (#1018, #1019, #1025, #1026). The
+in-flight Phase 0
 fixes #1002 (UEFI firmware boot) and #974 (boot-volume row reclaim) were not
 merged at this update; rc.19 must be cut after they land or explicitly freeze
 without them. Because the stable gate allows the stable-prep commit to differ

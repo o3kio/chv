@@ -2,7 +2,8 @@
 
 **Status:** approved for implementation (2026-12-12); scope decisions recorded
 in §11. Implementation starts with W0 (lab refresh) and W3 (E04) in parallel.
-**Release track:** `v0.4.0-rc.18` → stable `v0.4.0` (Stage C window open).
+**Release track:** `v0.4.0-rc.18` is **superseded** as the stable base;
+`v0.4.0-rc.19` is the next candidate and has **not been cut**.
 **Cluster track:** `cluster-1.0` epics E01/E03/E04/E07/E08/E09, then E10–E13.
 **Test environment:** the three nested-KVM lab nodes on this host
 (`192.168.122.11/.12/.13`), not bare metal. Every result from it is **lab
@@ -109,7 +110,7 @@ issue open. Sources: live GitHub, the epic docs, and the evidence files.
 | #874 | E12 HA-lite | epic/spec + refusal boundary evidence | everything; depends E07/E09/E11 | none |
 | #875 | E13 qualification | epic/spec; existing qual lanes are single-host | scale/chaos/security/field pack | none |
 | #480 | full-stack test | E01/E03/E07/E09 component lanes exist separately | one 3-node scenario matrix including live migration, storage, networking, failure injection, with results recorded | none |
-| #700 | dedicated `chv-stord` user | design/issue | named hardware validator; migration + stord access tests; deferred | none |
+| #700 | dedicated `chv-stord` user | option B accepted for `v0.4.0` (shipped `User=chv` + systemd sandbox); issue closed `not_planned`; option A deferred post-stable in [#1028](https://github.com/o3kio/chv/issues/1028) | named hardware validator; migration + stord access tests; clean-install/lifecycle/KVM requalification | none |
 | #186 | VMware assessment/import | design/backlog | assessment tool + deterministic import path; non-blocking | none |
 
 ## 4. Ordering and rationale
@@ -420,8 +421,10 @@ hiding it in the evidence prose.
   E07/E09/E11.
 - **E13** qualification: 3/5-node scale, 40–100 VMs, chaos, security, support
   matrix, field evidence.
-- **#700** dedicated `chv-stord` user: deferred until a named hardware
-  validator and migration/stord access tests exist.
+- **#700** dedicated `chv-stord` user: option B accepted for `v0.4.0`
+  (shipped `User=chv` + systemd sandbox); issue closed `not_planned`. Option A
+  is post-stable and tracked in [#1028](https://github.com/o3kio/chv/issues/1028);
+  it needs a named hardware validator and migration/stord access tests.
 - **#186** assessment/import: backlog, non-blocking.
 
 ## 6. Stable `v0.4.0` track (parallel, does not wait for E01–E09)
@@ -442,11 +445,14 @@ hiding it in the evidence prose.
 > [`docs/plans/2026-11-05-v0.4.0-field-qualification.md`](2026-11-05-v0.4.0-field-qualification.md).
 > The `rc.18`/`2027-01-02` entries above are retained as the superseded plan.
 
-Day-2+ checks to record on the clean `rc.18` host: VM create/start/stop/delete
-and drift, network create/attach/delete, local volume lifecycle, agent restart
-and adoption, control-plane restart, audit/task visibility, and a fresh
-`chvctl` command surface check. Keep the exact commands and observed drift
-counts; do not summarize a failure as a pass.
+Day-2+ checks that were planned for the clean `rc.18` host: VM
+create/start/stop/delete and drift, network create/attach/delete, local volume
+lifecycle, agent restart and adoption, control-plane restart, audit/task
+visibility, and a fresh `chvctl` command surface check. Keep the exact commands
+and observed drift counts; do not summarize a failure as a pass. **This
+paragraph is retained as the superseded plan.** The next window runs the
+equivalent checks on a clean `rc.19` host after rc.19 is cut and published;
+none has been run.
 
 If the user wants cluster epics included in `v0.4.0`, the stable tag must wait
 for them and the window must be interpreted accordingly. Recommendation: do
