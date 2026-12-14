@@ -107,14 +107,14 @@ pub struct TerminalCompletion {
     pub snapshot_intent: SnapshotIntentClear,
 }
 
-/// Result of terminalising a failed `CreateVm` and releasing the boot
-/// volumes that provably never materialised (#1005).
+/// Result of terminalising a failed `CreateVm` and reclaiming the boot
+/// volumes that provably never materialised (#1005/#974).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CreateVmFailureCompletion {
     /// Whether this call won the guarded terminal transition.
     pub status_applied: bool,
-    /// How many never-materialised volume attachments this call detached.
-    pub detached_volumes: u64,
+    /// How many never-materialised boot volume rows this call removed.
+    pub reclaimed_volumes: u64,
 }
 
 /// #988 round 2: a retryable dispatch failure moves an active row straight to
@@ -401,8 +401,8 @@ WHERE volume_id = $1 AND attached_vm_id = $5
 const ATTACHED_VOLUME_IDS_SQL: &str =
     "SELECT volume_id FROM volume_desired_state WHERE attached_vm_id = $1 ORDER BY volume_id";
 
-/// #1005: the boot volumes a failed `CreateVm` may release. Only a volume
-/// that is still `Pending` and has never been observed can be proven
+/// #1005/#974: the boot volumes a failed `CreateVm` may reclaim. Only a
+/// volume that is still `Pending` and has never been observed can be proven
 /// never-materialised: it was written by the BFF's optimistic create
 /// transaction and no agent has reported storage for it. A volume with an
 /// observed row, or one that is not `Pending`, is real storage the operator
@@ -418,6 +418,36 @@ WHERE attached_vm_id = $1
       WHERE o.volume_id = volume_desired_state.volume_id
   )
 ORDER BY volume_id
+"#;
+
+/// #974: roll the optimistic create row back instead of only detaching it.
+///
+/// The BFF writes the boot `volumes` row and its `volume_desired_state` row
+/// before the agent materialises anything. When the create terminally fails,
+/// a row matching [`UNMATERIALIZED_ATTACHED_VOLUME_IDS_SQL`] describes storage
+/// that cannot exist: detaching it left an orphan `Detached` volume with no
+/// artifact and no core-managed delete path. Deleting the parent `volumes` row
+/// cascades the desired/observed/lease rows (migrations 0001, 0031, 0082); the
+/// operation row is never touched.
+///
+/// The predicate is re-proved inside the DELETE (still this VM, still
+/// `Pending`, still no observed row), so a concurrently observed or otherwise
+/// advanced volume is never deleted; the observed arm cannot match by
+/// construction. Deleting an already-absent row affects zero rows, which the
+/// caller treats as an idempotent success.
+const RECLAIM_UNMATERIALIZED_CREATE_VOLUME_SQL: &str = r#"
+DELETE FROM volumes
+WHERE volume_id = $1
+  AND EXISTS (
+      SELECT 1 FROM volume_desired_state vds
+      WHERE vds.volume_id = volumes.volume_id
+        AND vds.attached_vm_id = $2
+        AND vds.desired_status = 'Pending'
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM volume_observed_state o
+      WHERE o.volume_id = volumes.volume_id
+  )
 "#;
 
 /// #876: a succeeded `DeleteVm` detaches and retains the VM's volumes, but
@@ -1800,70 +1830,66 @@ impl OperationRepository {
         Ok(detached.len() as u64)
     }
 
-    /// #1005/#1015: detach the boot volumes a failed create provably never
-    /// materialised, minting one fresh generation per volume from the durable
-    /// sequence.
+    /// #1005/#974: remove the boot volume rows a failed create provably never
+    /// materialised.
     ///
     /// Runs inside the caller's terminal-status transaction. The predicate is
     /// [`UNMATERIALIZED_ATTACHED_VOLUME_IDS_SQL`]: still `Pending` and no
     /// `volume_observed_state` row. Observed storage and storage in any other
     /// desired status stay attached under the #792 retention contract.
-    async fn release_unmaterialized_create_volumes(
+    ///
+    /// #974: the row is deleted, not detached. A detach left an orphan
+    /// `Detached` volume with no artifact and no core-managed delete path. The
+    /// DELETE itself re-proves the never-materialised facts
+    /// ([`RECLAIM_UNMATERIALIZED_CREATE_VOLUME_SQL`]); a row that advanced or
+    /// disappeared is left alone and counted as zero, so a replay is safe.
+    async fn reclaim_unmaterialized_create_volumes(
         conn: &mut SqliteConnection,
         vm_id: &str,
-        updated_by: Option<&str>,
-        updated_unix_ms: i64,
     ) -> Result<u64, StoreError> {
         let volume_ids: Vec<String> = sqlx::query_scalar(UNMATERIALIZED_ATTACHED_VOLUME_IDS_SQL)
             .bind(vm_id)
             .fetch_all(&mut *conn)
             .await?;
-        let mut detached_volumes = 0u64;
+        let mut reclaimed_volumes = 0u64;
         for volume_id in volume_ids {
-            let generation = generation_to_i64(allocate_generation(&mut *conn).await?)?;
-            let cleared = sqlx::query(CLEAR_VOLUME_ATTACHMENT_SQL)
+            let removed = sqlx::query(RECLAIM_UNMATERIALIZED_CREATE_VOLUME_SQL)
                 .bind(&volume_id)
-                .bind(generation)
-                .bind(updated_by)
-                .bind(updated_unix_ms)
                 .bind(vm_id)
                 .execute(&mut *conn)
                 .await?;
-            if cleared.rows_affected() > 0 {
-                detached_volumes += 1;
+            if removed.rows_affected() > 0 {
+                reclaimed_volumes += 1;
             }
         }
-        Ok(detached_volumes)
+        Ok(reclaimed_volumes)
     }
 
-    /// #1005: terminalize a failed `CreateVm` and release the boot volumes
-    /// that provably never materialised, in ONE `BEGIN IMMEDIATE`.
+    /// #1005/#974: terminalize a failed `CreateVm` and reclaim the boot
+    /// volume rows that provably never materialised, in ONE `BEGIN IMMEDIATE`.
     ///
     /// The BFF writes the optimistic boot volume rows (`desired_status =
     /// 'Pending'`, `attached_vm_id = vm`) in the create transaction, before
     /// the agent has opened or materialised anything. When the create
     /// terminalises `Failed`, those rows describe storage that cannot exist;
-    /// leaving them attached leaks the boot volume and makes the VM look
-    /// half-created forever.
+    /// leaving them behind leaks the boot volume and makes the VM look
+    /// half-created forever. #974 rolls the rows back instead of detaching
+    /// them: an orphan `Detached` row had no artifact and no product delete
+    /// path on core-managed nodes.
     ///
     /// Only a volume that is still `Pending` AND has no
-    /// `volume_observed_state` row is released. Any observed volume, and any
+    /// `volume_observed_state` row is reclaimed. Any observed volume, and any
     /// volume in another desired status, is real storage the operator created:
     /// the #792 retention contract says a failing VM operation must not
-    /// silently detach it, so it stays attached for explicit repair/delete.
+    /// silently delete it, so it stays attached for explicit repair/delete.
     /// See [`UNMATERIALIZED_ATTACHED_VOLUME_IDS_SQL`].
-    ///
-    /// The detach is a generation-minting acceptance, exactly like
-    /// [`Self::complete_delete_vm_succeeded`] (#972): each released volume
-    /// reserves its own value from the durable sequence inside this
-    /// transaction, so a later attach/delete can never be refused
-    /// `STALE_GENERATION` because the detach landed below its acceptance.
     ///
     /// The guarded status write ([`COMPLETE_CREATE_VM_FAILED_STATUS_SQL`])
     /// runs first. If it matches no row (already terminal, wrong operation,
-    /// or a concurrent writer won), nothing is detached and the result says
+    /// or a concurrent writer won), nothing is reclaimed and the result says
     /// so: only the writer that performed the terminal transition owns the
-    /// side effect.
+    /// side effect. A replay that finds the row already gone is an
+    /// idempotent success.
     ///
     /// The VM rows themselves stay; the Failed operation is the
     /// operator-visible repair signal. A later `DeleteVm` still converges via
@@ -1906,27 +1932,21 @@ impl OperationRepository {
             tx.rollback().await?;
             return Ok(CreateVmFailureCompletion {
                 status_applied: false,
-                detached_volumes: 0,
+                reclaimed_volumes: 0,
             });
         }
 
-        let detached_volumes = Self::release_unmaterialized_create_volumes(
-            &mut tx,
-            vm_id,
-            input.updated_by.as_deref(),
-            input.updated_unix_ms,
-        )
-        .await?;
+        let reclaimed_volumes = Self::reclaim_unmaterialized_create_volumes(&mut tx, vm_id).await?;
 
         tx.commit().await?;
         Ok(CreateVmFailureCompletion {
             status_applied: true,
-            detached_volumes,
+            reclaimed_volumes,
         })
     }
 
-    /// #1015: correct a submit-acked `CreateVm` row that later terminally
-    /// failed during execution, and release the boot volumes that provably
+    /// #1015/#974: correct a submit-acked `CreateVm` row that later terminally
+    /// failed during execution, and reclaim the boot volume rows that provably
     /// never materialised, in ONE `BEGIN IMMEDIATE`.
     ///
     /// A core-managed create is terminalised `Succeeded` from the agent's
@@ -1938,13 +1958,13 @@ impl OperationRepository {
     /// The guard ([`COMPLETE_CREATE_EFFECT_FAILED_STATUS_SQL`]) is the exact
     /// operation id plus this VM, the create-family operation type, and the
     /// submit-acked `Succeeded` source status. A replay (already `Failed`)
-    /// matches no row and releases nothing; any non-`Succeeded` row is
+    /// matches no row and reclaims nothing; any non-`Succeeded` row is
     /// excluded, so an in-flight row (the dispatcher's to settle) is never
     /// rewritten.
     ///
-    /// The release predicate and generation-minting detach are identical to
-    /// [`Self::complete_create_vm_failed`] (#1005): only a `Pending` boot
-    /// volume with no `volume_observed_state` row is detached. Observed or
+    /// The reclaim predicate and guarded row delete are identical to
+    /// [`Self::complete_create_vm_failed`] (#1005/#974): only a `Pending` boot
+    /// volume with no `volume_observed_state` row is removed. Observed or
     /// already-non-Pending storage stays attached under the #792 retention
     /// contract.
     pub async fn complete_create_effect_failed(
@@ -1985,22 +2005,16 @@ impl OperationRepository {
             tx.rollback().await?;
             return Ok(CreateVmFailureCompletion {
                 status_applied: false,
-                detached_volumes: 0,
+                reclaimed_volumes: 0,
             });
         }
 
-        let detached_volumes = Self::release_unmaterialized_create_volumes(
-            &mut tx,
-            vm_id,
-            input.updated_by.as_deref(),
-            input.updated_unix_ms,
-        )
-        .await?;
+        let reclaimed_volumes = Self::reclaim_unmaterialized_create_volumes(&mut tx, vm_id).await?;
 
         tx.commit().await?;
         Ok(CreateVmFailureCompletion {
             status_applied: true,
-            detached_volumes,
+            reclaimed_volumes,
         })
     }
 
@@ -2634,6 +2648,11 @@ mod tests {
             ("Available".to_string(), desired_generation, None),
             "the retained volume's observed row is converged to the detach generation (#876)"
         );
+        assert_eq!(
+            volume_row_counts(&pool, "vol-delete-guard").await,
+            (1, 1, 1, 0),
+            "#792: a normal delete detaches and retains the materialised volume"
+        );
     }
 
     /// #972: each retained volume gets its own allocated generation inside the
@@ -2811,14 +2830,53 @@ mod tests {
         .expect("read volume row")
     }
 
-    /// #1005: a never-materialised boot volume (`Pending`, no observed row)
-    /// is detached at a freshly reserved generation in the same transaction
-    /// as the failed terminal write.
+    /// #974: every row keyed by a volume id. A reclaimed never-materialised
+    /// volume must leave no `volumes`, desired, observed, or lease row behind.
+    async fn volume_row_counts(pool: &StorePool, volume_id: &str) -> (i64, i64, i64, i64) {
+        sqlx::query_as(
+            "SELECT \
+                 (SELECT COUNT(*) FROM volumes WHERE volume_id = ?1), \
+                 (SELECT COUNT(*) FROM volume_desired_state WHERE volume_id = ?1), \
+                 (SELECT COUNT(*) FROM volume_observed_state WHERE volume_id = ?1), \
+                 (SELECT COUNT(*) FROM volume_lease WHERE volume_id = ?1)",
+        )
+        .bind(volume_id)
+        .fetch_one(pool)
+        .await
+        .expect("count volume rows")
+    }
+
+    /// #974: a lease row is a dependent of `volumes`; the reclaim must cascade
+    /// it rather than leave a dangling authority row.
+    async fn seed_volume_lease(pool: &StorePool, volume_id: &str) {
+        sqlx::query(
+            "INSERT INTO nodes (node_id, hostname, display_name) \
+             VALUES ('node-974', 'host', 'host')",
+        )
+        .execute(pool)
+        .await
+        .expect("seed lease node");
+        sqlx::query(
+            "INSERT INTO volume_lease \
+             (volume_id, owner_node_id, epoch, state, operation_id, purpose, \
+              acquired_unix_ms, renewed_unix_ms, expires_unix_ms) \
+             VALUES ($1, 'node-974', 1, 'held', 'op-create-fail', 'write', 1, 1, 9999999999999)",
+        )
+        .bind(volume_id)
+        .execute(pool)
+        .await
+        .expect("seed volume lease");
+    }
+
+    /// #1005/#974: a never-materialised boot volume (`Pending`, no observed
+    /// row) is rolled back in the same transaction as the failed terminal
+    /// write; its dependent rows cannot dangle.
     #[tokio::test]
-    async fn complete_create_vm_failed_detaches_pending_unobserved_boot_volume() {
+    async fn complete_create_vm_failed_reclaims_pending_unobserved_boot_volume() {
         let pool = create_test_pool().await;
         seed_create_failed_case(&pool, "Running").await;
         seed_create_attached_volume(&pool, "vol-boot-failed", "Pending").await;
+        seed_volume_lease(&pool, "vol-boot-failed").await;
         let repo = OperationRepository::new(pool.clone());
 
         let completion = repo
@@ -2826,7 +2884,7 @@ mod tests {
             .await
             .expect("create failure completion");
         assert!(completion.status_applied, "this call won the transition");
-        assert_eq!(completion.detached_volumes, 1);
+        assert_eq!(completion.reclaimed_volumes, 1);
 
         let (status, error_code, completed_at): (String, Option<String>, Option<String>) =
             sqlx::query_as(
@@ -2836,35 +2894,23 @@ mod tests {
             .fetch_one(&pool)
             .await
             .expect("read operation");
-        assert_eq!(status, "Failed");
+        assert_eq!(status, "Failed", "the terminal operation row remains");
         assert_eq!(error_code.as_deref(), Some("INVALID_REQUEST"));
         assert!(
             completed_at.is_some(),
             "the terminal write stamps completion"
         );
 
-        let (attached, desired_status, generation) =
-            create_volume_row(&pool, "vol-boot-failed").await;
-        assert_eq!(attached, None, "the boot volume no longer points at the VM");
-        assert_eq!(desired_status, "Detached");
-        assert!(
-            generation > 5,
-            "the release must reserve above the volume's previous generation: {generation}"
-        );
-        let observed: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM volume_observed_state WHERE volume_id = 'vol-boot-failed'",
-        )
-        .fetch_one(&pool)
-        .await
-        .expect("count observed rows");
         assert_eq!(
-            observed, 0,
-            "a never-materialised volume gets no observation"
+            volume_row_counts(&pool, "vol-boot-failed").await,
+            (0, 0, 0, 0),
+            "the never-materialised volume and every dependent row are gone"
         );
     }
 
-    /// #1005/#792: observed storage and already-non-Pending storage are real
-    /// volumes the operator created; a failed create must not detach them.
+    /// #1005/#792/#974: observed storage and already-non-Pending storage are
+    /// real volumes the operator created; a failed create must not reclaim
+    /// them.
     #[tokio::test]
     async fn complete_create_vm_failed_keeps_observed_and_non_pending_volumes_attached() {
         let pool = create_test_pool().await;
@@ -2888,16 +2934,19 @@ mod tests {
             .await
             .expect("create failure completion");
         assert_eq!(
-            completion.detached_volumes, 1,
-            "only the pending, never-observed boot volume is released"
+            completion.reclaimed_volumes, 1,
+            "only the pending, never-observed boot volume is reclaimed"
         );
 
-        let (attached, status, _) = create_volume_row(&pool, "vol-boot-failed").await;
-        assert_eq!((attached.as_deref(), status.as_str()), (None, "Detached"));
+        assert_eq!(
+            volume_row_counts(&pool, "vol-boot-failed").await,
+            (0, 0, 0, 0),
+            "the never-materialised boot row is gone"
+        );
 
-        for (volume_id, expected_status) in [
-            ("vol-observed", "Pending"),
-            ("vol-materialised", "Attached"),
+        for (volume_id, expected_status, expected_observed) in [
+            ("vol-observed", "Pending", 1),
+            ("vol-materialised", "Attached", 0),
         ] {
             let (attached, status, generation) = create_volume_row(&pool, volume_id).await;
             assert_eq!(
@@ -2905,13 +2954,18 @@ mod tests {
                 (Some(CREATE_VM_ID), expected_status, 5),
                 "{volume_id}: real storage must stay attached unchanged"
             );
+            assert_eq!(
+                volume_row_counts(&pool, volume_id).await,
+                (1, 1, expected_observed, 0),
+                "{volume_id}: the volume and desired rows are retained"
+            );
         }
     }
 
-    /// #1005: a terminal writer that lost the race (the operation is already
-    /// terminal) must not detach anything or report a detach.
+    /// #1005/#974: a terminal writer that lost the race (the operation is
+    /// already terminal) must not reclaim anything.
     #[tokio::test]
-    async fn complete_create_vm_failed_lost_race_detaches_nothing() {
+    async fn complete_create_vm_failed_lost_race_reclaims_nothing() {
         let pool = create_test_pool().await;
         seed_create_failed_case(&pool, "Failed").await;
         seed_create_attached_volume(&pool, "vol-boot-failed", "Pending").await;
@@ -2922,13 +2976,18 @@ mod tests {
             .await
             .expect("a losing completion is a safe no-op");
         assert!(!completion.status_applied);
-        assert_eq!(completion.detached_volumes, 0);
+        assert_eq!(completion.reclaimed_volumes, 0);
 
         let (attached, desired_status, generation) =
             create_volume_row(&pool, "vol-boot-failed").await;
         assert_eq!(attached.as_deref(), Some(CREATE_VM_ID));
         assert_eq!(desired_status, "Pending");
-        assert_eq!(generation, 5, "a losing writer must not mint a generation");
+        assert_eq!(generation, 5, "a losing writer must not touch the volume");
+        assert_eq!(
+            volume_row_counts(&pool, "vol-boot-failed").await,
+            (1, 1, 0, 0),
+            "a losing writer leaves the volume row in place"
+        );
         let status: String = sqlx::query_scalar(
             "SELECT status FROM operations WHERE operation_id = 'op-create-fail'",
         )
@@ -2938,14 +2997,15 @@ mod tests {
         assert_eq!(status, "Failed", "the terminal row is not rewritten");
     }
 
-    /// #1015: a core-managed create is submit-acked `Succeeded` before the
-    /// effect runs. When the effect fails, correcting that exact row must also
-    /// release the never-materialised boot volume in the same transaction.
+    /// #1015/#974: a core-managed create is submit-acked `Succeeded` before
+    /// the effect runs. When the effect fails, correcting that exact row must
+    /// also reclaim the never-materialised boot volume in the same transaction.
     #[tokio::test]
-    async fn complete_create_effect_failed_releases_never_materialised_boot_volume() {
+    async fn complete_create_effect_failed_reclaims_never_materialised_boot_volume() {
         let pool = create_test_pool().await;
         seed_create_failed_case(&pool, "Succeeded").await;
         seed_create_attached_volume(&pool, "vol-boot-failed", "Pending").await;
+        seed_volume_lease(&pool, "vol-boot-failed").await;
         let repo = OperationRepository::new(pool.clone());
 
         let completion = repo
@@ -2953,7 +3013,7 @@ mod tests {
             .await
             .expect("create effect failure completion");
         assert!(completion.status_applied, "this call won the correction");
-        assert_eq!(completion.detached_volumes, 1);
+        assert_eq!(completion.reclaimed_volumes, 1);
 
         let (status, error_code, completed_at): (String, Option<String>, Option<String>) =
             sqlx::query_as(
@@ -2963,32 +3023,19 @@ mod tests {
             .fetch_one(&pool)
             .await
             .expect("read operation");
-        assert_eq!(status, "Failed");
+        assert_eq!(status, "Failed", "the corrected operation row remains");
         assert_eq!(error_code.as_deref(), Some("INVALID_REQUEST"));
         assert!(completed_at.is_some(), "the correction stamps completion");
 
-        let (attached, desired_status, generation) =
-            create_volume_row(&pool, "vol-boot-failed").await;
-        assert_eq!(attached, None, "the boot volume no longer points at the VM");
-        assert_eq!(desired_status, "Detached");
-        assert!(
-            generation > 5,
-            "the release must reserve above the volume's previous generation: {generation}"
-        );
-        let observed: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM volume_observed_state WHERE volume_id = 'vol-boot-failed'",
-        )
-        .fetch_one(&pool)
-        .await
-        .expect("count observed rows");
         assert_eq!(
-            observed, 0,
-            "a never-materialised volume gets no observation"
+            volume_row_counts(&pool, "vol-boot-failed").await,
+            (0, 0, 0, 0),
+            "the never-materialised volume and every dependent row are gone"
         );
     }
 
-    /// #1015/#1005: a boot volume with an observed row is real storage; the
-    /// correction must not release it.
+    /// #1015/#1005/#974: a boot volume with an observed row is real storage;
+    /// the correction must not reclaim it.
     #[tokio::test]
     async fn complete_create_effect_failed_keeps_observed_boot_volume_attached() {
         let pool = create_test_pool().await;
@@ -3011,12 +3058,15 @@ mod tests {
             .await
             .expect("create effect failure completion");
         assert_eq!(
-            completion.detached_volumes, 1,
-            "only the never-observed boot volume is released"
+            completion.reclaimed_volumes, 1,
+            "only the never-observed boot volume is reclaimed"
         );
 
-        let (attached, status, _) = create_volume_row(&pool, "vol-unobserved").await;
-        assert_eq!((attached.as_deref(), status.as_str()), (None, "Detached"));
+        assert_eq!(
+            volume_row_counts(&pool, "vol-unobserved").await,
+            (0, 0, 0, 0),
+            "the never-materialised boot row is gone"
+        );
 
         let (attached, status, generation) = create_volume_row(&pool, "vol-observed").await;
         assert_eq!(
@@ -3024,12 +3074,18 @@ mod tests {
             (Some(CREATE_VM_ID), "Pending", 5),
             "observed storage stays attached unchanged"
         );
+        assert_eq!(
+            volume_row_counts(&pool, "vol-observed").await,
+            (1, 1, 1, 0),
+            "observed storage keeps its volume, desired, and observed rows"
+        );
     }
 
-    /// #1015: the correction runs on every relevant pass; a replay sees the
-    /// row already `Failed`, applies nothing, and does not mint a generation.
+    /// #1015/#974: the correction runs on every relevant pass; a replay sees
+    /// the row already `Failed`, applies nothing, and cannot resurrect the
+    /// reclaimed volume.
     #[tokio::test]
-    async fn complete_create_effect_failed_replay_detaches_nothing() {
+    async fn complete_create_effect_failed_replay_reclaims_nothing() {
         let pool = create_test_pool().await;
         seed_create_failed_case(&pool, "Succeeded").await;
         seed_create_attached_volume(&pool, "vol-boot-failed", "Pending").await;
@@ -3040,29 +3096,30 @@ mod tests {
             .await
             .expect("first correction");
         assert!(first.status_applied);
-        assert_eq!(first.detached_volumes, 1);
-        let (_, _, generation_after_release) = create_volume_row(&pool, "vol-boot-failed").await;
+        assert_eq!(first.reclaimed_volumes, 1);
+        assert_eq!(
+            volume_row_counts(&pool, "vol-boot-failed").await,
+            (0, 0, 0, 0),
+            "the first correction removes the volume row"
+        );
 
         let replay = repo
             .complete_create_effect_failed(&create_failure_input(), CREATE_VM_ID)
             .await
             .expect("a replay is a safe no-op");
         assert!(!replay.status_applied);
-        assert_eq!(replay.detached_volumes, 0);
+        assert_eq!(replay.reclaimed_volumes, 0);
 
-        let (attached, desired_status, generation) =
-            create_volume_row(&pool, "vol-boot-failed").await;
-        assert_eq!(attached.as_deref(), None);
-        assert_eq!(desired_status, "Detached");
         assert_eq!(
-            generation, generation_after_release,
-            "a replay must not mint another generation"
+            volume_row_counts(&pool, "vol-boot-failed").await,
+            (0, 0, 0, 0),
+            "a replay must not resurrect the reclaimed row"
         );
     }
 
-    /// #1015: only a submit-acked `Succeeded` row is corrected. An in-flight
-    /// row belongs to the dispatcher and must never be rewritten or release
-    /// its optimistic volume here.
+    /// #1015/#974: only a submit-acked `Succeeded` row is corrected. An
+    /// in-flight row belongs to the dispatcher and must never be rewritten or
+    /// reclaim its optimistic volume here.
     #[tokio::test]
     async fn complete_create_effect_failed_never_rewrites_an_in_flight_row() {
         let pool = create_test_pool().await;
@@ -3075,7 +3132,7 @@ mod tests {
             .await
             .expect("an in-flight row is skipped");
         assert!(!completion.status_applied);
-        assert_eq!(completion.detached_volumes, 0);
+        assert_eq!(completion.reclaimed_volumes, 0);
 
         let status: String = sqlx::query_scalar(
             "SELECT status FROM operations WHERE operation_id = 'op-create-fail'",
@@ -3089,7 +3146,12 @@ mod tests {
         assert_eq!(
             (attached.as_deref(), desired_status.as_str(), generation),
             (Some(CREATE_VM_ID), "Pending", 5),
-            "an in-flight row releases nothing"
+            "an in-flight row reclaims nothing"
+        );
+        assert_eq!(
+            volume_row_counts(&pool, "vol-boot-failed").await,
+            (1, 1, 0, 0),
+            "an in-flight row leaves the optimistic volume in place"
         );
     }
 

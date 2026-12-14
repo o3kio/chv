@@ -36,6 +36,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   still race the freed id.
 
 ### Fixed
+- **A terminally failed VM create now reclaims its never-materialised boot
+  volume rows (#974).** The BFF writes the boot `volumes` and
+  `volume_desired_state` rows optimistically before the agent materialises
+  anything. A failed `CreateVm` used to detach such a row, leaving an orphan
+  `Detached` volume with no artifact and no core-managed delete path. The
+  terminal accept-time (#1005) and effect-failure (#1015) completions now
+  delete the parent `volumes` row in the same `BEGIN IMMEDIATE` transaction as
+  the failed status write, cascading its desired/observed/lease dependents
+  while retaining the operation row as audit; a replay is a no-op. Volumes
+  with an observed row or a non-`Pending` desired status are real storage and
+  remain attached, so the #792 detach-and-retain contract for materialised
+  volumes and normal `DeleteVm` is unchanged.
 - **The audited clone-target reclaim works through the shipped `chv-stord`
   backend shape (#1014).** `chv-stord` erases the selected backend to
   `Box<dyn StorageBackend>`, and the blanket forwarding impl did not forward

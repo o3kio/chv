@@ -3005,8 +3005,8 @@ impl Orchestrator {
                         // already be terminal from a previous tick, a crash
                         // between the two writes, or a failed correction. The
                         // store correction only rewrites a still-`Succeeded`
-                        // create row (and releases its never-materialised boot
-                        // volumes in that same transaction), so replays are
+                        // create row (and reclaims its never-materialised boot
+                        // volume rows in that same transaction), so replays are
                         // harmless — and without this a crash window would
                         // leave the advertised task `Succeeded` forever.
                         if let Err(e) = self
@@ -3226,27 +3226,27 @@ impl Orchestrator {
                 reason: format!("failed to record terminal create failure for {vm_id}: {e}"),
             })?;
         if completion.status_applied {
-            if completion.detached_volumes > 0 {
+            if completion.reclaimed_volumes > 0 {
                 info!(
                     vm_id,
                     operation_id = create_operation_id,
-                    detached_volumes = completion.detached_volumes,
+                    reclaimed_volumes = completion.reclaimed_volumes,
                     error_code,
-                    "failed create corrected; never-materialised boot volumes released"
+                    "failed create corrected; never-materialised boot volume rows reclaimed"
                 );
             } else {
                 info!(
                     vm_id,
                     operation_id = create_operation_id,
                     error_code,
-                    "failed create corrected; no never-materialised volumes to release"
+                    "failed create corrected; no never-materialised volumes to reclaim"
                 );
             }
         } else {
             debug!(
                 vm_id,
                 operation_id = create_operation_id,
-                detached_volumes = completion.detached_volumes,
+                reclaimed_volumes = completion.reclaimed_volumes,
                 "failed create correction applied no change"
             );
         }
@@ -4832,10 +4832,11 @@ impl Orchestrator {
         } else if !accepted && row.operation_type == "CreateVm" {
             // #1005: the BFF writes the optimistic boot-volume rows before
             // the agent has materialised anything. A terminal create failure
-            // must release only the never-materialised attachments
+            // must reclaim only the never-materialised attachments
             // (`Pending` + no observed row) in the same transaction as the
             // status write; observed or already-non-Pending volumes stay
-            // attached under the #792 retention contract. The Failed
+            // attached under the #792 retention contract. #974 rolls the
+            // orphan row back instead of leaving it `Detached`. The Failed
             // operation remains the operator-visible repair signal and a
             // later `DeleteVm` still detaches anything left.
             let completion = self
@@ -4844,7 +4845,7 @@ impl Orchestrator {
                 .await
                 .map_err(|e| ChvError::Internal {
                     reason: format!(
-                        "failed to complete CreateVm {} and release its boot volumes: {e}",
+                        "failed to complete CreateVm {} and reclaim its boot volumes: {e}",
                         row.operation_id
                     ),
                 })?;
@@ -4853,15 +4854,15 @@ impl Orchestrator {
                 info!(
                     operation_id = %row.operation_id,
                     vm_id = %row.resource_id,
-                    detached_volumes = completion.detached_volumes,
+                    reclaimed_volumes = completion.reclaimed_volumes,
                     error_code = status_update.error_code.as_deref().unwrap_or(""),
-                    "VM create failed; never-materialised boot volumes released"
+                    "VM create failed; never-materialised boot volume rows reclaimed"
                 );
             } else {
                 debug!(
                     operation_id = %row.operation_id,
                     vm_id = %row.resource_id,
-                    "failed VM create did not win the terminal transition; released nothing"
+                    "failed VM create did not win the terminal transition; reclaimed nothing"
                 );
             }
         } else if !accepted
@@ -14537,12 +14538,13 @@ mod tests {
         }
     }
 
-    /// #1015: a core-managed create is submit-acked `Succeeded`; when the
+    /// #1015/#974: a core-managed create is submit-acked `Succeeded`; when the
     /// Core effect then fails, the #969 pass must correct the exact `CreateVm`
-    /// row AND release the boot volume that never materialised (#1005). A
-    /// volume with an observed row is real storage and stays attached.
+    /// row AND reclaim the boot volume row that never materialised
+    /// (#1005/#974). A volume with an observed row is real storage and stays
+    /// attached.
     #[tokio::test]
-    async fn redrive_deterministic_failure_releases_never_materialised_boot_volume() {
+    async fn redrive_deterministic_failure_reclaims_never_materialised_boot_volume() {
         let pool = create_test_pool().await;
         seed_node(&pool, "node-a").await;
         seed_failed_observed_state(&pool, "vm-effect-failed", "node-a", "INVALID_REQUEST").await;
@@ -14598,32 +14600,19 @@ mod tests {
         assert_eq!(status, "Failed", "the failed create task is corrected");
         assert_eq!(error_code.as_deref(), Some("INVALID_REQUEST"));
 
-        let (attached, desired_status, generation): (Option<String>, String, i64) = sqlx::query_as(
-            "SELECT attached_vm_id, desired_status, desired_generation \
-                 FROM volume_desired_state WHERE volume_id = 'vol-boot-effect-failed'",
+        let boot_rows: (i64, i64, i64) = sqlx::query_as(
+            "SELECT \
+                 (SELECT COUNT(*) FROM volumes WHERE volume_id = 'vol-boot-effect-failed'), \
+                 (SELECT COUNT(*) FROM volume_desired_state WHERE volume_id = 'vol-boot-effect-failed'), \
+                 (SELECT COUNT(*) FROM volume_observed_state WHERE volume_id = 'vol-boot-effect-failed')",
         )
         .fetch_one(&pool)
         .await
-        .expect("read boot volume");
+        .expect("count boot rows");
         assert_eq!(
-            attached, None,
-            "the never-materialised boot volume is detached"
-        );
-        assert_eq!(desired_status, "Detached");
-        assert!(
-            generation > 1,
-            "the release mints a fresh generation: {generation}"
-        );
-        let observed: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM volume_observed_state \
-             WHERE volume_id = 'vol-boot-effect-failed'",
-        )
-        .fetch_one(&pool)
-        .await
-        .expect("count boot observations");
-        assert_eq!(
-            observed, 0,
-            "a never-materialised volume gets no observation"
+            boot_rows,
+            (0, 0, 0),
+            "the never-materialised boot volume row is reclaimed"
         );
 
         let (attached, desired_status, generation): (Option<String>, String, i64) = sqlx::query_as(
@@ -14639,30 +14628,26 @@ mod tests {
             "materialised storage stays attached unchanged"
         );
 
-        // A second pass is a no-op: the release generation is unchanged, the
+        // A second pass is a no-op: the reclaimed row is not resurrected, the
         // create row is not duplicated, and a deterministic failure is never
         // re-driven.
-        let boot_generation_after_release: i64 = sqlx::query_scalar(
-            "SELECT desired_generation FROM volume_desired_state \
-             WHERE volume_id = 'vol-boot-effect-failed'",
-        )
-        .fetch_one(&pool)
-        .await
-        .expect("read released boot generation");
         test_orchestrator(&pool, "")
             .redrive_failed_creates()
             .await
             .expect("repeat re-drive pass");
-        let boot_generation_after_replay: i64 = sqlx::query_scalar(
-            "SELECT desired_generation FROM volume_desired_state \
-             WHERE volume_id = 'vol-boot-effect-failed'",
+        let boot_rows_after_replay: (i64, i64, i64) = sqlx::query_as(
+            "SELECT \
+                 (SELECT COUNT(*) FROM volumes WHERE volume_id = 'vol-boot-effect-failed'), \
+                 (SELECT COUNT(*) FROM volume_desired_state WHERE volume_id = 'vol-boot-effect-failed'), \
+                 (SELECT COUNT(*) FROM volume_observed_state WHERE volume_id = 'vol-boot-effect-failed')",
         )
         .fetch_one(&pool)
         .await
-        .expect("read boot generation after replay");
+        .expect("count boot rows after replay");
         assert_eq!(
-            boot_generation_after_replay, boot_generation_after_release,
-            "a replay must not mint another release generation"
+            boot_rows_after_replay,
+            (0, 0, 0),
+            "a replay must not resurrect the reclaimed row"
         );
         let create_rows: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM operations \
@@ -15048,14 +15033,14 @@ mod tests {
         );
     }
 
-    /// #1005: the legacy create is refused in-band by the agent
+    /// #1005/#974: the legacy create is refused in-band by the agent
     /// (`Failed/INVALID_REQUEST`). The CP must terminalise the `CreateVm`
-    /// operation on the first dispatch and release the optimistic
-    /// never-materialised boot volume in the same transaction. The VM must
+    /// operation on the first dispatch and reclaim the optimistic
+    /// never-materialised boot volume row in the same transaction. The VM must
     /// never be advertised as Running (no observed row), and the failure must
     /// not burn retries.
     #[tokio::test]
-    async fn failed_create_ack_terminalises_and_releases_the_boot_volume() {
+    async fn failed_create_ack_terminalises_and_reclaims_the_boot_volume() {
         let pool = create_test_pool().await;
         seed_node(&pool, "node-1005").await;
         seed_node_tenant_ready(&pool, "node-1005").await;
@@ -15133,21 +15118,19 @@ mod tests {
             "the terminal ack is not re-dispatched"
         );
 
-        let (attached, desired_status, generation): (Option<String>, String, i64) = sqlx::query_as(
-            "SELECT attached_vm_id, desired_status, desired_generation \
-                 FROM volume_desired_state WHERE volume_id = 'vol-boot-1005'",
+        let boot_rows: (i64, i64, i64) = sqlx::query_as(
+            "SELECT \
+                 (SELECT COUNT(*) FROM volumes WHERE volume_id = 'vol-boot-1005'), \
+                 (SELECT COUNT(*) FROM volume_desired_state WHERE volume_id = 'vol-boot-1005'), \
+                 (SELECT COUNT(*) FROM volume_observed_state WHERE volume_id = 'vol-boot-1005')",
         )
         .fetch_one(&pool)
         .await
-        .expect("boot volume row");
+        .expect("count boot rows");
         assert_eq!(
-            attached, None,
-            "the never-materialised boot volume must be released"
-        );
-        assert_eq!(desired_status, "Detached");
-        assert!(
-            generation > 5,
-            "the release must reserve above the previous generation: {generation}"
+            boot_rows,
+            (0, 0, 0),
+            "the never-materialised boot volume row must be reclaimed"
         );
         let observed: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM vm_observed_state WHERE vm_id = 'vm-1005'")
@@ -15160,24 +15143,15 @@ mod tests {
         );
     }
 
-    /// #1005 end-to-end CP half: after a failed create has released the boot
-    /// volume, the operator's normal `DeleteVm` converges to Succeeded and
-    /// leaves the (already-detached) volume alone. The agent half — an absent
-    /// runtime delete acking `ok` — is pinned in `chv-agent-core`.
+    /// #1005/#974 end-to-end CP half: after a failed create has reclaimed its
+    /// never-materialised boot volume row, the operator's normal `DeleteVm`
+    /// converges to Succeeded with no volume row left behind. The agent half —
+    /// an absent runtime delete acking `ok` — is pinned in `chv-agent-core`.
     #[tokio::test]
-    async fn delete_vm_succeeds_after_a_failed_create_released_its_boot_volume() {
+    async fn delete_vm_succeeds_after_a_failed_create_reclaimed_its_boot_volume() {
         let pool = create_test_pool().await;
         seed_node(&pool, "node-1005-del").await;
         seed_vm(&pool, "vm-1005-del", "node-1005-del").await;
-        seed_volume(&pool, "vol-boot-1005-del", "node-1005-del").await;
-        sqlx::query(
-            "INSERT INTO volume_desired_state \
-             (volume_id, desired_generation, desired_status, attached_vm_id) \
-             VALUES ('vol-boot-1005-del', 6, 'Detached', NULL)",
-        )
-        .execute(&pool)
-        .await
-        .expect("seed released boot volume");
         seed_accepted_op(
             &pool,
             "op-create-1005-del",
@@ -15222,15 +15196,16 @@ mod tests {
             status, "Succeeded",
             "deleting a VM whose create failed must converge"
         );
-        let (attached, desired_status): (Option<String>, String) = sqlx::query_as(
-            "SELECT attached_vm_id, desired_status \
-             FROM volume_desired_state WHERE volume_id = 'vol-boot-1005-del'",
+        let boot_rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM volume_desired_state WHERE volume_id = 'vol-boot-1005-del'",
         )
         .fetch_one(&pool)
         .await
-        .expect("read boot volume");
-        assert_eq!(attached, None);
-        assert_eq!(desired_status, "Detached");
+        .expect("count boot desired rows");
+        assert_eq!(
+            boot_rows, 0,
+            "the reclaimed boot volume row must not reappear"
+        );
     }
 
     // ============================================================
