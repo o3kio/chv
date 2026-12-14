@@ -152,22 +152,40 @@ it.
 ### 6.1 Firmware boot image-shape preflight
 
 Before any VMM directory, socket, or process side effect, a firmware-boot
-create MUST inspect the declared boot artifacts and refuse a raw image whose
-partition table proves it has no EFI system partition (ESP). At least one
-attached disk MUST expose an ESP; data disks are allowed to have none.
+create MUST inspect the declared boot artifacts. A create is refused only
+when **every** attached disk yields a definitive partition-table verdict
+(`ESP found` or `no ESP`) and none exposes an EFI system partition (ESP). If
+any attached disk is indeterminate, the create is accepted with a warning
+that bootability was not proven, even when another disk is a definitive
+no-ESP verdict: the boot volume may be the disk that was not inspected. An
+ESP on any disk accepts the target. Data disks are allowed to have none.
 
-The inspection is bounded to the partition-table metadata (LBA0, the GPT
-header, and the GPT entry array). It recognises:
+The inspection is bounded to partition-table metadata (LBA0, the GPT header,
+the GPT entry array, and a GPT partition's first sector for FAT detection).
+It recognises:
 
 - a raw GPT whose entry array contains the ESP type GUID
   `C12A7328-F81F-11D2-BA4B-00A0C93EC93B`;
-- a raw MBR with partition type `0xEF`.
+- a raw MBR with partition type `0xEF`;
+- a direct ext4 filesystem (magic `0xEF53` at offset 1024) as definitive
+  no-ESP evidence, because ext4 cannot be an ESP.
 
-The following shapes are **indeterminate**, not rejections: a partitionless
-or direct-filesystem image (including a FAT superfloppy that may itself be an
-ESP), a qcow2 container, and a disk with a declared non-raw image type. When
-every attached disk is indeterminate, the create is accepted but the agent
-logs that bootability was not proven.
+The following shapes are **indeterminate**, not rejections:
+
+- a partitionless, zeroed, unknown, or FAT-like image other than a direct
+  ext4 filesystem (a FAT superfloppy may itself be an ESP);
+- a qcow2 container (magic or declared) or a disk with a declared non-raw
+  image type;
+- an MBR partition of a FAT type;
+- a GPT partition that is not the ESP type but whose first sector carries a
+  FAT boot sector (`FAT12`/`FAT16`/`FAT32` label plus the `0x55AA`
+  signature), because edk2 may boot a removable-media FAT partition;
+- a GPT partition whose first sector could not be read for FAT inspection.
+
+Only a GPT with no ESP and no FAT-like (or uninspectable) partition is a
+definitive no-ESP verdict. When every attached disk is indeterminate, the
+create is accepted but the agent logs the indeterminate disk(s) and that
+bootability was not proven.
 
 The typed refusal codes are:
 

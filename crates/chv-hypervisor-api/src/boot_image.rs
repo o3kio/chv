@@ -49,6 +49,15 @@ const MBR_TYPE_ESP: u8 = 0xEF;
 /// indeterminate rather than a rejection.
 const MBR_FAT_TYPES: [u8; 6] = [0x01, 0x04, 0x06, 0x0B, 0x0C, 0x0E];
 
+/// ext4 superblock location and magic (`0xEF53`). A direct ext4 filesystem
+/// cannot be an ESP, so this is positive no-ESP evidence.
+const EXT4_SUPERBLOCK_OFFSET: u64 = 1024;
+const EXT4_MAGIC_OFFSET: u64 = 0x38;
+const EXT4_MAGIC: [u8; 2] = [0x53, 0xEF];
+
+/// GPT partition entry field: first LBA (little-endian `u64`).
+const GPT_ENTRY_FIRST_LBA_OFFSET: usize = 32;
+
 /// GPT header signature at LBA1.
 const GPT_SIGNATURE: &[u8; 8] = b"EFI PART";
 /// Minimum/sane GPT header size (the v1.0 header is 92 bytes).
@@ -135,8 +144,19 @@ pub fn inspect_boot_disk(
     }
     let lba0 = read_exact_at(&mut file, path, 0, SECTOR_SIZE, "LBA0")?;
     if lba0[510..512] != MBR_SIGNATURE {
+        // A direct ext4 filesystem cannot be an ESP (edk2 reads FAT), so the
+        // superblock magic is positive no-ESP evidence. Every other
+        // partitionless shape (unknown, zeroed, FAT-like) stays indeterminate.
+        if read_optional_at(&mut file, EXT4_SUPERBLOCK_OFFSET + EXT4_MAGIC_OFFSET, 2)
+            .is_some_and(|magic| magic == EXT4_MAGIC)
+        {
+            return Ok(EspVerdict::NoEsp {
+                detail: "direct ext4 filesystem (no partition table) cannot carry an ESP"
+                    .to_string(),
+            });
+        }
         return Ok(EspVerdict::NotApplicable {
-            detail: "no MBR partition table (direct filesystem or empty image)".to_string(),
+            detail: "no MBR partition table (partitionless or empty image)".to_string(),
         });
     }
 
@@ -235,23 +255,31 @@ pub fn validate_firmware_boot_target(config: &VmConfig) -> Result<(), ChvError> 
         );
         return Ok(());
     }
+
+    // Refuse only when every attached disk produced a definitive verdict.
+    // If any disk was indeterminate (qcow2, partitionless/FAT-like, declared
+    // non-raw), the boot volume may be that disk: a no-ESP verdict on another
+    // disk is not proof that the target cannot boot. Accept with a warning.
+    if !indeterminate.is_empty() {
+        warn!(
+            vm_id = %config.vm_id,
+            disks = %indeterminate.join(", "),
+            "firmware boot preflight: bootability not proven (disk(s) could not be inspected for an ESP); accepting without an ESP guarantee"
+        );
+        return Ok(());
+    }
     if !missing_esp.is_empty() {
         return Err(ChvError::BootArtifactMissingEsp {
             detail: missing_esp.join("; "),
         });
     }
 
-    // Every disk was indeterminate (or there were none): a partitionless FAT
-    // image may still be a valid superfloppy ESP and qcow2 was not inspected.
-    // Accept, but make the unproven bootability explicit in the agent log.
+    // No disks were attached at all: nothing to inspect, so bootability is
+    // likewise unproven rather than a positive no-ESP verdict.
     warn!(
         vm_id = %config.vm_id,
-        disks = %if indeterminate.is_empty() {
-            "<none>".to_string()
-        } else {
-            indeterminate.join(", ")
-        },
-        "firmware boot preflight: bootability not proven (no disk exposed an inspectable EFI system partition); accepting without an ESP guarantee"
+        disks = "<none>",
+        "firmware boot preflight: bootability not proven (no disks attached); accepting without an ESP guarantee"
     );
     Ok(())
 }
@@ -341,10 +369,60 @@ fn inspect_gpt(
     {
         return Ok(EspVerdict::EspFound);
     }
+
+    // edk2 may also boot a removable-media FAT partition, so a non-ESP entry
+    // whose first sector carries a FAT boot sector is indeterminate rather
+    // than proof that the disk cannot boot. Only a GPT with no ESP and no
+    // FAT-like partition is a definitive no-ESP verdict.
+    let mut uninspectable_lba = None;
+    for entry in entries.chunks_exact(entry_size) {
+        if entry[..16].iter().all(|byte| *byte == 0) {
+            continue;
+        }
+        let first_lba = read_u64(entry, GPT_ENTRY_FIRST_LBA_OFFSET);
+        match read_optional_at(file, first_lba.saturating_mul(SECTOR_SIZE as u64), SECTOR_SIZE) {
+            Some(sector) if has_fat_boot_sector_label(&sector) => {
+                return Ok(EspVerdict::NotApplicable {
+                    detail: format!(
+                        "GPT partition at LBA {first_lba} carries a FAT boot sector and may be bootable as a removable-media ESP; not inspected further"
+                    ),
+                })
+            }
+            Some(_) => {}
+            None => {
+                uninspectable_lba.get_or_insert(first_lba);
+            }
+        }
+    }
+    if let Some(first_lba) = uninspectable_lba {
+        return Ok(EspVerdict::NotApplicable {
+            detail: format!(
+                "GPT partition at LBA {first_lba} could not be read for FAT-boot-sector inspection"
+            ),
+        });
+    }
+
     Ok(EspVerdict::NoEsp {
         detail: format!(
-            "GPT has {num_entries} entries and none has the EFI system partition type GUID"
+            "GPT has {num_entries} entries and none has the EFI system partition type GUID or a FAT boot sector"
         ),
+    })
+}
+
+/// Whether a 512-byte sector is a FAT12/FAT16/FAT32 boot sector.
+///
+/// Requires both the `0x55AA` boot signature and a `FAT*` filesystem-type
+/// label in the BPB area (offset 54 for FAT12/16, offset 82 for FAT32).
+fn has_fat_boot_sector_label(sector: &[u8]) -> bool {
+    if sector.len() < SECTOR_SIZE || sector[510..512] != MBR_SIGNATURE {
+        return false;
+    }
+    [54usize, 82usize].iter().any(|offset| {
+        let label = &sector[*offset..*offset + 8];
+        label.starts_with(b"FAT12")
+            || label.starts_with(b"FAT16")
+            || label.starts_with(b"FAT32")
+            || label.starts_with(b"FAT")
     })
 }
 
@@ -379,6 +457,17 @@ fn read_exact_at(
     file.read_exact(&mut buf)
         .map_err(|e| probe_failed(path, format!("short read of {what}: {e}")))?;
     Ok(buf)
+}
+
+/// Best-effort read for optional classification evidence (ext4 magic, a GPT
+/// partition's FAT boot sector). An unreadable range is "no evidence", never
+/// a probe failure: the required LBA0/GPT metadata reads above already fail
+/// closed on truncation.
+fn read_optional_at(file: &mut File, offset: u64, len: usize) -> Option<Vec<u8>> {
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut buf = vec![0u8; len];
+    file.read_exact(&mut buf).ok()?;
+    Some(buf)
 }
 
 fn read_u32(bytes: &[u8], offset: usize) -> u32 {
@@ -420,7 +509,8 @@ mod tests {
         0xAF, 0x3D, 0xC6, 0x0F, 0x83, 0x84, 0x72, 0x47, 0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47, 0x7D,
         0xE4,
     ];
-    const IMAGE_LEN: usize = 1024 * 1024;
+    const IMAGE_LEN: usize = 4 * 1024 * 1024;
+    const GPT_FIRST_PARTITION_LBA: u64 = 2048;
 
     fn write_bytes(path: &Path, bytes: &[u8]) {
         std::fs::write(path, bytes).expect("write fixture");
@@ -456,7 +546,7 @@ mod tests {
         entries[..16].copy_from_slice(&partition_type);
         // Unique partition GUID (value is irrelevant to the probe).
         entries[16..32].copy_from_slice(&[0x11; 16]);
-        entries[32..40].copy_from_slice(&2048u64.to_le_bytes());
+        entries[32..40].copy_from_slice(&GPT_FIRST_PARTITION_LBA.to_le_bytes());
         entries[40..48].copy_from_slice(&4095u64.to_le_bytes());
         for (index, unit) in "EFI System Partition".encode_utf16().enumerate() {
             let offset = 56 + index * 2;
@@ -503,11 +593,44 @@ mod tests {
         write_bytes(path, &image);
     }
 
+    /// A GPT with one non-ESP Linux-data partition whose first sector is a
+    /// FAT32 boot sector (the removable-media shape edk2 may still boot).
+    fn write_gpt_fat_image(path: &Path) {
+        let entries = gpt_entries(false);
+        let entries_crc = crc32fast::hash(&entries);
+        let header = gpt_header(2, 128, 128, entries_crc);
+        let mut image = mbr(&[MBR_TYPE_PROTECTIVE]);
+        image.extend(header);
+        image.extend(entries);
+        image.resize(IMAGE_LEN, 0);
+
+        let mut boot_sector = vec![0u8; SECTOR_SIZE];
+        boot_sector[0] = 0xEB;
+        boot_sector[1] = 0x3C;
+        boot_sector[2] = 0x90;
+        boot_sector[3..11].copy_from_slice(b"MSDOS5.0");
+        boot_sector[11..13].copy_from_slice(&512u16.to_le_bytes());
+        boot_sector[13] = 8;
+        boot_sector[14..16].copy_from_slice(&32u16.to_le_bytes());
+        boot_sector[16] = 2;
+        boot_sector[21] = 0xF8;
+        boot_sector[82..90].copy_from_slice(b"FAT32   ");
+        boot_sector[510..512].copy_from_slice(&MBR_SIGNATURE);
+
+        let offset = GPT_FIRST_PARTITION_LBA as usize * SECTOR_SIZE;
+        image[offset..offset + SECTOR_SIZE].copy_from_slice(&boot_sector);
+        write_bytes(path, &image);
+    }
+
     fn write_partitionless_ext4(path: &Path) {
         let mut image = vec![0u8; 4096];
         // ext4 superblock magic 0xEF53 at superblock offset 0x38 (byte 1080).
         image[1024 + 0x38..1024 + 0x38 + 2].copy_from_slice(&0xEF53u16.to_le_bytes());
         write_bytes(path, &image);
+    }
+
+    fn write_partitionless_unknown(path: &Path) {
+        write_bytes(path, &vec![0u8; 4096]);
     }
 
     fn write_qcow2(path: &Path) {
@@ -613,16 +736,46 @@ mod tests {
     }
 
     #[test]
-    fn partitionless_ext4_is_indeterminate() {
+    fn partitionless_ext4_is_definitive_no_esp() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ext4.img");
         write_partitionless_ext4(&path);
+
+        let verdict = inspect_boot_disk(&path, None).unwrap();
+        assert!(matches!(verdict, EspVerdict::NoEsp { .. }), "{verdict:?}");
+
+        let config = vm_config(Some(PathBuf::from("/firmware.fd")), vec![disk(path, None)]);
+        let err = validate_firmware_boot_target(&config).unwrap_err();
+        assert_eq!(err.error_code(), ErrorCode::BOOT_ARTIFACT_MISSING_ESP);
+    }
+
+    #[test]
+    fn partitionless_zeroed_image_is_indeterminate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("zeroed.img");
+        write_partitionless_unknown(&path);
 
         let verdict = inspect_boot_disk(&path, None).unwrap();
         assert!(
             matches!(verdict, EspVerdict::NotApplicable { .. }),
             "{verdict:?}"
         );
+    }
+
+    #[test]
+    fn gpt_fat_basic_data_partition_is_indeterminate_not_no_esp() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gpt-fat.img");
+        write_gpt_fat_image(&path);
+
+        let verdict = inspect_boot_disk(&path, None).unwrap();
+        assert!(
+            matches!(verdict, EspVerdict::NotApplicable { .. }),
+            "{verdict:?}"
+        );
+
+        let config = vm_config(Some(PathBuf::from("/firmware.fd")), vec![disk(path, None)]);
+        validate_firmware_boot_target(&config).unwrap();
     }
 
     #[test]
@@ -724,8 +877,8 @@ mod tests {
     #[test]
     fn firmware_boot_accepts_an_indeterminate_only_target_with_a_warning() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("ext4.img");
-        write_partitionless_ext4(&root);
+        let root = dir.path().join("zeroed.img");
+        write_partitionless_unknown(&root);
 
         let config = vm_config(Some(PathBuf::from("/firmware.fd")), vec![disk(root, None)]);
         validate_firmware_boot_target(&config).unwrap();
@@ -745,12 +898,52 @@ mod tests {
     }
 
     #[test]
-    fn no_esp_evidence_wins_over_indeterminate_disks() {
+    fn firmware_boot_accepts_uninspected_boot_disk_with_a_no_esp_data_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data.img");
+        write_mbr_image(&data, &[0x83]);
+
+        // qcow2 boot disk detected by magic, plus a raw ext4-only data disk.
+        let qcow_boot = dir.path().join("root.qcow2");
+        write_qcow2(&qcow_boot);
+        let config = vm_config(
+            Some(PathBuf::from("/firmware.fd")),
+            vec![disk(qcow_boot, None), disk(data.clone(), None)],
+        );
+        validate_firmware_boot_target(&config).unwrap();
+
+        // Same policy when qcow2 is declared rather than magic-detected.
+        let declared_boot = dir.path().join("root-declared.img");
+        write_mbr_image(&declared_boot, &[0x83]);
+        let config = vm_config(
+            Some(PathBuf::from("/firmware.fd")),
+            vec![disk(declared_boot, Some("qcow2")), disk(data, None)],
+        );
+        validate_firmware_boot_target(&config).unwrap();
+    }
+
+    #[test]
+    fn firmware_boot_accepts_no_esp_alongside_indeterminate_disk() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root.img");
         let data = dir.path().join("data.qcow2");
         write_mbr_image(&root, &[0x83]);
         write_qcow2(&data);
+
+        let config = vm_config(
+            Some(PathBuf::from("/firmware.fd")),
+            vec![disk(root, None), disk(data, None)],
+        );
+        validate_firmware_boot_target(&config).unwrap();
+    }
+
+    #[test]
+    fn firmware_boot_rejects_only_when_every_disk_is_definitive_no_esp() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root.img");
+        let data = dir.path().join("data.img");
+        write_mbr_image(&root, &[0x83]);
+        write_mbr_image(&data, &[0x83]);
 
         let config = vm_config(
             Some(PathBuf::from("/firmware.fd")),
