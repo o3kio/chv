@@ -780,6 +780,84 @@ ensure_runtime_contract() {
 }
 
 # -----------------------------------------------------------------------------
+# Cloud Hypervisor edk2 UEFI firmware (#1002)
+# -----------------------------------------------------------------------------
+# Same pin and contract as scripts/install.sh: firmware boot is the supported
+# profile, the artifact is size+digest verified, and an existing mismatch
+# (including the legacy 134536-byte rust-hypervisor-firmware file) is replaced
+# atomically or the install fails closed. Release, asset, size and digest move
+# together.
+FIRMWARE_RELEASE="ch-97eeb7b09"
+FIRMWARE_ASSET="CLOUDHV.fd"
+FIRMWARE_SIZE=4194304
+FIRMWARE_SHA256="dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624"
+FIRMWARE_URL="https://github.com/cloud-hypervisor/edk2/releases/download/${FIRMWARE_RELEASE}/${FIRMWARE_ASSET}"
+FIRMWARE_PATH="${CHV_DATA_DIR}/hypervisor-fw"
+
+## Descriptor-based keep path. Open the candidate once and verify type, size
+## and digest through the held descriptor. A file is kept only when it already
+## has the exact service metadata (`chv:chv 0644`), so this path performs no
+## privileged chown/chmod at all: a matching but wrongly-owned/moded file is
+## returned as "not kept" and the caller reinstalls through the exclusive
+## writer, which normalises the new inode. A pathname swapped before/during the
+## check fails the type, size, digest or metadata test; the post-close inode
+## check rejects a swap after it. Symlinks are never kept.
+firmware_keep_if_matching() {
+    local path="$1" fd actual_size actual_sha ino now want_uid want_gid
+    [ ! -L "$path" ] || return 1
+    [ -f "$path" ] || return 1
+    if ! exec {fd}<"$path"; then
+        return 1
+    fi
+    if [ "$(stat -Lc '%F' "/proc/self/fd/$fd" 2>/dev/null)" != "regular file" ]; then
+        exec {fd}<&-
+        return 1
+    fi
+    if ! actual_size=$(stat -Lc '%s' "/proc/self/fd/$fd" 2>/dev/null); then
+        exec {fd}<&-
+        return 1
+    fi
+    if [ "$actual_size" -ne "$FIRMWARE_SIZE" ]; then
+        exec {fd}<&-
+        return 1
+    fi
+    if ! actual_sha=$(sha256sum "/proc/self/fd/$fd" 2>/dev/null | awk '{print $1}'); then
+        exec {fd}<&-
+        return 1
+    fi
+    if [ "$actual_sha" != "$FIRMWARE_SHA256" ]; then
+        exec {fd}<&-
+        return 1
+    fi
+    if ! ino=$(stat -Lc '%d:%i' "/proc/self/fd/$fd" 2>/dev/null); then
+        exec {fd}<&-
+        return 1
+    fi
+    # Metadata gate only; no chown/chmod from this pathname.
+    if ! want_uid=$(id -u "$CHV_USER" 2>/dev/null); then
+        exec {fd}<&-
+        return 1
+    fi
+    if ! want_gid=$(id -g "$CHV_USER" 2>/dev/null); then
+        exec {fd}<&-
+        return 1
+    fi
+    if [ "$(stat -Lc '%u:%g:%a' "/proc/self/fd/$fd" 2>/dev/null)" != "${want_uid}:${want_gid}:644" ]; then
+        exec {fd}<&-
+        return 1
+    fi
+    exec {fd}<&-
+    # If the pathname was swapped while we held the file, do not claim a keep;
+    # the caller reinstalls through the exclusive-descriptor writer.
+    [ ! -L "$path" ] && [ -f "$path" ] || return 1
+    if ! now=$(stat -c '%d:%i' "$path" 2>/dev/null); then
+        return 1
+    fi
+    [ "$now" = "$ino" ] || return 1
+    return 0
+}
+
+# -----------------------------------------------------------------------------
 # Cloud Hypervisor (shape-independent from install.sh: qualified-pin digests,
 # D6 option (b), #448 campaign — docs/evidence/vmm-requalification/v53.0/)
 # -----------------------------------------------------------------------------
@@ -910,6 +988,204 @@ install_cloud_hypervisor() {
         install -m 0755 "$remote_tmp" /usr/local/bin/ch-remote
         rm -f "$remote_tmp"
         info "ch-remote installed: $(ch-remote --version 2>/dev/null || echo v${chv_version})"
+    fi
+}
+
+# -----------------------------------------------------------------------------
+# Firmware provisioning (#1002)
+# -----------------------------------------------------------------------------
+## A destination that exists but is not a regular file (directory, symlink to
+## a directory, broken symlink, device) must be refused. A symlink to a
+## regular file is accepted and replaced as a link by firmware_atomic_install.
+firmware_reject_non_regular_destination() {
+    local path="$1"
+    if { [ -e "$path" ] || [ -L "$path" ]; } && [ ! -f "$path" ]; then
+        fatal "Firmware destination ${path} exists but is not a regular file; refusing to replace it. Remove it or point it at a regular file."
+    fi
+}
+
+## Descriptor-based atomic install. CHV_DATA_DIR is owned and writable by the
+## chv service user, so no path-based staging (mktemp directory, `$dest.new.$$`)
+## is safe: the user can rename a root-owned path away and substitute a symlink.
+## Instead unlink $dest, create it with an exclusive (O_EXCL via noclobber)
+## descriptor, write the source through that descriptor, and verify/chown/chmod
+## through /proc/self/fd so only the open inode is touched. expected_size and
+## expected_sha (optional) are checked through the held descriptor before any
+## privileged metadata operation; failure messages print only the expected
+## value, never content read back from an attacker-swappable pathname. After
+## closing, fail closed unless $dest is still the same regular non-symlink
+## inode. remove_src=1 deletes a caller-owned download temp after it is valid.
+firmware_atomic_install() {
+    local src="$1" dest="$2" remove_src="${3:-0}"
+    local expected_size="${4:-}" expected_sha="${5:-}"
+    local fd ino now actual had_noclobber
+
+    if { [ -e "$dest" ] || [ -L "$dest" ]; } && [ ! -f "$dest" ]; then
+        if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
+        fatal "Firmware destination ${dest} exists but is not a regular file; refusing to replace it. Remove it or point it at a regular file."
+    fi
+
+    if [ -e "$dest" ] || [ -L "$dest" ]; then
+        if ! rm -f -- "$dest"; then
+            if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
+            fatal "Failed to remove the existing firmware at ${dest}; aborting install."
+        fi
+    fi
+
+    case $- in
+        *C*) had_noclobber=1 ;;
+        *) had_noclobber=0; set -C ;;
+    esac
+    if ! exec {fd}>"$dest"; then
+        [ "$had_noclobber" = "1" ] || set +C
+        if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
+        fatal "Failed to create ${dest} exclusively (a file or symlink appeared); aborting install."
+    fi
+    [ "$had_noclobber" = "1" ] || set +C
+
+    if ! cat -- "$src" >&"$fd"; then
+        exec {fd}>&-
+        rm -f -- "$dest"
+        if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
+        fatal "Failed to write firmware to ${dest}; aborting install."
+    fi
+
+    # Verify through the held descriptor: the destination pathname can already
+    # point somewhere else (a root-only victim), so never stat/hash it here.
+    if [ -n "$expected_size" ]; then
+        if ! actual=$(stat -Lc '%s' "/proc/self/fd/$fd"); then
+            exec {fd}>&-
+            rm -f -- "$dest"
+            if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
+            fatal "Failed to stat the firmware written to ${dest}; aborting install."
+        fi
+        if [ "$actual" -ne "$expected_size" ]; then
+            exec {fd}>&-
+            rm -f -- "$dest"
+            if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
+            fatal "Firmware written to ${dest} does not match the expected ${expected_size}-byte artifact; aborting install."
+        fi
+    fi
+    if [ -n "$expected_sha" ]; then
+        if ! actual=$(sha256sum "/proc/self/fd/$fd" | awk '{print $1}'); then
+            exec {fd}>&-
+            rm -f -- "$dest"
+            if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
+            fatal "Failed to digest the firmware written to ${dest}; aborting install."
+        fi
+        if [ "$actual" != "$expected_sha" ]; then
+            exec {fd}>&-
+            rm -f -- "$dest"
+            if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
+            fatal "Firmware written to ${dest} does not match the expected sha256 ${expected_sha}; aborting install."
+        fi
+    fi
+    if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
+
+    if ! ino=$(stat -Lc '%d:%i' "/proc/self/fd/$fd"); then
+        exec {fd}>&-
+        rm -f -- "$dest"
+        fatal "Failed to stat the open firmware file for ${dest}; aborting install."
+    fi
+    if ! chown "${CHV_USER}:${CHV_USER}" "/proc/self/fd/$fd"; then
+        exec {fd}>&-
+        rm -f -- "$dest"
+        fatal "Failed to set firmware ownership ${CHV_USER}:${CHV_USER} on ${dest}; aborting install."
+    fi
+    if ! chmod 0644 "/proc/self/fd/$fd"; then
+        exec {fd}>&-
+        rm -f -- "$dest"
+        fatal "Failed to set firmware mode 0644 on ${dest}; aborting install."
+    fi
+    exec {fd}>&-
+
+    # Only the inode identity is compared; with the content already verified
+    # through the descriptor, do not reopen the pathname for size/digest.
+    if [ -L "$dest" ] || [ ! -f "$dest" ]; then
+        rm -f -- "$dest"
+        fatal "Firmware destination ${dest} was replaced during install; aborting."
+    fi
+    if ! now=$(stat -c '%d:%i' "$dest" 2>/dev/null); then
+        rm -f -- "$dest"
+        fatal "Firmware destination ${dest} disappeared during install; aborting."
+    fi
+    if [ "$now" != "$ino" ]; then
+        fatal "Firmware destination ${dest} changed identity during install; aborting (inspect it manually)."
+    fi
+}
+
+install_firmware() {
+    if [ "$CHV_ARCH" != "amd64" ]; then
+        # The pin is the x86_64 CLOUDHV.fd asset. Do not install a wrong-arch
+        # artifact; the release pipeline has no arm64 CHV assets today either.
+        warn "quick-install provisioned firmware only for amd64 (${FIRMWARE_ASSET} ${FIRMWARE_RELEASE}); skipping on ${CHV_ARCH}."
+        warn "It does not install a native firmware for this architecture; install a verified native firmware at ${FIRMWARE_PATH} manually."
+        return
+    fi
+
+    info "Checking for Cloud Hypervisor edk2 UEFI firmware..."
+
+    # A directory, symlink to a directory, broken symlink, device or socket is
+    # not a usable firmware file. Refuse instead of unlinking/replacing it; a
+    # symlink to a regular file is replaced as a link by the exclusive write.
+    firmware_reject_non_regular_destination "$FIRMWARE_PATH"
+
+    local replace_mismatch=0
+    if [ -f "$FIRMWARE_PATH" ]; then
+        if firmware_keep_if_matching "$FIRMWARE_PATH"; then
+            info "Firmware at ${FIRMWARE_PATH} matches the pinned ${FIRMWARE_RELEASE} (${FIRMWARE_ASSET}); keeping it (${CHV_USER}:${CHV_USER} 0644)."
+            return
+        fi
+        replace_mismatch=1
+        warn "Firmware at ${FIRMWARE_PATH} is not the pinned ${FIRMWARE_RELEASE} (${FIRMWARE_ASSET}) with ${CHV_USER}:${CHV_USER} 0644."
+        warn "Expected ${FIRMWARE_SIZE} bytes with sha256 ${FIRMWARE_SHA256};"
+        warn "replacing it with the verified pinned artifact."
+    fi
+
+    info "Downloading Cloud Hypervisor edk2 UEFI firmware ${FIRMWARE_RELEASE} (${FIRMWARE_ASSET}) ..."
+    info "URL: ${FIRMWARE_URL}"
+
+    local fw_tmp
+    fw_tmp=$(mktemp)
+    if ! curl -fsSL --retry 3 --retry-delay 5 "$FIRMWARE_URL" -o "$fw_tmp"; then
+        rm -f "$fw_tmp"
+        if [ "$replace_mismatch" = "1" ]; then
+            fatal "Failed to download the pinned firmware from ${FIRMWARE_URL}; the existing firmware at ${FIRMWARE_PATH} is not the pinned ${FIRMWARE_RELEASE} artifact and was left untouched. Fix network access and re-run."
+        fi
+        warn "Failed to download firmware from ${FIRMWARE_URL}"
+        warn "No firmware will be present at ${FIRMWARE_PATH}: firmware-boot VMs will fail to start."
+        return
+    fi
+
+    local fw_bytes
+    if ! fw_bytes=$(stat -c%s "$fw_tmp"); then
+        rm -f "$fw_tmp"
+        fatal "Failed to stat the firmware download at ${fw_tmp}; aborting install."
+    fi
+    if [ "$fw_bytes" -ne "$FIRMWARE_SIZE" ]; then
+        rm -f "$fw_tmp"
+        fatal "Firmware ${FIRMWARE_RELEASE} (${FIRMWARE_ASSET}) size mismatch: expected ${FIRMWARE_SIZE} bytes, got ${fw_bytes}; aborting install."
+    fi
+    local fw_sha
+    if ! fw_sha=$(sha256sum "$fw_tmp" | awk '{print $1}'); then
+        rm -f "$fw_tmp"
+        fatal "Failed to digest the firmware download at ${fw_tmp}; aborting install."
+    fi
+    if [ "$fw_sha" != "$FIRMWARE_SHA256" ]; then
+        rm -f "$fw_tmp"
+        fatal "Firmware ${FIRMWARE_RELEASE} (${FIRMWARE_ASSET}) digest mismatch (expected ${FIRMWARE_SHA256}, got ${fw_sha}); aborting install."
+    fi
+
+    # Exclusive descriptor write: expected size and digest are verified through
+    # the held descriptor, and the download temp is removed after the content
+    # is valid. The destination pathname is never reopened for size/digest (it
+    # is chv-writable and could point at a root-only file).
+    firmware_atomic_install "$fw_tmp" "$FIRMWARE_PATH" 1 "$FIRMWARE_SIZE" "$FIRMWARE_SHA256"
+
+    if [ "$replace_mismatch" = "1" ]; then
+        info "Mismatched firmware replaced with the verified pin (${FIRMWARE_SIZE} bytes) -> ${FIRMWARE_PATH}"
+    else
+        info "Firmware downloaded and verified (${FIRMWARE_SIZE} bytes) -> ${FIRMWARE_PATH}"
     fi
 }
 
@@ -2223,6 +2499,7 @@ main() {
     install_artifacts
     ensure_runtime_contract
     install_cloud_hypervisor
+    install_firmware
     # Resolve/persist the node id before minting the enrollment client cert:
     # its CN/SAN must equal the node id the inventory asserts.
     resolve_node_id

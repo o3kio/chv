@@ -186,6 +186,19 @@ jobs:
         # covers unknown roles, missing inputs, and mixed all-in-one/role flags.
         run: ./tests/scripts/install-role-negative.sh
 
+      - name: Installer firmware pin contract
+        # Offline guard for #1002: the shipped firmware must stay on the
+        # Cloud Hypervisor edk2 UEFI pin (URL, digest and size per arch), and a
+        # wrong-size/wrong-digest body must fail closed with no destination
+        # firmware. curl is stubbed, so this needs no network.
+        run: ./tests/scripts/install-firmware-pin.sh
+
+      - name: Quick-installer firmware pin contract
+        # Offline guard for #1002 on the supported quick-install path: the same
+        # pin, upgrade-safe keep/replace, and fail-closed destination handling.
+        # quick-install.sh is sourced with a stubbed curl; no network.
+        run: ./tests/scripts/quick-install-firmware-pin.sh
+
       - name: Multi-host PKI and role-config contract
         # Offline contract for the three-CA generator, bootstrap credential,
         # mint helper, and the TOMLs rendered by the role installer.

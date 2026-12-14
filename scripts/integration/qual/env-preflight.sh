@@ -7,7 +7,8 @@
 # Verifies / provides:
 #   - root + /dev/kvm
 #   - cloud-hypervisor v53.0 (pinned) at /usr/bin/cloud-hypervisor
-#   - rust-hypervisor-firmware 0.5.0 (pinned) under CHV_QUAL_ROOT
+#   - Cloud Hypervisor edk2 UEFI firmware ch-97eeb7b09 (pinned, x86_64)
+#     under CHV_QUAL_ROOT, re-verified and replaced when it differs
 #   - Ubuntu noble cloud image (qcow2) under CHV_QUAL_ROOT
 #   - host tools: openssl, curl, python3, htpasswd (apache2-utils), jq
 #   - records component digests for the evidence doc
@@ -18,7 +19,6 @@
 # Environment:
 #   CHV_QUAL_ROOT   persistent root (default: /var/lib/chv/qual)
 #   CHV_VERSION     pinned cloud-hypervisor version (default: v53.0)
-#   FW_VERSION      pinned rust-hypervisor-firmware version (default: 0.5.0)
 #   GUEST_IMAGE     guest seed filename (default: noble-server-cloudimg-amd64.img)
 
 set -euo pipefail
@@ -38,14 +38,22 @@ source "${SCRIPT_DIR}/lib.sh"
 
 CHV_QUAL_ROOT="${CHV_QUAL_ROOT:-/var/lib/chv/qual}"
 CHV_VERSION="${CHV_VERSION:-v53.0}"
-FW_VERSION="${FW_VERSION:-0.5.0}"
 GUEST_IMAGE="${GUEST_IMAGE:-noble-server-cloudimg-amd64.img}"
 
 CHV_URL="https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/${CHV_VERSION}/cloud-hypervisor-static"
-# NOTE: the firmware repository was renamed (rust-hypervisor-fw →
-# rust-hypervisor-firmware); the asset URL below is the current one,
-# verified reachable 2026-09-30 (prompt-04 plan §2).
-FW_URL="https://github.com/cloud-hypervisor/rust-hypervisor-firmware/releases/download/${FW_VERSION}/hypervisor-fw"
+# Cloud Hypervisor v53.0 static-binary digest; same qualified pin as
+# scripts/install.sh (docs/evidence/vmm-requalification/v53.0/). The binary is
+# verified in a root-only temp before it is installed under root-owned
+# /usr/bin, so the chv-writable qual tree is never used as a root source.
+CHV_STATIC_SHA256="448af3d4e59b22c2987f7df94c213ad40fb53a10d437e42b5ee6c4fce7c29ecc"
+# Cloud Hypervisor edk2 UEFI firmware pin (#1002). The qualification lanes
+# are x86_64, so only the CLOUDHV.fd asset is pinned here. Size and digest
+# move with the release tag; both are verified before any artifact is used.
+FW_RELEASE="ch-97eeb7b09"
+FW_ASSET="CLOUDHV.fd"
+FW_SIZE=4194304
+FW_SHA256="dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624"
+FW_URL="https://github.com/cloud-hypervisor/edk2/releases/download/${FW_RELEASE}/${FW_ASSET}"
 GUEST_URL="https://cloud-images.ubuntu.com/noble/current/${GUEST_IMAGE}"
 
 IMAGES_DIR="${CHV_QUAL_ROOT}/images"
@@ -117,10 +125,35 @@ fi
 # ---------------------------------------------------------------------------
 mkdir -p "$IMAGES_DIR" "${CHV_QUAL_ROOT}/bin"
 
+# Download to a root-only 0600 temp, verify the pinned static digest, then
+# install under root-owned /usr/bin. A cache under CHV_QUAL_ROOT is chv-writable
+# and must never be a root source (or a file copied into /usr/bin): a swap
+# would give the chv user root code execution or disclose a root-only file.
+qual_install_cloud_hypervisor() {
+    local tmp chv_sha
+    tmp="$(mktemp /tmp/chv-qual-ch.XXXXXXXX)"
+    if ! curl -fsSL --retry 3 -o "$tmp" "$CHV_URL"; then
+        rm -f -- "$tmp"
+        qual_die "failed to download cloud-hypervisor ${CHV_VERSION}; refusing to install an unverified binary"
+    fi
+    if ! chv_sha="$(sha256_of "$tmp")"; then
+        rm -f -- "$tmp"
+        qual_die "failed to digest the cloud-hypervisor download"
+    fi
+    if [ "$chv_sha" != "$CHV_STATIC_SHA256" ]; then
+        rm -f -- "$tmp"
+        qual_die "cloud-hypervisor ${CHV_VERSION} digest mismatch: expected ${CHV_STATIC_SHA256}"
+    fi
+    if ! install -m 0755 "$tmp" /usr/bin/cloud-hypervisor; then
+        rm -f -- "$tmp"
+        qual_die "failed to install cloud-hypervisor to /usr/bin/cloud-hypervisor"
+    fi
+    rm -f -- "$tmp"
+}
+
 if [ ! -x /usr/bin/cloud-hypervisor ]; then
     qual_info "downloading cloud-hypervisor ${CHV_VERSION} ..."
-    curl -fsSL --retry 3 -o "${CHV_QUAL_ROOT}/bin/cloud-hypervisor" "$CHV_URL"
-    install -m 0755 "${CHV_QUAL_ROOT}/bin/cloud-hypervisor" /usr/bin/cloud-hypervisor
+    qual_install_cloud_hypervisor
 fi
 
 CHV_INSTALLED="$(/usr/bin/cloud-hypervisor --version 2>/dev/null | head -1 || true)"
@@ -128,8 +161,7 @@ case "$CHV_INSTALLED" in
     *"$CHV_VERSION"*) qual_pass "cloud-hypervisor pinned version: ${CHV_INSTALLED}" ;;
     *)
         qual_info "installed cloud-hypervisor is '${CHV_INSTALLED}' — reinstalling pinned ${CHV_VERSION}"
-        curl -fsSL --retry 3 -o "${CHV_QUAL_ROOT}/bin/cloud-hypervisor" "$CHV_URL"
-        install -m 0755 "${CHV_QUAL_ROOT}/bin/cloud-hypervisor" /usr/bin/cloud-hypervisor
+        qual_install_cloud_hypervisor
         CHV_INSTALLED="$(/usr/bin/cloud-hypervisor --version 2>/dev/null | head -1)"
         case "$CHV_INSTALLED" in
             *"$CHV_VERSION"*) qual_pass "cloud-hypervisor pinned version: ${CHV_INSTALLED}" ;;
@@ -140,24 +172,216 @@ esac
 qual_info "cloud-hypervisor sha256: $(sha256_of /usr/bin/cloud-hypervisor)"
 
 # ---------------------------------------------------------------------------
-# 4. rust-hypervisor-firmware (pinned)
+# 4. Cloud Hypervisor edk2 UEFI firmware (pinned, upgrade-safe)
 # ---------------------------------------------------------------------------
-FW_PATH="${CHV_QUAL_ROOT}/hypervisor-fw"
-if [ ! -s "$FW_PATH" ]; then
-    qual_info "downloading rust-hypervisor-firmware ${FW_VERSION} ..."
-    curl -fsSL --retry 3 -o "$FW_PATH" "$FW_URL"
-fi
-FW_SHA="$(sha256_of "$FW_PATH")"
-qual_pass "rust-hypervisor-firmware ${FW_VERSION} present (sha256 ${FW_SHA})"
-# M2.5 recorded this firmware digest with the prefix 4a0a1e97 — assert the
-# same artifact is in use.
-case "$FW_SHA" in
-    4a0a1e97*) qual_pass "firmware digest matches the M2.5-recorded prefix (4a0a1e97…)" ;;
-    *) qual_warn "firmware digest prefix differs from the M2.5 record (4a0a1e97…): ${FW_SHA}" ;;
-esac
-install -m 0644 "$FW_PATH" /var/lib/chv/hypervisor-fw 2>/dev/null || {
-    mkdir -p /var/lib/chv && install -m 0644 "$FW_PATH" /var/lib/chv/hypervisor-fw
+# Truncate the root-only mktemp in place so the fallback download reuses the
+# same 0600 root-owned inode instead of recreating it under root's umask.
+qual_reset_fw_tmp() {
+    local dest="$1"
+    if ! truncate -s 0 -- "$dest"; then
+        qual_die "failed to reset the root-only firmware temp; refusing to continue"
+    fi
 }
+
+# An upgraded runner may still carry the legacy rust-hypervisor-firmware
+# 0.5.0 artifact (134536 bytes), which reports Running but does not boot the
+# stock cloud image (#1002). The cache path is chv-writable, so the open and
+# read happen in a timeout-bounded child: a pathname stat followed by an open
+# is racy, and a racing symlink-to-FIFO with no writer would otherwise block
+# root indefinitely. The child checks the opened descriptor type and writes at
+# most FW_SIZE+1 bytes to the root-only temp. The parent verifies exact
+# size/digest on that temp. On failure the temp is truncated in place, never
+# unlinked: the fallback curl must reuse the mktemp 0600 root-owned inode
+# instead of recreating the path under root's umask. Reopening the chv-writable
+# pathname after the check would copy a root-only victim, and mismatch messages
+# print only expected values.
+# Returns 0 when staged, 1 when the cache is absent, 2 when it is unusable.
+qual_stage_cached_firmware() {
+    local src="$1" dest="$2" actual_size actual_sha
+    if [ ! -e "$src" ] && [ ! -L "$src" ]; then
+        return 1
+    fi
+    # Fast-path reject for the common non-regular case; the child below is the
+    # race-safe part.
+    if [ "$(stat -Lc '%F' "$src" 2>/dev/null)" != "regular file" ]; then
+        qual_reset_fw_tmp "$dest"
+        return 2
+    fi
+    if ! timeout "${QUAL_FW_OPEN_TIMEOUT:-10}" bash -c '
+        set -eu
+        exec {fd}<"$1" || exit 3
+        [ "$(stat -Lc "%F" "/proc/self/fd/$fd" 2>/dev/null)" = "regular file" ] || exit 3
+        exec head -c "$2" "/proc/self/fd/$fd"
+    ' _ "$src" "$((FW_SIZE + 1))" > "$dest" 2>/dev/null; then
+        qual_reset_fw_tmp "$dest"
+        return 2
+    fi
+    if ! actual_size=$(stat -c%s "$dest" 2>/dev/null); then
+        qual_reset_fw_tmp "$dest"
+        return 2
+    fi
+    if [ "$actual_size" -ne "$FW_SIZE" ]; then
+        qual_reset_fw_tmp "$dest"
+        return 2
+    fi
+    if ! actual_sha=$(sha256sum "$dest" 2>/dev/null | awk '{print $1}'); then
+        qual_reset_fw_tmp "$dest"
+        return 2
+    fi
+    if [ "$actual_sha" != "$FW_SHA256" ]; then
+        qual_reset_fw_tmp "$dest"
+        return 2
+    fi
+    return 0
+}
+
+# Descriptor-based atomic write. CHV_QUAL_ROOT is under /var/lib/chv, which the
+# chv service user can write, so a predictable `.part` path or an
+# `install` copy can be swapped/raced. Unlink the destination, create it with
+# an exclusive descriptor (noclobber => O_EXCL), write through the descriptor,
+# verify expected size/digest through the held descriptor, chmod through
+# /proc/self/fd, then compare the destination inode. Failure messages print
+# only expected values, never content read from a swappable pathname.
+# remove_src=1 deletes a caller-owned download temp after it is valid.
+qual_atomic_install() {
+    local src="$1" dest="$2" remove_src="${3:-0}"
+    local expected_size="${4:-}" expected_sha="${5:-}"
+    local fd ino now actual had_noclobber
+
+    if { [ -e "$dest" ] || [ -L "$dest" ]; } && [ ! -f "$dest" ]; then
+        if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
+        qual_die "firmware destination ${dest} is not a regular file; refusing to replace it"
+    fi
+    if [ -e "$dest" ] || [ -L "$dest" ]; then
+        if ! rm -f -- "$dest"; then
+            if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
+            qual_die "failed to remove existing firmware at ${dest}"
+        fi
+    fi
+
+    case $- in
+        *C*) had_noclobber=1 ;;
+        *) had_noclobber=0; set -C ;;
+    esac
+    if ! exec {fd}>"$dest"; then
+        [ "$had_noclobber" = 1 ] || set +C
+        if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
+        qual_die "failed to create ${dest} exclusively (a file or symlink appeared)"
+    fi
+    [ "$had_noclobber" = "1" ] || set +C
+
+    if ! cat -- "$src" >&"$fd"; then
+        exec {fd}>&-
+        rm -f -- "$dest"
+        if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
+        qual_die "failed to write firmware to ${dest}"
+    fi
+
+    if [ -n "$expected_size" ]; then
+        if ! actual=$(stat -Lc '%s' "/proc/self/fd/$fd"); then
+            exec {fd}>&-
+            rm -f -- "$dest"
+            if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
+            qual_die "failed to stat the firmware written to ${dest}"
+        fi
+        if [ "$actual" -ne "$expected_size" ]; then
+            exec {fd}>&-
+            rm -f -- "$dest"
+            if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
+            qual_die "firmware written to ${dest} does not match the expected ${expected_size}-byte artifact"
+        fi
+    fi
+    if [ -n "$expected_sha" ]; then
+        if ! actual=$(sha256sum "/proc/self/fd/$fd" | awk '{print $1}'); then
+            exec {fd}>&-
+            rm -f -- "$dest"
+            if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
+            qual_die "failed to digest the firmware written to ${dest}"
+        fi
+        if [ "$actual" != "$expected_sha" ]; then
+            exec {fd}>&-
+            rm -f -- "$dest"
+            if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
+            qual_die "firmware written to ${dest} does not match the expected sha256 ${expected_sha}"
+        fi
+    fi
+    if [ "$remove_src" = "1" ]; then rm -f -- "$src"; fi
+
+    if ! ino=$(stat -Lc '%d:%i' "/proc/self/fd/$fd"); then
+        exec {fd}>&-
+        rm -f -- "$dest"
+        qual_die "failed to stat the open firmware file for ${dest}"
+    fi
+    if ! chmod 0644 "/proc/self/fd/$fd"; then
+        exec {fd}>&-
+        rm -f -- "$dest"
+        qual_die "failed to set firmware mode 0644 on ${dest}"
+    fi
+    exec {fd}>&-
+
+    if [ -L "$dest" ] || [ ! -f "$dest" ]; then
+        rm -f -- "$dest"
+        qual_die "firmware destination ${dest} was replaced during install"
+    fi
+    if ! now=$(stat -c '%d:%i' "$dest" 2>/dev/null); then
+        rm -f -- "$dest"
+        qual_die "firmware destination ${dest} disappeared during install"
+    fi
+    if [ "$now" != "$ino" ]; then
+        qual_die "firmware destination ${dest} changed identity during install (inspect it manually)"
+    fi
+}
+
+FW_PATH="${CHV_QUAL_ROOT}/hypervisor-fw"
+if [ "$(uname -m)" != "x86_64" ]; then
+    qual_die "the qualification firmware pin (${FW_ASSET} ${FW_RELEASE}) is x86_64-only"
+fi
+# One root-only 0600 temp feeds both installs. The cache lives under the
+# chv-writable qual tree, so it is read in a timeout-bounded child, the copy is
+# verified in FW_TMP, and the chv-writable pathname is never used directly as
+# the source for the root install: a swap to /etc/shadow after the check would
+# otherwise be copied to a chv-readable path. On a cache failure the mktemp
+# inode is truncated in place, never unlinked, so the pinned download below
+# reuses the same 0600 root-owned file instead of recreating it under root's
+# umask. Mismatch messages print only expected values.
+FW_TMP="$(mktemp /tmp/chv-qual-fw.XXXXXXXX)"
+trap 'rm -f -- "${FW_TMP:-}"' EXIT
+if qual_stage_cached_firmware "$FW_PATH" "$FW_TMP"; then
+    qual_info "cached firmware matches pinned ${FW_RELEASE}; staged a root-only verified copy"
+else
+    cache_rc=$?
+    if [ "$cache_rc" -eq 2 ]; then
+        qual_warn "could not use the cached firmware at ${FW_PATH} as the pinned ${FW_RELEASE} (${FW_ASSET}); downloading the pin"
+    fi
+    qual_info "downloading Cloud Hypervisor edk2 UEFI firmware ${FW_RELEASE} (${FW_ASSET}) ..."
+    # curl opens O_TRUNC, so this reuses the existing 0600 root-owned inode.
+    if ! curl -fsSL --retry 3 -o "$FW_TMP" "$FW_URL"; then
+        qual_die "failed to download pinned firmware ${FW_URL}; refusing to continue with an unverified artifact"
+    fi
+fi
+if ! FW_BYTES="$(stat -c%s "$FW_TMP")"; then
+    qual_die "failed to stat the firmware temp at ${FW_TMP}"
+fi
+if [ "$FW_BYTES" -ne "$FW_SIZE" ]; then
+    qual_die "firmware size mismatch: expected ${FW_SIZE} bytes"
+fi
+if ! FW_SHA="$(sha256_of "$FW_TMP")"; then
+    qual_die "failed to digest the firmware temp at ${FW_TMP}"
+fi
+if [ "$FW_SHA" != "$FW_SHA256" ]; then
+    qual_die "firmware digest mismatch: expected ${FW_SHA256}"
+fi
+qual_pass "firmware temp verified (${FW_RELEASE}, ${FW_ASSET}, size ${FW_SIZE}, sha256 ${FW_SHA256})"
+
+mkdir -p /var/lib/chv
+# Both installs are content-verified through the writer's held descriptor. The
+# cache is a convenience for the next run, never a root source, and neither
+# installed pathname is re-hashed after the write (it is chv-writable and could
+# point at a root-only file).
+qual_atomic_install "$FW_TMP" "$FW_PATH" 0 "$FW_SIZE" "$FW_SHA256"
+qual_atomic_install "$FW_TMP" /var/lib/chv/hypervisor-fw 1 "$FW_SIZE" "$FW_SHA256"
+qual_pass "firmware cache updated from the verified temp (${FW_PATH})"
+qual_pass "installed verified firmware to /var/lib/chv/hypervisor-fw (sha256 ${FW_SHA256})"
 
 # ---------------------------------------------------------------------------
 # 5. Guest seed image (Ubuntu noble cloud image)

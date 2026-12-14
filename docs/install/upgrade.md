@@ -330,6 +330,40 @@ a migration you own. A package install over an `install.sh` layout is not a
 qualified upgrade path: `postinstall` syncs legacy migration files, but the
 `/opt/chv` tree, nginx edge, and installer-written config are not converted.
 
+### Firmware artifact on upgrade (#1002)
+
+The supported firmware profile changed from rust-hypervisor-firmware 0.5.0
+(134536 bytes, a BIOS-style boot path that could report `Running` without the
+guest executing) to the Cloud Hypervisor edk2 UEFI build `ch-97eeb7b09`. The
+installer is upgrade-safe: on every run it re-verifies
+`/var/lib/chv/hypervisor-fw` against the pinned size and SHA-256, keeps a
+matching file that already has `chv:chv` `0644` (a wrongly-owned/moded match is
+reinstalled), and, when the file differs (including the legacy 0.5.0
+artifact), replaces it with the verified pinned download. A replacement that
+cannot be downloaded and verified aborts the install rather than leaving an
+unknown firmware in place. `--wipe` preserves the firmware path, so the next
+installer run performs that re-verification.
+
+Package-only hosts are not touched by `install.sh`. Replace the file manually
+from the [Cloud Hypervisor edk2 `ch-97eeb7b09` release](https://github.com/cloud-hypervisor/edk2/releases/tag/ch-97eeb7b09):
+
+| Architecture | Asset | Size (bytes) | SHA-256 |
+|---|---|---|---|
+| x86_64 | `CLOUDHV.fd` | 4194304 | `dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624` |
+| aarch64 | `CLOUDHV_EFI.fd` | 3145728 | `13cf4eddc44f3fac4e223b54bcf958de99539297fee8b61cca2605ab5b5009fb` |
+
+Verify the size and digest, then install it as `/var/lib/chv/hypervisor-fw`
+(mode `0644`, owner `chv:chv`) and restart `chv-agent` and `chv-stord` so
+respawned VMMs pick it up. Running `install.sh` or `quick-install.sh` on the
+host performs the same pinned download and size/digest check (quick install is
+x86_64-only for this artifact and skips with a warning elsewhere). The
+`postinstall` script only warns when the file is missing or is the small legacy
+artifact; it never fails the package install.
+
+Firmware-boot images must carry an EFI system partition and bootloader after
+this change; images with only a BIOS boot partition need explicit direct-kernel
+boot, and there is no silent fallback between the modes.
+
 ### `scripts/quick-install.sh`
 
 Re-running the script on a host it configured upgrades in place: it preserves

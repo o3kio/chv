@@ -174,15 +174,54 @@ gpg --verify "chv-<version>-linux-amd64.tar.gz.sha256.sig" \
 The key, fingerprint, download commands, and expected output are in
 [Verify Release Artifacts](../release/verify-release-artifacts.md).
 
-**Firmware and base image.** `install.sh` downloads rust-hypervisor-firmware
-0.5.0 to `/var/lib/chv/hypervisor-fw` and verifies it against a pinned SHA-256.
-A firmware build placed at `/root/CLOUDHV.fd` wins over the pinned download and
-is copied **without a digest check**; an existing
-`/var/lib/chv/hypervisor-fw` is also reused without re-verification. If the
-download fails, or no digest is pinned for the architecture, the install
-continues with a warning and VMs that
-request firmware fail to start with
-`firmware not found: /var/lib/chv/hypervisor-fw`. The Ubuntu noble base image
+**Firmware and base image.** `install.sh` downloads the pinned Cloud Hypervisor
+edk2 UEFI firmware (`ch-97eeb7b09`: `CLOUDHV.fd` on x86_64, `CLOUDHV_EFI.fd` on
+aarch64) to `/var/lib/chv/hypervisor-fw` and verifies it against a pinned
+SHA-256 **and** expected size. A size or digest mismatch fails the install and
+leaves no firmware at the destination. A firmware build placed at
+`/root/CLOUDHV.fd` wins over the pinned download and is copied **without a
+digest check** (the installer logs it as an unchecked local override).
+
+An existing `/var/lib/chv/hypervisor-fw` is re-verified on every run: it is
+opened once and its type, size and digest are checked through that held
+descriptor. It is kept only when it already has the exact service metadata
+(`chv:chv` `0644`); the keep path performs no `chown`/`chmod` at all, so a
+pathname swapped before or during the check cannot redirect a privileged
+operation and a matching but wrongly-owned/moded file is simply reinstalled. If
+it does not match (for example the legacy 134536-byte
+rust-hypervisor-firmware artifact from an older install) the installer replaces
+it with the verified pinned download, written through an exclusive (O_EXCL)
+descriptor: the destination is unlinked, recreated exclusively, written, and
+its expected size and digest verified through the open descriptor before the
+inode is chowned/chmodded. Failure messages print only the expected size/digest,
+never bytes read back from the `chv`-writable pathname. After close the installer
+compares the destination inode identity only — it never reopens that pathname
+for size or digest — and fails closed if the inode changed during the write.
+The `chv`-writable data directory therefore has no staging path to rename or
+replace. If that replacement cannot be downloaded and verified, the install
+aborts with an explicit error rather than keeping an unknown firmware. On a
+host with no firmware, a failed download still only
+warns; VMs that request firmware then fail to start with
+`firmware not found: /var/lib/chv/hypervisor-fw`.
+
+The `/root/CLOUDHV.fd` override uses the same exclusive writer: its source size
+is checked through the held destination descriptor, with no digest check and no
+pathname re-stat after close.
+
+`scripts/quick-install.sh` provisions the same artifact through the same
+contract: it pins `ch-97eeb7b09` / `CLOUDHV.fd` / 4194304 bytes / the SHA-256
+above, keeps a pin-identical file only when it already has `chv:chv` `0644`
+(metadata check, no privileged operation), and replaces a mismatch through the
+same exclusive-descriptor write with descriptor-side size/digest verification
+and a post-close inode check, aborting if a replacement cannot be verified. The pin is
+the x86_64 asset, so quick install warns and skips firmware provisioning on
+non-amd64 hosts instead of installing a wrong-architecture file; it does not
+honour the `/root/CLOUDHV.fd` override (that is an `install.sh` escape hatch).
+
+Firmware boot is UEFI: the image must carry an EFI system partition and a
+bootloader. Images that only have a BIOS boot partition need explicit
+direct-kernel boot; there is no silent fallback between firmware and
+direct-kernel modes. The Ubuntu noble base image
 is downloaded from `cloud-images.ubuntu.com` and is checked only when
 `INSTALL_CHV_BASE_IMAGE_SHA256` is set; an existing
 `/var/lib/chv/images/ubuntu-noble-amd64.img` is reused and verified when that

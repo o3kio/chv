@@ -252,6 +252,11 @@ host:
 curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/quick-install.sh | sudo bash -s -- --version 0.4.0-rc.18 --dry-run
 ```
 
+The installer also provisions the pinned Cloud Hypervisor edk2 UEFI firmware
+(`ch-97eeb7b09`, x86_64 `CLOUDHV.fd`) at `/var/lib/chv/hypervisor-fw`, verifying
+size and SHA-256 and replacing a legacy artifact; see
+[install/installer-reference.md](install/installer-reference.md#trust-and-verification).
+
 See [install/quickstart.md](install/quickstart.md) for the mode comparison and
 [install/installer-reference.md](install/installer-reference.md) for flags,
 uninstall/purge, and the 0.4.0 floor.

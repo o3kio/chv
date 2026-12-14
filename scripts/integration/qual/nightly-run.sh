@@ -352,10 +352,11 @@ echo "[qual-nightly] sweeping stale qualification state from a previous lane"
 sweep_stale_qual_state
 require_qual_ports_free
 
-# The stock Ubuntu cloud image cannot boot through the CHV firmware chain
-# (GRUB's LABEL= root needs an initramfs the shim/firmware path never
-# delivers). All recorded M4.3–M4.8 evidence used the patched image, so the
-# nightly lane must build and use it too. Keep the stock name in one variable
+# All recorded M4.3–M4.8 evidence used the patched image, so the nightly lane
+# builds and uses it too, for continuity. The patch is qualification
+# scaffolding (root=/dev/vda1, no initrd); since #1002 the shipped profile is
+# Cloud Hypervisor edk2 UEFI (ch-97eeb7b09), which can boot the stock image,
+# and the image keeps its ESP either way. Keep the stock name in one variable
 # so preflight downloads (L1) and the patch step use the same file.
 STOCK_GUEST_IMAGE="${STOCK_GUEST_IMAGE:-noble-server-cloudimg-amd64.img}"
 

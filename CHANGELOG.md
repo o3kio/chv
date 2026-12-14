@@ -36,6 +36,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   still race the freed id.
 
 ### Fixed
+- **Firmware boot now uses the Cloud Hypervisor edk2 UEFI firmware (#1002).**
+  The installer pinned rust-hypervisor-firmware 0.5.0, which on the lab host
+  let `CreateVm` report success and `power_state` `Running` while the guest
+  never executed (0-byte console). `scripts/install.sh` now downloads the
+  pinned `cloud-hypervisor/edk2` build `ch-97eeb7b09` (`CLOUDHV.fd` on x86_64,
+  `CLOUDHV_EFI.fd` on aarch64), verifies its SHA-256 and expected size before
+  installing to `/var/lib/chv/hypervisor-fw`, and fails closed on a mismatch.
+  The installer is upgrade-safe: it re-verifies an existing firmware file,
+  keeps a match that already has `chv:chv` `0644` (a wrongly-owned/moded match
+  is reinstalled rather than normalised by pathname), and atomically replaces a
+  mismatch (including the legacy 134536-byte artifact) with the verified
+  download through an exclusive descriptor whose size/digest are checked on the
+  open inode; the `chv`-writable destination pathname is never reopened for
+  content. It aborts rather than keeping an unknown firmware if that download
+  cannot be verified. The
+  package postinstall warns when the file is missing or is the legacy
+  artifact; it never fails the package install.
+  `scripts/quick-install.sh` provisions the same pin through the same
+  size/digest/upgrade contract (x86_64; it warns and skips on other arches),
+  and the real-KVM `env-preflight.sh` now verifies and installs the same
+  artifact instead of overwriting it with the legacy 0.5.0 file. The harness
+  opens and reads the chv-writable cache in a timeout-bounded child that
+  checks the opened descriptor type (so a racing symlink-to-FIFO cannot block
+  root), verifies the exact size/digest in a root-only temp, and stages the
+  verified firmware into a dedicated root-only `mktemp -d
+  /tmp/chv-qual-fw.*` directory before configuring the VMM, so firmware
+  staging no longer depends on the ownership or symlink state of a
+  caller-supplied test directory. On a cache mismatch the temp is truncated in
+  place, never unlinked, so the pinned-download fallback reuses the same 0600
+  root-owned inode instead of recreating the randomized path under root's
+  umask. `--skip-cleanup` preserves that stage directory because the live
+  stack's `firmware_path` points at it. This does
+  not make the rest of the qualification tree a trust boundary: candidate
+  daemons are still staged under the chv-writable qual tree and executed as
+  root, and the guest-image `.part` path is unchanged. Deferred to #1033
+  (qualification tree is chv-writable while root stages/executes artifacts).
+  Firmware-boot images now need an EFI system partition and bootloader;
+  BIOS-only images require explicit direct-kernel boot, with no silent
+  fallback.
+  The boot-liveness guard from #1002 — do not report `Running` when the guest
+  never executes, and surface a typed boot failure — is **not** part of this
+  change; it is tracked in #1032.
 - **The audited clone-target reclaim works through the shipped `chv-stord`
   backend shape (#1014).** `chv-stord` erases the selected backend to
   `Box<dyn StorageBackend>`, and the blanket forwarding impl did not forward

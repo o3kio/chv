@@ -102,8 +102,9 @@ is never killed). That prevents an unbounded backlog of stale nightly/weekly
 runs; the replacement is visible in the Actions UI.
 
 **Prerequisites are infrastructure, not secrets.** The runner needs
-`/dev/kvm`, passwordless sudo, cloud-hypervisor, the pinned firmware/guest
-image, disk headroom, and the `chv-kvm` label. No repository secret is
+`/dev/kvm`, passwordless sudo, cloud-hypervisor, the pinned Cloud Hypervisor
+edk2 UEFI firmware (`ch-97eeb7b09`) and guest image, disk headroom, and the
+`chv-kvm` label. No repository secret is
 required. If the runner is offline the scheduled run stays **queued**; that is
 visible in the Actions UI and is never a green result. If the runner exists but
 cannot meet the prerequisites, the driver emits an `::error::` annotation and

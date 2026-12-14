@@ -274,7 +274,10 @@ if [ -x /usr/bin/chv-agent ]; then
     fi
     if [ ! -s /var/lib/chv/hypervisor-fw ]; then
         echo "chv-node: WARNING: /var/lib/chv/hypervisor-fw is missing; firmware-boot VMs will fail." >&2
-        echo "chv-node: install the pinned rust-hypervisor-firmware (see docs/DEPLOYMENT.md)." >&2
+        echo "chv-node: install the pinned Cloud Hypervisor edk2 UEFI firmware (CLOUDHV.fd; see docs/DEPLOYMENT.md)." >&2
+    elif [ "$(stat -c%s /var/lib/chv/hypervisor-fw 2>/dev/null || echo 0)" -lt 1048576 ]; then
+        echo "chv-node: WARNING: /var/lib/chv/hypervisor-fw is the legacy rust-hypervisor-firmware artifact (under 1 MiB);" >&2
+        echo "chv-node: firmware-boot VMs will not boot stock cloud images. Replace it with the pinned Cloud Hypervisor edk2 UEFI build (CLOUDHV.fd; see docs/install/upgrade.md)." >&2
     fi
     for _chv_tool in dnsmasq genisoimage qemu-img; do
         if ! command -v "$_chv_tool" >/dev/null 2>&1; then

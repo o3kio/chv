@@ -2,20 +2,24 @@
 # patch-guest-image.sh — build the bootable qualification guest image
 # (prompt-04, M4.3).
 #
-# The stock Ubuntu noble cloud image cannot boot through the CHV
-# firmware chain: GRUB passes root=LABEL=cloudimg-rootfs, and LABEL
-# resolution needs an initramfs that the shim → rust-hypervisor-fw
-# chain never delivers (the shim aborts its Mok state import on the
-# fw, so the initrd never reaches the kernel — instant
-# "VFS: Unable to mount root fs" panic; isolated and root-caused in
+# Historical rationale (M2.5): the stock Ubuntu noble cloud image could
+# not boot through the then-shipped BIOS-style firmware chain. GRUB passes
+# root=LABEL=cloudimg-rootfs, and LABEL resolution needs an initramfs that
+# the shim → rust-hypervisor-fw chain never delivered (the shim aborts its
+# Mok state import on the fw, so the initrd never reaches the kernel —
+# instant "VFS: Unable to mount root fs" panic; isolated and root-caused in
 # the M2.5 qualification, see
 # docs/evidence/production-readiness/v0.3.0-rc1/02-single-authority-cutover/
 # m2.5-kvm-qualification.md). The noble kernel has VIRTIO_BLK, EXT4 and
 # VIRTIO_NET built in, so it needs no initramfs: patching grub.cfg to
-# root=/dev/vda1 and dropping the initrd lines makes the stock image
-# boot bare. This is qualification scaffolding, not product —
-# direct-kernel boot of stock cloud images (initramfs in BootSpec) is
-# recorded as a follow-up limitation.
+# root=/dev/vda1 and dropping the initrd lines makes the stock image boot
+# bare.
+#
+# Since #1002 the shipped profile is Cloud Hypervisor edk2 UEFI
+# (ch-97eeb7b09), which can boot the stock image. This script remains
+# because the nightly and recorded M4.3–M4.8 lanes use
+# noble-qual-patched.img for continuity. It is qualification scaffolding,
+# not product.
 #
 # Output: ${CHV_QUAL_ROOT}/images/noble-qual-patched.img (qcow2), built
 # from the stock seed downloaded by env-preflight.sh. Idempotent: skips

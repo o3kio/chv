@@ -148,7 +148,9 @@ but `install.sh` still installs apt dependencies and fetches Cloud Hypervisor,
 `ch-remote`, firmware, and the Ubuntu noble base image. A truly disconnected
 host needs those pre-staged: place the base image at
 `/root/noble-server-cloudimg-amd64.img` or `/root/ubuntu-noble-amd64.img`
-(`/tmp` is not accepted), a firmware build at `/root/CLOUDHV.fd`, and the
+(`/tmp` is not accepted), the pinned Cloud Hypervisor edk2 UEFI firmware
+(`CLOUDHV.fd`, or `CLOUDHV_EFI.fd` on aarch64) — which `install.sh` also
+accepts as `/root/CLOUDHV.fd` — and the
 Cloud Hypervisor VMM plus `ch-remote` client at the v53.0 pin; set
 `INSTALL_CHV_SKIP_DEPS=1` for the apt step. There is no single offline bundle.
 

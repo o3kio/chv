@@ -147,9 +147,12 @@ scenarios:
 
 `scripts/integration/qual/nightly-run.sh` calls
 `env-preflight.sh --stage-binaries` (release build from a clean checkout,
-pinned cloud-hypervisor/firmware/guest image), then `patch-guest-image.sh`
-(the stock cloud image cannot boot through the CHV firmware chain; all
-M4.3–M4.8 evidence used `noble-qual-patched.img`), and runs each scenario
+pinned cloud-hypervisor/firmware/guest image — the firmware pin is the Cloud
+Hypervisor edk2 UEFI build `ch-97eeb7b09`, verified by size and SHA-256 on
+every run), then `patch-guest-image.sh` (all M4.3–M4.8 evidence used
+`noble-qual-patched.img`, so the lane keeps building it for continuity; the
+stock image now boots through the edk2 UEFI profile and keeps its ESP), and
+runs each scenario
 through `deploy.sh --exec`. It writes `logs/<scenario>.log`, `results.tsv`,
 `summary.md`, and copies each `m4.N-artifacts` evidence directory into the
 uploaded artifact. `env-preflight.sh` now installs `qemu-utils` for the patch

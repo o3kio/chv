@@ -5,8 +5,8 @@
 # Run via deploy.sh --exec (root):
 #   sudo GUEST_IMAGE=noble-qual-patched.img ./deploy.sh \
 #       --exec ./m4.3-lifecycle.sh
-# (the patched image is built by patch-guest-image.sh — the stock noble
-# cloud image cannot boot through the firmware chain; see that script's
+# (the patched image is built by patch-guest-image.sh and kept for
+# continuity with the recorded M4.3–M4.8 evidence; see that script's
 # header).
 #
 # Legs (plan §M4.3), all against one guest (qual-vm-1, 2 vCPU / 1 GiB,

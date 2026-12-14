@@ -34,6 +34,8 @@
 #                      teardown runs afterwards with CMD's exit status
 #   --hold             keep the stack up until SIGTERM/SIGINT, then tear down
 #   --skip-cleanup     leave services running and files in place on exit
+#                      (the test dir and the /tmp/chv-qual-fw.* firmware stage
+#                      dir are preserved because firmware_path points there)
 #
 # Default (no --exec/--hold): full deployment smoke — bring the stack up,
 # verify, tear down, assert no residue. Scenario scripts (M4.3+) use --exec.
@@ -86,13 +88,125 @@ done
 [ "$(id -u)" -eq 0 ] || qual_die "must run as root"
 [ -e /dev/kvm ] || qual_die "/dev/kvm missing — run env-preflight.sh on a KVM host"
 [ -x /usr/bin/cloud-hypervisor ] || qual_die "/usr/bin/cloud-hypervisor missing — run env-preflight.sh"
-[ -s "${CHV_QUAL_ROOT}/hypervisor-fw" ] || qual_die "firmware missing — run env-preflight.sh"
+# Firmware cache presence. Content verification happens after start-up: the
+# cache is chv-writable, so deploy.sh opens and reads it in a timeout-bounded
+# child and stages a root-owned, non-chv-writable copy in a dedicated
+# /tmp/chv-qual-fw.* directory before configuring the VMM. Nothing in the
+# control-plane config points at the cache pathname.
+QUAL_FIRMWARE_PATH="${CHV_QUAL_ROOT}/hypervisor-fw"
+QUAL_FIRMWARE_SIZE=4194304
+QUAL_FIRMWARE_SHA256="dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624"
+{ [ -e "$QUAL_FIRMWARE_PATH" ] || [ -L "$QUAL_FIRMWARE_PATH" ]; } \
+    || qual_die "firmware missing — run env-preflight.sh"
 [ -s "${CHV_QUAL_ROOT}/images/${GUEST_IMAGE}" ] || qual_die "guest image missing — run env-preflight.sh"
 for b in chv-controlplane chv-agent chv-stord chv-nwd chvctl; do
     [ -x "${BINARY_DIR}/${b}" ] || qual_die "binary missing: ${BINARY_DIR}/${b} — run env-preflight.sh --stage-binaries"
 done
 CANDIDATE_SHA="$(cat "${BINARY_DIR}/CANDIDATE_SHA" 2>/dev/null || echo unknown)"
 qual_info "candidate SHA: ${CANDIDATE_SHA}"
+
+## Stage the chv-writable qualification firmware cache into a dedicated
+## root-only staging directory (mktemp -d under sticky /tmp) before the VMM
+## config is generated. A pathname stat followed by an open is racy, and a
+## racing symlink-to-FIFO with no writer would otherwise block root, so the
+## open/read runs in a timeout-bounded child that checks the opened descriptor
+## type and writes at most expected_size+1 bytes. The parent creates the
+## destination with an exclusive descriptor and verifies size/digest through it,
+## then chowns/chmods through /proc/self/fd and checks the post-close inode.
+## Failure messages print only expected values; a mismatch removes the file.
+qual_stage_deploy_firmware() {
+    local src="$1" dest="$2" expected_size="$3" expected_sha="$4"
+    local dest_dir dest_fd ino now actual had_noclobber
+    dest_dir="${dest%/*}"
+    if [ ! -d "$dest_dir" ] || [ -L "$dest_dir" ]; then
+        qual_die "firmware staging directory is missing or not a real directory"
+    fi
+    # Fast-path reject for the common non-regular case; the child below is the
+    # race-safe part.
+    if [ "$(stat -Lc '%F' "$src" 2>/dev/null)" != "regular file" ]; then
+        qual_die "qualification firmware cache is not a regular file"
+    fi
+
+    if { [ -e "$dest" ] || [ -L "$dest" ]; } && [ ! -f "$dest" ]; then
+        qual_die "staged firmware destination is not a regular file; refusing to replace it"
+    fi
+    if [ -e "$dest" ] || [ -L "$dest" ]; then
+        if ! rm -f -- "$dest"; then
+            qual_die "failed to remove the existing staged firmware"
+        fi
+    fi
+
+    case $- in
+        *C*) had_noclobber=1 ;;
+        *) had_noclobber=0; set -C ;;
+    esac
+    if ! exec {dest_fd}>"$dest"; then
+        [ "$had_noclobber" = 1 ] || set +C
+        qual_die "failed to create the staged firmware exclusively (a file or symlink appeared)"
+    fi
+    [ "$had_noclobber" = "1" ] || set +C
+
+    if ! timeout "${QUAL_FW_OPEN_TIMEOUT:-10}" bash -c '
+        set -eu
+        exec {fd}<"$1" || exit 3
+        [ "$(stat -Lc "%F" "/proc/self/fd/$fd" 2>/dev/null)" = "regular file" ] || exit 3
+        exec head -c "$2" "/proc/self/fd/$fd"
+    ' _ "$src" "$((expected_size + 1))" 1>&"$dest_fd" 2>/dev/null; then
+        exec {dest_fd}>&-
+        rm -f -- "$dest"
+        qual_die "failed to copy the firmware cache into the staging directory"
+    fi
+
+    if ! actual=$(stat -Lc '%s' "/proc/self/fd/$dest_fd" 2>/dev/null); then
+        exec {dest_fd}>&-
+        rm -f -- "$dest"
+        qual_die "failed to stat the staged firmware"
+    fi
+    if [ "$actual" -ne "$expected_size" ]; then
+        exec {dest_fd}>&-
+        rm -f -- "$dest"
+        qual_die "staged firmware does not match the expected ${expected_size}-byte artifact"
+    fi
+    if ! actual=$(sha256sum "/proc/self/fd/$dest_fd" 2>/dev/null | awk '{print $1}'); then
+        exec {dest_fd}>&-
+        rm -f -- "$dest"
+        qual_die "failed to digest the staged firmware"
+    fi
+    if [ "$actual" != "$expected_sha" ]; then
+        exec {dest_fd}>&-
+        rm -f -- "$dest"
+        qual_die "staged firmware does not match the expected sha256 ${expected_sha}"
+    fi
+    if ! ino=$(stat -Lc '%d:%i' "/proc/self/fd/$dest_fd" 2>/dev/null); then
+        exec {dest_fd}>&-
+        rm -f -- "$dest"
+        qual_die "failed to stat the open staged firmware"
+    fi
+    if ! chown root:root "/proc/self/fd/$dest_fd"; then
+        exec {dest_fd}>&-
+        rm -f -- "$dest"
+        qual_die "failed to set the staged firmware owner to root:root"
+    fi
+    if ! chmod 0644 "/proc/self/fd/$dest_fd"; then
+        exec {dest_fd}>&-
+        rm -f -- "$dest"
+        qual_die "failed to set the staged firmware mode to 0644"
+    fi
+    exec {dest_fd}>&-
+
+    if [ -L "$dest" ] || [ ! -f "$dest" ]; then
+        rm -f -- "$dest"
+        qual_die "staged firmware destination was replaced during staging"
+    fi
+    if ! now=$(stat -c '%d:%i' "$dest" 2>/dev/null); then
+        rm -f -- "$dest"
+        qual_die "staged firmware destination disappeared during staging"
+    fi
+    if [ "$now" != "$ino" ]; then
+        rm -f -- "$dest"
+        qual_die "staged firmware destination changed identity during staging"
+    fi
+}
 
 # Service PIDs + deployment state (consumed by scenario scripts via the
 # deployment map file).
@@ -160,8 +274,14 @@ nwd_netns_snapshot "${TEST_DIR}/netns.before" \
 cleanup() {
     local rc=$?
     if [ "$SKIP_CLEANUP" = true ]; then
-        qual_info "skip-cleanup: services left running, test dir preserved: $TEST_DIR"
+        qual_info "skip-cleanup: services left running, test dir and firmware stage dir preserved: $TEST_DIR${QUAL_FIRMWARE_STAGE_DIR:+ (firmware: $QUAL_FIRMWARE_STAGE_DIR)}"
         return "$rc" 2>/dev/null || exit "$rc"
+    fi
+    # The firmware staging directory is a dedicated throwaway that is removed
+    # on normal cleanup; --skip-cleanup preserves it because the live stack's
+    # firmware_path still points at it.
+    if [ -n "${QUAL_FIRMWARE_STAGE_DIR:-}" ]; then
+        rm -rf -- "$QUAL_FIRMWARE_STAGE_DIR" 2>/dev/null || true
     fi
     qual_info "teardown starting"
     # Scenario scripts (M4.3+) restart daemons as part of their recovery
@@ -394,6 +514,23 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Stage the verified firmware into a dedicated root-only directory under sticky
+# /tmp, independent of --test-dir ownership or symlink handling. mktemp -d
+# creates it 0700 and owned by the deploy user (root here); the sticky /tmp bit
+# prevents another user from renaming or replacing it. The chv-writable cache is
+# only an input here and is never used by the VMM. cleanup removes the stage dir.
+QUAL_FIRMWARE_STAGE_DIR="$(mktemp -d /tmp/chv-qual-fw.XXXXXXXX)"
+[ ! -L "$QUAL_FIRMWARE_STAGE_DIR" ] \
+    || qual_die "firmware staging directory must not be a symlink"
+[ "$(stat -Lc '%u' "$QUAL_FIRMWARE_STAGE_DIR" 2>/dev/null)" = "0" ] \
+    || qual_die "firmware staging directory is not root-owned"
+[ "$(stat -Lc '%a' "$QUAL_FIRMWARE_STAGE_DIR" 2>/dev/null)" = "700" ] \
+    || qual_die "firmware staging directory is not mode 0700"
+QUAL_FIRMWARE_STAGED_PATH="${QUAL_FIRMWARE_STAGE_DIR}/hypervisor-fw"
+qual_stage_deploy_firmware "$QUAL_FIRMWARE_PATH" "$QUAL_FIRMWARE_STAGED_PATH" \
+    "$QUAL_FIRMWARE_SIZE" "$QUAL_FIRMWARE_SHA256"
+qual_pass "qualification firmware staged in a root-only directory (sha256 ${QUAL_FIRMWARE_SHA256})"
+
 # ---------------------------------------------------------------------------
 # 1. Certificates, token, admin credential, configs
 # ---------------------------------------------------------------------------
@@ -497,7 +634,9 @@ openssl rand -hex 32 > "$MIGRATION_SIGNING_SECRET_FILE"
 # error" (found by the M4.3 run 1; the M4.1 smoke never dispatched a VM
 # operation, so the gap was invisible). Firmware boot is the qualified
 # path (M2.5); kernel_path stays default because it is unused when the
-# spec carries a firmware.
+# spec carries a firmware. firmware_path points at the root-only staged
+# copy under /tmp/chv-qual-fw.*, never at the chv-writable qualification
+# cache and never inside a caller-supplied test directory.
 cat > "${TEST_DIR}/controlplane.toml" <<EOF
 grpc_bind = "127.0.0.1:8443"
 http_bind = "127.0.0.1:8080"
@@ -506,7 +645,7 @@ runtime_dir = "${cp_dir}"
 jwt_secret = "${JWT_SECRET}"
 agent_socket_pattern = "${agent_dir}/api.sock"
 agent_runtime_dir = "${agent_dir}"
-firmware_path = "${CHV_QUAL_ROOT}/hypervisor-fw"
+firmware_path = "${QUAL_FIRMWARE_STAGED_PATH}"
 
 [database]
 url = "sqlite://${cp_dir}/controlplane.db"

@@ -140,6 +140,15 @@ Rules:
 - CHV MUST map the resolved firmware path to Cloud Hypervisor `payload.firmware`.
 - The VM disk owns its boot-loader, kernel, initramfs, and kernel command line.
 
+Implementation note (not a qualification claim): the firmware shipped by
+`scripts/install.sh` is the Cloud Hypervisor edk2 UEFI firmware
+(`ch-97eeb7b09`: `CLOUDHV.fd` on x86_64, `CLOUDHV_EFI.fd` on aarch64). Firmware
+boot therefore requires an image with an EFI system partition and a
+bootloader; images that only carry a BIOS boot partition need explicit
+direct-kernel boot. There is no silent fallback between the modes (§12).
+Firmware boot keeps its existing evidence status; this note does not qualify
+it.
+
 ## 7. Direct kernel boot shape
 
 The canonical direct-kernel shape is:
