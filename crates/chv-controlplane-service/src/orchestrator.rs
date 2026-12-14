@@ -2888,7 +2888,11 @@ impl Orchestrator {
                 (SELECT o.desired_generation FROM operations o
                  WHERE o.resource_kind = 'vm' AND o.resource_id = vds.vm_id
                    AND o.operation_type IN ('create', 'CreateVm')
-                 ORDER BY o.requested_at ASC LIMIT 1) AS create_generation,
+                 ORDER BY o.requested_at ASC, o.operation_id ASC LIMIT 1) AS create_generation,
+                (SELECT o.operation_id FROM operations o
+                 WHERE o.resource_kind = 'vm' AND o.resource_id = vds.vm_id
+                   AND o.operation_type IN ('create', 'CreateVm')
+                 ORDER BY o.requested_at ASC, o.operation_id ASC LIMIT 1) AS create_operation_id,
                 (SELECT COUNT(*) FROM operations rd
                  WHERE rd.resource_kind = 'vm' AND rd.resource_id = vds.vm_id
                    AND rd.operation_type = 'RecreateVm') AS redrive_count,
@@ -2945,6 +2949,7 @@ impl Orchestrator {
                 if let Err(e) = self
                     .mark_create_effect_failed(
                         &row.vm_id,
+                        row.create_operation_id.as_deref(),
                         code,
                         &format!(
                             "create effect terminally failed: {code}; deterministic failures are \
@@ -2999,13 +3004,15 @@ impl Orchestrator {
                         // including `Ok(false)`: the marker is fixed-key and may
                         // already be terminal from a previous tick, a crash
                         // between the two writes, or a failed correction. The
-                        // helper only rewrites a still-`Succeeded` create row,
-                        // so replays are harmless — and without this a crash
-                        // window would leave the advertised task `Succeeded`
-                        // forever.
+                        // store correction only rewrites a still-`Succeeded`
+                        // create row (and releases its never-materialised boot
+                        // volumes in that same transaction), so replays are
+                        // harmless — and without this a crash window would
+                        // leave the advertised task `Succeeded` forever.
                         if let Err(e) = self
                             .mark_create_effect_failed(
                                 &row.vm_id,
+                                row.create_operation_id.as_deref(),
                                 "CREATE_REDRIVE_EXHAUSTED",
                                 &exhaustion_message,
                             )
@@ -3163,8 +3170,9 @@ impl Orchestrator {
         Ok(true)
     }
 
-    /// #969: make an asynchronous deterministic create failure visible on the
-    /// operation the operator was told to watch.
+    /// #969/#1015: make an asynchronous deterministic create failure visible
+    /// on the operation the operator was told to watch, and release the boot
+    /// volume that provably never materialised.
     ///
     /// `CreateVm` is marked `Succeeded` at submit-level ack, before the Core
     /// effect runs (the #368 M4.7 lie). A deterministic effect failure used to
@@ -3173,43 +3181,75 @@ impl Orchestrator {
     /// create row once, with the real code, so the task surface stops
     /// reporting success for a VM that never materialized.
     ///
-    /// Only a `Succeeded` create row is corrected: in-flight rows are the
-    /// dispatcher's to settle, and a repeat tick is a no-op.
+    /// #1015: the correction goes through
+    /// [`OperationRepository::complete_create_effect_failed`], which applies
+    /// the same never-materialised release (#1005) as an accept-time failure
+    /// in the SAME transaction as the status write. The exact row selected by
+    /// this pass is corrected by id, so a replay (already `Failed`) and an
+    /// in-flight row (the dispatcher's to settle) are untouched no-ops.
     async fn mark_create_effect_failed(
         &self,
         vm_id: &str,
+        create_operation_id: Option<&str>,
         error_code: &str,
         error_message: &str,
     ) -> Result<(), ChvError> {
-        let now = now_unix_ms();
-        sqlx::query(
-            r#"
-            UPDATE operations
-            SET status = 'Failed',
-                error_code = ?,
-                error_message = ?,
-                updated_by = 'orchestrator',
-                updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', ? / 1000.0, 'unixepoch'),
-                completed_at = strftime('%Y-%m-%dT%H:%M:%SZ', ? / 1000.0, 'unixepoch')
-            WHERE operation_id = (
-                SELECT operation_id FROM operations
-                WHERE resource_kind = 'vm' AND resource_id = ?
-                  AND operation_type IN ('create', 'CreateVm')
-                ORDER BY requested_at ASC LIMIT 1
+        let Some(create_operation_id) = create_operation_id else {
+            warn!(
+                vm_id,
+                "failed create has no create operation to correct; nothing to record"
+            );
+            return Ok(());
+        };
+        let operation_id =
+            OperationId::new(create_operation_id.to_owned()).map_err(|e| ChvError::Internal {
+                reason: format!(
+                    "failed create correction has an invalid operation id {create_operation_id}: {e}"
+                ),
+            })?;
+        let completion = self
+            .operation_repo
+            .complete_create_effect_failed(
+                &OperationStatusUpdateInput {
+                    operation_id,
+                    status: OperationStatus::Failed,
+                    error_code: Some(error_code.to_owned()),
+                    error_message: Some(error_message.to_owned()),
+                    observed_generation: None,
+                    updated_by: Some("orchestrator".to_owned()),
+                    updated_unix_ms: now_unix_ms(),
+                },
+                vm_id,
             )
-              AND status = 'Succeeded'
-            "#,
-        )
-        .bind(error_code)
-        .bind(error_message)
-        .bind(now)
-        .bind(now)
-        .bind(vm_id)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| ChvError::Internal {
-            reason: format!("failed to record terminal create failure for {vm_id}: {e}"),
-        })?;
+            .await
+            .map_err(|e| ChvError::Internal {
+                reason: format!("failed to record terminal create failure for {vm_id}: {e}"),
+            })?;
+        if completion.status_applied {
+            if completion.detached_volumes > 0 {
+                info!(
+                    vm_id,
+                    operation_id = create_operation_id,
+                    detached_volumes = completion.detached_volumes,
+                    error_code,
+                    "failed create corrected; never-materialised boot volumes released"
+                );
+            } else {
+                info!(
+                    vm_id,
+                    operation_id = create_operation_id,
+                    error_code,
+                    "failed create corrected; no never-materialised volumes to release"
+                );
+            }
+        } else {
+            debug!(
+                vm_id,
+                operation_id = create_operation_id,
+                detached_volumes = completion.detached_volumes,
+                "failed create correction applied no change"
+            );
+        }
         Ok(())
     }
 
@@ -6870,6 +6910,10 @@ struct FailedCreateRedriveRow {
     /// The generation the ORIGINAL create operation dispatched at (the
     /// re-drive must re-issue the same generation-1 task shape).
     create_generation: Option<i64>,
+    /// The exact original create operation row (#1015). The #969 correction
+    /// uses this identity instead of re-deriving it, so it can only ever
+    /// rewrite the row the pass selected.
+    create_operation_id: Option<String>,
     /// How many `RecreateVm` operations this VM has already been issued.
     redrive_count: i64,
     /// `updated_at` of the most recent re-drive (backoff anchor).
@@ -14491,6 +14535,148 @@ mod tests {
                 "{code:?} create task must carry the real terminal code"
             );
         }
+    }
+
+    /// #1015: a core-managed create is submit-acked `Succeeded`; when the
+    /// Core effect then fails, the #969 pass must correct the exact `CreateVm`
+    /// row AND release the boot volume that never materialised (#1005). A
+    /// volume with an observed row is real storage and stays attached.
+    #[tokio::test]
+    async fn redrive_deterministic_failure_releases_never_materialised_boot_volume() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-a").await;
+        seed_failed_observed_state(&pool, "vm-effect-failed", "node-a", "INVALID_REQUEST").await;
+        // Production BFF shape: the `CreateVm` row was terminalised
+        // `Succeeded` by the agent's submit ack, with no error code.
+        // `seed_journaled_create` writes the legacy `create` literal, so seed
+        // the production row directly.
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
+              desired_generation, error_code, requested_at, updated_at) \
+             VALUES ('op-create-effect-failed', 'idem-create-effect-failed', 'vm', \
+                     'vm-effect-failed', 'CreateVm', 'Succeeded', 1, NULL, \
+                     '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert production create operation");
+
+        for volume_id in ["vol-boot-effect-failed", "vol-materialised"] {
+            seed_volume(&pool, volume_id, "node-a").await;
+        }
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id) \
+             VALUES ('vol-boot-effect-failed', 1, 'Pending', 'vm-effect-failed'), \
+                    ('vol-materialised', 1, 'Attached', 'vm-effect-failed')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed attached volumes");
+        sqlx::query(
+            "INSERT INTO volume_observed_state \
+             (volume_id, observed_generation, runtime_status, attached_vm_id) \
+             VALUES ('vol-materialised', 1, 'Attached', 'vm-effect-failed')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed materialised observation");
+
+        test_orchestrator(&pool, "")
+            .redrive_failed_creates()
+            .await
+            .expect("re-drive pass over a deterministic effect failure");
+
+        let (status, error_code): (String, Option<String>) = sqlx::query_as(
+            "SELECT status, error_code FROM operations \
+             WHERE operation_id = 'op-create-effect-failed'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read create operation");
+        assert_eq!(status, "Failed", "the failed create task is corrected");
+        assert_eq!(error_code.as_deref(), Some("INVALID_REQUEST"));
+
+        let (attached, desired_status, generation): (Option<String>, String, i64) = sqlx::query_as(
+            "SELECT attached_vm_id, desired_status, desired_generation \
+                 FROM volume_desired_state WHERE volume_id = 'vol-boot-effect-failed'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read boot volume");
+        assert_eq!(
+            attached, None,
+            "the never-materialised boot volume is detached"
+        );
+        assert_eq!(desired_status, "Detached");
+        assert!(
+            generation > 1,
+            "the release mints a fresh generation: {generation}"
+        );
+        let observed: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM volume_observed_state \
+             WHERE volume_id = 'vol-boot-effect-failed'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("count boot observations");
+        assert_eq!(
+            observed, 0,
+            "a never-materialised volume gets no observation"
+        );
+
+        let (attached, desired_status, generation): (Option<String>, String, i64) = sqlx::query_as(
+            "SELECT attached_vm_id, desired_status, desired_generation \
+                 FROM volume_desired_state WHERE volume_id = 'vol-materialised'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read materialised volume");
+        assert_eq!(
+            (attached.as_deref(), desired_status.as_str(), generation),
+            (Some("vm-effect-failed"), "Attached", 1),
+            "materialised storage stays attached unchanged"
+        );
+
+        // A second pass is a no-op: the release generation is unchanged, the
+        // create row is not duplicated, and a deterministic failure is never
+        // re-driven.
+        let boot_generation_after_release: i64 = sqlx::query_scalar(
+            "SELECT desired_generation FROM volume_desired_state \
+             WHERE volume_id = 'vol-boot-effect-failed'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read released boot generation");
+        test_orchestrator(&pool, "")
+            .redrive_failed_creates()
+            .await
+            .expect("repeat re-drive pass");
+        let boot_generation_after_replay: i64 = sqlx::query_scalar(
+            "SELECT desired_generation FROM volume_desired_state \
+             WHERE volume_id = 'vol-boot-effect-failed'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read boot generation after replay");
+        assert_eq!(
+            boot_generation_after_replay, boot_generation_after_release,
+            "a replay must not mint another release generation"
+        );
+        let create_rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM operations \
+             WHERE resource_kind = 'vm' AND resource_id = 'vm-effect-failed' \
+               AND operation_type IN ('create', 'CreateVm', 'RecreateVm')",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("count create-family rows");
+        assert_eq!(create_rows, 1, "repeat passes must not add operation rows");
+        assert!(
+            recreate_op_rows(&pool, "vm-effect-failed").await.is_empty(),
+            "a deterministic failure is never re-driven"
+        );
     }
 
     /// #969: a missing failure code fails closed. `vm_observed_state.last_error`
