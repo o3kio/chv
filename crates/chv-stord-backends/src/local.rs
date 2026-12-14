@@ -61,6 +61,22 @@ fn copy_loop_hook(part: &Path) -> Option<Arc<std::sync::atomic::AtomicUsize>> {
 /// what its path looks like.
 const NFS_SUPER_MAGIC: u32 = 0x6969;
 
+/// The storage-profile contract's machine-readable code for an `nfs` write
+/// refused because the export (or its quota) is full (contract §3.3). The
+/// same bytes become the prefix of the refusal's reason string, so a recorded
+/// observation never has to re-format the error to name its code.
+const NFS_CAPACITY_EXHAUSTED_CODE: &str = "NFS_CAPACITY_EXHAUSTED";
+const NFS_CAPACITY_EXHAUSTED_PREFIX: &str = "NFS_CAPACITY_EXHAUSTED: ";
+
+/// How long a recorded capacity-degradation observation stays visible.
+///
+/// Ten minutes is deliberately longer than one refused operation and one
+/// operator remediation cycle (free space, re-probe), yet bounded so a single
+/// refusal cannot pin a volume `degraded` forever when no later `open` or
+/// `health` probe converges it. It is not a durability bound: the observation
+/// is process memory only and is lost on a stord restart (contract §3.3).
+const DEGRADED_OBSERVATION_TTL_MS: u64 = 10 * 60 * 1000;
+
 /// The one class gate for every class this backend implementation serves.
 ///
 /// `local`, `local-file`, and `localdisk` are the historical spellings of
@@ -91,7 +107,7 @@ fn capacity_exhausted_error(
         return None;
     }
     let reason = if class == "nfs" {
-        format!("NFS_CAPACITY_EXHAUSTED: {context}: {error}")
+        format!("{NFS_CAPACITY_EXHAUSTED_PREFIX}{context}: {error}")
     } else {
         format!("CAPACITY_EXHAUSTED: {context}: {error}")
     };
@@ -175,7 +191,7 @@ fn copy_capacity_error(
     let step = format!("{context} for {}", ctx.label());
     if ctx.class == "nfs" {
         return Some(ChvError::ResourceExhausted {
-            reason: format!("NFS_CAPACITY_EXHAUSTED: {step}: {error}"),
+            reason: format!("{NFS_CAPACITY_EXHAUSTED_PREFIX}{step}: {error}"),
         });
     }
     match ctx.op {
@@ -186,6 +202,48 @@ fn copy_capacity_error(
         _ => Some(ChvError::ResourceExhausted {
             reason: format!("CAPACITY_EXHAUSTED: {step}: {error}"),
         }),
+    }
+}
+
+/// The reason of an `nfs` capacity refusal, borrowed from the `ChvError`
+/// itself (#983). Recording the error's own bytes keeps the health
+/// observation and the terminal journal entry byte-identical; matching the
+/// contract prefix is what makes the observation provably the
+/// `NFS_CAPACITY_EXHAUSTED` code and nothing else.
+fn nfs_capacity_reason(error: &ChvError) -> Option<&str> {
+    match error {
+        ChvError::ResourceExhausted { reason }
+            if reason.starts_with(NFS_CAPACITY_EXHAUSTED_PREFIX) =>
+        {
+            Some(reason)
+        }
+        _ => None,
+    }
+}
+
+/// Per-volume degraded-health observation recorded when an `nfs` capacity
+/// refusal is emitted (#983).
+///
+/// Keyed by volume, not by export: `GetVolumeHealth` is the only health
+/// surface that exists today and it is per-volume, so a per-export key would
+/// need new proto surface. The observation is in-memory and TTL-bounded by
+/// [`DEGRADED_OBSERVATION_TTL_MS`]; a stord restart loses it (contract §3.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DegradedObservation {
+    /// The contract code (`NFS_CAPACITY_EXHAUSTED`).
+    code: &'static str,
+    /// The refusal's reason, verbatim. It already starts with
+    /// [`NFS_CAPACITY_EXHAUSTED_PREFIX`], so it is exposed as `last_error`
+    /// as-is instead of being re-prefixed.
+    last_error: String,
+    observed_unix_ms: u64,
+}
+
+impl DegradedObservation {
+    fn is_fresh(&self, now_unix_ms: u64) -> bool {
+        // A clock that moved backwards reads as fresh rather than expired;
+        // a refusal must never be hidden by an NTP step.
+        now_unix_ms.saturating_sub(self.observed_unix_ms) < DEGRADED_OBSERVATION_TTL_MS
     }
 }
 
@@ -690,6 +748,11 @@ pub struct LocalFileBackend {
     /// this registry is how a mid-copy capacity failure names the `nfs`
     /// contract prefix instead of assuming `local`.
     volume_classes: Arc<RwLock<HashMap<String, String>>>,
+    /// Per-volume capacity-degradation observations (#983), recorded when an
+    /// `nfs` refusal emits `NFS_CAPACITY_EXHAUSTED` and cleared by a
+    /// successful `open`/`health` probe or by `destroy_impl`. In-memory only:
+    /// no migration, no durability across a stord restart.
+    degraded_observations: Arc<RwLock<HashMap<String, DegradedObservation>>>,
 }
 
 impl LocalFileBackend {
@@ -698,6 +761,7 @@ impl LocalFileBackend {
             runtime_dir,
             dirty_trackers: Arc::new(RwLock::new(HashMap::new())),
             volume_classes: Arc::new(RwLock::new(HashMap::new())),
+            degraded_observations: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -718,6 +782,73 @@ impl LocalFileBackend {
             .write()
             .await
             .insert(volume_id.to_string(), class.to_string());
+    }
+
+    /// Record a degraded observation for a volume whose operation was refused
+    /// for capacity (#983). The reason is the refusal's own string, never a
+    /// re-formatting; `now` is a parameter so tests can advance the clock
+    /// without sleeping.
+    async fn record_degraded_at(&self, volume_id: &str, reason: &str, now_unix_ms: u64) {
+        let mut observations = self.degraded_observations.write().await;
+        // Drop expired entries so a long-lived process does not accumulate
+        // observations for volumes that are no longer refusing.
+        observations.retain(|_, observation| observation.is_fresh(now_unix_ms));
+        observations.insert(
+            volume_id.to_string(),
+            DegradedObservation {
+                code: NFS_CAPACITY_EXHAUSTED_CODE,
+                last_error: reason.to_string(),
+                observed_unix_ms: now_unix_ms,
+            },
+        );
+    }
+
+    async fn record_degraded(&self, volume_id: &str, reason: &str) {
+        self.record_degraded_at(volume_id, reason, chv_common::now_unix_ms().max(0) as u64)
+            .await;
+    }
+
+    /// Record the contract's degraded observation for a capacity refusal,
+    /// but only for the `nfs` class and only when the refusal actually
+    /// carries the `NFS_CAPACITY_EXHAUSTED` code. Every other class keeps its
+    /// existing error and records nothing (the contract defines the
+    /// export-health observation for `nfs` only).
+    async fn record_capacity_refusal(&self, volume_id: &str, class: &str, error: &ChvError) {
+        if class != "nfs" {
+            return;
+        }
+        let Some(reason) = nfs_capacity_reason(error) else {
+            return;
+        };
+        info!(
+            volume_id,
+            code = NFS_CAPACITY_EXHAUSTED_CODE,
+            "recorded a degraded capacity observation"
+        );
+        self.record_degraded(volume_id, reason).await;
+    }
+
+    async fn clear_degraded(&self, volume_id: &str) {
+        self.degraded_observations.write().await.remove(volume_id);
+    }
+
+    /// The freshest observation for a volume, if one is still within the TTL.
+    async fn degraded_observation_at(
+        &self,
+        volume_id: &str,
+        now_unix_ms: u64,
+    ) -> Option<DegradedObservation> {
+        self.degraded_observations
+            .read()
+            .await
+            .get(volume_id)
+            .filter(|observation| observation.is_fresh(now_unix_ms))
+            .cloned()
+    }
+
+    async fn degraded_observation(&self, volume_id: &str) -> Option<DegradedObservation> {
+        self.degraded_observation_at(volume_id, chv_common::now_unix_ms().max(0) as u64)
+            .await
     }
 
     fn resolve_path(&self, locator: &BackendLocator) -> PathBuf {
@@ -1026,8 +1157,18 @@ impl LocalFileBackend {
         let part = self
             .runtime_dir
             .join(format!(".{}.{}.part", dest_file, std::process::id()));
-        copy_file_cancellation_safe(ctx, source, &part, &dest).await?;
-        Ok(dest)
+        match copy_file_cancellation_safe(ctx, source, &part, &dest).await {
+            Ok(()) => Ok(dest),
+            Err(error) => {
+                // #983: a copy/publish ENOSPC on the `nfs` class is the
+                // contract's degraded health observation as well as the
+                // `NFS_CAPACITY_EXHAUSTED` refusal. The error is returned
+                // byte-identically.
+                self.record_capacity_refusal(ctx.volume_id, ctx.class, &error)
+                    .await;
+                Err(error)
+            }
+        }
     }
 
     /// Map a failure from one step of the copy/publish pipeline. A full
@@ -1193,6 +1334,9 @@ impl LocalFileBackend {
         let handle = format!("local-{}-{}", volume_id, locator.locator);
         self.dirty_trackers.write().await.remove(&handle);
         self.volume_classes.write().await.remove(volume_id);
+        // #983: the volume no longer exists, so its degraded observation must
+        // not outlive it (a reused id must not inherit a refusal).
+        self.clear_degraded(volume_id).await;
         Ok(())
     }
 }
@@ -1309,7 +1453,7 @@ impl StorageBackend for LocalFileBackend {
                 .as_ref()
                 .map(|seed| self.resolve_optional_path(seed));
 
-            tokio::task::spawn_blocking(move || {
+            let materialised = tokio::task::spawn_blocking(move || {
                 // Validate the seed BEFORE creating the parent directory or
                 // copying anything. An undersized request must leave no
                 // artifact (not even an empty parent for the local carrier)
@@ -1424,7 +1568,17 @@ impl StorageBackend for LocalFileBackend {
             .map_err(|e| ChvError::BackendUnavailable {
                 backend: "local".to_string(),
                 reason: format!("spawn_blocking join error: {e}"),
-            })??;
+            })?;
+            // #983: materialisation is the create/open capacity-refusal site.
+            // Recording happens here (outside the blocking closure) so the
+            // refusal keeps its exact bytes and the `nfs` class gains the
+            // contract's degraded health observation. Non-`nfs` classes
+            // record nothing.
+            if let Err(error) = materialised {
+                self.record_capacity_refusal(volume_id, &locator.backend_class, &error)
+                    .await;
+                return Err(error);
+            }
         }
 
         let path_clone = path.clone();
@@ -1458,6 +1612,11 @@ impl StorageBackend for LocalFileBackend {
         // can precede the snapshot/clone copy of a detached volume.
         self.record_volume_class(volume_id, &locator.backend_class)
             .await;
+        // #983: a successful open proves the volume can be materialised
+        // again, so an earlier capacity-degradation observation for this
+        // volume has converged. TTL expiry remains the bound for a volume
+        // that is never opened again.
+        self.clear_degraded(volume_id).await;
 
         Ok(VolumeExport {
             export_kind,
@@ -1601,11 +1760,33 @@ impl StorageBackend for LocalFileBackend {
         } else {
             format!("path does not exist: {}", path.display())
         };
+        if exists {
+            // #983: a successful live-session probe converges a recorded
+            // capacity degradation (the operator freed space and the export
+            // is writable again).
+            self.clear_degraded(volume_id).await;
+        }
         Ok(BackendHealth {
             status: status.to_string(),
             backend_state: "open".to_string(),
             last_error,
         })
+    }
+
+    async fn degraded_health(&self, volume_id: &str) -> Option<BackendHealth> {
+        // #983: only the `nfs` class records observations, so a fresh one is
+        // by construction an `NFS_CAPACITY_EXHAUSTED` refusal. `last_error`
+        // is the refusal's reason verbatim (it already starts with the
+        // contract code), so `GetVolumeHealth` and the journal name the same
+        // bytes. `degraded`, never `unavailable`: one refusal does not
+        // disable the class.
+        self.degraded_observation(volume_id)
+            .await
+            .map(|observation| BackendHealth {
+                status: "degraded".to_string(),
+                backend_state: "degraded".to_string(),
+                last_error: observation.last_error,
+            })
     }
 
     async fn resize(
@@ -1847,13 +2028,14 @@ impl StorageBackend for LocalFileBackend {
         // snapshot/clone instead of the old `BackendUnavailable`.
         let restore_tmp = path.with_extension("img.restore-tmp");
         let class = self.volume_class(volume_id).await;
-        copy_file_cancellation_safe(
-            CopyContext::new(CopyOp::Restore, volume_id, &class),
-            &snap,
-            &restore_tmp,
-            &path,
-        )
-        .await?;
+        let ctx = CopyContext::new(CopyOp::Restore, volume_id, &class);
+        if let Err(error) = copy_file_cancellation_safe(ctx, &snap, &restore_tmp, &path).await {
+            // #983: restore is the third copy path; record the same degraded
+            // observation for an `nfs` capacity refusal.
+            self.record_capacity_refusal(ctx.volume_id, ctx.class, &error)
+                .await;
+            return Err(error);
+        }
 
         info!(
             volume_id,
@@ -2421,12 +2603,16 @@ mod tests {
         );
     }
 
-    /// #946: an `nfs` copy that runs out of capacity names the storage-profile
-    /// contract's `NFS_CAPACITY_EXHAUSTED` prefix regardless of the operation
-    /// kind, and never claims the clone refusal. Restore is included because
-    /// it is the only `nfs` copy path not fenced by #968.
-    #[test]
-    fn copy_error_for_an_nfs_class_names_nfs_capacity_exhausted() {
+    /// #946/#983: an `nfs` copy that runs out of capacity names the
+    /// storage-profile contract's `NFS_CAPACITY_EXHAUSTED` prefix regardless
+    /// of the operation kind, never claims the clone refusal, and records the
+    /// contract's degraded health observation with the same reason bytes.
+    /// Restore is included because it is the only `nfs` copy path not fenced
+    /// by #968.
+    #[tokio::test]
+    async fn copy_error_for_an_nfs_class_names_nfs_capacity_exhausted() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
         for op in [CopyOp::Snapshot, CopyOp::Clone, CopyOp::Restore] {
             let exhausted = std::io::Error::from_raw_os_error(libc::ENOSPC);
             let error = LocalFileBackend::copy_error(
@@ -2446,6 +2632,22 @@ mod tests {
             assert!(
                 !message.contains("CLONE_CAPACITY"),
                 "an nfs copy must not claim the clone code: {message}"
+            );
+
+            backend
+                .record_capacity_refusal("vol-1", "nfs", &error)
+                .await;
+            let observation = backend
+                .degraded_observation("vol-1")
+                .await
+                .expect("an nfs capacity refusal must record a degraded observation");
+            assert_eq!(observation.code, "NFS_CAPACITY_EXHAUSTED");
+            let ChvError::ResourceExhausted { reason } = &error else {
+                unreachable!("asserted above");
+            };
+            assert_eq!(
+                &observation.last_error, reason,
+                "the observation must reuse the refusal's own reason bytes"
             );
         }
 
@@ -3222,6 +3424,24 @@ mod tests {
             message.contains("NFS_CAPACITY_EXHAUSTED:"),
             "an nfs-class copy must carry the contract prefix: {message}"
         );
+        let ChvError::ResourceExhausted { reason } = &error else {
+            unreachable!("asserted above");
+        };
+        // #983: the refusal also records the contract's degraded health
+        // observation, with the refusal's own reason bytes.
+        let observation = backend
+            .degraded_observation("vol-1")
+            .await
+            .expect("an nfs-class mid-copy ENOSPC must record a degraded observation");
+        assert_eq!(observation.code, "NFS_CAPACITY_EXHAUSTED");
+        assert_eq!(&observation.last_error, reason);
+        let health = backend
+            .degraded_health("vol-1")
+            .await
+            .expect("the fresh observation must surface through degraded_health");
+        assert_eq!(health.status, "degraded");
+        assert_eq!(health.backend_state, "degraded");
+        assert_eq!(&health.last_error, reason);
         assert!(
             !dir.path().join("vol-1-snap1.img").exists(),
             "no final artifact may appear after a failed copy"
@@ -3229,6 +3449,240 @@ mod tests {
         assert!(
             !part.exists(),
             "the failed copy must remove its .part entry"
+        );
+    }
+
+    /// #983: the create/open materialisation path records the contract's
+    /// degraded observation for an `nfs` capacity refusal, reusing the
+    /// refusal's own reason bytes, and exposes it through `degraded_health`.
+    /// `open` performs the recording after its blocking materialisation step
+    /// returns; this exercises that exact seam with the same refusal builder
+    /// `open` uses (synthesising an ENOSPC from `std::fs::File::create`
+    /// needs a full filesystem or a privileged mount).
+    #[tokio::test]
+    async fn nfs_class_capacity_refusal_records_a_degraded_observation() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        let enospc = std::io::Error::from_raw_os_error(libc::ENOSPC);
+        let error = capacity_exhausted_error("nfs", "failed to create volume file", &enospc)
+            .expect("ENOSPC on nfs must be a capacity refusal");
+        let ChvError::ResourceExhausted { reason } = &error else {
+            unreachable!("capacity_exhausted_error builds ResourceExhausted");
+        };
+
+        backend
+            .record_capacity_refusal("vol-1", "nfs", &error)
+            .await;
+
+        let observation = backend
+            .degraded_observation("vol-1")
+            .await
+            .expect("an nfs capacity refusal must record an observation");
+        assert_eq!(observation.code, "NFS_CAPACITY_EXHAUSTED");
+        assert_eq!(&observation.last_error, reason);
+        assert!(observation
+            .last_error
+            .contains("failed to create volume file"));
+
+        let health = backend.degraded_health("vol-1").await.unwrap();
+        assert_eq!(health.status, "degraded");
+        assert_eq!(health.backend_state, "degraded");
+        assert_eq!(&health.last_error, reason);
+        assert!(
+            !health.status.contains("unavailable"),
+            "one refusal is degraded, never unavailable: {health:?}"
+        );
+    }
+
+    /// #983: a fresh observation is visible only inside the TTL; at the TTL
+    /// boundary it reads as absent. The clock is a parameter so the test never
+    /// sleeps.
+    #[tokio::test]
+    async fn degraded_observation_expires_at_the_ttl() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        let recorded_at = 1_000_000u64;
+        backend
+            .record_degraded_at("vol-1", "NFS_CAPACITY_EXHAUSTED: full", recorded_at)
+            .await;
+
+        assert!(
+            backend
+                .degraded_observation_at("vol-1", recorded_at + DEGRADED_OBSERVATION_TTL_MS - 1)
+                .await
+                .is_some(),
+            "an observation inside the TTL must still be visible"
+        );
+        assert!(
+            backend
+                .degraded_observation_at("vol-1", recorded_at + DEGRADED_OBSERVATION_TTL_MS)
+                .await
+                .is_none(),
+            "an observation at the TTL boundary must read as absent"
+        );
+
+        // An observation recorded at the epoch is long expired against the
+        // real clock, so the health surface must not resurrect it.
+        backend
+            .record_degraded_at("vol-2", "NFS_CAPACITY_EXHAUSTED: full", 0)
+            .await;
+        assert!(
+            backend.degraded_health("vol-2").await.is_none(),
+            "an expired observation must not surface through degraded_health"
+        );
+    }
+
+    /// #983: only the `nfs` class emits the export-health observation. A
+    /// non-`nfs` capacity refusal keeps its generic `CAPACITY_EXHAUSTED`
+    /// reason and records nothing, and an `nfs`-class non-capacity error does
+    /// not record either.
+    #[tokio::test]
+    async fn non_nfs_capacity_refusal_records_no_degraded_observation() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        let enospc = std::io::Error::from_raw_os_error(libc::ENOSPC);
+
+        let local_error =
+            capacity_exhausted_error("local", "failed to create volume file", &enospc)
+                .expect("ENOSPC maps for every class");
+        backend
+            .record_capacity_refusal("vol-1", "local", &local_error)
+            .await;
+        assert!(
+            backend.degraded_observation("vol-1").await.is_none(),
+            "a non-nfs class must not record an export observation"
+        );
+
+        let non_capacity = ChvError::BackendUnavailable {
+            backend: "local".to_string(),
+            reason: "EACCES".to_string(),
+        };
+        backend
+            .record_capacity_refusal("vol-2", "nfs", &non_capacity)
+            .await;
+        assert!(
+            backend.degraded_observation("vol-2").await.is_none(),
+            "a non-capacity error must not record an observation"
+        );
+    }
+
+    /// #983: a successful open of the same volume converges the observation
+    /// (the create path is retried after space is freed).
+    #[tokio::test]
+    async fn successful_open_clears_the_degraded_observation() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        backend
+            .record_degraded("vol-1", "NFS_CAPACITY_EXHAUSTED: full")
+            .await;
+        let mut options = std::collections::HashMap::new();
+        options.insert("size_bytes".to_string(), "4096".to_string());
+        let locator = BackendLocator {
+            backend_class: "local".to_string(),
+            locator: "vol-1.img".to_string(),
+            options,
+        };
+
+        backend
+            .open("vol-1", &locator, &DevicePolicy::default())
+            .await
+            .expect("the retried open must succeed");
+
+        assert!(
+            backend.degraded_observation("vol-1").await.is_none(),
+            "a successful open must clear the observation"
+        );
+    }
+
+    /// #983: a successful live-session `health()` probe converges the
+    /// observation.
+    #[tokio::test]
+    async fn successful_health_probe_clears_the_degraded_observation() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        std::fs::File::create(dir.path().join("vol.img")).unwrap();
+        backend
+            .record_degraded("vol-1", "NFS_CAPACITY_EXHAUSTED: full")
+            .await;
+
+        let health = backend
+            .health("vol-1", "local-vol-1-vol.img")
+            .await
+            .unwrap();
+
+        assert_eq!(health.status, "healthy");
+        assert!(
+            backend.degraded_observation("vol-1").await.is_none(),
+            "a successful probe must clear the observation"
+        );
+    }
+
+    /// #983: a clone whose copy runs out of capacity on an `nfs`-class
+    /// volume records the same degraded observation.
+    #[tokio::test]
+    async fn local_backend_mid_copy_clone_nfs_class_failure_records_a_degraded_observation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vol.img");
+        {
+            let mut f = std::fs::File::create(&path).unwrap();
+            f.write_all(&[7u8; 4096]).unwrap();
+        }
+        let part = dir
+            .path()
+            .join(format!(".clone1.img.{}.part", std::process::id()));
+        std::os::unix::fs::symlink("/dev/full", &part).unwrap();
+
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        backend.record_volume_class("vol-1", "nfs").await;
+        let ownership = chv_common::AttachmentOwnership {
+            vm_id: "vm-1".to_string(),
+            operation_id: None,
+            requester: None,
+        };
+        let error = backend
+            .prepare_clone("vol-1", "local-vol-1-vol.img", ownership, "clone1")
+            .await
+            .expect_err("a write failure must fail the clone");
+        let ChvError::ResourceExhausted { reason } = &error else {
+            panic!("an nfs-class clone capacity failure must stay resource exhausted: {error:?}");
+        };
+        assert!(reason.starts_with("NFS_CAPACITY_EXHAUSTED: "));
+
+        let observation = backend
+            .degraded_observation("vol-1")
+            .await
+            .expect("an nfs-class clone ENOSPC must record a degraded observation");
+        assert_eq!(observation.code, "NFS_CAPACITY_EXHAUSTED");
+        assert_eq!(&observation.last_error, reason);
+    }
+
+    /// #983: destroying a volume drops its observation, so a later volume
+    /// reusing the id never inherits a stale refusal.
+    #[tokio::test]
+    async fn destroy_impl_clears_the_degraded_observation() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        backend
+            .record_degraded("vol-1", "NFS_CAPACITY_EXHAUSTED: full")
+            .await;
+        let locator = BackendLocator {
+            backend_class: "local".to_string(),
+            locator: "vol-1.img".to_string(),
+            options: std::collections::HashMap::new(),
+        };
+
+        backend
+            .destroy_impl("vol-1", &locator, statfs_export)
+            .await
+            .expect("an absent carrier is an idempotent destroy");
+
+        assert!(
+            backend.degraded_observation("vol-1").await.is_none(),
+            "destroy must clear the observation"
+        );
+        assert!(
+            backend.degraded_health("vol-1").await.is_none(),
+            "a destroyed volume must not report degraded health"
         );
     }
 

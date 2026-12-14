@@ -516,6 +516,37 @@ authority failures keep their existing gRPC statuses and retry behaviour.
 
 ---
 
+## Volume Health Shows `degraded` with `NFS_CAPACITY_EXHAUSTED` (#983)
+
+`GetVolumeHealth` reports `degraded`/`backend_state=degraded` for an `nfs`
+volume that recently refused a write because the export (or quota) was full.
+The refusal itself is unchanged: the operation is journaled terminal as
+`RESOURCE_EXHAUSTED` with the `NFS_CAPACITY_EXHAUSTED: …` reason, and the
+health surface's `last_error` carries those same bytes.
+
+What the observation means:
+
+- One refusal does not disable the class: `degraded`, not `unavailable`. New
+  operations are still attempted and fail on their own merits.
+- It is per volume and in memory. A stord restart loses it, so a still-full
+  export reads `unknown` until the next refusal — treat that as "no fresh
+  observation", not "healthy".
+- The observation expires ten minutes after the refusal.
+
+How it clears:
+
+- Free space on the export, then either reopen the volume (a successful
+  create/open) or let a live session's `health` probe succeed; either clears
+  it. Destroying the volume clears it too.
+- Otherwise the TTL expires and `GetVolumeHealth` returns to its session-only
+  answer (`unknown`/`closed` when detached).
+
+Non-`nfs` classes never emit this observation; their capacity refusals keep
+the generic `CAPACITY_EXHAUSTED`/`CLONE_CAPACITY` codes and health does not
+change.
+
+---
+
 ## Troubleshooting Quick Reference
 
 ### Agent Fails to Enroll

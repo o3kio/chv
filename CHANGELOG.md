@@ -26,6 +26,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   backend-class vocabulary; `chvctl volume`/`vm` help text lists it.
 
 ### Fixed
+- **An `nfs` volume that runs out of space now surfaces `degraded` health,
+  not just a terminal error (#983).** The `NFS_CAPACITY_EXHAUSTED` refusal
+  (create/open and mid-copy snapshot/clone/restore) also records a per-volume
+  health observation, so `GetVolumeHealth` reports
+  `degraded`/`NFS_CAPACITY_EXHAUSTED: …` for a sessionless volume instead of
+  `unknown`. The observation reuses the refusal's own reason bytes, is
+  bounded by a ten-minute TTL, is cleared by a successful open or live-session
+  probe (and by destroy), and is lost on a stord restart; non-`nfs` classes
+  keep their existing codes and record nothing.
 - **Declared `qcow2` volumes are no longer materialised raw, and `AddDisk` can
   carry a declared format (#984, #985).** stord now reads `image_type` from the
   locator for every class: a declared `qcow2` with no file, or an existing

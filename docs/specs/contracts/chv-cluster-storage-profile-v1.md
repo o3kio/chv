@@ -302,6 +302,24 @@ mid-write is `NFS_CAPACITY_EXHAUSTED` plus a degraded health observation.
 for the `nfs` class (v1 has no shared-reader authority) and is refused at
 dispatch and at the agent before any lease is acquired.
 
+Implementation note for the degraded observation (`#983`):
+
+- It is keyed **per volume**, not per export: `GetVolumeHealth(volume_id)` is
+  the only health surface, so a per-export key would need new proto surface.
+- It is **in-memory only** (no table, no migration) and TTL-bounded (ten
+  minutes). It is **lost on a stord restart**: a still-full export reads
+  `unknown` until the next refusal, not `degraded`.
+- It is recorded only by the `nfs` class, and only for the
+  `NFS_CAPACITY_EXHAUSTED` refusal (create/open, and a copy/publish `ENOSPC`
+  whose operation resolves to the `nfs` class). The observation's
+  `last_error` is the refusal's own reason string, byte-identical to the
+  journaled error.
+- It is cleared by a successful `open` of the same volume, by a successful
+  live-session `health()` probe, and by `destroy`. A live session's own probe
+  always wins; TTL expiry covers a detached volume with no later operation.
+- A non-`nfs` class records **no** export observation; its capacity refusals
+  keep `CAPACITY_EXHAUSTED`/`CLONE_CAPACITY` unchanged.
+
 The three activation codes (`NFS_LEASE_NOT_PREPARED`,
 `NFS_LEASE_NOT_DESTINATION`, `NFS_LEASE_SOURCE_RUNNING`) are control-plane
 internal: the store's `activate` primitive emits them, but there is no

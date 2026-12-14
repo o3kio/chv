@@ -850,6 +850,12 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
                 Ok(h) => (h.status, h.backend_state, h.last_error),
                 Err(e) => ("unhealthy".to_string(), "error".to_string(), e.to_string()),
             }
+        } else if let Some(h) = self.backend.degraded_health(&req.volume_id).await {
+            // #983: a sessionless volume that recently refused a write for
+            // capacity still surfaces `degraded` instead of the session-only
+            // `unknown` fallback. A live session's own probe above wins; a
+            // successful probe clears the observation in the backend.
+            (h.status, h.backend_state, h.last_error)
         } else {
             ("unknown".to_string(), "closed".to_string(), String::new())
         };
@@ -1980,6 +1986,72 @@ mod tests {
             vec![],
             None,
         )
+    }
+
+    /// #983: a sessionless `nfs` volume that recently refused a write for
+    /// capacity reports `degraded` instead of the session-only `unknown`
+    /// fallback; a volume with no observation keeps that fallback.
+    #[tokio::test]
+    async fn sessionless_volume_reports_a_recorded_capacity_degradation() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Arc::new(LocalFileBackend::new(dir.path().to_path_buf()));
+        let svc = StorageServiceImpl::new(
+            backend.clone(),
+            Arc::new(SessionTable::new()),
+            Arc::new(Metrics::new()),
+            dir.path().to_path_buf(),
+            vec!["local".to_string(), "nfs".to_string()],
+            vec![],
+            vec![],
+            vec![],
+            None,
+        );
+
+        // Drive a real mid-copy ENOSPC through the backend: the source is a
+        // local file, the `.part` destination is `/dev/full`, and the volume
+        // is registered as the `nfs` class so the refusal carries the
+        // contract's `NFS_CAPACITY_EXHAUSTED` code.
+        std::fs::write(dir.path().join("vol.img"), b"tenant data").unwrap();
+        let part = dir
+            .path()
+            .join(format!(".vol-1-snap1.img.{}.part", std::process::id()));
+        std::os::unix::fs::symlink("/dev/full", &part).unwrap();
+        backend.note_volume_class("vol-1", "nfs").await;
+        let ownership = chv_common::AttachmentOwnership {
+            vm_id: "vm-1".to_string(),
+            operation_id: None,
+            requester: None,
+        };
+        backend
+            .prepare_snapshot("vol-1", "local-vol-1-vol.img", ownership, "snap1")
+            .await
+            .expect_err("the /dev/full copy must fail");
+
+        let degraded = proto::storage_service_server::StorageService::get_volume_health(
+            &svc,
+            Request::new(proto::VolumeHealthRequest {
+                volume_id: "vol-1".to_string(),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(degraded.health_status, "degraded");
+        assert_eq!(degraded.backend_state, "degraded");
+        assert!(degraded.last_error.contains("NFS_CAPACITY_EXHAUSTED:"));
+
+        let unknown = proto::storage_service_server::StorageService::get_volume_health(
+            &svc,
+            Request::new(proto::VolumeHealthRequest {
+                volume_id: "vol-2".to_string(),
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(unknown.health_status, "unknown");
+        assert_eq!(unknown.backend_state, "closed");
+        assert!(unknown.last_error.is_empty());
     }
 
     #[test]
