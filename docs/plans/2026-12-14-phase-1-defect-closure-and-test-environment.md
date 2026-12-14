@@ -36,7 +36,6 @@ stable tag.
 | #1037 | p2 | Install/refresh `chvctl` in the all-in-one tarball path; assert it in the fresh-host `install-tarball` leg. | `scripts/install.sh`, qual lane, packaging tests |
 | #1038 | p2 | Fix the cosmetic per-leg `grep` in `fresh-host.sh` (read the copied evidence transcript). | qual `fresh-host.sh` |
 | #974 | p2 | Reclaim only never-materialised boot-volume rows, generation-fenced and audited; keep #792 detach-and-retain for materialised volumes. | control-plane store + migration |
-| #1024 | p2 | Migrate `serde-saphyr` to 3.x with an explicit numeric-contract decision and updated contract tests. | architecture validator + lockfile |
 | #1033 | p1 | Move `CHV_QUAL_ROOT` out of the `chv`-writable tree, stage/execute root-run artifacts from a root-owned tree, use root-only temp files for downloads, and add writable-ancestor invariants. | qual scripts + workflow + runner docs |
 
 ### Stage 1.2 — boot liveness (after #1036)
@@ -56,6 +55,11 @@ core-managed.
 
 ## 4. Out of scope / deferred
 
+- **#1024** `serde-saphyr` 3.x migration: its own acceptance makes it a
+  deliberate post-`v0.4.0` change, and it alters the pinned YAML/numeric
+  contract. Bundling a parser-contract change into the cycle that must produce
+  the stable tag adds release risk without closing a defect. It stays open and
+  is scheduled after stable; the Dependabot 3.x ignore rule stays until then.
 - **#1028** dedicated `chv-stord` user: a privileged permission-contract
   change, explicitly post-stable. Do not bundle it with Phase 1 defects.
 - **#186** VMware assessment/import: backlog enhancement, non-blocking.
