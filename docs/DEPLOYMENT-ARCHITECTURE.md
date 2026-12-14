@@ -46,9 +46,10 @@
 > `main`. rc.12 is not qualified and no completion result is claimed. rc.13
 > through rc.17 were published in turn; each was superseded before completing
 > its window, and rc.17 closed on 2026-12-12 when the cluster-1.0 wave landed.
-> `v0.4.0-rc.18` is the current stable-base candidate, published 2026-12-12
-> with a green exact-tag real-KVM lane and an open Stage C window; it is not
-> yet qualified. See the
+> `v0.4.0-rc.18` was the stable-base candidate, published 2026-12-12 with a
+> green exact-tag real-KVM lane and an open Stage C window; it was **superseded
+> on 2026-12-14** by post-rc.18 product work and is not qualified.
+> `v0.4.0-rc.19` is the next stable-base candidate and has not been cut. See the
 > [release status page](release/current-status.md) for the current candidate,
 > evidence, and window. rc.10's pre-window drills and
 > tag lanes are recorded in §5
@@ -783,8 +784,9 @@ found it.
   2026-12-03 and opened its window that day, but the window **closed on
   2026-12-04** when #815/#816 landed on `main`; rc.12 is not qualified. rc.13
   through rc.17 were superseded before completing their windows, and
-  `v0.4.0-rc.18` is the current stable-base candidate with an open Stage C
-  window (not yet qualified).**
+  `v0.4.0-rc.18` was superseded as the stable base on 2026-12-14 after its
+  window opened but before completion (not qualified). `v0.4.0-rc.19` is the
+  next stable-base candidate and has not been cut.**
   `v0.3.0`, `v0.4.0-rc.1`, and `v0.4.0-rc.2` could lose API writes
   acknowledged during the install process lifetime (a direct `sqlite3` write
   unlinked the WAL the live control plane still held open); fixed in

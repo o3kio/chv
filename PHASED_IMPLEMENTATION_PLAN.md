@@ -7,7 +7,7 @@
 > the known boundaries are in §9. Stale entries that were verified against the
 > code are corrected inline below.
 
-## Current Status (2026-12-12)
+## Current Status (2026-12-14)
 
 **Actual phase:** early-to-MVP transitioning to stability (`AGENTS.md`). This
 section is the current status; the sprint-era plan body below is historical and
@@ -15,14 +15,24 @@ is not a capability claim.
 
 **Release line:** [`VERSION`](VERSION) is `0.4.0`. The latest stable release is
 `v0.3.0` (2026-10-04). The latest published candidate is `v0.4.0-rc.18`
-(published 2026-12-12). Its exact-tag real-KVM full lane passed (m4.3–m4.8),
-and its clean install opened the Stage C window on 2026-12-12; the window has
-not completed and rc.18 is **not qualified**. **No stable `v0.4.0` has been
-published.** The release status page
+(published 2026-12-12); its exact-tag real-KVM full lane passed (m4.3–m4.8) and
+its clean install opened a Stage C window, but it is **superseded as the stable
+base on 2026-12-14**. The count is a dated snapshot: at `c996d9af` on
+2026-12-14 `main` was 188 commits past the rc.18 tag, and at `3ab3ff4e` after
+#1027 merged it was 190. The delta is post-rc.18 Phase 0 product work
+(#1001–#1017 correctness, E04–E07 fixes, installer hardening, and dependency
+updates), so `check-rc-drift` fails from
+rc.18 and the rc.18 window is no longer operable. `v0.4.0-rc.19` is the next
+stable-base candidate and has **not been cut**; it requires a frozen tree,
+exact-tag lanes on rc.19, and a fresh 21–30 day Stage C window opened by a
+clean rc.19 install. **No stable `v0.4.0` has been published.** The release
+status page
 ([`docs/release/current-status.md`](docs/release/current-status.md)) is the
-single source of truth for the current candidate and evidence.
+single source of truth for the current candidate and evidence; the
+[field-qualification plan](docs/plans/2026-11-05-v0.4.0-field-qualification.md)
+records the rc.18 → rc.19 amendment.
 
-The rc.9–rc.17 history below is retained as history and is not a current
+The rc.9–rc.18 history below is retained as history and is not a current
 candidate claim:
 
 `v0.4.0-rc.10`'s Stage C field window was terminated on 2026-12-02 by a
@@ -32,12 +42,12 @@ reopened the window, but `pin-project-lite 0.2.18` was yanked
 ([#803](https://github.com/o3kio/chv/issues/803)). rc.12 carried the one-line
 `Cargo.lock` fix and passed its exact-tag real-KVM (6/6) and fresh-host (4/4)
 lanes, but its window closed on 2026-12-04 when #815/#816 landed. rc.13
-through rc.17 were superseded before completing their windows; rc.9 remains
+through rc.18 were superseded before completing their windows; rc.9 remains
 disqualified by its own §6.4 clean-install drill (the seeded default network
 was never materialized because the single-owner gate ran before the VM
 attach). See the
 [field-qualification plan](docs/plans/2026-11-05-v0.4.0-field-qualification.md)
-for the rc.18 amendment.
+for the rc.19 amendment.
 
 **Shipped through rc.8:**
 
@@ -73,13 +83,21 @@ baseline are recorded in [`docs/release/PIPELINE.md`](docs/release/PIPELINE.md).
 
 - Pass the stable-promotion gate in
   [`docs/plans/2026-11-05-v0.4.0-field-qualification.md`](docs/plans/2026-11-05-v0.4.0-field-qualification.md)
-  §7: a 21–30 day field campaign on the final candidate (`v0.4.0-rc.13` after
-  the 2026-12-04 amendment, starting from a clean install of it),
-  zero blocker-class defects, an approved field report, and a support decision.
+  §7: freeze the product, cut `v0.4.0-rc.19` from the frozen tree, pass the
+  exact-tag real-KVM (6/6) and fresh-host (4/4) lanes on the rc.19 ref, then
+  complete a fresh 21–30 day field campaign opened by a clean rc.19 install,
+  with zero blocker-class defects, an approved field report, and a support
+  decision.
 - Complete the operator drills tracked in #738.
-- Give explicit residual dispositions for the audit crash window (#706), the
-  dedicated `chv-stord` user (#700), and JWT/encryption-key coupling (#336);
-  these remain open and are disclosed residuals, not fixes.
+- Keep the residual dispositions current: #336 is resolved in this release
+  (the JWT-secret fallback was removed in rc.14); #706 is closed but its
+  remaining direct-write audit crash window stays disclosed in
+  [`audit-log.md`](docs/specs/component/audit-log.md) and
+  [`DEPLOYMENT-ARCHITECTURE.md`](docs/DEPLOYMENT-ARCHITECTURE.md) §9; #700
+  uses option B for `v0.4.0` (shipped `User=chv` + systemd sandbox) and is
+  closed `not_planned`, with option A tracked post-stable in
+  [#1028](https://github.com/o3kio/chv/issues/1028). None of these is a fix
+  claim.
 - Produce a stable-prep delta limited to `docs/` and `CHANGELOG.md`, a signed
   tag, and a support matrix no wider than the evidence.
 
