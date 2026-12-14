@@ -934,23 +934,33 @@ check_metrics() {
     done
 }
 
+assert_binary_build_line() {
+    local b="$1" v="$2" expect_version="$3" short_sha="$4"
+    record "VERSION ${b}=${v:-missing}"
+    case "$v" in
+        *"$expect_version"*) ok "${b} reports version ${expect_version}" ;;
+        *) bad "${b} does not report version ${expect_version}: ${v:-missing}" ;;
+    esac
+    if [ -n "$short_sha" ]; then
+        case "$v" in
+            *"$short_sha"*) ok "${b} reports candidate commit ${short_sha}" ;;
+            *) bad "${b} does not report candidate commit ${short_sha}: ${v:-missing}" ;;
+        esac
+    fi
+}
+
 check_binaries_version() {
     local expect_version="$1" expect_sha="${2:-}" b v short_sha
     short_sha="${expect_sha:0:7}"
+    # The four daemons print their version/commit/build line from `--version`.
+    # chvctl's clap `--version` is only the short form (`chvctl 0.4.0`); the
+    # commit/build line comes from the `version` subcommand (#1037 review).
     for b in chv-controlplane chv-agent chv-stord chv-nwd; do
         v="$("/usr/bin/${b}" --version 2>/dev/null | head -1 || true)"
-        record "VERSION ${b}=${v:-missing}"
-        case "$v" in
-            *"$expect_version"*) ok "${b} reports version ${expect_version}" ;;
-            *) bad "${b} does not report version ${expect_version}: ${v:-missing}" ;;
-        esac
-        if [ -n "$short_sha" ]; then
-            case "$v" in
-                *"$short_sha"*) ok "${b} reports candidate commit ${short_sha}" ;;
-                *) bad "${b} does not report candidate commit ${short_sha}: ${v:-missing}" ;;
-            esac
-        fi
+        assert_binary_build_line "$b" "$v" "$expect_version" "$short_sha"
     done
+    v="$("/usr/bin/chvctl" version 2>/dev/null | head -1 || true)"
+    assert_binary_build_line chvctl "$v" "$expect_version" "$short_sha"
 }
 
 check_bringup() {
@@ -1046,7 +1056,19 @@ EOF
 
     transcript="${CURRENT_ROOT}/var/fresh-host-${leg}-results.txt"
     if [ -s "$transcript" ]; then
-        cp "$transcript" "${EVIDENCE_DIR}/${leg}-results.txt"
+        if ! cp "$transcript" "${EVIDENCE_DIR}/${leg}-results.txt"; then
+            # FAIL counting, LEG_RC, and the tail all read the evidence copy,
+            # so a failed copy must fail the leg rather than silently assert
+            # against a missing file. Leave CURRENT_ROOT for post-mortem.
+            qual_error "${leg}: failed to copy transcript to evidence (boot log: ${EVIDENCE_DIR}/${leg}-boot.log)"
+            record_result "$leg" "fail" "1" "$duration" "evidence/${leg}-boot.log" ""
+            return 1
+        fi
+        # Read the evidence copy from here on: a passing leg removes
+        # CURRENT_ROOT below, so the earlier tail grep of the in-container
+        # path logged a spurious "No such file or directory" under every
+        # green leg (#1038).
+        transcript="${EVIDENCE_DIR}/${leg}-results.txt"
         qual_pass "${leg}: transcript collected"
     else
         qual_error "${leg}: no transcript (boot log: ${EVIDENCE_DIR}/${leg}-boot.log)"
@@ -1079,9 +1101,11 @@ EOF
         rm -rf "$CURRENT_ROOT"
     fi
 
-    # Make the in-container transcript's non-failing markers visible in the
-    # job log without dumping the whole thing.
-    grep -E '^(PASS|LEG_)' "$transcript" | tail -n 20 || true
+    # Make the collected evidence transcript's non-failing markers visible in
+    # the job log without dumping the whole thing.
+    if [ -s "$transcript" ]; then
+        grep -E '^(PASS|LEG_)' "$transcript" | tail -n 20 || true
+    fi
     CURRENT_ROOT=""
     CURRENT_MACHINE=""
     [ "$status" = "pass" ]
