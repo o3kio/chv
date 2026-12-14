@@ -750,6 +750,24 @@ grep -q 'nwd_state_remove_new' "$deploy" \
 grep -q 'nwd durable state under' "$deploy" \
     && pass "deploy.sh refuses a dirty nwd journal before starting nwd" \
     || fail "deploy.sh starts nwd on a dirty journal"
+# #1035: the `users` table exists before the CP gRPC listener accepts. The
+# agent must not start (and burn its enrollment attempt) until 127.0.0.1:8443
+# is listening, after both the first CP start and the seeded restart.
+if awk '
+    /^cp_grpc_listener_ready\(\)/ { definition = NR }
+    /control-plane gRPC listener up on 127\.0\.0\.1:8443 \(first pass\)/ { first_wait = NR }
+    /control-plane gRPC listener up on 127\.0\.0\.1:8443 after seeding/ { seeded_wait = NR }
+    /starting chv-agent/ { agent_start = NR }
+    END {
+        exit !(definition && first_wait && seeded_wait && agent_start \
+            && definition < first_wait && first_wait < seeded_wait \
+            && seeded_wait < agent_start)
+    }
+' "$deploy"; then
+    pass "deploy.sh waits for the CP gRPC listener before starting the agent"
+else
+    fail "deploy.sh can start the agent before the CP gRPC listener accepts"
+fi
 grep -q 'nwd_netns_remove_new' "$deploy" \
     && pass "deploy.sh teardown removes only its own CHV network namespaces" \
     || fail "deploy.sh teardown leaves CHV network namespaces behind"

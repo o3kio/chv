@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **The agent retries enrollment instead of requiring a restart (#1035).**
+  Startup uses a bounded backoff and the connectivity-restored transition
+  retries a pending enrollment; the qual deploy now waits for the control-plane
+  gRPC listener on `127.0.0.1:8443` before starting the agent.
+
 ### Known issues
 
 - **A create can report `Running` without booting the guest (#1036).** A
