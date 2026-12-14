@@ -112,11 +112,13 @@ if [ ! -s "$BASE_TARBALL" ]; then
     rm -rf "${CHV_QUAL_ROOT}/nspawn-base/dev/.static/"
     tar -C "${CHV_QUAL_ROOT}/nspawn-base" -czf "$BASE_TARBALL" .
     rm -rf "${CHV_QUAL_ROOT}/nspawn-base"
+    qual_assert_root_owned_file "$BASE_TARBALL" "cached base tarball"
     qual_pass "base system built and cached: ${BASE_TARBALL} ($(du -h "$BASE_TARBALL" | cut -f1))"
 fi
 
 rm -rf "$ROOT"
 qual_ensure_root_dir "$ROOT" "nspawn root"
+qual_assert_root_owned_file "$BASE_TARBALL" "cached base tarball"
 tar -C "$ROOT" -xzf "$BASE_TARBALL"
 # Minimal machine identity/resolv so systemd boots cleanly (no network needed).
 rm -f "$ROOT/etc/hostname" "$ROOT/etc/machine-id"

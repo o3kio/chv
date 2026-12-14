@@ -150,16 +150,17 @@ case "$EVIDENCE_DIR" in
     /*) ;;
     *) EVIDENCE_DIR="${PWD}/${EVIDENCE_DIR}" ;;
 esac
-# Issue #1033: the default evidence dir lives under CHV_QUAL_ROOT, which must
-# not be chv/group/other-writable. Refuse before creating anything there (fail
-# closed: when the qual root itself is unsafe, no results marker is written).
-if [ "$(id -u)" -eq 0 ]; then
-    qual_check_path "$CHV_QUAL_ROOT" "CHV_QUAL_ROOT"
-    case "$EVIDENCE_DIR/" in
-        "${CHV_QUAL_ROOT}"/*) qual_ensure_root_dir "$EVIDENCE_DIR" "evidence dir" ;;
-    esac
-fi
-mkdir -p "$EVIDENCE_DIR" || { echo "fresh-host: cannot create ${EVIDENCE_DIR}" >&2; exit 1; }
+# Issue #1033: validate every root-written output root before the first
+# results/log write. Both the qual root and a custom --evidence-dir must be
+# root-owned with no group/other-writable ancestor; a chv-writable or
+# foreign-owned override is refused, not silently accepted. The evidence dir is
+# created root:root 0755 (the upload step only needs read access).
+[ "$(id -u)" -eq 0 ] \
+    || { echo "fresh-host: must run as root (sudo)" >&2; exit 1; }
+qual_check_path "$CHV_QUAL_ROOT" "CHV_QUAL_ROOT"
+qual_check_path "$EVIDENCE_DIR" "evidence dir"
+qual_ensure_root_dir "$CHV_QUAL_ROOT" "qualification root"
+qual_ensure_root_dir "$EVIDENCE_DIR" "evidence dir"
 RESULTS="${EVIDENCE_DIR}/results.tsv"
 SUMMARY="${EVIDENCE_DIR}/summary.md"
 ARTIFACT_DIGESTS="${EVIDENCE_DIR}/artifacts.sha256"
@@ -228,14 +229,9 @@ preflight_fail() {
 # ---------------------------------------------------------------------------
 # Input validation
 # ---------------------------------------------------------------------------
-[ "$(id -u)" -eq 0 ] || preflight_fail "must run as root (sudo)"
-# Issue #1033: every container root and cached artifact under CHV_QUAL_ROOT is
-# written and booted by root; refuse a chv/group/other-writable ancestor.
-qual_check_path "$CHV_QUAL_ROOT" "CHV_QUAL_ROOT"
-qual_ensure_root_dir "$CHV_QUAL_ROOT" "qualification root"
-case "$EVIDENCE_DIR/" in
-    "${CHV_QUAL_ROOT}"/*) qual_ensure_root_dir "$EVIDENCE_DIR" "evidence dir" ;;
-esac
+# The qual root and evidence dir were validated/created root:root before the
+# first results write above; do not re-create them after parsing untrusted
+# inputs.
 [ -n "$CANDIDATE_TARBALL" ] || preflight_fail "--candidate-tarball is required"
 [ -f "$CANDIDATE_TARBALL" ] || preflight_fail "candidate tarball not found: ${CANDIDATE_TARBALL}"
 CANDIDATE_TARBALL="$(realpath "$CANDIDATE_TARBALL")"
@@ -397,7 +393,11 @@ fi
 
 # Rebuild the cached base if it is missing or unreadable. A partially-written
 # or corrupt cache must fail here with a clear message instead of producing an
-# opaque "no transcript" for every leg.
+# opaque "no transcript" for every leg. A pre-existing cache is extracted as
+# root, so it must be a root-owned regular file in the root-owned qual tree.
+if [ -s "$BASE_TARBALL" ]; then
+    qual_assert_root_owned_file "$BASE_TARBALL" "cached base tarball"
+fi
 if [ -s "$BASE_TARBALL" ] && ! tar -tzf "$BASE_TARBALL" >/dev/null 2>&1; then
     qual_warn "cached base ${BASE_TARBALL} is unreadable; rebuilding it"
     rm -f "$BASE_TARBALL"
@@ -415,6 +415,7 @@ if [ ! -s "$BASE_TARBALL" ]; then
     tar -C "${CHV_QUAL_ROOT}/nspawn-base" -czf "$BASE_TARBALL" . \
         || preflight_fail "failed to write cached base ${BASE_TARBALL}"
     rm -rf "${CHV_QUAL_ROOT}/nspawn-base"
+    qual_assert_root_owned_file "$BASE_TARBALL" "cached base tarball"
     tar -tzf "$BASE_TARBALL" >/dev/null 2>&1 \
         || preflight_fail "cached base ${BASE_TARBALL} is unreadable after creation"
 fi
@@ -449,6 +450,7 @@ prepare_root() {
     CURRENT_ROOT="${CHV_QUAL_ROOT}/fresh-host-${leg}-root"
     rm -rf "$CURRENT_ROOT"
     mkdir -p "$CURRENT_ROOT"
+    qual_assert_root_owned_file "$BASE_TARBALL" "cached base tarball"
     if ! tar -C "$CURRENT_ROOT" -xzf "$BASE_TARBALL"; then
         # Do not exit mid-run: that would leave later legs with no row at all.
         # Record this leg's failure and let the remaining accounting stand.
@@ -490,8 +492,9 @@ prepare_root() {
     # The container has network; install.sh fetches and verifies the pin.
     # deploy.sh uses ${CHV_QUAL_ROOT}/hypervisor-fw only as an input: it reads
     # it in a timeout-bounded child, verifies the copy, and stages a root-owned
-    # copy in a dedicated /tmp/chv-qual-fw.* dir for the VMM; the pre-existing
-    # qual-tree staging exposure is deferred to #1033.
+    # copy in a dedicated /tmp/chv-qual-fw.* dir for the VMM. The cache input
+    # itself must now be root-owned and live in a root-owned qual tree (the
+    # #1033 trust-boundary check in env-preflight/deploy).
     # The uninstall/purge leg uses the candidate's own quick-install.sh; the
     # #556 leg uses the separately pinned published copy.
     cp "${REPO_ROOT}/scripts/quick-install.sh" "${CURRENT_ROOT}/root/fresh-host/quick-install-local.sh"

@@ -200,11 +200,13 @@ Operational requirements:
 Root-run qualification artifacts live under `CHV_QUAL_ROOT`, which defaults to
 `/var/lib/chv-qual` — outside the `chv`-owned `/var/lib/chv` runtime tree.
 The harness refuses (`[QUAL][FATAL] refusing ... component ... is unsafe`) a
-qualification root or staged binary directory, and every scenario/fresh-host
-evidence directory it creates under that root, when any path component is:
+qualification root, staged binary directory, output/evidence directory, or
+cached base tarball, and every scenario/fresh-host artifact it creates under
+that root, when any path component is:
 
 - a symlink or not a directory;
-- owned by `chv` with owner-write;
+- not owned by root (uid 0) — including a `chv`-owned component whose current
+  mode looks unwritable, because the owner can `chmod u+w` it;
 - group-writable; or
 - other-writable.
 
@@ -213,32 +215,36 @@ The historical default `/var/lib/chv/qual` is now refused explicitly:
 staged daemon before `deploy.sh` executed it as root.
 
 `CHV_QUAL_ROOT` remains overridable, but the override must be a root-owned path
-with no `chv`/group/other-writable ancestor (for example
-`CHV_QUAL_ROOT=/srv/chv-qual` after `install -d -m 0755 -o root -g root
+with no non-root-owned, group/other-writable, or symlinked ancestor (for
+example `CHV_QUAL_ROOT=/srv/chv-qual` after `install -d -m 0755 -o root -g root
 /srv/chv-qual`). An existing cache under `/var/lib/chv/qual` is **not**
-reused. To keep cached images, firmware, packages, or a build tree, move them as
-root **after** creating the new root, then re-run preflight so digests are
-re-verified:
+reused. Cached images, firmware, packages, and base tarballs that were once
+writable by `chv` are treated as untrusted even after moving: rebuild them
+under the new root, or verify their content against an independently trusted
+digest before use. A `chown -R root:root` changes the ownership label but does
+**not** make previously `chv`-controlled bytes trustworthy.
 
 ```bash
 sudo install -d -m 0755 -o root -g root /var/lib/chv-qual
-sudo mv /var/lib/chv/qual/images /var/lib/chv/qual/hypervisor-fw \
-  /var/lib/chv/qual/bin /var/lib/chv-qual/ 2>/dev/null || true
-sudo chown -R root:root /var/lib/chv-qual
-sudo find /var/lib/chv-qual -type d -exec chmod 0755 {} +
-sudo find /var/lib/chv-qual -type f -exec chmod go-w {} +
+# Do not move old artifacts into the new root and trust them.
+# Rebuild/re-download caches as root instead:
+sudo env "PATH=$PATH" CHV_QUAL_ROOT=/var/lib/chv-qual \
+  ./scripts/integration/qual/env-preflight.sh
 ```
 
 Do not `cp` a cached artifact into the new tree and trust it: preflight and
 deploy verify firmware/cloud-hypervisor content, and the guest image digest is
 computed (and checked when `GUEST_SHA256` is set) before the root-owned install.
+Cached base tarballs are asserted root-owned before every `tar -t`/`tar -x`.
 Guest images are **not digest-pinned by default** (the lane follows Ubuntu's
 `current/` path); set `GUEST_SHA256` to pin one, or read the computed digest
 from the preflight log.
 
-`--binary-dir`, `--test-dir`, `--evidence-dir`, and `QUAL_ARTIFACT_ROOT` still
-work, but a binary dir under a writable ancestor (for example `/tmp`) is now
-refused because root executes from it.
+`--binary-dir`, `--test-dir`, `--evidence-dir`, `--dump`, and
+`QUAL_ARTIFACT_ROOT` still work when they point at a root-owned path. An
+override under a writable ancestor (for example `/tmp`) is refused because root
+writes or executes from it; the only `/tmp` exception is the unique `0700`
+directory created atomically by `mktemp` for the default deploy test dir.
 
 ## Test User Expectations
 

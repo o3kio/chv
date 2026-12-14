@@ -71,12 +71,20 @@ OUT="${IMAGES_DIR}/${PATCHED_IMAGE}"
 [ ! -L "$OUT" ] || qual_die "patched image ${OUT} is a symlink"
 
 [ -s "$SEED" ] || qual_die "stock seed image missing: ${SEED} — run env-preflight.sh first"
+qual_assert_root_owned_file "$SEED" "stock seed image"
 command -v qemu-img >/dev/null 2>&1 \
     || qual_die "qemu-img missing — install qemu-utils (apt-get install -y qemu-utils)"
 
 if [ -s "$OUT" ] && [ "$FORCE" != true ]; then
+    qual_assert_root_owned_file "$OUT" "patched guest image"
     qual_pass "patched image already present: ${OUT} (sha256 $(sha256_of "$OUT" | cut -c1-16)…; use --force to rebuild)"
     exit 0
+fi
+if [ -e "$OUT" ] || [ -L "$OUT" ]; then
+    # --force rebuild: refuse to write through a pre-existing symlink or
+    # foreign-owned output; the exclusive descriptor writer is not used by
+    # qemu-img, so check before it truncates.
+    qual_assert_root_owned_file "$OUT" "patched guest image"
 fi
 
 # /boot/efi guard (see header): record the current mount source so it can
@@ -154,5 +162,6 @@ LOOPDEV=""
 
 qemu-img convert -O qcow2 "${WORK}/seed.raw" "$OUT"
 rm -f "${WORK}/seed.raw"
+qual_assert_root_owned_file "$OUT" "patched guest image"
 qual_pass "patched image written: ${OUT} ($(du -h "$OUT" | cut -f1), sha256 $(sha256_of "$OUT" | cut -c1-16)…)"
 qual_info "use it via: GUEST_IMAGE=${PATCHED_IMAGE} ./deploy.sh --exec ./m4.3-lifecycle.sh"

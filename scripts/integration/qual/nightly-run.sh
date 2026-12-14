@@ -65,17 +65,19 @@ esac
 LOG_DIR="${QUAL_ARTIFACT_ROOT}/logs"
 RESULT_FILE="${QUAL_ARTIFACT_ROOT}/results.tsv"
 SUMMARY_FILE="${QUAL_ARTIFACT_ROOT}/summary.md"
-# Issue #1033: refuse a chv-writable qual root before creating the artifact
-# tree or the lane lock; the historical /var/lib/chv/qual default fails closed
-# here with the offending component named.
+[ "$(id -u)" -eq 0 ] \
+    || { echo "::error::nightly-run: must run as root on the self-hosted KVM runner" >&2; exit 1; }
+# Issue #1033: every root-written output root must itself be in a root-owned
+# tree with no group/other write. This covers the default qual root, a custom
+# CHV_QUAL_ROOT, and the artifact/log root (a custom QUAL_ARTIFACT_ROOT used to
+# be created with `mkdir -p` before any check). Validate before the first
+# results/log/summary write.
 qual_check_path "$CHV_QUAL_ROOT" "CHV_QUAL_ROOT"
-mkdir -p "$LOG_DIR"
-if [ "$(id -u)" -eq 0 ]; then
-    qual_ensure_root_dir "$CHV_QUAL_ROOT" "qualification root"
-    case "$LOG_DIR/" in
-        "${CHV_QUAL_ROOT}"/*) qual_ensure_root_dir "$LOG_DIR" "artifact log dir" ;;
-    esac
-fi
+qual_check_path "$QUAL_ARTIFACT_ROOT" "QUAL_ARTIFACT_ROOT"
+qual_ensure_root_dir "$CHV_QUAL_ROOT" "qualification root"
+qual_ensure_root_dir "$QUAL_ARTIFACT_ROOT" "artifact root"
+qual_ensure_root_dir "$LOG_DIR" "artifact log dir"
+qual_ensure_root_dir "${QUAL_ARTIFACT_ROOT}/failed" "failed-artifact root"
 
 write_summary() {
     local status="$1"
@@ -301,6 +303,15 @@ snapshot_host_state() {
     } > "$out" 2>&1
 }
 
+# Only root-owned, exactly-0700 directory entries under sticky /tmp are
+# candidates. A chv-supplied `/tmp/chv-qual-failed-*` (or a symlink, or a
+# root-owned dir with extra access) is never read or copied as root. This is
+# the same filter used for the before/after snapshots.
+list_failed_dirs() {
+    find /tmp -maxdepth 1 -type d -name 'chv-qual-failed-*' \
+        -user 0 -perm 0700 -printf '%p\n' 2>/dev/null
+}
+
 # Copy the log/state files from each NEWLY preserved failed test tree into the
 # uploaded artifact. The deploy teardown keeps those trees on the runner for
 # post-mortem, but the workflow artifact only carries QUAL_ARTIFACT_ROOT, so
@@ -313,20 +324,28 @@ preserve_failed_dirs() {
         if [ -n "$before" ] && printf '%s\n' "$before" | grep -Fxq -- "$d"; then
             continue
         fi
+        # The destination base must be under the verified root-owned artifact
+        # tree, and a pre-existing symlink/foreign-owned destination is
+        # refused (qual_ensure_root_dir) rather than written through. Clear
+        # root-owned stale content only after that ownership check.
         dest="${QUAL_ARTIFACT_ROOT}/failed/${scenario}/$(basename "$d")"
-        mkdir -p "$dest"
+        qual_ensure_root_dir "$dest" "failed test tree destination"
+        rm -rf -- "$dest"
+        qual_ensure_root_dir "$dest" "failed test tree destination"
         while IFS= read -r f; do
             [ -n "$f" ] || continue
             rel="${f#"$d"/}"
             out="${dest}/${rel}"
             mkdir -p "$(dirname "$out")"
+            # Source f is a regular file inside a verified root:root 0700
+            # tree; `find -type f` does not follow symlinks.
             head -c 2097152 "$f" > "$out" 2>/dev/null || true
         done < <(find "$d" -type f \
             \( -name '*.log' -o -name '*.toml' -o -name 'deployment.map' \
                -o -name 'pids.current' -o -name 'host-state.txt' -o -name '*.jsonl' \) \
             -print 2>/dev/null)
         echo "::warning::nightly-run: preserved failed test tree for ${scenario}: ${dest}" >&2
-    done < <(ls -1d /tmp/chv-qual-failed-* 2>/dev/null || true)
+    done < <(list_failed_dirs)
 }
 
 [ "$(id -u)" -eq 0 ] || fail "must run as root on the self-hosted KVM runner"
@@ -405,7 +424,7 @@ for scenario in $SCENARIOS; do
 
     echo "[qual-nightly] running ${scenario}"
     started="$(date +%s)"
-    failed_before="$(ls -1d /tmp/chv-qual-failed-* 2>/dev/null || true)"
+    failed_before="$(list_failed_dirs)"
     # Do NOT let the scenario/deploy tree inherit the lane lock (fd 9). A
     # canceled job can leave deploy.sh + daemons alive; if they held the lock
     # the next lane could never acquire it and could not sweep them. Closing

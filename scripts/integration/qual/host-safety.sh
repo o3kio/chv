@@ -57,19 +57,23 @@ while [ $# -gt 0 ]; do
 done
 
 [ "$(id -u)" -eq 0 ] || qual_die "must run as root — the host-safety tests need real nftables (they self-skip otherwise, which would be a false pass)"
-# Issue #1033: the dump and the CANDIDATE_SHA identity input live under a qual
-# tree that must not be writable by chv or its groups.
+# Issue #1033: the dump destination and the CANDIDATE_SHA identity input are
+# root-written/read. A custom --dump (or CHV_QUAL_ROOT override) must be in a
+# root-owned tree with no group/other-writable ancestor; the destination must
+# not be a pre-existing symlink or foreign-owned file.
 qual_check_path "$CHV_QUAL_ROOT" "CHV_QUAL_ROOT"
+DUMP_DIR="$(dirname -- "$DUMP_PATH")"
+qual_check_path "$DUMP_DIR" "host-safety dump dir"
+qual_ensure_root_dir "$DUMP_DIR" "host-safety evidence dir" 0755
 for tool in nft ip cargo; do
     command -v "$tool" >/dev/null 2>&1 \
         || qual_die "required tool missing: ${tool}"
 done
 
-case "$DUMP_PATH/" in
-    "${CHV_QUAL_ROOT}"/*) qual_ensure_root_dir "$(dirname "$DUMP_PATH")" "host-safety evidence dir" ;;
-    *) mkdir -p "$(dirname "$DUMP_PATH")" ;;
-esac
-: > "$DUMP_PATH" || qual_die "cannot write dump path: ${DUMP_PATH}"
+if [ -e "$DUMP_PATH" ] || [ -L "$DUMP_PATH" ]; then
+    qual_assert_root_owned_file "$DUMP_PATH" "host-safety dump"
+fi
+qual_write_root_file "$DUMP_PATH" ""
 
 # ---------------------------------------------------------------------------
 # 1. Candidate identity guard
@@ -80,7 +84,8 @@ esac
 # working tree. (Verified for baa20c0e..HEAD at M4.4 time: the diff is
 # empty. If a future candidate differs, build from a worktree of that sha
 # instead — this guard fails loudly rather than let the claim go stale.)
-if [ -z "$CANDIDATE_SHA" ] && [ -f "${CHV_QUAL_ROOT}/bin/CANDIDATE_SHA" ]; then
+if [ -z "$CANDIDATE_SHA" ] && [ -e "${CHV_QUAL_ROOT}/bin/CANDIDATE_SHA" ]; then
+    qual_assert_root_owned_file "${CHV_QUAL_ROOT}/bin/CANDIDATE_SHA" "candidate SHA marker"
     CANDIDATE_SHA="$(cat "${CHV_QUAL_ROOT}/bin/CANDIDATE_SHA")"
 fi
 if [ -n "$CANDIDATE_SHA" ]; then

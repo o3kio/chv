@@ -11,9 +11,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Qualification artifacts no longer live under the `chv`-owned runtime tree
   (#1033).** Root-run qualification artifacts now default to
   `/var/lib/chv-qual` instead of `/var/lib/chv/qual`, and the harness refuses a
-  qualification root, staged binary directory, or evidence directory with a
-  `chv`-owned, group-writable, other-writable, or symlink path component.
-  Existing `/var/lib/chv/qual` caches are not reused; see
+  qualification root, staged binary directory, output/evidence directory, or
+  cached base tarball when any path component is not root-owned, is
+  group-writable, is other-writable, or is a symlink/non-directory.
+  Non-root-owned components are refused even when the current mode looks
+  unwritable, because the owner can `chmod` its own entry. Existing
+  `/var/lib/chv/qual` caches are not reused: migrated cache content must be
+  rebuilt or independently verified after moving; `chown` alone does not make
+  previously `chv`-controlled content trustworthy. See
   [`docs/release/self-hosted-runner-requirements.md`](docs/release/self-hosted-runner-requirements.md#qualification-root-trust-boundary-1033).
 
 ### Known issues

@@ -238,20 +238,27 @@ case "$run_now_ns" in
 esac
 
 if [ -z "$TEST_DIR" ]; then
+    # mktemp gives us an atomically-created unique 0700 directory under the
+    # root-owned sticky /tmp. The sticky bit prevents another user from
+    # replacing this root-owned entry; assert/re-assert the leaf without
+    # rejecting /tmp itself (a caller-supplied test dir is checked strictly
+    # below, including --reuse-test-dir).
     TEST_DIR="$(mktemp -d /tmp/chv-qual-XXXXXX)"
+    qual_assert_private_dir "$TEST_DIR" "test directory" 0700
 else
-    # Reject a symlinked test dir before mkdir/find/chmod follow it. The
-    # harness writes identity material and later deletes the tree on teardown;
-    # following an attacker-controlled link would move that authority (and the
-    # cleanup) outside the operator's chosen path.
-    [ ! -L "$TEST_DIR" ] || qual_die "test directory ${TEST_DIR} must not be a symlink"
-    mkdir -p "$TEST_DIR"
-    if [ "$REUSE_TEST_DIR" != true ] &&
+    # Issue #1033: a custom --test-dir may be chv-owned or sit under a
+    # writable ancestor while root writes admin passwords, keys, and configs
+    # there. Check every existing component (root-owned, not group/other
+    # writable, no symlinks), refuse a non-empty dir unless reuse is explicit,
+    # then create/re-assert it root:root 0700. The reuse flag does NOT bypass
+    # the ownership check.
+    qual_check_path "$TEST_DIR" "test directory"
+    if [ -d "$TEST_DIR" ] && [ "$REUSE_TEST_DIR" != true ] &&
         [ -n "$(find "$TEST_DIR" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ]; then
         qual_die "test directory ${TEST_DIR} is not empty; pass --reuse-test-dir to reuse a prior deployment (enrollment evidence must still be minted by this run)"
     fi
+    qual_ensure_root_dir "$TEST_DIR" "test directory" 0700
 fi
-chmod 0700 "$TEST_DIR"
 MAP_FILE="${TEST_DIR}/deployment.map"
 qual_info "test directory: $TEST_DIR"
 
@@ -519,7 +526,12 @@ cleanup() {
     if [ "${QUAL_ERRORS}" -gt 0 ]; then
         local kept
         kept="/tmp/chv-qual-failed-$(basename "$TEST_DIR")"
-        mv "$TEST_DIR" "$kept" 2>/dev/null || kept="$TEST_DIR"
+        if [ -e "$kept" ] || [ -L "$kept" ]; then
+            qual_error "teardown: refusing pre-existing failed-test destination ${kept}; leaving the test dir at ${TEST_DIR}"
+            kept="$TEST_DIR"
+        else
+            mv "$TEST_DIR" "$kept" 2>/dev/null || kept="$TEST_DIR"
+        fi
         qual_error "teardown: test dir preserved for post-mortem: ${kept}"
     else
         rm -rf "$TEST_DIR"
