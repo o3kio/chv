@@ -558,6 +558,17 @@ pub struct NodeCache {
     /// The legacy migration schema declares and ignores it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pre_existing_volume_generations: BTreeMap<String, BTreeMap<String, String>>,
+    /// #1005: node-local evidence that this agent accepted a create for the
+    /// VM and later deleted it, or refused its create before journaling a
+    /// fragment. `vm_id -> reason` (`deleted`, `create_refused`). A delete
+    /// must not absorb a runtime `NotFound` for a VM this node never heard of
+    /// (a misrouted delete), but a refused create leaves neither a fragment
+    /// nor a runtime dir — this tombstone is then the only local proof, and
+    /// it also keeps a duplicate delete converging after the first success
+    /// cleared the fragment. Removed when a create for the same id is
+    /// accepted.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub local_vm_tombstones: BTreeMap<String, String>,
     pub network_generations: HashMap<String, String>,
     pub vm_fragments: HashMap<String, DesiredStateFragment>,
     pub volume_fragments: HashMap<String, DesiredStateFragment>,
@@ -608,6 +619,7 @@ impl NodeCache {
             vm_generations: HashMap::new(),
             volume_generations: HashMap::new(),
             pre_existing_volume_generations: BTreeMap::new(),
+            local_vm_tombstones: BTreeMap::new(),
             network_generations: HashMap::new(),
             vm_fragments: HashMap::new(),
             volume_fragments: HashMap::new(),
@@ -1096,6 +1108,24 @@ impl NodeCache {
         self.pre_existing_volume_generations.remove(vm_id);
         self.lease_fenced_vms.remove(vm_id);
         self.migration_intents.remove(vm_id);
+    }
+
+    /// Record node-local evidence about this VM (#1005): `reason` is
+    /// `deleted` after a successful/absorbed delete or `create_refused` when a
+    /// create was refused before its fragment was journaled. See
+    /// [`Self::local_vm_tombstones`].
+    pub fn record_local_vm_tombstone(&mut self, vm_id: &str, reason: &str) {
+        self.local_vm_tombstones
+            .insert(vm_id.to_string(), reason.to_string());
+    }
+
+    pub fn has_local_vm_tombstone(&self, vm_id: &str) -> bool {
+        self.local_vm_tombstones.contains_key(vm_id)
+    }
+
+    /// A new accepted create supersedes any earlier tombstone for the id.
+    pub fn clear_local_vm_tombstone(&mut self, vm_id: &str) {
+        self.local_vm_tombstones.remove(vm_id);
     }
 
     pub fn vm_attachment_state(&self, vm_id: &str) -> Option<&VmAttachmentState> {

@@ -678,13 +678,17 @@ longer needed.
 
 Deleting a VM that was never materialised (a refused/failed `CreateVm`, or a
 runtime entry already force-stopped or removed) now converges: when this node
-has local evidence it accepted the VM (a journaled VM fragment or the runtime
-directory), the agent treats its own `vm not found` during delete as idempotent
-success, clears the cached desired state, and acks `ok`, so `DeleteVm` reaches
-terminal `Succeeded` instead of retrying `AGENT_REJECTED` forever. The same
-`NotFound` on a node with neither kind of evidence is left to fail: that is a
-misrouted delete and must surface rather than ack success while the guest runs
-elsewhere. A terminal `CreateVm`
+has local evidence it accepted the VM (a journaled VM fragment, a runtime
+directory, or a persisted tombstone), the agent treats its own `vm not found`
+during delete as idempotent success, clears the cached desired state, and acks
+`ok`, so `DeleteVm` reaches terminal `Succeeded` instead of retrying
+`AGENT_REJECTED` forever. The same `NotFound` on a node with none of that
+evidence is left to fail: that is a misrouted delete and must surface rather
+than ack success while the guest runs elsewhere. A create refused by the seed
+preflight journals no fragment, so it records a `create_refused` tombstone;
+every delete success records `deleted`, which keeps a duplicate delete
+(lost ack) converging after the fragment is gone. A later accepted create for
+the same id clears the tombstone. A terminal `CreateVm`
 failure also releases boot volumes that are still `Pending` and have never
 been observed; volumes that have an observed state or are no longer `Pending`
 are real storage and stay attached under the #792 retention contract.

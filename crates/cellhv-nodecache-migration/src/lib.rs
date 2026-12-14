@@ -490,6 +490,13 @@ struct NodeCacheV1 {
     #[serde(default)]
     #[allow(dead_code)]
     pre_existing_volume_generations: BTreeMap<String, BTreeMap<String, String>>,
+    /// #1005: node-local VM tombstones (`vm_id -> reason`) proving this
+    /// agent accepted/refused the VM. They describe an agent-side idempotency
+    /// aid, not Core desired state, so the field is accepted and ignored
+    /// instead of rejected by `deny_unknown_fields`.
+    #[serde(default)]
+    #[allow(dead_code)]
+    local_vm_tombstones: BTreeMap<String, String>,
     network_generations: BTreeMap<String, String>,
     vm_fragments: BTreeMap<String, LegacyFragment>,
     volume_fragments: BTreeMap<String, LegacyFragment>,

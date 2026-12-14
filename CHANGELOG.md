@@ -36,8 +36,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sizing helper as the stord guard and only for volumes stord would actually
   seed (an existing artifact is left untouched). Legacy `DeleteVm` treats the
   agent's `vm not found` as idempotent success only when this node has local
-  evidence it accepted the VM (a journaled fragment or runtime dir), so a
-  misrouted delete still surfaces; a terminal `CreateVm` failure detaches only
+  evidence it accepted the VM (a journaled fragment, runtime dir, or persisted
+  tombstone), so a misrouted delete still surfaces; a refused create records a
+  `create_refused` tombstone and every delete success records `deleted`, so a
+  duplicate delete (lost ack) converges after the fragment is gone. A terminal
+  `CreateVm` failure detaches only
   never-materialised boot volumes (`Pending` with no observed state) in the
   same transaction as the terminal write; observed or non-`Pending` volumes
   stay attached under the #792 retention contract.

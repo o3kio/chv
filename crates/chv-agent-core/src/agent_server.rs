@@ -1674,6 +1674,15 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
                 .await
                 .map_err(|e| Status::internal(format!("seed preflight join error: {e}")))?;
                 if let Err(error) = preflight {
+                    // Record node-local evidence before refusing: this VM id
+                    // is now known here, so a later DeleteVm (the control
+                    // plane keeps the VM row) converges instead of treating
+                    // the runtime's NotFound as a misroute.
+                    {
+                        let mut cache = self.cache.lock().await;
+                        cache.record_local_vm_tombstone(&inner.vm_id, "create_refused");
+                        self.persist_cache(&cache).await;
+                    }
                     // A spec-level refusal is terminal: ack it in-band so the
                     // CP records `Failed/INVALID_ARGUMENT` on this dispatch
                     // instead of retrying a deterministic caller error. The
@@ -1699,6 +1708,7 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
         if let Some(frag) = inner.fragment {
             cache.observe_generation("vm", &inner.vm_id, &frag.generation);
+            cache.clear_local_vm_tombstone(&inner.vm_id);
             cache.store_fragment(
                 "vm",
                 &inner.vm_id,
@@ -2644,7 +2654,11 @@ fn preflight_legacy_create_seed_capacity(
     }) else {
         return Ok(());
     };
-    let seed_len = chv_hypervisor_api::seed::seed_materialized_len(seed_path)?;
+    // Collect the capacities that will actually be materialised before
+    // inspecting the seed: when every artifact already exists (or no class
+    // seeds), stord never reads the seed, so a qcow2 probe failure must not
+    // abort a create the backend would complete.
+    let mut materialising = Vec::new();
     for (disk, plan) in spec.disks.iter().zip(plans.iter()) {
         let Some(size_bytes) = disk.size_bytes else {
             continue;
@@ -2656,6 +2670,13 @@ fn preflight_legacy_create_seed_capacity(
         if std::path::Path::new(&plan.locator).exists() {
             continue;
         }
+        materialising.push(size_bytes);
+    }
+    if materialising.is_empty() {
+        return Ok(());
+    }
+    let seed_len = chv_hypervisor_api::seed::seed_materialized_len(seed_path)?;
+    for size_bytes in materialising {
         if seed_len > size_bytes {
             return Err(ChvError::InvalidArgument {
                 field: "size_bytes".to_string(),
@@ -4624,9 +4645,17 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         // to a node that never heard of the VM must keep surfacing instead of
         // acking `ok` while the guest runs elsewhere (the Core authority path
         // uses the same rule via its runtime-dir evidence).
+        // Mirror create's guard first: a traversal-shaped id must never reach
+        // the runtime-dir evidence check (`vm_runtime_dir` joins it as a path
+        // component), or `..` would resolve to an existing parent and make the
+        // delete look locally known.
+        if !chv_common::is_safe_id(&inner.vm_id) {
+            return Err(Status::invalid_argument("invalid vm_id"));
+        }
         let locally_known = {
             let cache = self.cache.lock().await;
             cache.get_fragment("vm", &inner.vm_id).is_some()
+                || cache.has_local_vm_tombstone(&inner.vm_id)
         } || crate::reconcile::vm_runtime_dir(&self.runtime_dir, &inner.vm_id)
             .is_dir();
         cleanup_vm_resources(
@@ -4671,6 +4700,9 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             // handler, legacy reconcile's delete pass, and the Core
             // projection); no automatic start/recovery path calls it.
             cache.remove_vm_state(&inner.vm_id);
+            // Keep local proof of the delete: a retry after a lost ack finds
+            // no fragment and no runtime dir, and must still converge.
+            cache.record_local_vm_tombstone(&inner.vm_id, "deleted");
             self.persist_cache(&cache).await;
         }
         Ok(Response::new(proto::AckResponse {
@@ -7520,6 +7552,13 @@ mod tests {
     use std::sync::Arc;
 
     fn test_server() -> AgentServer {
+        test_server_with_runtime_dir(std::path::PathBuf::from("/var/lib/chv/agent"))
+    }
+
+    /// Same cache/runtime as [`test_server`], but with a caller-owned runtime
+    /// root so a test can plant artifacts/dirs for the #1005 preflight and
+    /// delete evidence checks.
+    fn test_server_with_runtime_dir(runtime_dir: std::path::PathBuf) -> AgentServer {
         let mut cache = NodeCache::new("node-1");
         cache.node_state = crate::state_machine::NodeState::TenantReady
             .as_str()
@@ -7531,7 +7570,7 @@ mod tests {
             std::path::PathBuf::from("/run/chv/stord/api.sock"),
             std::path::PathBuf::from("/run/chv/nwd/api.sock"),
             None,
-            std::path::PathBuf::from("/var/lib/chv/agent"),
+            runtime_dir,
         )
     }
 
@@ -8425,6 +8464,11 @@ mod tests {
             cache.get_fragment("vm", "vm-1").is_none(),
             "no guest fragment may be journaled, so no reconcile tick is armed"
         );
+        assert_eq!(
+            cache.local_vm_tombstones.get("vm-1").map(String::as_str),
+            Some("create_refused"),
+            "the refusal must leave local evidence so a later delete converges"
+        );
     }
 
     /// #1005 companion: a seed that fits the declared capacity keeps the
@@ -8545,6 +8589,204 @@ mod tests {
         let cache = server.cache.lock().await;
         assert_eq!(cache.get_generation("vm", "vm-1"), Some(&"1".to_string()));
         assert!(cache.get_fragment("vm", "vm-1").is_some());
+    }
+
+    /// #1005 review: when every destination already exists, stord never reads
+    /// the seed, so an unreadable qcow2 seed must not abort a create the
+    /// backend would complete.
+    #[tokio::test]
+    async fn seed_preflight_skips_an_unreadable_seed_when_nothing_is_materialised() {
+        let dir = tempfile::tempdir().unwrap();
+        let seed = dir.path().join("broken.qcow2");
+        // qcow2 magic with a body `qemu-img` cannot parse; if qemu-img is not
+        // installed the probe fails the same way. Either way, no inspection
+        // may happen because no destination needs seeding.
+        std::fs::write(&seed, b"QFI\xfbnot-a-qcow2").unwrap();
+        let spec_json = format!(
+            r#"{{"name":"vm-1","cpus":2,"memory_bytes":1024,"kernel_path":"/dev/null","disk_seed_path":{},"disks":[{{"volume_id":"vol-boot","size_bytes":4096}}],"nics":[]}}"#,
+            serde_json::to_string(&seed.to_string_lossy()).unwrap()
+        );
+        let vm_dir = dir.path().join("vms").join("vm-1");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        std::fs::write(vm_dir.join("vol-boot.img"), b"already-materialized").unwrap();
+
+        let server = test_server_with_runtime_dir(dir.path().to_path_buf());
+        let req = proto::ApplyVmDesiredStateRequest {
+            meta: Some(test_meta("1")),
+            node_id: "node-1".to_string(),
+            vm_id: "vm-1".to_string(),
+            fragment: Some(proto::DesiredStateFragment {
+                id: "vm-1".to_string(),
+                kind: "vm".to_string(),
+                generation: "1".to_string(),
+                spec_json: spec_json.into_bytes(),
+                policy_json: vec![],
+                updated_at: "".to_string(),
+                updated_by: "".to_string(),
+            }),
+        };
+        let resp = proto::reconcile_service_server::ReconcileService::apply_vm_desired_state(
+            &server,
+            Request::new(req),
+        )
+        .await
+        .expect("an existing artifact needs no seed inspection");
+        assert_eq!(resp.into_inner().result.expect("result meta").status, "ok");
+        assert!(
+            server
+                .cache
+                .lock()
+                .await
+                .get_fragment("vm", "vm-1")
+                .is_some(),
+            "the create still journals normally"
+        );
+    }
+
+    /// #1005 review: a create refused by the seed preflight journals no
+    /// fragment, so the tombstone is the only local evidence — a delete must
+    /// still converge, and a duplicate delete (lost ack) must converge again.
+    #[tokio::test]
+    async fn delete_vm_converges_after_a_refused_create_and_a_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let seed = dir.path().join("oversized-seed.img");
+        std::fs::write(&seed, vec![7u8; 8192]).unwrap();
+        let spec_json = format!(
+            r#"{{"name":"vm-1","cpus":2,"memory_bytes":1024,"kernel_path":"/dev/null","disk_seed_path":{},"disks":[{{"volume_id":"vol-boot","size_bytes":4096}}],"nics":[]}}"#,
+            serde_json::to_string(&seed.to_string_lossy()).unwrap()
+        );
+        let server = test_server_with_runtime_dir(dir.path().to_path_buf());
+        let apply = proto::ApplyVmDesiredStateRequest {
+            meta: Some(test_meta("1")),
+            node_id: "node-1".to_string(),
+            vm_id: "vm-1".to_string(),
+            fragment: Some(proto::DesiredStateFragment {
+                id: "vm-1".to_string(),
+                kind: "vm".to_string(),
+                generation: "1".to_string(),
+                spec_json: spec_json.into_bytes(),
+                policy_json: vec![],
+                updated_at: "".to_string(),
+                updated_by: "".to_string(),
+            }),
+        };
+        let resp = proto::reconcile_service_server::ReconcileService::apply_vm_desired_state(
+            &server,
+            Request::new(apply),
+        )
+        .await
+        .expect("the undersized create is refused in-band");
+        assert_eq!(
+            resp.into_inner().result.expect("result meta").error_code,
+            "INVALID_ARGUMENT"
+        );
+        assert!(
+            !dir.path().join("vms").join("vm-1").exists(),
+            "a refused create leaves no runtime dir"
+        );
+
+        let delete = || proto::DeleteVmRequest {
+            meta: Some(test_meta("1")),
+            node_id: "node-1".to_string(),
+            vm_id: "vm-1".to_string(),
+            force: false,
+        };
+        let resp = proto::lifecycle_service_server::LifecycleService::delete_vm(
+            &server,
+            Request::new(delete()),
+        )
+        .await
+        .expect("a refused create must still be deletable");
+        assert_eq!(resp.into_inner().result.expect("result meta").status, "ok");
+        {
+            let cache = server.cache.lock().await;
+            assert_eq!(
+                cache.local_vm_tombstones.get("vm-1").map(String::as_str),
+                Some("deleted")
+            );
+        }
+        let resp = proto::lifecycle_service_server::LifecycleService::delete_vm(
+            &server,
+            Request::new(delete()),
+        )
+        .await
+        .expect("a duplicate delete must converge");
+        assert_eq!(resp.into_inner().result.expect("result meta").status, "ok");
+    }
+
+    /// #1005 review: a delete that succeeds before the first reconcile has
+    /// only the fragment as evidence; the success clears it, so the retry
+    /// after a lost ack needs the tombstone.
+    #[tokio::test]
+    async fn delete_vm_retry_after_a_fragment_only_success_converges() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = test_server_with_runtime_dir(dir.path().to_path_buf());
+        {
+            let mut cache = server.cache.lock().await;
+            cache.observe_generation("vm", "vm-1", "1");
+            cache.store_fragment(
+                "vm",
+                "vm-1",
+                crate::cache::DesiredStateFragment {
+                    id: "vm-1".to_string(),
+                    kind: "vm".to_string(),
+                    generation: "1".to_string(),
+                    spec_json: vec![],
+                    policy_json: vec![],
+                    updated_at: String::new(),
+                    updated_by: String::new(),
+                },
+            );
+        }
+        let delete = || proto::DeleteVmRequest {
+            meta: Some(test_meta("1")),
+            node_id: "node-1".to_string(),
+            vm_id: "vm-1".to_string(),
+            force: false,
+        };
+        proto::lifecycle_service_server::LifecycleService::delete_vm(
+            &server,
+            Request::new(delete()),
+        )
+        .await
+        .expect("the fragment is local evidence");
+        {
+            let cache = server.cache.lock().await;
+            assert!(
+                cache.get_fragment("vm", "vm-1").is_none(),
+                "the success clears the fragment"
+            );
+            assert!(
+                !dir.path().join("vms").join("vm-1").exists(),
+                "no runtime dir was ever created"
+            );
+        }
+        proto::lifecycle_service_server::LifecycleService::delete_vm(
+            &server,
+            Request::new(delete()),
+        )
+        .await
+        .expect("the tombstone keeps the duplicate delete converging");
+    }
+
+    /// #1005 review: a traversal-shaped id must be refused before it can make
+    /// `vm_runtime_dir` resolve to an existing parent and look locally known.
+    #[tokio::test]
+    async fn delete_vm_refuses_a_traversal_vm_id() {
+        let server = test_server();
+        let req = proto::DeleteVmRequest {
+            meta: Some(test_meta("1")),
+            node_id: "node-1".to_string(),
+            vm_id: "..".to_string(),
+            force: false,
+        };
+        let err = proto::lifecycle_service_server::LifecycleService::delete_vm(
+            &server,
+            Request::new(req),
+        )
+        .await
+        .expect_err("an unsafe id is never an idempotent delete");
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
     }
 
     /// #1005: deleting a VM the runtime never created is the idempotent end
