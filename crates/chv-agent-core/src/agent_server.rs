@@ -966,32 +966,22 @@ impl AgentServer {
                 return Err(Status::unavailable(format!("stord unavailable: {}", e)).into());
             }
         };
-        // #1004: the nfs open carries the export identity; every other class
-        // keeps the historical option-less call byte-identically.
-        let opened = if nfs_spec.is_some() {
-            stord
-                .open_volume_with_options(
-                    volume_id,
-                    backend_class,
-                    &locator,
-                    nfs_options,
-                    lease,
-                    handoff_prepare,
-                    Some(operation_id),
-                )
-                .await
-        } else {
-            stord
-                .open_volume(
-                    volume_id,
-                    backend_class,
-                    &locator,
-                    lease,
-                    handoff_prepare,
-                    Some(operation_id),
-                )
-                .await
-        };
+        // #1004: the nfs open carries the export identity. #984: a non-nfs
+        // attach may carry the generic `image_type` declaration in the same
+        // options map; when it is absent the map is empty and this call is the
+        // historical option-less open byte-for-byte (`open_volume` is the
+        // empty-map wrapper).
+        let opened = stord
+            .open_volume_with_options(
+                volume_id,
+                backend_class,
+                &locator,
+                nfs_options,
+                lease,
+                handoff_prepare,
+                Some(operation_id),
+            )
+            .await;
         let (_, handle, _) = match opened {
             Ok(opened) => {
                 if handoff_prepare {
@@ -10813,6 +10803,32 @@ mod tests {
             "a non-nfs attach must never gain locator options: {:?}",
             opens.open_options.lock().unwrap()
         );
+
+        // #984: a non-nfs attach that declares its format must forward the
+        // declaration to stord, or a declared-qcow2 volume with no artifact
+        // is still sparse-created raw there instead of being refused.
+        let resp = proto::lifecycle_service_server::LifecycleService::attach_volume(
+            &server,
+            Request::new(attach("vol-att-qcow2", br#"{"image_type":"qcow2"}"#)),
+        )
+        .await;
+        assert!(
+            resp.is_ok(),
+            "a declared non-nfs attach must open with its declaration: {:?}",
+            resp.err()
+        );
+        {
+            let declared_options = opens.open_options.lock().unwrap();
+            assert_eq!(
+                declared_options
+                    .last()
+                    .expect("one declared attach open")
+                    .get("image_type")
+                    .map(String::as_str),
+                Some("qcow2"),
+                "the generic declaration must reach stord, not be dropped before the open"
+            );
+        }
 
         // #1004: the CP attach carrier's exact bytes for a standalone nfs
         // volume. Before the fix the agent parsed the `nfs` block but opened
