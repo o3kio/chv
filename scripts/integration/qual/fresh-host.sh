@@ -934,23 +934,33 @@ check_metrics() {
     done
 }
 
+assert_binary_build_line() {
+    local b="$1" v="$2" expect_version="$3" short_sha="$4"
+    record "VERSION ${b}=${v:-missing}"
+    case "$v" in
+        *"$expect_version"*) ok "${b} reports version ${expect_version}" ;;
+        *) bad "${b} does not report version ${expect_version}: ${v:-missing}" ;;
+    esac
+    if [ -n "$short_sha" ]; then
+        case "$v" in
+            *"$short_sha"*) ok "${b} reports candidate commit ${short_sha}" ;;
+            *) bad "${b} does not report candidate commit ${short_sha}: ${v:-missing}" ;;
+        esac
+    fi
+}
+
 check_binaries_version() {
     local expect_version="$1" expect_sha="${2:-}" b v short_sha
     short_sha="${expect_sha:0:7}"
+    # The four daemons print their version/commit/build line from `--version`.
+    # chvctl's clap `--version` is only the short form (`chvctl 0.4.0`); the
+    # commit/build line comes from the `version` subcommand (#1037 review).
     for b in chv-controlplane chv-agent chv-stord chv-nwd; do
         v="$("/usr/bin/${b}" --version 2>/dev/null | head -1 || true)"
-        record "VERSION ${b}=${v:-missing}"
-        case "$v" in
-            *"$expect_version"*) ok "${b} reports version ${expect_version}" ;;
-            *) bad "${b} does not report version ${expect_version}: ${v:-missing}" ;;
-        esac
-        if [ -n "$short_sha" ]; then
-            case "$v" in
-                *"$short_sha"*) ok "${b} reports candidate commit ${short_sha}" ;;
-                *) bad "${b} does not report candidate commit ${short_sha}: ${v:-missing}" ;;
-            esac
-        fi
+        assert_binary_build_line "$b" "$v" "$expect_version" "$short_sha"
     done
+    v="$("/usr/bin/chvctl" version 2>/dev/null | head -1 || true)"
+    assert_binary_build_line chvctl "$v" "$expect_version" "$short_sha"
 }
 
 check_bringup() {

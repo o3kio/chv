@@ -1377,6 +1377,17 @@ install_binaries_and_assets() {
     install -m 755 "${EXTRACT_DIR}/bin/chv-agent"        /usr/bin/
     install -m 755 "${EXTRACT_DIR}/bin/chv-stord"        /usr/bin/
     install -m 755 "${EXTRACT_DIR}/bin/chv-nwd"          /usr/bin/
+    # The all-in-one tarball ships the operator CLI beside the daemons.
+    # Install it in the same step, so an upgrade replaces the stale
+    # /usr/bin/chvctl instead of leaving it behind (#1037). GNU install
+    # replaces the destination in place, matching the daemon installs above.
+    # Pre-chvctl tarballs must still install: warn and leave any existing
+    # binary untouched.
+    if [ -f "${EXTRACT_DIR}/bin/chvctl" ]; then
+        install -m 755 "${EXTRACT_DIR}/bin/chvctl" /usr/bin/
+    else
+        warn "Release tarball carries no bin/chvctl; any existing /usr/bin/chvctl was left untouched."
+    fi
 
     info "Installing Web UI assets..."
     # SC2115: the :? guard makes an empty/mis-set CHV_UI_DIR abort the script

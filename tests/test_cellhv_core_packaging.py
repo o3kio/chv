@@ -467,6 +467,80 @@ class CellHvCorePackagingTests(unittest.TestCase):
             ).stdout.splitlines()
         self.assertEqual(out, ["0.4.0-rc.18", "0.4.0", "", "", ""])
 
+    def test_all_in_one_install_path_installs_chvctl(self):
+        # #1037: `install.sh --wipe` from an all-in-one tarball installed the
+        # four daemons but never chvctl, so a fresh host had no CLI and an
+        # upgrade kept the previous release's binary in /usr/bin. Parse the
+        # function body (not the whole file) so the role-path install cannot
+        # satisfy this assertion.
+        source = (ROOT / "scripts/install.sh").read_text()
+        match = re.search(
+            r"^install_binaries_and_assets\(\) \{(.*?)^\}", source, re.S | re.M
+        )
+        self.assertIsNotNone(match, "install_binaries_and_assets() not found")
+        body = match.group(1)
+        self.assertRegex(
+            body,
+            re.escape('install -m 755 "${EXTRACT_DIR}/bin/chvctl" /usr/bin/'),
+        )
+        # Older tarballs without bin/chvctl must warn and keep any existing
+        # binary rather than failing the install.
+        self.assertRegex(
+            body,
+            re.escape('if [ -f "${EXTRACT_DIR}/bin/chvctl" ]'),
+        )
+        self.assertIn("was left untouched", body)
+
+    @unittest.skipUnless(shutil.which("bash"), "bash is required")
+    def test_qual_binaries_version_uses_chvctl_version_subcommand(self):
+        # #1037 review: chvctl's clap `--version` is the short form only
+        # (`chvctl 0.4.0`); the commit/build line is printed by the `version`
+        # subcommand. The four daemons keep their `--version` build line, so
+        # the shared assertion helper must not be weakened for them.
+        source = (ROOT / "scripts/integration/qual/fresh-host.sh").read_text()
+        match = re.search(
+            r"^check_binaries_version\(\) \{(.*?)^\}", source, re.S | re.M
+        )
+        self.assertIsNotNone(match, "check_binaries_version() not found")
+        body = match.group(1)
+        self.assertIn(
+            "for b in chv-controlplane chv-agent chv-stord chv-nwd; do", body
+        )
+        self.assertIn('"/usr/bin/${b}" --version', body)
+        self.assertIn('"/usr/bin/chvctl" version', body)
+        self.assertEqual(body.count('"/usr/bin/chvctl"'), 1)
+        self.assertIn("assert_binary_build_line chvctl", body)
+
+        helper_match = re.search(
+            r"^assert_binary_build_line\(\) \{(.*?)^\}", source, re.S | re.M
+        )
+        self.assertIsNotNone(helper_match, "assert_binary_build_line() not found")
+        helper = helper_match.group(0)
+        script = (
+            "set -uo pipefail\n"
+            'ok() { printf "OK %s\\n" "$*"; }\n'
+            'bad() { printf "BAD %s\\n" "$*"; }\n'
+            "record() { :; }\n"
+            + helper
+            + "\n"
+            "assert_binary_build_line chvctl "
+            "'chvctl 0.4.0 (commit abc1234, build 2026-12-14, channel stable)' "
+            "0.4.0 abc1234\n"
+            "assert_binary_build_line chvctl 'chvctl 0.4.0' 0.4.0 abc1234\n"
+        )
+        out = subprocess.run(
+            ["bash", "-c", script],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.splitlines()
+        self.assertIn("OK chvctl reports version 0.4.0", out)
+        self.assertIn("OK chvctl reports candidate commit abc1234", out)
+        self.assertIn(
+            "BAD chvctl does not report candidate commit abc1234: chvctl 0.4.0",
+            out,
+        )
+
     @unittest.skipUnless(shutil.which("bash"), "bash is required")
     def test_release_tarball_ships_the_multi_host_role_helpers(self):
         # cluster-1.0 E01: a released tarball must be able to run
