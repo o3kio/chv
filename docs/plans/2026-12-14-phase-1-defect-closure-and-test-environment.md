@@ -35,7 +35,6 @@ stable tag.
 | #1035 | p2 | Retry enrollment with bounded backoff while a bootstrap token exists, re-attempt on connectivity restore, and make `deploy.sh` wait for the CP gRPC listener on `127.0.0.1:8443`. | `cmd/chv-agent`, qual `deploy.sh` |
 | #1037 | p2 | Install/refresh `chvctl` in the all-in-one tarball path; assert it in the fresh-host `install-tarball` leg. | `scripts/install.sh`, qual lane, packaging tests |
 | #1038 | p2 | Fix the cosmetic per-leg `grep` in `fresh-host.sh` (read the copied evidence transcript). | qual `fresh-host.sh` |
-| #974 | p2 | Reclaim only never-materialised boot-volume rows, generation-fenced and audited; keep #792 detach-and-retain for materialised volumes. | control-plane store + migration |
 | #1033 | p1 | Move `CHV_QUAL_ROOT` out of the `chv`-writable tree, stage/execute root-run artifacts from a root-owned tree, use root-only temp files for downloads, and add writable-ancestor invariants. | qual scripts + workflow + runner docs |
 
 ### Stage 1.2 — boot liveness (after #1036)
@@ -55,6 +54,17 @@ core-managed.
 
 ## 4. Out of scope / deferred
 
+- **#974** never-materialised boot-volume row reclamation: the scoping pass
+  showed the remaining half is not a local store change. Core-managed nodes
+  have no `DeleteVolume` kind in the Core journal and the agent refuses
+  `delete_volume` under Core authority, so a CP-journaled `DeleteVolume`
+  terminalizes `Unsupported` and leaves a `Deleting` row with the artifact
+  still on the host. The only "never materialised" predicate (`Pending` + no
+  observed row) does not prove the dispatch never reached the node, so a blind
+  row/artifact delete could destroy a partially materialised disk. The product
+  decision is recorded on the issue: Option A (tombstone + atomically journal
+  `DeleteVolume`) is the future legacy-path design; core-managed needs a
+  Core-owned volume-destroy path first. Post-stable, keeps #792 retention.
 - **#1024** `serde-saphyr` 3.x migration: its own acceptance makes it a
   deliberate post-`v0.4.0` change, and it alters the pinned YAML/numeric
   contract. Bundling a parser-contract change into the cycle that must produce
