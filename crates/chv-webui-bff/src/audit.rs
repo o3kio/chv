@@ -67,7 +67,7 @@
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, RwLock,
 };
 
 use axum::{
@@ -141,7 +141,12 @@ struct AuditOutboxTicketState {
     /// The already-redacted row. `outcome`/`status_code` are the
     /// commit-time prediction `success`/200; the middleware patches them
     /// with `finalize_pending` if the final response is not 2xx/3xx.
-    payload: AuditLogInsert,
+    ///
+    /// Patchable so a handler can name the resource carried in the request
+    /// body (the classifier only knows the path) before the middleware
+    /// writes the direct row. Body content itself is still never stored:
+    /// handlers may set only the subject fields and the minted operation id.
+    payload: RwLock<AuditLogInsert>,
     /// Set only after the mutation transaction **commits** with the
     /// outbox row. The middleware uses it to distinguish "the handler
     /// adopted but the post-handler check failed" (never insert twice)
@@ -155,7 +160,7 @@ impl AuditOutboxTicket {
         Self(Arc::new(AuditOutboxTicketState {
             outbox_id: Uuid::new_v4().simple().to_string(),
             audit_id: Uuid::new_v4().simple().to_string(),
-            payload,
+            payload: RwLock::new(payload),
             committed: AtomicBool::new(false),
         }))
     }
@@ -195,6 +200,51 @@ impl AuditOutboxTicket {
         &self.0.committed
     }
 
+    /// Snapshot the current (already-redacted) row. The middleware uses
+    /// this after the handler returns so subject/operation-id patches made
+    /// by the handler are reflected in a direct insert.
+    fn payload_snapshot(&self) -> AuditLogInsert {
+        self.0
+            .payload
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Name the resource this request acted on. Handlers use it for routes
+    /// whose subject arrives in the body rather than the path, so the audit
+    /// row can be queried by the real id instead of a path segment.
+    ///
+    /// Values are capped exactly like path-derived fields; `None` clears the
+    /// field. The `metadata` allowlist is untouched — bodies are never
+    /// stored.
+    pub fn set_resource(&self, kind: Option<&str>, id: Option<&str>) {
+        let mut payload = self
+            .0
+            .payload
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        payload.resource_kind = kind.map(|kind| capped_field(kind.to_string()));
+        payload.resource_id = id.map(|id| capped_field(id.to_string()));
+    }
+
+    /// Record the operation the mutation minted. Server-minted ids are
+    /// capped against the same client-identifier bound; an empty id leaves
+    /// the field unset rather than storing a blank string.
+    pub fn set_operation_id(&self, id: &str) {
+        let capped = capped_client_id(id.trim().to_string());
+        let mut payload = self
+            .0
+            .payload
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        payload.operation_id = if capped.is_empty() {
+            None
+        } else {
+            Some(capped)
+        };
+    }
+
     /// Build the store input stamped at enqueue time. `occurred_at_ms`
     /// is overwritten so the row's timestamp is the commit attempt, not
     /// request start.
@@ -204,13 +254,12 @@ impl AuditOutboxTicket {
     /// gRPC adapter does with its minted row (#706 PR 6).
     pub fn outbox_insert(&self) -> AuditOutboxInsert {
         let now_ms = chv_common::now_unix_ms();
+        let mut payload = self.payload_snapshot();
+        payload.occurred_at_ms = now_ms;
         AuditOutboxInsert {
             outbox_id: self.0.outbox_id.clone(),
             audit_id: self.0.audit_id.clone(),
-            payload: AuditLogInsert {
-                occurred_at_ms: now_ms,
-                ..self.0.payload.clone()
-            },
+            payload,
             created_at_ms: now_ms,
         }
     }
@@ -229,6 +278,23 @@ pub struct AuditTicket(pub Option<AuditOutboxTicket>);
 impl AuditTicket {
     pub fn as_ref(&self) -> Option<&AuditOutboxTicket> {
         self.0.as_ref()
+    }
+
+    /// Patch the request's audit subject when the handler (not the path)
+    /// knows it. Infallible: a handler mounted without the audit middleware
+    /// has no ticket and the call is a no-op.
+    pub fn set_resource(&self, kind: Option<&str>, id: Option<&str>) {
+        if let Some(ticket) = self.as_ref() {
+            ticket.set_resource(kind, id);
+        }
+    }
+
+    /// Patch the request's audit operation id. Infallible for the same
+    /// reason as [`Self::set_resource`].
+    pub fn set_operation_id(&self, id: &str) {
+        if let Some(ticket) = self.as_ref() {
+            ticket.set_operation_id(id);
+        }
     }
 }
 
@@ -372,8 +438,9 @@ pub async fn record_privileged_mutation(
 
     // One ticket per request, server-minted and unforgeable. Adopted
     // handlers enqueue it on their own transaction; unadopted handlers
-    // ignore it and the direct insert below runs unchanged.
-    let ticket = AuditOutboxTicket::from_payload(base_entry.clone());
+    // simply let the direct insert below snapshot it after the handler
+    // returns (so handler-made subject/operation-id patches are included).
+    let ticket = AuditOutboxTicket::from_payload(base_entry);
     let mut req = req;
     req.extensions_mut().insert(ticket.clone());
     req.extensions_mut()
@@ -444,11 +511,14 @@ pub async fn record_privileged_mutation(
         }
     }
 
+    // Snapshot the ticket *after* the handler returns: subject/operation-id
+    // patches made by the handler (for body-carried resources) must be in
+    // the direct row exactly as they would be in an adopted outbox row.
     let entry = AuditLogInsert {
         occurred_at_ms: chv_common::now_unix_ms(),
         outcome: outcome.to_string(),
         status_code,
-        ..base_entry
+        ..ticket.payload_snapshot()
     };
 
     match AuditLogRepository::new(state.pool.clone())
@@ -945,6 +1015,7 @@ const PATH_ACTION_WORDS: &[&str] = &[
     "restore-snapshot",
     "delete-snapshot",
     "clone",
+    "reclaim-clone-target",
     "list",
     "get",
     "validate",
@@ -1074,6 +1145,18 @@ mod tests {
     fn unknown_non_safe_v1_paths_fail_closed_to_mutation() {
         let class = classify_mutation(&Method::POST, "/v1/future-write").expect("mutation");
         assert_eq!(class.action, "future-write.post");
+    }
+
+    #[test]
+    fn reclaim_clone_target_has_no_path_derived_resource_id() {
+        // #1017: the final path segment is an action word, not an id. The
+        // handler supplies the body's `volume_id` through the ticket; the
+        // classifier must never store the route segment as an id.
+        let class =
+            classify_mutation(&Method::POST, "/v1/volumes/reclaim-clone-target").expect("mutation");
+        assert_eq!(class.action, "volume.reclaim_clone_target");
+        assert_eq!(class.resource_kind.as_deref(), Some("volume"));
+        assert_eq!(class.resource_id, None);
     }
 
     #[test]
@@ -1226,5 +1309,55 @@ mod tests {
         assert_eq!(input.audit_id, first.audit_id());
         assert_eq!(input.created_at_ms, input.payload.occurred_at_ms);
         assert!(input.payload.occurred_at_ms >= 1_000);
+    }
+
+    #[test]
+    fn ticket_subject_and_operation_patches_are_reflected_in_the_outbox_row() {
+        let ticket = AuditOutboxTicket::from_payload(ticket_payload());
+        assert_eq!(ticket.outbox_insert().payload.resource_id, None);
+
+        ticket.set_resource(Some("volume"), Some("vol-1017"));
+        ticket.set_operation_id("op-reclaim-1017");
+
+        let payload = ticket.outbox_insert().payload;
+        assert_eq!(payload.resource_kind.as_deref(), Some("volume"));
+        assert_eq!(payload.resource_id.as_deref(), Some("vol-1017"));
+        assert_eq!(payload.operation_id.as_deref(), Some("op-reclaim-1017"));
+
+        // The `AuditTicket` wrapper is infallible, including with no ticket.
+        let wrapped = AuditTicket(Some(ticket));
+        wrapped.set_resource(Some("volume"), Some("vol-1018"));
+        wrapped.set_operation_id("op-reclaim-1018");
+        let payload = wrapped.as_ref().expect("ticket").outbox_insert().payload;
+        assert_eq!(payload.resource_id.as_deref(), Some("vol-1018"));
+        assert_eq!(payload.operation_id.as_deref(), Some("op-reclaim-1018"));
+
+        AuditTicket(None).set_resource(Some("volume"), Some("vol-1019"));
+        AuditTicket(None).set_operation_id("op-reclaim-1019");
+    }
+
+    #[test]
+    fn ticket_patches_are_capped_and_empty_operation_ids_stay_unset() {
+        let ticket = AuditOutboxTicket::from_payload(ticket_payload());
+        let long = "x".repeat(5_000);
+        ticket.set_resource(Some(&long), Some(&long));
+        ticket.set_operation_id(&long);
+
+        let payload = ticket.outbox_insert().payload;
+        assert_eq!(
+            payload.resource_kind.as_deref().map(str::len),
+            Some(MAX_AUDIT_FIELD_LEN)
+        );
+        assert_eq!(
+            payload.resource_id.as_deref().map(str::len),
+            Some(MAX_AUDIT_FIELD_LEN)
+        );
+        assert_eq!(
+            payload.operation_id.as_deref().map(str::len),
+            Some(MAX_CLIENT_ID_LEN)
+        );
+
+        ticket.set_operation_id("   ");
+        assert_eq!(ticket.outbox_insert().payload.operation_id, None);
     }
 }
