@@ -93,10 +93,13 @@ on `.deb` (the `dhcp_mode = "chv"` server, without the distro service) or
 `wireguard-tools` are `recommends` on `.rpm` because they are EPEL-only. It
 does **not**
 package the VMM or the boot firmware: both are versioned external release
-artifacts installed by `scripts/install.sh` (currently Cloud Hypervisor and
-`rust-hypervisor-firmware` v0.5.0 at `/var/lib/chv/hypervisor-fw`). A
+artifacts installed by `scripts/install.sh` (currently Cloud Hypervisor v53.0
+and the Cloud Hypervisor edk2 UEFI firmware `ch-97eeb7b09` at
+`/var/lib/chv/hypervisor-fw`). Firmware boot expects a UEFI image with an EFI
+system partition and bootloader; BIOS-only images need direct-kernel boot. A
 package-only host must install them before starting VMs; the postinstall
-prints a warning when either is absent. See
+prints a warning when either is absent, and when the firmware file is the
+small legacy rust-hypervisor-firmware artifact. See
 [DEPLOYMENT.md](DEPLOYMENT.md#key-files--directories).
 
 ### `chv-monitor-agent`

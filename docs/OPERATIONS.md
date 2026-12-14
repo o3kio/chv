@@ -378,8 +378,9 @@ fields. In outline:
    `scripts/gen-node-bootstrap-cert.sh <pki-dir> <node-id> <outdir>`. Its
    CN/DNS SAN must equal the node id.
 3. **On the node**, run `install.sh --role=node` (or install the `chv-node`
-   package plus the pinned Cloud Hypervisor VMM and `rust-hypervisor-firmware`
-   separately — the package deliberately does not ship the VMM or firmware; see
+   package plus the pinned Cloud Hypervisor VMM and Cloud Hypervisor edk2 UEFI
+   firmware (`CLOUDHV.fd`) separately — the package deliberately does not ship
+   the VMM or firmware; see
    [`docs/PACKAGING.md`](PACKAGING.md)). The role install writes `agent.toml`
    with the control-plane address, the control-plane **server CA**
    (`control_plane_ca_cert_path`), the bootstrap pair

@@ -36,6 +36,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   still race the freed id.
 
 ### Fixed
+- **Firmware boot now uses the Cloud Hypervisor edk2 UEFI firmware (#1002).**
+  The installer pinned rust-hypervisor-firmware 0.5.0, which on the lab host
+  let `CreateVm` report success and `power_state` `Running` while the guest
+  never executed (0-byte console). `scripts/install.sh` now downloads the
+  pinned `cloud-hypervisor/edk2` build `ch-97eeb7b09` (`CLOUDHV.fd` on x86_64,
+  `CLOUDHV_EFI.fd` on aarch64), verifies its SHA-256 and expected size before
+  installing to `/var/lib/chv/hypervisor-fw`, and fails closed on a mismatch.
+  The installer is upgrade-safe: it re-verifies an existing firmware file,
+  keeps a match, and atomically replaces a mismatch (including the legacy
+  134536-byte artifact) with the verified download, aborting rather than
+  keeping an unknown firmware if that download cannot be verified. The
+  package postinstall warns when the file is missing or is the legacy
+  artifact; it never fails the package install.
+  Firmware-boot images now need an EFI system partition and bootloader;
+  BIOS-only images require explicit direct-kernel boot, with no silent
+  fallback.
 - **The audited clone-target reclaim works through the shipped `chv-stord`
   backend shape (#1014).** `chv-stord` erases the selected backend to
   `Box<dyn StorageBackend>`, and the blanket forwarding impl did not forward

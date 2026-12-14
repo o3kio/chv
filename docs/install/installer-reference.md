@@ -174,15 +174,28 @@ gpg --verify "chv-<version>-linux-amd64.tar.gz.sha256.sig" \
 The key, fingerprint, download commands, and expected output are in
 [Verify Release Artifacts](../release/verify-release-artifacts.md).
 
-**Firmware and base image.** `install.sh` downloads rust-hypervisor-firmware
-0.5.0 to `/var/lib/chv/hypervisor-fw` and verifies it against a pinned SHA-256.
-A firmware build placed at `/root/CLOUDHV.fd` wins over the pinned download and
-is copied **without a digest check**; an existing
-`/var/lib/chv/hypervisor-fw` is also reused without re-verification. If the
-download fails, or no digest is pinned for the architecture, the install
-continues with a warning and VMs that
-request firmware fail to start with
-`firmware not found: /var/lib/chv/hypervisor-fw`. The Ubuntu noble base image
+**Firmware and base image.** `install.sh` downloads the pinned Cloud Hypervisor
+edk2 UEFI firmware (`ch-97eeb7b09`: `CLOUDHV.fd` on x86_64, `CLOUDHV_EFI.fd` on
+aarch64) to `/var/lib/chv/hypervisor-fw` and verifies it against a pinned
+SHA-256 **and** expected size. A size or digest mismatch fails the install and
+leaves no firmware at the destination. A firmware build placed at
+`/root/CLOUDHV.fd` wins over the pinned download and is copied **without a
+digest check** (the installer logs it as an unchecked local override).
+
+An existing `/var/lib/chv/hypervisor-fw` is re-verified on every run: if it
+matches the pinned size and digest it is kept, and if it does not (for example
+the legacy 134536-byte rust-hypervisor-firmware artifact from an older install)
+the installer replaces it with the verified pinned download, staged beside the
+destination and renamed into place. If that replacement cannot be downloaded
+and verified, the install aborts with an explicit error rather than keeping an
+unknown firmware. On a host with no firmware, a failed download still only
+warns; VMs that request firmware then fail to start with
+`firmware not found: /var/lib/chv/hypervisor-fw`.
+
+Firmware boot is UEFI: the image must carry an EFI system partition and a
+bootloader. Images that only have a BIOS boot partition need explicit
+direct-kernel boot; there is no silent fallback between firmware and
+direct-kernel modes. The Ubuntu noble base image
 is downloaded from `cloud-images.ubuntu.com` and is checked only when
 `INSTALL_CHV_BASE_IMAGE_SHA256` is set; an existing
 `/var/lib/chv/images/ubuntu-noble-amd64.img` is reused and verified when that

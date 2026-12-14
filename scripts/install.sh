@@ -1546,16 +1546,34 @@ install_cloud_hypervisor() {
 BASE_IMAGE_URL="https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-${CHV_ARCH}.img"
 BASE_IMAGE_PATH="${CHV_DATA_DIR}/images/ubuntu-noble-${CHV_ARCH}.img"
 
-# Cloud Hypervisor Firmware
+# Cloud Hypervisor edk2 UEFI firmware
+#
+# Firmware boot is the supported profile, and it boots stock UEFI cloud images
+# (an EFI system partition plus a bootloader). Images that only carry a BIOS
+# boot partition need direct-kernel boot instead; there is no silent fallback
+# between the two modes. The release tag, asset names, sizes and digests move
+# together.
 FIRMWARE_ARCH="${ARCH}"
-FIRMWARE_URL="https://github.com/kubedoio/rust-hypervisor-firmware/releases/download/v0.5.0/hypervisor-fw-${FIRMWARE_ARCH}"
+FIRMWARE_RELEASE="ch-97eeb7b09"
 FIRMWARE_PATH="${CHV_DATA_DIR}/hypervisor-fw"
-# Digests from the v0.5.0 release API; version, URL and digests move together.
 case "$FIRMWARE_ARCH" in
-    x86_64)  FIRMWARE_SHA256="50e2c9c55476c1c43f63a9c5aee722655ba6a114029ddad8b2f5f5fa32a5fdb5" ;;
-    aarch64) FIRMWARE_SHA256="3fb96c65438377096bb42ba15e32d3c4eaf9fc49c6c0b5e91764205af8604221" ;;
-    *)       FIRMWARE_SHA256="" ;;
+    x86_64)
+        FIRMWARE_ASSET="CLOUDHV.fd"
+        FIRMWARE_SHA256="dc2fc8f0e43b96712d9fccc52a3a590769606412b3e1bc911d217addd3bef624"
+        FIRMWARE_SIZE=4194304
+        ;;
+    aarch64)
+        FIRMWARE_ASSET="CLOUDHV_EFI.fd"
+        FIRMWARE_SHA256="13cf4eddc44f3fac4e223b54bcf958de99539297fee8b61cca2605ab5b5009fb"
+        FIRMWARE_SIZE=3145728
+        ;;
+    *)
+        FIRMWARE_ASSET=""
+        FIRMWARE_SHA256=""
+        FIRMWARE_SIZE=""
+        ;;
 esac
+FIRMWARE_URL="https://github.com/cloud-hypervisor/edk2/releases/download/${FIRMWARE_RELEASE}/${FIRMWARE_ASSET}"
 
 download_base_image() {
     info "Checking for base OS image..."
@@ -1678,18 +1696,36 @@ download_base_image() {
     fi
 }
 
+# Set when /root/CLOUDHV.fd supplied the firmware; download_firmware() then
+# leaves it alone (the explicit override wins over the pinned download).
+FIRMWARE_OVERRIDE_USED="${FIRMWARE_OVERRIDE_USED:-0}"
+
 ## Explicit local firmware override. A firmware build dropped at
-## /root/CLOUDHV.fd wins over the pinned download in download_firmware()
-## (which skips when ${FIRMWARE_PATH} already exists).
+## /root/CLOUDHV.fd wins over the pinned download in download_firmware(),
+## which leaves it in place. The override is not digest-checked.
 copy_firmware() {
     if [ -f /root/CLOUDHV.fd ]; then
-        info "Using local firmware override /root/CLOUDHV.fd -> ${FIRMWARE_PATH}"
+        info "Using local firmware override /root/CLOUDHV.fd -> ${FIRMWARE_PATH} (unchecked local override)"
+        warn "The /root/CLOUDHV.fd override is not digest-checked; it wins over the pinned ${FIRMWARE_ASSET} (${FIRMWARE_RELEASE})."
         cp /root/CLOUDHV.fd "${FIRMWARE_PATH}"
         chown "${CHV_USER}:${CHV_USER}" "${FIRMWARE_PATH}"
         chmod 644 "${FIRMWARE_PATH}"
+        FIRMWARE_OVERRIDE_USED=1
     else
         info "No local firmware override at /root/CLOUDHV.fd; using the pinned download."
     fi
+}
+
+## True when an existing firmware file matches the pinned artifact for this
+## architecture (both size and digest). An absent pin never matches.
+firmware_matches_pin() {
+    local path="$1" actual_size actual_sha
+    [ -n "$FIRMWARE_SHA256" ] && [ -n "$FIRMWARE_SIZE" ] || return 1
+    [ -f "$path" ] || return 1
+    actual_size=$(stat -c%s "$path" 2>/dev/null) || return 1
+    [ "$actual_size" -eq "$FIRMWARE_SIZE" ] || return 1
+    actual_sha=$(sha256sum "$path" 2>/dev/null | awk '{print $1}') || return 1
+    [ "$actual_sha" = "$FIRMWARE_SHA256" ]
 }
 
 
@@ -1699,41 +1735,83 @@ copy_firmware() {
 download_firmware() {
     info "Checking for cloud-hypervisor firmware..."
 
-    if [ -f "$FIRMWARE_PATH" ]; then
-        info "Firmware already exists at ${FIRMWARE_PATH}, skipping download."
+    if [ "${FIRMWARE_OVERRIDE_USED:-0}" = "1" ]; then
+        info "Firmware came from the /root/CLOUDHV.fd override; leaving it at ${FIRMWARE_PATH}."
         return
     fi
 
-    info "Downloading cloud-hypervisor firmware for ${FIRMWARE_ARCH}..."
+    local replace_mismatch=0
+    if [ -f "$FIRMWARE_PATH" ]; then
+        if [ -z "$FIRMWARE_SHA256" ] || [ -z "$FIRMWARE_SIZE" ]; then
+            warn "No pinned firmware digest/size for architecture ${FIRMWARE_ARCH};"
+            warn "cannot verify the existing firmware at ${FIRMWARE_PATH}."
+            warn "Leaving it in place; VMs that request firmware may fail to start."
+            return
+        fi
+        if firmware_matches_pin "$FIRMWARE_PATH"; then
+            info "Firmware at ${FIRMWARE_PATH} matches the pinned ${FIRMWARE_RELEASE} (${FIRMWARE_ASSET}); keeping it."
+            return
+        fi
+        replace_mismatch=1
+        warn "Firmware at ${FIRMWARE_PATH} does not match the pinned ${FIRMWARE_RELEASE} (${FIRMWARE_ASSET})."
+        warn "Expected ${FIRMWARE_SIZE} bytes with sha256 ${FIRMWARE_SHA256};"
+        warn "replacing it with the verified pinned artifact."
+    fi
+
+    info "Downloading Cloud Hypervisor edk2 UEFI firmware for ${FIRMWARE_ARCH}..."
     info "URL: ${FIRMWARE_URL}"
 
-    if [ -z "$FIRMWARE_SHA256" ]; then
-        warn "No pinned firmware digest for architecture ${FIRMWARE_ARCH};"
+    if [ -z "$FIRMWARE_SHA256" ] || [ -z "$FIRMWARE_SIZE" ]; then
+        warn "No pinned firmware digest/size for architecture ${FIRMWARE_ARCH};"
         warn "skipping the download. VMs that request firmware will fail to start."
         return
     fi
 
-    local fw_tmp
+    local fw_tmp fw_new
     fw_tmp=$(mktemp)
     if curl -fsSL --retry 3 --retry-delay 5 "$FIRMWARE_URL" -o "$fw_tmp"; then
+        local fw_bytes
+        fw_bytes=$(stat -c%s "$fw_tmp")
+        if [ "$fw_bytes" -ne "$FIRMWARE_SIZE" ]; then
+            rm -f "$fw_tmp"
+            fatal "Firmware ${FIRMWARE_RELEASE} (${FIRMWARE_ASSET}) size mismatch: expected ${FIRMWARE_SIZE} bytes, got ${fw_bytes}; aborting install"
+        fi
         if ! echo "${FIRMWARE_SHA256}  ${fw_tmp}" | sha256sum -c - >/dev/null 2>&1; then
             rm -f "$fw_tmp"
-            fatal "Firmware v0.5.0 digest mismatch (expected ${FIRMWARE_SHA256}); aborting install"
+            fatal "Firmware ${FIRMWARE_RELEASE} (${FIRMWARE_ASSET}) digest mismatch (expected ${FIRMWARE_SHA256}); aborting install"
         fi
-        install -m 644 "$fw_tmp" "$FIRMWARE_PATH"
+        # Stage beside the destination and rename, so a failed copy never
+        # leaves a partial firmware at ${FIRMWARE_PATH}.
+        fw_new="${FIRMWARE_PATH}.new.$$"
+        if ! install -m 644 "$fw_tmp" "$fw_new"; then
+            rm -f "$fw_tmp" "$fw_new"
+            fatal "Failed to stage firmware at ${fw_new}; aborting install"
+        fi
         rm -f "$fw_tmp"
-        chown "${CHV_USER}:${CHV_USER}" "$FIRMWARE_PATH"
+        chown "${CHV_USER}:${CHV_USER}" "$fw_new"
+        chmod 644 "$fw_new"
+        mv -f "$fw_new" "$FIRMWARE_PATH"
         local fw_size
         fw_size=$(du -h "$FIRMWARE_PATH" | cut -f1)
-        info "Firmware downloaded and verified (${fw_size}) -> ${FIRMWARE_PATH}"
+        if [ "$replace_mismatch" = "1" ]; then
+            info "Mismatched firmware replaced with the verified pin (${fw_size}) -> ${FIRMWARE_PATH}"
+        else
+            info "Firmware downloaded and verified (${fw_size}) -> ${FIRMWARE_PATH}"
+        fi
     else
         rm -f "$fw_tmp"
+        if [ "$replace_mismatch" = "1" ]; then
+            fatal "Failed to download the pinned firmware from ${FIRMWARE_URL}; the existing firmware at ${FIRMWARE_PATH} is not the pinned ${FIRMWARE_RELEASE} artifact and was left untouched. Fix network access and re-run install.sh"
+        fi
         warn "Failed to download firmware from ${FIRMWARE_URL}"
         warn "No firmware will be present at ${FIRMWARE_PATH}: VMs that request"
         warn "firmware will fail to start with 'firmware not found: ${FIRMWARE_PATH}'."
-        warn "Retry manually (download to a temp file, verify, then install):"
+        warn "Retry manually (download to a temp file, verify size and digest,"
+        warn "then install; the pinned asset is ${FIRMWARE_SIZE} bytes):"
         warn "  curl -fSL --retry 3 '${FIRMWARE_URL}' -o '${FIRMWARE_PATH}.tmp'"
-        warn "  echo '${FIRMWARE_SHA256}  ${FIRMWARE_PATH}.tmp' | sha256sum -c - && mv '${FIRMWARE_PATH}.tmp' '${FIRMWARE_PATH}'"
+        warn "  [ \"\$(stat -c%s '${FIRMWARE_PATH}.tmp')\" -eq ${FIRMWARE_SIZE} ] && \\"
+        warn "    echo '${FIRMWARE_SHA256}  ${FIRMWARE_PATH}.tmp' | sha256sum -c - && \\"
+        warn "    mv '${FIRMWARE_PATH}.tmp' '${FIRMWARE_PATH}'"
     fi
 }
 
