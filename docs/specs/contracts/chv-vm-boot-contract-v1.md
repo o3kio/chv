@@ -149,6 +149,41 @@ direct-kernel boot. There is no silent fallback between the modes (§12).
 Firmware boot keeps its existing evidence status; this note does not qualify
 it.
 
+### 6.1 Firmware boot image-shape preflight
+
+Before any VMM directory, socket, or process side effect, a firmware-boot
+create MUST inspect the declared boot artifacts and refuse a raw image whose
+partition table proves it has no EFI system partition (ESP). At least one
+attached disk MUST expose an ESP; data disks are allowed to have none.
+
+The inspection is bounded to the partition-table metadata (LBA0, the GPT
+header, and the GPT entry array). It recognises:
+
+- a raw GPT whose entry array contains the ESP type GUID
+  `C12A7328-F81F-11D2-BA4B-00A0C93EC93B`;
+- a raw MBR with partition type `0xEF`.
+
+The following shapes are **indeterminate**, not rejections: a partitionless
+or direct-filesystem image (including a FAT superfloppy that may itself be an
+ESP), a qcow2 container, and a disk with a declared non-raw image type. When
+every attached disk is indeterminate, the create is accepted but the agent
+logs that bootability was not proven.
+
+The typed refusal codes are:
+
+| Code | Meaning | gRPC status |
+|---|---|---|
+| `BOOT_ARTIFACT_MISSING_ESP` | A raw partition table proves no ESP is present. | `FAILED_PRECONDITION` |
+| `BOOT_ARTIFACT_PROBE_FAILED` | The artifact is unreadable or the protective-MBR GPT is malformed/truncated. | `INTERNAL` |
+
+Both are deterministic pre-VMM refusals and MUST NOT be treated as retryable
+create failures.
+
+This preflight is an artifact-shape inspection, not a boot guarantee: an
+image that exposes an ESP can still fail to boot, and this contract makes no
+real-KVM qualification claim for the preflight. Boot-liveness enforcement is
+a separate concern.
+
 ## 7. Direct kernel boot shape
 
 The canonical direct-kernel shape is:

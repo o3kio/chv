@@ -166,6 +166,22 @@ pub enum ChvError {
         reason: String,
     },
 
+    /// #1032 firmware-boot preflight: the raw boot image has a readable
+    /// partition table that proves it carries no EFI system partition. The
+    /// bundled edk2 firmware has no BIOS fallback, so the create is refused
+    /// before any VMM directory/socket/process side effect. Maps to
+    /// `BOOT_ARTIFACT_MISSING_ESP` (gRPC `FAILED_PRECONDITION`).
+    #[error("firmware boot target has no EFI system partition: {detail}")]
+    BootArtifactMissingEsp { detail: String },
+
+    /// #1032 firmware-boot preflight: the boot artifact could not be
+    /// inspected (unreadable image or a malformed/truncated protective-MBR
+    /// GPT). Fail closed with a deterministic, non-retryable code rather
+    /// than treating an unknown image shape as bootable. Maps to
+    /// `BOOT_ARTIFACT_PROBE_FAILED` (gRPC `INTERNAL`).
+    #[error("boot artifact probe failed: {reason}")]
+    BootArtifactProbeFailed { reason: String },
+
     /// A control-plane volume-lease refusal or authority-loss signal (D-CL1).
     ///
     /// `code` is always the contract code the control plane (or stord) sent —
@@ -283,6 +299,8 @@ impl ErrorCode {
     pub const SNAPSHOT_UNSUPPORTED_BACKEND: &str = "SNAPSHOT_UNSUPPORTED_BACKEND";
     pub const CLONE_CAPACITY: &str = "CLONE_CAPACITY";
     pub const OPERATION_IN_DOUBT: &str = "OPERATION_IN_DOUBT";
+    pub const BOOT_ARTIFACT_MISSING_ESP: &str = "BOOT_ARTIFACT_MISSING_ESP";
+    pub const BOOT_ARTIFACT_PROBE_FAILED: &str = "BOOT_ARTIFACT_PROBE_FAILED";
     pub const NFS_LEASE: &str = "NFS_LEASE";
     /// E09 (ADR-033 §3 / `chv-live-migration-v1` §5.1): `pause_first=true`
     /// was sent with `mode=shared_storage_memory`. Request-validation
@@ -328,6 +346,8 @@ impl ChvError {
             ChvError::SnapshotUnsupportedBackend { .. } => ErrorCode::SNAPSHOT_UNSUPPORTED_BACKEND,
             ChvError::CloneCapacity { .. } => ErrorCode::CLONE_CAPACITY,
             ChvError::OperationInDoubt { .. } => ErrorCode::OPERATION_IN_DOUBT,
+            ChvError::BootArtifactMissingEsp { .. } => ErrorCode::BOOT_ARTIFACT_MISSING_ESP,
+            ChvError::BootArtifactProbeFailed { .. } => ErrorCode::BOOT_ARTIFACT_PROBE_FAILED,
             ChvError::LeaseRefused { .. } => ErrorCode::NFS_LEASE,
             ChvError::ControlPlaneUnavailable { .. } => ErrorCode::CONTROL_PLANE_UNAVAILABLE,
             ChvError::GrpcStatus { code, .. } => match code {
@@ -477,6 +497,13 @@ impl From<ChvError> for tonic::Status {
                 operation_id,
                 reason,
             } => tonic::Status::aborted(format!("{operation_id}: {reason}")),
+            ChvError::BootArtifactMissingEsp { detail } => tonic::Status::failed_precondition(
+                format!("{}: {detail}", ErrorCode::BOOT_ARTIFACT_MISSING_ESP),
+            ),
+            ChvError::BootArtifactProbeFailed { reason } => tonic::Status::internal(format!(
+                "{}: {reason}",
+                ErrorCode::BOOT_ARTIFACT_PROBE_FAILED
+            )),
             ChvError::LeaseRefused {
                 code,
                 volume_id,
@@ -804,6 +831,50 @@ mod tests {
             tonic_status
                 .message()
                 .contains("MIGRATION_DEST_PATH_MISMATCH"),
+            "{}",
+            tonic_status.message()
+        );
+    }
+
+    /// #1032: the firmware-boot image-shape refusals carry stable codes
+    /// across the structured rendering and the gRPC status. A missing ESP is
+    /// a precondition refusal; a probe failure is a deterministic local
+    /// inspection failure (never a retry-class backend outage).
+    #[test]
+    fn firmware_boot_artifact_codes_survive_structured_and_grpc_renderings() {
+        let missing = ChvError::BootArtifactMissingEsp {
+            detail: "root.img: MBR partition types [0x83] contain no ESP".to_string(),
+        };
+        assert_eq!(missing.error_code(), ErrorCode::BOOT_ARTIFACT_MISSING_ESP);
+        assert_eq!(missing.error_code(), "BOOT_ARTIFACT_MISSING_ESP");
+        let (status, code, message) = missing.to_result_fields();
+        assert_eq!(status, "error");
+        assert_eq!(code, ErrorCode::BOOT_ARTIFACT_MISSING_ESP);
+        assert!(message.contains("root.img"), "{message}");
+        let tonic_status = tonic::Status::from(missing);
+        assert_eq!(tonic_status.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            tonic_status
+                .message()
+                .contains(ErrorCode::BOOT_ARTIFACT_MISSING_ESP),
+            "{}",
+            tonic_status.message()
+        );
+
+        let probe = ChvError::BootArtifactProbeFailed {
+            reason: "root.img: short read of LBA0".to_string(),
+        };
+        assert_eq!(probe.error_code(), ErrorCode::BOOT_ARTIFACT_PROBE_FAILED);
+        assert_eq!(probe.error_code(), "BOOT_ARTIFACT_PROBE_FAILED");
+        let (_, code, message) = probe.to_result_fields();
+        assert_eq!(code, ErrorCode::BOOT_ARTIFACT_PROBE_FAILED);
+        assert!(message.contains("short read"), "{message}");
+        let tonic_status = tonic::Status::from(probe);
+        assert_eq!(tonic_status.code(), tonic::Code::Internal);
+        assert!(
+            tonic_status
+                .message()
+                .contains(ErrorCode::BOOT_ARTIFACT_PROBE_FAILED),
             "{}",
             tonic_status.message()
         );

@@ -3,6 +3,7 @@ use chv_errors::ChvError;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 
+pub mod boot_image;
 pub mod resources;
 pub mod seed;
 

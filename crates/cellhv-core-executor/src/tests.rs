@@ -307,6 +307,14 @@ fn results_and_runtime_errors_are_publicly_bounded() {
         RuntimeFailure::BootDidNotExecute.into_json(),
         serde_json::json!({"code":"BOOT_DID_NOT_EXECUTE"})
     );
+    assert_eq!(
+        RuntimeFailure::BootArtifactMissingEsp.into_json(),
+        serde_json::json!({"code":"BOOT_ARTIFACT_MISSING_ESP"})
+    );
+    assert_eq!(
+        RuntimeFailure::BootArtifactProbeFailed.into_json(),
+        serde_json::json!({"code":"BOOT_ARTIFACT_PROBE_FAILED"})
+    );
     assert_ne!(
         RuntimeFailure::ResourceExhausted.into_json(),
         serde_json::json!({"code":"RUNTIME_UNAVAILABLE"})

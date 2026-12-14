@@ -479,6 +479,11 @@ impl CloudHypervisorCoreRuntime {
                 RuntimeFailure::AttachDiskLiveStateUnknown
             }
             ChvError::AttachDiskNotApplied { .. } => RuntimeFailure::AttachDiskNotApplied,
+            // #1032: keep the firmware-boot image-shape verdict typed. Both
+            // are deterministic pre-VMM refusals, so neither joins the
+            // retryable create-failure set.
+            ChvError::BootArtifactMissingEsp { .. } => RuntimeFailure::BootArtifactMissingEsp,
+            ChvError::BootArtifactProbeFailed { .. } => RuntimeFailure::BootArtifactProbeFailed,
             ChvError::BackendUnavailable { .. } | ChvError::NetworkUnavailable { .. } => {
                 RuntimeFailure::RuntimeUnavailable
             }
@@ -2307,6 +2312,21 @@ mod tests {
             }),
             RuntimeFailure::ResourceExhausted
         ));
+    }
+
+    /// #1032: the firmware-boot image-shape refusals keep their typed codes
+    /// through the executor mapping instead of collapsing to `Internal`.
+    #[test]
+    fn firmware_boot_preflight_refusals_map_to_typed_public_failures() {
+        let missing = CloudHypervisorCoreRuntime::map_err(ChvError::BootArtifactMissingEsp {
+            detail: "root.img: no EFI system partition".to_string(),
+        });
+        assert_eq!(missing.code(), "BOOT_ARTIFACT_MISSING_ESP");
+
+        let probe = CloudHypervisorCoreRuntime::map_err(ChvError::BootArtifactProbeFailed {
+            reason: "root.img: short read of LBA0".to_string(),
+        });
+        assert_eq!(probe.code(), "BOOT_ARTIFACT_PROBE_FAILED");
     }
 
     #[test]
