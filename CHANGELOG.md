@@ -26,6 +26,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   backend-class vocabulary; `chvctl volume`/`vm` help text lists it.
 
 ### Fixed
+- **Declared `qcow2` volumes are no longer materialised raw, and `AddDisk` can
+  carry a declared format (#984, #985).** stord now reads `image_type` from the
+  locator for every class: a declared `qcow2` with no file, or an existing
+  non-qcow2 file, is an `INVALID_ARGUMENT` refusal instead of a sparse raw file
+  that fails later at the Cloud Hypervisor open; `raw` keeps the existing
+  sparse-create and qcow2-seed-conversion rules, and an absent declaration
+  keeps autodetect byte-for-byte. The control plane emits the top-level
+  `image_type` only for a non-`nfs` `qcow2` row, and `AddDiskRequest` gained an
+  additive optional `image_type` field that the agent validates; the CP
+  `AddDisk` dispatch surface remains unwired.
 - **Legacy VM creates can no longer report false `Running`; a failed create
   releases its boot volume and a delete of a never-materialised VM converges
   (#1005).** A generation-1 legacy create whose declared boot capacity is

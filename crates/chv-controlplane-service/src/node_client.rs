@@ -1058,6 +1058,7 @@ impl NodeClient {
         requested_by: Option<&str>,
         backend_class: Option<&str>,
         volume_kind: Option<&str>,
+        image_type: Option<&str>,
         nfs: Option<&NfsSpec>,
     ) -> Result<proto::AckResponse, ChvError> {
         let req = proto::AttachVolumeRequest {
@@ -1081,6 +1082,7 @@ impl NodeClient {
                     volume_id,
                     backend_class,
                     volume_kind,
+                    image_type,
                     nfs,
                 ),
             }),
@@ -1127,6 +1129,7 @@ impl NodeClient {
         operation_id: &str,
         requested_by: Option<&str>,
         backend_class: Option<&str>,
+        image_type: Option<&str>,
         nfs: Option<&NfsSpec>,
     ) -> Result<proto::AckResponse, ChvError> {
         let req = proto::CreateVolumeRequest {
@@ -1144,7 +1147,12 @@ impl NodeClient {
                 // attach-at-create); the field is part of the shared
                 // mutation-spec shape, unused here.
                 vm_id: String::new(),
-                volume_spec_json: volume_create_spec_json(size_bytes, backend_class, nfs),
+                volume_spec_json: volume_create_spec_json(
+                    size_bytes,
+                    backend_class,
+                    image_type,
+                    nfs,
+                ),
             }),
         };
         let method = "create_volume";
@@ -2690,6 +2698,32 @@ fn now_unix_ms() -> i64 {
     chv_common::now_unix_ms()
 }
 
+/// The top-level `image_type` a legacy volume spec JSON may carry (#984).
+///
+/// The declaration is emitted only for a non-`nfs` volume whose
+/// `volumes.image_type` is `qcow2`:
+///
+/// - an `nfs` volume already carries its format inside the export block, so
+///   emitting it twice would only churn the wire shape;
+/// - `raw` (the column default) and undeclared rows emit NO key at all, so
+///   every pre-#984 create/attach payload stays byte-identical and an older
+///   agent keeps Cloud Hypervisor autodetect.
+///
+/// The agent normalises a value it does receive; this producer never guesses
+/// at an unrecognised row value.
+pub(crate) fn declared_spec_image_type<'a>(
+    storage_class: Option<&str>,
+    image_type: Option<&'a str>,
+) -> Option<&'a str> {
+    if storage_class == Some("nfs") {
+        return None;
+    }
+    match image_type {
+        Some("qcow2") => Some("qcow2"),
+        _ => None,
+    }
+}
+
 /// Build the `AttachVolume` RPC's `volume_spec_json` payload (#379 PR 2,
 /// the A8/A9 shared producer; NULL-class bytes corrected in PR 3; the
 /// #533 standalone locator key added on top).
@@ -2745,6 +2779,7 @@ pub(crate) fn volume_attach_spec_json(
     volume_id: &str,
     storage_class: Option<&str>,
     volume_kind: Option<&str>,
+    image_type: Option<&str>,
     nfs: Option<&NfsSpec>,
 ) -> Vec<u8> {
     let standalone = volume_kind == Some("data");
@@ -2757,6 +2792,9 @@ pub(crate) fn volume_attach_spec_json(
             "locator".to_string(),
             serde_json::json!(format!("{}.img", volume_id)),
         );
+    }
+    if let Some(declared) = declared_spec_image_type(storage_class, image_type) {
+        payload.insert("image_type".to_string(), serde_json::json!(declared));
     }
     if let Some(nfs) = nfs {
         // Infallible for this field set; a serialization failure would
@@ -2817,11 +2855,15 @@ pub(crate) struct NfsSpec {
 pub(crate) fn volume_create_spec_json(
     size_bytes: u64,
     storage_class: Option<&str>,
+    image_type: Option<&str>,
     nfs: Option<&NfsSpec>,
 ) -> Vec<u8> {
     let mut payload = serde_json::Map::new();
     if let Some(class) = storage_class {
         payload.insert("backend_class".to_string(), serde_json::json!(class));
+    }
+    if let Some(declared) = declared_spec_image_type(storage_class, image_type) {
+        payload.insert("image_type".to_string(), serde_json::json!(declared));
     }
     if let Some(nfs) = nfs {
         // Infallible for this field set; a serialization failure would
@@ -3344,12 +3386,12 @@ mod tests {
     #[test]
     fn volume_create_spec_json_carries_size_and_only_the_class_key() {
         assert_eq!(
-            volume_create_spec_json(1073741824, None, None),
+            volume_create_spec_json(1073741824, None, None, None),
             br#"{"size_bytes":1073741824}"#.to_vec(),
             "a NULL-class create carries exactly the size key — no backend_class, no materialized \"local\""
         );
         assert_eq!(
-            volume_create_spec_json(1073741824, Some("lvm"), None),
+            volume_create_spec_json(1073741824, Some("lvm"), None, None),
             br#"{"backend_class":"lvm","size_bytes":1073741824}"#.to_vec(),
             "a class-carrying create adds exactly the backend_class key"
         );
@@ -3360,19 +3402,66 @@ mod tests {
             migratable: true,
         };
         assert_eq!(
-            volume_create_spec_json(1073741824, Some("nfs"), Some(&nfs)),
+            volume_create_spec_json(1073741824, Some("nfs"), None, Some(&nfs)),
             br#"{"backend_class":"nfs","nfs":{"fsid":"00000000000000ab","image_type":"raw","migratable":true,"mount_path":"/mnt/chv-shared"},"size_bytes":1073741824}"#.to_vec(),
             "an nfs create carries the export identity and its format"
         );
         // The attach producer's embedded legs are unchanged beside the
         // new one (re-pinned here so the #533 change cannot drift them).
         assert_eq!(
-            volume_attach_spec_json("vol-x", None, None, None),
+            volume_attach_spec_json("vol-x", None, None, None, None),
             b"{}".to_vec()
         );
         assert_eq!(
-            volume_attach_spec_json("vol-x", Some("lvm"), None, None),
+            volume_attach_spec_json("vol-x", Some("lvm"), None, None, None),
             br#"{"backend_class":"lvm"}"#.to_vec()
+        );
+    }
+
+    /// #984: the top-level `image_type` is emitted only for a non-`nfs`
+    /// `volumes.image_type = 'qcow2'` row. `raw` (the column default) and
+    /// an `nfs` row (whose export block already carries the format) stay
+    /// byte-identical to the pre-#984 payload, so an older agent keeps
+    /// Cloud Hypervisor autodetect.
+    #[test]
+    fn volume_spec_json_carries_only_a_non_nfs_declared_qcow2() {
+        assert_eq!(
+            volume_create_spec_json(1073741824, Some("local"), Some("raw"), None),
+            br#"{"backend_class":"local","size_bytes":1073741824}"#.to_vec(),
+            "a raw row must not materialize an image_type key"
+        );
+        assert_eq!(
+            volume_create_spec_json(1073741824, Some("local"), Some("qcow2"), None),
+            br#"{"backend_class":"local","image_type":"qcow2","size_bytes":1073741824}"#.to_vec(),
+            "a non-nfs qcow2 create carries the declared type"
+        );
+        assert_eq!(
+            volume_create_spec_json(1073741824, None, Some("qcow2"), None),
+            br#"{"image_type":"qcow2","size_bytes":1073741824}"#.to_vec(),
+            "a NULL-class qcow2 create carries the declared type without materializing \"local\""
+        );
+
+        let nfs = NfsSpec {
+            mount_path: "/mnt/chv-shared".into(),
+            fsid: "00000000000000ab".into(),
+            image_type: "qcow2".into(),
+            migratable: false,
+        };
+        assert_eq!(
+            volume_create_spec_json(1073741824, Some("nfs"), Some("qcow2"), Some(&nfs)),
+            br#"{"backend_class":"nfs","nfs":{"fsid":"00000000000000ab","image_type":"qcow2","migratable":false,"mount_path":"/mnt/chv-shared"},"size_bytes":1073741824}"#.to_vec(),
+            "an nfs row carries the format in its export block, not twice"
+        );
+
+        assert_eq!(
+            volume_attach_spec_json("vol-x", Some("local"), None, Some("raw"), None),
+            br#"{"backend_class":"local"}"#.to_vec(),
+            "a raw attach must not materialize an image_type key"
+        );
+        assert_eq!(
+            volume_attach_spec_json("vol-x", Some("local"), None, Some("qcow2"), None),
+            br#"{"backend_class":"local","image_type":"qcow2"}"#.to_vec(),
+            "a non-nfs qcow2 attach carries the declared type"
         );
     }
 
@@ -3414,39 +3503,39 @@ mod tests {
         // Standalone + NULL class (the #513 route's own row shape):
         // exactly the locator key — no backend_class, no "local".
         assert_eq!(
-            volume_attach_spec_json("vol-std", None, Some("data"), None),
+            volume_attach_spec_json("vol-std", None, Some("data"), None, None),
             br#"{"locator":"vol-std.img"}"#.to_vec(),
             "a standalone NULL-class attach carries exactly the carrier locator key"
         );
         // Standalone + LVM: no locator key — the agent's LVM default
         // shapes the carrier's dm-path token itself.
         assert_eq!(
-            volume_attach_spec_json("vol-std", Some("lvm"), Some("data"), None),
+            volume_attach_spec_json("vol-std", Some("lvm"), Some("data"), None, None),
             br#"{"backend_class":"lvm"}"#.to_vec(),
             "a standalone LVM attach keeps the class-only shape (the agent's LVM default is the carrier locator)"
         );
         // Standalone + a non-LVM class: the class key AND the locator.
         assert_eq!(
-            volume_attach_spec_json("vol-std", Some("ceph"), Some("data"), None),
+            volume_attach_spec_json("vol-std", Some("ceph"), Some("data"), None, None),
             br#"{"backend_class":"ceph","locator":"vol-std.img"}"#.to_vec(),
             "a standalone class-carrying attach adds the carrier locator beside the class"
         );
         // Embedded (NULL kind): byte-exact pre-#533 legs — the A4
         // bare-id default applies, the A1 vm-nested path is untouched.
         assert_eq!(
-            volume_attach_spec_json("vol-emb", None, None, None),
+            volume_attach_spec_json("vol-emb", None, None, None, None),
             b"{}".to_vec(),
             "an embedded NULL-class attach stays the empty object"
         );
         assert_eq!(
-            volume_attach_spec_json("vol-emb", Some("lvm"), None, None),
+            volume_attach_spec_json("vol-emb", Some("lvm"), None, None, None),
             br#"{"backend_class":"lvm"}"#.to_vec(),
             "an embedded LVM attach stays the class-only shape"
         );
         // A non-'data' kind value (none exists in production today) is
         // NOT standalone: only the DP8 stamp discriminates.
         assert_eq!(
-            volume_attach_spec_json("vol-disk", None, Some("disk"), None),
+            volume_attach_spec_json("vol-disk", None, Some("disk"), None, None),
             b"{}".to_vec(),
             "a non-'data' kind keeps the embedded shape (the DP8 stamp is the discriminator)"
         );

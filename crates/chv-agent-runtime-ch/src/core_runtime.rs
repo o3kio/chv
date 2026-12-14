@@ -762,10 +762,11 @@ impl CloudHypervisorCoreRuntime {
         } else {
             // The legacy `DiskSpec::locator_options` refuses an export
             // identity on any other class rather than silently ignoring
-            // it; keep that rule on the Core path too.
+            // it; keep that rule on the Core path too. `image_type` is NOT
+            // part of that refusal since #984: it is also the generic
+            // declared format for every class and rides `open_options`.
             let carries_identity = storage.nfs_mount_path.is_some()
                 || storage.nfs_fsid.is_some()
-                || storage.image_type.is_some()
                 || storage.migratable.is_some();
             if carries_identity {
                 return Err(ChvError::InvalidArgument {
@@ -839,6 +840,12 @@ impl CloudHypervisorCoreRuntime {
                     reason,
                 })?,
             );
+        } else if let Some(declared) = storage.image_type.as_deref() {
+            // #984: a non-`nfs` declared format becomes the same
+            // `image_type` locator option the `nfs` class uses. The caller
+            // already normalised it (the attach/create seams do); an absent
+            // declaration keeps the historical empty option map.
+            open_options.insert("image_type".to_string(), declared.to_string());
         }
         let (_volume_id, handle, _export_path) = self
             .resources

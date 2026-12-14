@@ -66,6 +66,16 @@ pub struct DiskSpec {
     /// (`backend_class`, B5).
     #[serde(default)]
     pub backend_class: Option<String>,
+    /// Declared image format (`raw`/`qcow2`) for EVERY backend class
+    /// (#984). Absent keeps the historical path-extension autodetect
+    /// byte-for-byte; the CP emits it only for a non-`nfs` volume whose
+    /// `volumes.image_type` is `qcow2` (the `nfs` export block already
+    /// carries its own `image_type`, and a `raw` row stays absent so an
+    /// older agent receives the pre-#984 spec). [`DiskSpec::locator_options`]
+    /// forwards it to stord as the same `image_type` locator option the
+    /// `nfs` class uses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_type: Option<String>,
     /// Operator-validated export identity for an `nfs`-class volume
     /// (ADR-031, E07.2b). Present exactly when the disk's backend class is
     /// `nfs`; any other class carrying it is refused by
@@ -209,6 +219,17 @@ impl DiskSpec {
     /// class is accepted but unused (local disks may legally use O_DIRECT).
     pub fn locator_options(&self) -> Result<HashMap<String, String>, String> {
         let class = self.backend_class_or_local();
+        // #984: the top-level carrier declares the format for every class.
+        // It is validated even when the `nfs` block also carries a type, so
+        // an incoherent pair is refused instead of one silently winning.
+        let declared = self
+            .image_type
+            .as_deref()
+            .map(|raw| {
+                chv_hypervisor_api::resources::normalize_declared_image_type(raw)
+                    .map_err(|reason| format!("image_type {reason}"))
+            })
+            .transpose()?;
         match (class, &self.nfs) {
             ("nfs", None) => Err(
                 "class nfs requires the export identity (nfs.mount_path, nfs.fsid, \
@@ -216,30 +237,60 @@ impl DiskSpec {
                     .to_string(),
             ),
             ("nfs", Some(nfs)) => {
-                if self.direct == Some(true) && nfs.image_type == "qcow2" {
+                let nfs_declared =
+                    chv_hypervisor_api::resources::normalize_declared_image_type(&nfs.image_type)
+                        .map_err(|reason| format!("nfs.image_type {reason}"))?;
+                if let Some(declared) = declared {
+                    if declared != nfs_declared {
+                        return Err(format!(
+                            "image_type '{declared}' does not match nfs.image_type \
+                             '{nfs_declared}'"
+                        ));
+                    }
+                }
+                let effective = declared.unwrap_or(nfs_declared);
+                if self.direct == Some(true) && effective == "qcow2" {
                     return Err("direct = true is invalid for nfs.image_type 'qcow2': \
                          a migratable nfs disk must be raw"
                         .to_string());
                 }
-                nfs.locator_options()
+                let mut options = nfs.locator_options()?;
+                if declared.is_some() {
+                    options.insert("image_type".to_string(), effective.to_string());
+                }
+                Ok(options)
             }
             (_, Some(_)) => Err(format!(
                 "backend class '{class}' must not carry the nfs export identity"
             )),
-            (_, None) => Ok(HashMap::new()),
+            (_, None) => {
+                let mut options = HashMap::new();
+                if let Some(declared) = declared {
+                    options.insert("image_type".to_string(), declared.to_string());
+                }
+                Ok(options)
+            }
         }
     }
 
-    /// The image type Cloud Hypervisor must use for this disk, when the
-    /// `nfs` export identity declares one (#961).
+    /// The image type Cloud Hypervisor must use for this disk.
     ///
-    /// No `nfs` block keeps `None`, so the historical path-extension
-    /// autodetect applies unchanged to local/lvm disks. A declared type is
-    /// validated through the same shared normaliser stord's locator
-    /// options use: a qcow2 volume that stord opened as qcow2 must not be
-    /// handed to Cloud Hypervisor as `Raw` just because its locator ends in
-    /// `.img`.
+    /// #984: the top-level `image_type` carrier wins when present, for every
+    /// class; otherwise an `nfs` export block's declaration is used (#961).
+    /// With neither, `None` keeps the historical path-extension autodetect
+    /// unchanged. A declared type is validated through the same shared
+    /// normaliser stord's locator options use: a qcow2 volume that stord
+    /// opened as qcow2 must not be handed to Cloud Hypervisor as `Raw` just
+    /// because its locator ends in `.img`.
     pub fn declared_image_type(&self) -> Result<Option<&'static str>, ChvError> {
+        if let Some(raw) = self.image_type.as_deref() {
+            return chv_hypervisor_api::resources::normalize_declared_image_type(raw)
+                .map(Some)
+                .map_err(|reason| ChvError::InvalidArgument {
+                    field: "image_type".to_string(),
+                    reason,
+                });
+        }
         let Some(nfs) = self.nfs.as_ref() else {
             return Ok(None);
         };
@@ -315,6 +366,13 @@ where
                 });
             }
             let backend_class = disk.backend_class_or_local().to_string();
+            // #984: validate a top-level declaration first so an invalid
+            // token surfaces with its own `image_type` field instead of the
+            // locator-options seam's historical `nfs` field. The `nfs` block
+            // keeps its existing preflight error shape.
+            if disk.image_type.is_some() {
+                disk.declared_image_type()?;
+            }
             let options = disk
                 .locator_options()
                 .map_err(|reason| ChvError::InvalidArgument {
@@ -621,6 +679,7 @@ mod tests {
                 read_only: true,
                 size_bytes: Some(1024),
                 backend_class: None,
+                image_type: None,
                 nfs: None,
                 direct: None,
                 lease_purpose: None,
@@ -636,6 +695,7 @@ mod tests {
                 read_only: false,
                 size_bytes: None,
                 backend_class: Some("lvm".to_string()),
+                image_type: None,
                 nfs: None,
                 direct: None,
                 lease_purpose: None,
@@ -730,6 +790,7 @@ mod tests {
             read_only: false,
             size_bytes: None,
             backend_class: class.map(str::to_string),
+            image_type: None,
             nfs,
             direct: None,
             lease_purpose: None,
@@ -869,15 +930,24 @@ mod tests {
     }
 
     #[test]
-    fn declared_image_type_is_read_from_the_nfs_block_only() {
-        // #961: local/lvm disks have no declaration, so the historical
-        // path-extension autodetect must stay in force for them.
+    fn declared_image_type_reads_the_top_level_carrier_then_the_nfs_block() {
+        // #984: with neither carrier the historical path-extension
+        // autodetect must stay in force for local/lvm disks.
         assert_eq!(nfs_disk(None, None).declared_image_type().unwrap(), None);
         assert_eq!(
             nfs_disk(Some("local"), None).declared_image_type().unwrap(),
             None
         );
 
+        // #984: the top-level carrier declares the type for every class.
+        for declared in ["raw", "qcow2"] {
+            let mut disk = nfs_disk(Some("local"), None);
+            disk.image_type = Some(declared.to_string());
+            assert_eq!(disk.declared_image_type().unwrap(), Some(declared));
+        }
+
+        // #961 compatibility: the nfs export block still supplies the type
+        // when the top-level carrier is absent.
         for declared in ["raw", "qcow2"] {
             let disk = nfs_disk(
                 Some("nfs"),
@@ -891,6 +961,32 @@ mod tests {
             assert_eq!(disk.declared_image_type().unwrap(), Some(declared));
         }
 
+        // The explicit top-level carrier wins over the block; the producer
+        // emits both only when they agree (the locator seam refuses a
+        // mismatch).
+        let mut disk = nfs_disk(
+            Some("nfs"),
+            Some(nfs_spec(
+                "/mnt/chv-shared",
+                "00000000000000ab",
+                "raw",
+                false,
+            )),
+        );
+        disk.image_type = Some("qcow2".to_string());
+        assert_eq!(disk.declared_image_type().unwrap(), Some("qcow2"));
+
+        for declared in ["vmdk", "QCOW2", "Raw", ""] {
+            let mut disk = nfs_disk(Some("local"), None);
+            disk.image_type = Some(declared.to_string());
+            let error = disk.declared_image_type().unwrap_err();
+            assert!(
+                matches!(&error, ChvError::InvalidArgument { field, .. } if field == "image_type"),
+                "top-level type {declared:?} must be refused on image_type, got {error:?}"
+            );
+        }
+
+        // An invalid nfs block still reports the historical field name.
         for declared in ["vmdk", "QCOW2", "Raw", ""] {
             let disk = nfs_disk(
                 Some("nfs"),
@@ -907,6 +1003,58 @@ mod tests {
                 "declared type {declared:?} must be refused on nfs.image_type, got {error:?}"
             );
         }
+    }
+
+    /// #984: the top-level carrier reaches stord as the same
+    /// `image_type` locator option the `nfs` class uses, while an absent
+    /// (or `raw`) non-nfs declaration keeps the historical empty option
+    /// map.
+    #[test]
+    fn non_nfs_declared_image_type_becomes_a_locator_option() {
+        let mut qcow2 = nfs_disk(Some("local"), None);
+        qcow2.image_type = Some("qcow2".to_string());
+        assert_eq!(
+            qcow2
+                .locator_options()
+                .unwrap()
+                .get("image_type")
+                .map(String::as_str),
+            Some("qcow2")
+        );
+
+        let mut raw = nfs_disk(Some("local"), None);
+        raw.image_type = Some("raw".to_string());
+        assert_eq!(
+            raw.locator_options()
+                .unwrap()
+                .get("image_type")
+                .map(String::as_str),
+            Some("raw")
+        );
+
+        assert!(nfs_disk(Some("local"), None)
+            .locator_options()
+            .unwrap()
+            .is_empty());
+    }
+
+    /// #984: a top-level declaration that disagrees with the nfs block is
+    /// refused rather than letting one silently override the other.
+    #[test]
+    fn top_level_image_type_must_match_the_nfs_block() {
+        let mut disk = nfs_disk(
+            Some("nfs"),
+            Some(nfs_spec(
+                "/mnt/chv-shared",
+                "00000000000000ab",
+                "raw",
+                false,
+            )),
+        );
+        disk.image_type = Some("qcow2".to_string());
+        let error = disk.locator_options().unwrap_err();
+        assert!(error.contains("image_type"), "{error}");
+        assert!(error.contains("does not match"), "{error}");
     }
 
     #[test]

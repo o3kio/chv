@@ -211,15 +211,39 @@ fn convert_vm(
         // E07: the `nfs` export identity and the O_DIRECT intent ride the
         // imported definition exactly like the live adapter's conversion —
         // the Core executor must shape the same locator/options, never a
-        // buffered local path.
+        // buffered local path. #984: a non-`nfs` disk may instead declare the
+        // generic `image_type` at the top level; it is carried the same way,
+        // and an `nfs` disk that also repeats it must agree.
         let (nfs_mount_path, nfs_fsid, image_type, migratable) = match disk.nfs {
-            Some(nfs) => (
-                Some(nfs.mount_path),
-                Some(nfs.fsid),
-                Some(nfs.image_type),
-                Some(nfs.migratable),
-            ),
-            None => (None, None, None, None),
+            Some(nfs) => {
+                if let Some(declared) = disk.image_type.as_deref() {
+                    if declared != nfs.image_type {
+                        return Err(malformed(&format!(
+                            "disk {} image_type '{declared}' does not match the nfs block's \
+                             image_type '{}'",
+                            disk.volume_id, nfs.image_type
+                        )));
+                    }
+                }
+                (
+                    Some(nfs.mount_path),
+                    Some(nfs.fsid),
+                    Some(nfs.image_type),
+                    Some(nfs.migratable),
+                )
+            }
+            None => {
+                if let Some(declared) = disk.image_type.as_deref() {
+                    if declared != "raw" && declared != "qcow2" {
+                        return Err(malformed(&format!(
+                            "disk {} has unrecognized image_type '{declared}' \
+                             (expected raw or qcow2)",
+                            disk.volume_id
+                        )));
+                    }
+                }
+                (None, None, disk.image_type, None)
+            }
         };
         storage.push(StorageAttachmentRef {
             attachment_id: legacy_storage_attachment_id(&disk.volume_id),
@@ -640,6 +664,15 @@ struct LegacyDisk {
     /// E07.2d: the CP's O_DIRECT intent, carried one-to-one.
     #[serde(default)]
     direct: Option<bool>,
+    /// #984: the generic declared volume format for a non-`nfs` disk.
+    /// `deny_unknown_fields` means this MUST be declared — a cache written by
+    /// a post-#984 agent (whose VM fragments carry the key once the CP
+    /// declares a qcow2 row) would otherwise be rejected on the
+    /// core-activation import path. Carried into
+    /// `StorageAttachmentRef::image_type`; an `nfs` disk keeps the export
+    /// block's value and must agree with it.
+    #[serde(default)]
+    image_type: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -915,6 +948,55 @@ mod tests {
         assert!(matches!(
             plan(&serde_json::to_vec(&value).unwrap()),
             Err(MigrationError::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn disk_image_type_imports_for_non_nfs_and_must_agree_with_nfs() {
+        let mut value: serde_json::Value = serde_json::from_slice(&source("1")).unwrap();
+        let spec_json = |value: &serde_json::Value| -> serde_json::Value {
+            serde_json::from_slice(
+                &value["vm_fragments"]["vm-a"]["spec_json"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_u64().unwrap() as u8)
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap()
+        };
+        let mut spec = spec_json(&value);
+
+        // #984: a non-nfs disk's generic declaration crosses the import
+        // boundary (deny_unknown_fields used to reject it) into the Core
+        // definition's storage attachment.
+        spec["disks"] = json!([{"volume_id":"vol-a", "size_bytes":4096, "image_type":"qcow2"}]);
+        value["vm_fragments"]["vm-a"]["spec_json"] = json!(serde_json::to_vec(&spec).unwrap());
+        let import = plan(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(
+            import.definitions()[0].storage[0].image_type.as_deref(),
+            Some("qcow2")
+        );
+
+        // An nfs disk keeps the export block's value; a disagreeing repeat is
+        // malformed rather than silently resolved.
+        spec["disks"] = json!([{
+            "volume_id":"vol-a", "size_bytes":4096, "image_type":"qcow2",
+            "nfs":{"mount_path":"/mnt/chv-shared", "fsid":"00000000000000ab",
+                   "image_type":"raw", "migratable":true}
+        }]);
+        value["vm_fragments"]["vm-a"]["spec_json"] = json!(serde_json::to_vec(&spec).unwrap());
+        assert!(matches!(
+            plan(&serde_json::to_vec(&value).unwrap()),
+            Err(MigrationError::Malformed(_))
+        ));
+
+        // An unknown token is malformed too, never passed through to stord.
+        spec["disks"] = json!([{"volume_id":"vol-a", "size_bytes":4096, "image_type":"vmdk"}]);
+        value["vm_fragments"]["vm-a"]["spec_json"] = json!(serde_json::to_vec(&spec).unwrap());
+        assert!(matches!(
+            plan(&serde_json::to_vec(&value).unwrap()),
+            Err(MigrationError::Malformed(_))
         ));
     }
 

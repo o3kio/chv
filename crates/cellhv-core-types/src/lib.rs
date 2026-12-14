@@ -390,9 +390,9 @@ pub struct StorageAttachmentRef {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend_class: Option<String>,
     /// Validated `nfs` export identity (ADR-031, E07): the agent-observed
-    /// mount root, the export's `f_fsid`, the volume image type
-    /// (`raw`/`qcow2`), and whether the volume may be live-migrated.
-    /// All four travel together or not at all — see [`Self::validate`].
+    /// mount root, the export's `f_fsid`, and whether the volume may be
+    /// live-migrated. These three travel together or not at all — see
+    /// [`Self::validate`].
     ///
     /// These are `Option` + `#[serde(default)]` for the same journal
     /// compatibility reason as `backend_class`: this struct denies unknown
@@ -403,6 +403,11 @@ pub struct StorageAttachmentRef {
     pub nfs_mount_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nfs_fsid: Option<String>,
+    /// Declared image format (`raw`/`qcow2`). It is part of the `nfs`
+    /// export identity and, since #984, also the generic top-level
+    /// declaration for every class — so it may appear without the other
+    /// export fields. An `nfs` attachment that omits it is refused at the
+    /// open seam, which requires all four values.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -443,24 +448,24 @@ impl StorageAttachmentRef {
         if let Some(backend_class) = &self.backend_class {
             require_non_empty("storage.backend_class", backend_class)?;
         }
-        // The `nfs` export identity is a four-field invariant: a partial
+        // The `nfs` export identity is an all-or-nothing triple: a partial
         // identity would let the executor open with a mount path but no
-        // fsid (or vice versa), so it is carried all-or-nothing. This is
-        // the only genuinely class-independent rule; the class-specific
-        // refusals (`nfs` requires an identity, qcow2 + migratable) stay
-        // at the open seam, exactly as on the legacy path.
+        // fsid (or vice versa), so it is carried all-or-nothing.
+        // `image_type` is excluded (#984): it is also the generic declared
+        // format for non-`nfs` classes, so it may travel alone. An `nfs`
+        // attachment that omits it is refused at the open seam
+        // (`nfs_attachment_identity`), which requires all four values.
         let identity_present = [
             self.nfs_mount_path.is_some(),
             self.nfs_fsid.is_some(),
-            self.image_type.is_some(),
             self.migratable.is_some(),
         ];
         let identity_count = identity_present.iter().filter(|present| **present).count();
         if identity_count != 0 && identity_count != identity_present.len() {
             return Err(ChvError::InvalidArgument {
                 field: "storage.nfs_mount_path".to_string(),
-                reason: "the nfs export identity (nfs_mount_path, nfs_fsid, \
-                         image_type, migratable) must be carried all-or-nothing"
+                reason: "the nfs export identity (nfs_mount_path, nfs_fsid, migratable) \
+                         must be carried all-or-nothing"
                     .to_string(),
             });
         }
@@ -1756,7 +1761,7 @@ mod tests {
         }
 
         // A partial export identity is a malformed definition, not a
-        // silent half-open: all four fields travel together.
+        // silent half-open: the identity triple travels together.
         let partial = r#"{
             "attachment_id": "disk-0",
             "storage_ref": "volume-1",
@@ -1777,6 +1782,38 @@ mod tests {
             "migratable": false
         }"#;
         assert!(serde_json::from_str::<StorageAttachmentRef>(empty_fsid).is_err());
+
+        // #984: `image_type` is also the generic declaration for a non-`nfs`
+        // class, so it may travel alone and must round-trip. The export
+        // identity triple (mount path, fsid, migratable) stays
+        // all-or-nothing.
+        let generic = r#"{
+            "attachment_id": "disk-0",
+            "storage_ref": "volume-1",
+            "read_only": false,
+            "backend_class": "local",
+            "image_type": "qcow2"
+        }"#;
+        let decoded: StorageAttachmentRef = serde_json::from_str(generic).unwrap();
+        assert_eq!(decoded.image_type.as_deref(), Some("qcow2"));
+        assert_eq!(decoded.nfs_mount_path, None);
+        assert_eq!(decoded.nfs_fsid, None);
+        assert_eq!(decoded.migratable, None);
+        let encoded = serde_json::to_string(&decoded).unwrap();
+        assert_eq!(
+            serde_json::from_str::<StorageAttachmentRef>(&encoded).unwrap(),
+            decoded
+        );
+
+        let partial_triple = r#"{
+            "attachment_id": "disk-0",
+            "storage_ref": "volume-1",
+            "read_only": false,
+            "backend_class": "nfs",
+            "image_type": "raw",
+            "nfs_fsid": "0x5f3a1c2b0000000a"
+        }"#;
+        assert!(serde_json::from_str::<StorageAttachmentRef>(partial_triple).is_err());
     }
 
     #[test]

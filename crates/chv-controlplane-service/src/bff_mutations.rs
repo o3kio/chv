@@ -514,6 +514,7 @@ impl ControlPlaneMutationService {
                                     &volume_id,
                                     row.storage_class.as_deref(),
                                     row.volume_kind.as_deref(),
+                                    row.image_type.as_deref(),
                                     nfs_spec.as_ref(),
                                 ),
                             }),
@@ -1471,12 +1472,12 @@ mod tests {
     #[test]
     fn volume_attach_spec_json_carries_only_the_class() {
         assert_eq!(
-            volume_attach_spec_json("vol-a9", Some("lvm"), None, None),
+            volume_attach_spec_json("vol-a9", Some("lvm"), None, None, None),
             br#"{"backend_class":"lvm"}"#.to_vec(),
             "a class-carrying embedded volume produces exactly the backend_class key"
         );
         assert_eq!(
-            volume_attach_spec_json("vol-a9", None, None, None),
+            volume_attach_spec_json("vol-a9", None, None, None, None),
             b"{}".to_vec(),
             "a NULL-class embedded volume emits the empty JSON object so the agent's A4 parse succeeds and takes the defaults"
         );
@@ -1494,7 +1495,7 @@ mod tests {
             migratable: true,
         };
         assert_eq!(
-            volume_attach_spec_json("vol-nfs", Some("nfs"), None, Some(&nfs)),
+            volume_attach_spec_json("vol-nfs", Some("nfs"), None, None, Some(&nfs)),
             br#"{"backend_class":"nfs","direct":true,"nfs":{"fsid":"00000000000000ab","image_type":"raw","migratable":true,"mount_path":"/mnt/chv-shared"}}"#.to_vec(),
             "a migratable nfs attach carries the export identity plus direct=true"
         );
@@ -1507,7 +1508,7 @@ mod tests {
             ..nfs
         };
         assert_eq!(
-            volume_attach_spec_json("vol-nfs", Some("nfs"), None, Some(&buffered)),
+            volume_attach_spec_json("vol-nfs", Some("nfs"), None, None, Some(&buffered)),
             br#"{"backend_class":"nfs","nfs":{"fsid":"00000000000000ab","image_type":"raw","migratable":false,"mount_path":"/mnt/chv-shared"}}"#.to_vec(),
             "a non-migratable nfs attach must not materialize a direct key"
         );

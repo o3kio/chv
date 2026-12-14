@@ -444,6 +444,12 @@ message AddDiskRequest {
   string disk_path = 4;
   bool read_only = 5;
   string disk_id = 6;
+  // Additive declared volume format (#985): absent keeps Cloud Hypervisor
+  // autodetect, `raw`/`qcow2` override it, and any other value is refused
+  // with INVALID_ARGUMENT by the agent. The control plane does not dispatch
+  // AddDisk yet (no orchestrator arm, no BFF route), so this carrier is
+  // currently unreachable from the CP; an old agent ignores the field.
+  optional string image_type = 7;
 }
 
 message RemoveDeviceRequest {

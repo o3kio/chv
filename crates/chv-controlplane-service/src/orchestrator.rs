@@ -3614,6 +3614,11 @@ impl Orchestrator {
                         // file — the #522 delete's DP4 destroy targets
                         // the carrier locator exactly.
                         row.volume_kind.as_deref(),
+                        // #984: a non-nfs `volumes.image_type = 'qcow2'`
+                        // row carries its declared format to the agent (the
+                        // nfs block already carries its own). Raw rows omit
+                        // the key, keeping the pre-#984 bytes.
+                        row.volume_image_type.as_deref(),
                         nfs_spec.as_ref(),
                     )
                     .await
@@ -3736,6 +3741,9 @@ impl Orchestrator {
                         // key-free size-only payload (local default at
                         // the agent).
                         row.volume_storage_class.as_deref(),
+                        // #984: same non-nfs qcow2 carrier as the attach
+                        // arm; raw/undeclared rows stay byte-identical.
+                        row.volume_image_type.as_deref(),
                         nfs_spec.as_ref(),
                     )
                     .await
@@ -6421,6 +6429,14 @@ impl Orchestrator {
             .into_iter()
             .map(|v| {
                 let is_nfs = v.storage_class.as_deref() == Some("nfs");
+                // #984: declare the format for a non-nfs qcow2 volume. The
+                // nfs block below already carries its own, and a
+                // raw/undeclared row keeps the pre-#984 wire bytes.
+                let image_type = crate::node_client::declared_spec_image_type(
+                    v.storage_class.as_deref(),
+                    Some(v.image_type.as_str()),
+                )
+                .map(str::to_string);
                 let nfs = if is_nfs {
                     nfs_record.as_ref().map(|record| AgentNfsSpec {
                         mount_path: record.mount_path.clone(),
@@ -6446,6 +6462,7 @@ impl Orchestrator {
                     // (the agent's "local" default, PR 1's A6 seam);
                     // "local" is never materialized into the spec.
                     backend_class: v.storage_class,
+                    image_type,
                     nfs,
                     // E07.2d: O_DIRECT only for a migratable nfs disk;
                     // every other disk omits the key entirely (the
@@ -6987,6 +7004,12 @@ struct AgentDiskSpec {
     /// (NULL = local end-to-end; the string is never materialized).
     #[serde(skip_serializing_if = "Option::is_none")]
     backend_class: Option<String>,
+    /// #984: the declared image format for a non-`nfs` volume
+    /// (`volumes.image_type = 'qcow2'`). The `nfs` block below carries its
+    /// own `image_type`; a `raw`/undeclared row omits this key so its
+    /// serialized bytes stay exactly the pre-#984 shape.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    image_type: Option<String>,
     /// E07.2b: the operator-validated export identity for an `nfs`-class
     /// disk. Populated ONLY for `nfs`; every other class omits the key, so
     /// its serialized bytes stay exactly the pre-E07 shape. The agent
@@ -9680,6 +9703,7 @@ mod tests {
             read_only: false,
             size_bytes: Some(1024),
             backend_class: None,
+            image_type: None,
             nfs: None,
             direct: None,
             lease_purpose: None,
@@ -9697,6 +9721,7 @@ mod tests {
             read_only: false,
             size_bytes: Some(1024),
             backend_class: Some("lvm".to_string()),
+            image_type: None,
             nfs: None,
             direct: None,
             lease_purpose: None,
@@ -9708,6 +9733,24 @@ mod tests {
             "a non-nfs class must not grow an nfs key"
         );
 
+        // #984: a non-nfs qcow2 volume declares the format at the top
+        // level; the raw case (above) stays key-free.
+        let local_qcow2 = AgentDiskSpec {
+            volume_id: "vol-1".to_string(),
+            read_only: false,
+            size_bytes: Some(1024),
+            backend_class: Some("local".to_string()),
+            image_type: Some("qcow2".to_string()),
+            nfs: None,
+            direct: None,
+            lease_purpose: None,
+        };
+        assert_eq!(
+            serde_json::to_vec(&local_qcow2).unwrap(),
+            br#"{"volume_id":"vol-1","read_only":false,"size_bytes":1024,"backend_class":"local","image_type":"qcow2"}"#.to_vec(),
+            "a non-nfs qcow2 disk must carry the declared image_type"
+        );
+
         // And a migratable `nfs` disk carries the exact export identity
         // block plus E07.2d's O_DIRECT flag (migratable ⇒ raw ⇒ direct).
         let nfs = AgentDiskSpec {
@@ -9715,6 +9758,7 @@ mod tests {
             read_only: false,
             size_bytes: Some(1024),
             backend_class: Some("nfs".to_string()),
+            image_type: None,
             nfs: Some(AgentNfsSpec {
                 mount_path: "/mnt/chv-shared".to_string(),
                 fsid: "00000000000000ab".to_string(),
@@ -9737,6 +9781,7 @@ mod tests {
             read_only: false,
             size_bytes: Some(1024),
             backend_class: Some("nfs".to_string()),
+            image_type: None,
             nfs: Some(AgentNfsSpec {
                 mount_path: "/mnt/chv-shared".to_string(),
                 fsid: "00000000000000ab".to_string(),

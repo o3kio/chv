@@ -175,6 +175,32 @@ Binds an existing volume to one VM device and returns a frontend descriptor.
   and are acked in-band as `Failed`/`INVALID_ARGUMENT`; they MUST NOT be
   returned as a retryable transport status.
 
+#### 4.2.1 Image-format declaration (`image_type`)
+
+A locator MAY carry `image_type` (`raw` or `qcow2`). The declaration is read
+for **every** class, not only `nfs`; an absent declaration keeps the
+historical path-extension/autodetect behaviour byte-for-byte, so an older
+caller and an older agent are unaffected.
+
+- `raw`: a missing path is created as a sparse raw file, and a qcow2
+  `seed_from` is converted to raw. The conversion output **is** raw, so the
+  declaration is satisfied.
+- `qcow2`: the file at the locator MUST already contain a qcow2 image. A
+  missing file is refused with `INVALID_ARGUMENT` (`field: image_type`) —
+  the backend has no qcow2 writer and MUST NOT create a sparse raw file under
+  a qcow2 declaration. Provision the real qcow2 image at the locator first.
+  An existing file whose content is not qcow2 is refused the same way, moving
+  the refusal from the Cloud Hypervisor open to stord so the operation
+  carries a typed code.
+- Any other value is `INVALID_ARGUMENT`; the backend never guesses.
+- The legacy `nfs` block keeps its own `NFS_WRONG_IMAGE_TYPE` rule: a
+  `migratable=true` volume with `qcow2` is refused at create.
+
+A declared `qcow2` never implies migration: `migratable=true` still requires
+`raw`. The control plane emits the generic top-level `image_type` only for a
+non-`nfs` volume whose `volumes.image_type` is `qcow2`; a `raw` row emits no
+key at all.
+
 ### 4.3 `detach`
 
 Releases the attachment after the consumer proves I/O cannot be in flight.
