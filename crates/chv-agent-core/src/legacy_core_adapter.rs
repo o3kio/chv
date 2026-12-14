@@ -538,21 +538,54 @@ fn convert_attach_spec(
                 .to_owned(),
         ),
     };
+    // #984: the top-level `image_type` carrier declares the format for any
+    // class. A value that disagrees with the `nfs` export block is refused
+    // rather than letting one silently win; the Core validator then
+    // normalises the surviving declaration.
+    let declared_image_type = match spec.get("image_type") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .ok_or_else(|| ChvError::InvalidArgument {
+                    field: "image_type".to_owned(),
+                    reason: "must be a string".to_owned(),
+                })?
+                .to_owned(),
+        ),
+    };
     let (nfs_mount_path, nfs_fsid, image_type, migratable) =
         match spec.get("nfs") {
-            None | Some(serde_json::Value::Null) => (None, None, None, None),
+            None | Some(serde_json::Value::Null) => (None, None, declared_image_type, None),
             Some(value) => {
                 let nfs: crate::spec::NfsVolumeSpec = serde_json::from_value(value.clone())
                     .map_err(|error| ChvError::InvalidArgument {
                         field: "nfs".to_owned(),
                         reason: format!("is not a valid export identity: {error}"),
                     })?;
-                (
-                    Some(nfs.mount_path),
-                    Some(nfs.fsid),
-                    Some(nfs.image_type),
-                    Some(nfs.migratable),
-                )
+                if let Some(declared) = declared_image_type.as_deref() {
+                    let declared = normalize_declared_image_type_field(declared)?;
+                    let block = normalize_declared_image_type_field(&nfs.image_type)?;
+                    if declared != block {
+                        return Err(ChvError::InvalidArgument {
+                            field: "image_type".to_owned(),
+                            reason: format!("'{declared}' does not match nfs.image_type '{block}'"),
+                        });
+                    }
+                    (
+                        Some(nfs.mount_path),
+                        Some(nfs.fsid),
+                        Some(declared.to_string()),
+                        Some(nfs.migratable),
+                    )
+                } else {
+                    (
+                        Some(nfs.mount_path),
+                        Some(nfs.fsid),
+                        Some(nfs.image_type),
+                        Some(nfs.migratable),
+                    )
+                }
             }
         };
     let attachment = StorageAttachmentRef {
@@ -629,7 +662,7 @@ fn convert_create_spec(vm_id: &str, spec: VmSpec) -> Result<VmDefinition, ChvErr
                 // option map as the legacy sites. It is already all-or-
                 // nothing in the spec model (`DiskSpec::locator_options`),
                 // and the Core validator re-checks it.
-                let (nfs_mount_path, nfs_fsid, image_type, migratable) = match disk.nfs {
+                let (nfs_mount_path, nfs_fsid, mut image_type, migratable) = match disk.nfs {
                     Some(nfs) => (
                         Some(nfs.mount_path),
                         Some(nfs.fsid),
@@ -638,7 +671,26 @@ fn convert_create_spec(vm_id: &str, spec: VmSpec) -> Result<VmDefinition, ChvErr
                     ),
                     None => (None, None, None, None),
                 };
-                StorageAttachmentRef {
+                // #984: the top-level carrier declares the format for any
+                // class. It must agree with the `nfs` block when both are
+                // present; the runtime's open then normalises it through the
+                // same shared helper.
+                if let Some(declared) = disk.image_type.as_deref() {
+                    let declared = normalize_declared_image_type_field(declared)?;
+                    if let Some(block) = image_type.as_deref() {
+                        let block = normalize_declared_image_type_field(block)?;
+                        if declared != block {
+                            return Err(ChvError::InvalidArgument {
+                                field: "image_type".to_owned(),
+                                reason: format!(
+                                    "'{declared}' does not match nfs.image_type '{block}'"
+                                ),
+                            });
+                        }
+                    }
+                    image_type = Some(declared.to_string());
+                }
+                Ok(StorageAttachmentRef {
                     attachment_id: legacy_storage_attachment_id(&disk.volume_id),
                     storage_ref: disk.volume_id,
                     read_only: disk.read_only,
@@ -670,9 +722,9 @@ fn convert_create_spec(vm_id: &str, spec: VmSpec) -> Result<VmDefinition, ChvErr
                     } else {
                         None
                     },
-                }
+                })
             })
-            .collect(),
+            .collect::<Result<Vec<_>, ChvError>>()?,
         networks: spec
             .nics
             .into_iter()
@@ -766,6 +818,17 @@ fn invalid<T>(field: &str, reason: &str) -> Result<T, ChvError> {
     })
 }
 
+/// Normalise a declared image format through the one shared helper (#984).
+/// An unknown token is a typed refusal, never a silent fallback to raw.
+fn normalize_declared_image_type_field(raw: &str) -> Result<&'static str, ChvError> {
+    chv_hypervisor_api::resources::normalize_declared_image_type(raw).map_err(|reason| {
+        ChvError::InvalidArgument {
+            field: "image_type".to_owned(),
+            reason,
+        }
+    })
+}
+
 fn unsupported<T>(feature: &str) -> Result<T, ChvError> {
     Err(ChvError::InvalidArgument {
         field: "legacy_vm_mutation".to_owned(),
@@ -831,6 +894,7 @@ mod tests {
             read_only: false,
             size_bytes: Some(10_737_418_240),
             backend_class: Some("nfs".into()),
+            image_type: None,
             nfs: Some(NfsVolumeSpec {
                 mount_path: "/mnt/chv-shared".into(),
                 fsid: "0x5f3a1c2b0000000a".into(),
@@ -846,6 +910,7 @@ mod tests {
             read_only: false,
             size_bytes: None,
             backend_class: None,
+            image_type: None,
             nfs: None,
             direct: None,
             lease_purpose: None,
@@ -1037,6 +1102,7 @@ mod tests {
             read_only: false,
             size_bytes: Some(10_737_418_240),
             backend_class: None,
+            image_type: None,
             nfs: None,
             direct: None,
             lease_purpose: None,
@@ -1049,6 +1115,7 @@ mod tests {
             read_only: true,
             size_bytes: None,
             backend_class: Some("lvm".into()),
+            image_type: None,
             nfs: None,
             direct: None,
             lease_purpose: None,
@@ -1146,6 +1213,7 @@ mod tests {
             read_only: false,
             size_bytes: None,
             backend_class: None,
+            image_type: None,
             nfs: None,
             direct: None,
             lease_purpose: None,
@@ -1488,6 +1556,7 @@ mod tests {
             read_only: true,
             size_bytes: None,
             backend_class: None,
+            image_type: None,
             nfs: None,
             direct: None,
             lease_purpose: None,
@@ -1705,5 +1774,56 @@ mod tests {
         assert!(convert_attach_spec("volume-c", b"{").is_err());
         let partial = serde_json::json!({"nfs": {"mount_path": "/mnt/chv-shared"}}).to_string();
         assert!(convert_attach_spec("volume-d", partial.as_bytes()).is_err());
+    }
+
+    /// #984: the generic top-level `image_type` reaches the Core definition
+    /// for a non-`nfs` class, from both the attach carrier and the create
+    /// definition; an incoherent pair with the `nfs` block is refused.
+    #[test]
+    fn top_level_image_type_reaches_the_core_definition_for_every_class() {
+        let attach = serde_json::json!({
+            "backend_class": "local",
+            "image_type": "qcow2",
+        })
+        .to_string();
+        let attachment = convert_attach_spec("volume-a", attach.as_bytes()).unwrap();
+        assert_eq!(attachment.image_type.as_deref(), Some("qcow2"));
+        assert_eq!(attachment.backend_class.as_deref(), Some("local"));
+
+        // An absent declaration stays absent (today's autodetect).
+        let bare = convert_attach_spec("volume-b", &[]).unwrap();
+        assert_eq!(bare.image_type, None);
+
+        // A declaration that disagrees with the nfs block is refused.
+        let mismatch = serde_json::json!({
+            "backend_class": "nfs",
+            "image_type": "qcow2",
+            "nfs": {
+                "mount_path": "/mnt/chv-shared",
+                "fsid": "fsid-1",
+                "image_type": "raw",
+                "migratable": true,
+            },
+        })
+        .to_string();
+        assert!(convert_attach_spec("volume-c", mismatch.as_bytes()).is_err());
+
+        let mut spec = minimal_spec();
+        spec.disks.push(DiskSpec {
+            volume_id: "volume-a".into(),
+            read_only: false,
+            size_bytes: None,
+            backend_class: Some("local".into()),
+            image_type: Some("qcow2".into()),
+            nfs: None,
+            direct: None,
+            lease_purpose: None,
+        });
+        let definition = convert_create_spec("vm-a", spec).expect("conversion");
+        assert_eq!(
+            definition.storage[0].image_type.as_deref(),
+            Some("qcow2"),
+            "the create definition must carry the declared non-nfs image type"
+        );
     }
 }

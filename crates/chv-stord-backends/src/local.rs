@@ -195,10 +195,12 @@ struct DirtyTracker {
     bitmap: Vec<u8>,
 }
 
-/// Image format accepted by the interim `nfs` class. `image_type` is absent
-/// in older locators and defaults to `raw` (ADR-031 §3).
+/// A declared volume image format. It is read for every class (#984): the
+/// `nfs` locator contract has always carried `image_type`, and a non-`nfs`
+/// locator may now carry the same key. An absent non-`nfs` declaration means
+/// autodetect; an absent `nfs` declaration defaults to `raw` (ADR-031 §3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NfsImageType {
+enum DeclaredImageType {
     Raw,
     Qcow2,
 }
@@ -209,7 +211,7 @@ enum NfsImageType {
 struct NfsLocatorSpec {
     mount_path: PathBuf,
     expected_fsid: String,
-    image_type: NfsImageType,
+    image_type: DeclaredImageType,
     migratable: bool,
     volume_path: PathBuf,
 }
@@ -229,10 +231,10 @@ impl NfsLocatorSpec {
         let expected_fsid = canonical_nfs_fsid(required_nfs_option(locator, "nfs_fsid")?)?;
 
         let image_type = match locator.options.get("image_type") {
-            None => NfsImageType::Raw,
+            None => DeclaredImageType::Raw,
             Some(raw) => match raw.trim() {
-                "raw" => NfsImageType::Raw,
-                "qcow2" => NfsImageType::Qcow2,
+                "raw" => DeclaredImageType::Raw,
+                "qcow2" => DeclaredImageType::Qcow2,
                 "" => {
                     return Err(ChvError::InvalidArgument {
                         field: "image_type".to_string(),
@@ -278,7 +280,7 @@ impl NfsLocatorSpec {
         // must be raw. qcow2 remains allowed for non-migratable volumes.
         // The `direct=true` requirement for migratable raw disks is a
         // control-plane VM-config preflight (E07.2b), not a stord rule.
-        if migratable && image_type == NfsImageType::Qcow2 {
+        if migratable && image_type == DeclaredImageType::Qcow2 {
             return Err(ChvError::InvalidArgument {
                 field: "image_type".to_string(),
                 reason: "NFS_WRONG_IMAGE_TYPE: migratable nfs volumes must be raw; qcow2 cannot be opened by two hosts".to_string(),
@@ -319,6 +321,39 @@ pub fn nfs_lease_directory(locator: &BackendLocator) -> Result<NfsLeaseLocation,
         mount_path: spec.mount_path,
         fsid: spec.expected_fsid,
     })
+}
+
+/// The declared image format for an open (#984).
+///
+/// The `nfs` class has already validated `image_type` inside
+/// [`NfsLocatorSpec::parse`] (including the `migratable` + qcow2 refusal), so
+/// its parsed value is authoritative. Every other class reads the same
+/// `locator.options["image_type"]` key through the shared
+/// [`chv_hypervisor_api::resources::normalize_declared_image_type`] helper:
+/// `None` means "no declaration" (today's autodetect), and an unknown token is
+/// a typed refusal, never silently treated as raw.
+fn declared_image_type_for_open(
+    locator: &BackendLocator,
+    nfs_spec: Option<&NfsLocatorSpec>,
+) -> Result<Option<DeclaredImageType>, ChvError> {
+    if let Some(spec) = nfs_spec {
+        return Ok(Some(spec.image_type));
+    }
+    let Some(raw) = locator.options.get("image_type") else {
+        return Ok(None);
+    };
+    match chv_hypervisor_api::resources::normalize_declared_image_type(raw.trim()) {
+        Ok("raw") => Ok(Some(DeclaredImageType::Raw)),
+        Ok("qcow2") => Ok(Some(DeclaredImageType::Qcow2)),
+        Ok(other) => Err(ChvError::InvalidArgument {
+            field: "image_type".to_string(),
+            reason: format!("unrecognized normalized image_type '{other}' (expected raw or qcow2)"),
+        }),
+        Err(reason) => Err(ChvError::InvalidArgument {
+            field: "image_type".to_string(),
+            reason,
+        }),
+    }
 }
 
 fn required_nfs_option<'a>(locator: &'a BackendLocator, key: &str) -> Result<&'a str, ChvError> {
@@ -1207,6 +1242,11 @@ impl StorageBackend for LocalFileBackend {
             None
         };
 
+        // #984: every class may declare its format. Absent keeps the exact
+        // historical autodetect; an unknown token is refused before any
+        // filesystem side effect.
+        let declared_image_type = declared_image_type_for_open(locator, nfs_spec.as_ref())?;
+
         let path = match &nfs_spec {
             Some(spec) => spec.volume_path.clone(),
             None => self.resolve_path(locator),
@@ -1232,6 +1272,23 @@ impl StorageBackend for LocalFileBackend {
             })?;
 
         if !path_exists {
+            // #984: a declared qcow2 is never materialised. stord has no
+            // qcow2 writer, and creating a sparse `raw` file under a qcow2
+            // declaration is exactly the silent-corruption path #961 made
+            // fail loudly at Cloud Hypervisor. Refuse before creating a
+            // parent directory, a seed copy, or a `.part`, so the volume
+            // directory is untouched: provisioning must place a real qcow2
+            // image at the locator first.
+            if declared_image_type == Some(DeclaredImageType::Qcow2) {
+                return Err(ChvError::InvalidArgument {
+                    field: "image_type".to_string(),
+                    reason: format!(
+                        "declared image_type qcow2 has no existing file at {}; stord does not \
+                         materialise a declared qcow2 volume (provision a real qcow2 image first)",
+                        path.display()
+                    ),
+                });
+            }
             let size_bytes = self.parse_size_bytes(locator)?;
             // "No declared size" keeps today's historical default-size
             // behaviour, including for a seed larger than that default: the
@@ -1378,6 +1435,22 @@ impl StorageBackend for LocalFileBackend {
                     backend: "local".to_string(),
                     reason: format!("spawn_blocking join error: {e}"),
                 })?;
+        // #984: a declared qcow2 must match the existing artifact's content.
+        // The agent would otherwise hand Cloud Hypervisor `qcow2` for a raw
+        // file (or vice versa). A declared `raw` keeps today's rules: a
+        // qcow2 `seed_from` is converted by the materialisation step above,
+        // and an already-existing qcow2-content file is still reported by
+        // autodetect (the historical behaviour).
+        if declared_image_type == Some(DeclaredImageType::Qcow2) && export_kind != "qcow2" {
+            return Err(ChvError::InvalidArgument {
+                field: "image_type".to_string(),
+                reason: format!(
+                    "declared image_type qcow2 but the existing file at {} is {export_kind}; \
+                     a declared qcow2 volume must already contain a qcow2 image",
+                    path.display()
+                ),
+            });
+        }
         let attachment_handle = format!("local-{}-{}", volume_id, locator.locator);
 
         // Record the class so a later copy failure can name the operation's
@@ -3795,6 +3868,173 @@ mod tests {
         }
     }
 
+    /// #984: a declared qcow2 volume with no existing file is refused
+    /// before any filesystem side effect. stord never creates a sparse raw
+    /// file under a qcow2 declaration, so the volume directory (not just
+    /// the final path) must stay untouched.
+    #[tokio::test]
+    async fn local_backend_refuses_declared_qcow2_with_a_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        let mut options = std::collections::HashMap::new();
+        options.insert("image_type".to_string(), "qcow2".to_string());
+        options.insert("size_bytes".to_string(), "4096".to_string());
+        let locator = BackendLocator {
+            backend_class: "local".to_string(),
+            locator: "declared-qcow2.img".to_string(),
+            options,
+        };
+
+        let error = backend
+            .open("vol-1", &locator, &DevicePolicy::default())
+            .await
+            .expect_err("a declared qcow2 must not be materialised raw");
+        match &error {
+            ChvError::InvalidArgument { field, reason } => {
+                assert_eq!(field, "image_type");
+                assert!(reason.contains("qcow2"), "{reason}");
+                assert!(
+                    reason.contains("declared-qcow2.img"),
+                    "the refusal must name the missing path: {reason}"
+                );
+            }
+            other => panic!("expected InvalidArgument, got {other:?}"),
+        }
+        assert_eq!(error.error_code(), chv_errors::ErrorCode::INVALID_ARGUMENT);
+        assert_eq!(
+            dir_entries(dir.path()),
+            Vec::<String>::new(),
+            "a refused declared qcow2 must create no file and no parent directory"
+        );
+    }
+
+    /// #984: a declared qcow2 whose existing artifact is not qcow2 is a
+    /// typed refusal at stord, carrying the code the operation needs.
+    #[tokio::test]
+    async fn local_backend_refuses_declared_qcow2_with_a_raw_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("declared-qcow2.img");
+        std::fs::write(&path, vec![0u8; 4096]).unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        let mut options = std::collections::HashMap::new();
+        options.insert("image_type".to_string(), "qcow2".to_string());
+        let locator = BackendLocator {
+            backend_class: "local".to_string(),
+            locator: "declared-qcow2.img".to_string(),
+            options,
+        };
+
+        let error = backend
+            .open("vol-1", &locator, &DevicePolicy::default())
+            .await
+            .expect_err("a raw artifact cannot satisfy a declared qcow2");
+        match &error {
+            ChvError::InvalidArgument { field, reason } => {
+                assert_eq!(field, "image_type");
+                assert!(reason.contains("qcow2"), "{reason}");
+                assert!(reason.contains("raw"), "{reason}");
+            }
+            other => panic!("expected InvalidArgument, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            4096,
+            "a refused open must not rewrite the existing artifact"
+        );
+    }
+
+    /// #984: a declared raw volume keeps the existing seed-conversion
+    /// semantics — the conversion output is raw, so the declaration is
+    /// satisfied.
+    #[tokio::test]
+    async fn local_backend_declared_raw_converts_a_qcow2_seed() {
+        let dir = tempfile::tempdir().unwrap();
+        let seed = dir.path().join("declared-raw-seed.img");
+        let qemu_img_ok = std::process::Command::new("qemu-img")
+            .args(["create", "-f", "qcow2"])
+            .arg(&seed)
+            .arg("4096")
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !qemu_img_ok {
+            return;
+        }
+
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        let mut options = std::collections::HashMap::new();
+        options.insert("image_type".to_string(), "raw".to_string());
+        options.insert("seed_from".to_string(), seed.to_string_lossy().to_string());
+        options.insert("size_bytes".to_string(), "4096".to_string());
+        let locator = BackendLocator {
+            backend_class: "local".to_string(),
+            locator: "declared-raw.img".to_string(),
+            options,
+        };
+
+        let export = backend
+            .open("vol-1", &locator, &DevicePolicy::default())
+            .await
+            .expect("a declared raw seed must still convert");
+        assert_eq!(export.export_kind, "raw");
+        assert_eq!(std::fs::metadata(&export.export_path).unwrap().len(), 4096);
+    }
+
+    /// #984: an undeclared missing path keeps today's sparse raw creation,
+    /// and an undeclared qcow2 seed keeps autodetect + conversion (also
+    /// covered by `local_backend_seed_qcow2_triggers_conversion`).
+    #[tokio::test]
+    async fn local_backend_undeclared_missing_file_stays_sparse_raw() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        let mut options = std::collections::HashMap::new();
+        options.insert("size_bytes".to_string(), "8192".to_string());
+        let locator = BackendLocator {
+            backend_class: "local".to_string(),
+            locator: "autodetect.img".to_string(),
+            options,
+        };
+
+        let export = backend
+            .open("vol-1", &locator, &DevicePolicy::default())
+            .await
+            .unwrap();
+        assert_eq!(export.export_kind, "raw");
+        assert_eq!(std::fs::metadata(&export.export_path).unwrap().len(), 8192);
+    }
+
+    /// #984: an unknown declared value for a non-nfs class is the same typed
+    /// refusal the nfs locator already produces.
+    #[tokio::test]
+    async fn local_backend_refuses_an_unknown_declared_image_type() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        let mut options = std::collections::HashMap::new();
+        options.insert("image_type".to_string(), "vmdk".to_string());
+        let locator = BackendLocator {
+            backend_class: "local".to_string(),
+            locator: "unknown.img".to_string(),
+            options,
+        };
+
+        let error = backend
+            .open("vol-1", &locator, &DevicePolicy::default())
+            .await
+            .expect_err("an unknown declaration must not be guessed");
+        match &error {
+            ChvError::InvalidArgument { field, reason } => {
+                assert_eq!(field, "image_type");
+                assert!(reason.contains("vmdk"), "{reason}");
+            }
+            other => panic!("expected InvalidArgument, got {other:?}"),
+        }
+        assert_eq!(
+            dir_entries(dir.path()),
+            Vec::<String>::new(),
+            "an unknown declaration must refuse before creating anything"
+        );
+    }
+
     /// #953: a qcow2 seed is measured by the raw length its conversion would
     /// produce (the virtual size), not by the much smaller qcow2 container.
     /// A request above the container but below the virtual size is refused
@@ -4797,7 +5037,11 @@ mod tests {
                     panic!("({image_type:?}, {migratable:?}) must be accepted: {error:?}")
                 });
                 if image_type.is_none() {
-                    assert_eq!(spec.image_type, NfsImageType::Raw, "absent defaults to raw");
+                    assert_eq!(
+                        spec.image_type,
+                        DeclaredImageType::Raw,
+                        "absent defaults to raw"
+                    );
                 }
                 if migratable.is_none() {
                     assert!(!spec.migratable, "absent defaults to non-migratable");

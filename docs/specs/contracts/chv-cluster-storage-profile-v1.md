@@ -339,15 +339,23 @@ node/epoch and `NFS_LEASE_FENCED` when no live row exists.
    local file. The CP must therefore place `nfs` volumes only on nodes whose
    inventory advertises the class.
 3. `migratable`, `image_type`, `export_ref`, and `lease_epoch` are additive
-   columns with safe defaults (`false`, `raw`, null, null).
+   columns with safe defaults (`false`, `raw`, null, null). For a non-`nfs`
+   class, `image_type` is the volume's declared format: the CP emits a
+   top-level `image_type` in the create/attach spec only when the row is
+   `qcow2` (a `raw` row emits no key, keeping the pre-#984 bytes and the
+   agent's autodetect). The `nfs` class instead carries `image_type` inside
+   its validated export block.
 4. Downgrading to a build without `nfs` leaves the columns in place and makes
    `nfs` volumes unopenable. That is an honest failure; it MUST NOT be papered
    over by a local open.
 5. The class is labelled **interim** in the support matrix until the sunset
    condition is met.
-6. A declared `qcow2` volume requires a pre-existing qcow2 file: stord only
-   materialises a raw file for a missing path, so a declared qcow2 without one
-   fails loudly at the Cloud Hypervisor open instead of silently booting raw.
+6. A declared `qcow2` volume requires a pre-existing qcow2 file. stord refuses
+   a declared-qcow2 open with `INVALID_ARGUMENT` (`field: image_type`) when the
+   locator has no file or the existing file's content is not qcow2; it never
+   materialises a sparse raw file under a qcow2 declaration. This applies to
+   every class; provisioning must place a real qcow2 image at the locator
+   first.
 
 ### Sunset clause
 

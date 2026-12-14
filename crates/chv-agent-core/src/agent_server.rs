@@ -793,6 +793,23 @@ impl AgentServer {
             .get("read_only")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        // #984: the attach carrier may declare the volume format at the top
+        // level for any class (the `nfs` block carries its own). Absent
+        // keeps the historical autodetect; an unknown token is refused
+        // here, before any lease or stord side effect.
+        let declared_image_type = match spec.get("image_type") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(raw)) => Some(
+                chv_hypervisor_api::resources::normalize_declared_image_type(raw)
+                    .map_err(|reason| AttachOpenError::invalid_argument("image_type", reason))?,
+            ),
+            Some(other) => {
+                return Err(AttachOpenError::invalid_argument(
+                    "image_type",
+                    format!("image_type must be a string, got {other}"),
+                ))
+            }
+        };
         // E09 (contract §4 rule 3): a migration destination attaches its
         // standby disks under a prepared handoff ticket. Absent/null/"write"
         // is the historical write lease; anything else is refused by the one
@@ -849,6 +866,23 @@ impl AgentServer {
                 let options = nfs
                     .locator_options()
                     .map_err(|reason| AttachOpenError::invalid_argument("nfs", reason))?;
+                // #984: an explicit top-level declaration must agree with
+                // the export block rather than silently overriding it.
+                if let Some(declared) = declared_image_type {
+                    if options.get("image_type").map(String::as_str) != Some(declared) {
+                        return Err(AttachOpenError::invalid_argument(
+                            "image_type",
+                            format!(
+                                "image_type '{declared}' does not match the nfs export block's \
+                                 image_type '{}'",
+                                options
+                                    .get("image_type")
+                                    .map(String::as_str)
+                                    .unwrap_or("unresolved")
+                            ),
+                        ));
+                    }
+                }
                 (locator.to_string_lossy().into_owned(), options)
             }
             None => {
@@ -881,7 +915,13 @@ impl AgentServer {
                     ),
                     None => volume_id.to_string(),
                 };
-                (locator, std::collections::HashMap::new())
+                let mut options = std::collections::HashMap::new();
+                // #984: forward the generic declaration for a non-nfs
+                // attach. Absent stays the historical empty option map.
+                if let Some(declared) = declared_image_type {
+                    options.insert("image_type".to_string(), declared.to_string());
+                }
+                (locator, options)
             }
         };
 
@@ -3599,11 +3639,28 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             ),
             None => None,
         };
+        // #984: the standalone create carrier may declare a non-nfs format
+        // at the top level. Absent keeps today's autodetect; an unknown
+        // token is a caller error.
+        let image_type = match spec.get("image_type") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(raw)) => Some(
+                chv_hypervisor_api::resources::normalize_declared_image_type(raw)
+                    .map_err(|reason| Status::invalid_argument(format!("image_type {reason}")))?
+                    .to_string(),
+            ),
+            Some(other) => {
+                return Err(Status::invalid_argument(format!(
+                    "volume spec_json image_type must be a string, got {other}"
+                )))
+            }
+        };
         let disk = crate::spec::DiskSpec {
             volume_id: vol.volume_id.clone(),
             read_only: false,
             size_bytes: Some(size_bytes),
             backend_class: Some(backend_class.to_string()),
+            image_type,
             nfs,
             // E07.2d: a standalone volume attach carries no VM disk mode.
             direct: None,
@@ -3961,6 +4018,9 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             read_only: false,
             size_bytes: None,
             backend_class: Some(backend_class.to_string()),
+            // A destroy carrier carries no declared format: the `nfs` block
+            // is the only identity the destroy contract needs.
+            image_type: None,
             nfs,
             // E07.2d: a standalone volume attach carries no VM disk mode.
             direct: None,
@@ -5912,6 +5972,18 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         ControlPlaneClient::stale_generation_check(meta, &cache, "vm", &inner.vm_id)
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
         drop(cache);
+        // #985: the request may carry a declared volume format. Normalise it
+        // through the same shared helper Cloud Hypervisor config building
+        // uses; an unknown token is a caller error, never passed through.
+        // Absent keeps autodetect (old CP/old agent shape).
+        let image_type = match inner.image_type.as_deref() {
+            None => None,
+            Some(raw) => Some(
+                chv_hypervisor_api::resources::normalize_declared_image_type(raw)
+                    .map_err(|reason| Status::invalid_argument(format!("image_type {reason}")))?
+                    .to_string(),
+            ),
+        };
         let params = chv_hypervisor_api::AddDiskParams {
             path: std::path::PathBuf::from(&inner.disk_path),
             read_only: inner.read_only,
@@ -5920,10 +5992,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             } else {
                 Some(inner.disk_id.clone())
             },
-            // #961: this RPC carries no declared image type; absence must
-            // keep autodetect (control-plane AddDisk is not dispatchable
-            // today).
-            image_type: None,
+            image_type,
             direct: false,
         };
         self.vm_runtime
@@ -7573,6 +7642,106 @@ mod tests {
 
     fn test_server() -> AgentServer {
         test_server_with_runtime_dir(std::path::PathBuf::from("/var/lib/chv/agent"))
+    }
+
+    /// A server over a retained mock runtime so a test can inspect the
+    /// `AddDiskParams` the handler built (#985). The temp dir keeps the
+    /// runtime/stord paths inside the test's lifetime; no stord connection is
+    /// made by `add_disk`.
+    fn test_server_with_mock_runtime() -> (
+        AgentServer,
+        Arc<MockCloudHypervisorAdapter>,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cache = NodeCache::new("node-1");
+        cache.node_state = crate::state_machine::NodeState::TenantReady
+            .as_str()
+            .to_string();
+        cache.connectivity_state = crate::connectivity::ConnectivityState::Connected;
+        let mock = Arc::new(MockCloudHypervisorAdapter::default());
+        let server = AgentServer::new(
+            Arc::new(tokio::sync::Mutex::new(cache)),
+            VmRuntime::new(mock.clone()),
+            dir.path().join("stord.sock"),
+            dir.path().join("nwd.sock"),
+            None,
+            dir.path().to_path_buf(),
+        );
+        (server, mock, dir)
+    }
+
+    fn add_disk_request(image_type: Option<&str>) -> proto::AddDiskRequest {
+        proto::AddDiskRequest {
+            meta: Some(test_meta("1")),
+            node_id: "node-1".to_string(),
+            vm_id: "vm-1".to_string(),
+            disk_path: "/var/lib/chv/agent/vol-1.img".to_string(),
+            read_only: false,
+            disk_id: "vol-1".to_string(),
+            image_type: image_type.map(str::to_string),
+        }
+    }
+
+    /// #985: the declared `image_type` reaches `AddDiskParams`, so a
+    /// hot-added qcow2 disk is not re-inferred from its `.img` extension.
+    #[tokio::test]
+    async fn add_disk_carries_a_declared_qcow2_image_type() {
+        let (server, mock, _dir) = test_server_with_mock_runtime();
+        let response = proto::lifecycle_service_server::LifecycleService::add_disk(
+            &server,
+            Request::new(add_disk_request(Some("qcow2"))),
+        )
+        .await
+        .expect("add_disk must accept the declared type");
+        assert_eq!(
+            response
+                .get_ref()
+                .result
+                .as_ref()
+                .map(|r| r.status.as_str()),
+            Some("ok")
+        );
+        let params = mock.added_disk_params.lock().unwrap();
+        assert_eq!(
+            params.last().and_then(|p| p.image_type.as_deref()),
+            Some("qcow2"),
+            "the declared type must survive into AddDiskParams: {params:?}"
+        );
+    }
+
+    /// #985: an absent declaration keeps `None` so Cloud Hypervisor keeps
+    /// autodetecting (old CP/old agent shape).
+    #[tokio::test]
+    async fn add_disk_absent_image_type_keeps_autodetect() {
+        let (server, mock, _dir) = test_server_with_mock_runtime();
+        proto::lifecycle_service_server::LifecycleService::add_disk(
+            &server,
+            Request::new(add_disk_request(None)),
+        )
+        .await
+        .expect("add_disk must accept the old shape");
+        let params = mock.added_disk_params.lock().unwrap();
+        assert_eq!(params.last().and_then(|p| p.image_type.as_deref()), None);
+    }
+
+    /// #985: an unknown declaration is a typed invalid-argument refusal and
+    /// never reaches the runtime.
+    #[tokio::test]
+    async fn add_disk_refuses_an_unknown_image_type() {
+        let (server, mock, _dir) = test_server_with_mock_runtime();
+        let error = proto::lifecycle_service_server::LifecycleService::add_disk(
+            &server,
+            Request::new(add_disk_request(Some("vmdk"))),
+        )
+        .await
+        .expect_err("an unknown declared type must be refused");
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        assert!(error.message().contains("vmdk"), "{}", error.message());
+        assert!(
+            mock.added_disk_params.lock().unwrap().is_empty(),
+            "a refused declaration must not hot-add a disk"
+        );
     }
 
     /// Same cache/runtime as [`test_server`], but with a caller-owned runtime
