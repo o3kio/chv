@@ -920,8 +920,9 @@ pub async fn reclaim_clone_target(
         .ok_or_else(|| BffError::BadRequest("missing volume_id".into()))?
         .to_string();
     // #1017: the route segment is an action word, so the middleware cannot
-    // derive the subject from the path. Name the reclaimed volume before any
-    // gate or mutation call, so a refusal still audits the real subject.
+    // derive the subject from the path. Name the reclaimed volume before the
+    // confirm gate and the mutation call, so a refusal still audits the real
+    // subject. (The admin gate runs earlier and has no parsed subject.)
     ticket.set_resource(Some("volume"), Some(&volume_id));
     if payload.get("confirm").and_then(|v| v.as_bool()) != Some(true) {
         return Err(BffError::BadRequest(

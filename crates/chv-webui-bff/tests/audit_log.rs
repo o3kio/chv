@@ -32,16 +32,28 @@ const RECLAIM_OPERATION_ID: &str = "op-reclaim-audit-1017";
 
 /// Mutation stub for the audit-middleware tests.
 ///
-/// Every method is unreachable except `mutate_vm`, which stands in for the
-/// in-process control-plane adapter: it runs the request's mutation and
-/// commits the request ticket's outbox row in one transaction, exactly like
-/// the lifecycle service does (#706 PR 6). That keeps the routed test free
-/// of a dev-dependency cycle on `chv-controlplane-service`.
+/// Most methods are unreachable. `mutate_vm` stands in for the in-process
+/// control-plane adapter: it runs the request's mutation and commits the
+/// request ticket's outbox row in one transaction, exactly like the lifecycle
+/// service does (#706 PR 6). The audited `*_with_audit` twins used by the
+/// routed lifecycle tests do the same via `commit_stub_ticket`. The #1017
+/// reclaim stub deliberately does **not** adopt the ticket, mirroring the real
+/// reclaim adapter, so its audit row comes from the middleware's direct
+/// fallback; it can also return a conflict or not-found refusal.
 struct NoopMutations {
     pool: chv_controlplane_store::StorePool,
-    /// #1017: exercise the middleware's direct (non-adopted) fallback from a
-    /// service refusal, exactly like the real reclaim adapter.
-    reclaim_fails: bool,
+    /// #1017: selects the reclaim stub's result so the direct fallback is
+    /// exercised for success and both refusal shapes.
+    reclaim_outcome: ReclaimStubOutcome,
+}
+
+/// #1017 reclaim stub result. Keep `Success` as the default used by
+/// `build_state()` so existing routed tests are untouched.
+#[derive(Clone, Copy)]
+enum ReclaimStubOutcome {
+    Success,
+    Conflict,
+    NotFound,
 }
 
 #[async_trait]
@@ -402,10 +414,16 @@ impl NoopMutations {
         &self,
         volume_id: String,
     ) -> Result<chv_webui_bff::mutations::ReclaimCloneTargetResponse, BffError> {
-        if self.reclaim_fails {
-            return Err(BffError::Conflict(
-                "clone target artifact still exists on the node".into(),
-            ));
+        match self.reclaim_outcome {
+            ReclaimStubOutcome::Success => {}
+            ReclaimStubOutcome::Conflict => {
+                return Err(BffError::Conflict(
+                    "clone target artifact still exists on the node".into(),
+                ))
+            }
+            ReclaimStubOutcome::NotFound => {
+                return Err(BffError::NotFound(format!("volume {volume_id} not found")))
+            }
         }
         Ok(chv_webui_bff::mutations::ReclaimCloneTargetResponse {
             volume_id,
@@ -441,10 +459,10 @@ impl NoopMutations {
 }
 
 async fn build_state() -> AppState {
-    build_state_with_reclaim_failure(false).await
+    build_state_with_reclaim_outcome(ReclaimStubOutcome::Success).await
 }
 
-async fn build_state_with_reclaim_failure(reclaim_fails: bool) -> AppState {
+async fn build_state_with_reclaim_outcome(reclaim_outcome: ReclaimStubOutcome) -> AppState {
     let pool = SqlitePoolOptions::new()
         .max_connections(1)
         .connect("sqlite::memory:")
@@ -487,7 +505,7 @@ async fn build_state_with_reclaim_failure(reclaim_fails: bool) -> AppState {
         )),
         mutations: Arc::new(NoopMutations {
             pool: pool.clone(),
-            reclaim_fails,
+            reclaim_outcome,
         }),
         jwt_secret: "test-secret".to_string(),
         console_jwt_secret: "test-console-secret".to_string(),
@@ -1027,10 +1045,11 @@ async fn routed_reclaim_clone_target_audits_the_reclaimed_volume() {
 }
 
 /// #1017: a refused reclaim (artifact still present / probe conflict) still
-/// names the real volume as the audit subject; only the outcome differs.
+/// names the real volume as the audit subject. Compared with the success row,
+/// the outcome, status code, and operation id all differ; the subject does not.
 #[tokio::test]
 async fn routed_reclaim_clone_target_refusal_audits_the_reclaimed_volume() {
-    let state = build_state_with_reclaim_failure(true).await;
+    let state = build_state_with_reclaim_outcome(ReclaimStubOutcome::Conflict).await;
     let admin = token(&state, "u-admin", "admin", "admin");
     let path = "/v1/volumes/reclaim-clone-target";
 
@@ -1056,6 +1075,69 @@ async fn routed_reclaim_clone_target_refusal_audits_the_reclaimed_volume() {
     assert_eq!(
         row.operation_id, None,
         "a refusal mints no reclaim operation"
+    );
+}
+
+#[tokio::test]
+async fn routed_reclaim_clone_target_missing_confirm_still_audits_the_subject() {
+    for body in [
+        serde_json::json!({"volume_id": "vol-audit-1017"}),
+        serde_json::json!({"volume_id": "vol-audit-1017", "confirm": false}),
+    ] {
+        let state = build_state().await;
+        let admin = token(&state, "u-admin", "admin", "admin");
+        let path = "/v1/volumes/reclaim-clone-target";
+
+        let response = send(&state, post_json(path, Some(&admin), body.clone())).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+
+        assert!(outbox_rows(&state).await.is_empty());
+        let rows = rows_for_path(&state, path).await;
+        assert_eq!(rows.len(), 1, "{body}: exactly one audit row");
+        let row = &rows[0];
+        assert_eq!(row.resource_kind.as_deref(), Some("volume"), "{body}");
+        assert_eq!(
+            row.resource_id.as_deref(),
+            Some("vol-audit-1017"),
+            "{body}: the confirm refusal still names the volume"
+        );
+        assert_eq!(row.outcome, "failed", "{body}");
+        assert_eq!(row.status_code, 400, "{body}");
+        assert_eq!(
+            row.operation_id, None,
+            "{body}: a pre-mutation refusal mints no operation"
+        );
+    }
+}
+
+#[tokio::test]
+async fn routed_reclaim_clone_target_not_found_still_audits_the_subject() {
+    let state = build_state_with_reclaim_outcome(ReclaimStubOutcome::NotFound).await;
+    let admin = token(&state, "u-admin", "admin", "admin");
+    let path = "/v1/volumes/reclaim-clone-target";
+
+    let response = send(
+        &state,
+        post_json(
+            path,
+            Some(&admin),
+            serde_json::json!({"volume_id": "vol-audit-1017", "confirm": true}),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    assert!(outbox_rows(&state).await.is_empty());
+    let rows = rows_for_path(&state, path).await;
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row.resource_kind.as_deref(), Some("volume"));
+    assert_eq!(row.resource_id.as_deref(), Some("vol-audit-1017"));
+    assert_eq!(row.outcome, "failed");
+    assert_eq!(row.status_code, 404);
+    assert_eq!(
+        row.operation_id, None,
+        "a service refusal mints no reclaim operation"
     );
 }
 
