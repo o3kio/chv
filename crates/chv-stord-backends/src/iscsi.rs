@@ -400,6 +400,10 @@ impl IscsiBackend {
 
 #[async_trait]
 impl StorageBackend for IscsiBackend {
+    fn backend_id(&self) -> &'static str {
+        "iscsi"
+    }
+
     async fn open(
         &self,
         volume_id: &str,

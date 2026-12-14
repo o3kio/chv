@@ -179,10 +179,37 @@ pub trait StorageBackend: Send + Sync + 'static {
         false
     }
 
+    /// #1003: the backend's own identifier, for refusals raised before a
+    /// volume's storage class is known.
+    ///
+    /// `restore_snapshot`/`delete_snapshot` (and the other sessionless
+    /// snapshot verbs) carry only a volume id: with no session and no
+    /// detached local carrier, the refusal must still name *something*
+    /// honest. Naming the selected backend is truthful — it is the component
+    /// that declined — while inventing a storage class would not be. The
+    /// default is the legacy stord label; concrete backends override it.
+    fn backend_id(&self) -> &'static str {
+        "stord"
+    }
+
     /// #946: record the storage class a volume was last served under, so
     /// copy-time diagnostics can name the class after a restart. Default
     /// no-op: only file-backed classes keep a class registry.
     async fn note_volume_class(&self, _volume_id: &str, _class: &str) {}
+
+    /// #1003: the storage class the backend last served a volume under, when
+    /// it still knows one.
+    ///
+    /// A sessionless snapshot-family verb carries only a volume id. One
+    /// backend can serve several classes — the local file backend serves both
+    /// `local` and `nfs` — so the handler asks for the recorded class to
+    /// answer honestly: a known non-`local` class is a capability refusal
+    /// naming that class, while `local` or an unknown class keeps the
+    /// carrier-miss `NotFound`. The default is `None`: backends without a
+    /// class registry keep their selected-backend label.
+    async fn volume_class_hint(&self, _volume_id: &str) -> Option<String> {
+        None
+    }
 
     async fn prepare_clone(
         &self,
@@ -540,10 +567,25 @@ impl StorageBackend for Box<dyn StorageBackend> {
         (**self).serves_detached_local_carrier()
     }
 
+    fn backend_id(&self) -> &'static str {
+        // #1003: same forwarding rule as `serves_detached_local_carrier` —
+        // production erases the backend to `Box<dyn StorageBackend>`, and a
+        // default label here would make every sessionless refusal name
+        // "stord" instead of the backend that declined.
+        (**self).backend_id()
+    }
+
     async fn note_volume_class(&self, volume_id: &str, class: &str) {
         // #946: same forwarding rule as above — the boxed production shape
         // must repopulate the class registry on startup hydration.
         (**self).note_volume_class(volume_id, class).await
+    }
+
+    async fn volume_class_hint(&self, volume_id: &str) -> Option<String> {
+        // #1003: same forwarding rule — a default `None` here would hide the
+        // recorded class in production and turn a typed class refusal back
+        // into a carrier-miss `NotFound`.
+        (**self).volume_class_hint(volume_id).await
     }
 }
 

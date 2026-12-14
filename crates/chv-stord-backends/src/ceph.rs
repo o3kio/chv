@@ -138,6 +138,10 @@ impl CephRbdBackend {
 
 #[async_trait]
 impl StorageBackend for CephRbdBackend {
+    fn backend_id(&self) -> &'static str {
+        "ceph"
+    }
+
     async fn open(
         &self,
         volume_id: &str,

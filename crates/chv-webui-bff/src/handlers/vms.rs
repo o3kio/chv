@@ -1659,27 +1659,40 @@ pub async fn resize_vm(
         .ok_or_else(|| BffError::BadRequest("missing vm_id".into()))?
         .to_string();
 
-    let cpu_count = payload
-        .get("cpu_count")
-        .and_then(|v| v.as_i64())
-        .unwrap_or(0);
+    let cpu_count = payload.get("cpu_count").and_then(|v| v.as_i64());
 
     let memory_bytes = if let Some(bytes) = payload.get("memory_bytes").and_then(|v| v.as_i64()) {
-        bytes
+        Some(bytes)
     } else if let Some(mb) = payload.get("memory_mb").and_then(|v| v.as_i64()) {
         // Same overflow guard as create_vm (S2 hardening).
-        mb.checked_mul(1024 * 1024)
-            .ok_or_else(|| BffError::BadRequest("memory_mb too large".into()))?
+        Some(
+            mb.checked_mul(1024 * 1024)
+                .ok_or_else(|| BffError::BadRequest("memory_mb too large".into()))?,
+        )
     } else {
-        0
+        None
     };
 
-    if cpu_count <= 0 {
-        return Err(BffError::BadRequest("cpu_count must be > 0".into()));
+    // #1001: a resize moves only the dimensions the payload names. Validate
+    // the supplied ones here, before the transaction; an omitted one is
+    // resolved to the current row value INSIDE `BEGIN IMMEDIATE` below
+    // (never a pre-transaction read: #972's TOCTOU lesson) instead of
+    // defaulting to 0 and demanding both.
+    if let Some(cpu) = cpu_count {
+        if cpu <= 0 {
+            return Err(BffError::BadRequest("cpu_count must be > 0".into()));
+        }
     }
-    if memory_bytes <= 0 || memory_bytes > MAX_MEMORY_BYTES {
+    if let Some(memory) = memory_bytes {
+        if memory <= 0 || memory > MAX_MEMORY_BYTES {
+            return Err(BffError::BadRequest(
+                "memory must be between 1 byte and 1 TiB".into(),
+            ));
+        }
+    }
+    if cpu_count.is_none() && memory_bytes.is_none() {
         return Err(BffError::BadRequest(
-            "memory must be between 1 byte and 1 TiB".into(),
+            "at least one of cpu_count or memory_bytes is required".into(),
         ));
     }
 
@@ -1698,12 +1711,6 @@ pub async fn resize_vm(
 
     let requested_by = claims.sub.clone();
     let operation_id = correlation_id.unwrap_or_else(chv_common::gen_resource_id);
-    // #406 review round: the key is args-hashed (`resize-vm-<vm_id>-<cpu>-<mem>`)
-    // so the two realistic intents are both correct — a same-args retry replays
-    // the recorded outcome (idempotent), while a genuinely different resize is
-    // a fresh operation (never silently swallowed by a per-VM key). The values
-    // are validated above, before this derivation.
-    let idempotency_key = format!("resize-vm-{}-{}-{}", vm_id, cpu_count, memory_bytes);
 
     // BEGIN IMMEDIATE: serialize concurrent writers to avoid quota TOCTOU on resize,
     // and the SELECT for delta math runs inside the tx so the values can't change
@@ -1715,6 +1722,33 @@ pub async fn resize_vm(
         .map_err(|e| BffError::Internal(format!("failed to begin transaction: {}", e)))?;
 
     require_vm_owner(&mut tx, &vm_id, &claims.sub, claims.role == "admin").await?;
+
+    // Fetch current resource usage for delta-based quota check (inside the tx so
+    // the values are stable across the quota check and the UPDATE below). This
+    // read also resolves an omitted dimension (#1001): the request's `None`
+    // becomes the row's current value, so the key, the quota delta and the
+    // summary can all be derived from the same resolved pair.
+    let current: (Option<i64>, Option<i64>) =
+        sqlx::query_as("SELECT cpu_count, memory_bytes FROM vm_desired_state WHERE vm_id = ?")
+            .bind(&vm_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| {
+                BffError::Internal(format!("failed to read current vm resources: {}", e))
+            })?;
+    let old_cpu = current.0.unwrap_or(0);
+    let old_memory = current.1.unwrap_or(0);
+    let cpu_count = cpu_count.unwrap_or(old_cpu);
+    let memory_bytes = memory_bytes.unwrap_or(old_memory);
+
+    // #406 review round: the key is args-hashed (`resize-vm-<vm_id>-<cpu>-<mem>`)
+    // so the two realistic intents are both correct — a same-args retry replays
+    // the recorded outcome (idempotent), while a genuinely different resize is
+    // a fresh operation (never silently swallowed by a per-VM key). #1001:
+    // the hash uses the RESOLVED pair, so a partial resize keys on the value
+    // it leaves alone rather than on a fabricated 0.
+    let idempotency_key = format!("resize-vm-{}-{}-{}", vm_id, cpu_count, memory_bytes);
+    let summary = resize_summary(&vm_id, old_cpu, old_memory, cpu_count, memory_bytes);
 
     // #406: idempotent retry — same mechanic as delete_vm. The key is
     // args-hashed (see above), so only a same-args retry re-derives it;
@@ -1736,7 +1770,7 @@ pub async fn resize_vm(
             "task_id": recorded.operation_id,
             "vm_id": vm_id,
             "recorded_status": recorded.status,
-            "summary": format!("Resizing VM '{}' to {} vCPU, {} bytes memory", vm_id, cpu_count, memory_bytes),
+            "summary": summary,
             "next_refresh_path": format!("/api/v1/tasks/{}", recorded.operation_id),
         })));
     }
@@ -1766,20 +1800,9 @@ pub async fn resize_vm(
         });
     }
 
-    // Fetch current resource usage for delta-based quota check (inside the tx so
-    // the values are stable across the quota check and the UPDATE below).
-    let current: (Option<i64>, Option<i64>) =
-        sqlx::query_as("SELECT cpu_count, memory_bytes FROM vm_desired_state WHERE vm_id = ?")
-            .bind(&vm_id)
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|e| {
-                BffError::Internal(format!("failed to read current vm resources: {}", e))
-            })?;
-    let old_cpu = current.0.unwrap_or(0);
-    let old_memory = current.1.unwrap_or(0);
-
-    // Enforce quota using delta so we don't double-count this VM
+    // Enforce quota using delta so we don't double-count this VM. #1001: the
+    // resolved pair makes an omitted dimension's delta exactly zero, so a
+    // partial resize never charges (or refunds) the dimension it left alone.
     enforce_user_quota(
         &mut tx,
         &claims.sub,
@@ -1846,9 +1869,29 @@ pub async fn resize_vm(
         "accepted": true,
         "task_id": operation_id,
         "vm_id": vm_id,
-        "summary": format!("Resizing VM '{}' to {} vCPU, {} bytes memory", vm_id, cpu_count, memory_bytes),
+        "summary": summary,
         "next_refresh_path": format!("/api/v1/tasks/{}", operation_id),
     })))
+}
+
+/// #1001: the resize response's `summary`, naming only the dimensions the
+/// resolved pair actually moves.
+///
+/// An omitted dimension resolves to the current row value, so it never shows
+/// up here; a request that moves nothing (a same-args retry after the first
+/// commit) says so rather than inventing a change.
+fn resize_summary(vm_id: &str, old_cpu: i64, old_memory: i64, cpu: i64, memory: i64) -> String {
+    let mut changed: Vec<String> = Vec::new();
+    if cpu != old_cpu {
+        changed.push(format!("{cpu} vCPU"));
+    }
+    if memory != old_memory {
+        changed.push(format!("{memory} bytes memory"));
+    }
+    if changed.is_empty() {
+        return format!("VM '{vm_id}' is already at {cpu} vCPU, {memory} bytes memory");
+    }
+    format!("Resizing VM '{vm_id}' to {}", changed.join(", "))
 }
 
 pub async fn mutate_vm(
