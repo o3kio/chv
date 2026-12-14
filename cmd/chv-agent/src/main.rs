@@ -82,6 +82,16 @@ const ENROLLMENT_INVENTORY_TIMEOUT: Duration = Duration::from_secs(10);
 /// [`CONTROL_PLANE_CONNECT_TIMEOUT`], so one enrollment attempt is bounded to
 /// about 20 s including the inventory cap.
 const ENROLLMENT_RPC_TIMEOUT: Duration = Duration::from_secs(5);
+/// Hard deadline for the whole background late-enrollment task.
+///
+/// The per-stage timeouts bound inventory, dial, RPC, and reporting, but not
+/// every await in the task (cache locks and identity publication). Certificate
+/// rotation is deferred while the task runs, so a wedge must not suppress
+/// rotation forever. The main loop checks this deadline on each 5 s tick,
+/// aborts and joins an unfinished task before evaluating rotation in the same
+/// tick. A task canceled here may have already spent the one-time token, which
+/// is the documented post-consumption limitation.
+const LATE_ENROLLMENT_TASK_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default `/metrics` listener address when `metrics_bind` is unset. Loopback,
 /// not `0.0.0.0`: an omitted key must never expose the Prometheus endpoint on
 /// every interface. Operators wanting another bind set `metrics_bind`
@@ -1495,21 +1505,85 @@ struct LateEnrollmentTaskResult {
     connection_generation: u64,
 }
 
+/// A late-enrollment task plus its hard-deadline start time.
+struct LateEnrollmentTask {
+    handle: tokio::task::JoinHandle<LateEnrollmentTaskResult>,
+    started_at: tokio::time::Instant,
+}
+
+impl LateEnrollmentTask {
+    fn new(handle: tokio::task::JoinHandle<LateEnrollmentTaskResult>) -> Self {
+        Self {
+            handle,
+            started_at: tokio::time::Instant::now(),
+        }
+    }
+
+    fn is_finished(&self) -> bool {
+        self.handle.is_finished()
+    }
+
+    fn expired(&self, timeout: Duration) -> bool {
+        self.started_at.elapsed() >= timeout
+    }
+
+    async fn join(self) -> Result<LateEnrollmentTaskResult, tokio::task::JoinError> {
+        self.handle.await
+    }
+
+    /// Cancel the task and wait for it to drop before another identity writer
+    /// (certificate rotation) is allowed to run.
+    async fn abort_and_join(self) -> Result<LateEnrollmentTaskResult, tokio::task::JoinError> {
+        self.handle.abort();
+        self.handle.await
+    }
+}
+
+/// Result of polling the background late-enrollment task.
+enum LateEnrollmentPoll {
+    Pending,
+    Finished(Result<LateEnrollmentTaskResult, tokio::task::JoinError>),
+    TimedOut(Result<LateEnrollmentTaskResult, tokio::task::JoinError>),
+}
+
+/// Consume a finished late-enrollment task, or abort and join one that has
+/// exceeded its hard deadline. An unfinished task is left in place.
+async fn poll_late_enrollment_task(
+    task: &mut Option<LateEnrollmentTask>,
+    timeout: Duration,
+) -> LateEnrollmentPoll {
+    let Some(inflight) = task.as_ref() else {
+        return LateEnrollmentPoll::Pending;
+    };
+    if inflight.is_finished() {
+        let inflight = task.take().expect("late enrollment task was checked");
+        return LateEnrollmentPoll::Finished(inflight.join().await);
+    }
+    if inflight.expired(timeout) {
+        let inflight = task.take().expect("late enrollment task was checked");
+        return LateEnrollmentPoll::TimedOut(inflight.abort_and_join().await);
+    }
+    LateEnrollmentPoll::Pending
+}
+
 /// Run the late-enrollment attempt in the background.
 ///
 /// The main loop must keep polling the fatality watchdog and signals while an
 /// `EnrollNode` is in flight; awaiting this inline could suspend both for the
 /// full inventory/dial/RPC budget. The caller allows at most one task at a
-/// time and only consumes `is_finished()` handles, so finishing a tick never
-/// cancels an in-flight enrollment.
+/// time, awaits only finished handles, and aborts+joins a task that exceeds
+/// [`LATE_ENROLLMENT_TASK_TIMEOUT`], so finishing a tick never cancels an
+/// in-flight enrollment but a wedge cannot suppress rotation forever. The
+/// returned task carries its start time so the main loop can enforce that
+/// per-task hard deadline.
 fn spawn_late_enrollment(
     config: AgentConfig,
     cache: Arc<tokio::sync::Mutex<NodeCache>>,
     stord_backend: StordBackendInfo,
     nfs_prober: Arc<chv_agent_core::NfsProber>,
     connection_generation: u64,
-) -> tokio::task::JoinHandle<LateEnrollmentTaskResult> {
-    tokio::spawn(async move {
+) -> LateEnrollmentTask {
+    let handle = tokio::spawn(async move {
         let outcome = run_enrollment_retries(
             &[],
             || async {
@@ -1526,7 +1600,8 @@ fn spawn_late_enrollment(
             outcome,
             connection_generation,
         }
-    })
+    });
+    LateEnrollmentTask::new(handle)
 }
 
 /// Apply the state changes that follow a successful late enrollment.
@@ -2238,6 +2313,18 @@ fn certificate_rotation_due(cache: &NodeCache, now_unix_ms: i64) -> bool {
         .unwrap_or(true)
 }
 
+/// Certificate rotation must wait for an in-flight late-enrollment task: both
+/// publish identity generations. The task has a hard deadline and is aborted
+/// and joined before this is evaluated again, so a wedge cannot suppress
+/// rotation forever.
+fn certificate_rotation_allowed(
+    late_enrollment_task: Option<&LateEnrollmentTask>,
+    cache: &NodeCache,
+    now_unix_ms: i64,
+) -> bool {
+    late_enrollment_task.is_none() && certificate_rotation_due(cache, now_unix_ms)
+}
+
 /// Resolve `[migration] advertise_address` once for inventory and the
 /// destination role (E09 §5.7).
 ///
@@ -2930,7 +3017,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // responsive for its inventory/dial/RPC budget; at most one task is
     // allowed in flight.
     let mut late_enrollment = LateEnrollmentState::default();
-    let mut late_enrollment_task: Option<tokio::task::JoinHandle<LateEnrollmentTaskResult>> = None;
+    let mut late_enrollment_task: Option<LateEnrollmentTask> = None;
 
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sigint = signal(SignalKind::interrupt())?;
@@ -3002,18 +3089,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             warn!(error = %e, "supervisor restart failed");
         }
 
-        // Consume a finished late-enrollment task without ever awaiting one
-        // that is still running: the attempt stays in flight across ticks and
-        // the select above remains free to poll the fatality watchdog and
-        // signals.
-        if late_enrollment_task
-            .as_ref()
-            .is_some_and(|task| task.is_finished())
-        {
-            let task = late_enrollment_task
-                .take()
-                .expect("late enrollment task was just checked");
-            match task.await {
+        // Consume a finished late-enrollment task, or abort and join one that
+        // has exceeded its hard deadline. An unfinished, unexpired task stays
+        // in flight across ticks, so the select above remains free to poll the
+        // fatality watchdog and signals.
+        let polled =
+            poll_late_enrollment_task(&mut late_enrollment_task, LATE_ENROLLMENT_TASK_TIMEOUT)
+                .await;
+        let (joined, timed_out) = match polled {
+            LateEnrollmentPoll::Pending => (None, false),
+            LateEnrollmentPoll::Finished(joined) => (Some(joined), false),
+            LateEnrollmentPoll::TimedOut(joined) => (Some(joined), true),
+        };
+        if let Some(joined) = joined {
+            if timed_out && matches!(&joined, Err(error) if error.is_cancelled()) {
+                warn!(
+                    timeout_secs = LATE_ENROLLMENT_TASK_TIMEOUT.as_secs(),
+                    "late enrollment exceeded its hard deadline; aborted and joined the task so \
+                     certificate rotation can resume (a new connection re-arms enrollment)"
+                );
+            }
+            match joined {
                 Ok(result) => {
                     if result.outcome.completed {
                         info!(
@@ -3064,11 +3160,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 }
                 Err(error) => {
-                    warn!(
-                        error = %error,
-                        "late enrollment task failed to join; it will retry on a new \
-                         control-plane connection"
-                    );
+                    if !(timed_out && error.is_cancelled()) {
+                        warn!(
+                            error = %error,
+                            "late enrollment task failed to join; it will retry on a new \
+                             control-plane connection"
+                        );
+                    }
                 }
             }
         }
@@ -3144,12 +3242,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let now = now_unix_ms();
         // A late enrollment writes the same identity-generation machinery as
         // rotation. Do not start a rotation while that background attempt is
-        // still in flight; the next tick re-evaluates after the task finishes.
-        let rotate_due = if late_enrollment_task.is_some() {
-            false
-        } else {
+        // still in flight; a task that exceeds its hard deadline is aborted and
+        // joined above, so a wedge cannot suppress rotation indefinitely.
+        let rotate_due = {
             let cache = cache.lock().await;
-            certificate_rotation_due(&cache, now)
+            certificate_rotation_allowed(late_enrollment_task.as_ref(), &cache, now)
         };
         if rotate_due {
             match connect_enrollment_client(&cache, &config).await {
@@ -3847,9 +3944,13 @@ mod tests {
             .collect();
         assert!(production.contains("struct LateEnrollmentState"));
         assert!(production.contains("fn spawn_late_enrollment("));
-        assert!(
-            compact.contains("late_enrollment_task.as_ref().is_some_and(|task|task.is_finished())")
-        );
+        assert!(production.contains(") -> LateEnrollmentTask {"));
+        assert!(production.contains("fn abort_and_join("));
+        assert!(compact.contains(
+            "poll_late_enrollment_task(&mutlate_enrollment_task,LATE_ENROLLMENT_TASK_TIMEOUT)"
+        ));
+        assert!(compact
+            .contains("certificate_rotation_allowed(late_enrollment_task.as_ref(),&cache,now)"));
         assert!(compact.contains("spawn_late_enrollment("));
         assert!(compact.contains("late_enrollment_task=Some(spawn_late_enrollment("));
         assert!(compact.contains("run_enrollment_retries(&[],"));
@@ -4327,6 +4428,45 @@ mod tests {
             &cache,
             1_000 + (CERT_ROTATION_INTERVAL_SECS * 1000)
         ));
+    }
+
+    #[tokio::test]
+    async fn late_enrollment_hard_deadline_lets_rotation_resume() {
+        let cert_file = tempfile::NamedTempFile::new().unwrap();
+        let key_file = tempfile::NamedTempFile::new().unwrap();
+
+        let mut cache = NodeCache::new("node-1");
+        cache.enrollment_complete = true;
+        cache.certificate_path = Some(cert_file.path().to_str().unwrap().to_string());
+        cache.private_key_path = Some(key_file.path().to_str().unwrap().to_string());
+        let now = CERT_ROTATION_INTERVAL_SECS * 1000;
+        assert!(certificate_rotation_due(&cache, now));
+
+        // A task that never completes would otherwise suppress rotation
+        // forever, because the main loop only consumes finished handles.
+        let mut task = Some(LateEnrollmentTask::new(tokio::spawn(async {
+            std::future::pending::<LateEnrollmentTaskResult>().await
+        })));
+        assert!(!certificate_rotation_allowed(task.as_ref(), &cache, now));
+
+        // Before the deadline the task stays in flight and rotation remains
+        // deferred.
+        assert!(matches!(
+            poll_late_enrollment_task(&mut task, Duration::from_secs(3600)).await,
+            LateEnrollmentPoll::Pending
+        ));
+        assert!(task.is_some());
+        assert!(!certificate_rotation_allowed(task.as_ref(), &cache, now));
+
+        // At the deadline the task is aborted and joined first, so no
+        // certificate write can overlap, and rotation becomes eligible again.
+        let polled = poll_late_enrollment_task(&mut task, Duration::ZERO).await;
+        assert!(
+            matches!(polled, LateEnrollmentPoll::TimedOut(Err(ref error)) if error.is_cancelled()),
+            "an expired task must be aborted and joined"
+        );
+        assert!(task.is_none());
+        assert!(certificate_rotation_allowed(task.as_ref(), &cache, now));
     }
 
     // ---- first-enrollment bootstrap result (#709) -------------------------
