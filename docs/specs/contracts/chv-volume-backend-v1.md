@@ -786,11 +786,12 @@ fall back to stord for Volvisor-owned volumes.
      still holds a non-`local` class for the volume, the verb is refused with
      the same typed code naming that class, and no runtime-dir file is used;
      one class's volume is never treated as another's carrier.
-   - When the backend serves the carrier and the class is `local` or unknown
-     (for example the registry is empty after a stord restart), an absent or
-     non-regular carrier is a real `NOT_FOUND` naming the volume's artifact,
-     not the session. Attach the volume to a (stopped) VM when the class needs
-     a session.
+   - When the backend serves the carrier and the class is `local` (including
+     the legacy `local-file`/`localdisk` aliases) or unknown (for example the
+     registry is empty after a stord restart), an absent or non-regular
+     carrier is a real `NOT_FOUND` naming the volume's artifact, not the
+     session. Attach the volume to a (stopped) VM when the class needs a
+     session.
 
 ## 13. Conformance
 

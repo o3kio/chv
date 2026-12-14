@@ -582,8 +582,9 @@ the same path-allowlist, regular-file, and symlink gates as `open`. Nothing
 outside that allowlist is touched: `delete-snapshot` removes only the snapshot
 artifact (`{volume_id}-{snapshot_name}.img`), never the live carrier.
 
-- **`local`**: snapshot, restore, and delete all work detached. The artifact is
-  a sibling of the carrier in the stord runtime dir.
+- **`local`** (including the legacy `local-file`/`localdisk` class aliases):
+  snapshot, restore, and delete all work detached. The artifact is a sibling
+  of the carrier in the stord runtime dir.
 - **A non-`local` class the backend knows (for example `nfs` on the local file
   backend, whose class registry still holds the value recorded when it was
   last served on this node)**: a detached snapshot-family request is refused

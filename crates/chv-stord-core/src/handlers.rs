@@ -44,6 +44,15 @@ pub(crate) fn contains_dot_components(path: &str) -> bool {
     path.split('/').any(|c| c == "." || c == "..")
 }
 
+/// #1003: classes whose volumes the file backend stores as
+/// `{volume_id}.img` under its runtime dir. `local` is the canonical name;
+/// `local-file` and `localdisk` are the legacy aliases the open allowlist
+/// already accepts, so a recorded alias must keep the detached carrier
+/// behaviour rather than look like a foreign class.
+fn is_local_carrier_class(class: &str) -> bool {
+    matches!(class, "local" | "local-file" | "localdisk")
+}
+
 /// Canonicalize `path`, resolving symlinks. If the path does not exist
 /// yet (the common case for not-yet-created volume files), canonicalize
 /// the nearest existing ancestor and re-append the missing components
@@ -402,15 +411,16 @@ impl<B: StorageBackend> StorageServiceImpl<B> {
             return None;
         }
         // #1003: one carrier-serving backend can cover several classes (the
-        // local file backend serves `local` and `nfs`). A recorded non-`local`
-        // class must never resolve to the runtime-dir carrier — an `nfs`
-        // volume's artifact lives on its export, and guessing a local file
-        // with the same id would act on the wrong object.
+        // local file backend serves `local`, its `local-file`/`localdisk`
+        // aliases, and `nfs`). A recorded non-local class must never resolve
+        // to the runtime-dir carrier — an `nfs` volume's artifact lives on its
+        // export, and guessing a local file with the same id would act on the
+        // wrong object.
         if self
             .backend
             .volume_class_hint(volume_id)
             .await
-            .is_some_and(|class| class != "local")
+            .is_some_and(|class| !is_local_carrier_class(&class))
         {
             return None;
         }
@@ -463,7 +473,7 @@ impl<B: StorageBackend> StorageServiceImpl<B> {
             .backend
             .volume_class_hint(volume_id)
             .await
-            .filter(|class| !class.is_empty() && class != "local")
+            .filter(|class| !class.is_empty() && !is_local_carrier_class(class))
         {
             return ChvError::SnapshotUnsupportedBackend {
                 volume_id: volume_id.to_string(),
@@ -2675,9 +2685,11 @@ mod tests {
         );
     }
 
-    /// #1003: `prepare_snapshot` on a detached non-local class was the
-    /// reported symptom (`NOT_FOUND` with `resource = "session"` for `nfs`);
-    /// it now returns the same typed refusal as restore/delete.
+    /// #1003: the local file backend serves `nfs` too, so the carrier flag
+    /// alone cannot decide the refusal. A recorded non-local class must yield
+    /// the typed refusal for all three sessionless verbs and must never act on
+    /// a same-id runtime-dir file. Boxed because production erases the
+    /// backend.
     #[tokio::test]
     async fn detached_nfs_class_refuses_all_snapshot_verbs_typed() {
         let dir = tempfile::tempdir().unwrap();
@@ -2745,6 +2757,85 @@ mod tests {
             b"wrong object",
             "a refused nfs verb must not touch the same-id local file"
         );
+    }
+
+    /// #1003 review: `local-file` and `localdisk` are the legacy aliases the
+    /// open allowlist accepts for the same runtime-dir carrier. A recorded
+    /// alias must keep the detached lifecycle, not be mistaken for a foreign
+    /// class by the new class gate.
+    #[tokio::test]
+    async fn detached_legacy_local_aliases_keep_the_carrier_lifecycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend: Arc<Box<dyn StorageBackend>> =
+            Arc::new(Box::new(LocalFileBackend::new(dir.path().to_path_buf())));
+        let svc = StorageServiceImpl::new(
+            backend.clone(),
+            Arc::new(SessionTable::new()),
+            Arc::new(Metrics::new()),
+            dir.path().to_path_buf(),
+            vec![
+                "local".to_string(),
+                "local-file".to_string(),
+                "localdisk".to_string(),
+            ],
+            vec![dir.path().to_path_buf()],
+            vec![],
+            vec![],
+            None,
+        );
+
+        for (volume_id, alias) in [
+            ("vol-legacy-file", "local-file"),
+            ("vol-legacy-disk", "localdisk"),
+        ] {
+            backend.note_volume_class(volume_id, alias).await;
+            let carrier = dir.path().join(format!("{volume_id}.img"));
+            std::fs::write(&carrier, b"original-bytes").unwrap();
+
+            let snapshot = proto::storage_service_server::StorageService::prepare_snapshot(
+                &svc,
+                Request::new(prepare_snapshot_request(volume_id, "snap1")),
+            )
+            .await
+            .unwrap();
+            let (status, code, summary) = result_fields(&snapshot.into_inner());
+            assert!(
+                status.eq_ignore_ascii_case("ok"),
+                "{alias} snapshot must stay on the detached carrier: {status} {code} {summary}"
+            );
+
+            std::fs::write(&carrier, b"drifted-bytes").unwrap();
+            let restore = proto::storage_service_server::StorageService::restore_snapshot(
+                &svc,
+                Request::new(restore_snapshot_request(volume_id, "snap1")),
+            )
+            .await
+            .unwrap();
+            let (status, code, summary) = result_fields(&restore.into_inner());
+            assert!(
+                status.eq_ignore_ascii_case("ok"),
+                "{alias} restore must stay on the detached carrier: {status} {code} {summary}"
+            );
+            assert_eq!(std::fs::read(&carrier).unwrap(), b"original-bytes");
+
+            let delete = proto::storage_service_server::StorageService::delete_snapshot(
+                &svc,
+                Request::new(delete_snapshot_request(volume_id, "snap1")),
+            )
+            .await
+            .unwrap();
+            let (status, code, summary) = result_fields(&delete.into_inner());
+            assert!(
+                status.eq_ignore_ascii_case("ok"),
+                "{alias} delete must stay on the detached carrier: {status} {code} {summary}"
+            );
+            assert!(!dir.path().join(format!("{volume_id}-snap1.img")).exists());
+            assert_eq!(
+                std::fs::read(&carrier).unwrap(),
+                b"original-bytes",
+                "delete must not touch the live carrier"
+            );
+        }
     }
 
     /// #1003: `prepare_snapshot` on a detached non-local class was the

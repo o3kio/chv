@@ -36,11 +36,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `nfs` on the local file backend's class registry) with the typed
   `SNAPSHOT_UNSUPPORTED_BACKEND` naming the class, and a backend that cannot
   serve a detached carrier is named instead; neither is `NOT_FOUND
-  {resource: "session"}` any more. A same-id runtime-dir file is never used
-  for a known non-`local` class, and a genuinely absent local carrier keeps
-  `NOT_FOUND` naming the volume artifact. The #967 gate is unchanged; after a
-  restart the class registry is empty, so a not-yet-served detached volume
-  takes the carrier-miss path.
+  {resource: "session"}` any more. The legacy `local-file`/`localdisk`
+  aliases keep the local carrier lifecycle. A same-id runtime-dir file is
+  never used for a known non-`local` class, and a genuinely absent local
+  carrier keeps `NOT_FOUND` naming the volume artifact. The #967 gate is
+  unchanged; after a restart the class registry is empty, so a not-yet-served
+  detached volume takes the carrier-miss path.
 - **`chvctl vm resize` accepts a single dimension (#1001).** The BFF parses
   `cpu_count`/`memory_bytes` (or `memory_mb`) as optional, validates only the
   supplied values before the transaction, and resolves an omitted dimension
