@@ -313,7 +313,7 @@ Implementation note for the degraded observation (`#983`):
   `NFS_CAPACITY_EXHAUSTED` refusal (create/open, and a copy/publish `ENOSPC`
   whose operation resolves to the `nfs` class). The observation's
   `last_error` is the refusal's own reason string, byte-identical to the
-  journaled error.
+  stord `ChvError` reason (no re-formatting).
 - It is cleared by a successful `open` of the same volume, by a successful
   live-session `health()` probe, and by `destroy`. A live session's own probe
   always wins; TTL expiry covers a detached volume with no later operation.

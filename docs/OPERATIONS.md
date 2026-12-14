@@ -520,9 +520,13 @@ authority failures keep their existing gRPC statuses and retry behaviour.
 
 `GetVolumeHealth` reports `degraded`/`backend_state=degraded` for an `nfs`
 volume that recently refused a write because the export (or quota) was full.
-The refusal itself is unchanged: the operation is journaled terminal as
-`RESOURCE_EXHAUSTED` with the `NFS_CAPACITY_EXHAUSTED: …` reason, and the
-health surface's `last_error` carries those same bytes.
+The refusal itself is unchanged: stord returns its existing
+`RESOURCE_EXHAUSTED`/`NFS_CAPACITY_EXHAUSTED: …` error (the open path keeps
+its pre-existing backend-unavailable/retry mapping), and the health surface's
+`last_error` carries the same refusal reason. The operation row's code follows
+that pre-existing mapping and, under core-managed execution, may persist only
+the code; `GetVolumeHealth.last_error` is the authoritative reason while the
+observation is fresh.
 
 What the observation means:
 
@@ -542,12 +546,12 @@ How to confirm:
   `health` probe still wins.
 - stord logs `recorded a degraded capacity observation` with the volume id and
   the `NFS_CAPACITY_EXHAUSTED` code when it records one.
-- Check free space on the export (or the quota) directly. The refused
-  operation's terminal error reports `RESOURCE_EXHAUSTED`, and the full
-  `NFS_CAPACITY_EXHAUSTED: …` reason is preserved in `GetVolumeHealth`'s
-  `last_error` while the observation is fresh (core-managed execution may
-  persist only the code on the operation row). A fresh observation always
-  corresponds to such a refusal.
+- Check free space on the export (or the quota) directly. The authoritative
+  reason for a fresh observation is `GetVolumeHealth.last_error`
+  (`NFS_CAPACITY_EXHAUSTED: …`); the operation row may show the
+  resource-exhaustion code, or the open path's existing backend-unavailable
+  retry classification, and core-managed execution may persist only the code.
+  A fresh observation always corresponds to such a refusal.
 - After a stord restart `GetVolumeHealth` can read `unknown` before the next
   refusal; that is "no fresh observation", not healthy.
 
