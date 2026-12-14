@@ -5291,9 +5291,10 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         let _lifecycle = self.vm_op_lock(&config.vm_id).lock_owned().await;
         self.validate_vm_config(config)?;
         // #1032: firmware boot needs an EFI system partition on the guest
-        // image. Inspect the declared artifacts before any VM directory,
-        // socket cleanup, or VMM spawn so a definitively unbootable target
-        // is a typed refusal with no materialised side effect. This is an
+        // image. Inspect the declared artifacts before the VMM process or its
+        // API socket is created. The Core runtime may already have prepared
+        // the transient runtime dir and volume/NIC sessions; a refusal unwinds
+        // them, so no VMM or attachment is left behind. This is an
         // artifact-shape preflight, not a boot guarantee.
         validate_firmware_boot_target(config)?;
         if !std::path::Path::new("/dev/kvm").exists() {

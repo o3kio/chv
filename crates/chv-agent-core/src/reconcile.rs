@@ -2348,6 +2348,22 @@ struct ReconcileResult {
     remove_state: bool,
 }
 
+/// The legacy `last_error` value for a create failure.
+///
+/// Telemetry persists this verbatim, and `redrive_failed_creates` treats the
+/// whole string as the stable code and copies it into
+/// `operations.error_code`. The boot-artifact refusals therefore record the
+/// exact code (matching the #1042 convention); every other `ChvError` keeps
+/// its historical Display text. The full detail stays in the `warn!` log.
+fn create_failure_last_error(error: &ChvError) -> String {
+    match error {
+        ChvError::BootArtifactMissingEsp { .. } | ChvError::BootArtifactProbeFailed { .. } => {
+            error.error_code().to_string()
+        }
+        _ => error.to_string(),
+    }
+}
+
 /// Per-VM CREATE worker. Runs in parallel with up to
 /// `VM_RECONCILE_CONCURRENCY-1` peers. Opens its own short-lived stord/nwd
 /// clients so it does not contend with sibling slots on a shared connection.
@@ -2481,7 +2497,7 @@ async fn create_one_vm(
             .record_failure(
                 vm_id.clone(),
                 generation.clone(),
-                format!("{}: {e}", e.error_code()),
+                create_failure_last_error(&e),
             )
             .await;
         return;
@@ -2743,7 +2759,7 @@ async fn reconcile_one_vm(
                 .record_failure(
                     vm_id.clone(),
                     generation.clone(),
-                    format!("{}: {e}", e.error_code()),
+                    create_failure_last_error(&e),
                 )
                 .await;
             return result;
@@ -2891,7 +2907,7 @@ async fn reconcile_one_vm(
                         .record_failure(
                             vm_id.clone(),
                             generation.clone(),
-                            format!("{}: {e}", e.error_code()),
+                            create_failure_last_error(&e),
                         )
                         .await;
                     return result;
@@ -5268,9 +5284,33 @@ mod tests {
         let record = vm_runtime.get("vm-1").await.expect("runtime record");
         assert_eq!(record.runtime_status, "Failed");
         let last_error = record.last_error.expect("recorded failure");
-        assert!(
-            last_error.starts_with("BOOT_ARTIFACT_MISSING_ESP: "),
-            "the recorded failure must lead with the stable code: {last_error}"
+        assert_eq!(
+            last_error, "BOOT_ARTIFACT_MISSING_ESP",
+            "redrive_failed_creates treats last_error as the exact operation error_code"
+        );
+    }
+
+    #[test]
+    fn create_failure_last_error_keeps_the_exact_boot_artifact_codes() {
+        assert_eq!(
+            create_failure_last_error(&ChvError::BootArtifactMissingEsp {
+                detail: "no ESP".to_string(),
+            }),
+            "BOOT_ARTIFACT_MISSING_ESP"
+        );
+        assert_eq!(
+            create_failure_last_error(&ChvError::BootArtifactProbeFailed {
+                reason: "unreadable".to_string(),
+            }),
+            "BOOT_ARTIFACT_PROBE_FAILED"
+        );
+        let other = ChvError::Internal {
+            reason: "generic failure".to_string(),
+        };
+        assert_eq!(
+            create_failure_last_error(&other),
+            other.to_string(),
+            "non-boot errors keep their historical Display text"
         );
     }
 

@@ -184,8 +184,11 @@ It recognises:
 
 The GPT header is located at byte 512 for 512-byte logical sectors. If the
 signature is absent there, the parser also tries byte 4096 (4Kn) and scales
-the entry-array and partition LBAs by 4096. This is parser support only: 4Kn
-is not real-KVM qualified by this contract.
+the entry-array and partition LBAs by 4096. The parser reads the 92-byte
+header prefix, accepts a `HeaderSize` from 92 up to the selected logical
+sector size, then reads and CRCs the full header (a 4Kn header may be 4096
+bytes). This is parser support only: 4Kn is not real-KVM qualified by this
+contract.
 
 The following shapes are **indeterminate**, not rejections:
 
@@ -216,8 +219,11 @@ The typed refusal codes are:
 | `BOOT_ARTIFACT_PROBE_FAILED` | No disk exposed an ESP, and at least one artifact was unreadable or a protective-MBR GPT was malformed/truncated. | `INTERNAL` |
 
 Both are deterministic pre-VMM refusals and MUST NOT be treated as retryable
-create failures. The legacy authority surfaces the code as a `"{code}:
-{display}"` prefix in its status message and runtime `last_error`; those
+create failures. The legacy authority records the exact code (with no display
+suffix) in the runtime `last_error`, because the control plane persists that
+value as `operations.error_code` when it terminally fails a non-retryable
+create. Its direct create status message keeps a human-readable `"{code}:
+{display}"` prefix and maps the ESP refusal to `FAILED_PRECONDITION`. These
 surfaces are text, not a structured machine-typed field.
 
 This preflight is an artifact-shape inspection, not a boot guarantee: an

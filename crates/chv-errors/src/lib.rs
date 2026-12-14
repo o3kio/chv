@@ -169,7 +169,8 @@ pub enum ChvError {
     /// #1032 firmware-boot preflight: the raw boot image has a readable
     /// partition table that proves it carries no EFI system partition. The
     /// bundled edk2 firmware has no BIOS fallback, so the create is refused
-    /// before any VMM directory/socket/process side effect. Maps to
+    /// before the VMM process or its API socket is created. The transient
+    /// runtime dir and prepared volume/NIC sessions are unwound. Maps to
     /// `BOOT_ARTIFACT_MISSING_ESP` (gRPC `FAILED_PRECONDITION`).
     #[error("firmware boot target has no EFI system partition: {detail}")]
     BootArtifactMissingEsp { detail: String },

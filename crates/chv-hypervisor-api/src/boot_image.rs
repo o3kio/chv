@@ -351,21 +351,32 @@ fn inspect_gpt(
     file_len: Option<u64>,
     sector_size: usize,
 ) -> Result<EspVerdict, ChvError> {
-    let header = read_exact_at(file, path, sector_size as u64, SECTOR_SIZE, "GPT header")?;
-    if &header[..8] != GPT_SIGNATURE {
+    let header_offset = sector_size as u64;
+    let prefix = read_exact_at(
+        file,
+        path,
+        header_offset,
+        GPT_MIN_HEADER_SIZE,
+        "GPT header prefix",
+    )?;
+    if &prefix[..8] != GPT_SIGNATURE {
         return Err(probe_failed(
             path,
             "protective MBR present but the GPT header signature is missing",
         ));
     }
 
-    let header_size = read_u32(&header, GPT_HEADER_SIZE_OFFSET) as usize;
-    if !(GPT_MIN_HEADER_SIZE..=SECTOR_SIZE).contains(&header_size) {
+    let header_size = read_u32(&prefix, GPT_HEADER_SIZE_OFFSET) as usize;
+    if !(GPT_MIN_HEADER_SIZE..=sector_size).contains(&header_size) {
         return Err(probe_failed(
             path,
-            format!("GPT header size {header_size} is out of range"),
+            format!("GPT header size {header_size} is out of range for {sector_size}-byte sectors"),
         ));
     }
+    // GPT permits a header as large as the logical sector (for example 4096
+    // bytes on 4Kn media), so read the full HeaderSize after the prefix
+    // established it and CRC the whole header.
+    let header = read_exact_at(file, path, header_offset, header_size, "GPT header")?;
 
     let stored_header_crc = read_u32(&header, GPT_HEADER_CRC_OFFSET);
     let mut header_for_crc = header[..header_size].to_vec();
@@ -667,11 +678,15 @@ mod tests {
     }
 
     fn gpt_entries_with_type(partition_type: [u8; 16]) -> Vec<u8> {
+        gpt_entries_with_type_at(partition_type, GPT_FIRST_PARTITION_LBA)
+    }
+
+    fn gpt_entries_with_type_at(partition_type: [u8; 16], first_lba: u64) -> Vec<u8> {
         let mut entries = vec![0u8; 128 * 128];
         entries[..16].copy_from_slice(&partition_type);
         // Unique partition GUID (value is irrelevant to the probe).
         entries[16..32].copy_from_slice(&[0x11; 16]);
-        entries[32..40].copy_from_slice(&GPT_FIRST_PARTITION_LBA.to_le_bytes());
+        entries[32..40].copy_from_slice(&first_lba.to_le_bytes());
         entries[40..48].copy_from_slice(&4095u64.to_le_bytes());
         for (index, unit) in "EFI System Partition".encode_utf16().enumerate() {
             let offset = 56 + index * 2;
@@ -681,12 +696,16 @@ mod tests {
     }
 
     fn gpt_entries(esp: bool) -> Vec<u8> {
+        gpt_entries_at(GPT_FIRST_PARTITION_LBA, esp)
+    }
+
+    fn gpt_entries_at(first_lba: u64, esp: bool) -> Vec<u8> {
         let partition_type = if esp {
             mixed_endian_guid(EXPECTED_ESP_TYPE_GUID)
         } else {
             LINUX_DATA_GUID
         };
-        gpt_entries_with_type(partition_type)
+        gpt_entries_with_type_at(partition_type, first_lba)
     }
 
     fn gpt_header(
@@ -695,10 +714,28 @@ mod tests {
         entry_size: u32,
         entries_crc: u32,
     ) -> Vec<u8> {
-        let mut header = vec![0u8; SECTOR_SIZE];
+        gpt_header_with_size(
+            entries_lba,
+            num_entries,
+            entry_size,
+            entries_crc,
+            SECTOR_SIZE,
+            GPT_MIN_HEADER_SIZE,
+        )
+    }
+
+    fn gpt_header_with_size(
+        entries_lba: u64,
+        num_entries: u32,
+        entry_size: u32,
+        entries_crc: u32,
+        buffer_len: usize,
+        header_size: usize,
+    ) -> Vec<u8> {
+        let mut header = vec![0u8; buffer_len];
         header[..8].copy_from_slice(GPT_SIGNATURE);
         header[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes()); // revision 1.0
-        header[12..16].copy_from_slice(&(GPT_MIN_HEADER_SIZE as u32).to_le_bytes());
+        header[12..16].copy_from_slice(&(header_size as u32).to_le_bytes());
         header[24..32].copy_from_slice(&1u64.to_le_bytes()); // current LBA
         header[32..40].copy_from_slice(&(IMAGE_LEN as u64 / SECTOR_SIZE as u64).to_le_bytes());
         header[40..48].copy_from_slice(&34u64.to_le_bytes()); // first usable
@@ -708,7 +745,7 @@ mod tests {
         header[80..84].copy_from_slice(&num_entries.to_le_bytes());
         header[84..88].copy_from_slice(&entry_size.to_le_bytes());
         header[88..92].copy_from_slice(&entries_crc.to_le_bytes());
-        let mut for_crc = header[..GPT_MIN_HEADER_SIZE].to_vec();
+        let mut for_crc = header[..header_size].to_vec();
         for_crc[GPT_HEADER_CRC_OFFSET..GPT_HEADER_CRC_OFFSET + 4].fill(0);
         let crc = crc32fast::hash(&for_crc);
         header[GPT_HEADER_CRC_OFFSET..GPT_HEADER_CRC_OFFSET + 4]
@@ -728,11 +765,18 @@ mod tests {
     }
 
     /// A 4Kn GPT: the header is at LBA1 (byte 4096) and entry LBAs scale by
-    /// 4096. The protective MBR still occupies the first 512 bytes of LBA0.
+    /// 4096. The header itself uses the full 4096-byte logical block.
     fn write_gpt_4kn_image(path: &Path, esp: bool) {
-        let entries = gpt_entries(esp);
+        let entries = gpt_entries_at(6, esp);
         let entries_crc = crc32fast::hash(&entries);
-        let header = gpt_header(2, 128, 128, entries_crc);
+        let header = gpt_header_with_size(
+            2,
+            128,
+            128,
+            entries_crc,
+            GPT_4KN_SECTOR_SIZE,
+            GPT_4KN_SECTOR_SIZE,
+        );
         let mut image = mbr(&[MBR_TYPE_PROTECTIVE]);
         image.resize(GPT_4KN_SECTOR_SIZE, 0);
         image.extend(header);
@@ -877,7 +921,7 @@ mod tests {
     }
 
     #[test]
-    fn gpt_4kn_with_esp_is_found() {
+    fn gpt_4kn_with_a_4096_byte_header_and_esp_is_found() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("gpt-4kn-esp.img");
         write_gpt_4kn_image(&path, true);

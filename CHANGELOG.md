@@ -21,10 +21,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   partitionless/FAT-superfloppy, declared non-raw, or a GPT FAT-bootable
   partition), the create is accepted with a warning that bootability was not
   proven, even if another disk has no ESP. The parser also accepts a 4Kn GPT
-  header at byte 4096 (not KVM-qualified) and detects a FAT superfloppy from
-  its BPB before reading an MBR partition table. The legacy authority prefixes
-  the stable code into its status text and runtime `last_error`; those are
-  text, not a structured field.
+  header at byte 4096, including a full 4096-byte header (not KVM-qualified),
+  and detects a FAT superfloppy from its BPB before reading an MBR partition
+  table. The legacy authority records the exact code in the runtime
+  `last_error` (so the control plane's `operations.error_code` is exact) and
+  keeps a `"{code}: {display}"` prefix in its direct-create status text; those
+  are text, not a structured field.
 - **The agent retries enrollment instead of requiring a restart (#1035).**
   Startup uses bounded backoff and network deadlines, and the first control-plane
   connection retries a pending enrollment; the qual deploy now waits for the

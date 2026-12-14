@@ -29,6 +29,20 @@ use tracing::{info, warn};
 
 use crate::controlplane_identity::ControlPlaneIdentity;
 
+/// Map a legacy create failure to a tonic status.
+///
+/// The legacy surface has no machine-typed code field, so the stable code is
+/// kept as a human-readable `"{code}: {display}"` prefix. The ESP refusal also
+/// keeps the contract's status class (`FAILED_PRECONDITION`); probe failures
+/// and all other errors remain `INTERNAL`.
+fn legacy_create_failure_status(error: &ChvError) -> Status {
+    let message = format!("{}: {error}", error.error_code());
+    match error {
+        ChvError::BootArtifactMissingEsp { .. } => Status::failed_precondition(message),
+        _ => Status::internal(message),
+    }
+}
+
 /// E03: decode the access-mode L2 identity from a cached network fragment.
 /// Returns `None` when the fragment carries the historical tenant topology.
 fn network_l2_from_fragment(spec: &serde_json::Value) -> Option<NetworkL2Spec> {
@@ -3519,7 +3533,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 })
                 .await;
             self.persist_cache_after_unwind().await;
-            return Err(Status::internal(format!("{}: {e}", e.error_code())));
+            return Err(legacy_create_failure_status(&e));
         }
         // #1036: a create whose spec requests `Running` must issue the boot
         // before the operation reports success. The runtime create only spawns
@@ -15961,7 +15975,7 @@ mod tests {
             "the runtime create failure must fail the call"
         );
         let status = resp.expect_err("the refusal status");
-        assert_eq!(status.code(), tonic::Code::Internal);
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
         assert!(
             status.message().starts_with("BOOT_ARTIFACT_MISSING_ESP: "),
             "the legacy status text must lead with the stable code: {:?}",
