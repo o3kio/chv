@@ -695,6 +695,16 @@ the retained VM. The banner proves guest execution began; it is not a userspace
 readiness check. In `core-managed` mode the control plane retains the boot
 volume and the VM's observed health remains `Unknown`.
 
+A reboot is gated the same way: a non-2xx `vm.reboot` is accepted only when
+`vm.info` proves Running/Paused, and a reboot without a new kernel banner also
+fails with `BOOT_DID_NOT_EXECUTE`. A `resume` of an already-running VM does not
+clear a prior `Unhealthy` health verdict.
+
+Serial modes `Off`/`Null` have no console endpoint, so the banner gate cannot
+run. Those boots are a documented unverified-liveness exemption: they are not
+failed for a missing banner, a one-time warning is logged, and observed health
+stays `Unknown` (never promoted to `Healthy`). Monitor those guests in-band.
+
 For a sustained p99 start-latency alert (`VmStartLatencyHighP99`) use
 [VM Start Latency](runbooks/vm-start-slow.md); for lifecycle errors
 (`VmOpFailureRateHigh`) use [VM Operation Failures](runbooks/vm-op-failures.md).

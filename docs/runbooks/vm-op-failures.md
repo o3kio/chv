@@ -196,7 +196,11 @@ listener and console are absent. Do not expect a legacy task record.
    retrying the start (which re-probes once for the same generation) and
    deleting the retained VM and its attached storage. In `core-managed` mode
    the control plane retains the boot volume; the VM's observed health remains
-   `Unknown`.
+   `Unknown`. The same code is returned by a reboot that produced no new
+   kernel banner or whose non-2xx response was not proven by `vm.info`. Serial
+   modes `Off`/`Null` cannot produce a banner: those boots are an unverified
+   liveness exemption with a one-time warning, and observed health stays
+   `Unknown`. A `resume` never clears a prior `Unhealthy` verdict.
 4. **`unsupported`:** do not retry. Use the supported lifecycle surface for
    the mode. In `core-managed`, resize/spec updates are refused until the
    executor implements `UpdateVm`; in `core-native`, power actions are

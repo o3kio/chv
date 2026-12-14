@@ -34,7 +34,9 @@ reach sshd will not breach this alert once the kernel banner is observed.
 A guest that never prints a kernel banner within the 15 s window fails with
 `BOOT_DID_NOT_EXECUTE` instead of completing slowly. That is a failure, not a
 latency breach — switch to [VM Operation Failures](vm-op-failures.md). The
-15 s window is a liveness gate, not a qualified boot SLO.
+15 s window is a liveness gate, not a qualified boot SLO. Serial modes
+`Off`/`Null` skip the wait (no console endpoint exists), so their starts are
+unverified liveness rather than banner-qualified; see the boot contract.
 
 ## Metrics availability
 

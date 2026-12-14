@@ -529,11 +529,11 @@ Errors MUST fail closed before VMM mutation when the failure is known before mut
 
 ### 20.1 Guest-execution liveness
 
-A successful `vm.boot` request, and a VMM that reports `Running`/`Paused`, prove
-only that Cloud Hypervisor accepted the request. They do not prove the guest
-executed. After a fresh boot — the normal start path and a VMM respawn — the
-agent MUST observe guest execution on the serial console before reporting the
-start successful.
+A successful `vm.boot` request, a successful `vm.reboot` request, and a VMM
+that reports `Running`/`Paused`, prove only that Cloud Hypervisor accepted the
+request. They do not prove the guest executed. After a fresh boot — the normal
+start path, a reboot, and a VMM respawn — the agent MUST observe guest execution
+on the serial console before reporting the start/reboot successful.
 
 The observation is a bounded liveness proof:
 
@@ -542,13 +542,40 @@ The observation is a bounded liveness proof:
   `vm.boot`, so output from an earlier boot generation is not evidence;
 - the agent polls the console for a bounded window of 15 seconds. This is a
   liveness gate, not a boot-time SLO, and the window is not a qualified
-  latency.
+  latency;
+- the console-log generation boundary is ordered. Before sampling the
+  watermark the agent flushes every byte queued by the previous writer, and a
+  VMM respawn retires the replaced broadcaster before sampling, so an earlier
+  generation's `Linux version` line cannot satisfy the new boot.
 
-If no banner is observed within the window, the start MUST fail with the typed
-`BOOT_DID_NOT_EXECUTE` code (`FAILED_PRECONDITION`; Core
+If no banner is observed within the window, the start or reboot MUST fail with
+the typed `BOOT_DID_NOT_EXECUTE` code (`FAILED_PRECONDITION`; Core
 `RuntimeFailure::BootDidNotExecute`). The VMM and its attached storage are
 retained for an explicit delete or retry; the VM MUST NOT be reported as a
 healthy `Running` guest.
+
+A reboot is gated exactly like a start. A non-2xx `vm.reboot` response is only
+accepted when `vm.info` proves the VM is `Running`/`Paused` (and still carries
+every requested NIC); otherwise the reboot MUST fail. A liveness timeout,
+including on a reboot, returns `BOOT_DID_NOT_EXECUTE` and records the pending
+generation for the already-running re-probe.
+
+#### Serial-mode exemption (unverified liveness)
+
+Serial modes `Off` and `Null` create no host-side console endpoint, so a kernel
+banner can never be observed. They are a deliberate, documented exemption from
+the gate rather than a qualified boot:
+
+- the boot is not failed for lack of a banner and no liveness wait is run;
+- the outcome is explicitly reported as unobservable, and observed health is
+  never promoted to `Healthy` by that boot (a fresh VM stays `Unknown`);
+- the condition is logged once per VM process lifetime with a warning that
+  guest execution cannot be observed;
+- a reboot or respawn under `Off`/`Null` follows the same exemption.
+
+Operators relying on `Off`/`Null` MUST verify guest health in-band; the agent
+cannot distinguish a running guest from a VMM that accepted a boot it never
+executed.
 
 The gate does not require a userspace or `systemd-logind` marker. A kernel
 banner proves the guest began executing; it does not prove userspace readiness
@@ -561,9 +588,15 @@ blocking: a banner that appeared after the window clears the pending state;
 otherwise the same typed failure is returned.
 
 Legacy telemetry reports the runtime record's observed health (`Unknown` before
-a start is observed, `Healthy` after a successful start, `Unhealthy` after a
-recorded failure). Core-managed telemetry continues to report observed health
-as `Unknown`; it does not infer health from the gate.
+a start is observed, `Healthy` only after guest execution was observed,
+`Unhealthy` after a recorded failure). Every explicit start/reboot failure
+records `Unhealthy` with its stable error code, and the runtime status is
+derived from the adapter's observed `vm.info` state when available (otherwise
+the previous status is preserved — a paused VM is not reported `Running` merely
+because an operation failed). A `resume` of an already-running VM is an adapter
+no-op, not evidence of guest execution, so it never clears a prior `Unhealthy`
+verdict. Core-managed telemetry continues to report observed health as
+`Unknown`; it does not infer health from the gate.
 
 ## 21. Observability
 

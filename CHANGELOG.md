@@ -83,25 +83,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   connection retries a pending enrollment; the qual deploy now waits for the
   control-plane gRPC listener on `127.0.0.1:8443` before starting the agent.
 - **A start no longer reports `Running` without observing guest execution
-  (#1032).** After a fresh boot — the normal start path and a VMM respawn — the
-  agent now waits up to 15 s for a Linux kernel banner (`Linux version`) at or
-  after the boot watermark on the serial console. Timeout fails the start with
-  the typed `BOOT_DID_NOT_EXECUTE` code (`FAILED_PRECONDITION`; Core
-  `RuntimeFailure::BootDidNotExecute`) instead of a healthy success. The VMM
-  and attached storage are retained for delete or retry; legacy observed health
-  reports `Running`/`Unhealthy` with the exact code, while Core observed health
-  remains `Unknown`. An already-running VM keeps idempotent success unless a
-  previous start of the same VMM generation timed out, in which case one
-  non-blocking re-probe runs. The 15 s window is a liveness gate, not a boot
-  SLO or userspace-readiness check, and this is not a production/KVM
-  qualification claim.
+  (#1032).** After a fresh boot — the normal start path, a reboot, and a VMM
+  respawn — the agent now waits up to 15 s for a Linux kernel banner
+  (`Linux version`) at or after an ordered boot watermark on the serial
+  console. The console-log writer acknowledges a generation barrier before the
+  watermark is sampled, and a respawn retires the replaced broadcaster, so an
+  earlier boot's banner cannot satisfy the new boot. Timeout fails the
+  start/reboot with the typed `BOOT_DID_NOT_EXECUTE` code
+  (`FAILED_PRECONDITION`; Core `RuntimeFailure::BootDidNotExecute`) instead of
+  a healthy success. A non-2xx reboot is only accepted when `vm.info` proves
+  the VM is Running/Paused. The VMM and attached storage are retained for
+  delete or retry. Serial modes `Off`/`Null` have no console endpoint and are a
+  documented unverified-liveness exemption: the boot is not failed for lack of
+  a banner, a one-time warning is logged, and observed health is never
+  promoted to `Healthy` (a fresh VM stays `Unknown`). Every explicit
+  start/reboot failure records `Unhealthy` with its stable code; runtime status
+  follows `vm.info` when available (a paused VM stays `Paused`), and `resume`
+  never clears a prior `Unhealthy` verdict. Legacy observed health reports
+  `Running`/`Unhealthy` with the exact code, while Core observed health remains
+  `Unknown`. An already-running VM keeps idempotent success unless a previous
+  start of the same VMM generation timed out, in which case one non-blocking
+  re-probe runs over a fixed console range and bounded byte budget. The 15 s
+  window is a liveness gate, not a boot SLO or userspace-readiness check, and
+  this is not a production/KVM qualification claim.
 
 ### Known issues
 
 - **The #1032 gate proves a kernel banner, not userspace readiness.** A VM may
   be reported `Healthy` after a successful start while cloud-init, networking,
   or sshd are still failing. Verify in-guest health separately; the gate does
-  not replace guest-level monitoring.
+  not replace guest-level monitoring. Serial modes `Off`/`Null` cannot supply
+  the banner at all: boots succeed as unverified liveness and observed health
+  stays `Unknown`, so those workloads need in-band monitoring.
 - **The all-in-one tarball install does not install or refresh `chvctl`
   (#1037).** The four daemons are replaced; `/usr/bin/chvctl` keeps the
   previous commit (or is absent on a fresh host) until installed manually.
