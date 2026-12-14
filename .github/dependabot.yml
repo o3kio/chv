@@ -36,6 +36,12 @@ updates:
       prefix: "chore(deps)"
       prefix-development: "chore(deps-dev)"
       include: "scope"
+    ignore:
+      # serde-saphyr 3.x changes the YAML contract (tag semantics, quoted
+      # scalars, integers above u64) rather than just the dependency graph.
+      # Migrate deliberately in #1024, then remove this rule.
+      - dependency-name: "serde-saphyr"
+        versions: [">= 3.0.0, < 4.0.0"]
     # reviewers:
     #   - "o3kio/chv-maintainers"  # enable after the teams exist (docs/governance/CODEOWNERS_TEAMS.md)
     groups:
