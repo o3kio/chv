@@ -4,9 +4,11 @@
 //! loader and kernel selection to the guest image, so the image must expose an
 //! EFI system partition (ESP). The firmware shipped with CHV is the edk2 UEFI
 //! build; it has no BIOS/legacy fallback and cannot boot a BIOS-only image.
-//! This module inspects the declared boot artifacts *before* any VMM
-//! directory, socket, or process side effect and refuses a create whose raw
-//! disk definitively lacks an ESP.
+//! This module inspects the declared boot artifacts before a VMM process or
+//! its API socket is created and refuses a create whose raw disks
+//! definitively lack an ESP. The create's transient runtime directory and
+//! volume sessions may already have been prepared by the caller; a refusal
+//! unwinds them, so no VMM or attachment is left behind.
 //!
 //! The check is deliberately conservative (fail closed only on positive
 //! evidence):
@@ -30,10 +32,13 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use tracing::{debug, warn};
 
-/// Sector size assumed by MBR/GPT (the v1 boot contract targets 512-byte
-/// logical sectors; a 4K-native image carries a protective MBR/GPT at the
-/// same byte offsets, so the table bytes are still inspectable).
+/// Sector size assumed by MBR/GPT. Most images use 512-byte logical sectors;
+/// a 4Kn GPT places its header at byte 4096 and scales entry LBAs by 4096
+/// (detected below). The MBR structure itself still lives in the first 512
+/// bytes of LBA0.
 const SECTOR_SIZE: usize = 512;
+/// 4Kn logical-sector size used when the GPT header is not at byte 512.
+const GPT_4KN_SECTOR_SIZE: usize = 4096;
 
 /// MBR signature (`0x55 0xAA` at offset 510).
 const MBR_SIGNATURE: [u8; 2] = [0x55, 0xAA];
@@ -78,7 +83,7 @@ const GPT_MAX_ENTRY_BYTES: usize = 4 * 1024 * 1024;
 /// EFI system partition type GUID
 /// `C12A7328-F81F-11D2-BA4B-00A0C93EC93B` in mixed-endian GPT byte order.
 const GPT_ESP_TYPE_GUID: [u8; 16] = [
-    0x28, 0x73, 0x2A, 0xC1, 0x1D, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B,
+    0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B,
 ];
 
 /// The result of inspecting one declared boot disk.
@@ -160,9 +165,22 @@ pub fn inspect_boot_disk(
         });
     }
 
+    // A FAT superfloppy (partitionless FAT12/16/32 image) is a valid
+    // removable-media ESP shape. Its boot code can overlap the MBR entry
+    // area, so detect the BPB before interpreting bytes 446..510 as a
+    // partition table; otherwise a real superfloppy with boot-code bytes
+    // that look like partition types would be misclassified as MBR.
+    if is_fat_superfloppy(&lba0) {
+        return Ok(EspVerdict::NotApplicable {
+            detail: "FAT superfloppy BPB at LBA0 may itself be an ESP; not inspected further"
+                .to_string(),
+        });
+    }
+
     let partition_types = mbr_partition_types(&lba0);
     if partition_types.contains(&MBR_TYPE_PROTECTIVE) {
-        return inspect_gpt(&mut file, path, file_len);
+        let sector_size = detect_gpt_sector_size(&mut file, path)?;
+        return inspect_gpt(&mut file, path, file_len, sector_size);
     }
 
     if partition_types.is_empty() {
@@ -191,18 +209,20 @@ pub fn inspect_boot_disk(
     })
 }
 
-/// Validate the firmware-boot target before any VMM side effect.
+/// Validate the firmware-boot target before a VMM process/socket exists.
 ///
 /// No-op for direct-kernel boot (`firmware_path == None`). For firmware boot
-/// every attached disk is inspected:
+/// every attached disk is inspected and the verdicts are applied in this
+/// order:
 ///
-/// - `EspFound` on any disk accepts the target;
-/// - one or more definitively `NoEsp` disks (and no `EspFound`) is refused
-///   with [`ChvError::BootArtifactMissingEsp`] naming the disk(s);
-/// - when every disk is indeterminate (partitionless/qcow2/non-raw) the
-///   target is accepted but logged at warn: bootability was not proven;
-/// - a probe error on any disk is returned as
-///   [`ChvError::BootArtifactProbeFailed`].
+/// - `EspFound` on any disk accepts the target, even if another disk could
+///   not be probed;
+/// - otherwise a probe error on any disk is returned as
+///   [`ChvError::BootArtifactProbeFailed`];
+/// - otherwise any indeterminate disk (partitionless/qcow2/non-raw) accepts
+///   the target with a warning that bootability was not proven;
+/// - otherwise, when every attached disk is definitive (`NoEsp`), the target
+///   is refused with [`ChvError::BootArtifactMissingEsp`] naming the disk(s).
 ///
 /// Data disks are allowed to have no ESP; a single ESP disk is enough. The
 /// check never requires a particular disk to be the boot volume.
@@ -212,11 +232,22 @@ pub fn validate_firmware_boot_target(config: &VmConfig) -> Result<(), ChvError> 
     }
 
     let mut esp_disk: Option<&Path> = None;
+    let mut probe_error: Option<ChvError> = None;
     let mut missing_esp = Vec::new();
     let mut indeterminate = Vec::new();
 
     for disk in &config.disks {
-        let verdict = inspect_boot_disk(&disk.path, disk.image_type.as_deref())?;
+        let verdict = match inspect_boot_disk(&disk.path, disk.image_type.as_deref()) {
+            Ok(verdict) => verdict,
+            Err(error) => {
+                // Collect the error instead of returning early: an ESP on
+                // another disk still accepts the target (the contract says
+                // "an ESP on any disk accepts"), so a probe failure on one
+                // disk must not override positive boot evidence elsewhere.
+                probe_error.get_or_insert(error);
+                continue;
+            }
+        };
         match &verdict {
             EspVerdict::EspFound => {
                 esp_disk = Some(&disk.path);
@@ -255,6 +286,9 @@ pub fn validate_firmware_boot_target(config: &VmConfig) -> Result<(), ChvError> 
         );
         return Ok(());
     }
+    if let Some(error) = probe_error {
+        return Err(error);
+    }
 
     // Refuse only when every attached disk produced a definitive verdict.
     // If any disk was indeterminate (qcow2, partitionless/FAT-like, declared
@@ -284,12 +318,40 @@ pub fn validate_firmware_boot_target(config: &VmConfig) -> Result<(), ChvError> 
     Ok(())
 }
 
+/// Locate the GPT header and return the logical sector size it uses.
+///
+/// 512-byte images put the header at byte 512. A 4Kn image puts it at byte
+/// 4096 and scales every entry LBA by 4096. Only the header's signature is
+/// used for detection; absent both, this is the existing probe failure.
+fn detect_gpt_sector_size(file: &mut File, path: &Path) -> Result<usize, ChvError> {
+    let at_512 = read_exact_at(
+        file,
+        path,
+        SECTOR_SIZE as u64,
+        GPT_SIGNATURE.len(),
+        "GPT header",
+    )?;
+    if at_512.as_slice() == GPT_SIGNATURE {
+        return Ok(SECTOR_SIZE);
+    }
+    if read_optional_at(file, GPT_4KN_SECTOR_SIZE as u64, GPT_SIGNATURE.len())
+        .is_some_and(|signature| signature.as_slice() == GPT_SIGNATURE)
+    {
+        return Ok(GPT_4KN_SECTOR_SIZE);
+    }
+    Err(probe_failed(
+        path,
+        "protective MBR present but the GPT header signature is missing at LBA1 (512-byte or 4096-byte sectors)",
+    ))
+}
+
 fn inspect_gpt(
     file: &mut File,
     path: &Path,
     file_len: Option<u64>,
+    sector_size: usize,
 ) -> Result<EspVerdict, ChvError> {
-    let header = read_exact_at(file, path, SECTOR_SIZE as u64, SECTOR_SIZE, "GPT header")?;
+    let header = read_exact_at(file, path, sector_size as u64, SECTOR_SIZE, "GPT header")?;
     if &header[..8] != GPT_SIGNATURE {
         return Err(probe_failed(
             path,
@@ -343,7 +405,7 @@ fn inspect_gpt(
         .ok_or_else(|| probe_failed(path, "GPT entry array exceeds the inspection bound"))?;
 
     let offset = entries_lba
-        .checked_mul(SECTOR_SIZE as u64)
+        .checked_mul(sector_size as u64)
         .ok_or_else(|| probe_failed(path, "GPT entry array offset overflows"))?;
     if let Some(file_len) = file_len {
         let end = offset
@@ -380,7 +442,11 @@ fn inspect_gpt(
             continue;
         }
         let first_lba = read_u64(entry, GPT_ENTRY_FIRST_LBA_OFFSET);
-        match read_optional_at(file, first_lba.saturating_mul(SECTOR_SIZE as u64), SECTOR_SIZE) {
+        match read_optional_at(
+            file,
+            first_lba.saturating_mul(sector_size as u64),
+            SECTOR_SIZE,
+        ) {
             Some(sector) if has_fat_boot_sector_label(&sector) => {
                 return Ok(EspVerdict::NotApplicable {
                     detail: format!(
@@ -407,6 +473,37 @@ fn inspect_gpt(
             "GPT has {num_entries} entries and none has the EFI system partition type GUID or a FAT boot sector"
         ),
     })
+}
+
+/// Whether LBA0 is a plausible FAT12/16/32 superfloppy rather than an MBR.
+///
+/// A partitionless FAT image ends in `0x55AA` and its boot code can set bytes
+/// in the MBR entry area (446..510), so MBR parsing must not run first. The
+/// BPB fields are the discriminator: valid bytes-per-sector, a power-of-two
+/// sectors-per-cluster, at least one reserved sector, one or two FATs, and a
+/// non-zero total sector count.
+fn is_fat_superfloppy(sector: &[u8]) -> bool {
+    if sector.len() < SECTOR_SIZE || sector[510..512] != MBR_SIGNATURE {
+        return false;
+    }
+    let bytes_per_sector = u16::from_le_bytes([sector[11], sector[12]]);
+    if !matches!(bytes_per_sector, 512 | 1024 | 2048 | 4096) {
+        return false;
+    }
+    let sectors_per_cluster = sector[13];
+    if sectors_per_cluster == 0 || !sectors_per_cluster.is_power_of_two() {
+        return false;
+    }
+    let reserved_sectors = u16::from_le_bytes([sector[14], sector[15]]);
+    if reserved_sectors == 0 {
+        return false;
+    }
+    if !(1..=2).contains(&sector[16]) {
+        return false;
+    }
+    let total_sectors_16 = u16::from_le_bytes([sector[19], sector[20]]) as u64;
+    let total_sectors_32 = read_u32(sector, 32) as u64;
+    total_sectors_16 != 0 || total_sectors_32 != 0
 }
 
 /// Whether a 512-byte sector is a FAT12/FAT16/FAT32 boot sector.
@@ -509,8 +606,41 @@ mod tests {
         0xAF, 0x3D, 0xC6, 0x0F, 0x83, 0x84, 0x72, 0x47, 0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47, 0x7D,
         0xE4,
     ];
+    /// Canonical ESP type GUID, parsed independently of the production
+    /// constant so a typo in that constant cannot hide behind the fixture.
+    const EXPECTED_ESP_TYPE_GUID: &str = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B";
     const IMAGE_LEN: usize = 4 * 1024 * 1024;
     const GPT_FIRST_PARTITION_LBA: u64 = 2048;
+
+    /// Parse a canonical GPT GUID string into its on-disk mixed-endian form:
+    /// the first three fields are little-endian, the remaining eight bytes
+    /// keep network order.
+    fn mixed_endian_guid(guid: &str) -> [u8; 16] {
+        let hex: String = guid.chars().filter(|ch| *ch != '-').collect();
+        assert_eq!(hex.len(), 32, "GUID must have 32 hex digits: {guid}");
+        let mut canonical = [0u8; 16];
+        for (index, byte) in canonical.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).expect("GUID hex digit");
+        }
+        [
+            canonical[3],
+            canonical[2],
+            canonical[1],
+            canonical[0],
+            canonical[5],
+            canonical[4],
+            canonical[7],
+            canonical[6],
+            canonical[8],
+            canonical[9],
+            canonical[10],
+            canonical[11],
+            canonical[12],
+            canonical[13],
+            canonical[14],
+            canonical[15],
+        ]
+    }
 
     fn write_bytes(path: &Path, bytes: &[u8]) {
         std::fs::write(path, bytes).expect("write fixture");
@@ -536,13 +666,8 @@ mod tests {
         write_bytes(path, &image);
     }
 
-    fn gpt_entries(esp: bool) -> Vec<u8> {
+    fn gpt_entries_with_type(partition_type: [u8; 16]) -> Vec<u8> {
         let mut entries = vec![0u8; 128 * 128];
-        let partition_type = if esp {
-            GPT_ESP_TYPE_GUID
-        } else {
-            LINUX_DATA_GUID
-        };
         entries[..16].copy_from_slice(&partition_type);
         // Unique partition GUID (value is irrelevant to the probe).
         entries[16..32].copy_from_slice(&[0x11; 16]);
@@ -553,6 +678,15 @@ mod tests {
             entries[offset..offset + 2].copy_from_slice(&unit.to_le_bytes());
         }
         entries
+    }
+
+    fn gpt_entries(esp: bool) -> Vec<u8> {
+        let partition_type = if esp {
+            mixed_endian_guid(EXPECTED_ESP_TYPE_GUID)
+        } else {
+            LINUX_DATA_GUID
+        };
+        gpt_entries_with_type(partition_type)
     }
 
     fn gpt_header(
@@ -593,6 +727,55 @@ mod tests {
         write_bytes(path, &image);
     }
 
+    /// A 4Kn GPT: the header is at LBA1 (byte 4096) and entry LBAs scale by
+    /// 4096. The protective MBR still occupies the first 512 bytes of LBA0.
+    fn write_gpt_4kn_image(path: &Path, esp: bool) {
+        let entries = gpt_entries(esp);
+        let entries_crc = crc32fast::hash(&entries);
+        let header = gpt_header(2, 128, 128, entries_crc);
+        let mut image = mbr(&[MBR_TYPE_PROTECTIVE]);
+        image.resize(GPT_4KN_SECTOR_SIZE, 0);
+        image.extend(header);
+        image.resize(2 * GPT_4KN_SECTOR_SIZE, 0);
+        image.extend(entries);
+        image.resize(IMAGE_LEN, 0);
+        write_bytes(path, &image);
+    }
+
+    fn write_corrupt_gpt(path: &Path) {
+        let mut image = mbr(&[MBR_TYPE_PROTECTIVE]);
+        image.resize(IMAGE_LEN, 0); // no valid EFI PART header at LBA1
+        write_bytes(path, &image);
+    }
+
+    fn fat32_boot_sector() -> Vec<u8> {
+        let mut sector = vec![0u8; SECTOR_SIZE];
+        sector[0] = 0xEB;
+        sector[1] = 0x3C;
+        sector[2] = 0x90;
+        sector[3..11].copy_from_slice(b"MSDOS5.0");
+        sector[11..13].copy_from_slice(&512u16.to_le_bytes());
+        sector[13] = 8;
+        sector[14..16].copy_from_slice(&32u16.to_le_bytes());
+        sector[16] = 2;
+        sector[21] = 0xF8;
+        sector[32..36].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        sector[82..90].copy_from_slice(b"FAT32   ");
+        sector[510..512].copy_from_slice(&MBR_SIGNATURE);
+        sector
+    }
+
+    /// A partitionless FAT32 superfloppy whose boot code sets bytes in the
+    /// MBR entry area (including 0x83 at offset 450), the shape a naive MBR
+    /// parser misclassifies as a non-ESP Linux disk.
+    fn write_fat_superfloppy(path: &Path) {
+        let mut image = fat32_boot_sector();
+        image[446..510].fill(0x90);
+        image[450] = 0x83;
+        image.resize(IMAGE_LEN, 0);
+        write_bytes(path, &image);
+    }
+
     /// A GPT with one non-ESP Linux-data partition whose first sector is a
     /// FAT32 boot sector (the removable-media shape edk2 may still boot).
     fn write_gpt_fat_image(path: &Path) {
@@ -604,19 +787,7 @@ mod tests {
         image.extend(entries);
         image.resize(IMAGE_LEN, 0);
 
-        let mut boot_sector = vec![0u8; SECTOR_SIZE];
-        boot_sector[0] = 0xEB;
-        boot_sector[1] = 0x3C;
-        boot_sector[2] = 0x90;
-        boot_sector[3..11].copy_from_slice(b"MSDOS5.0");
-        boot_sector[11..13].copy_from_slice(&512u16.to_le_bytes());
-        boot_sector[13] = 8;
-        boot_sector[14..16].copy_from_slice(&32u16.to_le_bytes());
-        boot_sector[16] = 2;
-        boot_sector[21] = 0xF8;
-        boot_sector[82..90].copy_from_slice(b"FAT32   ");
-        boot_sector[510..512].copy_from_slice(&MBR_SIGNATURE);
-
+        let boot_sector = fat32_boot_sector();
         let offset = GPT_FIRST_PARTITION_LBA as usize * SECTOR_SIZE;
         image[offset..offset + SECTOR_SIZE].copy_from_slice(&boot_sector);
         write_bytes(path, &image);
@@ -675,6 +846,62 @@ mod tests {
             inspect_boot_disk(&path, None).unwrap(),
             EspVerdict::EspFound
         );
+    }
+
+    /// The ESP type GUID alone must be accepted even when the partition's
+    /// first sector has no FAT BPB label. The fixture type GUID is parsed
+    /// from the canonical string, independent of the production constant.
+    #[test]
+    fn gpt_esp_type_guid_alone_is_found_without_fat_label() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gpt-esp-no-fat-bpb.img");
+        let entries = gpt_entries_with_type(mixed_endian_guid(EXPECTED_ESP_TYPE_GUID));
+        let entries_crc = crc32fast::hash(&entries);
+        let header = gpt_header(2, 128, 128, entries_crc);
+        let mut image = mbr(&[MBR_TYPE_PROTECTIVE]);
+        image.extend(header);
+        image.extend(entries);
+        image.resize(IMAGE_LEN, 0);
+
+        let offset = GPT_FIRST_PARTITION_LBA as usize * SECTOR_SIZE;
+        assert!(
+            !has_fat_boot_sector_label(&image[offset..offset + SECTOR_SIZE]),
+            "fixture must not carry a FAT label so only the type GUID can match"
+        );
+        write_bytes(&path, &image);
+
+        assert_eq!(
+            inspect_boot_disk(&path, None).unwrap(),
+            EspVerdict::EspFound
+        );
+    }
+
+    #[test]
+    fn gpt_4kn_with_esp_is_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gpt-4kn-esp.img");
+        write_gpt_4kn_image(&path, true);
+
+        assert_eq!(
+            inspect_boot_disk(&path, None).unwrap(),
+            EspVerdict::EspFound
+        );
+    }
+
+    #[test]
+    fn fat_superfloppy_is_not_misread_as_mbr() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fat-superfloppy.img");
+        write_fat_superfloppy(&path);
+
+        let verdict = inspect_boot_disk(&path, None).unwrap();
+        assert!(
+            matches!(verdict, EspVerdict::NotApplicable { .. }),
+            "a partitionless FAT superfloppy must stay indeterminate: {verdict:?}"
+        );
+
+        let config = vm_config(Some(PathBuf::from("/firmware.fd")), vec![disk(path, None)]);
+        validate_firmware_boot_target(&config).unwrap();
     }
 
     #[test]
@@ -852,6 +1079,47 @@ mod tests {
             vec![disk(data, None), disk(boot, None)],
         );
         validate_firmware_boot_target(&config).unwrap();
+    }
+
+    #[test]
+    fn firmware_boot_esp_wins_over_a_corrupt_gpt_in_both_disk_orders() {
+        let dir = tempfile::tempdir().unwrap();
+        let esp = dir.path().join("esp.img");
+        let corrupt = dir.path().join("corrupt-gpt.img");
+        write_gpt_image(&esp, true);
+        write_corrupt_gpt(&corrupt);
+
+        for esp_first in [true, false] {
+            let disks = if esp_first {
+                vec![disk(esp.clone(), None), disk(corrupt.clone(), None)]
+            } else {
+                vec![disk(corrupt.clone(), None), disk(esp.clone(), None)]
+            };
+            let config = vm_config(Some(PathBuf::from("/firmware.fd")), disks);
+            validate_firmware_boot_target(&config).unwrap_or_else(|error| {
+                panic!("an ESP must win over another disk's probe error ({esp_first}): {error}")
+            });
+        }
+    }
+
+    #[test]
+    fn firmware_boot_esp_wins_over_a_missing_disk_in_both_disk_orders() {
+        let dir = tempfile::tempdir().unwrap();
+        let esp = dir.path().join("esp.img");
+        let missing = dir.path().join("missing.img");
+        write_gpt_image(&esp, true);
+
+        for esp_first in [true, false] {
+            let disks = if esp_first {
+                vec![disk(esp.clone(), None), disk(missing.clone(), None)]
+            } else {
+                vec![disk(missing.clone(), None), disk(esp.clone(), None)]
+            };
+            let config = vm_config(Some(PathBuf::from("/firmware.fd")), disks);
+            validate_firmware_boot_target(&config).unwrap_or_else(|error| {
+                panic!("an ESP must win over another disk's probe error ({esp_first}): {error}")
+            });
+        }
     }
 
     #[test]

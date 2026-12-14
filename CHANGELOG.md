@@ -10,16 +10,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **Firmware boot rejects raw images without an EFI system partition (#1032).**
-  Before creating a VM directory, socket, or VMM process, the agent inspects
-  the declared boot disks' partition tables. A create is refused with the
+  Before creating the VMM or its API socket, the agent inspects the declared
+  boot disks' partition tables; the transient runtime dir and prepared
+  volume/NIC sessions are unwound if it refuses. A create is refused with the
   typed `BOOT_ARTIFACT_MISSING_ESP` code only when every attached disk yields
   a definitive verdict and none exposes an ESP; a direct ext4 image is
-  definitive no-ESP evidence. An unreadable or malformed image fails with
+  definitive no-ESP evidence. An ESP on any disk wins over another disk's
+  probe error; with no ESP, an unreadable or malformed image fails with
   `BOOT_ARTIFACT_PROBE_FAILED`. If any disk is indeterminate (qcow2,
   partitionless/FAT-superfloppy, declared non-raw, or a GPT FAT-bootable
   partition), the create is accepted with a warning that bootability was not
-  proven, even if another disk has no ESP. This is an artifact-shape
-  preflight, not a boot guarantee and not a real-KVM qualification.
+  proven, even if another disk has no ESP. The parser also accepts a 4Kn GPT
+  header at byte 4096 (not KVM-qualified) and detects a FAT superfloppy from
+  its BPB before reading an MBR partition table. The legacy authority prefixes
+  the stable code into its status text and runtime `last_error`; those are
+  text, not a structured field.
 - **The agent retries enrollment instead of requiring a restart (#1035).**
   Startup uses bounded backoff and network deadlines, and the first control-plane
   connection retries a pending enrollment; the qual deploy now waits for the

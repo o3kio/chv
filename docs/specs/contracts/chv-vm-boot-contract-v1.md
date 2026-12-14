@@ -151,14 +151,26 @@ it.
 
 ### 6.1 Firmware boot image-shape preflight
 
-Before any VMM directory, socket, or process side effect, a firmware-boot
-create MUST inspect the declared boot artifacts. A create is refused only
-when **every** attached disk yields a definitive partition-table verdict
-(`ESP found` or `no ESP`) and none exposes an EFI system partition (ESP). If
-any attached disk is indeterminate, the create is accepted with a warning
-that bootability was not proven, even when another disk is a definitive
-no-ESP verdict: the boot volume may be the disk that was not inspected. An
-ESP on any disk accepts the target. Data disks are allowed to have none.
+A firmware-boot create MUST run this preflight before any VMM process or its
+API socket is created. The create's transient runtime directory and prepared
+volume/NIC sessions may already exist when the adapter refuses; the refusal
+MUST unwind them, so no VMM, API socket, or attachment is left behind.
+
+A create is refused only when **every** attached disk yields a definitive
+partition-table verdict (`ESP found` or `no ESP`) and none exposes an EFI
+system partition (ESP). Verdicts are applied in this order:
+
+1. an ESP on **any** disk accepts the target, even if another disk cannot be
+   probed;
+2. otherwise, a probe error on any disk refuses with
+   `BOOT_ARTIFACT_PROBE_FAILED`;
+3. otherwise, any indeterminate disk accepts the target with a warning that
+   bootability was not proven, even when another disk is a definitive no-ESP
+   verdict: the boot volume may be the disk that was not inspected;
+4. otherwise, every disk is a definitive no-ESP verdict, so the create is
+   refused with `BOOT_ARTIFACT_MISSING_ESP`.
+
+Data disks are allowed to have none.
 
 The inspection is bounded to partition-table metadata (LBA0, the GPT header,
 the GPT entry array, and a GPT partition's first sector for FAT detection).
@@ -170,10 +182,19 @@ It recognises:
 - a direct ext4 filesystem (magic `0xEF53` at offset 1024) as definitive
   no-ESP evidence, because ext4 cannot be an ESP.
 
+The GPT header is located at byte 512 for 512-byte logical sectors. If the
+signature is absent there, the parser also tries byte 4096 (4Kn) and scales
+the entry-array and partition LBAs by 4096. This is parser support only: 4Kn
+is not real-KVM qualified by this contract.
+
 The following shapes are **indeterminate**, not rejections:
 
 - a partitionless, zeroed, unknown, or FAT-like image other than a direct
-  ext4 filesystem (a FAT superfloppy may itself be an ESP);
+  ext4 filesystem (a FAT superfloppy may itself be an ESP). A plausible FAT
+  BPB at LBA0 (valid bytes-per-sector, power-of-two sectors-per-cluster,
+  non-zero reserved sectors, one or two FATs, and a non-zero total sector
+  count) plus the `0x55AA` signature is classified as a FAT superfloppy
+  before bytes `446..510` are interpreted as an MBR partition table;
 - a qcow2 container (magic or declared) or a disk with a declared non-raw
   image type;
 - an MBR partition of a FAT type;
@@ -191,11 +212,13 @@ The typed refusal codes are:
 
 | Code | Meaning | gRPC status |
 |---|---|---|
-| `BOOT_ARTIFACT_MISSING_ESP` | A raw partition table proves no ESP is present. | `FAILED_PRECONDITION` |
-| `BOOT_ARTIFACT_PROBE_FAILED` | The artifact is unreadable or the protective-MBR GPT is malformed/truncated. | `INTERNAL` |
+| `BOOT_ARTIFACT_MISSING_ESP` | Every attached disk is a definitive no-ESP verdict. | `FAILED_PRECONDITION` |
+| `BOOT_ARTIFACT_PROBE_FAILED` | No disk exposed an ESP, and at least one artifact was unreadable or a protective-MBR GPT was malformed/truncated. | `INTERNAL` |
 
 Both are deterministic pre-VMM refusals and MUST NOT be treated as retryable
-create failures.
+create failures. The legacy authority surfaces the code as a `"{code}:
+{display}"` prefix in its status message and runtime `last_error`; those
+surfaces are text, not a structured machine-typed field.
 
 This preflight is an artifact-shape inspection, not a boot guarantee: an
 image that exposes an ESP can still fail to boot, and this contract makes no

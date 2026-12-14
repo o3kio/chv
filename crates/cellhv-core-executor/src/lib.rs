@@ -50,11 +50,13 @@ pub enum RuntimeFailure {
     BootDidNotExecute,
     /// #1032: the firmware-boot image-shape preflight proved the raw boot
     /// image has no EFI system partition. A deterministic refusal that occurs
-    /// before any VMM side effect.
+    /// before the VMM process or its API socket is created; any prepared
+    /// runtime dir and volume/NIC sessions are unwound.
     BootArtifactMissingEsp,
     /// #1032: the firmware-boot image-shape preflight could not inspect the
-    /// image (unreadable or malformed partition table). Fail closed; the
-    /// image shape is unknown, so the create never reached the VMM.
+    /// image (unreadable or malformed partition table) and no other disk
+    /// exposed an ESP. Fail closed; the image shape is unknown, so no VMM is
+    /// created.
     BootArtifactProbeFailed,
     RuntimeUnavailable,
     Internal,
