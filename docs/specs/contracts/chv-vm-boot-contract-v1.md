@@ -542,9 +542,12 @@ The observation is a bounded liveness proof:
 - the console log must contain a Linux kernel banner (`Linux version`);
 - the banner must appear at or after the watermark recorded immediately before
   `vm.boot`, so output from an earlier boot generation is not evidence;
-- the agent polls the console for a bounded window of 15 seconds. This is a
-  liveness gate, not a boot-time SLO, and the window is not a qualified
-  latency;
+- the agent polls the console for a bounded window (default 60 seconds,
+  operator-configurable with the agent's `boot_liveness_timeout_secs` in the
+  range `1..=120`; `0` and larger values are refused at startup). The control
+  plane's legacy start/reboot dispatch deadline is 150 seconds, above the
+  maximum window. This is a liveness gate, not a boot-time SLO, and the window
+  is not a qualified latency;
 - the console-log generation boundary is ordered and generation-tagged. Every
   fresh boot (create's first boot, a start after a previous guest boot, a VMM
   respawn, and a reboot) owns a console generation. Generation is a property of

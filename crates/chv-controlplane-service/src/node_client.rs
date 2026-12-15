@@ -160,6 +160,12 @@ impl CircuitBreaker {
 /// in several places.
 pub(crate) const ADMINISTRATIVE_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Start/reboot dispatch bound. The legacy (non-core-managed) agent awaits
+/// the boot-liveness gate synchronously inside these two RPCs, so this must
+/// exceed `chv_config::MAX_BOOT_LIVENESS_TIMEOUT_SECS` plus the ordinary
+/// administrative headroom. Core-managed agents return at submit-ack.
+pub(crate) const LIFECYCLE_BOOT_RPC_TIMEOUT: Duration = Duration::from_secs(150);
+
 /// Run one agent RPC under an explicit deadline.
 ///
 /// The tonic status → [`ChvError`] mapping is shared by every deadline so a
@@ -807,7 +813,7 @@ impl NodeClient {
         let method = "start_vm";
         let span = tracing::info_span!("start_vm", operation_id);
         self.circuit_breaker.check(method)?;
-        let result = with_timeout(
+        let result = with_deadline(
             self.lifecycle
                 .start_vm(with_operation_id_metadata(
                     req,
@@ -817,6 +823,7 @@ impl NodeClient {
                 .instrument(span),
             "agent",
             method,
+            LIFECYCLE_BOOT_RPC_TIMEOUT,
         )
         .await;
         match &result {
@@ -895,7 +902,7 @@ impl NodeClient {
         let method = "reboot_vm";
         let span = tracing::info_span!("reboot_vm", operation_id);
         self.circuit_breaker.check(method)?;
-        let result = with_timeout(
+        let result = with_deadline(
             self.lifecycle
                 .reboot_vm(with_operation_id_metadata(
                     req,
@@ -905,6 +912,7 @@ impl NodeClient {
                 .instrument(span),
             "agent",
             method,
+            LIFECYCLE_BOOT_RPC_TIMEOUT,
         )
         .await;
         match &result {
@@ -2956,7 +2964,7 @@ mod tests {
     use super::{
         ensure_serial_not_revoked, volume_attach_spec_json, volume_create_spec_json,
         volume_delete_spec_json, with_deadline, with_operation_id_metadata, with_timeout, NfsSpec,
-        NodeClient, ADMINISTRATIVE_RPC_TIMEOUT,
+        NodeClient, ADMINISTRATIVE_RPC_TIMEOUT, LIFECYCLE_BOOT_RPC_TIMEOUT,
     };
     use chv_controlplane_store::{
         test_util::TestDb, CertificateRevocationRepository, NodeRepository, NodeUpsertInput,
@@ -2998,6 +3006,18 @@ mod tests {
             }
             other => panic!("expected a timeout, got {other:?}"),
         }
+    }
+
+    /// #1064: the legacy agent awaits the whole boot-liveness gate inside
+    /// start/reboot, so their dispatch deadline must cover the maximum
+    /// configured window plus ordinary administrative headroom.
+    #[test]
+    fn lifecycle_boot_rpc_timeout_covers_the_maximum_liveness_window() {
+        assert!(
+            LIFECYCLE_BOOT_RPC_TIMEOUT
+                >= Duration::from_secs(chv_config::MAX_BOOT_LIVENESS_TIMEOUT_SECS)
+                    + ADMINISTRATIVE_RPC_TIMEOUT
+        );
     }
 
     /// #959 PR 1: the copy seams accept a deadline past the administrative

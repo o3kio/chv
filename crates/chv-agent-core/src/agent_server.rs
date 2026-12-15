@@ -4715,9 +4715,13 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             }));
         }
 
-        let mut cache = self.cache.lock().await;
-        ControlPlaneClient::stale_generation_check(meta, &cache, "vm", &inner.vm_id)
-            .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        {
+            let cache = self.cache.lock().await;
+            ControlPlaneClient::stale_generation_check(meta, &cache, "vm", &inner.vm_id)
+                .map_err(|e| Status::failed_precondition(e.to_string()))?;
+        }
+        // The runtime reboot awaits the bounded boot-liveness gate; never hold
+        // the global cache lock across it (an unrelated request would queue).
         self.vm_runtime
             .reboot_vm(&inner.vm_id, Some(&meta.operation_id))
             .await
@@ -4733,16 +4737,18 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         self.vm_runtime
             .observe_generation(&inner.vm_id, &meta.desired_state_version)
             .await;
+        let mut cache = self.cache.lock().await;
         cache.observe_vm_generation(&inner.vm_id, &meta.desired_state_version);
         // As with `StartVm`: only a successful explicit reboot lifts the
         // lease fence; a failure keeps it.
         cache.clear_lease_fence(&inner.vm_id);
+        let observed_generation = cache.observed_generation.clone();
         self.persist_cache(&cache).await;
         Ok(Response::new(proto::AckResponse {
             result: Some(proto::ResultMeta {
                 operation_id: meta.operation_id.clone(),
                 status: "ok".to_string(),
-                node_observed_generation: cache.observed_generation.clone(),
+                node_observed_generation: observed_generation,
                 error_code: "".to_string(),
                 human_summary: "vm rebooted".to_string(),
                 receiver_url: String::new(),

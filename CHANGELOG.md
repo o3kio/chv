@@ -60,6 +60,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Boot-liveness waits 60 s by default and is operator-configurable (#1064).**
+  The #1032 gate kept a fixed 15 s window; the nested-KVM lab observed a
+  legitimate Ubuntu noble UEFI boot print its kernel banner at ~15.1 s, so a
+  create whose guest did execute was falsely reported `BOOT_DID_NOT_EXECUTE`.
+  The production default is now 60 s, and the agent's top-level
+  `boot_liveness_timeout_secs` overrides it (absent ⇒ 60; accepted range
+  `1..=120`, with `0` and larger values rejected as invalid config at startup
+  rather than silently clamped). The legacy start/reboot RPCs await the gate
+  synchronously, so their dispatch deadline is 150 s, above the maximum
+  window; the adapter's deadline uses `checked_add` and returns a typed
+  `InvalidArgument` rather than panicking on an unrepresentable test-seam
+  duration. The pending generation is recorded before the first console poll,
+  so a caller cancelled by a control-plane deadline leaves the already-running
+  retry something to re-probe instead of returning idempotent success. Both
+  agent adapter constructions wire the configured value. The gate remains
+  fail-closed: a timeout still returns the typed `BOOT_DID_NOT_EXECUTE` and
+  retains the VMM and its attached storage.
 - **Firmware boot rejects raw images without an EFI system partition (#1032).**
   Before creating the VMM or its API socket, the agent inspects the declared
   boot disks' partition tables; the transient runtime dir and prepared
@@ -110,7 +127,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that was deleted for passing legs.
 - **A start no longer reports `Running` without observing guest execution
   (#1032).** After a fresh boot — create's first boot, a normal start, a
-  reboot, and a VMM respawn — the agent now waits up to 15 s for a Linux
+  reboot, and a VMM respawn — the agent now waits up to the configured
+  boot-liveness window (60 s by default) for a Linux
   kernel banner (`Linux version`) at or after an ordered boot watermark on the
   serial console. Console data is generation-tagged: every fresh boot advances
   a shared generation and flushes the writer, which drops any message whose
@@ -168,7 +186,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   remains `Unknown`. An already-running VM keeps idempotent success unless a
   previous start of the same VMM generation timed out, in which case one
   non-blocking re-probe runs over a fixed console range and bounded byte
-  budget. The 15 s window is a liveness gate, not a boot SLO or
+  budget. The boot-liveness window is a liveness gate, not a boot SLO or
   userspace-readiness check, and this is not a production/KVM qualification
   claim.
 

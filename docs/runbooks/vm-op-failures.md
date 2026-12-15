@@ -124,8 +124,11 @@ listener and console are absent. Do not expect a legacy task record.
      failures are reported through the operation journal, not this marker.
    - `guest execution was not observed on the serial console within the boot
      liveness window` — the fresh boot was accepted by the VMM but no Linux
-     kernel banner appeared within 15 s. The start fails with the typed
-     `BOOT_DID_NOT_EXECUTE` code; the VM and its attached storage are retained
+     kernel banner appeared within the boot-liveness window (60 s by default;
+     the agent's `boot_liveness_timeout_secs` accepts `1..=120`, and the legacy
+     start/reboot dispatch deadline is 150 s, above the maximum window). The
+     start fails with the typed `BOOT_DID_NOT_EXECUTE` code; the VM and its
+     attached storage are retained
      for delete or retry. Inspect `console.log` below.
    - `vmm process exited, re-spawning` — the VMM died; the adapter is trying
      to recover.

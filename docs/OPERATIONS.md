@@ -687,8 +687,11 @@ in [`docs/runbooks/multi-host-pki.md`](runbooks/multi-host-pki.md).
 
 A start that fails with `BOOT_DID_NOT_EXECUTE` means the VMM accepted the boot
 and reports Running/Paused, but no Linux kernel banner (`Linux version`)
-appeared on the serial console within the 15 s liveness window. The VMM and its
-attached storage are retained; the start is not a healthy success. Check
+appeared on the serial console within the boot-liveness window (60 s by
+default; the agent's `boot_liveness_timeout_secs` accepts `1..=120`). The
+control plane's legacy start/reboot dispatch deadline is 150 s, above the
+maximum window. The VMM and its attached storage are retained; the start is
+not a healthy success. Check
 `/var/lib/chv/agent/vms/<VM_ID>/console.log` and `vm.info`, then either retry
 the start (a same-generation retry re-probes once without blocking) or delete
 the retained VM. The banner proves guest execution began; it is not a userspace
