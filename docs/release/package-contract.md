@@ -127,7 +127,7 @@ Web UI in package mode".
 
 > **Note:** `chvctl` is not included in `chv-node` to avoid file conflicts. Operators who want the CLI on a node should install `chvctl` separately.
 
-> **Rationale:** The agent unit keeps `Wants=chv-controlplane.service` and `After=... chv-controlplane.service ...` so a single-host install starts the control plane first. On an agent-only node the packaged control-plane unit is gated by `ConditionPathExists=/etc/chv/controlplane.toml`; without that config it is skipped as inert (not failed, and `Restart=on-failure` does not apply), so the agent's `Wants=` is a clean no-op there and no drop-in is needed.
+> **Rationale:** The agent unit is ordered `After=... chv-controlplane.service ...` but does not pull the control plane in: `Wants=` lists only `chv-stord.service` and `chv-nwd.service`. Single-host installs are unaffected because the installer enables and starts `chv-controlplane` itself. Because the `chv-controlplane` package ships `/etc/chv/controlplane.toml` as `config|noreplace`, a host with every package installed would satisfy any config condition, so removing the pull-in is the primary fix; `ConditionPathExists=/etc/chv/controlplane.toml` on the packaged control-plane unit is defense in depth for role-installed agent-only hosts that have the unit but no config (skipped as inert, not failed, with `Restart=on-failure` not applying). No drop-in is needed.
 
 **Scripts:**
 - `postinstall`: `packaging/scripts/postinstall.sh`

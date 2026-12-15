@@ -197,8 +197,10 @@ reference `/etc/chv/chv.yaml`).
 
 ### 5. Restart in order
 
-On a single-host install, start the control plane first so it can run migrations
-and serve the API, then the node daemons, then the agent:
+The agent unit is ordered `After=chv-controlplane.service` but does not pull the
+control plane in: its `Wants=` lists only `chv-stord.service` and
+`chv-nwd.service`. On a control-plane host, start the control plane first so it
+can run migrations and serve the API, then the node daemons, then the agent:
 
 ```bash
 sudo systemctl restart chv-controlplane
@@ -209,18 +211,26 @@ sudo systemctl restart chv-stord chv-nwd
 sudo systemctl restart chv-agent
 ```
 
-The control-plane restart and its `/health` check apply to the control-plane
-host only. On an agent-only host (a multi-host node that runs `chv-node` but not
-`chv-controlplane`) there is no `/etc/chv/controlplane.toml`, so the
-control-plane unit's `ConditionPathExists=` makes it inert: restarting it is a
-clean no-op (the unit is skipped, not failed, and `Restart=on-failure` does not
-apply), and the `/health` check has nothing to query. Skip both and restart only
+A single-host install is unaffected by the missing pull-in: the installer
+enables and starts `chv-controlplane` itself. The control-plane restart and its
+`/health` check apply to the control-plane host only. On an agent-only host (a
+multi-host node that runs `chv-node` but not `chv-controlplane`) the control
+plane must stay down; skip its restart and the `/health` check, and restart only
 the node daemons and the agent:
 
 ```bash
 sudo systemctl restart chv-stord chv-nwd
 sudo systemctl restart chv-agent
 ```
+
+Role-installed agent-only hosts may still ship the control-plane unit without
+`/etc/chv/controlplane.toml`; its `ConditionPathExists=` makes it inert there, so
+restarting it is a clean no-op (the unit is skipped, not failed, and
+`Restart=on-failure` does not apply). That condition is defense in depth, not
+the primary guard: the `chv-controlplane` package ships
+`/etc/chv/controlplane.toml` as `config|noreplace`, so a host with every package
+installed would satisfy it. Keeping the control plane out of the agent's
+`Wants=` is what keeps it stopped on an agent-only host.
 
 Do **not** start `chv-agent` before `chv-nwd`. The agent's startup replay must
 reach the new nwd; this is required for the rc.7 → rc.8+ transition below and

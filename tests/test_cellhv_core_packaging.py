@@ -129,13 +129,12 @@ class CellHvCorePackagingTests(unittest.TestCase):
         self.assertNotIn("ExecStartPost=", standalone)
 
     def test_controlplane_units_are_inert_without_their_config(self):
-        # #1066: chv-agent.service Wants=/After= chv-controlplane.service so a
-        # single-host install starts the control plane first. Agent-only nodes
-        # have no /etc/chv/controlplane.toml; without a condition systemd
-        # pulled the unit in, it exited 1 on the missing config, and
-        # Restart=on-failure looped it (restart counter ~29 739 in the lab).
-        # A failed ConditionPathExists skips the unit as inactive (not failed)
-        # and does not apply Restart=, so start/restart is a clean no-op.
+        # #1066: the packaged control-plane unit must be inert when its config
+        # is absent (role-installed agent-only hosts that have the unit but no
+        # /etc/chv/controlplane.toml). A failed ConditionPathExists skips the
+        # unit as inactive (not failed) and does not apply Restart=, so
+        # start/restart is a clean no-op instead of the lab's ~29 739-restart
+        # crash loop on the missing config.
         directive = "ConditionPathExists=/etc/chv/controlplane.toml"
         packaged = (ROOT / "packaging/systemd/chv-controlplane.service").read_text()
         standalone = (ROOT / "docs/examples/systemd/chv-controlplane.service").read_text()
@@ -151,10 +150,14 @@ class CellHvCorePackagingTests(unittest.TestCase):
             "the packaged and example control-plane units must stay aligned",
         )
 
-    def test_agent_unit_keeps_single_host_controlplane_ordering(self):
-        # The inert control-plane condition must not regress the single-host
-        # ordering: the agent still pulls the control plane in and starts after
-        # it. On an agent-only node the condition makes that a no-op.
+    def test_agent_unit_orders_controlplane_without_pulling_it_in(self):
+        # #1066 follow-up: ordering is the whole contract; the agent must not
+        # pull the control plane in. chv-controlplane ships
+        # /etc/chv/controlplane.toml as config|noreplace, so on a host with
+        # every package installed the condition is TRUE and a Wants= pull-in
+        # still starts a control plane the node should not run. Single-host
+        # installs are unaffected because the installer enables and starts
+        # chv-controlplane itself.
         for relative in (
             "packaging/systemd/chv-agent.service",
             "docs/examples/systemd/chv-agent.service",
@@ -166,10 +169,15 @@ class CellHvCorePackagingTests(unittest.TestCase):
                 unit,
                 relative,
             )
-            self.assertIn(
-                "Wants=chv-controlplane.service chv-stord.service chv-nwd.service",
-                unit,
-                relative,
+            wants_lines = [
+                line for line in unit.splitlines() if line.startswith("Wants=")
+            ]
+            self.assertEqual(len(wants_lines), 1, f"{relative}: {wants_lines}")
+            wanted = set(wants_lines[0].removeprefix("Wants=").split())
+            self.assertEqual(
+                wanted,
+                {"chv-stord.service", "chv-nwd.service"},
+                f"{relative} must not pull in the control plane",
             )
 
     def test_agent_unit_allows_the_vm_nic_device(self):
