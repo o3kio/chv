@@ -129,22 +129,35 @@ sha256sum -c --ignore-missing SHA256SUMS
 
 `--ignore-missing` checks the files you downloaded and skips the other
 artifacts listed in `SHA256SUMS` (the release also carries a guest monitoring
-agent package). To verify signatures as well as checksums, follow
+agent package). Download `chv-controlplane` only for the control-plane host;
+agent-only hosts need only `chv-node` and `chvctl` (step 3 lists the packages
+for each role). To verify signatures as well as checksums, follow
 [Verify Release Artifacts](../release/verify-release-artifacts.md).
 
 ### 2. Stop the services (required before replacing binaries)
 
 Stopping is part of the same-build contract: the control plane and agent must
 not run from different builds. If you already stopped them for the backup, skip
-this. Stop in reverse dependency order:
+this. Stop in reverse dependency order, using the list for the host's role.
+
+Control-plane host (including a single-host install):
 
 ```bash
 sudo systemctl stop chv-agent chv-stord chv-nwd chv-controlplane
 ```
 
+Agent-only host (no control-plane package):
+
+```bash
+sudo systemctl stop chv-agent chv-stord chv-nwd
+```
+
+An agent-only host never runs `chv-controlplane`; its unit is inert there
+without `/etc/chv/controlplane.toml`, so there is nothing to stop.
+
 ### 3. Install over the existing version
 
-Debian / Ubuntu:
+Control-plane host (including a single-host install), Debian / Ubuntu:
 
 ```bash
 sudo dpkg -i "chv-controlplane_${ASSET_VERSION}_amd64.deb" \
@@ -155,7 +168,17 @@ sudo dpkg -i "chv-controlplane_${ASSET_VERSION}_amd64.deb" \
 sudo apt-get install -f
 ```
 
-RPM:
+Agent-only host, Debian / Ubuntu:
+
+```bash
+sudo dpkg -i "chv-node_${ASSET_VERSION}_amd64.deb" \
+             "chvctl_${ASSET_VERSION}_amd64.deb"
+
+# Resolve any missing dependency
+sudo apt-get install -f
+```
+
+Control-plane host (including a single-host install), RPM:
 
 ```bash
 # dnf resolves the node package's runtime dependencies (dnsmasq, qemu-img).
@@ -166,6 +189,22 @@ sudo dnf install -y "./chv-controlplane-${ASSET_VERSION}-1.x86_64.rpm" \
 # If dnf reports a missing dependency, install it and re-run the command:
 # sudo dnf install -y <missing-package>
 ```
+
+Agent-only host, RPM:
+
+```bash
+# dnf resolves the node package's runtime dependencies (dnsmasq, qemu-img).
+sudo dnf install -y "./chv-node-${ASSET_VERSION}-1.x86_64.rpm" \
+                   "./chvctl-${ASSET_VERSION}-1.x86_64.rpm"
+
+# If dnf reports a missing dependency, install it and re-run the command:
+# sudo dnf install -y <missing-package>
+```
+
+`/etc/chv/controlplane.toml` ships with the `chv-controlplane` package as
+`config|noreplace`; installing that package on a host you do not intend to be
+the control plane creates the config the unit's condition keys on, so install it
+only on the control-plane host.
 
 `dpkg -i` installs the new package over the existing one; it does not enforce
 an upgrade order, and a downgrade is allowed but unqualified. `dnf install
@@ -181,7 +220,8 @@ All `/etc/chv/*.toml` files and `/etc/chv/chv.yaml` are shipped as
 `config|noreplace`. Existing files are not silently replaced with the packaged
 examples. New keys and sections must be merged by hand; check the target
 release's notes and the example configs it ships (the packages include a
-reference `/etc/chv/chv.yaml`).
+reference `/etc/chv/chv.yaml`). `/etc/chv/controlplane.toml` only exists on the
+control-plane host, so its conffile merge notes below apply there.
 
 - **Debian/Ubuntu:** `dpkg` may prompt when a conffile you edited differs from
   the new packaged one. Keep your version and merge new keys manually. For a
@@ -199,8 +239,11 @@ reference `/etc/chv/chv.yaml`).
 
 The agent unit is ordered `After=chv-controlplane.service` but does not pull the
 control plane in: its `Wants=` lists only `chv-stord.service` and
-`chv-nwd.service`. On a control-plane host, start the control plane first so it
-can run migrations and serve the API, then the node daemons, then the agent:
+`chv-nwd.service`.
+
+Control-plane host (including a single-host install): start the control plane
+first so it can run migrations and serve the API, then the node daemons, then
+the agent:
 
 ```bash
 sudo systemctl restart chv-controlplane
@@ -212,11 +255,11 @@ sudo systemctl restart chv-agent
 ```
 
 A single-host install is unaffected by the missing pull-in: the installer
-enables and starts `chv-controlplane` itself. The control-plane restart and its
-`/health` check apply to the control-plane host only. On an agent-only host (a
-multi-host node that runs `chv-node` but not `chv-controlplane`) the control
-plane must stay down; skip its restart and the `/health` check, and restart only
-the node daemons and the agent:
+enables and starts `chv-controlplane` itself.
+
+Agent-only host (no control-plane package): the control plane must stay down;
+skip its restart and the `/health` check, and restart only the node daemons and
+the agent:
 
 ```bash
 sudo systemctl restart chv-stord chv-nwd
@@ -232,9 +275,10 @@ the primary guard: the `chv-controlplane` package ships
 installed would satisfy it. Keeping the control plane out of the agent's
 `Wants=` is what keeps it stopped on an agent-only host.
 
-Do **not** start `chv-agent` before `chv-nwd`. The agent's startup replay must
-reach the new nwd; this is required for the rc.7 → rc.8+ transition below and
-is the safe order for every later upgrade too.
+Do **not** start `chv-agent` before `chv-nwd`, on either role. The agent's
+startup replay must reach the new nwd; this is required for the rc.7 → rc.8+
+transition below and is the safe order for both roles on every later upgrade
+too.
 
 The control plane and agent must be the **same build**. The create-failure
 contract added with #1036/#1042 relies on both sides understanding
@@ -242,10 +286,10 @@ contract added with #1036/#1042 relies on both sides understanding
 storage, and the control plane must retain the boot volume instead of releasing
 it as never materialised. An older control plane cannot honour that; it treats
 the failure as generic and detaches the boot volume. Replacing binaries while
-services are still running is therefore unsupported — stop all services first
-(step 2), replace the packages, then restart in the order above. Do not run a
-new agent against an old control plane. `scripts/quick-install.sh` stops all
-four services on the upgrade path before installing the new packages, so a
+services are still running is therefore unsupported — stop the host's services
+first (step 2), replace the packages, then restart in the order above. Do not
+run a new agent against an old control plane. `scripts/quick-install.sh` stops
+all four services on the upgrade path before installing the new packages, so a
 documented re-run does not enter the mixed-build window.
 
 On an `install.sh` host, nginx does not need a restart unless its own
