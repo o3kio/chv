@@ -735,6 +735,24 @@ impl CloudHypervisorCoreRuntime {
         // not release the boot volume as "never materialised" (#1036/#1015).
         if definition.requested_power_state == RequestedPowerState::Running {
             if let Err(failure) = self.boot_guest_with_fence(vm_id, op_id).await {
+                // #1032 review: a fail-closed console generation barrier
+                // (`RuntimeUnavailable`) is a RETRYABLE lifecycle failure that
+                // deliberately never issued `vm.boot`. Preserve it instead of
+                // collapsing it into the terminal `BOOT_DID_NOT_EXECUTE`
+                // verdict; the side-effect handles are still retained so a
+                // retry/delete can drain the materialised VMM and storage.
+                // Every other boot failure keeps the #1036/#1015
+                // `BOOT_DID_NOT_EXECUTE` retention contract.
+                if matches!(failure, RuntimeFailure::RuntimeUnavailable) {
+                    warn!(
+                        vm_id,
+                        operation_id = op_id,
+                        "VM create materialised the VMM and storage but the console generation \
+                         barrier failed before boot; retaining the VMM/storage and reporting the \
+                         retryable runtime-unavailable failure"
+                    );
+                    return Err(failure);
+                }
                 warn!(
                     vm_id,
                     operation_id = op_id,

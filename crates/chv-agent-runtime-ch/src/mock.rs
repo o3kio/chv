@@ -383,6 +383,11 @@ pub struct MockCloudHypervisorAdapter {
     /// [`BootObservation::Observed`] (the real adapter's console-proven path);
     /// tests set [`BootObservation::Unobservable`] to model serial `Off`/`Null`.
     pub start_outcome: Arc<Mutex<BootObservation>>,
+    /// When true, `start_vm` fails with the retryable
+    /// `ChvError::BackendUnavailable` the real adapter uses for a console
+    /// generation barrier that could not be acknowledged. The boot was never
+    /// issued; the VMM/storage stay materialised. Per-instance state.
+    pub start_backend_unavailable: Arc<Mutex<bool>>,
     /// One-shot `start_vm` failure with `ChvError::NotFound`, modelling a
     /// dead VMM process whose runtime state was lost. The reconciler treats
     /// the "not found" text as a re-create trigger; consumed on use.
@@ -573,6 +578,12 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
             return Err(ChvError::NotFound {
                 resource: "vm".to_string(),
                 id: vm_id.to_string(),
+            });
+        }
+        if *self.start_backend_unavailable.lock().unwrap() {
+            return Err(ChvError::BackendUnavailable {
+                backend: "console-log".to_string(),
+                reason: "forced console generation barrier failure (mock)".to_string(),
             });
         }
         if *self.fail_start.lock().unwrap() {

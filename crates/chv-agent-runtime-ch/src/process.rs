@@ -838,6 +838,28 @@ struct PendingBootLiveness {
     watermark: u64,
 }
 
+/// The console generation a fresh boot/reboot operates on.
+///
+/// A same-VMM fresh boot advances the shared generation and retires the
+/// previous broadcaster; its fixed producer generation keeps any late read
+/// tagged stale. A `Created` VMM has never booted a guest, so its
+/// create-established capture is still the current producer and is kept
+/// (`previous == None`).
+struct ConsoleGeneration {
+    /// The producer generation this boot operates on.
+    fanout: ConsoleFanout,
+    broadcaster_alive: Arc<AtomicBool>,
+    /// The producer generation this one replaced, if any. Kept so a failed
+    /// reboot (which never took effect) can restore the still-running guest's
+    /// live console capture instead of leaving it retired.
+    previous: Option<PreviousConsoleGeneration>,
+}
+
+struct PreviousConsoleGeneration {
+    generation: u64,
+    broadcaster_alive: Arc<AtomicBool>,
+}
+
 struct VmProcess {
     api_socket: std::path::PathBuf,
     child: VmmChild,
@@ -1249,18 +1271,166 @@ impl ProcessCloudHypervisorAdapter {
         }
     }
 
-    /// Establish an ordered console.log generation boundary for `vm_id` (the
-    /// LIVE entry's fan-out). Returns `false` only when the writer did not
-    /// acknowledge within the bound (or the log is closed); callers log that.
-    async fn flush_console_log(&self, vm_id: &str) -> bool {
-        let fanout = {
-            let vms = self.vms.read().await;
-            vms.get(vm_id).map(|proc| proc.console_fanout.clone())
-        };
-        match fanout {
-            Some(fanout) => fanout.flush(CONSOLE_LOG_FLUSH_TIMEOUT).await,
-            None => true,
+    /// Fail-closed lifecycle error for an unprovable console generation
+    /// boundary. `BACKEND_UNAVAILABLE` maps to `RuntimeFailure::RuntimeUnavailable`
+    /// in Core, so the control plane observes/retries the operation, and the
+    /// VMM/storage are retained (the boot/reboot was never issued).
+    fn console_barrier_error(&self, vm_id: &str, phase: &str) -> ChvError {
+        ChvError::BackendUnavailable {
+            backend: "console-log".to_string(),
+            reason: format!(
+                "vm {vm_id}: the console.log writer did not acknowledge the {phase} \
+                 generation barrier within {} ms; no boot was issued and the VMM/storage \
+                 were retained",
+                CONSOLE_LOG_FLUSH_TIMEOUT.as_millis()
+            ),
         }
+    }
+
+    /// Latent fail-open guard: a capture-enabled fresh boot without a
+    /// generation boundary must never be reported as `Observed`.
+    fn missing_console_generation_error(&self, vm_id: &str) -> ChvError {
+        ChvError::BackendUnavailable {
+            backend: "console-log".to_string(),
+            reason: format!(
+                "vm {vm_id}: a capture-enabled fresh boot did not establish a console \
+                 generation; refusing to report guest execution as observed"
+            ),
+        }
+    }
+
+    /// Latent fail-open guard shared by start/reboot: capture-enabled means a
+    /// console generation MUST have been established. Returns the generation
+    /// unchanged otherwise.
+    fn require_capture_generation<T>(
+        &self,
+        vm_id: &str,
+        capture_enabled: bool,
+        generation: Option<T>,
+    ) -> Result<Option<T>, ChvError> {
+        if capture_enabled && generation.is_none() {
+            return Err(self.missing_console_generation_error(vm_id));
+        }
+        Ok(generation)
+    }
+
+    /// Wait (bounded) for a retired generation's broadcaster to stand down.
+    /// The generation bump already makes any late byte harmless; this wait
+    /// only narrows the window and keeps log ordering deterministic.
+    async fn wait_for_broadcaster_stand_down(&self, vm_id: &str, alive: &Arc<AtomicBool>) {
+        let deadline = std::time::Instant::now() + CONSOLE_GENERATION_RETIRE_TIMEOUT;
+        while alive.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        if alive.load(Ordering::SeqCst) {
+            warn!(
+                vm_id = %vm_id,
+                "previous console broadcaster did not stand down within the retire window; \
+                 its retired generation makes any late read harmless"
+            );
+        }
+    }
+
+    /// Establish the next console generation for a fresh boot/reboot of the
+    /// SAME VMM. The current broadcaster is retired, the shared generation is
+    /// advanced, and the writer is flushed so every pre-boundary byte is
+    /// ordered before the new watermark. The old producer cannot leak into the
+    /// new boot: its generation was fixed at spawn, so anything it reads after
+    /// the bump is tagged stale and dropped by the writer (and it stands down
+    /// instead of reconnecting). The caller starts a new-generation
+    /// broadcaster at the right point for the boot kind.
+    ///
+    /// `force_socket_eof` wakes and retires the old broadcaster for a boot of a
+    /// STOPPED guest. A reboot passes `false` (SHUT_RD would make the live
+    /// peer's writes fail) and forces the EOF after the VMM tears the peer down.
+    ///
+    /// Fails closed (retryable) when the writer cannot acknowledge the barrier;
+    /// the boundary is rolled back and no boot may be issued.
+    async fn begin_console_generation(
+        &self,
+        vm_id: &str,
+        force_socket_eof: bool,
+    ) -> Result<Option<ConsoleGeneration>, ChvError> {
+        let (fanout, old_alive, transport, old_generation) = {
+            let vms = self.vms.read().await;
+            let Some(proc) = vms.get(vm_id) else {
+                return Ok(None);
+            };
+            (
+                proc.console_fanout.clone(),
+                proc.broadcaster_alive.clone(),
+                proc.serial_transport.clone(),
+                proc.console_fanout.current_generation_snapshot(),
+            )
+        };
+        // Retire the PRODUCER first: after this no send from the old
+        // generation can enqueue a byte, regardless of the writer queue.
+        fanout.retire();
+        if force_socket_eof && matches!(transport, SerialTransport::Socket(_)) {
+            // The guest is stopped, so SHUT_RD is safe. It wakes the parked
+            // reader so the old broadcaster actually stands down before the
+            // caller connects the new generation's reader.
+            let fd = {
+                let vms = self.vms.read().await;
+                vms.get(vm_id).map(|proc| proc.console_io.as_raw_fd())
+            };
+            if let Some(fd) = fd {
+                let _ = nix::sys::socket::shutdown(fd, nix::sys::socket::Shutdown::Read);
+            }
+            self.wait_for_broadcaster_stand_down(vm_id, &old_alive)
+                .await;
+        }
+        // Bump before the barrier so queued pre-bump bytes are dropped by the
+        // writer instead of being persisted behind the new watermark.
+        fanout.bump_generation();
+        if !fanout.flush(CONSOLE_LOG_FLUSH_TIMEOUT).await {
+            // No boot has been issued. Roll the boundary back so a
+            // still-running guest keeps its console producer; the caller
+            // returns the retryable failure and must not boot.
+            fanout.restore_generation(old_generation);
+            fanout.unretire();
+            return Err(self.console_barrier_error(vm_id, "pre-boot"));
+        }
+        // The old producer is excluded by its fixed generation, so the shared
+        // sinks/writer can carry the new boot. A fresh liveness handle lets the
+        // new-generation reader spawn without the retired task's guard
+        // interfering.
+        fanout.unretire();
+        let broadcaster_alive = Arc::new(AtomicBool::new(false));
+        {
+            let mut vms = self.vms.write().await;
+            if let Some(proc) = vms.get_mut(vm_id) {
+                proc.broadcaster_alive = broadcaster_alive.clone();
+            }
+        }
+        Ok(Some(ConsoleGeneration {
+            fanout,
+            broadcaster_alive,
+            previous: Some(PreviousConsoleGeneration {
+                generation: old_generation,
+                broadcaster_alive: old_alive,
+            }),
+        }))
+    }
+
+    /// Undo a boot boundary whose request provably never took effect (a failed
+    /// reboot, where the old guest keeps running on its old console
+    /// connection). The shared generation is restored and the previous
+    /// liveness handle put back so the still-live producer resumes. Bytes read
+    /// during the brief retired window are lost, which is harmless: no new boot
+    /// happened.
+    async fn rollback_console_generation(&self, vm_id: &str, generation: &ConsoleGeneration) {
+        let Some(previous) = &generation.previous else {
+            return;
+        };
+        {
+            let mut vms = self.vms.write().await;
+            if let Some(proc) = vms.get_mut(vm_id) {
+                proc.broadcaster_alive = previous.broadcaster_alive.clone();
+            }
+        }
+        generation.fanout.restore_generation(previous.generation);
+        generation.fanout.unretire();
     }
 
     /// Retire the console capture (broadcaster + writer) of the generation
@@ -1269,11 +1439,19 @@ impl ProcessCloudHypervisorAdapter {
     /// the dead VMM could otherwise append an old `Linux version` line after
     /// the watermark. Removing the map entry also makes the old broadcaster's
     /// reconnect path stand down instead of adopting the new listener.
-    async fn retire_console_generation(&self, vm_id: &str) {
+    ///
+    /// Fail closed: if the old writer cannot prove the boundary, the entry is
+    /// restored (with a fresh writer) and the caller must not spawn a new VMM.
+    async fn retire_console_generation(&self, vm_id: &str) -> Result<Option<VmProcess>, ChvError> {
         let old = self.vms.write().await.remove(vm_id);
         let Some(old) = old else {
-            return;
+            return Ok(None);
         };
+        // Retire the PRODUCER before waking its reader: once retired, its
+        // broadcaster stands down on EOF instead of reconnecting to (and
+        // stealing) the replacement VMM's listener, and no send can enqueue a
+        // byte behind the new watermark.
+        old.console_fanout.retire();
         if matches!(old.serial_transport, SerialTransport::Socket(_)) {
             // The VMM generation is already proven dead; force the parked
             // reader to observe EOF so its broadcaster exits instead of
@@ -1283,24 +1461,38 @@ impl ProcessCloudHypervisorAdapter {
                 nix::sys::socket::Shutdown::Read,
             );
         }
-        let deadline = std::time::Instant::now() + CONSOLE_GENERATION_RETIRE_TIMEOUT;
-        while old.broadcaster_alive.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        if old.broadcaster_alive.load(Ordering::SeqCst) {
-            warn!(
-                vm_id = %vm_id,
-                "previous console broadcaster did not stand down within the retire window; retiring its fan-out so any late read is discarded"
-            );
-        }
-        // Prove the boundary: after this returns, no old-generation producer
-        // can enqueue another byte. The flush below then covers everything it
-        // managed to send before retirement.
-        old.console_fanout.retire();
+        self.wait_for_broadcaster_stand_down(vm_id, &old.broadcaster_alive)
+            .await;
+        // Prove the boundary: bump before the barrier, so queued pre-bump data
+        // is dropped and any late read is tagged stale.
+        old.console_fanout.bump_generation();
         if !old.console_fanout.flush(CONSOLE_LOG_FLUSH_TIMEOUT).await {
-            warn!(
-                vm_id = %vm_id,
-                "previous console.log writer did not acknowledge the generation barrier within the bound"
+            self.restore_retired_console_generation(vm_id, old).await;
+            return Err(self.console_barrier_error(vm_id, "re-spawn"));
+        }
+        // The retired entry is returned so the caller can put it back if the
+        // replacement VMM cannot be materialised: a failed re-spawn must keep
+        // the VM tracked for retry/stop/delete.
+        Ok(Some(old))
+    }
+
+    /// Put a retired-but-unflushed entry back so a failed re-spawn retains the
+    /// VMM/storage for the retry. Its old writer is wedged, so a fresh
+    /// generation writer is installed for the surviving entry.
+    async fn restore_retired_console_generation(&self, vm_id: &str, mut old: VmProcess) {
+        let log_path = old.api_socket.parent().map(vm_console_log);
+        let current_generation = old.console_fanout.current_generation_handle();
+        let (fanout, log_rx) = ConsoleFanout::with_generation(Vec::new(), current_generation);
+        old.console_fanout = fanout.clone();
+        old.broadcaster_alive = Arc::new(AtomicBool::new(false));
+        self.vms.write().await.insert(vm_id.to_string(), old);
+        if let Some(log_path) = log_path {
+            Self::spawn_console_log_writer(
+                vm_id,
+                log_rx,
+                log_path,
+                ConsoleLogMode::Append,
+                fanout.current_generation_handle(),
             );
         }
     }
@@ -3941,12 +4133,13 @@ async fn run_genisoimage(
 /// nothing else in between, and a park inside the fan-out would
 /// truncate CH v53.0's pre-connect backlog flush (upstream #8322 —
 /// see `drain_console_endpoint`).
-/// One message on the console.log persistence feed. Data is lossless and
-/// ordered; `Flush` is an ordered barrier: the writer acknowledges only after
-/// every earlier data message has been written, which lets lifecycle establish
-/// a boot-generation boundary before sampling the console watermark.
+/// One message on the console.log persistence feed. Data is generation-tagged
+/// and lossless; `Flush` is an ordered barrier: the writer acknowledges only
+/// after every earlier data message has been written or dropped as stale,
+/// which lets lifecycle establish a boot-generation boundary before sampling
+/// the console watermark.
 enum ConsoleLogMessage {
-    Data(Vec<u8>),
+    Data { generation: u64, data: Vec<u8> },
     Flush(tokio::sync::oneshot::Sender<()>),
 }
 
@@ -3960,11 +4153,18 @@ struct ConsoleFanout {
     live_tx: tokio::sync::broadcast::Sender<Vec<u8>>,
     /// In-memory scrollback (last [`CONSOLE_SCROLLBACK_BYTES`]).
     scrollback: Arc<std::sync::RwLock<Vec<u8>>>,
-    /// #1032: set when this fan-out's VMM generation is retired. Sends take
-    /// the read side; retirement takes the write side, so once [`Self::retire`]
-    /// returns no producer can enqueue another byte. Together with the ordered
-    /// flush barrier this proves an old generation's broadcast cannot append
-    /// pre-barrier bytes after the new generation's watermark.
+    /// #1032: the current boot/console generation, shared by every producer
+    /// of this VM. The broadcaster snapshots it at spawn and tags each drained
+    /// slice with that fixed producer generation; lifecycle bumps it at a boot
+    /// boundary and the writer drops any `Data` whose producer generation is
+    /// stale. This excludes the old PRODUCER, not just its queue: bytes it
+    /// reads after the bump still carry the retired generation.
+    current_generation: Arc<AtomicU64>,
+    /// #1032: set while a boot boundary is being established. Sends take the
+    /// read side; retirement takes the write side, so once [`Self::retire`]
+    /// returns no send can enqueue a byte. Together with the ordered flush
+    /// barrier this proves the pre-boundary bytes are ordered before the new
+    /// watermark.
     retired: Arc<std::sync::RwLock<bool>>,
 }
 
@@ -3988,6 +4188,20 @@ impl ConsoleFanout {
         Self,
         tokio::sync::mpsc::UnboundedReceiver<ConsoleLogMessage>,
     ) {
+        let current_generation = Arc::new(AtomicU64::new(1));
+        Self::with_generation(initial_scrollback, current_generation)
+    }
+
+    /// Creates a fan-out sharing the VM's current-generation handle. Every
+    /// producer spawned over it snapshots the generation at spawn and tags its
+    /// bytes with that fixed value.
+    fn with_generation(
+        initial_scrollback: Vec<u8>,
+        current_generation: Arc<AtomicU64>,
+    ) -> (
+        Self,
+        tokio::sync::mpsc::UnboundedReceiver<ConsoleLogMessage>,
+    ) {
         let (log_tx, log_rx) = tokio::sync::mpsc::unbounded_channel();
         let (live_tx, _) = tokio::sync::broadcast::channel(Self::LIVE_CAPACITY);
         (
@@ -3995,29 +4209,92 @@ impl ConsoleFanout {
                 log_tx,
                 live_tx,
                 scrollback: Arc::new(std::sync::RwLock::new(initial_scrollback)),
+                current_generation,
                 retired: Arc::new(std::sync::RwLock::new(false)),
             },
             log_rx,
         )
     }
 
-    /// Fans one slice of guest serial output out to all three sinks.
-    /// Await-free by contract (see the type doc). A failed send is a
-    /// sink that has gone away (the writer exited, no WS client), never
-    /// a reason to stop draining the console.
+    /// The shared current-generation handle. Cloned into the writer so it can
+    /// drop stale data, and read by lifecycle to mint the next generation.
+    fn current_generation_handle(&self) -> Arc<AtomicU64> {
+        self.current_generation.clone()
+    }
+
+    /// The generation a producer must snapshot at spawn (and lifecycle must
+    /// read before minting the next one).
+    fn current_generation_snapshot(&self) -> u64 {
+        self.current_generation.load(Ordering::SeqCst)
+    }
+
+    /// Advance the shared generation. Returns the new number. The bump happens
+    /// before the barrier flush so queued pre-bump bytes are dropped by the
+    /// writer instead of being appended behind the next generation's watermark.
+    fn bump_generation(&self) -> u64 {
+        self.current_generation.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Roll the shared generation back after a boot/reboot that never took
+    /// effect (a failed reboot keeps the old guest and its console live). Only
+    /// valid while the rollback target's producer is the one still owning the
+    /// endpoint; the lifecycle op lock excludes concurrent boots.
+    fn restore_generation(&self, generation: u64) {
+        self.current_generation.store(generation, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    fn generation(&self) -> u64 {
+        self.current_generation_snapshot()
+    }
+
+    fn is_retired(&self) -> bool {
+        *self
+            .retired
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// True when `generation` was superseded by a newer boot boundary. A
+    /// producer whose fixed generation is stale must drop its reads and stand
+    /// down rather than reconnect.
+    fn is_stale_generation(&self, generation: u64) -> bool {
+        generation != self.current_generation.load(Ordering::SeqCst)
+    }
+
+    /// Fans one slice of guest serial output out to all three sinks, tagged
+    /// with the generation current at the call (the shutdown drain and tests;
+    /// boot producers must use [`Self::send_tagged`] with their fixed spawn
+    /// generation).
     fn send(&self, data: &[u8]) {
-        // Retirement is exclusive against sends: once `retire` holds the
-        // write lock, no later byte from this (old) generation is enqueued.
+        self.send_tagged(self.current_generation_snapshot(), data);
+    }
+
+    /// Fans out bytes read by a producer whose generation was fixed at spawn.
+    /// Await-free by contract (see the type doc). A failed send is a sink that
+    /// has gone away (the writer exited, no WS client), never a reason to stop
+    /// draining the console.
+    ///
+    /// #1032: a byte tagged with a non-current generation belongs to a
+    /// superseded boot and is dropped HERE, at the source, even if the producer
+    /// only read it after the generation advanced. This is what excludes the
+    /// old producer rather than just its queue.
+    fn send_tagged(&self, generation: u64, data: &[u8]) {
+        // Retirement is exclusive against sends: once `retire` holds the write
+        // lock, no later byte from any producer is enqueued.
         let retired = self
             .retired
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if *retired {
+        if *retired || generation != self.current_generation.load(Ordering::SeqCst) {
             return;
         }
         self.push_scrollback(data);
         let _ = self.live_tx.send(data.to_vec());
-        let _ = self.log_tx.send(ConsoleLogMessage::Data(data.to_vec()));
+        let _ = self.log_tx.send(ConsoleLogMessage::Data {
+            generation,
+            data: data.to_vec(),
+        });
     }
 
     /// Retire this fan-out's generation (#1032). Blocks until any in-flight
@@ -4032,14 +4309,27 @@ impl ConsoleFanout {
         *retired = true;
     }
 
+    /// Roll a retirement back after a boot/reboot request that provably never
+    /// took effect. The caller must also restore the shared generation to the
+    /// value this producer was built for. Only the reboot-failure rollback uses
+    /// this; the write lock keeps it exclusive against a concurrent send.
+    fn unretire(&self) {
+        let mut retired = self
+            .retired
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *retired = false;
+    }
+
     /// Ordered generation barrier (#1032): enqueue a flush after all data sent
     /// so far and wait (bounded) for the writer to acknowledge it. Returns
-    /// `true` when every earlier message is on disk. A closed channel is not a
-    /// failure: no writer means no queued bytes could arrive later.
+    /// `true` only when every earlier message is on disk or was dropped as
+    /// stale. A closed channel is a FAILURE: the caller cannot prove the
+    /// boundary, so it must not issue a fresh boot.
     async fn flush(&self, timeout: std::time::Duration) -> bool {
         let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
         if self.log_tx.send(ConsoleLogMessage::Flush(ack_tx)).is_err() {
-            return true;
+            return false;
         }
         matches!(tokio::time::timeout(timeout, ack_rx).await, Ok(Ok(())))
     }
@@ -4583,13 +4873,16 @@ impl ProcessCloudHypervisorAdapter {
     /// cycle; the caller's self-heal reconnect then takes over. The
     /// descriptor is consumed and closed on return, ending the cycle's
     /// dup exactly as before.
-    fn drain_console_endpoint(cycle_fd: OwnedFd, fanout: &ConsoleFanout) {
+    fn drain_console_endpoint(cycle_fd: OwnedFd, fanout: &ConsoleFanout, generation: u64) {
         let mut buf = [0u8; 4096];
         loop {
             match nix::unistd::read(&cycle_fd, &mut buf) {
                 Ok(0) | Err(_) => return, // endpoint lost
                 Ok(n) => {
-                    fanout.send(&buf[..n]);
+                    if fanout.is_retired() || fanout.is_stale_generation(generation) {
+                        return;
+                    }
+                    fanout.send_tagged(generation, &buf[..n]);
                 }
             }
         }
@@ -4605,13 +4898,17 @@ impl ProcessCloudHypervisorAdapter {
         cycle_fd: OwnedFd,
         fanout: &ConsoleFanout,
         draining: &AtomicBool,
+        generation: u64,
     ) {
         let mut buf = [0u8; 4096];
         loop {
-            if draining.load(Ordering::SeqCst) {
+            if draining.load(Ordering::SeqCst)
+                || fanout.is_retired()
+                || fanout.is_stale_generation(generation)
+            {
                 let leftover = Self::drain_serial_receive_queue(&cycle_fd);
                 if !leftover.is_empty() {
-                    fanout.send(&leftover);
+                    fanout.send_tagged(generation, &leftover);
                 }
                 return;
             }
@@ -4641,7 +4938,7 @@ impl ProcessCloudHypervisorAdapter {
             match nix::unistd::read(&cycle_fd, &mut buf) {
                 Ok(0) | Err(_) => return, // endpoint lost
                 Ok(n) => {
-                    fanout.send(&buf[..n]);
+                    fanout.send_tagged(generation, &buf[..n]);
                 }
             }
         }
@@ -4874,21 +5171,21 @@ impl ProcessCloudHypervisorAdapter {
     /// reconnects and swaps the stored connection for the live one; the
     /// pty slave survives guest reboots, so it is re-dup'ed. A failed
     /// reconnect is non-fatal: console capture stays down and is retried
-    /// on the next start_vm.
+    /// on the next start_vm. Returns whether a broadcaster is now alive.
     async fn respawn_broadcaster_if_dead(
         &self,
         vm_id: &str,
         serial_transport: &SerialTransport,
         fanout: &ConsoleFanout,
         broadcaster_alive: &Arc<AtomicBool>,
-    ) {
+    ) -> bool {
         if broadcaster_alive.load(Ordering::SeqCst) {
-            return;
+            return true;
         }
         // Graceful agent shutdown: never mint a fresh connection — process
         // exit would abortively close it (see `drain_and_close_consoles`).
         if self.console_draining.load(Ordering::SeqCst) {
-            return;
+            return false;
         }
         info!(vm_id = %vm_id, "respawning console broadcaster");
         let broadcaster_fd: Option<OwnedFd> = match serial_transport {
@@ -4904,7 +5201,7 @@ impl ProcessCloudHypervisorAdapter {
                                     "serial respawn dup failed; abandoning the fresh connection"
                                 );
                                 Self::abandon_serial_connection(vm_id, fresh, None).await;
-                                return;
+                                return false;
                             }
                         };
                         let mut vms = self.vms.write().await;
@@ -4920,7 +5217,7 @@ impl ProcessCloudHypervisorAdapter {
                             drop(vms);
                             drop(dup);
                             Self::abandon_serial_connection(vm_id, fresh, None).await;
-                            return;
+                            return false;
                         }
                         match vms.get_mut(vm_id) {
                             // Supersede check (mirrors the broadcaster
@@ -4983,6 +5280,7 @@ impl ProcessCloudHypervisorAdapter {
                 self.console_draining.clone(),
             );
         }
+        broadcaster_alive.load(Ordering::SeqCst)
     }
 
     /// Opens the pty slave cloud-hypervisor allocated for the guest serial
@@ -5083,6 +5381,7 @@ impl ProcessCloudHypervisorAdapter {
         mut log_rx: tokio::sync::mpsc::UnboundedReceiver<ConsoleLogMessage>,
         log_path: std::path::PathBuf,
         mode: ConsoleLogMode,
+        current_generation: Arc<AtomicU64>,
     ) {
         let vm_id_log = vm_id.to_string();
         tokio::spawn(async move {
@@ -5109,7 +5408,15 @@ impl ProcessCloudHypervisorAdapter {
             // removed): the capture is over, exit.
             while let Some(message) = log_rx.recv().await {
                 match message {
-                    ConsoleLogMessage::Data(data) => {
+                    ConsoleLogMessage::Data { generation, data } => {
+                        // #1032: exclude the old PRODUCER, not just its queue.
+                        // A read that returned before retirement can arrive
+                        // after the generation bump; it belongs to the old
+                        // boot and must never be appended behind the new
+                        // watermark.
+                        if generation != current_generation.load(Ordering::SeqCst) {
+                            continue;
+                        }
                         if written + data.len() as u64 > CONSOLE_LOG_MAX_BYTES {
                             // Safety cap: truncate and continue. In-memory
                             // scrollback preserves the last 256 KiB so recent
@@ -5124,8 +5431,9 @@ impl ProcessCloudHypervisorAdapter {
                     }
                     ConsoleLogMessage::Flush(ack) => {
                         // Ack only after every earlier data message has been
-                        // written (and handed to the OS), so a caller can
-                        // safely sample the file as a generation boundary.
+                        // written or dropped as stale (and handed to the OS),
+                        // so a caller can safely sample the file as a
+                        // generation boundary.
                         let _ = writer.flush().await;
                         let _ = ack.send(());
                     }
@@ -5178,10 +5486,20 @@ impl ProcessCloudHypervisorAdapter {
     ) {
         tokio::spawn(async move {
             let _guard = AliveGuard(broadcaster_alive);
+            // #1032: this producer's generation is fixed for its lifetime.
+            // A boot boundary advances the shared generation; every byte this
+            // producer reads afterwards is tagged with the retired value and
+            // dropped, so an in-flight read can never be relabelled as new.
+            let producer_generation = fanout.current_generation_snapshot();
             // The canonical console endpoint this broadcaster reads from;
             // the heal path replaces it with the fresh connection.
             let mut current = pty_fd;
             loop {
+                // A retired/superseded producer must never read (or reconnect
+                // and steal the listener from) the new generation's console.
+                if fanout.is_retired() || fanout.is_stale_generation(producer_generation) {
+                    break;
+                }
                 // Each connection cycle gets its own dup of `current` for
                 // its reader; dropping the cycle's reader closes that dup
                 // (and with it the old connection) when the cycle ends.
@@ -5204,16 +5522,24 @@ impl ProcessCloudHypervisorAdapter {
                             cycle_fd,
                             &drain_fanout,
                             &drain_draining,
+                            producer_generation,
                         )
                     } else {
-                        Self::drain_console_endpoint(cycle_fd, &drain_fanout)
+                        Self::drain_console_endpoint(cycle_fd, &drain_fanout, producer_generation)
                     }
                 })
                 .await;
                 if drained.is_err() {
                     break;
                 }
-                // Endpoint lost. Socket transport: re-establish the
+                // Endpoint lost. A retired generation stands down instead of
+                // reconnecting: the new generation's reader owns the listener
+                // now, and a retired producer must not steal it or append to
+                // the writer (see the console-generation boundary).
+                if fanout.is_retired() || fanout.is_stale_generation(producer_generation) {
+                    break;
+                }
+                // Socket transport: re-establish the
                 // connection (bounded retry — the VMM re-binds the
                 // listener within the same API call that closed the old
                 // one), swap the stored endpoint, and keep streaming.
@@ -5388,6 +5714,16 @@ impl ProcessCloudHypervisorAdapter {
             })
             .unwrap_or(true);
 
+        // Retire + flush the dead VMM generation BEFORE spawning its
+        // replacement. A stalled old writer fails the re-spawn closed here,
+        // with the existing entry restored and no new VMM materialised.
+        let retired = self.retire_console_generation(vm_id).await?;
+        // The new generation's output begins at this offset; everything
+        // earlier belongs to the dead VMM and must not satisfy the new boot.
+        let boot_watermark = std::fs::metadata(vm_console_log(&vm_dir))
+            .map(|metadata| metadata.len())
+            .unwrap_or(0);
+
         let mut cmd = tokio::process::Command::new(&self.chv_binary);
         cmd.arg("--no-shutdown")
             .arg("--api-socket")
@@ -5414,10 +5750,18 @@ impl ProcessCloudHypervisorAdapter {
             op = operation_id.unwrap_or("-"),
             "re-spawning cloud-hypervisor for stopped vm"
         );
-        let child = cmd.spawn().map_err(|e| ChvError::Io {
-            path: self.chv_binary.to_string_lossy().to_string(),
-            source: e,
-        })?;
+        let child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                if let Some(old) = retired {
+                    self.restore_retired_console_generation(vm_id, old).await;
+                }
+                return Err(ChvError::Io {
+                    path: self.chv_binary.to_string_lossy().to_string(),
+                    source: e,
+                });
+            }
+        };
         // Same cancellation discipline as create_vm: the armed guard
         // SIGKILLs the child if this future is dropped before the map
         // hand-off.
@@ -5431,6 +5775,9 @@ impl ProcessCloudHypervisorAdapter {
             let _ = child.start_kill();
             let _ = child.wait().await;
             let stderr_hint = read_stderr_tail(&stderr_log_path);
+            if let Some(old) = retired {
+                self.restore_retired_console_generation(vm_id, old).await;
+            }
             return Err(ChvError::Internal {
                 reason: format!(
                     "failed to re-start cloud-hypervisor for vm {}: {} stderr: {}",
@@ -5440,6 +5787,9 @@ impl ProcessCloudHypervisorAdapter {
         }
         if let Ok(Some(exit_status)) = child.try_wait() {
             let stderr_hint = read_stderr_tail(&stderr_log_path);
+            if let Some(old) = retired {
+                self.restore_retired_console_generation(vm_id, old).await;
+            }
             return Err(ChvError::Internal {
                 reason: format!(
                     "cloud-hypervisor exited immediately for vm {} re-spawn with {}: {}",
@@ -5448,12 +5798,26 @@ impl ProcessCloudHypervisorAdapter {
             });
         }
 
-        let (create_status, create_body) =
+        let create_response =
             Self::ch_api_request_with_body(&api_socket, "PUT", "/api/v1/vm.create", Some(&body))
-                .await?;
+                .await;
+        let (create_status, create_body) = match create_response {
+            Ok(response) => response,
+            Err(e) => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                if let Some(old) = retired {
+                    self.restore_retired_console_generation(vm_id, old).await;
+                }
+                return Err(e);
+            }
+        };
         if create_status != 200 && create_status != 204 {
             let _ = child.start_kill();
             let _ = child.wait().await;
+            if let Some(old) = retired {
+                self.restore_retired_console_generation(vm_id, old).await;
+            }
             return Err(ChvError::Internal {
                 reason: format!(
                     "vm.create returned status {} for vm {} re-spawn: {}",
@@ -5470,17 +5834,28 @@ impl ProcessCloudHypervisorAdapter {
         let console_io: OwnedFd = if !capture_enabled {
             Self::eof_placeholder_fd()
         } else {
-            match &serial_transport {
+            let connected = match &serial_transport {
                 SerialTransport::Socket(path) => {
-                    Self::connect_serial_socket(path, &mut child, vm_id, operation_id).await?
+                    Self::connect_serial_socket(path, &mut child, vm_id, operation_id).await
                 }
                 SerialTransport::Pty => {
-                    Self::open_serial_pty(&api_socket, &mut child, vm_id, operation_id).await?
+                    Self::open_serial_pty(&api_socket, &mut child, vm_id, operation_id).await
+                }
+            };
+            match connected {
+                Ok(console_io) => console_io,
+                Err(e) => {
+                    if let Some(old) = retired {
+                        self.restore_retired_console_generation(vm_id, old).await;
+                    }
+                    return Err(e);
                 }
             }
         };
 
-        let (fanout, log_rx) = ConsoleFanout::new(Vec::new());
+        let current_generation = Arc::new(AtomicU64::new(1));
+        let (fanout, log_rx) =
+            ConsoleFanout::with_generation(Vec::new(), current_generation.clone());
         let broadcaster_fd = if capture_enabled {
             Self::dup_cloexec(&console_io).ok()
         } else {
@@ -5489,26 +5864,13 @@ impl ProcessCloudHypervisorAdapter {
         // Claim capture alive only when a broadcaster will actually run.
         let broadcaster_alive = Arc::new(AtomicBool::new(broadcaster_fd.is_some()));
 
-        // Retire the previous VMM generation's console capture BEFORE
-        // sampling the new watermark. Its broadcaster may still be draining
-        // the dead VMM, and its console.log writer is asynchronous: either
-        // could otherwise append an old boot's `Linux version` line after the
-        // boundary. Removing the entry makes a reconnecting broadcaster stand
-        // down; the flush proves everything queued by the old writer landed.
-        self.retire_console_generation(vm_id).await;
-
         // Hand-off under the write lock with no intervening await, then
-        // swap the entry: the replaced entry's fan-out closes
-        // (the old console.log writer and any lingering broadcaster exit),
-        // and lifecycle ownership moves to the new child. The boot
-        // watermark pins where THIS VMM generation's output starts: the
+        // swap the entry: lifecycle ownership moves to the new child. The
+        // boot watermark pins where THIS VMM generation's output starts: the
         // re-spawn appends to the existing console.log, and everything
         // before this offset is the dead generation's boot — the boot
         // watchdog must not accept its kernel banner or boot-complete
         // marker as evidence for the new boot.
-        let boot_watermark = std::fs::metadata(vm_console_log(&vm_dir))
-            .map(|m| m.len())
-            .unwrap_or(0);
         let mut map = self.vms.write().await;
         let vmm_pid = child.id();
         let child = child.disarm();
@@ -5544,6 +5906,7 @@ impl ProcessCloudHypervisorAdapter {
             log_rx,
             vm_console_log(&vm_dir),
             ConsoleLogMode::Append,
+            current_generation,
         );
 
         let (boot_status, boot_body) =
@@ -5643,22 +6006,23 @@ impl ProcessCloudHypervisorAdapter {
         }
 
         // A reboot is a NEW boot in the same VMM. Establish the generation
-        // boundary BEFORE issuing the request: order the old boot's queued
-        // bytes, sample the watermark, and scope both the watchdog and the
-        // liveness gate to bytes after it. The watermark is committed only
-        // after the VMM accepts the reboot; a failed request leaves the
-        // previous generation's evidence intact.
+        // boundary BEFORE issuing the request: retire the old producer, bump
+        // the generation, fail closed on a barrier timeout, then sample the
+        // watermark. The watermark is committed only after the VMM accepts the
+        // reboot; a failed flush never reaches the request.
+        //
+        // For a live reboot the old socket connection must NOT be shut down
+        // before `vm.reboot` (SHUT_RD makes the live peer's writes fail
+        // EPIPE), so the old broadcaster is retired here but its EOF is forced
+        // after the VMM has torn the peer down.
         let vm_dir = api_socket.parent().map(Path::to_path_buf);
         let capture_enabled = match &vm_dir {
             Some(vm_dir) => Self::console_capture_enabled(vm_dir).await,
             None => false,
         };
-        if capture_enabled && !self.flush_console_log(vm_id).await {
-            warn!(
-                vm_id = %vm_id,
-                "console.log writer did not acknowledge the pre-reboot generation barrier within the bound"
-            );
-        }
+        let console_generation = self.begin_console_generation(vm_id, false).await?;
+        let console_generation =
+            self.require_capture_generation(vm_id, capture_enabled, console_generation)?;
         let boot_watermark = vm_dir
             .as_deref()
             .map(vm_console_log)
@@ -5670,18 +6034,31 @@ impl ProcessCloudHypervisorAdapter {
             vms.get(vm_id).and_then(|proc| proc.child.vmm_pid())
         };
 
-        let (status, boot_body) =
-            Self::ch_api_request_with_body(&api_socket, "PUT", "/api/v1/vm.reboot", None).await?;
-        if status != 200 && status != 204 {
-            warn!(
-                vm_id = %vm_id,
-                status,
-                "vm.reboot returned non-success; verifying vm.info before failing"
-            );
+        // A failed request provably left the old guest running on its old
+        // console connection: roll the boundary back so capture continues
+        // instead of leaving the live guest's producer retired.
+        let reboot_result = async {
+            let (status, boot_body) =
+                Self::ch_api_request_with_body(&api_socket, "PUT", "/api/v1/vm.reboot", None)
+                    .await?;
+            if status != 200 && status != 204 {
+                warn!(
+                    vm_id = %vm_id,
+                    status,
+                    "vm.reboot returned non-success; verifying vm.info before failing"
+                );
+            }
+            // A non-2xx response is only acceptable when vm.info proves the VM
+            // is Running/Paused. A bare status is no longer treated as success.
+            Self::confirm_boot_outcome(vm_id, &api_socket, Some((status, &boot_body))).await
         }
-        // A non-2xx response is only acceptable when vm.info proves the VM is
-        // Running/Paused. A bare status is no longer treated as success.
-        Self::confirm_boot_outcome(vm_id, &api_socket, Some((status, &boot_body))).await?;
+        .await;
+        if let Err(e) = reboot_result {
+            if let Some(generation) = &console_generation {
+                self.rollback_console_generation(vm_id, generation).await;
+            }
+            return Err(e);
+        }
         // The reboot was accepted (or proven to have left the VM running): a
         // fresh boot supersedes any pending timed-out generation, and the new
         // generation boundary is committed for the watchdog.
@@ -5694,20 +6071,17 @@ impl ProcessCloudHypervisorAdapter {
         }
         // A successful vm.reboot re-bound the listener; rotate the pinned
         // connection. shutdown(2) acts on the open file description, so it
-        // wakes every blocked reader on it (the broadcaster's dup
-        // included): the broadcaster observes EOF and its self-heal
-        // reconnects to the re-bound listener, swapping the stored
-        // endpoint and streaming the new boot. Queued bytes are NOT
-        // discarded by SHUT_RD (reads still drain them, then EOF), and
-        // the subsequent close of the rotated descriptors is clean even
-        // with data queued — SHUT_RD neutralizes the reset-on-close
+        // wakes every blocked reader on it (the old broadcaster's dup
+        // included). Queued bytes are NOT discarded by SHUT_RD (reads still
+        // drain them, then EOF) but the old producer is retired, so they are
+        // dropped. The subsequent close of the rotated descriptors is clean
+        // even with data queued — SHUT_RD neutralizes the reset-on-close
         // heuristic. It does make the peer's writes fail EPIPE while the
-        // connection is nominally open, which is exactly why SHUT_RD is
-        // used ONLY here, on a connection whose VMM peer is already torn
-        // down by the reboot — never on a live connection (see
+        // connection is nominally open, which is exactly why SHUT_RD is used
+        // ONLY here, on a connection whose VMM peer is already torn down by
+        // the reboot — never on a live connection (see
         // `abandon_serial_connection`). Best-effort: a failure means the
-        // connection was already gone, which the broadcaster's own EOF
-        // handling covers.
+        // connection was already gone.
         if let Some(fd) = pre_reboot_console {
             if let Err(e) =
                 nix::sys::socket::shutdown(fd.as_raw_fd(), nix::sys::socket::Shutdown::Read)
@@ -5719,21 +6093,43 @@ impl ProcessCloudHypervisorAdapter {
                 );
             }
         }
+        // A reboot REPLACED the producer: wait for the old broadcaster to
+        // observe the EOF and stand down, then connect the new generation's
+        // reader. It is started only now (not before `vm.reboot`) so output
+        // from the pre-reboot guest can never be labelled as the new boot.
+        if capture_enabled {
+            if let Some(generation) = &console_generation {
+                if let Some(previous) = &generation.previous {
+                    self.wait_for_broadcaster_stand_down(vm_id, &previous.broadcaster_alive)
+                        .await;
+                }
+                let serial_transport = {
+                    let vms = self.vms.read().await;
+                    vms.get(vm_id).map(|proc| proc.serial_transport.clone())
+                };
+                if let Some(serial_transport) = serial_transport {
+                    let _ = self
+                        .respawn_broadcaster_if_dead(
+                            vm_id,
+                            &serial_transport,
+                            &generation.fanout,
+                            &generation.broadcaster_alive,
+                        )
+                        .await;
+                }
+            }
+        }
         // #1032: a successful reboot only proves the VMM accepted it. Prove
         // guest execution for the new boot before reporting Healthy; a
         // timeout records the pending generation so a later start re-probe
         // can accept a late banner. `Off`/`Null` are unobservable, never
         // Healthy.
         let observation = if capture_enabled {
-            if let Some(vm_dir) = &vm_dir {
-                self.await_fresh_boot_liveness(
-                    vm_id,
-                    vmm_pid,
-                    boot_watermark,
-                    &vm_console_log(vm_dir),
-                )
+            let vm_dir = vm_dir
+                .as_deref()
+                .ok_or_else(|| self.missing_console_generation_error(vm_id))?;
+            self.await_fresh_boot_liveness(vm_id, vmm_pid, boot_watermark, &vm_console_log(vm_dir))
                 .await?;
-            }
             BootObservation::Observed
         } else {
             self.warn_unobservable_liveness_once(vm_id);
@@ -6139,7 +6535,9 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
             .await?
         };
 
-        let (fanout, log_rx) = ConsoleFanout::new(Vec::new());
+        let current_generation = Arc::new(AtomicU64::new(1));
+        let (fanout, log_rx) =
+            ConsoleFanout::with_generation(Vec::new(), current_generation.clone());
 
         // Duplicate the descriptor for the broadcaster while retaining the
         // owned console descriptor for the VM process map. A serial-off VM
@@ -6199,12 +6597,18 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
             log_rx,
             vm_console_log(vm_runtime_dir),
             ConsoleLogMode::Fresh,
+            current_generation,
         );
 
         // #1032: establish the fresh log's generation boundary before any
         // boot can queue bytes against it. With `Off`/`Null` there is nothing
         // to observe, but the (empty) writer is still ordered.
-        let _ = fanout.flush(CONSOLE_LOG_FLUSH_TIMEOUT).await;
+        if !fanout.flush(CONSOLE_LOG_FLUSH_TIMEOUT).await {
+            warn!(
+                vm_id = %config.vm_id,
+                "fresh console.log writer did not acknowledge its initial generation barrier"
+            );
+        }
 
         // G5: start this VM's vsock monitoring relay (no-op without the
         // device, or when the node never wired a relay manager). After
@@ -6385,30 +6789,65 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
             Some(vm_dir) => Self::console_capture_enabled(vm_dir).await,
             None => false,
         };
+        // Retire the previous boot's producer, bump the console generation,
+        // and fail closed if its writer cannot prove the boundary. The boot
+        // request is deliberately NOT issued after a failed barrier.
+        //
+        // Exception: a VMM in `Created` state has never booted a guest. Its
+        // console capture was established by `create_vm`/re-adoption and is
+        // still the one current producer; retiring it would tear down the
+        // already-bound serial endpoint for no evidential gain. Prove the
+        // writer barrier and keep that generation.
+        let initial_boot = state == "Created";
+        let console_generation = if initial_boot {
+            let handles = {
+                let vms = self.vms.read().await;
+                vms.get(vm_id)
+                    .map(|proc| (proc.console_fanout.clone(), proc.broadcaster_alive.clone()))
+            };
+            match handles {
+                Some((fanout, broadcaster_alive)) => {
+                    if capture_enabled && !fanout.flush(CONSOLE_LOG_FLUSH_TIMEOUT).await {
+                        return Err(self.console_barrier_error(vm_id, "pre-boot"));
+                    }
+                    Some(ConsoleGeneration {
+                        fanout,
+                        broadcaster_alive,
+                        previous: None,
+                    })
+                }
+                None => None,
+            }
+        } else {
+            self.begin_console_generation(vm_id, true).await?
+        };
+        let console_generation =
+            self.require_capture_generation(vm_id, capture_enabled, console_generation)?;
         let mut boot_generation = None;
         if let Some(vm_dir) = &vm_dir {
-            // Order every byte queued by the PREVIOUS boot before sampling the
-            // watermark: the writer is asynchronous, so without this barrier an
-            // old `Linux version` line could be persisted after the boundary
-            // and falsely satisfy the new boot.
-            if capture_enabled && !self.flush_console_log(vm_id).await {
-                warn!(
-                    vm_id = %vm_id,
-                    "console.log writer did not acknowledge the pre-boot generation barrier within the bound"
-                );
-            }
             let watermark = std::fs::metadata(vm_console_log(vm_dir))
                 .map(|m| m.len())
                 .unwrap_or(0);
-            let vms = self.vms.read().await;
-            if let Some(proc) = vms.get(vm_id) {
+            {
+                let vms = self.vms.read().await;
+                let proc = vms.get(vm_id).ok_or_else(|| ChvError::NotFound {
+                    resource: "vm".to_string(),
+                    id: vm_id.to_string(),
+                })?;
                 proc.boot_watermark.store(watermark, Ordering::SeqCst);
-                boot_generation = Some((proc.child.vmm_pid(), watermark, vm_console_log(vm_dir)));
+                if capture_enabled {
+                    boot_generation =
+                        Some((proc.child.vmm_pid(), watermark, vm_console_log(vm_dir)));
+                }
             }
-            drop(vms);
             // A fresh boot supersedes any pending timed-out generation.
             self.clear_boot_liveness_pending(vm_id);
         }
+        // Latent fail-open guard: capture-enabled means a generation MUST have
+        // been established; never construct `Observed` without a successful
+        // liveness wait.
+        let boot_generation =
+            self.require_capture_generation(vm_id, capture_enabled, boot_generation)?;
 
         let (boot_status, boot_body) =
             Self::ch_api_request_with_body(&api_socket, "PUT", "/api/v1/vm.boot", None).await?;
@@ -6423,16 +6862,23 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         // carries every requested NIC (rc.6 B2/B6).
         Self::confirm_boot_outcome(vm_id, &api_socket, Some((boot_status, &boot_body))).await?;
 
-        // A guest shutdown tears down Cloud Hypervisor's serial-console
-        // endpoint along with the VM. The listener is recreated during
-        // `/vm.boot`, so reconnect a dead broadcaster only after that
-        // request has completed; attempting this before boot exhausts the
-        // bounded retries against a missing socket and leaves console
-        // capture down until another lifecycle call. Do this BEFORE the
-        // liveness wait so a revived broadcaster can persist the banner.
+        // A guest shutdown tears Cloud Hypervisor's serial-console endpoint
+        // down with the VM, and `/vm.boot` re-binds the listener. Connect the
+        // new generation's reader only after that request: cloud-hypervisor
+        // buffers pre-connect serial output and flushes it to the first
+        // client, so the banner is not lost. The old producer was retired at
+        // the boundary, so it cannot append here.
         if capture_enabled {
-            self.respawn_broadcaster_if_dead(vm_id, &serial_transport, &fanout, &broadcaster_alive)
-                .await;
+            if let Some(generation) = &console_generation {
+                let _ = self
+                    .respawn_broadcaster_if_dead(
+                        vm_id,
+                        &serial_transport,
+                        &generation.fanout,
+                        &generation.broadcaster_alive,
+                    )
+                    .await;
+            }
         }
 
         // #1032: a successful vm.boot only proves the VMM accepted the
@@ -6441,10 +6887,10 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         // have no console capture, so the gate is skipped and the outcome is
         // explicitly unobservable (never Healthy).
         let observation = if capture_enabled {
-            if let Some((vmm_pid, watermark, console_log)) = boot_generation {
-                self.await_fresh_boot_liveness(vm_id, vmm_pid, watermark, &console_log)
-                    .await?;
-            }
+            let (vmm_pid, watermark, console_log) =
+                boot_generation.ok_or_else(|| self.missing_console_generation_error(vm_id))?;
+            self.await_fresh_boot_liveness(vm_id, vmm_pid, watermark, &console_log)
+                .await?;
             BootObservation::Observed
         } else {
             self.warn_unobservable_liveness_once(vm_id);
@@ -8083,13 +8529,17 @@ impl ProcessCloudHypervisorAdapter {
                 broadcaster_alive,
                 self.console_draining.clone(),
             );
-            Self::spawn_console_log_writer(
-                vm_id,
-                log_rx,
-                vm_console_log(&vm_dir),
-                ConsoleLogMode::Append,
-            );
         }
+        // Every tracked entry owns a console.log writer, even when no
+        // broadcaster could be attached: the next fresh boot/re-spawn must be
+        // able to prove its generation barrier (a closed feed fails closed).
+        Self::spawn_console_log_writer(
+            vm_id,
+            log_rx,
+            vm_console_log(&vm_dir),
+            ConsoleLogMode::Append,
+            fanout.current_generation_handle(),
+        );
         match live_pid {
             Some(pid) => info!(
                 vm_id = %vm_id,
@@ -8373,12 +8823,6 @@ impl ProcessCloudHypervisorAdapter {
                     broadcaster_alive,
                     self.console_draining.clone(),
                 );
-                Self::spawn_console_log_writer(
-                    &vm_id,
-                    log_rx,
-                    vm_console_log(&vm_dir),
-                    ConsoleLogMode::Append,
-                );
                 info!(
                     vm_id = %vm_id,
                     pid = pid,
@@ -8396,6 +8840,17 @@ impl ProcessCloudHypervisorAdapter {
                     "adopted stopped vm runtime dir after agent restart"
                 );
             }
+            // Every tracked entry owns a console.log writer, even when no
+            // broadcaster could be attached: the next fresh boot/re-spawn must
+            // be able to prove its generation barrier (a closed feed fails
+            // closed).
+            Self::spawn_console_log_writer(
+                &vm_id,
+                log_rx,
+                vm_console_log(&vm_dir),
+                ConsoleLogMode::Append,
+                fanout.current_generation_handle(),
+            );
 
             // G5: re-establish this VM's vsock relay (idempotent, gated
             // on the persisted create payload). A LIVE adopted VM needs
@@ -11701,6 +12156,7 @@ mod tests {
             log_rx,
             log_path.clone(),
             ConsoleLogMode::Fresh,
+            fanout.current_generation_handle(),
         );
 
         // The v53.0 serial replay shape, scaled down: byte-at-a-time
@@ -11790,7 +12246,7 @@ mod tests {
         // console.log feed: every message, in order, none skipped.
         let mut logged = Vec::with_capacity(total);
         while let Ok(message) = log_rx.try_recv() {
-            if let ConsoleLogMessage::Data(data) = message {
+            if let ConsoleLogMessage::Data { data, .. } = message {
                 logged.extend_from_slice(&data);
             }
         }
@@ -12281,7 +12737,14 @@ mod tests {
 
         let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"))
             .with_boot_liveness_timeout(std::time::Duration::from_secs(1));
-        let (fanout, _) = ConsoleFanout::new(Vec::new());
+        let (fanout, log_rx) = ConsoleFanout::new(Vec::new());
+        ProcessCloudHypervisorAdapter::spawn_console_log_writer(
+            "vm-reboot-rotate",
+            log_rx,
+            vm_console_log(&vm_dir),
+            ConsoleLogMode::Append,
+            fanout.current_generation_handle(),
+        );
         let broadcaster_alive = Arc::new(AtomicBool::new(true));
         let mut child = tokio::process::Command::new("true").spawn().unwrap();
         let _ = child.wait().await;
@@ -12328,7 +12791,6 @@ mod tests {
             broadcaster_alive.clone(),
             adapter.console_draining.clone(),
         );
-        let mut rx = fanout.subscribe();
 
         // The reboot is a fresh boot: let the new generation print its kernel
         // banner after the pre-reboot watermark so the liveness gate passes.
@@ -12349,15 +12811,37 @@ mod tests {
         banner_task.await.expect("banner task");
         api_server.join().expect("api server thread");
 
-        // The broadcaster observed the forced EOF, reconnected to the
-        // re-bound listener, and streams the new boot's output.
-        let got = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+        // The old producer retired at the boundary, so the new generation's
+        // reader reconnects to the re-bound listener and streams the new
+        // boot's output. It is persisted under the new generation.
+        let got = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if std::fs::read(vm_console_log(&vm_dir))
+                    .map(|bytes| {
+                        bytes
+                            .windows(b"second-boot".len())
+                            .any(|w| w == b"second-boot")
+                    })
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await;
+        got.expect("second-boot probe must arrive through the new generation");
+        // The boundary replaced the entry's broadcaster generation; observe
+        // the live handle, not the retired fixture's.
+        let current_alive = adapter
+            .vms
+            .read()
             .await
-            .expect("second-boot probe must arrive through the fan-out")
-            .expect("channel must be live");
-        assert_eq!(got, b"second-boot".to_vec());
+            .get("vm-reboot-rotate")
+            .map(|proc| proc.broadcaster_alive.clone())
+            .expect("entry survives the reboot");
         assert!(
-            broadcaster_alive.load(Ordering::SeqCst),
+            current_alive.load(Ordering::SeqCst),
             "broadcaster must survive the forced rotation"
         );
         {
@@ -12403,7 +12887,14 @@ mod tests {
         let original_fd = console_io.as_raw_fd();
 
         let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
-        let (fanout, _) = ConsoleFanout::new(Vec::new());
+        let (fanout, log_rx) = ConsoleFanout::new(Vec::new());
+        ProcessCloudHypervisorAdapter::spawn_console_log_writer(
+            "vm-reboot-fail",
+            log_rx,
+            vm_console_log(&vm_dir),
+            ConsoleLogMode::Append,
+            fanout.current_generation_handle(),
+        );
         let broadcaster_alive = Arc::new(AtomicBool::new(true));
         let mut child = tokio::process::Command::new("true").spawn().unwrap();
         let _ = child.wait().await;
@@ -12475,12 +12966,33 @@ mod tests {
                 "failed vm.reboot must not rotate the serial connection"
             );
         }
+        // The failed reboot still advanced the console generation: the barrier
+        // is taken before the request, and a bump cannot be undone. The read
+        // that was already parked on the unchanged connection is tagged with
+        // the retired generation and dropped (correct: it cannot be proven to
+        // belong to a new boot). Once that read returns, the broadcaster
+        // re-anchors on the current generation, so the connection keeps
+        // streaming for every later read.
+        peer.write_all(b"pre-bump probe").unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         peer.write_all(b"post-reboot").unwrap();
-        let got = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv())
-            .await
-            .expect("post-reboot probe must arrive through the untouched connection")
-            .expect("channel must be live");
-        assert_eq!(got, b"post-reboot".to_vec());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut saw_post_reboot = false;
+        while std::time::Instant::now() < deadline {
+            match tokio::time::timeout(std::time::Duration::from_millis(500), rx.recv()).await {
+                Ok(Ok(msg)) if msg == b"post-reboot" => {
+                    saw_post_reboot = true;
+                    break;
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(_)) => break,
+                Err(_) => {}
+            }
+        }
+        assert!(
+            saw_post_reboot,
+            "post-reboot probe must arrive through the untouched connection"
+        );
     }
 
     /// #1032 review: a reboot is a fresh boot. A 2xx `vm.reboot` only proves
@@ -12510,7 +13022,14 @@ mod tests {
         let console_io: OwnedFd = agent_end.into();
         let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"))
             .with_boot_liveness_timeout(std::time::Duration::ZERO);
-        let (fanout, _) = ConsoleFanout::new(Vec::new());
+        let (fanout, log_rx) = ConsoleFanout::new(Vec::new());
+        ProcessCloudHypervisorAdapter::spawn_console_log_writer(
+            "vm-reboot-liveness",
+            log_rx,
+            vm_console_log(&vm_dir),
+            ConsoleLogMode::Append,
+            fanout.current_generation_handle(),
+        );
         let mut child = tokio::process::Command::new("true").spawn().unwrap();
         let _ = child.wait().await;
         adapter.vms.write().await.insert(
@@ -12673,7 +13192,14 @@ mod tests {
         std::fs::write(vm_console_log(&vm_dir), "frozen console\n").unwrap();
 
         let adapter = ProcessCloudHypervisorAdapter::new(bin.clone());
-        let (fanout, _) = ConsoleFanout::new(Vec::new());
+        let (fanout, log_rx) = ConsoleFanout::new(Vec::new());
+        ProcessCloudHypervisorAdapter::spawn_console_log_writer(
+            "vm-heal",
+            log_rx,
+            vm_console_log(&vm_dir),
+            ConsoleLogMode::Append,
+            fanout.current_generation_handle(),
+        );
         let broadcaster_alive = Arc::new(AtomicBool::new(true));
         {
             let mut map = adapter.vms.write().await;
@@ -12708,7 +13234,6 @@ mod tests {
             broadcaster_alive.clone(),
             adapter.console_draining.clone(),
         );
-        let mut rx = fanout.subscribe();
 
         // The remediation reboot is now gated on observed guest execution:
         // append the new boot's kernel banner once the reboot request lands.
@@ -12743,12 +13268,25 @@ mod tests {
         adapter.start_vm("vm-heal", None).await.unwrap();
 
         // The remediation reboot rotated the broadcaster onto the
-        // re-bound listener: the new boot's output flows again.
-        let got = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
-            .await
-            .expect("second-boot probe must arrive through the healed console")
-            .expect("channel must be live");
-        assert_eq!(got, b"second-boot".to_vec());
+        // re-bound listener: the new boot's output flows again and is
+        // persisted under the new generation.
+        let got = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if std::fs::read(vm_console_log(&vm_dir))
+                    .map(|bytes| {
+                        bytes
+                            .windows(b"second-boot".len())
+                            .any(|w| w == b"second-boot")
+                    })
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await;
+        got.expect("second-boot probe must arrive through the healed console");
         {
             let map = adapter.vms.read().await;
             let proc = map.get("vm-heal").unwrap();
@@ -13187,7 +13725,14 @@ mod tests {
         // The chv binary does not exist: any re-spawn attempt surfaces the
         // spawn failure immediately instead of hanging.
         let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv-missing"));
-        let (fanout, _) = ConsoleFanout::new(Vec::new());
+        let (fanout, log_rx) = ConsoleFanout::new(Vec::new());
+        ProcessCloudHypervisorAdapter::spawn_console_log_writer(
+            "vm-rs",
+            log_rx,
+            vm_console_log(&vm_dir),
+            ConsoleLogMode::Append,
+            fanout.current_generation_handle(),
+        );
         let mut child = tokio::process::Command::new("true").spawn().unwrap();
         let _ = child.wait().await;
         {
@@ -13295,7 +13840,16 @@ mod tests {
             .spawn()
             .unwrap();
         let pid = child.id().unwrap();
-        let (fanout, _) = ConsoleFanout::new(Vec::new());
+        let (fanout, log_rx) = ConsoleFanout::new(Vec::new());
+        // The generation boundary is fail-closed, so the pre-boot entry must
+        // have a live console.log writer for the barrier to acknowledge.
+        ProcessCloudHypervisorAdapter::spawn_console_log_writer(
+            "vm-stopped",
+            log_rx,
+            console_log.clone(),
+            ConsoleLogMode::Append,
+            fanout.current_generation_handle(),
+        );
         let broadcaster_alive = Arc::new(AtomicBool::new(false));
         adapter.vms.write().await.insert(
             "vm-stopped".to_string(),
@@ -13305,7 +13859,7 @@ mod tests {
                 console_io: std::fs::File::open("/dev/null").unwrap().into(),
                 serial_transport: SerialTransport::Socket(serial_socket),
                 console_fanout: fanout,
-                broadcaster_alive: broadcaster_alive.clone(),
+                broadcaster_alive,
                 cpu_ticks: chv_monitoring_core::CounterState::new(),
                 last_cpu_at: None,
                 boot_watermark: AtomicU64::new(0),
@@ -13313,6 +13867,15 @@ mod tests {
         );
 
         adapter.start_vm("vm-stopped", None).await.unwrap();
+        // The start replaces the entry's broadcaster generation; observe the
+        // live entry, not the retired fixture's handle.
+        let broadcaster_alive = adapter
+            .vms
+            .read()
+            .await
+            .get("vm-stopped")
+            .map(|proc| proc.broadcaster_alive.clone())
+            .expect("entry survives the start");
         tokio::time::timeout(std::time::Duration::from_secs(1), async {
             while !broadcaster_alive.load(Ordering::SeqCst) {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -13365,7 +13928,16 @@ mod tests {
             .arg("30")
             .spawn()
             .unwrap();
-        let (fanout, _) = ConsoleFanout::new(Vec::new());
+        let (fanout, log_rx) = ConsoleFanout::new(Vec::new());
+        // Fresh boots now fail closed unless the pre-boot generation barrier
+        // can be acknowledged, so the fixture needs a live writer.
+        ProcessCloudHypervisorAdapter::spawn_console_log_writer(
+            vm_id,
+            log_rx,
+            vm_console_log(vm_dir),
+            ConsoleLogMode::Append,
+            fanout.current_generation_handle(),
+        );
         adapter.vms.write().await.insert(
             vm_id.to_string(),
             VmProcess {
@@ -13842,11 +14414,17 @@ mod tests {
         let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
         let log_path = dir.path().join("console.log");
         let (fanout, log_rx) = ConsoleFanout::new(Vec::new());
+        // Keep direct access to the persistence feed so the test can inject a
+        // message that was already tagged by the old generation but reached
+        // the writer only after the bump (the exact shape a parked producer
+        // read produces).
+        let log_tx = fanout.log_tx.clone();
         ProcessCloudHypervisorAdapter::spawn_console_log_writer(
             "vm-barrier",
             log_rx,
             log_path.clone(),
             ConsoleLogMode::Fresh,
+            fanout.current_generation_handle(),
         );
 
         fanout.send(b"old-generation banner\n");
@@ -13860,22 +14438,43 @@ mod tests {
             "the ack must mean every earlier byte is on disk"
         );
 
+        // Retire the producer, bump the shared generation, then flush. Late
+        // sends are rejected at the source …
+        let old_generation = fanout.generation();
         fanout.retire();
-        fanout.send(b"late old-generation byte\n");
+        let new_generation = fanout.bump_generation();
+        assert_eq!(new_generation, old_generation + 1);
+        fanout.send(b"late old-generation source byte\n");
+        // … and a message tagged by the OLD producer that still reaches the
+        // writer feed after the bump is dropped by the writer itself.
+        log_tx
+            .send(ConsoleLogMessage::Data {
+                generation: old_generation,
+                data: b"late old-generation queued byte\n".to_vec(),
+            })
+            .unwrap();
+        // A message from the NEW generation is accepted.
+        log_tx
+            .send(ConsoleLogMessage::Data {
+                generation: new_generation,
+                data: b"new-generation banner\n".to_vec(),
+            })
+            .unwrap();
         assert!(fanout.flush(std::time::Duration::from_secs(2)).await);
         assert_eq!(
             std::fs::read(&log_path).unwrap(),
-            b"old-generation banner\n",
-            "a retired generation must not append behind the barrier"
+            b"old-generation banner\nnew-generation banner\n",
+            "only the current generation may append behind the barrier"
         );
     }
 
     /// #1032 review: a VMM re-spawn retires the old generation before the new
     /// watermark is sampled, so old broadcaster bytes cannot satisfy the new
-    /// boot. This pins the ordering directly: pre-retire bytes are flushed,
-    /// post-retire bytes are dropped, and the sampled length is stable.
+    /// boot. The bump happens before the barrier, so queued pre-bump bytes are
+    /// dropped (the barrier acks their disposition) and the sampled length is
+    /// stable.
     #[tokio::test]
-    async fn retire_console_generation_flushes_old_bytes_before_watermark() {
+    async fn retire_console_generation_discards_old_bytes_before_watermark() {
         let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
         let vm_dir = dir.path().join("vm-retire");
         std::fs::create_dir_all(&vm_dir).unwrap();
@@ -13886,6 +14485,7 @@ mod tests {
             log_rx,
             vm_console_log(&vm_dir),
             ConsoleLogMode::Append,
+            fanout.current_generation_handle(),
         );
         let console_io: OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
         let mut child = tokio::process::Command::new("true").spawn().unwrap();
@@ -13906,11 +14506,17 @@ mod tests {
         );
 
         fanout.send(b"old generation Linux version\n");
-        adapter.retire_console_generation("vm-retire").await;
+        let _ = adapter
+            .retire_console_generation("vm-retire")
+            .await
+            .expect("the healthy writer must acknowledge the re-spawn barrier");
         let watermark = std::fs::metadata(vm_console_log(&vm_dir))
             .map(|m| m.len())
             .unwrap_or(0);
-        assert_eq!(watermark, b"old generation Linux version\n".len() as u64);
+        assert_eq!(
+            watermark, 0,
+            "the generation bump happens before the barrier, so pre-bump bytes are dropped"
+        );
 
         // A late broadcast from the retired generation is discarded and can
         // never extend the log past the sampled watermark.
@@ -13921,6 +14527,246 @@ mod tests {
             .unwrap_or(0);
         assert_eq!(final_len, watermark);
         assert!(!adapter.vms.read().await.contains_key("vm-retire"));
+    }
+
+    /// #1032 review: a fresh boot/reboot must fail closed when no console
+    /// generation could be established. The lifecycle error is retryable and
+    /// maps to `RuntimeFailure::RuntimeUnavailable`; it must never be reported
+    /// as `Observed`.
+    #[tokio::test]
+    async fn capture_enabled_fresh_boot_without_generation_fails_retryable() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
+
+        let error = adapter
+            .require_capture_generation::<()>("vm-no-generation", true, None)
+            .unwrap_err();
+        assert!(
+            matches!(error, ChvError::BackendUnavailable { .. }),
+            "got {error:?}"
+        );
+        assert_eq!(error.error_code(), "BACKEND_UNAVAILABLE");
+
+        // Non-capture modes are deliberately exempt (unverified liveness), and
+        // an established generation passes through unchanged.
+        assert!(adapter
+            .require_capture_generation::<()>("vm-off", false, None)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            adapter
+                .require_capture_generation("vm-ok", true, Some(7u64))
+                .unwrap(),
+            Some(7)
+        );
+    }
+
+    /// #1032 review: if the pre-boot generation barrier cannot be
+    /// acknowledged (here: the persistence writer is closed), start and
+    /// reboot must return a retryable error and must NOT issue the boot or
+    /// reboot request. The VMM/storage entry stays tracked.
+    #[tokio::test]
+    async fn stalled_console_writer_fails_closed_before_boot_and_reboot() {
+        for (vm_id, state, method) in [
+            ("vm-stalled-start", "Shutdown", "start"),
+            ("vm-stalled-reboot", "Running", "reboot"),
+        ] {
+            let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+            let vm_dir = dir.path().join(vm_id);
+            std::fs::create_dir_all(&vm_dir).unwrap();
+            // Default serial mode is capture-enabled.
+            std::fs::write(vm_config_file(&vm_dir), r#"{"net":[]}"#).unwrap();
+            let api = MockChApiHandle::spawn(&vm_dir.join("vm.sock"), 8);
+            api.set_vm_info_state(state);
+            let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
+
+            let child = tokio::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .unwrap();
+            let pid = child.id().unwrap();
+            // No writer consumes the feed. The start case keeps the receiver
+            // alive so the flush must time out; the reboot case drops it so the
+            // flush observes a closed channel. Either way the boundary can
+            // never be proven.
+            let (fanout, log_rx) = ConsoleFanout::new(Vec::new());
+            if method == "reboot" {
+                drop(log_rx);
+            }
+            adapter.vms.write().await.insert(
+                vm_id.to_string(),
+                VmProcess {
+                    api_socket: vm_dir.join("vm.sock"),
+                    child: VmmChild::Owned(child),
+                    console_io: std::fs::File::open("/dev/null").unwrap().into(),
+                    serial_transport: SerialTransport::Pty,
+                    console_fanout: fanout,
+                    broadcaster_alive: Arc::new(AtomicBool::new(false)),
+                    cpu_ticks: chv_monitoring_core::CounterState::new(),
+                    last_cpu_at: None,
+                    boot_watermark: AtomicU64::new(0),
+                },
+            );
+
+            let outcome = if method == "start" {
+                adapter.start_vm(vm_id, None).await
+            } else {
+                adapter.reboot_vm(vm_id, None).await
+            };
+            match outcome {
+                Err(error) => {
+                    assert!(
+                        matches!(error, ChvError::BackendUnavailable { .. }),
+                        "{method}: got {error:?}"
+                    );
+                    assert_eq!(error.error_code(), "BACKEND_UNAVAILABLE");
+                }
+                Ok(observation) => {
+                    panic!("{method} must fail closed, got {observation:?}")
+                }
+            }
+
+            let requests = api.requests();
+            assert!(
+                !requests.iter().any(|r| r.starts_with("PUT /api/v1/vm.boot")
+                    || r.starts_with("PUT /api/v1/vm.reboot")),
+                "{method}: no boot/reboot may be issued after a failed barrier: {requests:?}"
+            );
+            let tracked = adapter.vms.read().await;
+            let proc = tracked
+                .get(vm_id)
+                .unwrap_or_else(|| panic!("{method}: the VMM entry must be retained"));
+            assert_eq!(proc.child.vmm_pid(), Some(pid));
+
+            drop(tracked);
+            let mut vms = adapter.vms.write().await;
+            if let Some(proc) = vms.remove(vm_id) {
+                let mut child = match proc.child {
+                    VmmChild::Owned(child) => child,
+                    _ => continue,
+                };
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+            }
+        }
+    }
+
+    /// #1032 review: reboot builds its console generation boundary before
+    /// `vm.reboot`. This pins the evidential contract directly: output tagged
+    /// by the old generation that reaches the writer after the bump/flush is
+    /// dropped and cannot satisfy the new boot's banner gate, while
+    /// new-generation output after the watermark is accepted.
+    #[tokio::test]
+    async fn reboot_console_generation_ignores_old_output_and_accepts_new() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_dir = dir.path().join("vm-reboot-gen");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let console_log = vm_console_log(&vm_dir);
+        std::fs::write(&console_log, b"old boot Linux version 5.0\n").unwrap();
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
+        let (fanout, log_rx) = ConsoleFanout::new(Vec::new());
+        let old_log_tx = fanout.log_tx.clone();
+        let old_generation = fanout.generation();
+        ProcessCloudHypervisorAdapter::spawn_console_log_writer(
+            "vm-reboot-gen",
+            log_rx,
+            console_log.clone(),
+            ConsoleLogMode::Append,
+            fanout.current_generation_handle(),
+        );
+        let child = tokio::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        adapter.vms.write().await.insert(
+            "vm-reboot-gen".to_string(),
+            VmProcess {
+                api_socket: vm_dir.join("vm.sock"),
+                child: VmmChild::Owned(child),
+                console_io: std::fs::File::open("/dev/null").unwrap().into(),
+                serial_transport: SerialTransport::Pty,
+                console_fanout: fanout.clone(),
+                broadcaster_alive: Arc::new(AtomicBool::new(false)),
+                cpu_ticks: chv_monitoring_core::CounterState::new(),
+                last_cpu_at: None,
+                boot_watermark: AtomicU64::new(0),
+            },
+        );
+
+        // The reboot's pre-request boundary (fail-open=false path).
+        let generation = adapter
+            .begin_console_generation("vm-reboot-gen", false)
+            .await
+            .unwrap()
+            .expect("the entry must yield a new console generation");
+        let watermark = std::fs::metadata(&console_log)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        assert_eq!(watermark, b"old boot Linux version 5.0\n".len() as u64);
+
+        // The BLOCKER case: the OLD PRODUCER (not just a message already in
+        // its queue) emits after the bump/flush. Its fixed producer generation
+        // is stale, so the byte is dropped at the source and can never satisfy
+        // the new boot.
+        fanout.send_tagged(old_generation, b"old producer Linux version 5.0\n");
+        // A parked old-generation read that reaches the writer feed after the
+        // bump must be dropped by the writer too.
+        old_log_tx
+            .send(ConsoleLogMessage::Data {
+                generation: old_generation,
+                data: b"old reboot Linux version 5.0\n".to_vec(),
+            })
+            .unwrap();
+        // New-generation guest output after the watermark is accepted.
+        generation.fanout.send(b"new boot Linux version 6.8.0\n");
+        assert!(
+            generation
+                .fanout
+                .flush(std::time::Duration::from_secs(2))
+                .await,
+            "the new generation barrier must be acknowledged"
+        );
+
+        let contents = std::fs::read(&console_log).unwrap();
+        assert!(
+            contents.ends_with(b"new boot Linux version 6.8.0\n"),
+            "new-generation output must persist: {:?}",
+            String::from_utf8_lossy(&contents)
+        );
+        assert!(
+            !contents[watermark as usize..]
+                .windows(b"old reboot Linux version".len())
+                .any(|w| w == b"old reboot Linux version"),
+            "late old-generation output must not land behind the watermark"
+        );
+        assert!(
+            !contents
+                .windows(b"old producer Linux version".len())
+                .any(|w| w == b"old producer Linux version"),
+            "a byte emitted by the OLD PRODUCER after the boundary must not be persisted"
+        );
+        assert!(
+            probe_console_for_boot_banner(&console_log, watermark).await,
+            "the new banner must satisfy the boot gate"
+        );
+        assert!(
+            !probe_console_for_boot_banner(
+                &console_log,
+                watermark + b"new boot Linux version 6.8.0\n".len() as u64
+            )
+            .await,
+            "only the new generation's banner, not the old one, is after its own watermark"
+        );
+
+        let mut vms = adapter.vms.write().await;
+        if let Some(proc) = vms.remove("vm-reboot-gen") {
+            let mut child = match proc.child {
+                VmmChild::Owned(child) => child,
+                _ => panic!("test VMM should remain owned"),
+            };
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+        }
     }
 
     /// #1032 unit coverage: the scanner only accepts a banner at/after the
@@ -14698,7 +15544,18 @@ mod tests {
             .arg("60")
             .spawn()
             .unwrap();
-        let (fanout, _) = ConsoleFanout::new(Vec::new());
+        let (fanout, log_rx) = ConsoleFanout::new(Vec::new());
+        // A tracked entry always owns a console.log writer (see the production
+        // adoption/re-adoption paths). The watchdog's recovery reboot proves
+        // its generation barrier through this writer, so its absence would
+        // fail the reboot closed.
+        ProcessCloudHypervisorAdapter::spawn_console_log_writer(
+            "watchdog-test-vm",
+            log_rx,
+            vm_console_log(vm_dir),
+            ConsoleLogMode::Append,
+            fanout.current_generation_handle(),
+        );
         (
             VmProcess {
                 api_socket: vm_dir.join("vm.sock"),
@@ -14713,6 +15570,48 @@ mod tests {
             },
             console_peer,
         )
+    }
+
+    /// A silent serial listener for watchdog fixtures. Production's
+    /// cloud-hypervisor re-binds the serial listener when a VM reboots, and the
+    /// agent's replacement broadcaster reconnects to it; with no listener the
+    /// post-reboot broadcaster would exit and the watchdog would (correctly)
+    /// decline to fire on a dead capture. Accepted connections are held open and
+    /// never written to, which is exactly a guest frozen mid-boot. Dropping the
+    /// guard closes them so the broadcaster's blocking read unblocks before the
+    /// test runtime shuts down.
+    struct SilentSerialListener {
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        held: Arc<std::sync::Mutex<Vec<std::os::unix::net::UnixStream>>>,
+    }
+
+    impl Drop for SilentSerialListener {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            self.held.lock().unwrap().clear();
+        }
+    }
+
+    fn spawn_silent_serial_listener(path: &std::path::Path) -> SilentSerialListener {
+        let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let held: Arc<std::sync::Mutex<Vec<std::os::unix::net::UnixStream>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let thread_stop = stop.clone();
+        let thread_held = held.clone();
+        std::thread::spawn(move || {
+            while !thread_stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((conn, _)) => thread_held.lock().unwrap().push(conn),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        SilentSerialListener { stop, held }
     }
 
     /// Remove a watchdog-test entry and reap its stand-in child.
@@ -15723,6 +16622,7 @@ mod tests {
         // true); the new VMM's boot writes firmware only and freezes.
         let old_boot = "Linux version 6.8.0\nsystemd-logind started\n";
         let _console_peer = insert_watchdog_vm(&adapter, "vm-wd-gen", &vm_dir, old_boot, 0).await;
+        let _serial_listener = spawn_silent_serial_listener(&vm_dir.join("serial.sock"));
         adapter.boot_watchdog_tick().await;
         assert!(
             watchdog_boot_complete(&adapter, "vm-wd-gen"),
@@ -15813,6 +16713,7 @@ mod tests {
             0,
         )
         .await;
+        let _serial_listener = spawn_silent_serial_listener(&vm_dir.join("serial.sock"));
 
         // Episode 1: fires once, then the budget is exhausted.
         adapter.boot_watchdog_tick().await;

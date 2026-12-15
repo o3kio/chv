@@ -132,19 +132,28 @@ impl VmRuntime {
         })?;
         rec.runtime_status = "Running".to_string();
         match observation {
-            // Only a serial-console observation (or the long-established
-            // already-running idempotent path) may set Healthy.
-            BootObservation::Observed | BootObservation::AlreadyRunning => {
+            // #1032 review: only a serial-console observation of guest
+            // execution is positive health evidence. It is the sole outcome
+            // allowed to clear failure bookkeeping.
+            BootObservation::Observed => {
                 rec.health_status = "Healthy".to_string();
                 rec.last_error = None;
                 rec.consecutive_failures = 0;
             }
+            // #1032 review: `AlreadyRunning` is idempotent runtime status, not
+            // proof that this VM is healthy. An adopted VM may be `Unknown`
+            // and a previously unhealthy VM may still be broken; preserve
+            // both the health verdict and the failure bookkeeping.
+            BootObservation::AlreadyRunning => {}
             // Off/Null: the start succeeded but liveness is unobservable, so
             // health stays whatever it was (Unknown for a fresh VM).
             BootObservation::Unobservable => {}
         }
+        let observed = matches!(observation, BootObservation::Observed);
         drop(map);
-        self.failure_counts.write().await.remove(vm_id);
+        if observed {
+            self.failure_counts.write().await.remove(vm_id);
+        }
         Ok(())
     }
 
@@ -159,11 +168,10 @@ impl VmRuntime {
             return;
         };
         rec.runtime_status = "Running".to_string();
-        rec.health_status = "Healthy".to_string();
-        rec.last_error = None;
-        rec.consecutive_failures = 0;
-        drop(map);
-        self.failure_counts.write().await.remove(vm_id);
+        // #1032 review: resuming out of band proves the VM is running, not
+        // that the guest executed. Preserve the source record's health verdict
+        // and failure bookkeeping; only a serial-console `Observed` start may
+        // promote health or clear failures.
     }
 
     /// Map Cloud Hypervisor's `vm.info` state to the runtime vocabulary.
@@ -908,15 +916,89 @@ mod tests {
         assert_eq!(rt.get("vm-adopted").await.unwrap().runtime_status, "Failed");
     }
 
+    /// #1032 review: resuming a migrated VM out of band changes only the
+    /// runtime status. The destination must not promote an adopted `Unknown`
+    /// (or preserve-confused) record to `Healthy` without a console
+    /// observation, and it must not clear failure bookkeeping.
     #[tokio::test]
-    async fn vm_runtime_mark_running_marks_observed_health_healthy() {
+    async fn vm_runtime_mark_running_preserves_source_health_and_failures() {
         let (rt, _mock) = test_runtime();
         rt.record_adopted("vm-migrated", "9".to_string(), 2, 1024, "Paused")
             .await;
         rt.mark_running("vm-migrated").await;
         let rec = rt.get("vm-migrated").await.unwrap();
         assert_eq!(rec.runtime_status, "Running");
-        assert_eq!(rec.health_status, "Healthy");
+        assert_eq!(
+            rec.health_status, "Unknown",
+            "an out-of-band resume is not guest-execution evidence"
+        );
+        assert_eq!(rec.last_error, None);
+        assert_eq!(rec.consecutive_failures, 0);
+
+        // A source record that was already unhealthy keeps that verdict and
+        // its failure state.
+        rt.record_failure("vm-migrated", "9", "source unhealthy")
+            .await;
+        rt.mark_running("vm-migrated").await;
+        let rec = rt.get("vm-migrated").await.unwrap();
+        assert_eq!(rec.runtime_status, "Running");
+        assert_eq!(rec.health_status, "Unhealthy");
+        assert_eq!(rec.last_error.as_deref(), Some("source unhealthy"));
+        assert_eq!(rec.consecutive_failures, 1);
+    }
+
+    /// #1032 review: `AlreadyRunning` is idempotent runtime status, not
+    /// positive health evidence. An adopted VM starts `Unknown` and must stay
+    /// `Unknown` when a re-driven start finds it already running.
+    #[tokio::test]
+    async fn vm_runtime_already_running_preserves_adopted_unknown_health() {
+        let (rt, mock) = test_runtime();
+        rt.record_adopted("vm-adopted", "9".to_string(), 2, 1024, "Running")
+            .await;
+        *mock.start_outcome.lock().unwrap() = BootObservation::AlreadyRunning;
+
+        rt.start_vm("vm-adopted", Some("op-1")).await.unwrap();
+
+        let rec = rt.get("vm-adopted").await.unwrap();
+        assert_eq!(rec.runtime_status, "Running");
+        assert_eq!(
+            rec.health_status, "Unknown",
+            "AlreadyRunning must not promote an adopted VM to Healthy"
+        );
+        assert_eq!(rec.last_error, None);
+        assert_eq!(rec.consecutive_failures, 0);
+    }
+
+    /// #1032 review: a previously unhealthy VM that already runs keeps its
+    /// health verdict, last error, and failure bookkeeping on `AlreadyRunning`.
+    #[tokio::test]
+    async fn vm_runtime_already_running_preserves_unhealthy_health_and_failures() {
+        let (rt, mock) = test_runtime();
+        rt.create_vm("vm-1", "5", &test_config("vm-1"), Some("op-1"))
+            .await
+            .unwrap();
+        rt.record_failure("vm-1", "5", "previous start failure")
+            .await;
+        assert_eq!(rt.get("vm-1").await.unwrap().health_status, "Unhealthy");
+        let failures_before = rt.consecutive_failures("vm-1").await;
+        assert_eq!(failures_before, 1);
+
+        *mock.start_outcome.lock().unwrap() = BootObservation::AlreadyRunning;
+        rt.start_vm("vm-1", Some("op-3")).await.unwrap();
+
+        let rec = rt.get("vm-1").await.unwrap();
+        assert_eq!(rec.runtime_status, "Running");
+        assert_eq!(
+            rec.health_status, "Unhealthy",
+            "AlreadyRunning must not clear an Unhealthy verdict"
+        );
+        assert_eq!(rec.last_error.as_deref(), Some("previous start failure"));
+        assert_eq!(rec.consecutive_failures, failures_before);
+        assert_eq!(
+            rt.consecutive_failures("vm-1").await,
+            failures_before,
+            "AlreadyRunning must preserve failure bookkeeping"
+        );
     }
 
     #[tokio::test]

@@ -471,6 +471,51 @@ async fn create_vm_boot_failure_fails_and_keeps_handles_for_delete() {
     );
 }
 
+/// #1032 review: a console-generation barrier failure is a RETRYABLE
+/// lifecycle failure that never issued `vm.boot`. The create must preserve
+/// `RUNTIME_UNAVAILABLE` (not collapse it into the terminal
+/// `BOOT_DID_NOT_EXECUTE` verdict) and keep the materialised VMM/storage
+/// handles so a retry/delete can drain them.
+#[tokio::test]
+async fn create_vm_console_barrier_failure_is_retryable_and_retains_handles() {
+    let h = harness(None);
+    let vm_id = "vm-boot-barrier-fail";
+    let mut def = definition(vm_id, 1, 1);
+    def.requested_power_state = RequestedPowerState::Running;
+    *h.adapter.start_backend_unavailable.lock().expect("knob") = true;
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::CreateVm,
+            vm_id,
+            "op-create-barrier-fail",
+            envelope(MutationCommand::CreateVm { definition: def }),
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::RuntimeUnavailable)),
+        "a fail-closed console barrier must stay retryable: {result:?}"
+    );
+    assert_eq!(
+        h.adapter
+            .start_calls
+            .lock()
+            .expect("start calls")
+            .as_slice(),
+        [vm_id],
+        "the create must have reached the adapter's boot attempt"
+    );
+    assert!(
+        h.adapter.vms.lock().expect("vms lock").contains_key(vm_id),
+        "the materialised VMM is retained after a barrier failure"
+    );
+    assert_eq!(
+        h.runtime.debug_side_effects_len(),
+        1,
+        "the drain handles must survive a fail-closed barrier"
+    );
+}
+
 /// #1036/#1015 review: the side-effect bookkeeping runs AFTER the VMM and
 /// storage exist. A failure to record it must not be reported with a
 /// releasable code (`Internal`), because the control plane would detach the
