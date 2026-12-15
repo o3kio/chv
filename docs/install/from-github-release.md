@@ -191,31 +191,14 @@ is the hand-built path.
 ## Upgrade
 
 The canonical procedure, including backups, configuration merges, and the
-ordered restart, is [Upgrade CHV](upgrade.md). In short, install the new
-packages over the old ones, then restart the control plane, node daemons, and
-agent in that order:
+role-specific stop/install/restart steps (§2–§5), is
+[Upgrade CHV](upgrade.md#package-upgrade-deb-and-rpm).
 
-```bash
-# ASSET_VERSION is the published filename version: X.Y.Z for stable,
-# X.Y.Z.rc.N for an RC tag X.Y.Z-rc.N (the installed Version stays X.Y.Z~rc.N).
-VERSION="<new-version>"
-ASSET_VERSION="${VERSION/-rc./.rc.}"
-
-# Debian/Ubuntu
-sudo dpkg -i chv-controlplane_${ASSET_VERSION}_amd64.deb \
-             chv-node_${ASSET_VERSION}_amd64.deb \
-             chvctl_${ASSET_VERSION}_amd64.deb
-
-# RHEL/Rocky/Alma
-sudo dnf install -y ./chv-controlplane-${ASSET_VERSION}-1.x86_64.rpm \
-                   ./chv-node-${ASSET_VERSION}-1.x86_64.rpm \
-                   ./chvctl-${ASSET_VERSION}-1.x86_64.rpm
-
-# Restart in order: control plane, then node daemons, then agent.
-sudo systemctl restart chv-controlplane
-sudo systemctl restart chv-stord chv-nwd
-sudo systemctl restart chv-agent
-```
+The role rule: install and restart only what the host runs. A control-plane +
+node host (including single-host) handles `chv-controlplane`, `chv-node`, and
+`chvctl`; a control-plane-only host handles `chv-controlplane` and `chvctl`; an
+agent-only host handles `chv-node` and `chvctl`, and first stops and disables
+any leftover `chv-controlplane` from an earlier all-host install.
 
 Config files marked `config|noreplace` are preserved, services are not
 restarted automatically, and database migrations run when the control plane

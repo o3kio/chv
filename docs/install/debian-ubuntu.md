@@ -269,9 +269,10 @@ sudo systemctl enable --now chv-stord chv-nwd
 sudo systemctl enable --now chv-agent
 ```
 
-The `chv-agent` unit declares `Wants=` and `After=` for the other three, so
-systemd enforces the same order. Starting them explicitly makes a first-run
-failure easier to attribute.
+The `chv-agent` unit is ordered `After=` the other three and `Wants=` only
+`chv-stord`/`chv-nwd`, so systemd enforces the same order without starting the
+control plane implicitly. Starting them explicitly makes a first-run failure
+easier to attribute.
 
 ## Verify
 
