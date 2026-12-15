@@ -339,19 +339,33 @@ impl BroadcasterLifecycle {
         self.state.send_replace(state);
     }
 
-    /// Test-only gate at the startup boundary: hold the task in `Starting`
-    /// until the test releases it. Returns `false` when the test asks the
-    /// producer to exit before it ever acknowledges startup.
+    /// Test-only gate at the startup boundary INSIDE the blocking reader:
+    /// hold the thread that is about to acknowledge startup until the test
+    /// releases it. Returns `false` when the test asks the producer to exit
+    /// before it ever acknowledges startup.
+    ///
+    /// This must block synchronously (it runs on the blocking pool): a gate
+    /// in the async wrapper would hold the cycle before it is queued, which
+    /// cannot distinguish an executing reader from a queued one.
     #[cfg(test)]
-    async fn test_hold_before_reader(&self) -> bool {
+    fn test_hold_before_reader(&self) -> bool {
         let Some(gate) = &self.start_gate else {
             return true;
         };
         gate.reached.store(true, Ordering::SeqCst);
         while !gate.released.load(Ordering::SeqCst) {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
         !gate.exit.load(Ordering::SeqCst)
+    }
+
+    /// Test-only: whether the gate sent the reader home before it published
+    /// the startup acknowledgement, so the wrapper must end the task.
+    #[cfg(test)]
+    fn test_exited_before_ack(&self) -> bool {
+        self.start_gate
+            .as_ref()
+            .is_some_and(|gate| gate.exit.load(Ordering::SeqCst))
     }
 
     /// Test-only gate after the reader returns, before the wrapper can act on
@@ -436,6 +450,26 @@ impl ProducerTestGate {
     fn release_and_exit(&self) {
         self.exit.store(true, Ordering::SeqCst);
         self.release();
+    }
+
+    /// Release the gate when the test scope ends, including on an assertion
+    /// failure or panic. Without this a failing test unwinds with the reader
+    /// still parked on the gate, and the runtime blocks for that leaked
+    /// blocking task instead of failing fast.
+    fn release_on_drop(self: &Arc<Self>) -> ProducerTestGateRelease {
+        ProducerTestGateRelease(self.clone())
+    }
+}
+
+/// Releases a test gate on drop so a failed assertion cannot strand the
+/// blocking reader (and, with it, runtime shutdown).
+#[cfg(test)]
+struct ProducerTestGateRelease(Arc<ProducerTestGate>);
+
+#[cfg(test)]
+impl Drop for ProducerTestGateRelease {
+    fn drop(&mut self) {
+        self.0.release();
     }
 }
 
@@ -6007,16 +6041,17 @@ impl ProcessCloudHypervisorAdapter {
                 let drain_fanout = fanout.clone();
                 let interruptible = matches!(&transport, SerialTransport::Pty);
                 let drain_draining = console_draining.clone();
-                // Test-only gate at the startup boundary: the cycle is fully
-                // prepared but its reader has not run, so the task must still
-                // be `Starting`.
-                #[cfg(test)]
-                if !_guard.lifecycle.test_hold_before_reader().await {
-                    break;
-                }
                 let drain_lifecycle = _guard.lifecycle.clone();
                 let drain_epoch = _guard.epoch;
                 let drained = tokio::task::spawn_blocking(move || {
+                    // Test-only gate: hold the executing reader before it
+                    // acknowledges startup, so a wrapper-side (pre-queue)
+                    // acknowledgement is observable as a false positive. On
+                    // exit the closure returns before publishing `Draining`.
+                    #[cfg(test)]
+                    if !drain_lifecycle.test_hold_before_reader() {
+                        return;
+                    }
                     // Startup acknowledgement: published by the reader itself,
                     // immediately before it enters the read loop. Publishing
                     // from the async wrapper (as the alive flag effectively
@@ -6054,6 +6089,10 @@ impl ProcessCloudHypervisorAdapter {
                 .await;
                 #[cfg(test)]
                 _guard.lifecycle.test_hold_after_reader().await;
+                #[cfg(test)]
+                if _guard.lifecycle.test_exited_before_ack() {
+                    break;
+                }
                 if drained.is_err() {
                     break;
                 }
@@ -12791,6 +12830,7 @@ mod tests {
         let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
         let (fanout, _) = ConsoleFanout::new(Vec::new());
         let start_gate = ProducerTestGate::gate();
+        let _release_gate = start_gate.release_on_drop();
         let broadcaster = BroadcasterLifecycle::exited().with_start_gate(start_gate.clone());
         let child = tokio::process::Command::new("sleep")
             .arg("30")
@@ -12835,10 +12875,12 @@ mod tests {
         }
 
         // The retry must stay pending: the reader has not run, so there is no
-        // established producer to report.
+        // established producer to report. The bound is explicit so a
+        // wrapper-side/pre-queue acknowledgement fails this assertion instead
+        // of parking the test.
         let mut start = Box::pin(adapter.start_vm("vm-queued-reader", None));
         assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(500), &mut start)
+            tokio::time::timeout(std::time::Duration::from_secs(2), &mut start)
                 .await
                 .is_err(),
             "start_vm must wait for the reader to run, not treat a queued reader as established"
@@ -12912,6 +12954,7 @@ mod tests {
         let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
         let (fanout, _) = ConsoleFanout::new(Vec::new());
         let start_gate = ProducerTestGate::gate();
+        let _release_gate = start_gate.release_on_drop();
         let broadcaster = BroadcasterLifecycle::exited().with_start_gate(start_gate.clone());
         let child = tokio::process::Command::new("sleep")
             .arg("30")
@@ -12954,7 +12997,7 @@ mod tests {
 
         let mut start = Box::pin(adapter.start_vm("vm-startup-gate-exit", None));
         assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(500), &mut start)
+            tokio::time::timeout(std::time::Duration::from_secs(2), &mut start)
                 .await
                 .is_err(),
             "start_vm must wait for the startup acknowledgement"
