@@ -17,15 +17,15 @@
 //!   exists. `Found` and `Unreadable` are both refusals — never a bare
 //!   `Path::exists()`.
 //! - **quarantine**: an existing runtime directory must be successfully
-//!   renamed into `.orphaned/`; a skip (for example, a directory newer than
-//!   the agent start) or a rename failure refuses the batch.
+//!   renamed into `orphaned-vms/`, a same-filesystem sibling of `vms/`; a skip
+//!   (for example, a directory newer than the agent start) or a rename failure
+//!   refuses the batch.
 //!
 //! A refusal leaves the cache and the runtime directory completely untouched.
 
 use crate::cache::NodeCache;
 use cellhv_core_types::VmDefinition;
 use chv_agent_runtime_ch::process::VmRuntimeLiveness;
-use chv_agent_runtime_ch::ORPHANED_VM_DIR;
 use chv_errors::ChvError;
 use std::path::{Path, PathBuf};
 use tracing::warn;
@@ -33,13 +33,21 @@ use tracing::warn;
 /// Stable [`crate::cache::RetiredVmFragment::reason`] for the startup path.
 pub const RETIREMENT_REASON_AUTHORITY_UNKNOWN: &str = "authority_unknown";
 
+/// Quarantine root, a same-filesystem sibling of `vms/` (#1070).
+///
+/// It deliberately lives outside the VM-id namespace: `.orphaned` is itself a
+/// valid VM id, so a directory inside `vms/` would collide with a real VM and
+/// make the rename a self-move. Keeping it beside `vms/` means every VM id,
+/// including `.orphaned`, is quarantined into its own entry.
+const ORPHANED_VMS_DIR: &str = "orphaned-vms";
+
 /// Quarantine directories are operator evidence, not shared state.
 const ORPHANED_DIR_MODE: u32 = 0o700;
 
 /// What happened to one orphaned runtime directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QuarantineOutcome {
-    /// Renamed from the live VM directory into `.orphaned/` (one
+    /// Renamed from the live VM directory into `orphaned-vms/` (one
     /// same-filesystem rename; never a copy, never an unlink).
     Moved { from: PathBuf, to: PathBuf },
     /// Left in place because its mtime is newer than the agent's start.
@@ -351,7 +359,9 @@ async fn persist(cache: &NodeCache, cache_path: &Path) {
     }
 }
 
-/// Moves `<vms_root>/<vm_id>` to `<vms_root>/.orphaned/<vm_id>-<unix_ms>`.
+/// Moves `<vms_root>/<vm_id>` to
+/// `<agent state dir>/orphaned-vms/<vm_id>-<unix_ms>`, a same-filesystem
+/// sibling of `vms/` so no VM id can collide with the quarantine root.
 ///
 /// Callers only invoke this for an id that already passed the authority and
 /// liveness guards (authority-unknown and no non-terminal operation), so this
@@ -404,7 +414,15 @@ fn quarantine_orphan_vm_dir(
         }));
     }
 
-    let orphaned = vms_root.join(ORPHANED_VM_DIR);
+    // Derive the sibling from the runtime layout (never hardcode the agent
+    // state dir): `vms_root` is `<agent state dir>/vms`.
+    let agent_state_dir = vms_root.parent().ok_or_else(|| ChvError::Internal {
+        reason: format!(
+            "cannot derive the agent state directory from the vms root {}",
+            vms_root.display()
+        ),
+    })?;
+    let orphaned = agent_state_dir.join(ORPHANED_VMS_DIR);
     std::fs::create_dir_all(&orphaned).map_err(|error| ChvError::Io {
         path: orphaned.to_string_lossy().to_string(),
         source: error,
@@ -503,6 +521,12 @@ mod tests {
         dir.path().join("vms")
     }
 
+    /// Quarantine root: a same-filesystem sibling of `vms/`, outside the
+    /// VM-id namespace.
+    fn orphaned_root(vms_root: &Path) -> PathBuf {
+        vms_root.parent().unwrap().join(ORPHANED_VMS_DIR)
+    }
+
     #[tokio::test]
     async fn startup_retires_only_the_authority_unknown_fragment_and_rebuilds() {
         let dir = tempfile::tempdir().unwrap();
@@ -552,7 +576,11 @@ mod tests {
             !root.join("vm-stale").exists(),
             "the retired runtime directory is quarantined"
         );
-        let quarantined: Vec<_> = std::fs::read_dir(root.join(ORPHANED_VM_DIR))
+        assert!(
+            !root.join(ORPHANED_VMS_DIR).exists(),
+            "quarantine is a sibling of vms/, never a VM id inside it"
+        );
+        let quarantined: Vec<_> = std::fs::read_dir(orphaned_root(&root))
             .unwrap()
             .flatten()
             .collect();
@@ -603,7 +631,7 @@ mod tests {
         assert!(reloaded.vm_fragments.contains_key("vm-known"));
         assert!(reloaded.retired_vm_fragments.contains_key("vm-stale"));
         assert!(!root.join("vm-stale").exists());
-        let quarantined: Vec<String> = std::fs::read_dir(root.join(ORPHANED_VM_DIR))
+        let quarantined: Vec<String> = std::fs::read_dir(orphaned_root(&root))
             .unwrap()
             .flatten()
             .map(|entry| entry.file_name().to_string_lossy().to_string())
@@ -674,7 +702,7 @@ mod tests {
             failing_dir.is_dir(),
             "the refused id must not be retired or quarantined"
         );
-        assert!(!root.join(ORPHANED_VM_DIR).exists());
+        assert!(!orphaned_root(&root).exists());
         assert_eq!(
             std::fs::read(&cache_path).unwrap(),
             sentinel,
@@ -788,7 +816,7 @@ mod tests {
             assert!(cache.vm_generations.contains_key("vm-live"));
             assert!(cache.retired_vm_fragments.is_empty());
             assert!(root.join("vm-live").is_dir());
-            assert!(!root.join(ORPHANED_VM_DIR).exists());
+            assert!(!orphaned_root(&root).exists());
         }
     }
 
@@ -815,7 +843,7 @@ mod tests {
             "the move preserves contents; nothing is unlinked"
         );
         assert_eq!(
-            std::fs::metadata(root.join(ORPHANED_VM_DIR))
+            std::fs::metadata(orphaned_root(&root))
                 .unwrap()
                 .permissions()
                 .mode()
@@ -838,14 +866,14 @@ mod tests {
             Some(QuarantineOutcome::SkippedTooNew { .. })
         ));
         assert!(from.is_dir());
-        assert!(!root.join(ORPHANED_VM_DIR).exists());
+        assert!(!orphaned_root(&root).exists());
     }
 
     #[test]
     fn quarantine_collision_appends_a_counter() {
         let dir = tempfile::tempdir().unwrap();
         let root = vms_root(&dir);
-        let orphaned = root.join(ORPHANED_VM_DIR);
+        let orphaned = orphaned_root(&root);
         std::fs::create_dir_all(orphaned.join("vm-dup-7")).unwrap();
         std::fs::create_dir_all(root.join("vm-dup")).unwrap();
 
@@ -938,7 +966,7 @@ mod tests {
             );
         }
         assert!(cache.retired_vm_fragments.is_empty());
-        let orphaned = root.join(ORPHANED_VM_DIR);
+        let orphaned = orphaned_root(&root);
         if orphaned.exists() {
             assert!(
                 std::fs::read_dir(&orphaned).unwrap().next().is_none(),
@@ -1058,7 +1086,7 @@ mod tests {
         assert!(!cache.vm_fragments.contains_key(VM_ID));
         assert!(cache.retired_vm_fragments.contains_key(VM_ID));
         assert!(!vm_dir.exists());
-        assert!(!root.join(ORPHANED_VM_DIR).exists());
+        assert!(!orphaned_root(&root).exists());
     }
 
     /// #1070 review: a directory too new on this boot is moved on the next
@@ -1121,7 +1149,7 @@ mod tests {
         ));
         assert!(!cache.vm_fragments.contains_key(VM_ID));
         assert!(!vm_dir.exists());
-        let quarantined_entries: Vec<_> = std::fs::read_dir(root.join(ORPHANED_VM_DIR))
+        let quarantined_entries: Vec<_> = std::fs::read_dir(orphaned_root(&root))
             .unwrap()
             .flatten()
             .collect();
@@ -1138,7 +1166,7 @@ mod tests {
         let root = vms_root(&dir);
         let from = root.join("vm-moved");
         std::fs::create_dir_all(&from).unwrap();
-        let to = root.join(ORPHANED_VM_DIR).join("vm-moved-1");
+        let to = orphaned_root(&root).join("vm-moved-1");
         std::fs::create_dir_all(to.parent().unwrap()).unwrap();
         std::fs::rename(&from, &to).unwrap();
 
@@ -1146,5 +1174,91 @@ mod tests {
 
         assert!(from.is_dir(), "the rollback restores the live path");
         assert!(!to.exists(), "the quarantine copy is gone");
+    }
+
+    /// `.orphaned` is a valid VM id. When the authority knows it, startup
+    /// must treat it like any other VM: no retirement, no quarantine, and no
+    /// collision with the quarantine root (which is a sibling of `vms/`).
+    #[tokio::test]
+    async fn dot_orphaned_vm_id_is_never_retired_when_authority_known() {
+        const VM_ID: &str = ".orphaned";
+        let dir = tempfile::tempdir().unwrap();
+        let root = vms_root(&dir);
+        let vm_dir = root.join(VM_ID);
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let cache_path = dir.path().join("cache.json");
+
+        let mut cache = NodeCache::new("node-1");
+        project(&mut cache, VM_ID, "7");
+
+        let outcome = rebuild_projection_from_core_at_startup(
+            &mut cache,
+            &[vm(VM_ID)],
+            |_| Ok(false),
+            |_| VmRuntimeLiveness::None,
+            &root,
+            &cache_path,
+            i64::MAX,
+        )
+        .await;
+
+        assert_eq!(outcome, StartupRebuildOutcome::Rebuilt);
+        assert_eq!(cache.vm_generations.get(VM_ID), Some(&"7".to_string()));
+        assert!(cache.vm_fragments.contains_key(VM_ID));
+        assert!(cache.retired_vm_fragments.is_empty());
+        assert!(vm_dir.is_dir(), "the authority-known VM stays in place");
+        assert!(!orphaned_root(&root).exists());
+    }
+
+    /// `.orphaned` as an authority-unknown id must quarantine into the
+    /// sibling root. Inside `vms/` the rename would be a self-move (`EINVAL`)
+    /// and would refuse forever.
+    #[tokio::test]
+    async fn dot_orphaned_vm_id_is_quarantined_into_the_sibling_root() {
+        const VM_ID: &str = ".orphaned";
+        let dir = tempfile::tempdir().unwrap();
+        let root = vms_root(&dir);
+        let vm_dir = root.join(VM_ID);
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let cache_path = dir.path().join("cache.json");
+
+        let mut cache = NodeCache::new("node-1");
+        project(&mut cache, VM_ID, "8");
+
+        let outcome = rebuild_projection_from_core_at_startup(
+            &mut cache,
+            &[],
+            |_| Ok(false),
+            |_| VmRuntimeLiveness::None,
+            &root,
+            &cache_path,
+            i64::MAX,
+        )
+        .await;
+
+        let StartupRebuildOutcome::RetiredAndRebuilt { quarantined, .. } = outcome else {
+            panic!("a valid `.orphaned` id must be retired: {outcome:?}");
+        };
+        assert!(matches!(
+            quarantined.as_slice(),
+            [QuarantineOutcome::Moved { .. }]
+        ));
+        assert!(!cache.vm_fragments.contains_key(VM_ID));
+        assert!(cache.retired_vm_fragments.contains_key(VM_ID));
+        assert!(!vm_dir.exists(), "the live path is gone");
+        assert!(
+            !root.join(ORPHANED_VMS_DIR).exists(),
+            "the quarantine root must not live inside vms/"
+        );
+        let entries: Vec<String> = std::fs::read_dir(orphaned_root(&root))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(entries.len(), 1);
+        assert!(
+            entries[0].starts_with(".orphaned-"),
+            "the quarantined entry keeps the VM id: {entries:?}"
+        );
     }
 }

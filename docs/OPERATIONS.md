@@ -935,10 +935,10 @@ retires a cached VM id only when every guard below passes:
   `/var/lib/chv/agent/vms/<vm_id>/vm.sock` must prove that no live
   cloud-hypervisor owns the directory. Both `Found` and `Unreadable` refuse.
 - **Quarantine:** an existing runtime directory must be absent or successfully
-  renamed into `.orphaned/`. A directory newer than the agent start, a path that
-  is not a real directory, an unreadable mtime, or a rename failure refuses the
-  batch instead of retiring the fragment and leaving the directory in the live
-  `vms/` namespace.
+  renamed into `orphaned-vms/`, a same-filesystem sibling of `vms/`. A
+  directory newer than the agent start, a path that is not a real directory, an
+  unreadable mtime, or a rename failure refuses the batch instead of retiring
+  the fragment and leaving the directory in the live `vms/` namespace.
 
 An authority read failure also refuses the batch. If any id fails any guard, the
 whole batch is refused: the cache and every runtime directory are left
@@ -970,11 +970,14 @@ write and on load. It is node-local evidence and is not imported into Core.
 An existing runtime directory is renamed once, on the same filesystem, to:
 
 ```text
-/var/lib/chv/agent/vms/.orphaned/<vm_id>-<unix_ms>/
+/var/lib/chv/agent/orphaned-vms/<vm_id>-<unix_ms>/
 ```
 
-`.orphaned` is mode `0700`, is ignored by the adoption scan, and nothing under
-it is automatically deleted. A destination collision appends `-1`, `-2`, and so
+`orphaned-vms` is a sibling of `vms/`, deliberately outside the VM-id
+namespace: `.orphaned` is itself a valid VM id, so a quarantine root inside
+`vms/` could collide with a real VM. Every VM id, including `.orphaned`, gets
+its own `<vm_id>-<unix_ms>` entry. The directory is mode `0700`, and nothing
+under it is automatically deleted. A destination collision appends `-1`, `-2`, and so
 on. If the directory is newer than the agent start, the move is refused for
 this boot; the next boot sees an older mtime and quarantines it, provided the
 authority and liveness guards still pass. If the rename itself fails, startup
@@ -984,7 +987,7 @@ Inspect the retained evidence and quarantine:
 
 ```bash
 jq '.retired_vm_fragments' /var/lib/chv/cache/agent-cache.json
-ls -la /var/lib/chv/agent/vms/.orphaned/
+ls -la /var/lib/chv/agent/orphaned-vms/
 journalctl -u chv-agent | grep -E \
   'retiring authority-unknown|quarantined orphaned|refusing startup retirement'
 ```
@@ -995,7 +998,7 @@ quarantine directory back, then start the agent:
 
 ```bash
 systemctl stop chv-agent
-mv /var/lib/chv/agent/vms/.orphaned/<vm_id>-<unix_ms> /var/lib/chv/agent/vms/<vm_id>
+mv /var/lib/chv/agent/orphaned-vms/<vm_id>-<unix_ms> /var/lib/chv/agent/vms/<vm_id>
 systemctl start chv-agent
 ```
 

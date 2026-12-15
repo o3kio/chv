@@ -95,17 +95,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   from the reported projection, records a bounded `retired_vm_fragments`
   audit entry (64 entries, oldest dropped), and moves an existing runtime
   directory by rename into
-  `/var/lib/chv/agent/vms/.orphaned/<vm_id>-<unix_ms>/` (mode `0700`, never
-  auto-deleted). The `/proc` VMM scan must prove no live owner; `Found` or
-  `Unreadable` refuses the batch and changes nothing. Quarantine is part of the
-  fail-closed decision: a skip (for example a directory newer than the agent
-  start) or a rename error refuses the whole batch, retires nothing, and saves
-  nothing, so an orphan can never be dropped from the cache while its directory
-  stays live; moves already made in that batch are rolled back. Repeated
-  permanent-drop warnings are now WARN once per `(kind, error_code, subject)`
-  and DEBUG thereafter, cleared on acceptance or when the subject leaves the
-  cache. `.orphaned` is ignored by startup adoption, so it no longer produces a
-  spurious per-boot "no parseable ch.pid" warning.
+  `/var/lib/chv/agent/orphaned-vms/<vm_id>-<unix_ms>/` (mode `0700`, never
+  auto-deleted). `orphaned-vms` is a same-filesystem sibling of `vms/`, outside
+  the VM-id namespace, so no VM id can collide with it — including `.orphaned`,
+  which is a valid id and is quarantined like any other. The `/proc` VMM scan
+  must prove no live owner; `Found` or `Unreadable` refuses the batch and
+  changes nothing. Quarantine is part of the fail-closed decision: a skip (for
+  example a directory newer than the agent start) or a rename error refuses the
+  whole batch, retires nothing, and saves nothing, so an orphan can never be
+  dropped from the cache while its directory stays live; moves already made in
+  that batch are rolled back. Repeated permanent-drop warnings are now WARN once
+  per `(kind, error_code, subject)` and DEBUG thereafter, cleared on acceptance
+  or when the subject leaves the cache.
 - **Firmware boot rejects raw images without an EFI system partition (#1032).**
   Before creating the VMM or its API socket, the agent inspects the declared
   boot disks' partition tables; the transient runtime dir and prepared
