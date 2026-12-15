@@ -730,7 +730,7 @@ struct PermanentDropKey {
 /// process from retaining unbounded keys. Only permanent refusals go through
 /// this deduper — transient failures keep their existing warning cadence.
 #[derive(Debug, Clone)]
-pub struct PermanentDropDeduper {
+struct PermanentDropDeduper {
     keys: std::collections::VecDeque<PermanentDropKey>,
     cap: usize,
 }
@@ -745,13 +745,13 @@ impl PermanentDropDeduper {
     /// Fixed cap on distinct suppressed keys. Larger than any plausible
     /// simultaneous stuck-subject set, small enough not to grow with a
     /// long-lived process.
-    pub const DEFAULT_CAP: usize = 256;
+    const DEFAULT_CAP: usize = 256;
 
-    pub fn new() -> Self {
+    fn new() -> Self {
         Self::with_cap(Self::DEFAULT_CAP)
     }
 
-    pub fn with_cap(cap: usize) -> Self {
+    fn with_cap(cap: usize) -> Self {
         Self {
             keys: std::collections::VecDeque::new(),
             cap,
@@ -761,7 +761,7 @@ impl PermanentDropDeduper {
     /// Records one permanent-drop occurrence. Returns `true` on the first
     /// occurrence of its key (caller logs WARN) and `false` on repeats
     /// (caller logs DEBUG).
-    pub fn observe(&mut self, message: &PendingControlPlaneMessage, error: &ChvError) -> bool {
+    fn observe(&mut self, message: &PendingControlPlaneMessage, error: &ChvError) -> bool {
         let key = PermanentDropKey {
             kind: message.kind,
             code: error.error_code().to_string(),
@@ -779,7 +779,7 @@ impl PermanentDropDeduper {
 
     /// Forgets every key for the message's `(kind, subject)`: the message was
     /// accepted, so a future refusal is a new episode and warns again.
-    pub fn clear_message(&mut self, message: &PendingControlPlaneMessage) {
+    fn clear_message(&mut self, message: &PendingControlPlaneMessage) {
         let kind = message.kind;
         let subject = message.subject();
         self.keys
@@ -789,7 +789,7 @@ impl PermanentDropDeduper {
     /// Drops keys whose subject is no longer present in the cache (a retired
     /// VM fragment, a deleted volume/network). The sentinel used for
     /// undecodable payloads is retained: it never represents live state.
-    pub fn retain_subjects<F>(&mut self, mut present: F)
+    fn retain_subjects<F>(&mut self, mut present: F)
     where
         F: FnMut(&str) -> bool,
     {
@@ -798,12 +798,9 @@ impl PermanentDropDeduper {
         });
     }
 
-    pub fn len(&self) -> usize {
+    #[cfg(test)]
+    fn len(&self) -> usize {
         self.keys.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.keys.is_empty()
     }
 }
 

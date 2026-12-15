@@ -922,6 +922,76 @@ grep -n '<mac>' /var/lib/chv/nwd/dhcp/dnsmasq-<network>.hosts
 kill -HUP "$(cat /run/chv/nwd/dnsmasq-<network>.pid)"
 ```
 
+### Stale Agent VM Fragment Retired at Startup (#1070)
+
+A core-managed agent no longer keeps re-reporting a VM fragment that exists only
+in its local NodeCache. At startup, before the projection rebuild, the agent
+retires a cached VM id only when all three guards pass:
+
+- **Authority:** the id has no Core `vms` row.
+- **No in-flight operation:** no journaled `accepted` or `running` operation
+  targets it, so a pending create is never retired.
+- **No live VMM:** the real `/proc` scan of
+  `/var/lib/chv/agent/vms/<vm_id>/vm.sock` must prove that no live
+  cloud-hypervisor owns the directory. Both `Found` and `Unreadable` refuse.
+
+An authority read failure also refuses the batch. If any id fails any guard, the
+whole batch is refused: the cache and every runtime directory are left
+unchanged, and startup logs `refusing startup retirement of an
+authority-unknown VM fragment`.
+
+After a successful retirement the fragment is removed from the telemetry report
+set (`vm_fragments`/`vm_generations`), so the control plane stops answering
+`NotFound` for it every tick. A bounded audit record remains in
+`/var/lib/chv/cache/agent-cache.json`:
+
+```json
+"retired_vm_fragments": {
+  "<vm_id>": {
+    "generation": "9",
+    "retired_unix_ms": 1700000000000,
+    "reason": "authority_unknown"
+  }
+}
+```
+
+The map retains at most 64 entries; the oldest `retired_unix_ms` are dropped on
+write and on load. It is node-local evidence and is not imported into Core.
+
+An existing runtime directory is renamed once, on the same filesystem, to:
+
+```text
+/var/lib/chv/agent/vms/.orphaned/<vm_id>-<unix_ms>/
+```
+
+`.orphaned` is mode `0700`. Nothing under it is automatically deleted. A
+directory newer than the agent start (or one that is not a real directory, or
+whose mtime cannot be read) is left in place with a warning. A destination
+collision appends `-1`, `-2`, and so on.
+
+Inspect the retained evidence and quarantine:
+
+```bash
+jq '.retired_vm_fragments' /var/lib/chv/cache/agent-cache.json
+ls -la /var/lib/chv/agent/vms/.orphaned/
+journalctl -u chv-agent | grep -E \
+  'retiring authority-unknown|quarantined orphaned|refusing startup retirement'
+```
+
+Restore an orphan only if you intend to keep the VM. Stop the agent first,
+ensure the Core authority has the VM row (re-create or import it), move the
+quarantine directory back, then start the agent:
+
+```bash
+systemctl stop chv-agent
+mv /var/lib/chv/agent/vms/.orphaned/<vm_id>-<unix_ms> /var/lib/chv/agent/vms/<vm_id>
+systemctl start chv-agent
+```
+
+Restoring the directory alone does not re-register the VM; without a Core row
+the next startup retires it again. If the data is no longer needed, delete the
+quarantine directory manually after confirming the path.
+
 ### Web UI Blank or API Errors
 | Symptom | Fix |
 |---------|-----|

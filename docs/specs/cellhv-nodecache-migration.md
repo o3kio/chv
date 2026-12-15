@@ -105,6 +105,15 @@ Enrollment material, node state, auxiliary desired-state fragments, and error
 metadata remain in the retained cache compatibility artifact. They are
 validated where structurally applicable but do not become VM authority.
 
+`retired_vm_fragments` is a post-#1070 node-local audit map. Parsing accepts the
+field and its `{generation, retired_unix_ms, reason}` values, but retirement
+records are never imported into Core: a retired id is precisely one the Core
+authority did not know, so importing it would resurrect authority. The agent
+bounds the map at 64 entries (oldest dropped) and keeps it in the retained cache
+compatibility artifact alongside tombstones and pending telemetry. A
+post-#1070 cache therefore imports without treating this field as unsupported
+or as VM desired state.
+
 ## Production Gate
 
 Production startup reaches this adapter through

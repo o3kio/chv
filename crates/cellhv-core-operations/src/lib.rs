@@ -1274,24 +1274,52 @@ mod tests {
         );
     }
 
-    /// #1070: the startup retirement guard must see an accepted/running create
-    /// even outside the bounded `operations()` listing window, and must not
-    /// confuse another VM's operation with this VM's.
+    /// #1070: the startup retirement guard must see an accepted create even
+    /// when it has fallen outside the bounded `operations()` listing window,
+    /// and must not confuse another VM's operation with this VM's.
     #[test]
-    fn has_non_terminal_vm_operation_tracks_accepted_creates_per_vm() {
+    fn has_non_terminal_vm_operation_is_not_bounded_by_the_listing_window() {
         let (_dir, _path, mut service) = service();
         service
             .submit(submission(
                 MutationCommand::CreateVm {
                     definition: vm("a"),
                 },
-                "op-1",
-                "key-1",
+                "op-0000-target",
+                "key-target",
                 1,
             ))
             .unwrap();
 
-        assert!(service.has_non_terminal_vm_operation("a").unwrap());
+        // Push the target out of `operations()`' newest-N window. The target
+        // was inserted first (oldest accepted_at) and its id sorts below every
+        // filler id, so the boundary is unambiguous even on a timestamp tie.
+        for index in 0..=MAX_LISTED_OPERATIONS {
+            let id = format!("filler-{index}");
+            service
+                .submit(submission(
+                    MutationCommand::CreateVm {
+                        definition: vm(&id),
+                    },
+                    &format!("op-1-{index:04}"),
+                    &format!("key-1-{index}"),
+                    1,
+                ))
+                .unwrap();
+        }
+
+        let listed = service.operations().unwrap();
+        assert_eq!(listed.len(), MAX_LISTED_OPERATIONS as usize);
+        assert!(
+            !listed
+                .iter()
+                .any(|entry| entry.operation.id.as_str() == "op-0000-target"),
+            "the target operation must be outside the bounded listing window"
+        );
+        assert!(
+            service.has_non_terminal_vm_operation("a").unwrap(),
+            "the purpose-built query must see the in-flight create outside the window"
+        );
         assert!(!service.has_non_terminal_vm_operation("b").unwrap());
     }
 

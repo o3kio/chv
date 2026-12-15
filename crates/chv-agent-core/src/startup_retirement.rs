@@ -254,7 +254,7 @@ async fn persist(cache: &NodeCache, cache_path: &Path) {
 /// refuses to move a directory whose mtime is newer than `agent_started`.
 /// There is no unlink/remove path here by design: retention is operator
 /// evidence.
-pub fn quarantine_orphan_vm_dir(
+fn quarantine_orphan_vm_dir(
     vms_root: &Path,
     vm_id: &str,
     agent_started_unix_ms: i64,
@@ -494,20 +494,36 @@ mod tests {
         assert!(quarantined[0].starts_with("vm-stale-"));
     }
 
-    #[tokio::test]
-    async fn in_flight_operation_refuses_the_whole_batch_without_changes() {
+    /// #1070: a guard failure anywhere in the batch must leave every id
+    /// untouched, including a second id whose own guards pass, and must not
+    /// save the cache. `vm-a-pass` is that passing id: an implementation that
+    /// mutates eagerly instead of evaluating the whole batch first would
+    /// retire it.
+    async fn assert_refused_batch_changes_nothing(
+        failing_vm_id: &str,
+        expected: RetirementRefusal,
+        has_non_terminal_operation: impl Fn(&str) -> Result<bool, ChvError>,
+    ) {
+        const PASSING_VM_ID: &str = "vm-a-pass";
         let dir = tempfile::tempdir().unwrap();
         let root = vms_root(&dir);
-        std::fs::create_dir_all(root.join("vm-inflight")).unwrap();
+        let passing_dir = root.join(PASSING_VM_ID);
+        let failing_dir = root.join(failing_vm_id);
+        std::fs::create_dir_all(&passing_dir).unwrap();
+        std::fs::create_dir_all(&failing_dir).unwrap();
         let cache_path = dir.path().join("cache.json");
+        let sentinel = b"pre-existing cache; a refused batch must not save\n";
+        std::fs::write(&cache_path, sentinel).unwrap();
+        std::fs::set_permissions(&cache_path, std::fs::Permissions::from_mode(0o600)).unwrap();
 
         let mut cache = NodeCache::new("node-1");
-        project(&mut cache, "vm-inflight", "4");
+        project(&mut cache, PASSING_VM_ID, "1");
+        project(&mut cache, failing_vm_id, "2");
 
         let outcome = rebuild_projection_from_core_at_startup(
             &mut cache,
             &[],
-            |_| Ok(true),
+            has_non_terminal_operation,
             |_| VmRuntimeLiveness::None,
             &root,
             &cache_path,
@@ -518,15 +534,93 @@ mod tests {
         assert_eq!(
             outcome,
             StartupRebuildOutcome::Refused {
-                refusals: vec![RetirementRefusal::NonTerminalOperation {
-                    vm_id: "vm-inflight".to_string(),
-                }],
+                refusals: vec![expected],
             }
         );
-        assert!(cache.vm_fragments.contains_key("vm-inflight"));
+        for vm_id in [PASSING_VM_ID, failing_vm_id] {
+            assert!(
+                cache.vm_generations.contains_key(vm_id),
+                "{vm_id} generation must survive a refused batch"
+            );
+            assert!(
+                cache.vm_fragments.contains_key(vm_id),
+                "{vm_id} fragment must survive a refused batch"
+            );
+        }
         assert!(cache.retired_vm_fragments.is_empty());
-        assert!(root.join("vm-inflight").is_dir());
+        assert!(
+            passing_dir.is_dir(),
+            "the passing id must not be retired or quarantined"
+        );
+        assert!(
+            failing_dir.is_dir(),
+            "the refused id must not be retired or quarantined"
+        );
         assert!(!root.join(ORPHANED_DIR_NAME).exists());
+        assert_eq!(
+            std::fs::read(&cache_path).unwrap(),
+            sentinel,
+            "a refused batch must not save the cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn in_flight_operation_refuses_the_whole_batch_without_changes() {
+        let target = "vm-z-refuse";
+        assert_refused_batch_changes_nothing(
+            target,
+            RetirementRefusal::NonTerminalOperation {
+                vm_id: target.to_string(),
+            },
+            |vm_id| Ok(vm_id == target),
+        )
+        .await;
+    }
+
+    /// Table-driven #1070 guard failures: an authority read error and a
+    /// path-traversal id both refuse the batch without mutating anything.
+    #[tokio::test]
+    async fn authority_read_failure_and_unsafe_vm_id_refuse_the_whole_batch() {
+        type RefusalCase = (
+            &'static str,
+            RetirementRefusal,
+            Box<dyn Fn(&str) -> Result<bool, ChvError>>,
+        );
+        let authority_target = "vm-z-authority";
+        let authority_error = || ChvError::Internal {
+            reason: "core journal unavailable".to_string(),
+        };
+        let cases: Vec<RefusalCase> = vec![
+            (
+                authority_target,
+                RetirementRefusal::AuthorityReadFailed {
+                    vm_id: authority_target.to_string(),
+                    error: authority_error().to_string(),
+                },
+                Box::new(move |vm_id: &str| {
+                    if vm_id == authority_target {
+                        Err(authority_error())
+                    } else {
+                        Ok(false)
+                    }
+                }),
+            ),
+            (
+                "../vm-escape",
+                RetirementRefusal::UnsafeVmId {
+                    vm_id: "../vm-escape".to_string(),
+                },
+                Box::new(|_| Ok(false)),
+            ),
+        ];
+        for (failing_vm_id, expected, has_non_terminal_operation) in cases {
+            assert_refused_batch_changes_nothing(
+                failing_vm_id,
+                expected,
+                has_non_terminal_operation.as_ref(),
+            )
+            .await;
+        }
     }
 
     #[tokio::test]

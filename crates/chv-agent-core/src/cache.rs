@@ -1223,7 +1223,7 @@ impl NodeCache {
     /// and previously retired records are deliberately untouched: they are
     /// node-local evidence, not projection state. Returns `None` when the id
     /// has no cached state to retire.
-    pub fn retire_vm_fragment(
+    pub(crate) fn retire_vm_fragment(
         &mut self,
         vm_id: &str,
         reason: &str,
