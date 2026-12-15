@@ -129,9 +129,12 @@ sha256sum -c --ignore-missing SHA256SUMS
 
 `--ignore-missing` checks the files you downloaded and skips the other
 artifacts listed in `SHA256SUMS` (the release also carries a guest monitoring
-agent package). Download `chv-controlplane` only for the control-plane host;
-agent-only hosts need only `chv-node` and `chvctl` (step 3 lists the packages
-for each role). To verify signatures as well as checksums, follow
+agent package). Download `chv-controlplane` only for a host that runs the
+control plane (control-plane + node or control-plane-only); agent-only hosts
+need only `chv-node` and `chvctl` (step 3 lists the packages for each role). An
+agent-only host installed with an earlier guide may still carry the control
+plane: step 2 starts with a one-time cleanup. To verify signatures as well as
+checksums, follow
 [Verify Release Artifacts](../release/verify-release-artifacts.md).
 
 ### 2. Stop the services (required before replacing binaries)
@@ -140,28 +143,52 @@ Stopping is part of the same-build contract: the control plane and agent must
 not run from different builds. If you already stopped them for the backup, skip
 this. Stop in reverse dependency order, using the list for the host's role.
 
-Control-plane host (including a single-host install):
+Control-plane + node host (including single-host):
 
 ```bash
 sudo systemctl stop chv-agent chv-stord chv-nwd chv-controlplane
 ```
 
-Agent-only host (no control-plane package):
+Control-plane-only host:
 
 ```bash
-sudo systemctl stop chv-agent chv-stord chv-nwd
+sudo systemctl stop chv-controlplane
 ```
 
-An agent-only host never runs `chv-controlplane`; its unit is inert there
-without `/etc/chv/controlplane.toml`, so there is nothing to stop.
+Agent-only host (may still carry the control-plane package from an earlier
+install):
+
+```bash
+# One-time cleanup: earlier guides installed chv-controlplane everywhere, so
+# the package and /etc/chv/controlplane.toml may still be present and the
+# conditioned unit is not inert. No-op when absent.
+sudo systemctl stop chv-agent chv-stord chv-nwd
+sudo systemctl stop chv-controlplane 2>/dev/null || true
+sudo systemctl disable chv-controlplane 2>/dev/null || true
+```
+
+An agent-only host must not run `chv-controlplane`. Stopping and disabling it is
+enough; remove the package permanently with
+`sudo apt-get remove chv-controlplane` or
+`sudo dnf remove chv-controlplane` if desired.
 
 ### 3. Install over the existing version
 
-Control-plane host (including a single-host install), Debian / Ubuntu:
+Control-plane + node host (including single-host), Debian / Ubuntu:
 
 ```bash
 sudo dpkg -i "chv-controlplane_${ASSET_VERSION}_amd64.deb" \
              "chv-node_${ASSET_VERSION}_amd64.deb" \
+             "chvctl_${ASSET_VERSION}_amd64.deb"
+
+# Resolve any missing dependency
+sudo apt-get install -f
+```
+
+Control-plane-only host, Debian / Ubuntu:
+
+```bash
+sudo dpkg -i "chv-controlplane_${ASSET_VERSION}_amd64.deb" \
              "chvctl_${ASSET_VERSION}_amd64.deb"
 
 # Resolve any missing dependency
@@ -178,7 +205,7 @@ sudo dpkg -i "chv-node_${ASSET_VERSION}_amd64.deb" \
 sudo apt-get install -f
 ```
 
-Control-plane host (including a single-host install), RPM:
+Control-plane + node host (including single-host), RPM:
 
 ```bash
 # dnf resolves the node package's runtime dependencies (dnsmasq, qemu-img).
@@ -188,6 +215,13 @@ sudo dnf install -y "./chv-controlplane-${ASSET_VERSION}-1.x86_64.rpm" \
 
 # If dnf reports a missing dependency, install it and re-run the command:
 # sudo dnf install -y <missing-package>
+```
+
+Control-plane-only host, RPM:
+
+```bash
+sudo dnf install -y "./chv-controlplane-${ASSET_VERSION}-1.x86_64.rpm" \
+                   "./chvctl-${ASSET_VERSION}-1.x86_64.rpm"
 ```
 
 Agent-only host, RPM:
@@ -204,7 +238,8 @@ sudo dnf install -y "./chv-node-${ASSET_VERSION}-1.x86_64.rpm" \
 `/etc/chv/controlplane.toml` ships with the `chv-controlplane` package as
 `config|noreplace`; installing that package on a host you do not intend to be
 the control plane creates the config the unit's condition keys on, so install it
-only on the control-plane host.
+only on a host that runs the control plane (control-plane + node or
+control-plane-only).
 
 `dpkg -i` installs the new package over the existing one; it does not enforce
 an upgrade order, and a downgrade is allowed but unqualified. `dnf install
@@ -220,8 +255,10 @@ All `/etc/chv/*.toml` files and `/etc/chv/chv.yaml` are shipped as
 `config|noreplace`. Existing files are not silently replaced with the packaged
 examples. New keys and sections must be merged by hand; check the target
 release's notes and the example configs it ships (the packages include a
-reference `/etc/chv/chv.yaml`). `/etc/chv/controlplane.toml` only exists on the
-control-plane host, so its conffile merge notes below apply there.
+reference `/etc/chv/chv.yaml`). `/etc/chv/controlplane.toml` is only used on the
+control-plane host: it is absent on role-installed agent-only hosts, but may
+still exist where the `chv-controlplane` package was installed earlier, so merge
+its conffile only on a host that runs the control plane.
 
 - **Debian/Ubuntu:** `dpkg` may prompt when a conffile you edited differs from
   the new packaged one. Keep your version and merge new keys manually. For a
@@ -241,9 +278,9 @@ The agent unit is ordered `After=chv-controlplane.service` but does not pull the
 control plane in: its `Wants=` lists only `chv-stord.service` and
 `chv-nwd.service`.
 
-Control-plane host (including a single-host install): start the control plane
-first so it can run migrations and serve the API, then the node daemons, then
-the agent:
+Control-plane + node host (including single-host): start the control plane first
+so it can run migrations and serve the API, then the node daemons, then the
+agent:
 
 ```bash
 sudo systemctl restart chv-controlplane
@@ -257,9 +294,17 @@ sudo systemctl restart chv-agent
 A single-host install is unaffected by the missing pull-in: the installer
 enables and starts `chv-controlplane` itself.
 
-Agent-only host (no control-plane package): the control plane must stay down;
-skip its restart and the `/health` check, and restart only the node daemons and
-the agent:
+Control-plane-only host: restart only the control plane and run the same
+`/health` check; `chv-stord`, `chv-nwd`, and `chv-agent` are not installed:
+
+```bash
+sudo systemctl restart chv-controlplane
+curl --retry 30 --retry-delay 1 --retry-connrefused -fsS \
+  http://127.0.0.1:8080/health
+```
+
+Agent-only host: the control plane must stay down; skip its restart and the
+`/health` check, and restart only the node daemons and the agent:
 
 ```bash
 sudo systemctl restart chv-stord chv-nwd
@@ -275,9 +320,9 @@ the primary guard: the `chv-controlplane` package ships
 installed would satisfy it. Keeping the control plane out of the agent's
 `Wants=` is what keeps it stopped on an agent-only host.
 
-Do **not** start `chv-agent` before `chv-nwd`, on either role. The agent's
-startup replay must reach the new nwd; this is required for the rc.7 → rc.8+
-transition below and is the safe order for both roles on every later upgrade
+Do **not** start `chv-agent` before `chv-nwd` on a host that runs both. The
+agent's startup replay must reach the new nwd; this is required for the
+rc.7 → rc.8+ transition below and is the safe order for every later upgrade
 too.
 
 The control plane and agent must be the **same build**. The create-failure

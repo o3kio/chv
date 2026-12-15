@@ -1663,14 +1663,21 @@ The control plane validates the matrix at upgrade time. If the target version fa
 
 ### Upgrade Procedure (Manual)
 
-1. Back up database and certificates
-2. Build or download new release tarball
-3. Stop services in order: agent → stord/nwd → control plane
-4. Install new binaries
-5. Start control plane (runs migrations automatically)
-6. Start stord and nwd
-7. Start agent
-8. Verify: `systemctl status` and `curl /health`
+Use [Upgrade CHV](install/upgrade.md#package-upgrade-deb-and-rpm) for the
+package procedure, including backups, configuration merges, and the
+role-specific stop/install/restart steps (§2–§5).
+
+The role rule:
+
+- **Control-plane + node (including single-host):** stop, install, and restart
+  `chv-controlplane`, `chv-node`, and `chvctl`; then run the `/health` check.
+- **Control-plane-only:** handle `chv-controlplane` and `chvctl` only; restart
+  only the control plane and run the same `/health` check.
+- **Agent-only:** handle `chv-node` and `chvctl` and the node daemons only;
+  first stop and disable any leftover `chv-controlplane` from an earlier
+  all-host install.
+
+Then drain and upgrade nodes one at a time with `chvctl node drain`.
 
 ---
 
