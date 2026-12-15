@@ -587,6 +587,19 @@ The observation is a bounded liveness proof:
   endpoint cannot be opened, the operation returns the retryable
   `BACKEND_UNAVAILABLE` observation gap above; the running VMM is retained and
   health is not promoted.
+- an idempotent start of an already-running VM MUST repair console capture
+  from the endpoint the VMM reports in the CURRENT `vm.info` before returning
+  success. On the Pty transport it MUST NOT re-dup a stored slave that a
+  failed post-reboot open left behind. If no broadcaster can be established
+  (the endpoint cannot be opened/duplicated, or the generation is still
+  retired), the start MUST return the retryable
+  `BACKEND_UNAVAILABLE`/`RuntimeFailure::RuntimeUnavailable` error instead of
+  `AlreadyRunning` success with capture dead.
+- if a failed reboot's re-establishment flush also fails, the agent MUST leave
+  the generation usable for a later retry (the old producer is already stale);
+  it MUST NOT leave the fan-out permanently retired, because a later
+  broadcaster would exit immediately and an idempotent start could report
+  success with no producer.
 
 If no banner is observed within the window, the start or reboot MUST fail with
 the typed `BOOT_DID_NOT_EXECUTE` code (`FAILED_PRECONDITION`; Core

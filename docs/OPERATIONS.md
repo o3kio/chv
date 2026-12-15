@@ -709,7 +709,11 @@ device on `vm.reboot` and allocates a new pty. The agent re-opens the
 pty's later output. A reboot that succeeded but whose replacement endpoint
 cannot be opened returns retryable `BACKEND_UNAVAILABLE`: that is an
 observation gap, not evidence the guest failed to boot, and health is not
-promoted.
+promoted. Retrying with `start_vm` on the still-running VM re-opens the pty
+from the current `vm.info` (never the stale pre-reboot slave) and returns the
+same retryable error if no broadcaster survives; it never reports idempotent
+success with capture dead. If the failed reboot's re-establishment flush also
+fails, the generation is left usable so that retry can still repair capture.
 
 Before any fresh boot or reboot, the agent retires the old console producer,
 advances the shared console generation, and waits up to 2 s for the

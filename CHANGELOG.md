@@ -104,7 +104,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reader on it; the old pty's output is ignored. A successful reboot whose
   replacement endpoint cannot be opened returns the retryable
   `BACKEND_UNAVAILABLE` (an observation gap), never
-  `BOOT_DID_NOT_EXECUTE`. The barrier fails closed: if the writer does not
+  `BOOT_DID_NOT_EXECUTE`. A retry through `start_vm` on that still-running VM
+  re-opens the pty from the CURRENT `vm.info` — never the stale pre-reboot
+  slave — and fails retryably if no producer survives instead of reporting
+  idempotent success. A failed reboot whose rollback flush also fails leaves
+  the generation usable for that retry rather than permanently retired. The
+  barrier fails closed: if the writer does not
   acknowledge within 2 s (or its channel is closed), no `vm.boot`/`vm.reboot`
   is issued; the start/reboot/create-boot returns the retryable
   `BACKEND_UNAVAILABLE`
@@ -146,7 +151,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `BACKEND_UNAVAILABLE`, no boot issued, VMM/storage retained); it is not
   retried automatically. A reboot that succeeded but whose replacement console
   endpoint cannot be opened is a retryable observation gap, not evidence that
-  the guest failed to boot; health is not promoted. The banner heuristic
+  the guest failed to boot; health is not promoted. Retrying `start_vm`
+  refreshes the endpoint from the current `vm.info` and fails retryably if no
+  broadcaster survives, so capture is never silently reported healthy over the
+  stale pre-reboot pty. The banner heuristic
   (`Linux version` on the serial console) still proves only that a kernel
   started, and the retirement/flush/pty-reopen behavior has been exercised
   with fake processes, files, and mock adapters — not on real KVM or with
