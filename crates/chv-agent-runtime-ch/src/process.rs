@@ -4367,6 +4367,41 @@ fn cloud_init_meta_data(vm_id: &str) -> String {
     )
 }
 
+/// The built-in NoCloud `user-data` used when the caller supplies none.
+///
+/// It deliberately omits `ssh_authorized_keys`: cloud-init's schema requires
+/// `minItems: 1` for that key, so an empty list rejects the whole document
+/// with `users.0.ssh_authorized_keys: [] is too short` (#1071). Omitting the
+/// key and listing it empty mean the same thing — the `ubuntu` user has no
+/// authorized keys.
+fn cloud_init_default_userdata() -> &'static str {
+    "#cloud-config\nusers:\n  - name: ubuntu\n    sudo: ALL=(ALL) NOPASSWD:ALL\n    lock_passwd: true\nssh_pwauth: false\n"
+}
+
+/// Resolve the `user-data` document written into the seed. Caller-supplied
+/// user-data is used verbatim; only `None` falls back to the built-in default.
+fn resolve_cloud_init_userdata(userdata: Option<&str>) -> &str {
+    match userdata {
+        Some(userdata) => userdata,
+        None => cloud_init_default_userdata(),
+    }
+}
+
+/// Write the seed's `user-data`. Broken out of [`build_cloud_init_seed`] so the
+/// exact bytes on disk are testable without requiring `genisoimage`.
+async fn write_cloud_init_userdata(
+    seed_dir: &Path,
+    userdata: Option<&str>,
+) -> Result<(), ChvError> {
+    let path = seed_dir.join("user-data");
+    tokio::fs::write(&path, resolve_cloud_init_userdata(userdata).as_bytes())
+        .await
+        .map_err(|e| ChvError::Io {
+            path: path.to_string_lossy().to_string(),
+            source: e,
+        })
+}
+
 async fn build_cloud_init_seed(
     vm_dir: &Path,
     vm_id: &str,
@@ -4394,14 +4429,7 @@ async fn build_cloud_init_seed(
             source: e,
         })?;
 
-    let default_userdata = "#cloud-config\nusers:\n  - name: ubuntu\n    sudo: ALL=(ALL) NOPASSWD:ALL\n    lock_passwd: true\n    ssh_authorized_keys: []\nssh_pwauth: false\n";
-    let user_data = userdata.unwrap_or(default_userdata);
-    tokio::fs::write(seed_dir.join("user-data"), user_data.as_bytes())
-        .await
-        .map_err(|e| ChvError::Io {
-            path: seed_dir.join("user-data").to_string_lossy().to_string(),
-            source: e,
-        })?;
+    write_cloud_init_userdata(&seed_dir, userdata).await?;
 
     // Generate network-config v2 with MAC-matched static IPs from the control plane IPAM.
     let mut network_config = String::from("version: 2\nethernets:\n");
@@ -9594,6 +9622,7 @@ mod tests {
     use super::add_disk_body;
     use super::build_cpus_config;
     use super::build_vm_create_payload;
+    use super::cloud_init_default_userdata;
     use super::cloud_init_meta_data;
     use super::disk_replay_decision;
     use super::live_disk_state_from_info;
@@ -9606,6 +9635,7 @@ mod tests {
     use super::probe_console_for_boot_banner;
     use super::read_migration_http_response;
     use super::tcp_listener_present;
+    use super::write_cloud_init_userdata;
     use super::BootBannerScanner;
     use super::BootObservation;
     use super::BroadcasterLifecycle;
@@ -12184,6 +12214,85 @@ mod tests {
             serde_saphyr::from_str(&meta_data).expect("meta-data must be valid YAML");
         assert_eq!(parsed["local-hostname"].as_str(), Some("17b2c9d5"));
         assert_eq!(parsed["instance-id"].as_str(), Some("17b2c9d5"));
+    }
+
+    // #1071: the default user-data must satisfy cloud-init's schema. It used
+    // to carry `ssh_authorized_keys: []`, which violates the schema's
+    // `minItems: 1` and made every VM booted from the default seed log
+    // `cloud-config failed schema validation!`. The key is omitted instead;
+    // the `ubuntu` user still has no authorized keys either way.
+    #[test]
+    fn cloud_init_default_userdata_is_schema_valid() {
+        let userdata = cloud_init_default_userdata();
+        assert!(
+            userdata.starts_with("#cloud-config\n"),
+            "user-data must keep its cloud-config header: {userdata:?}"
+        );
+        assert!(
+            !userdata.contains("ssh_authorized_keys"),
+            "the default user-data must not emit an ssh_authorized_keys list: {userdata:?}"
+        );
+
+        let parsed: serde_json::Value =
+            serde_saphyr::from_str(userdata).expect("default user-data must be valid YAML");
+        assert_eq!(parsed["users"][0]["name"].as_str(), Some("ubuntu"));
+        assert_eq!(
+            parsed["users"][0]["sudo"].as_str(),
+            Some("ALL=(ALL) NOPASSWD:ALL")
+        );
+        assert_eq!(parsed["users"][0]["lock_passwd"].as_bool(), Some(true));
+        assert_eq!(parsed["ssh_pwauth"].as_bool(), Some(false));
+
+        // Guard: cloud-init requires minItems: 1 for ssh_authorized_keys, so
+        // any list this default ever emits again must be non-empty.
+        let users = parsed["users"]
+            .as_array()
+            .expect("users must be a YAML list");
+        for (idx, user) in users.iter().enumerate() {
+            let Some(keys) = user.get("ssh_authorized_keys") else {
+                continue;
+            };
+            let keys = keys
+                .as_array()
+                .unwrap_or_else(|| panic!("users[{idx}].ssh_authorized_keys must be a list"));
+            assert!(
+                !keys.is_empty(),
+                "users[{idx}].ssh_authorized_keys must never be an empty list (#1071)"
+            );
+        }
+    }
+
+    // #1071 control: caller-supplied user-data is still written verbatim,
+    // including unusual whitespace and line endings.
+    #[tokio::test]
+    async fn cloud_init_userdata_preserves_caller_bytes() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let path = dir.path().join("user-data");
+        let supplied = [
+            "#cloud-config\nhostname: vm-1\n",
+            "#cloud-config",
+            "#cloud-config\r\nhostname: vm-1",
+            "#cloud-config\nusers:\n  - name: ubuntu\n    ssh_authorized_keys:\n      - ssh-ed25519 AAAA test@host\n",
+            "#cloud-config\nfinal_message: héllo \n",
+        ];
+        for userdata in supplied {
+            write_cloud_init_userdata(dir.path(), Some(userdata))
+                .await
+                .expect("caller user-data must be written");
+            let written = tokio::fs::read(&path).await.unwrap();
+            assert_eq!(
+                written,
+                userdata.as_bytes(),
+                "caller user-data must be written byte-identically: {userdata:?}"
+            );
+        }
+
+        // Only `None` falls back to the generated default.
+        write_cloud_init_userdata(dir.path(), None)
+            .await
+            .expect("default user-data must be written");
+        let written = tokio::fs::read(&path).await.unwrap();
+        assert_eq!(written, cloud_init_default_userdata().as_bytes());
     }
 
     #[test]

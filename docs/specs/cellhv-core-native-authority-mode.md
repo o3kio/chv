@@ -26,16 +26,15 @@ console, metrics, or supervised daemons. VM mutations are durably accepted but
 remain unexecuted in this phase. SIGINT and SIGTERM await listener drain, actor
 shutdown/join, and runtime-lease release in order.
 
-The shipped `chv-agent.service` retains its legacy-default `Wants=` and `After=`
-relationship to `chv-controlplane.service`; systemd dependencies cannot be
-conditional on a value inside `agent.toml`. This does not make the core-native
-process contact Controller, but the stock unit will request that Controller be
-started. A standalone deployment must use a unit drop-in that resets both
-directives and retains only the network ordering:
+The shipped `chv-agent.service` orders itself `After=chv-controlplane.service`
+but does not pull the control plane in (`Wants=` lists only `chv-stord.service`
+and `chv-nwd.service`). This does not make the core-native process contact
+Controller, and the stock unit does not request that Controller be started. A
+standalone deployment that must also drop the ordering can use a unit drop-in
+that retains only the network ordering:
 
 ```ini
 [Unit]
-Wants=
 After=
 After=network.target
 ```

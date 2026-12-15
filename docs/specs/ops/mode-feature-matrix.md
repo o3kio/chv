@@ -70,10 +70,11 @@ of performing its legacy side effect.
   silent second source of truth
   ([`docs/specs/cellhv-core-native-authority-mode.md`](../cellhv-core-native-authority-mode.md)).
 - **Unit dependencies are not mode-conditional.** The shipped
-  `chv-agent.service` still `Wants=`/`After=` the control plane. A standalone
-  `core-native` deployment must use a unit drop-in that resets both
-  directives (documented in the same spec). The stock unit does not make the
-  process contact Controller, but it does request that Controller be started.
+  `chv-agent.service` is ordered `After=chv-controlplane.service` but does not
+  `Wants=` it. A standalone `core-native` deployment that must also drop the
+  ordering uses a unit drop-in (documented in the same spec). The stock unit
+  does not make the process contact Controller and does not request that
+  Controller be started.
 
 ### Changing `authority_mode` on an existing node
 

@@ -1,6 +1,12 @@
 [Unit]
 Description=CHV Control Plane
 After=network.target
+# Agent-only hosts must not run a control plane, and the ordered agent unit
+# (After=) does not pull this one in. This condition is defense in depth for
+# role-installed agent-only hosts that have the unit but no config: a failed
+# condition makes the unit skipped instead (inactive, not failed),
+# Restart=on-failure does not apply, and start/restart is a clean no-op (#1066).
+ConditionPathExists=/etc/chv/controlplane.toml
 
 [Service]
 Type=simple
