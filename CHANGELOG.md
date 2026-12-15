@@ -95,10 +95,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   from the reported projection, records a bounded `retired_vm_fragments`
   audit entry (64 entries, oldest dropped), and moves an existing runtime
   directory by rename into
-  `/var/lib/chv/agent/orphaned-vms/<vm_id>-<unix_ms>/` (mode `0700`, never
-  auto-deleted). `orphaned-vms` is a same-filesystem sibling of `vms/`, outside
-  the VM-id namespace, so no VM id can collide with it — including `.orphaned`,
-  which is a valid id and is quarantined like any other. The `/proc` VMM scan
+  `/var/lib/chv/agent/orphaned-vms/<vm_id>-<unix_ms>/` (the `orphaned-vms/`
+  root is mode `0700`; the moved directory keeps the runtime directory's mode;
+  never auto-deleted). `orphaned-vms` is a same-filesystem sibling of `vms/`,
+  outside the VM-id namespace, so no VM id can collide with it — including
+  `.orphaned`, which is a valid id and is quarantined like any other. The `/proc` VMM scan
   must prove no live owner; `Found` or `Unreadable` refuses the batch and
   changes nothing. Quarantine is part of the fail-closed decision: a skip (for
   example a directory newer than the agent start) or a rename error refuses the

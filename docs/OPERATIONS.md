@@ -976,12 +976,14 @@ An existing runtime directory is renamed once, on the same filesystem, to:
 `orphaned-vms` is a sibling of `vms/`, deliberately outside the VM-id
 namespace: `.orphaned` is itself a valid VM id, so a quarantine root inside
 `vms/` could collide with a real VM. Every VM id, including `.orphaned`, gets
-its own `<vm_id>-<unix_ms>` entry. The directory is mode `0700`, and nothing
-under it is automatically deleted. A destination collision appends `-1`, `-2`, and so
-on. If the directory is newer than the agent start, the move is refused for
-this boot; the next boot sees an older mtime and quarantines it, provided the
-authority and liveness guards still pass. If the rename itself fails, startup
-keeps today's refuse-and-warn behavior rather than orphaning the directory.
+its own `<vm_id>-<unix_ms>` entry. The `orphaned-vms/` root is mode `0700`;
+the moved `<vm_id>-<unix_ms>/` directory keeps the runtime directory's mode.
+Nothing under the root is automatically deleted. A destination collision
+appends `-1`, `-2`, and so on. If the directory is newer than the agent start,
+the move is refused for this boot; the next boot sees an older mtime and
+quarantines it, provided the authority and liveness guards still pass. If the
+rename itself fails, startup keeps today's refuse-and-warn behavior rather
+than orphaning the directory.
 
 Inspect the retained evidence and quarantine:
 

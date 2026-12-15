@@ -827,6 +827,8 @@ mod tests {
         let from = root.join("vm-orphan");
         std::fs::create_dir_all(&from).unwrap();
         std::fs::write(from.join("console.log"), b"evidence\n").unwrap();
+        // Runtime directories are not 0700; the rename preserves this mode.
+        std::fs::set_permissions(&from, std::fs::Permissions::from_mode(0o775)).unwrap();
 
         let outcome =
             quarantine_orphan_vm_dir(&root, "vm-orphan", i64::MAX, 1_700_000_000_000).unwrap();
@@ -849,7 +851,12 @@ mod tests {
                 .mode()
                 & 0o777,
             0o700,
-            "the quarantine directory is agent-private"
+            "the orphaned-vms root is agent-private"
+        );
+        assert_eq!(
+            std::fs::metadata(&to).unwrap().permissions().mode() & 0o777,
+            0o775,
+            "the moved directory keeps the runtime directory's mode"
         );
     }
 
@@ -1179,17 +1186,23 @@ mod tests {
     /// `.orphaned` is a valid VM id. When the authority knows it, startup
     /// must treat it like any other VM: no retirement, no quarantine, and no
     /// collision with the quarantine root (which is a sibling of `vms/`).
+    /// A second, authority-unknown id proves the quarantine root is really
+    /// outside `vms/`: reverting to `vms/.orphaned` would put `vm-stale`'s
+    /// directory inside the authority-known VM.
     #[tokio::test]
     async fn dot_orphaned_vm_id_is_never_retired_when_authority_known() {
         const VM_ID: &str = ".orphaned";
+        const STALE: &str = "vm-stale";
         let dir = tempfile::tempdir().unwrap();
         let root = vms_root(&dir);
         let vm_dir = root.join(VM_ID);
         std::fs::create_dir_all(&vm_dir).unwrap();
+        std::fs::create_dir_all(root.join(STALE)).unwrap();
         let cache_path = dir.path().join("cache.json");
 
         let mut cache = NodeCache::new("node-1");
         project(&mut cache, VM_ID, "7");
+        project(&mut cache, STALE, "9");
 
         let outcome = rebuild_projection_from_core_at_startup(
             &mut cache,
@@ -1202,12 +1215,38 @@ mod tests {
         )
         .await;
 
-        assert_eq!(outcome, StartupRebuildOutcome::Rebuilt);
+        let StartupRebuildOutcome::RetiredAndRebuilt { retired, .. } = outcome else {
+            panic!("the authority-unknown id must be retired: {outcome:?}");
+        };
+        assert_eq!(retired.len(), 1);
+        assert_eq!(retired[0].vm_id, STALE);
         assert_eq!(cache.vm_generations.get(VM_ID), Some(&"7".to_string()));
         assert!(cache.vm_fragments.contains_key(VM_ID));
-        assert!(cache.retired_vm_fragments.is_empty());
+        assert!(!cache.vm_fragments.contains_key(STALE));
+        assert!(cache.retired_vm_fragments.contains_key(STALE));
         assert!(vm_dir.is_dir(), "the authority-known VM stays in place");
-        assert!(!orphaned_root(&root).exists());
+        assert!(!root.join(STALE).exists());
+
+        // The stale id lands in the sibling root ...
+        let quarantined: Vec<String> = std::fs::read_dir(orphaned_root(&root))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(quarantined.len(), 1);
+        assert!(quarantined[0].starts_with(&format!("{STALE}-")));
+
+        // ... never under `vms/.orphaned/`, which is the authority-known VM,
+        // not a quarantine namespace.
+        let inside_dot_orphaned: Vec<String> = std::fs::read_dir(&vm_dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(
+            inside_dot_orphaned.is_empty(),
+            "no quarantine entry may be created inside the `.orphaned` VM: {inside_dot_orphaned:?}"
+        );
     }
 
     /// `.orphaned` as an authority-unknown id must quarantine into the
