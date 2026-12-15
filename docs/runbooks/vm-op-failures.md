@@ -205,8 +205,10 @@ listener and console are absent. Do not expect a legacy task record.
    means capture really is unavailable, not that the guest failed. The agent
    tracks producer state explicitly: a retry that catches a Socket producer
    reconnecting waits for that attempt and returns this error if it exhausts,
-   and a producer that exits before its startup acknowledgement is never
-   reported as established capture.
+   a producer that exits before its startup acknowledgement is never reported
+   as established capture, and the startup acknowledgement comes from the
+   executing reader rather than from queueing it, so a retry cannot succeed
+   over a reader that has not started.
 4. **`BOOT_DID_NOT_EXECUTE`:** the VMM is deliberately left running because
    the boot may still complete. First read `console.log` and `vm.info`: a
    delayed kernel banner means the console/storage path is slow; no banner at

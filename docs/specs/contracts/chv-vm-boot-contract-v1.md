@@ -598,14 +598,20 @@ The observation is a bounded liveness proof:
 - console capture MUST be tracked by an explicit producer lifecycle
   (`Starting`, `Draining`, `Reconnecting`, `Exited`), not an alive flag.
   `Draining` alone proves a producer passed the generation/staleness checks
-  and entered its read loop. A freshly spawned producer acknowledges startup
-  only at that point and MUST NOT be reported as established before the
-  acknowledgement; premature exit settles as `Exited`. A retry that arrives
-  during `Starting` awaits the acknowledgement (bounded) and re-evaluates; one
-  that arrives during `Reconnecting` waits for that attempt and MUST return
-  the retryable `BACKEND_UNAVAILABLE` error if the reconnect exhausts, never
-  idempotent success. An observed `Exited` producer may be replaced with a
-  fresh endpoint.
+  and entered its read loop. It MUST be published by the blocking reader
+  itself, immediately before its first read, so a cycle that is still queued
+  (for example behind a saturated blocking pool) is not reported as
+  established capture. The reader MUST also publish the endpoint-loss state
+  (Socket: `Reconnecting`; Pty: the terminal `Exited`) before it returns, so a
+  concurrent retry cannot observe a stale `Draining` over an endpoint that is
+  already lost. A producer that exits at startup settles as `Exited` and MUST
+  NOT be reported as established. A superseded producer (or its RAII guard)
+  MUST NOT publish over the replacement that took over the endpoint. A retry
+  that arrives during `Starting` awaits the acknowledgement (bounded) and
+  re-evaluates; one that arrives during `Reconnecting` waits for that attempt
+  and MUST return the retryable `BACKEND_UNAVAILABLE` error if the reconnect
+  exhausts, never idempotent success. An observed `Exited` producer may be
+  replaced with a fresh endpoint.
 - if a failed reboot's re-establishment flush also fails, the agent MUST leave
   the generation usable for a later retry (the old producer is already stale);
   it MUST NOT leave the fan-out permanently retired, because a later

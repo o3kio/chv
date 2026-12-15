@@ -110,11 +110,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   idempotent success. A failed reboot whose rollback flush also fails leaves
   the generation usable for that retry rather than permanently retired. The
   producer lifecycle is explicit (`Starting`, `Draining`, `Reconnecting`,
-  `Exited`), not an alive flag: a spawned broadcaster acknowledges only after
-  it passes the generation checks and enters its read loop, a retry that
-  arrives during a Socket reconnect waits for that attempt, and a producer
-  that exits before the acknowledgement is never reported as established
-  capture. The barrier fails closed: if the writer does not
+  `Exited`), not an alive flag. `Draining` is published by the reader itself,
+  immediately before its first read, so a cycle still queued behind the
+  blocking pool is not established capture; the reader also publishes the
+  endpoint-loss state (or the Pty terminal state) before it returns, so a
+  retry can never observe a stale `Draining` over a lost endpoint. A retry
+  that arrives during a Socket reconnect waits for that attempt, a producer
+  that exits before the acknowledgement is never reported as established, and
+  a superseded producer cannot publish over its replacement. The barrier fails
+  closed: if the writer does not
   acknowledge within 2 s (or its channel is closed), no `vm.boot`/`vm.reboot`
   is issued; the start/reboot/create-boot returns the retryable
   `BACKEND_UNAVAILABLE`

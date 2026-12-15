@@ -715,11 +715,15 @@ same retryable error if no broadcaster survives; it never reports idempotent
 success with capture dead. If the failed reboot's re-establishment flush also
 fails, the generation is left usable so that retry can still repair capture.
 Capture establishment is tracked as an explicit producer lifecycle, not an
-alive flag: a retry that arrives while a Socket producer is reconnecting waits
-for that attempt, and a spawned producer that exits before entering its read
-loop is never reported as established. If no replacement producer can be
-established, the retry returns the same retryable `BACKEND_UNAVAILABLE` rather
-than idempotent success.
+alive flag. The `Draining` acknowledgement is published by the reader itself
+immediately before its first read, so a cycle that is merely queued behind the
+blocking pool is not reported as established; the reader also publishes the
+endpoint-loss state before it returns, so a retry cannot read a stale
+`Draining` over a lost endpoint. A retry that arrives while a Socket producer
+is reconnecting waits for that attempt, and a spawned producer that exits
+before entering its read loop is never reported as established. If no
+replacement producer can be established, the retry returns the same retryable
+`BACKEND_UNAVAILABLE` rather than idempotent success.
 
 Before any fresh boot or reboot, the agent retires the old console producer,
 advances the shared console generation, and waits up to 2 s for the

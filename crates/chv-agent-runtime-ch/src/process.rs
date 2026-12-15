@@ -246,9 +246,23 @@ enum BroadcasterState {
 
 /// Cloneable handle to one broadcaster's lifecycle. Every clone observes the
 /// same transitions.
+///
+/// Each spawned producer claims a new epoch; only the newest claim may publish
+/// a transition. Without that fence a superseded task — or the RAII guard of
+/// the reader it owned — could overwrite the state of the replacement that
+/// took over the endpoint, making a live reader look `Exited` and inviting a
+/// second reader onto the same pty.
 #[derive(Clone)]
 struct BroadcasterLifecycle {
     state: Arc<tokio::sync::watch::Sender<BroadcasterState>>,
+    epoch: Arc<std::sync::Mutex<u64>>,
+    /// Test-only gate that holds the task in `Starting` until released.
+    #[cfg(test)]
+    start_gate: Option<Arc<ProducerTestGate>>,
+    /// Test-only gate that holds the task after its reader returns, so a test
+    /// can observe the state the reader published before the wrapper acts.
+    #[cfg(test)]
+    drain_gate: Option<Arc<ProducerTestGate>>,
 }
 
 impl BroadcasterLifecycle {
@@ -256,6 +270,11 @@ impl BroadcasterLifecycle {
         let (tx, _rx) = tokio::sync::watch::channel(state);
         Self {
             state: Arc::new(tx),
+            epoch: Arc::new(std::sync::Mutex::new(0)),
+            #[cfg(test)]
+            start_gate: None,
+            #[cfg(test)]
+            drain_gate: None,
         }
     }
 
@@ -286,8 +305,78 @@ impl BroadcasterLifecycle {
         *self.state.borrow()
     }
 
+    /// Claim a new producer identity and publish `Starting` synchronously: a
+    /// caller must never observe the previous state in the window between
+    /// `tokio::spawn` and the task's first poll, and a superseded task must
+    /// never publish over its replacement.
+    fn install(&self) -> u64 {
+        let mut epoch = self
+            .epoch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *epoch += 1;
+        let claimed = *epoch;
+        self.state.send_replace(BroadcasterState::Starting);
+        claimed
+    }
+
+    /// Publish a transition for `epoch` unless a newer producer has claimed
+    /// this handle.
+    fn publish(&self, epoch: u64, state: BroadcasterState) {
+        let current = self
+            .epoch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *current != epoch {
+            return;
+        }
+        self.state.send_replace(state);
+    }
+
+    /// Test-only direct state write (fixtures mutate a lifecycle they own).
+    #[cfg(test)]
     fn set(&self, state: BroadcasterState) {
         self.state.send_replace(state);
+    }
+
+    /// Test-only gate at the startup boundary: hold the task in `Starting`
+    /// until the test releases it. Returns `false` when the test asks the
+    /// producer to exit before it ever acknowledges startup.
+    #[cfg(test)]
+    async fn test_hold_before_reader(&self) -> bool {
+        let Some(gate) = &self.start_gate else {
+            return true;
+        };
+        gate.reached.store(true, Ordering::SeqCst);
+        while !gate.released.load(Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        !gate.exit.load(Ordering::SeqCst)
+    }
+
+    /// Test-only gate after the reader returns, before the wrapper can act on
+    /// the endpoint loss.
+    #[cfg(test)]
+    async fn test_hold_after_reader(&self) {
+        let Some(gate) = &self.drain_gate else {
+            return;
+        };
+        gate.reached.store(true, Ordering::SeqCst);
+        while !gate.released.load(Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    #[cfg(test)]
+    fn with_start_gate(mut self, gate: Arc<ProducerTestGate>) -> Self {
+        self.start_gate = Some(gate);
+        self
+    }
+
+    #[cfg(test)]
+    fn with_drain_gate(mut self, gate: Arc<ProducerTestGate>) -> Self {
+        self.drain_gate = Some(gate);
+        self
     }
 
     /// Whether a broadcaster task exists at all. It may still be starting or
@@ -325,13 +414,66 @@ impl BroadcasterLifecycle {
     }
 }
 
-/// Marks the broadcaster `Exited` when its task ends, including on panic or
-/// abort, so a waiter never mistakes a dead task for an established producer.
-struct BroadcasterGuard(BroadcasterLifecycle);
+/// Test-only gate used to freeze a broadcaster at a lifecycle boundary.
+#[cfg(test)]
+#[derive(Default)]
+struct ProducerTestGate {
+    reached: AtomicBool,
+    released: AtomicBool,
+    exit: AtomicBool,
+}
+
+#[cfg(test)]
+impl ProducerTestGate {
+    fn gate() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    fn release(&self) {
+        self.released.store(true, Ordering::SeqCst);
+    }
+
+    fn release_and_exit(&self) {
+        self.exit.store(true, Ordering::SeqCst);
+        self.release();
+    }
+}
+
+/// Publishes the task's terminal state when it ends (including on panic or
+/// abort), unless a newer producer has claimed the handle.
+struct BroadcasterGuard {
+    lifecycle: BroadcasterLifecycle,
+    epoch: u64,
+}
+
+impl BroadcasterGuard {
+    fn publish(&self, state: BroadcasterState) {
+        self.lifecycle.publish(self.epoch, state);
+    }
+}
 
 impl Drop for BroadcasterGuard {
     fn drop(&mut self) {
-        self.0.set(BroadcasterState::Exited);
+        self.publish(BroadcasterState::Exited);
+    }
+}
+
+/// Publishes the post-read state from INSIDE the blocking reader, the moment
+/// its loop ends.
+///
+/// The async wrapper can stay unscheduled for an arbitrary interval after the
+/// reader returns. Publishing there left the stale `Draining` observable, so a
+/// concurrent retry reported established capture over an endpoint that was
+/// already lost — and a fresh boot could then miss the next banner.
+struct DrainExitGuard {
+    lifecycle: BroadcasterLifecycle,
+    epoch: u64,
+    on_end: BroadcasterState,
+}
+
+impl Drop for DrainExitGuard {
+    fn drop(&mut self) {
+        self.lifecycle.publish(self.epoch, self.on_end);
     }
 }
 
@@ -5824,14 +5966,16 @@ impl ProcessCloudHypervisorAdapter {
         broadcaster: BroadcasterLifecycle,
         console_draining: Arc<AtomicBool>,
     ) {
-        // Publish `Starting` synchronously: a caller must never observe the
-        // previous state (or an "alive" bool) in the window between `tokio::
-        // spawn` and the task's first poll. Only the task itself advances to
-        // `Draining`, after it passes the generation/staleness checks and
-        // enters the read loop.
-        broadcaster.set(BroadcasterState::Starting);
+        // Claim a new producer identity and publish `Starting` synchronously:
+        // a caller must never observe the previous state in the window
+        // between `tokio::spawn` and the task's first poll, and a superseded
+        // task must never publish over its replacement.
+        let epoch = broadcaster.install();
         tokio::spawn(async move {
-            let _guard = BroadcasterGuard(broadcaster);
+            let _guard = BroadcasterGuard {
+                lifecycle: broadcaster,
+                epoch,
+            };
             // #1032: this producer's generation is fixed for its lifetime.
             // A boot boundary advances the shared generation; every byte this
             // producer reads afterwards is tagged with the retired value and
@@ -5853,11 +5997,6 @@ impl ProcessCloudHypervisorAdapter {
                     Ok(d) => d,
                     Err(_) => break,
                 };
-                // Startup acknowledgement: only now is this producer proven
-                // to have passed the generation/staleness checks and be about
-                // to enter the blocking read loop. Callers that gate on
-                // capture await this transition rather than an alive flag.
-                _guard.0.set(BroadcasterState::Draining);
                 // Drain the cycle on a dedicated blocking-pool thread:
                 // the loop inside never awaits, so the socket is re-read
                 // the instant data lands (see `drain_console_endpoint`).
@@ -5868,7 +6007,39 @@ impl ProcessCloudHypervisorAdapter {
                 let drain_fanout = fanout.clone();
                 let interruptible = matches!(&transport, SerialTransport::Pty);
                 let drain_draining = console_draining.clone();
+                // Test-only gate at the startup boundary: the cycle is fully
+                // prepared but its reader has not run, so the task must still
+                // be `Starting`.
+                #[cfg(test)]
+                if !_guard.lifecycle.test_hold_before_reader().await {
+                    break;
+                }
+                let drain_lifecycle = _guard.lifecycle.clone();
+                let drain_epoch = _guard.epoch;
                 let drained = tokio::task::spawn_blocking(move || {
+                    // Startup acknowledgement: published by the reader itself,
+                    // immediately before it enters the read loop. Publishing
+                    // from the async wrapper (as the alive flag effectively
+                    // did) reported capture for a cycle still queued behind a
+                    // saturated blocking pool — no reader was executing, so
+                    // the next boot's banner could be missed entirely.
+                    //
+                    // The RAII guard publishes the post-read state from here
+                    // too: the wrapper may not be scheduled for an arbitrary
+                    // interval after this returns, and a stale `Draining`
+                    // would let a retry report capture over a lost endpoint.
+                    let _exit = DrainExitGuard {
+                        lifecycle: drain_lifecycle.clone(),
+                        epoch: drain_epoch,
+                        on_end: if interruptible {
+                            // A Pty has no reconnect: the reader's end is the
+                            // task's end.
+                            BroadcasterState::Exited
+                        } else {
+                            BroadcasterState::Reconnecting
+                        },
+                    };
+                    drain_lifecycle.publish(drain_epoch, BroadcasterState::Draining);
                     if interruptible {
                         Self::drain_console_endpoint_until_draining(
                             cycle_fd,
@@ -5881,6 +6052,8 @@ impl ProcessCloudHypervisorAdapter {
                     }
                 })
                 .await;
+                #[cfg(test)]
+                _guard.lifecycle.test_hold_after_reader().await;
                 if drained.is_err() {
                     break;
                 }
@@ -5898,13 +6071,10 @@ impl ProcessCloudHypervisorAdapter {
                 // Anything else (reconnect exhausted, VM left the map,
                 // Pty transport) ends the broadcaster.
                 //
-                // Publish the reconnect window BEFORE any of its work: a
-                // retry arriving after the endpoint was lost must not read
-                // the still-`Draining` state as established while the
-                // attempt may yet exhaust.
-                if matches!(&transport, SerialTransport::Socket(_)) {
-                    _guard.0.set(BroadcasterState::Reconnecting);
-                }
+                // The reader already published `Reconnecting` (or the Pty
+                // terminal state) before it returned, so a retry arriving
+                // after the endpoint was lost can never read a stale
+                // `Draining`.
                 match transport {
                     SerialTransport::Socket(ref path) => {
                         // Graceful agent shutdown: stand down instead of
@@ -9348,6 +9518,7 @@ mod tests {
     use super::LiveDiskImageType;
     use super::LiveDiskState;
     use super::ProcessCloudHypervisorAdapter;
+    use super::ProducerTestGate;
     use super::SerialTransport;
     use super::VmProcess;
     use super::VmmChild;
@@ -12426,6 +12597,388 @@ mod tests {
         teardown_watchdog_vm(&adapter, "vm-startup-exit").await;
     }
 
+    /// Only the newest producer claim may publish. A superseded task's guard
+    /// (or its drain guard) must never retire or re-state the replacement that
+    /// took over the endpoint — that would make a live reader look dead and
+    /// invite a second reader onto the same pty.
+    #[test]
+    fn superseded_producer_cannot_publish_over_its_replacement() {
+        let lifecycle = BroadcasterLifecycle::exited();
+        let first = lifecycle.install();
+        lifecycle.publish(first, BroadcasterState::Draining);
+        assert!(lifecycle.is_draining());
+
+        let second = lifecycle.install();
+        assert_eq!(
+            lifecycle.state(),
+            BroadcasterState::Starting,
+            "a replacement begins unacknowledged"
+        );
+        lifecycle.publish(first, BroadcasterState::Exited);
+        lifecycle.publish(first, BroadcasterState::Reconnecting);
+        assert_eq!(
+            lifecycle.state(),
+            BroadcasterState::Starting,
+            "a stale producer must not publish over its replacement"
+        );
+
+        lifecycle.publish(second, BroadcasterState::Draining);
+        assert!(lifecycle.is_draining());
+        lifecycle.publish(first, BroadcasterState::Exited);
+        assert!(
+            lifecycle.is_draining(),
+            "a stale guard must not retire a live replacement"
+        );
+    }
+
+    /// The blocking reader publishes the endpoint-loss state itself, before it
+    /// returns. Previously the async wrapper published `Reconnecting`, so the
+    /// state stayed `Draining` until that wrapper was scheduled — long enough
+    /// for a concurrent retry to report established capture over an endpoint
+    /// that was already lost.
+    #[tokio::test]
+    async fn drain_completion_is_published_before_the_wrapper_resumes() {
+        use std::io::{Read as _, Write as _};
+
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_dir = dir.path().join("vm-drain-publish");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let api_sock = vm_dir.join("vm.sock");
+        let serial_path = vm_dir.join("serial.sock");
+
+        let api_listener = std::os::unix::net::UnixListener::bind(&api_sock).unwrap();
+        let api_server = std::thread::spawn(move || {
+            let (mut conn, _) = api_listener.accept().expect("vm.info accept");
+            let mut request = [0u8; 1024];
+            let _ = conn.read(&mut request);
+            let body = r#"{"state":"Running"}"#;
+            let _ = conn.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .as_bytes(),
+            );
+        });
+
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
+        let (fanout, _) = ConsoleFanout::new(Vec::new());
+        let drain_gate = ProducerTestGate::gate();
+        let broadcaster = BroadcasterLifecycle::exited().with_drain_gate(drain_gate.clone());
+        let child = tokio::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        adapter.vms.write().await.insert(
+            "vm-drain-publish".to_string(),
+            VmProcess {
+                api_socket: api_sock.clone(),
+                child: VmmChild::Owned(child),
+                console_io: std::fs::File::open("/dev/null").unwrap().into(),
+                serial_transport: SerialTransport::Socket(serial_path.clone()),
+                console_fanout: fanout.clone(),
+                broadcaster: broadcaster.clone(),
+                cpu_ticks: chv_monitoring_core::CounterState::new(),
+                last_cpu_at: None,
+                boot_watermark: AtomicU64::new(0),
+            },
+        );
+
+        // The producer reads one end of a socketpair; the peer stays open and
+        // silent so the reader parks in `Draining` until the test ends it.
+        let (producer_end, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let spawn_fd: OwnedFd = producer_end.into();
+        ProcessCloudHypervisorAdapter::spawn_pty_broadcaster(
+            adapter.vms.clone(),
+            "vm-drain-publish".to_string(),
+            spawn_fd,
+            SerialTransport::Socket(serial_path),
+            fanout.clone(),
+            broadcaster.clone(),
+            adapter.console_draining.clone(),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while broadcaster.state() != BroadcasterState::Draining {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the reader never acknowledged startup (state={:?})",
+                broadcaster.state()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        // End the reader's endpoint and wait until the async wrapper resumes
+        // after the join. In the buggy ordering the wrapper is the only thing
+        // that publishes `Reconnecting`, so this is exactly the window where
+        // the state would still claim `Draining`.
+        drop(peer);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !drain_gate.reached.load(Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the reader never completed its drain (state={:?})",
+                broadcaster.state()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        // With the wrapper parked after the drain, a retry must still see that
+        // capture is gone and fail retryably instead of reporting success.
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(8),
+            adapter.start_vm("vm-drain-publish", None),
+        )
+        .await
+        .expect("start_vm must not hang")
+        .expect_err("a completed drain must not be reported as established capture");
+        assert_eq!(error.error_code(), "BACKEND_UNAVAILABLE");
+        assert!(
+            error.to_string().contains("reconnect"),
+            "the retry must surface the reconnect gap: {error}"
+        );
+        assert!(
+            !broadcaster.is_draining(),
+            "a lost endpoint must never read as established capture"
+        );
+        api_server.join().expect("api server thread");
+
+        // Release the wrapper so the producer can finish before teardown.
+        drain_gate.release();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while broadcaster.is_alive() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the released producer never exited"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        teardown_watchdog_vm(&adapter, "vm-drain-publish").await;
+    }
+
+    /// The startup acknowledgement is published by the reader itself, so a
+    /// cycle that is queued (here: held at a gate before the blocking spawn)
+    /// stays `Starting`. An idempotent retry must wait for that
+    /// acknowledgement instead of reporting a queued, not-yet-executing
+    /// reader as established capture.
+    #[tokio::test]
+    async fn queued_reader_is_not_reported_as_established() {
+        use std::io::{Read as _, Write as _};
+
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_dir = dir.path().join("vm-queued-reader");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let api_sock = vm_dir.join("vm.sock");
+        let serial_path = vm_dir.join("serial.sock");
+
+        let api_listener = std::os::unix::net::UnixListener::bind(&api_sock).unwrap();
+        let api_server = std::thread::spawn(move || {
+            let (mut conn, _) = api_listener.accept().expect("vm.info accept");
+            let mut request = [0u8; 1024];
+            let _ = conn.read(&mut request);
+            let body = r#"{"state":"Running"}"#;
+            let _ = conn.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .as_bytes(),
+            );
+        });
+
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
+        let (fanout, _) = ConsoleFanout::new(Vec::new());
+        let start_gate = ProducerTestGate::gate();
+        let broadcaster = BroadcasterLifecycle::exited().with_start_gate(start_gate.clone());
+        let child = tokio::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        adapter.vms.write().await.insert(
+            "vm-queued-reader".to_string(),
+            VmProcess {
+                api_socket: api_sock.clone(),
+                child: VmmChild::Owned(child),
+                console_io: std::fs::File::open("/dev/null").unwrap().into(),
+                serial_transport: SerialTransport::Socket(serial_path.clone()),
+                console_fanout: fanout.clone(),
+                broadcaster: broadcaster.clone(),
+                cpu_ticks: chv_monitoring_core::CounterState::new(),
+                last_cpu_at: None,
+                boot_watermark: AtomicU64::new(0),
+            },
+        );
+
+        // The reader's endpoint stays open and silent, so once the closure
+        // does run it parks in `Draining` instead of exiting immediately.
+        let (producer_end, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let spawn_fd: OwnedFd = producer_end.into();
+        ProcessCloudHypervisorAdapter::spawn_pty_broadcaster(
+            adapter.vms.clone(),
+            "vm-queued-reader".to_string(),
+            spawn_fd,
+            SerialTransport::Socket(serial_path),
+            fanout.clone(),
+            broadcaster.clone(),
+            adapter.console_draining.clone(),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !start_gate.reached.load(Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the producer never reached the startup boundary (state={:?})",
+                broadcaster.state()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        // The retry must stay pending: the reader has not run, so there is no
+        // established producer to report.
+        let mut start = Box::pin(adapter.start_vm("vm-queued-reader", None));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(500), &mut start)
+                .await
+                .is_err(),
+            "start_vm must wait for the reader to run, not treat a queued reader as established"
+        );
+        assert_eq!(
+            broadcaster.state(),
+            BroadcasterState::Starting,
+            "a queued reader must not acknowledge startup"
+        );
+        assert!(!broadcaster.is_draining());
+
+        // Release the reader: the acknowledgement now arrives and the retry
+        // completes, leaving capture established.
+        start_gate.release();
+        tokio::time::timeout(std::time::Duration::from_secs(8), start)
+            .await
+            .expect("start_vm must complete once the reader runs")
+            .expect("an acknowledged reader backs idempotent success");
+        assert!(
+            broadcaster.is_draining(),
+            "the released reader is parked on the endpoint, so capture is established"
+        );
+        api_server.join().expect("api server thread");
+
+        drop(peer);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while broadcaster.is_alive() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the producer never exited after its endpoint closed"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        teardown_watchdog_vm(&adapter, "vm-queued-reader").await;
+    }
+
+    /// A producer that exits before it ever acknowledges startup must not back
+    /// idempotent success. The retry stays pending while the producer is
+    /// `Starting`, then surfaces the retryable capture error once the producer
+    /// exits without entering the read loop — never a boot verdict.
+    #[tokio::test]
+    async fn startup_exit_before_acknowledgement_is_retryable() {
+        use std::io::{Read as _, Write as _};
+
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_dir = dir.path().join("vm-startup-gate-exit");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let api_sock = vm_dir.join("vm.sock");
+        // No listener here: the retry's replacement producer cannot reconnect
+        // either, which is what makes the failure retryable instead of a
+        // capture claim.
+        let serial_path = vm_dir.join("serial.sock");
+
+        let api_listener = std::os::unix::net::UnixListener::bind(&api_sock).unwrap();
+        let api_server = std::thread::spawn(move || {
+            let (mut conn, _) = api_listener.accept().expect("vm.info accept");
+            let mut request = [0u8; 1024];
+            let _ = conn.read(&mut request);
+            let body = r#"{"state":"Running"}"#;
+            let _ = conn.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .as_bytes(),
+            );
+        });
+
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
+        let (fanout, _) = ConsoleFanout::new(Vec::new());
+        let start_gate = ProducerTestGate::gate();
+        let broadcaster = BroadcasterLifecycle::exited().with_start_gate(start_gate.clone());
+        let child = tokio::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        adapter.vms.write().await.insert(
+            "vm-startup-gate-exit".to_string(),
+            VmProcess {
+                api_socket: api_sock.clone(),
+                child: VmmChild::Owned(child),
+                console_io: std::fs::File::open("/dev/null").unwrap().into(),
+                serial_transport: SerialTransport::Socket(serial_path.clone()),
+                console_fanout: fanout.clone(),
+                broadcaster: broadcaster.clone(),
+                cpu_ticks: chv_monitoring_core::CounterState::new(),
+                last_cpu_at: None,
+                boot_watermark: AtomicU64::new(0),
+            },
+        );
+
+        let spawn_fd: OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
+        ProcessCloudHypervisorAdapter::spawn_pty_broadcaster(
+            adapter.vms.clone(),
+            "vm-startup-gate-exit".to_string(),
+            spawn_fd,
+            SerialTransport::Socket(serial_path),
+            fanout.clone(),
+            broadcaster.clone(),
+            adapter.console_draining.clone(),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !start_gate.reached.load(Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the producer never reached the startup boundary (state={:?})",
+                broadcaster.state()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        let mut start = Box::pin(adapter.start_vm("vm-startup-gate-exit", None));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(500), &mut start)
+                .await
+                .is_err(),
+            "start_vm must wait for the startup acknowledgement"
+        );
+        assert_eq!(broadcaster.state(), BroadcasterState::Starting);
+
+        // The producer exits at the boundary without ever entering the read
+        // loop: no acknowledgement arrives.
+        start_gate.release_and_exit();
+        let error = tokio::time::timeout(std::time::Duration::from_secs(8), start)
+            .await
+            .expect("start_vm must complete after the producer exits")
+            .expect_err("a producer that never acknowledged capture must not back success");
+        assert_eq!(error.error_code(), "BACKEND_UNAVAILABLE");
+        assert!(
+            !matches!(error, ChvError::BootDidNotExecute { .. }),
+            "a producer that never established capture is not a boot verdict: {error:?}"
+        );
+        assert!(!broadcaster.is_alive());
+        api_server.join().expect("api server thread");
+
+        teardown_watchdog_vm(&adapter, "vm-startup-gate-exit").await;
+    }
+
     #[tokio::test]
     async fn broadcaster_self_heals_across_listener_rebind() {
         use std::io::Write as _;
@@ -12443,9 +12996,16 @@ mod tests {
         // client.
         let rebind_path = sock_path.clone();
         let listener1 = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+        // The test samples the stored endpoint after the first probe; hold the
+        // first connection open until then so the self-heal cannot swap it
+        // (and reuse the fd number) before the sample.
+        let (release_first, hold_first) = std::sync::mpsc::channel::<()>();
         let server = std::thread::spawn(move || {
             let (mut conn1, _) = listener1.accept().expect("accept 1");
             conn1.write_all(b"first").expect("write first");
+            hold_first
+                .recv()
+                .expect("the test must release the first connection");
             // vm.reboot: tear the serial device down — the listener first
             // (so no reconnect can land in a doomed accept backlog), then
             // the accepted connection (whose close is what signals EOF to
@@ -12522,6 +13082,9 @@ mod tests {
             );
             proc.console_io.as_raw_fd()
         };
+        release_first
+            .send(())
+            .expect("release the first connection for the simulated reboot");
 
         // Across the simulated reboot (connection closed, listener dropped
         // and re-bound at the same path), the broadcaster SELF-HEALS: the
