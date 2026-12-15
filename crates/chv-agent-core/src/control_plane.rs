@@ -676,7 +676,7 @@ fn control_plane_status_error(status: tonic::Status) -> ChvError {
 /// block. [`ChvError::InvalidArgument`] is what `PendingControlPlaneMessage`
 /// returns for that case; other non-status errors stay queued rather than
 /// being dropped on an ambiguous cause.
-fn is_permanent_dispatch_error(error: &ChvError) -> bool {
+pub fn is_permanent_dispatch_error(error: &ChvError) -> bool {
     match error {
         ChvError::GrpcStatus { code, .. } => matches!(
             code,
@@ -696,7 +696,7 @@ fn is_permanent_dispatch_error(error: &ChvError) -> bool {
 ///
 /// Status messages can carry arbitrary server-supplied text; cap it so one
 /// noisy refusal cannot flood the logs.
-fn bounded_error_summary(error: &ChvError) -> String {
+pub fn bounded_error_summary(error: &ChvError) -> String {
     const MAX_CHARS: usize = 256;
     let rendered = error.to_string();
     if rendered.chars().count() <= MAX_CHARS {
