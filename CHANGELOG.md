@@ -109,7 +109,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   slave — and fails retryably if no producer survives instead of reporting
   idempotent success. A failed reboot whose rollback flush also fails leaves
   the generation usable for that retry rather than permanently retired. The
-  barrier fails closed: if the writer does not
+  producer lifecycle is explicit (`Starting`, `Draining`, `Reconnecting`,
+  `Exited`), not an alive flag: a spawned broadcaster acknowledges only after
+  it passes the generation checks and enters its read loop, a retry that
+  arrives during a Socket reconnect waits for that attempt, and a producer
+  that exits before the acknowledgement is never reported as established
+  capture. The barrier fails closed: if the writer does not
   acknowledge within 2 s (or its channel is closed), no `vm.boot`/`vm.reboot`
   is issued; the start/reboot/create-boot returns the retryable
   `BACKEND_UNAVAILABLE`

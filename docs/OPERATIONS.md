@@ -714,6 +714,12 @@ from the current `vm.info` (never the stale pre-reboot slave) and returns the
 same retryable error if no broadcaster survives; it never reports idempotent
 success with capture dead. If the failed reboot's re-establishment flush also
 fails, the generation is left usable so that retry can still repair capture.
+Capture establishment is tracked as an explicit producer lifecycle, not an
+alive flag: a retry that arrives while a Socket producer is reconnecting waits
+for that attempt, and a spawned producer that exits before entering its read
+loop is never reported as established. If no replacement producer can be
+established, the retry returns the same retryable `BACKEND_UNAVAILABLE` rather
+than idempotent success.
 
 Before any fresh boot or reboot, the agent retires the old console producer,
 advances the shared console generation, and waits up to 2 s for the

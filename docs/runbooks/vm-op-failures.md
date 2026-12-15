@@ -202,7 +202,11 @@ listener and console are absent. Do not expect a legacy task record.
    idempotent `start_vm` retry re-opens the pty reported by the current
    `vm.info` (not the stale pre-reboot slave) and returns this same retryable
    error if no broadcaster survives, so a retry that still reports failure
-   means capture really is unavailable, not that the guest failed.
+   means capture really is unavailable, not that the guest failed. The agent
+   tracks producer state explicitly: a retry that catches a Socket producer
+   reconnecting waits for that attempt and returns this error if it exhausts,
+   and a producer that exits before its startup acknowledgement is never
+   reported as established capture.
 4. **`BOOT_DID_NOT_EXECUTE`:** the VMM is deliberately left running because
    the boot may still complete. First read `console.log` and `vm.info`: a
    delayed kernel banner means the console/storage path is slow; no banner at
