@@ -3813,6 +3813,35 @@ mod tests {
         assert!(legacy.reported_vms().await.is_empty());
     }
 
+    /// #1070: a retired authority-unknown fragment must disappear from the
+    /// telemetry report set so the control plane stops answering NotFound.
+    #[tokio::test]
+    async fn reported_vms_excludes_retired_fragments() {
+        let mut cache = test_cache();
+        cache
+            .vm_generations
+            .insert("vm-1".to_string(), "1".to_string());
+        let retired = cache
+            .retire_vm_fragment("vm-1", "authority_unknown", 1)
+            .expect("the test cache has a vm-1 fragment");
+        assert_eq!(retired.generation, "1");
+
+        let rec = Reconciler::new_observe_only(
+            Arc::new(tokio::sync::Mutex::new(cache)),
+            VmRuntime::new(std::sync::Arc::new(
+                chv_agent_runtime_ch::mock::MockCloudHypervisorAdapter::default(),
+            )),
+            PathBuf::from("/tmp/fake-stord.sock"),
+            PathBuf::from("/tmp/fake-nwd.sock"),
+            Arc::new(MigrationTaskRegistry::new()),
+        )
+        .await;
+        assert!(
+            rec.reported_vms().await.is_empty(),
+            "a retired fragment must not be re-reported every telemetry tick"
+        );
+    }
+
     #[tokio::test]
     async fn reconciler_advances_from_discovered_to_bootstrapping() {
         let dir = tempfile::tempdir().unwrap();

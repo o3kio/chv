@@ -594,6 +594,14 @@ impl OperationService {
         Ok(self.store.list_operations(MAX_LISTED_OPERATIONS)?)
     }
 
+    /// Whether any non-terminal (`accepted`/`running`) journal operation
+    /// targets this VM (#1070). Unlike [`Self::operations`], not limited to the
+    /// newest listing window, so startup retirement cannot miss an old
+    /// in-flight create.
+    pub fn has_non_terminal_vm_operation(&self, vm_id: &str) -> Result<bool> {
+        Ok(self.store.has_non_terminal_vm_operation(vm_id)?)
+    }
+
     pub fn events_after(&self, sequence: u64, limit: u32) -> Result<Vec<OperationEvent>> {
         Ok(self.store.list_events_after(sequence, limit)?)
     }
@@ -1264,6 +1272,27 @@ mod tests {
                 legacy_generation: None,
             })
         );
+    }
+
+    /// #1070: the startup retirement guard must see an accepted/running create
+    /// even outside the bounded `operations()` listing window, and must not
+    /// confuse another VM's operation with this VM's.
+    #[test]
+    fn has_non_terminal_vm_operation_tracks_accepted_creates_per_vm() {
+        let (_dir, _path, mut service) = service();
+        service
+            .submit(submission(
+                MutationCommand::CreateVm {
+                    definition: vm("a"),
+                },
+                "op-1",
+                "key-1",
+                1,
+            ))
+            .unwrap();
+
+        assert!(service.has_non_terminal_vm_operation("a").unwrap());
+        assert!(!service.has_non_terminal_vm_operation("b").unwrap());
     }
 
     /// #706/E04 review: `SnapshotVm` does not change desired state, but the

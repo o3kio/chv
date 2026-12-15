@@ -13,4 +13,4 @@ pub use adapter::{CloudHypervisorAdapter, VmConfig};
 pub use ch_api::CloudHypervisorApiClient;
 pub use chv_hypervisor_api::HypervisorAdapter;
 pub use mock::{MockCloudHypervisorAdapter, MockHostResourceController};
-pub use process::ProcessCloudHypervisorAdapter;
+pub use process::{probe_vm_runtime_liveness, ProcessCloudHypervisorAdapter, VmRuntimeLiveness};

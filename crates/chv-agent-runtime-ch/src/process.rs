@@ -932,6 +932,35 @@ fn scan_live_vmm_on_socket(api_socket: &Path) -> UntrackedVmmScan {
     UntrackedVmmScan::None
 }
 
+/// Public three-outcome liveness verdict for a VM runtime directory (#1070).
+///
+/// Startup retirement of an authority-unknown cache fragment may only proceed
+/// when this answers [`Self::None`]; the other two outcomes are fail-closed
+/// because a `/proc` scan that found (or could not exclude) a live VMM means
+/// the directory must not be touched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VmRuntimeLiveness {
+    /// The scan completed and no live VMM owns the directory's api socket.
+    None,
+    /// A live cloud-hypervisor owns the api socket (pid).
+    Found(u32),
+    /// The scan could not complete; liveness is unknown.
+    Unreadable(String),
+}
+
+/// Probes the real `/proc` scan for a live VMM owning `<vm_dir>/vm.sock`.
+///
+/// This is the only supported way for non-runtime callers (the agent's
+/// startup retirement path) to decide whether a runtime directory is safe to
+/// quarantine: a bare `Path::exists()` proves nothing about a live VMM.
+pub fn probe_vm_runtime_liveness(vm_dir: &Path) -> VmRuntimeLiveness {
+    match scan_live_vmm_on_socket(&vm_dir.join("vm.sock")) {
+        UntrackedVmmScan::None => VmRuntimeLiveness::None,
+        UntrackedVmmScan::Found(pid) => VmRuntimeLiveness::Found(pid),
+        UntrackedVmmScan::Unreadable(reason) => VmRuntimeLiveness::Unreadable(reason),
+    }
+}
+
 /// The retryable refusal a lifecycle op returns when the agent's
 /// graceful shutdown is already in progress: the on-disk state is
 /// untouched, and the operation is expected to be re-issued after the
@@ -21128,5 +21157,38 @@ mod tests {
         drop(fresh.kill().await);
         // vmm was already reaped above; only fresh remains to reap.
         let _ = fresh.wait().await;
+    }
+
+    /// #1070: the public liveness wrapper must report a provable absence for
+    /// a directory no VMM owns, so startup retirement can proceed.
+    #[test]
+    fn probe_vm_runtime_liveness_reports_none_without_a_live_owner() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_dir = dir.path().join("vms/vm-idle");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        assert_eq!(
+            super::probe_vm_runtime_liveness(&vm_dir),
+            super::VmRuntimeLiveness::None
+        );
+    }
+
+    /// #1070: a live VMM owning `<vm_dir>/vm.sock` is a fail-closed `Found`,
+    /// never `None`; startup retirement must leave that directory alone.
+    #[tokio::test]
+    async fn probe_vm_runtime_liveness_finds_a_live_vmm() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_dir = dir.path().join("vms/vm-live");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let socket = vm_dir.join("vm.sock");
+        let mut stand_in = spawn_shell_standin("sleep 30; true", &socket);
+        let pid = stand_in.id().expect("stand-in pid");
+        wait_for_cmdline_containing(pid, &socket.to_string_lossy()).await;
+
+        assert_eq!(
+            super::probe_vm_runtime_liveness(&vm_dir),
+            super::VmRuntimeLiveness::Found(pid)
+        );
+
+        reap_shell_standin(&mut stand_in, pid).await;
     }
 }

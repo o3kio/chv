@@ -1742,6 +1742,22 @@ impl CoreStore {
             .collect()
     }
 
+    /// Whether the journal holds any non-terminal (`accepted` or `running`)
+    /// operation whose subject is `vm_id` (#1070).
+    ///
+    /// Purpose-built for startup reconciliation: [`Self::list_operations`] is
+    /// a bounded newest-first window, so an old in-flight operation could be
+    /// missed by scanning it. This predicate is a single indexed existence
+    /// check over the whole journal.
+    pub fn has_non_terminal_vm_operation(&self, vm_id: &str) -> Result<bool> {
+        let exists: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM operations WHERE vm_id=?1 AND status IN ('accepted','running'))",
+            [vm_id],
+            |row| row.get(0),
+        )?;
+        Ok(exists)
+    }
+
     pub fn list_events_after(
         &self,
         after_sequence: u64,

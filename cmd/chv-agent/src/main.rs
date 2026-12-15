@@ -6,8 +6,8 @@ use chv_agent_core::{
     connectivity::{ConnectivityState, ConnectivityTracker},
     console_server::ConsoleServer,
     control_plane::{
-        bounded_error_summary, is_permanent_dispatch_error, ControlPlaneClient,
-        CONTROL_PLANE_CONNECT_TIMEOUT,
+        is_permanent_dispatch_error, log_permanent_dispatch_drop, mark_permanent_dispatch_resolved,
+        ControlPlaneClient, CONTROL_PLANE_CONNECT_TIMEOUT,
     },
     daemon_clients::{NwdClient, StordClient},
     enrollment::{BootstrapResponse, EnrollmentClient, RotatedCertificate},
@@ -205,6 +205,9 @@ async fn start_core_managed(
         core_database: config.core_store_path.clone(),
         node_cache_archive: config.core_archive_path.clone(),
     };
+    // #1070: quarantine refuses to move a runtime directory created after the
+    // agent started (it may be a create in flight that has not journaled yet).
+    let agent_started_unix_ms = chv_common::now_unix_ms();
     let configured_seed = match config.node_id.trim() {
         "" => None,
         node_id => Some(node_id.to_owned()),
@@ -225,30 +228,48 @@ async fn start_core_managed(
     // RPCs have no mutation surface in core-managed mode (M2.3), so a stale
     // compatibility cache cannot silently launch a second authority.
     //
-    // Divergence guard: when the live cache references VMs the authority
-    // does not know (a stale projection or a restored legacy cache that
-    // activation did not import — the Core database wins by design), the
-    // rebuild would DESTROY the only surviving record of those VMs.
-    // Refuse to overwrite it and leave operator inspection possible.
+    // Divergence guard (#1070): when the live cache references VMs the
+    // authority does not know (a stale projection or a restored legacy cache
+    // that activation did not import — the Core database wins by design), the
+    // rebuild would DESTROY the only surviving record of those VMs. Retire
+    // exactly those ids instead, but only when the authority has no
+    // non-terminal operation for them and no live VMM owns their runtime
+    // directory. Any refusal changes nothing and skips the rebuild.
     // (The decision itself is `NodeCache::unadopted_cache_vm_ids`, unit
     // tested in chv-agent-core.)
     let startup_vms = activated.service().vms();
     match &startup_vms {
         Ok(rebuild_vms) => {
             let mut cache = cache.lock().await;
-            let unadopted = cache.unadopted_cache_vm_ids(rebuild_vms.as_slice());
-            if !unadopted.is_empty() {
+            let outcome =
+                chv_agent_core::startup_retirement::rebuild_projection_from_core_at_startup(
+                    &mut cache,
+                    rebuild_vms.as_slice(),
+                    |vm_id| {
+                        activated
+                            .service()
+                            .has_non_terminal_vm_operation(vm_id)
+                            .map_err(|error| ChvError::Internal {
+                                reason: format!(
+                                    "cannot read non-terminal operations for vm {vm_id}: {error}"
+                                ),
+                            })
+                    },
+                    chv_agent_runtime_ch::probe_vm_runtime_liveness,
+                    &config.runtime_dir.join("vms"),
+                    &cache_path,
+                    agent_started_unix_ms,
+                )
+                .await;
+            if let chv_agent_core::startup_retirement::StartupRebuildOutcome::Refused { refusals } =
+                outcome
+            {
                 warn!(
-                    unadopted = ?unadopted,
-                    "live NodeCache references VMs the Core authority does not know \
-                     (stale projection or restored legacy cache was NOT imported); \
-                     refusing to overwrite the on-disk cache — Core remains authoritative"
+                    ?refusals,
+                    "core startup rebuild: refusing to overwrite the NodeCache because \
+                     authority-unknown VMs could not be retired; Core remains authoritative \
+                     and the on-disk cache is unchanged"
                 );
-            } else {
-                cache.rebuild_from_core(rebuild_vms.as_slice());
-                if let Err(e) = cache.save(&cache_path).await {
-                    warn!(error = %e, "core startup rebuild: failed to persist rebuilt NodeCache");
-                }
             }
         }
         Err(e) => {
@@ -2315,13 +2336,10 @@ async fn send_or_defer_control_plane_message(
                 // persisted payload, ...) can never succeed on retry. Drop it
                 // exactly like the shared drain and keep the client: this is
                 // not a connectivity failure, so it must not clear telemetry,
-                // record a failure, or re-enqueue the message.
-                warn!(
-                    message_kind = %format!("{:?}", message.kind),
-                    error_code = %e.error_code(),
-                    error = %bounded_error_summary(&e),
-                    "dropping permanently undeliverable pending control-plane message"
-                );
+                // record a failure, or re-enqueue the message. #1070: the
+                // shared deduper warns once per (kind, code, subject) so a
+                // stale projection cannot flood the log every tick.
+                log_permanent_dispatch_drop(&message, &e);
             }
             DirectDispatchAction::Defer => {
                 warn!(error = %e, "failed to send control-plane message, deferring");
@@ -2331,6 +2349,7 @@ async fn send_or_defer_control_plane_message(
             }
         }
     } else {
+        mark_permanent_dispatch_resolved(&message);
         connectivity.record_success(now);
     }
 }

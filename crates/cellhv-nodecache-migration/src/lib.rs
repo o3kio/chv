@@ -565,10 +565,34 @@ struct NodeCacheV1 {
     #[serde(default)]
     #[allow(dead_code)]
     migration_intents: BTreeMap<String, serde_json::Value>,
+    /// #1070: bounded node-local audit records for authority-unknown VM
+    /// fragments retired at startup. They are not desired state and have no
+    /// Core representation; declare the field so a cache written by a
+    /// post-#1070 agent still imports (`deny_unknown_fields`). The records are
+    /// round-tripped through `plan` by parsing but are not imported.
+    #[serde(default)]
+    #[allow(dead_code)]
+    retired_vm_fragments: BTreeMap<String, RetiredVmFragmentV1>,
     #[serde(default)]
     pending_control_plane: Vec<serde_json::Value>,
     #[serde(default)]
     last_error: Option<String>,
+}
+
+/// Mirror of the agent's `RetiredVmFragment` cache value (#1070). Only parsed,
+/// never imported.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetiredVmFragmentV1 {
+    #[serde(default)]
+    #[allow(dead_code)]
+    generation: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    retired_unix_ms: i64,
+    #[serde(default)]
+    #[allow(dead_code)]
+    reason: String,
 }
 
 #[derive(Deserialize)]
@@ -777,6 +801,25 @@ mod tests {
         let plan = plan(&serde_json::to_vec(&value).unwrap()).unwrap();
         assert_eq!(plan.definitions()[0].id.as_str(), "vm-a");
         assert_eq!(plan.definitions()[0].resource_version.get(), 4);
+    }
+
+    /// #1070: a post-retirement agent cache carries `retired_vm_fragments`.
+    /// The field describes node-local audit evidence, not Core desired state,
+    /// but `deny_unknown_fields` requires the mirror to declare it.
+    #[test]
+    fn retired_vm_fragments_are_accepted_by_the_migration() {
+        let mut value: serde_json::Value = serde_json::from_slice(&source("5")).unwrap();
+        value["retired_vm_fragments"] = json!({
+            "vm-stale": {
+                "generation": "9",
+                "retired_unix_ms": 1700000000000_i64,
+                "reason": "authority_unknown"
+            }
+        });
+        let plan = plan(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(plan.definitions().len(), 1);
+        assert_eq!(plan.definitions()[0].id.as_str(), "vm-a");
+        assert_eq!(plan.definitions()[0].resource_version.get(), 5);
     }
 
     #[test]
