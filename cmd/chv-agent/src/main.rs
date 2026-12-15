@@ -5,7 +5,10 @@ use chv_agent_core::{
     config::{load_agent_config, AgentAuthorityMode, AgentConfig},
     connectivity::{ConnectivityState, ConnectivityTracker},
     console_server::ConsoleServer,
-    control_plane::{ControlPlaneClient, CONTROL_PLANE_CONNECT_TIMEOUT},
+    control_plane::{
+        bounded_error_summary, is_permanent_dispatch_error, ControlPlaneClient,
+        CONTROL_PLANE_CONNECT_TIMEOUT,
+    },
     daemon_clients::{NwdClient, StordClient},
     enrollment::{BootstrapResponse, EnrollmentClient, RotatedCertificate},
     health::{check_host_resources, HealthAggregator},
@@ -2225,6 +2228,26 @@ async fn enqueue_pending_message(
     }
 }
 
+/// What the direct dispatch path should do with a failed message.
+///
+/// The direct path mirrors the shared queue drain's classification
+/// ([`is_permanent_dispatch_error`]): a deterministic refusal can never
+/// succeed on retry, so dropping it is the only way the report stops
+/// churning; everything else defers and is retried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DirectDispatchAction {
+    Drop,
+    Defer,
+}
+
+fn direct_dispatch_action(error: &ChvError) -> DirectDispatchAction {
+    if is_permanent_dispatch_error(error) {
+        DirectDispatchAction::Drop
+    } else {
+        DirectDispatchAction::Defer
+    }
+}
+
 async fn send_or_defer_control_plane_message(
     cache: &Arc<tokio::sync::Mutex<NodeCache>>,
     cache_path: &Path,
@@ -2286,10 +2309,27 @@ async fn send_or_defer_control_plane_message(
         .dispatch_pending_message(&message, &local_node_id)
         .await
     {
-        warn!(error = %e, "failed to send control-plane message, deferring");
-        *telemetry = None;
-        connectivity.record_failure(now);
-        enqueue_pending_message(cache, cache_path, message, connectivity).await;
+        match direct_dispatch_action(&e) {
+            DirectDispatchAction::Drop => {
+                // A deterministic refusal (missing VM row, undecodable
+                // persisted payload, ...) can never succeed on retry. Drop it
+                // exactly like the shared drain and keep the client: this is
+                // not a connectivity failure, so it must not clear telemetry,
+                // record a failure, or re-enqueue the message.
+                warn!(
+                    message_kind = %format!("{:?}", message.kind),
+                    error_code = %e.error_code(),
+                    error = %bounded_error_summary(&e),
+                    "dropping permanently undeliverable pending control-plane message"
+                );
+            }
+            DirectDispatchAction::Defer => {
+                warn!(error = %e, "failed to send control-plane message, deferring");
+                *telemetry = None;
+                connectivity.record_failure(now);
+                enqueue_pending_message(cache, cache_path, message, connectivity).await;
+            }
+        }
     } else {
         connectivity.record_success(now);
     }
@@ -3802,6 +3842,174 @@ mod tests {
         assert!(!should_attempt_enrollment(true, true));
         assert!(!should_attempt_enrollment(false, false));
         assert!(!should_attempt_enrollment(true, false));
+    }
+
+    #[test]
+    fn direct_dispatch_drops_permanent_errors_and_defers_transient_ones() {
+        let status = |code| ChvError::GrpcStatus {
+            code,
+            message: "refused".to_string(),
+        };
+        for error in [
+            status(tonic::Code::NotFound),
+            ChvError::InvalidArgument {
+                field: "pending_control_plane_message".to_string(),
+                reason: "truncated protobuf".to_string(),
+            },
+        ] {
+            assert_eq!(
+                direct_dispatch_action(&error),
+                DirectDispatchAction::Drop,
+                "{error:?} must be dropped on the direct path"
+            );
+        }
+        for error in [
+            status(tonic::Code::Unavailable),
+            ChvError::ControlPlaneUnavailable {
+                reason: "connection refused".to_string(),
+            },
+        ] {
+            assert_eq!(
+                direct_dispatch_action(&error),
+                DirectDispatchAction::Defer,
+                "{error:?} must be deferred on the direct path"
+            );
+        }
+    }
+
+    /// Spawn a plaintext tonic endpoint that registers only the enrollment
+    /// service, so direct dispatches to the telemetry/inventory services fail
+    /// with `UNIMPLEMENTED` (a transient refusal).
+    async fn spawn_enrollment_only_control_plane(
+    ) -> (String, oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(EnrollmentServiceServer::new(MockBootstrapService {
+                    expected_peer_der: Vec::new(),
+                    reports: Default::default(),
+                }))
+                .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
+                    shutdown_rx.await.ok();
+                })
+                .await
+                .unwrap();
+        });
+        (format!("http://{addr}"), shutdown_tx, server)
+    }
+
+    /// The direct path must drop a permanent refusal without any connectivity
+    /// transition, not merely without counter changes. `vec![0xFF]` is invalid
+    /// protobuf, so decoding fails as `ChvError::InvalidArgument` before any
+    /// RPC; the shared classifier tests pin the node3 `NotFound` case to the
+    /// same permanent category.
+    #[tokio::test]
+    async fn direct_dispatch_drops_permanent_error_without_touching_connectivity() {
+        let (endpoint, shutdown_tx, server) = spawn_enrollment_only_control_plane().await;
+        let client = ControlPlaneClient::new(endpoint, None, None, None)
+            .await
+            .unwrap();
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let cache_path = dir.path().join("agent-cache.json");
+        let cache = Arc::new(tokio::sync::Mutex::new(NodeCache::new("node-1")));
+        // Start Connected and stamp a sentinel success so an unexpected
+        // internal record_success(now_unix_ms()) would change both the
+        // generation and the recorded timestamp.
+        let mut connectivity = ConnectivityTracker::new();
+        connectivity.record_success(0);
+        let generation_before = connectivity.connection_generation();
+        let last_success_before = connectivity.last_successful_contact_ms();
+        let config = AgentConfig::default();
+        let message = PendingControlPlaneMessage {
+            kind: chv_agent_core::cache::PendingControlPlaneMessageKind::VmStateReport,
+            payload: vec![0xFF],
+        };
+        let mut telemetry = Some(client);
+
+        send_or_defer_control_plane_message(
+            &cache,
+            &cache_path,
+            &config,
+            &mut telemetry,
+            message,
+            &mut connectivity,
+        )
+        .await;
+
+        assert!(
+            telemetry.is_some(),
+            "a permanent refusal must keep the client"
+        );
+        assert!(
+            cache
+                .lock()
+                .await
+                .pending_control_plane_messages()
+                .is_empty(),
+            "a permanent refusal must not be re-enqueued"
+        );
+        assert_eq!(connectivity.state(), ConnectivityState::Connected);
+        assert_eq!(
+            connectivity.connection_generation(),
+            generation_before,
+            "a permanent refusal must not open a new connection generation"
+        );
+        assert_eq!(
+            connectivity.last_successful_contact_ms(),
+            last_success_before,
+            "a permanent refusal must not record a success"
+        );
+        assert_eq!(connectivity.last_successful_contact_ms(), Some(0));
+        assert_eq!(connectivity.consecutive_failures(), 0);
+        assert_eq!(connectivity.total_deferred_messages(), 0);
+
+        shutdown_tx.send(()).ok();
+        server.await.unwrap();
+    }
+
+    /// A transient refusal must still defer exactly as before: the endpoint has
+    /// no telemetry service, so `report_node_state` returns `UNIMPLEMENTED`,
+    /// which is not in the permanent set.
+    #[tokio::test]
+    async fn direct_dispatch_defers_transient_error_and_records_failure() {
+        let (endpoint, shutdown_tx, server) = spawn_enrollment_only_control_plane().await;
+        let client = ControlPlaneClient::new(endpoint, None, None, None)
+            .await
+            .unwrap();
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let cache_path = dir.path().join("agent-cache.json");
+        let cache = Arc::new(tokio::sync::Mutex::new(NodeCache::new("node-1")));
+        let mut connectivity = ConnectivityTracker::new();
+        let config = AgentConfig::default();
+        let message = PendingControlPlaneMessage::node_state(proto::NodeStateReport::default());
+        let mut telemetry = Some(client);
+
+        send_or_defer_control_plane_message(
+            &cache,
+            &cache_path,
+            &config,
+            &mut telemetry,
+            message,
+            &mut connectivity,
+        )
+        .await;
+
+        assert!(
+            telemetry.is_none(),
+            "a transient refusal must drop the client"
+        );
+        assert_eq!(
+            cache.lock().await.pending_control_plane_messages().len(),
+            1,
+            "a transient refusal must be re-enqueued"
+        );
+        assert_eq!(connectivity.total_deferred_messages(), 1);
+        assert_eq!(connectivity.consecutive_failures(), 1);
+
+        shutdown_tx.send(()).ok();
+        server.await.unwrap();
     }
 
     #[tokio::test]

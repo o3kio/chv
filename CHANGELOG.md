@@ -77,6 +77,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   agent adapter constructions wire the configured value. The gate remains
   fail-closed: a timeout still returns the typed `BOOT_DID_NOT_EXECUTE` and
   retains the VMM and its attached storage.
+- **The agent stops churning on permanently undeliverable reports (#1065).**
+  The direct report path now applies the same classification as the shared
+  pending-queue drain: a deterministic refusal (`NOT_FOUND` for a VM the
+  control plane no longer knows, `INVALID_ARGUMENT`, ...) drops the message
+  with the existing bounded warning instead of treating it as a connectivity
+  failure. The telemetry client is kept, no connectivity failure is recorded,
+  no "control plane contact lost"/"restored" transition is emitted, and the
+  message is not re-enqueued. Transient errors (`UNAVAILABLE`,
+  `DEADLINE_EXCEEDED`, ...) still defer, record a failure, and retry.
+  **Residual:** the VM report set is rebuilt from the live runtime map every
+  tick, so a permanently stale local runtime record is re-reported and still
+  emits one bounded `dropping permanently undeliverable pending control-plane
+  message` warning per report tick. The stale agent-side VM runtime record and
+  the per-tick warning cadence are tracked in #1070.
 - **Firmware boot rejects raw images without an EFI system partition (#1032).**
   Before creating the VMM or its API socket, the agent inspects the declared
   boot disks' partition tables; the transient runtime dir and prepared
