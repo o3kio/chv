@@ -83,29 +83,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   connection retries a pending enrollment; the qual deploy now waits for the
   control-plane gRPC listener on `127.0.0.1:8443` before starting the agent.
 - **A start no longer reports `Running` without observing guest execution
-  (#1032).** After a fresh boot — the normal start path, a reboot, and a VMM
-  respawn — the agent now waits up to 15 s for a Linux kernel banner
-  (`Linux version`) at or after an ordered boot watermark on the serial
-  console. The console-log writer acknowledges a generation barrier before the
-  watermark is sampled, and a respawn retires the replaced broadcaster, so an
-  earlier boot's banner cannot satisfy the new boot. Timeout fails the
-  start/reboot with the typed `BOOT_DID_NOT_EXECUTE` code
-  (`FAILED_PRECONDITION`; Core `RuntimeFailure::BootDidNotExecute`) instead of
-  a healthy success. A non-2xx reboot is only accepted when `vm.info` proves
-  the VM is Running/Paused. The VMM and attached storage are retained for
-  delete or retry. Serial modes `Off`/`Null` have no console endpoint and are a
-  documented unverified-liveness exemption: the boot is not failed for lack of
-  a banner, a one-time warning is logged, and observed health is never
-  promoted to `Healthy` (a fresh VM stays `Unknown`). Every explicit
+  (#1032).** After a fresh boot — create's first boot, a normal start, a
+  reboot, and a VMM respawn — the agent now waits up to 15 s for a Linux
+  kernel banner (`Linux version`) at or after an ordered boot watermark on the
+  serial console. Console data is generation-tagged: every fresh boot advances
+  a shared generation and flushes the writer, which drops any message whose
+  producer generation is stale *before* the watermark is sampled. A producer
+  (broadcaster) captures its generation once, when it starts, so a read already
+  in flight when the generation advanced — or any later read by that retired
+  producer — cannot satisfy the new boot; a retired producer stands down
+  instead of reconnecting. A VMM re-spawn retires and replaces the
+  broadcaster; a reboot forces the old read to EOF only after the VMM tears
+  down the peer, and a new-generation broadcaster then takes over. The barrier
+  fails closed: if the writer does not acknowledge within 2 s (or its channel
+  is closed), no `vm.boot`/`vm.reboot` is issued; the start/reboot/create-boot
+  returns the retryable `BACKEND_UNAVAILABLE`
+  (`RuntimeFailure::RuntimeUnavailable`) and the VMM/storage are retained,
+  instead of recording a healthy or terminal boot failure. Timeout of the banner wait still fails with the typed
+  `BOOT_DID_NOT_EXECUTE` code (`FAILED_PRECONDITION`; Core
+  `RuntimeFailure::BootDidNotExecute`). A non-2xx reboot is only accepted when
+  `vm.info` proves the VM is Running/Paused. Serial modes `Off`/`Null` have no
+  console endpoint and are a documented unverified-liveness exemption: the
+  boot is not failed for lack of a banner, a one-time warning is logged, and
+  observed health is never promoted to `Healthy` (a fresh VM stays `Unknown`).
+  Only an `Observed` boot may set `Healthy` or clear failure bookkeeping.
+  `AlreadyRunning` keeps its idempotent runtime-status success but preserves
+  `health_status`, `last_error`, and failures, so an adopted `Unknown` VM and a
+  previously `Unhealthy` VM are not laundered into health. Every explicit
   start/reboot failure records `Unhealthy` with its stable code; runtime status
-  follows `vm.info` when available (a paused VM stays `Paused`), and `resume`
-  never clears a prior `Unhealthy` verdict. Legacy observed health reports
-  `Running`/`Unhealthy` with the exact code, while Core observed health remains
-  `Unknown`. An already-running VM keeps idempotent success unless a previous
-  start of the same VMM generation timed out, in which case one non-blocking
-  re-probe runs over a fixed console range and bounded byte budget. The 15 s
-  window is a liveness gate, not a boot SLO or userspace-readiness check, and
-  this is not a production/KVM qualification claim.
+  follows `vm.info` when available (a paused VM stays `Paused`); `resume` and
+  the migration completion hook (`mark_running`) change only runtime status and
+  preserve the source health/error/failure state. Legacy observed health
+  reports `Running`/`Unhealthy` with the exact code, while Core observed health
+  remains `Unknown`. An already-running VM keeps idempotent success unless a
+  previous start of the same VMM generation timed out, in which case one
+  non-blocking re-probe runs over a fixed console range and bounded byte
+  budget. The 15 s window is a liveness gate, not a boot SLO or
+  userspace-readiness check, and this is not a production/KVM qualification
+  claim.
 
 ### Known issues
 
@@ -115,6 +130,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   not replace guest-level monitoring. Serial modes `Off`/`Null` cannot supply
   the banner at all: boots succeed as unverified liveness and observed health
   stays `Unknown`, so those workloads need in-band monitoring.
+- **The console generation barrier is bounded, not instantaneous (#1032).**
+  The writer has 2 s to acknowledge the ordered barrier. A writer that is
+  wedged longer than that fails the start/reboot/re-spawn closed (retryable
+  `BACKEND_UNAVAILABLE`, no boot issued, VMM/storage retained); it is not
+  retried automatically. The banner heuristic (`Linux version` on the serial
+  console) still proves only that a kernel started, and the retirement/flush
+  behavior has been exercised with fake processes, files, and mock adapters —
+  not on real KVM or with headless/`nokaslr`-restricted guest configurations.
+  Production/KVM qualification remains outstanding.
 - **The all-in-one tarball install does not install or refresh `chvctl`
   (#1037).** The four daemons are replaced; `/usr/bin/chvctl` keeps the
   previous commit (or is absent on a fresh host) until installed manually.

@@ -188,7 +188,13 @@ listener and console are absent. Do not expect a legacy task record.
 2. **Terminal `failed` operation:** read its `error` code, fix the cause, then
    submit the mutation again. A terminal operation is never re-run in place.
    Use a fresh idempotency key/operation identity for a genuinely new attempt.
-3. **`BOOT_DID_NOT_EXECUTE`:** the VMM is deliberately left running because
+3. **`BACKEND_UNAVAILABLE` on a start/reboot/create boot:** the pre-boot
+   console generation barrier was not acknowledged within 2 s (or its channel
+   closed), so the agent deliberately did not issue `vm.boot`/`vm.reboot` and
+   retained the VMM/storage. This is retryable, not a terminal
+   `BOOT_DID_NOT_EXECUTE`. Check agent write access/space for
+   `/var/lib/chv/agent/vms/<VM_ID>/console.log` and re-drive the operation.
+4. **`BOOT_DID_NOT_EXECUTE`:** the VMM is deliberately left running because
    the boot may still complete. First read `console.log` and `vm.info`: a
    delayed kernel banner means the console/storage path is slow; no banner at
    all means the guest never started executing (for example a firmware-only or
@@ -201,19 +207,19 @@ listener and console are absent. Do not expect a legacy task record.
    modes `Off`/`Null` cannot produce a banner: those boots are an unverified
    liveness exemption with a one-time warning, and observed health stays
    `Unknown`. A `resume` never clears a prior `Unhealthy` verdict.
-4. **`unsupported`:** do not retry. Use the supported lifecycle surface for
+5. **`unsupported`:** do not retry. Use the supported lifecycle surface for
    the mode. In `core-managed`, resize/spec updates are refused until the
    executor implements `UpdateVm`; in `core-native`, power actions are
    deliberately unsupported in v1.
-5. **InspectRequired:** verify the real-world VM state, then resolve with the
+6. **InspectRequired:** verify the real-world VM state, then resolve with the
    matching disposition (`succeeded` when the intent happened, `failed` when
    it did not). Follow
    [Stuck Operations After Agent Crash](../OPERATIONS.md#stuck-operations-after-agent-crash-inspectrequired).
    The resolution is replay-idempotent and records your note.
-6. **Executor fatal / agent exit:** let systemd restart the agent. Then check
+7. **Executor fatal / agent exit:** let systemd restart the agent. Then check
    the new startup classification; any operation that was running becomes
    InspectRequired. Do not loop-restart the unit.
-7. **Storage data-loss risk:** stop destructive retries, preserve the volume
+8. **Storage data-loss risk:** stop destructive retries, preserve the volume
    and stord session state, and escalate to the storage owner before
    attempting delete again.
 

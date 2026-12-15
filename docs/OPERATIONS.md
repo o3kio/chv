@@ -697,8 +697,26 @@ volume and the VM's observed health remains `Unknown`.
 
 A reboot is gated the same way: a non-2xx `vm.reboot` is accepted only when
 `vm.info` proves Running/Paused, and a reboot without a new kernel banner also
-fails with `BOOT_DID_NOT_EXECUTE`. A `resume` of an already-running VM does not
-clear a prior `Unhealthy` health verdict.
+fails with `BOOT_DID_NOT_EXECUTE`.
+
+Before any fresh boot or reboot, the agent retires the old console producer,
+advances the shared console generation, and waits up to 2 s for the
+console-log writer to acknowledge the barrier, so data from the previous boot
+is written or dropped before the watermark is sampled. A broadcaster captures
+its generation once at start, so a read already in flight at the boundary — or
+any later read by that retired producer — is tagged stale and dropped, and the
+retired producer stands down rather than reconnecting. A failure returns the
+retryable `BACKEND_UNAVAILABLE` (Core `RuntimeUnavailable`) and deliberately
+does not issue `vm.boot`/`vm.reboot`; the VMM and attached storage stay
+retained, so retry the operation after checking that the agent can write
+`/var/lib/chv/agent/vms/<VM_ID>/console.log`. This is distinct from
+`BOOT_DID_NOT_EXECUTE`: no boot was attempted.
+
+`AlreadyRunning` is NOT positive health evidence. An adopted VM stays
+`Unknown`, and a previously `Unhealthy` VM keeps its `last_error` and failure
+bookkeeping until a fresh boot is actually observed (`Healthy`). A `resume` of
+an already-running VM, and the migration completion hook, likewise change only
+runtime status and do not clear a prior `Unhealthy` verdict.
 
 Serial modes `Off`/`Null` have no console endpoint, so the banner gate cannot
 run. Those boots are a documented unverified-liveness exemption: they are not
