@@ -94,10 +94,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   producer — cannot satisfy the new boot; a retired producer stands down
   instead of reconnecting. A VMM re-spawn retires and replaces the
   broadcaster; a reboot forces the old read to EOF only after the VMM tears
-  down the peer, and a new-generation broadcaster then takes over. The barrier
-  fails closed: if the writer does not acknowledge within 2 s (or its channel
-  is closed), no `vm.boot`/`vm.reboot` is issued; the start/reboot/create-boot
-  returns the retryable `BACKEND_UNAVAILABLE`
+  down the peer, and a new-generation broadcaster then takes over. A failed
+  reboot does not restore the retired generation/handle (the producer may
+  already have exited): the still-running VMM gets a fresh generation, an
+  ordered flush, and a replacement broadcaster, so capture survives without
+  another lifecycle call. Pinned Cloud Hypervisor v53 re-creates the console
+  device on `vm.reboot`, so a Pty reboot re-opens the new
+  `/config/serial/file` that `vm.info` reports and starts the replacement
+  reader on it; the old pty's output is ignored. A successful reboot whose
+  replacement endpoint cannot be opened returns the retryable
+  `BACKEND_UNAVAILABLE` (an observation gap), never
+  `BOOT_DID_NOT_EXECUTE`. The barrier fails closed: if the writer does not
+  acknowledge within 2 s (or its channel is closed), no `vm.boot`/`vm.reboot`
+  is issued; the start/reboot/create-boot returns the retryable
+  `BACKEND_UNAVAILABLE`
   (`RuntimeFailure::RuntimeUnavailable`) and the VMM/storage are retained,
   instead of recording a healthy or terminal boot failure. Timeout of the banner wait still fails with the typed
   `BOOT_DID_NOT_EXECUTE` code (`FAILED_PRECONDITION`; Core
@@ -134,10 +144,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The writer has 2 s to acknowledge the ordered barrier. A writer that is
   wedged longer than that fails the start/reboot/re-spawn closed (retryable
   `BACKEND_UNAVAILABLE`, no boot issued, VMM/storage retained); it is not
-  retried automatically. The banner heuristic (`Linux version` on the serial
-  console) still proves only that a kernel started, and the retirement/flush
-  behavior has been exercised with fake processes, files, and mock adapters —
-  not on real KVM or with headless/`nokaslr`-restricted guest configurations.
+  retried automatically. A reboot that succeeded but whose replacement console
+  endpoint cannot be opened is a retryable observation gap, not evidence that
+  the guest failed to boot; health is not promoted. The banner heuristic
+  (`Linux version` on the serial console) still proves only that a kernel
+  started, and the retirement/flush/pty-reopen behavior has been exercised
+  with fake processes, files, and mock adapters — not on real KVM or with
+  headless/`nokaslr`-restricted guest configurations.
   Production/KVM qualification remains outstanding.
 - **The all-in-one tarball install does not install or refresh `chvctl`
   (#1037).** The four daemons are replaced; `/usr/bin/chvctl` keeps the

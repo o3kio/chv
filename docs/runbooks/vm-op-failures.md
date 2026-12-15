@@ -194,6 +194,11 @@ listener and console are absent. Do not expect a legacy task record.
    retained the VMM/storage. This is retryable, not a terminal
    `BOOT_DID_NOT_EXECUTE`. Check agent write access/space for
    `/var/lib/chv/agent/vms/<VM_ID>/console.log` and re-drive the operation.
+   The same code is returned when a reboot succeeded but the replacement
+   console endpoint could not be opened (notably a Pty reboot whose new
+   `/config/serial/file` is unreadable): the guest may have booted fine, so
+   this is an observation gap rather than proof of failure. The VMM/storage
+   are retained; check `vm.info` and the new pty path, then retry.
 4. **`BOOT_DID_NOT_EXECUTE`:** the VMM is deliberately left running because
    the boot may still complete. First read `console.log` and `vm.info`: a
    delayed kernel banner means the console/storage path is slow; no banner at
@@ -203,7 +208,9 @@ listener and console are absent. Do not expect a legacy task record.
    deleting the retained VM and its attached storage. In `core-managed` mode
    the control plane retains the boot volume; the VM's observed health remains
    `Unknown`. The same code is returned by a reboot that produced no new
-   kernel banner or whose non-2xx response was not proven by `vm.info`. Serial
+   kernel banner or whose non-2xx response was not proven by `vm.info`; a
+   failed reboot re-establishes capture on a fresh generation, and a Pty
+   reboot follows the new pty reported by `vm.info`. Serial
    modes `Off`/`Null` cannot produce a banner: those boots are an unverified
    liveness exemption with a one-time warning, and observed health stays
    `Unknown`. A `resume` never clears a prior `Unhealthy` verdict.

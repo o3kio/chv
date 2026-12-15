@@ -697,7 +697,19 @@ volume and the VM's observed health remains `Unknown`.
 
 A reboot is gated the same way: a non-2xx `vm.reboot` is accepted only when
 `vm.info` proves Running/Paused, and a reboot without a new kernel banner also
-fails with `BOOT_DID_NOT_EXECUTE`.
+fails with `BOOT_DID_NOT_EXECUTE`. If the reboot request provably did not take
+effect, the agent does not restore the retired console generation (that
+producer may already have exited). It moves to a fresh generation, flushes,
+re-opens the still-running VMM's endpoint, and starts a replacement
+broadcaster, so console capture survives without another lifecycle call.
+
+On the Pty transport, pinned Cloud Hypervisor v53 re-creates the console
+device on `vm.reboot` and allocates a new pty. The agent re-opens the
+`/config/serial/file` reported by the current `vm.info` and ignores the old
+pty's later output. A reboot that succeeded but whose replacement endpoint
+cannot be opened returns retryable `BACKEND_UNAVAILABLE`: that is an
+observation gap, not evidence the guest failed to boot, and health is not
+promoted.
 
 Before any fresh boot or reboot, the agent retires the old console producer,
 advances the shared console generation, and waits up to 2 s for the

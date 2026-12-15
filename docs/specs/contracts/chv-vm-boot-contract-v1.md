@@ -524,6 +524,7 @@ The implementation SHOULD distinguish these failures:
 | VMM boot payload rejected | Cloud Hypervisor rejects an otherwise resolved payload |
 | guest execution not observed | VMM accepted the boot and reports Running/Paused, but no Linux kernel banner appeared on the serial console within the liveness window (`BOOT_DID_NOT_EXECUTE`) |
 | console generation unprovable | the previous console writer did not acknowledge the generation barrier within the bound (or its channel closed), so no boot/reboot was issued; retryable (`BACKEND_UNAVAILABLE`, Core `RuntimeUnavailable`) with the VMM/storage retained |
+| console capture not re-established after reboot | `vm.reboot` succeeded but the replacement console endpoint could not be opened/read; retryable observation gap (`BACKEND_UNAVAILABLE`, Core `RuntimeUnavailable`), never `BOOT_DID_NOT_EXECUTE`, with the VMM/storage retained |
 | legacy boot state incomplete | old direct-kernel record lacks required v1 data |
 
 Errors MUST fail closed before VMM mutation when the failure is known before mutation.
@@ -570,6 +571,22 @@ The observation is a bounded liveness proof:
   the VMM and its attached storage are retained, and no positive liveness
   observation is constructed. The same fail-closed rule applies to a VMM
   respawn's retirement/flush.
+- a failed reboot MUST NOT restore the retired generation or its broadcaster
+  handle: that producer may already have exited, which would leave the
+  still-running guest with no console producer. The agent instead retires any
+  remaining producer, advances to a fresh generation, flushes (fail closed),
+  re-opens the current VMM's endpoint, and starts a replacement broadcaster
+  before returning the reboot failure. Capture therefore survives without
+  another lifecycle call.
+- a reboot on the Pty transport MUST re-open the endpoint Cloud Hypervisor
+  reports in the CURRENT `vm.info` (`/config/serial/file`), because the pinned
+  v53 reboot drops and re-creates console devices and allocates a new pty.
+  Re-duping the pre-reboot slave would read a dead pty and turn a successful
+  reboot into a false `BOOT_DID_NOT_EXECUTE`. Output written to the old pty
+  after the boundary is ignored. If the reboot succeeded but the replacement
+  endpoint cannot be opened, the operation returns the retryable
+  `BACKEND_UNAVAILABLE` observation gap above; the running VMM is retained and
+  health is not promoted.
 
 If no banner is observed within the window, the start or reboot MUST fail with
 the typed `BOOT_DID_NOT_EXECUTE` code (`FAILED_PRECONDITION`; Core
