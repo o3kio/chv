@@ -161,10 +161,12 @@ install):
 ```bash
 # One-time cleanup: earlier guides installed chv-controlplane everywhere, so
 # the package and /etc/chv/controlplane.toml may still be present and the
-# conditioned unit is not inert. No-op when absent.
+# conditioned unit is not inert. The presence guard keeps real stop/disable
+# failures visible. No-op when absent.
 sudo systemctl stop chv-agent chv-stord chv-nwd
-sudo systemctl stop chv-controlplane 2>/dev/null || true
-sudo systemctl disable chv-controlplane 2>/dev/null || true
+if systemctl cat chv-controlplane.service >/dev/null 2>&1; then
+  sudo systemctl disable --now chv-controlplane
+fi
 ```
 
 An agent-only host must not run `chv-controlplane`. Stopping and disabling it is
@@ -295,7 +297,8 @@ A single-host install is unaffected by the missing pull-in: the installer
 enables and starts `chv-controlplane` itself.
 
 Control-plane-only host: restart only the control plane and run the same
-`/health` check; `chv-stord`, `chv-nwd`, and `chv-agent` are not installed:
+`/health` check; the node services are not part of this role (their binaries
+are not installed):
 
 ```bash
 sudo systemctl restart chv-controlplane
