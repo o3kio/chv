@@ -82,6 +82,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Startup uses bounded backoff and network deadlines, and the first control-plane
   connection retries a pending enrollment; the qual deploy now waits for the
   control-plane gRPC listener on `127.0.0.1:8443` before starting the agent.
+- **A create with desired power state `Running` boots the guest before the
+  operation can report success (#1036).** Both authority paths send `vm.boot`
+  after creating the VMM; `Stopped` creates still never boot. Core boots
+  through the lease-fence-checked helper and, on a boot-attempt failure,
+  returns the typed `BOOT_DID_NOT_EXECUTE` while deliberately retaining the VMM
+  and the prepared volume/NIC side effects for a later delete (a pre-boot
+  console-barrier failure instead returns retryable
+  `RuntimeFailure::RuntimeUnavailable` and issues no boot). The legacy direct path
+  compensates only when the compensating delete is proven; if the delete
+  fails it retains the prepared storage/NIC ownership and logs both errors.
+  Legacy reconcile create/recovery/re-create record the exact
+  `BOOT_DID_NOT_EXECUTE` code so the control plane's correction path keeps the
+  boot volume attached instead of releasing it as never materialised.
+  Mixed-version control-plane/agent pairs are unsupported; the upgrade guide
+  requires stopping all services and restarting the same build
+  control-plane-first.
+- **The all-in-one tarball install refreshes `chvctl`, and the fresh-host leg
+  reads its own evidence copy (#1037, #1038).** The all-in-one
+  `install_binaries_and_assets()` path installs
+  `${EXTRACT_DIR}/bin/chvctl` alongside the four daemons, so an upgrade
+  replaces the stale CLI (older tarballs without it warn and leave the
+  existing binary untouched). `check_binaries_version()` now asserts
+  `chvctl`'s candidate commit through its `version` subcommand. The fresh-host
+  `run_boot_leg` reads the copied `${leg}-results.txt` for the FAIL listing,
+  `LEG_RC`, and tail, and validates the copy, instead of grepping a transcript
+  that was deleted for passing legs.
 - **A start no longer reports `Running` without observing guest execution
   (#1032).** After a fresh boot — create's first boot, a normal start, a
   reboot, and a VMM respawn — the agent now waits up to 15 s for a Linux
@@ -169,9 +195,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with fake processes, files, and mock adapters — not on real KVM or with
   headless/`nokaslr`-restricted guest configurations.
   Production/KVM qualification remains outstanding.
-- **The all-in-one tarball install does not install or refresh `chvctl`
-  (#1037).** The four daemons are replaced; `/usr/bin/chvctl` keeps the
-  previous commit (or is absent on a fresh host) until installed manually.
 
 ## [0.4.0-rc.19] - 2026-12-14
 
