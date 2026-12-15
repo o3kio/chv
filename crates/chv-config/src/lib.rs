@@ -1466,6 +1466,12 @@ pub enum AgentAuthorityMode {
     CoreManaged,
 }
 
+/// #1064: upper bound for `AgentConfig::boot_liveness_timeout_secs`.
+/// The legacy agent RPC path awaits the gate synchronously, so the control
+/// plane's dispatch deadline for start/reboot is sized from this value
+/// (`LIFECYCLE_BOOT_RPC_TIMEOUT` in `chv-controlplane-service`).
+pub const MAX_BOOT_LIVENESS_TIMEOUT_SECS: u64 = 120;
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct AgentConfig {
     #[serde(default)]
@@ -1560,6 +1566,15 @@ pub struct AgentConfig {
     pub security: SecurityConfig,
     #[serde(default)]
     pub watchdog: BootWatchdogAgentConfig,
+    /// #1064: how long a fresh boot/reboot may wait for the Linux kernel
+    /// banner (`Linux version`) on the serial console before the agent reports
+    /// the typed `BOOT_DID_NOT_EXECUTE` failure. Default 60 s; accepted range
+    /// `1..=MAX_BOOT_LIVENESS_TIMEOUT_SECS` (`1..=120`). Raise it for slower
+    /// firmware or nested/virtualized hosts where a legitimate UEFI boot can
+    /// print the banner after 15 s. Values outside the range are refused at
+    /// startup rather than silently clamped; the gate stays fail-closed.
+    #[serde(default = "default_boot_liveness_timeout_secs")]
+    pub boot_liveness_timeout_secs: u64,
     /// Development-only gate for the control plane's explicit tokenless
     /// disk-migration marker (issue #663). The control plane must ALSO have
     /// `migration.allow_insecure_unauthenticated = true`, the destination
@@ -1673,6 +1688,10 @@ fn default_watchdog_healthy_reset_secs() -> u64 {
     900
 }
 
+fn default_boot_liveness_timeout_secs() -> u64 {
+    60
+}
+
 impl Default for AgentConfig {
     fn default() -> Self {
         Self {
@@ -1706,6 +1725,7 @@ impl Default for AgentConfig {
             secrets: SecretsConfig::default(),
             security: SecurityConfig::default(),
             watchdog: BootWatchdogAgentConfig::default(),
+            boot_liveness_timeout_secs: default_boot_liveness_timeout_secs(),
             allow_insecure_migration_dispatch: false,
             deployment: DeploymentConfig::default(),
             agent: AgentListenerSection::default(),
@@ -1755,6 +1775,15 @@ pub fn load_agent_config(path: Option<&Path>) -> Result<AgentConfig, ConfigError
     cfg.storage.validate()?;
     cfg.network.validate()?;
     cfg.validate_migration()?;
+    if !(1..=MAX_BOOT_LIVENESS_TIMEOUT_SECS).contains(&cfg.boot_liveness_timeout_secs) {
+        return Err(ConfigError::Invalid(format!(
+            "boot_liveness_timeout_secs must be within 1..={MAX_BOOT_LIVENESS_TIMEOUT_SECS}, \
+             got {}; the boot-liveness gate is bounded and fail-closed, so zero is not a way \
+             to disable it, and the maximum keeps the window inside the control plane's \
+             start/reboot dispatch deadline",
+            cfg.boot_liveness_timeout_secs
+        )));
+    }
     Ok(cfg)
 }
 
@@ -5037,6 +5066,55 @@ jwt_secret = "agent-legacy-master-0123456789abcdef0123456789"
             cfg.migration.parsed_advertise_address().unwrap(),
             Some(std::net::Ipv4Addr::new(10, 44, 0, 2))
         );
+    }
+
+    #[test]
+    fn load_agent_config_boot_liveness_defaults_to_60_seconds() {
+        let cfg = load_agent_config_from_str(&minimal_agent_toml(""))
+            .expect("an absent boot_liveness_timeout_secs must default");
+        assert_eq!(cfg.boot_liveness_timeout_secs, 60);
+    }
+
+    #[test]
+    fn load_agent_config_parses_boot_liveness_timeout() {
+        let cfg =
+            load_agent_config_from_str(&minimal_agent_toml("boot_liveness_timeout_secs = 120\n"))
+                .expect("an explicit boot_liveness_timeout_secs must parse");
+        assert_eq!(cfg.boot_liveness_timeout_secs, 120);
+    }
+
+    #[test]
+    fn load_agent_config_rejects_zero_boot_liveness_timeout() {
+        let err =
+            load_agent_config_from_str(&minimal_agent_toml("boot_liveness_timeout_secs = 0\n"))
+                .expect_err("a zero boot-liveness window must not load");
+        let config_err = err
+            .downcast_ref::<ConfigError>()
+            .expect("the rejection must be a typed ConfigError");
+        assert!(
+            matches!(config_err, ConfigError::Invalid(_)),
+            "expected ConfigError::Invalid, got {config_err:?}"
+        );
+        let message = config_err.to_string();
+        assert!(message.contains("boot_liveness_timeout_secs"), "{message}");
+        assert!(message.contains("1..=120"), "{message}");
+    }
+
+    #[test]
+    fn load_agent_config_rejects_boot_liveness_timeout_above_max() {
+        let err =
+            load_agent_config_from_str(&minimal_agent_toml("boot_liveness_timeout_secs = 121\n"))
+                .expect_err("a boot-liveness window above the maximum must not load");
+        let config_err = err
+            .downcast_ref::<ConfigError>()
+            .expect("the rejection must be a typed ConfigError");
+        assert!(
+            matches!(config_err, ConfigError::Invalid(_)),
+            "expected ConfigError::Invalid, got {config_err:?}"
+        );
+        let message = config_err.to_string();
+        assert!(message.contains("boot_liveness_timeout_secs"), "{message}");
+        assert!(message.contains("1..=120"), "{message}");
     }
 
     #[test]

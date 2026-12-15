@@ -362,6 +362,8 @@ async fn start_core_native(
         .activate_native_only(configured_seed)?;
     let process_adapter =
         chv_agent_runtime_ch::process::ProcessCloudHypervisorAdapter::new(&config.chv_binary_path)
+            // #1064: operator-configured bounded boot-liveness window.
+            .with_boot_liveness_timeout(Duration::from_secs(config.boot_liveness_timeout_secs))
             // G5: wire the vsock monitoring relay BEFORE adoption so live vsock
             // VMs get their endpoint back at startup.
             .with_vsock_relay(maybe_vsock_relay(config));
@@ -2553,6 +2555,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let process_adapter = Arc::new(
         ProcessCloudHypervisorAdapter::new(&config.chv_binary_path)
+            // #1064: operator-configured bounded boot-liveness window.
+            .with_boot_liveness_timeout(Duration::from_secs(config.boot_liveness_timeout_secs))
             // G5: wire the vsock monitoring relay BEFORE adoption so
             // live vsock VMs get their endpoint back at startup.
             .with_vsock_relay(maybe_vsock_relay(&config)),

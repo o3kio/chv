@@ -86,7 +86,12 @@ const CONSOLE_LOG_MAX_BYTES: u64 = 10 * 1024 * 1024;
 /// bounded proof of execution, not a boot SLO or a qualified latency.
 const GUEST_BOOT_BANNER: &[u8] = b"Linux version";
 const GUEST_BOOT_LIVENESS_POLL: std::time::Duration = std::time::Duration::from_millis(100);
-const GUEST_BOOT_LIVENESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+/// #1064: production default for the bounded proof above. 60 s leaves room
+/// for slower firmware and nested/virtualized hosts (the lab observed a
+/// legitimate banner at ~15.1 s) while still failing closed; operators may
+/// override it with the agent's `boot_liveness_timeout_secs`. This is not a
+/// boot SLO or a qualified latency.
+const GUEST_BOOT_LIVENESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 /// Bounded console read per poll. The scan retains the last
 /// `GUEST_BOOT_BANNER.len() - 1` bytes so a banner split across reads is found.
 const GUEST_BOOT_LIVENESS_READ_BYTES: usize = 1024 * 1024;
@@ -1240,8 +1245,10 @@ pub struct ProcessCloudHypervisorAdapter {
     /// await (the tick copies out / writes back records around its
     /// async work).
     boot_watchdog: std::sync::RwLock<Option<BootWatchdog>>,
-    /// #1032: bounded boot-liveness window. Tests shrink it through
-    /// [`Self::with_boot_liveness_timeout`]; production uses 15 s.
+    /// #1032: bounded boot-liveness window. Production uses
+    /// [`GUEST_BOOT_LIVENESS_TIMEOUT`] (60 s) unless the agent config's
+    /// `boot_liveness_timeout_secs` overrides it; tests shrink it through
+    /// [`Self::with_boot_liveness_timeout`].
     boot_liveness_timeout: std::time::Duration,
     /// #1032: boots whose liveness window expired, keyed by vm_id, holding
     /// the VMM generation (pid + watermark) they were observed against. A
@@ -1521,8 +1528,8 @@ impl ProcessCloudHypervisorAdapter {
     }
 
     /// #1032 test seam: shrink (or zero) the bounded boot-liveness window so
-    /// tests never sleep for the production 15 s. Returns `self` for builder
-    /// wiring; production callers keep the default.
+    /// tests never sleep for the production 60 s. Returns `self` for builder
+    /// wiring; production callers wire the configured value (default 60 s).
     pub fn with_boot_liveness_timeout(mut self, timeout: std::time::Duration) -> Self {
         self.boot_liveness_timeout = timeout;
         self
@@ -1900,8 +1907,10 @@ impl ProcessCloudHypervisorAdapter {
 
     /// Wait for the Linux kernel banner at/after `watermark`, polling the
     /// captured console log. Success proves guest execution observed by this
-    /// agent; timeout is a typed `BootDidNotExecute` and records the pending
-    /// generation for the already-running retry path.
+    /// agent; timeout is a typed `BootDidNotExecute`. The pending generation is
+    /// recorded before the first poll, so a caller cancelled by a control-plane
+    /// deadline still leaves the already-running retry path evidence to
+    /// re-probe instead of returning idempotent success.
     async fn await_fresh_boot_liveness(
         &self,
         vm_id: &str,
@@ -1909,8 +1918,19 @@ impl ProcessCloudHypervisorAdapter {
         watermark: u64,
         console_log: &Path,
     ) -> Result<(), ChvError> {
+        let deadline = std::time::Instant::now()
+            .checked_add(self.boot_liveness_timeout)
+            .ok_or_else(|| ChvError::InvalidArgument {
+                field: "boot_liveness_timeout_secs".into(),
+                reason: "duration is too large to form a representable boot-liveness deadline"
+                    .into(),
+            })?;
+        // #1064: record the generation before the first await. If the caller is
+        // cancelled (a control-plane deadline, a dropped client) the
+        // already-running retry must re-probe this generation instead of
+        // returning idempotent success.
+        self.note_boot_liveness_pending(vm_id, vmm_pid, watermark);
         let mut scanner = BootBannerScanner::new(watermark);
-        let deadline = std::time::Instant::now() + self.boot_liveness_timeout;
         loop {
             if scanner
                 .scan_next(console_log, GUEST_BOOT_LIVENESS_READ_BYTES)
@@ -1920,7 +1940,6 @@ impl ProcessCloudHypervisorAdapter {
                 return Ok(());
             }
             if std::time::Instant::now() >= deadline {
-                self.note_boot_liveness_pending(vm_id, vmm_pid, watermark);
                 warn!(
                     vm_id = %vm_id,
                     watermark,
@@ -16020,6 +16039,115 @@ mod tests {
         teardown_watchdog_vm(&adapter, "vm-liveness-timeout").await;
     }
 
+    /// #1064: the deadline is the configured window, not a fixed 15 s. A
+    /// banner that arrives after the old 1 s test seam but inside the
+    /// configured 5 s window must be observed, not reported as
+    /// `BOOT_DID_NOT_EXECUTE`.
+    #[tokio::test]
+    async fn start_vm_accepts_a_late_banner_within_the_configured_window() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_dir = dir.path().join("vm-liveness-late-banner");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        std::fs::write(vm_config_file(&vm_dir), r#"{"net":[]}"#).unwrap();
+        let console_log = vm_console_log(&vm_dir);
+        std::fs::write(&console_log, b"firmware output\n").unwrap();
+        let api = MockChApiHandle::spawn(&vm_dir.join("vm.sock"), 8);
+        api.set_vm_info_state("Created");
+        api.set_vm_boot_response(204, "");
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"))
+            .with_boot_liveness_timeout(std::time::Duration::from_secs(5));
+        insert_start_outcome_vm(&adapter, "vm-liveness-late-banner", &vm_dir).await;
+
+        let console_writer = {
+            let console_log = console_log.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                use std::io::Write as _;
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(console_log)
+                    .unwrap()
+                    .write_all(b"Linux version 6.8.0-late (chv@test)\n")
+                    .unwrap();
+            })
+        };
+
+        let started = std::time::Instant::now();
+        let observation = adapter
+            .start_vm("vm-liveness-late-banner", None)
+            .await
+            .expect("a banner inside the configured window must be observed");
+        assert_eq!(observation, BootObservation::Observed);
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(1500),
+            "the fake banner must arrive after the old 1 s seam, proved by elapsed {:?}",
+            started.elapsed()
+        );
+        console_writer.await.unwrap();
+        teardown_watchdog_vm(&adapter, "vm-liveness-late-banner").await;
+    }
+
+    /// #1064: a cancelled wait (control-plane deadline, dropped client) must
+    /// leave the pending generation behind so the already-running retry path
+    /// re-probes it instead of returning idempotent success.
+    #[tokio::test]
+    async fn cancelled_boot_liveness_wait_keeps_the_pending_generation() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let console_log = dir.path().join("console.log");
+        std::fs::write(&console_log, b"firmware only\n").unwrap();
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"))
+            .with_boot_liveness_timeout(std::time::Duration::from_secs(60));
+        let vm_id = "vm-liveness-cancelled";
+        let vmm_pid = Some(4242);
+        let watermark = 0;
+
+        {
+            let wait = adapter.await_fresh_boot_liveness(vm_id, vmm_pid, watermark, &console_log);
+            tokio::pin!(wait);
+            tokio::select! {
+                result = &mut wait => panic!("the wait must still be pending when cancelled: {result:?}"),
+                _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+            }
+        }
+        assert!(
+            adapter.has_pending_boot_liveness(vm_id, vmm_pid, watermark),
+            "a cancelled wait must leave the pending generation for the retry re-probe"
+        );
+    }
+
+    /// #1064: the test seam is public, so an unrepresentable duration must be a
+    /// typed error, not an `Instant` addition panic.
+    #[tokio::test]
+    async fn unrepresentable_boot_liveness_deadline_is_a_typed_error_not_a_panic() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let console_log = dir.path().join("console.log");
+        std::fs::write(&console_log, b"firmware only\n").unwrap();
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"))
+            .with_boot_liveness_timeout(std::time::Duration::from_secs(u64::MAX));
+
+        let error = adapter
+            .await_fresh_boot_liveness("vm-liveness-unrepresentable", Some(1), 0, &console_log)
+            .await
+            .unwrap_err();
+        match error {
+            ChvError::InvalidArgument { field, reason } => {
+                assert_eq!(field, "boot_liveness_timeout_secs");
+                assert!(reason.contains("representable"), "{reason}");
+            }
+            other => panic!("expected InvalidArgument, got {other:?}"),
+        }
+    }
+
+    /// #1064: the production default is deliberate, not a test seam. Raising
+    /// or lowering it must edit this assertion too.
+    #[test]
+    fn production_boot_liveness_default_is_60_seconds() {
+        assert_eq!(
+            super::GUEST_BOOT_LIVENESS_TIMEOUT,
+            std::time::Duration::from_secs(60)
+        );
+    }
+
     /// #1032: a repeated start on the already-running path re-probes once for
     /// a previous timeout. No banner still refuses with the same typed error;
     /// a banner that arrived after the window is accepted and clears the
@@ -18478,7 +18606,11 @@ mod tests {
     async fn boot_watchdog_rederives_when_the_generation_changes() {
         let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
         let vm_dir = dir.path().join("vm-wd-gen");
-        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
+        // #1064 raised the production default to 60 s. This test exercises
+        // the watchdog's recovery reboot, not the boot-liveness wait, so a
+        // zero seam keeps the silent-listener reboot from consuming it.
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"))
+            .with_boot_liveness_timeout(std::time::Duration::ZERO);
         adapter.configure_boot_watchdog(test_watchdog_config());
         let mock = MockChApiHandle::spawn(&vm_dir.join("vm.sock"), 16);
         let log = vm_console_log(&vm_dir);
@@ -18567,7 +18699,11 @@ mod tests {
     async fn boot_watchdog_resets_budget_after_sustained_health() {
         let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
         let vm_dir = dir.path().join("vm-wd-reset");
-        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
+        // #1064 raised the production default to 60 s. This test exercises
+        // watchdog budget bookkeeping, not the boot-liveness wait, so a zero
+        // seam keeps the silent-listener reboot from consuming it.
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"))
+            .with_boot_liveness_timeout(std::time::Duration::ZERO);
         let mut config = test_watchdog_config();
         config.max_reboots = 1;
         adapter.configure_boot_watchdog(config);

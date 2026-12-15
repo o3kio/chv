@@ -26,15 +26,18 @@ bound, and an already-running VM returns through the idempotent
 `chv-agent-runtime-ch` from the start operation beginning until `start_vm`
 returns after the Cloud Hypervisor `/api/v1/vm.boot` call **and** the bounded
 guest-execution liveness wait. Since #1032 a fresh boot must show a Linux
-kernel banner on the serial console within 15 s, so a start can now take up to
-about 15 s longer before it returns. The metric still **does not** measure
-guest boot to login or application readiness: a guest that takes two minutes to
-reach sshd will not breach this alert once the kernel banner is observed.
+kernel banner on the serial console within the boot-liveness window (60 s by
+default; the agent's `boot_liveness_timeout_secs` accepts `1..=120`), so a
+start can now take up to about that long before it returns. The control
+plane's legacy start/reboot dispatch deadline is 150 s, above the maximum
+window. The metric still **does not** measure guest boot to login or
+application readiness: a guest that takes two minutes to reach sshd will not
+breach this alert once the kernel banner is observed.
 
-A guest that never prints a kernel banner within the 15 s window fails with
+A guest that never prints a kernel banner within the window fails with
 `BOOT_DID_NOT_EXECUTE` instead of completing slowly. That is a failure, not a
 latency breach — switch to [VM Operation Failures](vm-op-failures.md). The
-15 s window is a liveness gate, not a qualified boot SLO. Serial modes
+window is a liveness gate, not a qualified boot SLO. Serial modes
 `Off`/`Null` skip the wait (no console endpoint exists), so their starts are
 unverified liveness rather than banner-qualified; see the boot contract.
 
@@ -141,8 +144,8 @@ packaged agents expose both series from the default `127.0.0.1:9901` listener.
    - `booting vm via ch api` — the provider path has reached Cloud Hypervisor.
    - `vm already booted, skipping vm.boot` — idempotent no-op.
    - `guest execution was not observed on the serial console within the boot
-     liveness window` — the 15 s gate expired; this is a typed
-     `BOOT_DID_NOT_EXECUTE` failure, not latency.
+     liveness window` — the configured gate (60 s by default) expired; this is
+     a typed `BOOT_DID_NOT_EXECUTE` failure, not latency.
    - `vmm process exited, re-spawning` — the VMM was dead and had to restart.
    - `vm.boot returned non-success (VM may have auto-booted)` — investigate
      the VMM/API state.

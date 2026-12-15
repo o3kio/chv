@@ -24,6 +24,15 @@ node_id = ""                  # assigned automatically during enrollment
 # default: 127.0.0.1:9901. When unset, the code fallback is 127.0.0.1:9100.
 metrics_bind = "127.0.0.1:9901"
 storage_base_dir = "/var/lib/chv/storage"  # agent probes subdirs for storage classes
+# #1064: how long a fresh boot/reboot may take to print the Linux kernel
+# banner on the serial console before the agent reports BOOT_DID_NOT_EXECUTE.
+# Default 60 s; accepted range 1..=120 (0 and larger values are refused at
+# startup, not clamped). Raise it for slower firmware or nested/virtualized
+# hosts where a legitimate UEFI boot can print the banner after the old 15 s
+# bound. The legacy start/reboot dispatch deadline is 150 s, sized above the
+# maximum window. The gate stays fail-closed; a timeout retains the VMM and
+# its attached storage.
+boot_liveness_timeout_secs = 60
 
 # One-time bootstrap token for initial enrollment
 bootstrap_token_path = "/etc/chv/bootstrap.token"
