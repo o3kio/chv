@@ -594,6 +594,14 @@ impl OperationService {
         Ok(self.store.list_operations(MAX_LISTED_OPERATIONS)?)
     }
 
+    /// Whether any non-terminal (`accepted`/`running`) journal operation
+    /// targets this VM (#1070). Unlike [`Self::operations`], not limited to the
+    /// newest listing window, so startup retirement cannot miss an old
+    /// in-flight create.
+    pub fn has_non_terminal_vm_operation(&self, vm_id: &str) -> Result<bool> {
+        Ok(self.store.has_non_terminal_vm_operation(vm_id)?)
+    }
+
     pub fn events_after(&self, sequence: u64, limit: u32) -> Result<Vec<OperationEvent>> {
         Ok(self.store.list_events_after(sequence, limit)?)
     }
@@ -1264,6 +1272,55 @@ mod tests {
                 legacy_generation: None,
             })
         );
+    }
+
+    /// #1070: the startup retirement guard must see an accepted create even
+    /// when it has fallen outside the bounded `operations()` listing window,
+    /// and must not confuse another VM's operation with this VM's.
+    #[test]
+    fn has_non_terminal_vm_operation_is_not_bounded_by_the_listing_window() {
+        let (_dir, _path, mut service) = service();
+        service
+            .submit(submission(
+                MutationCommand::CreateVm {
+                    definition: vm("a"),
+                },
+                "op-0000-target",
+                "key-target",
+                1,
+            ))
+            .unwrap();
+
+        // Push the target out of `operations()`' newest-N window. The target
+        // was inserted first (oldest accepted_at) and its id sorts below every
+        // filler id, so the boundary is unambiguous even on a timestamp tie.
+        for index in 0..=MAX_LISTED_OPERATIONS {
+            let id = format!("filler-{index}");
+            service
+                .submit(submission(
+                    MutationCommand::CreateVm {
+                        definition: vm(&id),
+                    },
+                    &format!("op-1-{index:04}"),
+                    &format!("key-1-{index}"),
+                    1,
+                ))
+                .unwrap();
+        }
+
+        let listed = service.operations().unwrap();
+        assert_eq!(listed.len(), MAX_LISTED_OPERATIONS as usize);
+        assert!(
+            !listed
+                .iter()
+                .any(|entry| entry.operation.id.as_str() == "op-0000-target"),
+            "the target operation must be outside the bounded listing window"
+        );
+        assert!(
+            service.has_non_terminal_vm_operation("a").unwrap(),
+            "the purpose-built query must see the in-flight create outside the window"
+        );
+        assert!(!service.has_non_terminal_vm_operation("b").unwrap());
     }
 
     /// #706/E04 review: `SnapshotVm` does not change desired state, but the

@@ -152,10 +152,14 @@ forever and an orphan runtime directory.
    `/var/lib/chv/agent/vms/<vm_id>` exists, prove no live VMM owns it. If the
    guard says `Found` or `Unreadable`, leave both the cache state and the
    directory untouched (do not retire, do not call `remove_vm_state`, do not
-   move) and log the refusal at `WARN`. If it says `None`, retire and then move
-   the directory to `/var/lib/chv/agent/vms/.orphaned/<vm_id>-<unix_ms>/` with
-   a single same-filesystem rename. No `unlink`, no recursive delete; the
-   operator can inspect or restore it. The liveness guard must use the real
+   move) and log the refusal at `WARN`. If it says `None`, quarantine the
+   directory in the guard phase before any cache mutation: move it to
+   `/var/lib/chv/agent/orphaned-vms/<vm_id>-<unix_ms>/` (a same-filesystem
+   sibling of `vms/`, so a VM id — including `.orphaned` — cannot collide with
+   the quarantine root) with a single same-filesystem rename. A skip or rename
+   error refuses the whole batch and rolls back earlier moves; a directory that
+   was too new is retried on the next start. No `unlink`, no recursive delete;
+   the operator can inspect or restore it. The liveness guard must use the real
    runtime primitives, not a bare socket `exists()`: expose
    `scan_live_vmm_on_socket` (`crates/chv-agent-runtime-ch/src/process.rs:899`,
    the existing fail-closed `/proc` scan) through a three-outcome wrapper
@@ -197,7 +201,7 @@ tests and the lab transcript.
 after an agent restart: exactly one retirement `WARN`, the entry present in
 `retired_vm_fragments`, no further per-tick `dropping permanently
 undeliverable` warnings for that subject, the directory present under
-`.orphaned/`, and a live VM (create a guest, then delete it) must not be
+`orphaned-vms/`, and a live VM (create a guest, then delete it) must not be
 touched by the reconciler.
 
 ## 4. Stage 2.2 — partial #480 smoke lane

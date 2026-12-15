@@ -932,6 +932,35 @@ fn scan_live_vmm_on_socket(api_socket: &Path) -> UntrackedVmmScan {
     UntrackedVmmScan::None
 }
 
+/// Public three-outcome liveness verdict for a VM runtime directory (#1070).
+///
+/// Startup retirement of an authority-unknown cache fragment may only proceed
+/// when this answers [`Self::None`]; the other two outcomes are fail-closed
+/// because a `/proc` scan that found (or could not exclude) a live VMM means
+/// the directory must not be touched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VmRuntimeLiveness {
+    /// The scan completed and no live VMM owns the directory's api socket.
+    None,
+    /// A live cloud-hypervisor owns the api socket (pid).
+    Found(u32),
+    /// The scan could not complete; liveness is unknown.
+    Unreadable(String),
+}
+
+/// Probes the real `/proc` scan for a live VMM owning `<vm_dir>/vm.sock`.
+///
+/// This is the only supported way for non-runtime callers (the agent's
+/// startup retirement path) to decide whether a runtime directory is safe to
+/// quarantine: a bare `Path::exists()` proves nothing about a live VMM.
+pub fn probe_vm_runtime_liveness(vm_dir: &Path) -> VmRuntimeLiveness {
+    match scan_live_vmm_on_socket(&vm_dir.join("vm.sock")) {
+        UntrackedVmmScan::None => VmRuntimeLiveness::None,
+        UntrackedVmmScan::Found(pid) => VmRuntimeLiveness::Found(pid),
+        UntrackedVmmScan::Unreadable(reason) => VmRuntimeLiveness::Unreadable(reason),
+    }
+}
+
 /// The retryable refusal a lifecycle op returns when the agent's
 /// graceful shutdown is already in progress: the on-disk state is
 /// untouched, and the operation is expected to be re-issued after the
@@ -15708,6 +15737,46 @@ mod tests {
         acceptor.join().expect("acceptor thread");
     }
 
+    /// `.orphaned` is a valid VM id. Quarantine now lives beside `vms/`, so
+    /// adoption must keep treating this directory like any other: no skip,
+    /// no special case. A pidfile adopts the dead VMM, a missing pidfile
+    /// skips it on the normal merits.
+    #[tokio::test]
+    async fn adoption_treats_dot_orphaned_as_an_ordinary_vm_id() {
+        // A `.orphaned` runtime dir with a pidfile is adopted normally.
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let runtime_root = dir.path().join("runtime");
+        let vm_dir = runtime_root.join("vms").join(".orphaned");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let mut dead_child = tokio::process::Command::new("true").spawn().unwrap();
+        let dead_pid = dead_child.id().expect("freshly spawned child has a pid");
+        let _ = dead_child.wait().await;
+        std::fs::write(vm_dir.join("ch.pid"), format!("{dead_pid}")).unwrap();
+
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv-missing"));
+        adapter.adopt_running_vms(&runtime_root).await.unwrap();
+        {
+            let vms = adapter.vms.read().await;
+            let adopted = vms
+                .get(".orphaned")
+                .expect("`.orphaned` must be adopted like any other VM id");
+            assert!(matches!(adopted.child, VmmChild::Adopted(pid) if pid == dead_pid));
+        }
+
+        // Without a pidfile the same id is skipped, exactly like any other
+        // runtime dir with no parseable owner.
+        let dir_without_pid = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let runtime_root = dir_without_pid.path().join("runtime");
+        std::fs::create_dir_all(runtime_root.join("vms").join(".orphaned")).unwrap();
+        let adapter =
+            ProcessCloudHypervisorAdapter::new(dir_without_pid.path().join("chv-missing"));
+        adapter.adopt_running_vms(&runtime_root).await.unwrap();
+        assert!(
+            !adapter.vms.read().await.contains_key(".orphaned"),
+            "a pid-less `.orphaned` dir keeps the ordinary skip semantics"
+        );
+    }
+
     /// start_vm on a tracked VM whose VMM has exited routes to the
     /// re-spawn path: without a persisted config it fails fast with a
     /// clear re-create-required error while PRESERVING the entry
@@ -21237,5 +21306,38 @@ mod tests {
         drop(fresh.kill().await);
         // vmm was already reaped above; only fresh remains to reap.
         let _ = fresh.wait().await;
+    }
+
+    /// #1070: the public liveness wrapper must report a provable absence for
+    /// a directory no VMM owns, so startup retirement can proceed.
+    #[test]
+    fn probe_vm_runtime_liveness_reports_none_without_a_live_owner() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_dir = dir.path().join("vms/vm-idle");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        assert_eq!(
+            super::probe_vm_runtime_liveness(&vm_dir),
+            super::VmRuntimeLiveness::None
+        );
+    }
+
+    /// #1070: a live VMM owning `<vm_dir>/vm.sock` is a fail-closed `Found`,
+    /// never `None`; startup retirement must leave that directory alone.
+    #[tokio::test]
+    async fn probe_vm_runtime_liveness_finds_a_live_vmm() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let vm_dir = dir.path().join("vms/vm-live");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let socket = vm_dir.join("vm.sock");
+        let mut stand_in = spawn_shell_standin("sleep 30; true", &socket);
+        let pid = stand_in.id().expect("stand-in pid");
+        wait_for_cmdline_containing(pid, &socket.to_string_lossy()).await;
+
+        assert_eq!(
+            super::probe_vm_runtime_liveness(&vm_dir),
+            super::VmRuntimeLiveness::Found(pid)
+        );
+
+        reap_shell_standin(&mut stand_in, pid).await;
     }
 }

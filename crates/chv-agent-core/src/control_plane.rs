@@ -575,7 +575,11 @@ async fn drain_pending_control_plane_queue_with_timeout(
         )
         .await
         {
-            Ok(Ok(())) => {}
+            Ok(Ok(())) => {
+                // #1070: an accepted message ends its permanent-drop episode;
+                // a later refusal of the same subject warns again.
+                mark_permanent_dispatch_resolved(message);
+            }
             Ok(Err(e)) => {
                 if is_permanent_dispatch_error(&e) {
                     // A deterministic refusal (missing VM row, undecodable
@@ -583,12 +587,10 @@ async fn drain_pending_control_plane_queue_with_timeout(
                     // Dropping it keeps the ordered queue moving instead of
                     // blocking every later report behind it forever. This
                     // is not a connectivity failure, so the client is kept.
-                    tracing::warn!(
-                        message_kind = %kind,
-                        error_code = %e.error_code(),
-                        error = %bounded_error_summary(&e),
-                        "dropping permanently undeliverable pending control-plane message"
-                    );
+                    // #1070: WARN once per (kind, code, subject); repeats
+                    // are DEBUG so a stale projection cannot flood the log
+                    // every tick.
+                    log_permanent_dispatch_drop(message, &e);
                     continue;
                 }
                 tracing::warn!(
@@ -624,6 +626,9 @@ async fn drain_pending_control_plane_queue_with_timeout(
     // absorb.
     {
         let mut locked = cache.lock().await;
+        // #1070: a subject that disappeared from the projection (retired VM,
+        // deleted volume/network) no longer needs a suppression key.
+        prune_permanent_dispatch_subjects(&locked);
         if let Some(i) = failed_from {
             let mut remainder = batch[i..].to_vec();
             remainder.extend_from_slice(locked.pending_control_plane_messages());
@@ -707,6 +712,154 @@ pub fn bounded_error_summary(error: &ChvError) -> String {
     truncated
 }
 
+/// One `(message kind, error code, subject)` key whose permanent-drop warning
+/// was already emitted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PermanentDropKey {
+    kind: PendingControlPlaneMessageKind,
+    code: String,
+    subject: String,
+}
+
+/// #1070: bounds the permanent-drop warning so a stale projection cannot emit
+/// one identical WARN per telemetry tick (every ~5 s, forever).
+///
+/// The first occurrence of a `(kind, error code, subject)` key is a warning;
+/// repeats are debug. Entries are cleared when the message is accepted or its
+/// subject disappears from the cache, and a fixed cap keeps a long-lived
+/// process from retaining unbounded keys. Only permanent refusals go through
+/// this deduper — transient failures keep their existing warning cadence.
+#[derive(Debug, Clone)]
+struct PermanentDropDeduper {
+    keys: std::collections::VecDeque<PermanentDropKey>,
+    cap: usize,
+}
+
+impl Default for PermanentDropDeduper {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PermanentDropDeduper {
+    /// Fixed cap on distinct suppressed keys. Larger than any plausible
+    /// simultaneous stuck-subject set, small enough not to grow with a
+    /// long-lived process.
+    const DEFAULT_CAP: usize = 256;
+
+    fn new() -> Self {
+        Self::with_cap(Self::DEFAULT_CAP)
+    }
+
+    fn with_cap(cap: usize) -> Self {
+        Self {
+            keys: std::collections::VecDeque::new(),
+            cap,
+        }
+    }
+
+    /// Records one permanent-drop occurrence. Returns `true` on the first
+    /// occurrence of its key (caller logs WARN) and `false` on repeats
+    /// (caller logs DEBUG).
+    fn observe(&mut self, message: &PendingControlPlaneMessage, error: &ChvError) -> bool {
+        let key = PermanentDropKey {
+            kind: message.kind,
+            code: error.error_code().to_string(),
+            subject: message.subject(),
+        };
+        if self.keys.iter().any(|existing| existing == &key) {
+            return false;
+        }
+        self.keys.push_back(key);
+        while self.keys.len() > self.cap {
+            self.keys.pop_front();
+        }
+        true
+    }
+
+    /// Forgets every key for the message's `(kind, subject)`: the message was
+    /// accepted, so a future refusal is a new episode and warns again.
+    fn clear_message(&mut self, message: &PendingControlPlaneMessage) {
+        let kind = message.kind;
+        let subject = message.subject();
+        self.keys
+            .retain(|key| !(key.kind == kind && key.subject == subject));
+    }
+
+    /// Drops keys whose subject is no longer present in the cache (a retired
+    /// VM fragment, a deleted volume/network). The sentinel used for
+    /// undecodable payloads is retained: it never represents live state.
+    fn retain_subjects<F>(&mut self, mut present: F)
+    where
+        F: FnMut(&str) -> bool,
+    {
+        self.keys.retain(|key| {
+            key.subject == crate::cache::UNKNOWN_PENDING_SUBJECT || present(key.subject.as_str())
+        });
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.keys.len()
+    }
+}
+
+fn global_permanent_drop_deduper() -> &'static std::sync::Mutex<PermanentDropDeduper> {
+    static DEDUPER: std::sync::OnceLock<std::sync::Mutex<PermanentDropDeduper>> =
+        std::sync::OnceLock::new();
+    DEDUPER.get_or_init(|| std::sync::Mutex::new(PermanentDropDeduper::new()))
+}
+
+/// Log a permanent dispatch refusal through the process-wide deduper. Shared
+/// by the direct report path and the tick drain so the same stuck subject
+/// cannot warn twice per tick.
+pub fn log_permanent_dispatch_drop(message: &PendingControlPlaneMessage, error: &ChvError) {
+    let message_kind = format!("{:?}", message.kind);
+    let subject = message.subject();
+    let error_code = error.error_code();
+    let first = global_permanent_drop_deduper()
+        .lock()
+        .map(|mut deduper| deduper.observe(message, error))
+        .unwrap_or(true);
+    if first {
+        tracing::warn!(
+            message_kind = %message_kind,
+            subject = %subject,
+            error_code = %error_code,
+            error = %bounded_error_summary(error),
+            "dropping permanently undeliverable pending control-plane message"
+        );
+    } else {
+        tracing::debug!(
+            message_kind = %message_kind,
+            subject = %subject,
+            error_code = %error_code,
+            "repeated permanently undeliverable pending control-plane message (suppressed)"
+        );
+    }
+}
+
+/// Mark a message as accepted: clear its dedupe key so a later refusal of the
+/// same subject warns again.
+pub fn mark_permanent_dispatch_resolved(message: &PendingControlPlaneMessage) {
+    if let Ok(mut deduper) = global_permanent_drop_deduper().lock() {
+        deduper.clear_message(message);
+    }
+}
+
+/// Drop dedupe keys whose subject no longer exists in the cache.
+fn prune_permanent_dispatch_subjects(cache: &NodeCache) {
+    if let Ok(mut deduper) = global_permanent_drop_deduper().lock() {
+        deduper.retain_subjects(|subject| {
+            subject == cache.node_id
+                || cache.vm_generations.contains_key(subject)
+                || cache.vm_fragments.contains_key(subject)
+                || cache.volume_generations.contains_key(subject)
+                || cache.network_generations.contains_key(subject)
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -735,6 +888,70 @@ mod tests {
 
         let result = ControlPlaneClient::stale_generation_check(&meta, &cache, "node", "node-1");
         assert!(matches!(result, Err(ChvError::StaleGeneration { .. })));
+    }
+
+    /// #1070: one WARN (first) then DEBUG (repeat) per
+    /// `(message kind, error code, subject)`, reset when accepted.
+    #[test]
+    fn permanent_drop_deduper_warns_once_then_suppresses_repeats() {
+        let message = vm_state("vm-stale");
+        let not_found = ChvError::GrpcStatus {
+            code: tonic::Code::NotFound,
+            message: "vm row not found".to_string(),
+        };
+        let denied = ChvError::GrpcStatus {
+            code: tonic::Code::PermissionDenied,
+            message: "denied".to_string(),
+        };
+
+        let mut deduper = PermanentDropDeduper::new();
+        assert!(deduper.observe(&message, &not_found), "first is a WARN");
+        assert!(!deduper.observe(&message, &not_found), "repeat is DEBUG");
+        assert!(
+            deduper.observe(&message, &denied),
+            "a different error code is a distinct key"
+        );
+
+        deduper.clear_message(&message);
+        assert!(
+            deduper.observe(&message, &not_found),
+            "an accepted message resets the episode so a future refusal warns"
+        );
+    }
+
+    #[test]
+    fn permanent_drop_deduper_is_bounded_and_resets_on_absence() {
+        let not_found = ChvError::GrpcStatus {
+            code: tonic::Code::NotFound,
+            message: "gone".to_string(),
+        };
+        let mut deduper = PermanentDropDeduper::with_cap(3);
+        for index in 0..5 {
+            assert!(deduper.observe(&vm_state(&format!("vm-{index}")), &not_found));
+        }
+        assert_eq!(deduper.len(), 3, "the cap bounds retained keys");
+        assert!(
+            deduper.observe(&vm_state("vm-0"), &not_found),
+            "the oldest key was evicted"
+        );
+        assert!(!deduper.observe(&vm_state("vm-3"), &not_found));
+
+        deduper.retain_subjects(|subject| subject == "vm-3");
+        assert!(
+            deduper.observe(&vm_state("vm-0"), &not_found),
+            "a subject absent from the cache is forgotten"
+        );
+
+        let corrupt = PendingControlPlaneMessage {
+            kind: PendingControlPlaneMessageKind::VmStateReport,
+            payload: vec![0xff],
+        };
+        assert!(deduper.observe(&corrupt, &not_found));
+        deduper.retain_subjects(|_| false);
+        assert!(
+            !deduper.observe(&corrupt, &not_found),
+            "the undecodable-payload sentinel survives pruning"
+        );
     }
 
     #[test]

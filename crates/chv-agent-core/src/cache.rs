@@ -270,6 +270,32 @@ pub const LOCAL_VM_TOMBSTONE_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 /// `NotFound` surfaces), so it is safe.
 pub const LOCAL_VM_TOMBSTONE_MAX: usize = 4096;
 
+/// #1070: retained evidence that a cached VM fragment was retired at startup
+/// because the Core authority definitively does not know the VM.
+///
+/// The fragment itself is removed (it must stop being re-reported every
+/// telemetry tick), but the id/generation/reason survive so an operator can
+/// still explain the orphaned runtime directory that was quarantined beside
+/// it. This is node-local audit evidence, not desired state.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RetiredVmFragment {
+    /// Generation the retired fragment was last observed at.
+    #[serde(default)]
+    pub generation: String,
+    /// Wall-clock instant the retirement ran.
+    #[serde(default)]
+    pub retired_unix_ms: i64,
+    /// Stable reason (`authority_unknown` for the startup retirement).
+    #[serde(default)]
+    pub reason: String,
+}
+
+/// Hard cap on [`NodeCache::retired_vm_fragments`]; the oldest entries are
+/// evicted first. A long-lived node only retires startup-orphaned records, so
+/// this only exists to keep a copied or damaged cache from growing without
+/// bound. Eviction is safe: the fragment is already gone from the projection.
+pub const RETIRED_VM_FRAGMENT_MAX: usize = 64;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VmNicAttachment {
     pub nic_id: String,
@@ -309,6 +335,11 @@ pub enum PendingControlPlaneMessageKind {
     ReportServiceVersions,
     MigrationProgressReport,
 }
+
+/// Subject returned by [`PendingControlPlaneMessage::subject`] when the typed
+/// payload cannot be decoded or carries no id. It is stable so the permanent-
+/// drop deduper converges instead of emitting one warning per corrupted entry.
+pub const UNKNOWN_PENDING_SUBJECT: &str = "<unknown>";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingControlPlaneMessage {
@@ -407,6 +438,46 @@ impl PendingControlPlaneMessage {
 
     pub fn decode_migration_progress(&self) -> Result<proto::MigrationProgress, ChvError> {
         self.decode()
+    }
+
+    /// #1070: the id this pending message is about, decoded from its typed
+    /// payload. Used only to key the permanent-drop log deduper — never to
+    /// route or mutate state — so a decode failure or an empty id degrades to
+    /// a stable sentinel instead of suppressing the warning.
+    pub fn subject(&self) -> String {
+        let id = match self.kind {
+            PendingControlPlaneMessageKind::NodeStateReport => self
+                .decode_node_state()
+                .map(|message| Some(message.node_id)),
+            PendingControlPlaneMessageKind::VmStateReport => {
+                self.decode_vm_state().map(|message| Some(message.vm_id))
+            }
+            PendingControlPlaneMessageKind::VolumeStateReport => self
+                .decode_volume_state()
+                .map(|message| Some(message.volume_id)),
+            PendingControlPlaneMessageKind::NetworkStateReport => self
+                .decode_network_state()
+                .map(|message| Some(message.network_id)),
+            PendingControlPlaneMessageKind::PublishEvent => {
+                self.decode_event().map(|message| Some(message.node_id))
+            }
+            PendingControlPlaneMessageKind::PublishAlert => {
+                self.decode_alert().map(|message| Some(message.node_id))
+            }
+            PendingControlPlaneMessageKind::ReportNodeInventory => self
+                .decode_node_inventory()
+                .map(|message| message.inventory.map(|inventory| inventory.node_id)),
+            PendingControlPlaneMessageKind::ReportServiceVersions => self
+                .decode_service_versions()
+                .map(|message| message.versions.map(|versions| versions.node_id)),
+            PendingControlPlaneMessageKind::MigrationProgressReport => self
+                .decode_migration_progress()
+                .map(|message| Some(message.vm_id)),
+        };
+        match id {
+            Ok(Some(id)) if !id.is_empty() => id,
+            Ok(Some(_)) | Ok(None) | Err(_) => UNKNOWN_PENDING_SUBJECT.to_string(),
+        }
     }
 }
 
@@ -614,6 +685,13 @@ pub struct NodeCache {
     /// operator `StartVm`/`RebootVm` or a VM delete.
     #[serde(default)]
     pub lease_fenced_vms: BTreeMap<String, LeaseFence>,
+    /// #1070: authority-unknown VM fragments retired at startup, keyed by VM
+    /// id. The projection entry itself is removed (so telemetry stops
+    /// reporting it); this bounded map retains the generation, instant, and
+    /// reason for operator inspection. Absent in an old `cache.json` and
+    /// omitted when empty, so both directions of a cache upgrade load.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub retired_vm_fragments: BTreeMap<String, RetiredVmFragment>,
     #[serde(default)]
     pub pending_control_plane: Vec<PendingControlPlaneMessage>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -649,6 +727,7 @@ impl NodeCache {
             volume_leases: BTreeMap::new(),
             migration_intents: BTreeMap::new(),
             lease_fenced_vms: BTreeMap::new(),
+            retired_vm_fragments: BTreeMap::new(),
             pending_control_plane: Vec::new(),
             last_error: None,
             connectivity_state: ConnectivityState::Disconnected,
@@ -685,6 +764,9 @@ impl NodeCache {
         // #1005: bound retained local VM tombstones across restarts.
         let mut cache = cache;
         cache.prune_local_vm_tombstones(chv_common::now_unix_ms());
+        // #1070: bound retained retirement evidence on load as well, so a
+        // copied or damaged cache cannot grow it without bound.
+        cache.prune_retired_vm_fragments();
         Ok(cache)
     }
 
@@ -1131,6 +1213,66 @@ impl NodeCache {
         self.pre_existing_volume_generations.remove(vm_id);
         self.lease_fenced_vms.remove(vm_id);
         self.migration_intents.remove(vm_id);
+    }
+
+    /// #1070: retire the cached projection of an authority-unknown VM.
+    ///
+    /// Moves the observed generation into [`Self::retired_vm_fragments`] (the
+    /// bounded audit record), then clears exactly the six per-VM maps owned by
+    /// [`Self::remove_vm_state`]. Tombstones, the pending control-plane queue,
+    /// and previously retired records are deliberately untouched: they are
+    /// node-local evidence, not projection state. Returns `None` when the id
+    /// has no cached state to retire.
+    pub(crate) fn retire_vm_fragment(
+        &mut self,
+        vm_id: &str,
+        reason: &str,
+        now_unix_ms: i64,
+    ) -> Option<RetiredVmFragment> {
+        let generation = self
+            .vm_generations
+            .get(vm_id)
+            .cloned()
+            .or_else(|| {
+                self.vm_fragments
+                    .get(vm_id)
+                    .map(|fragment| fragment.generation.clone())
+            })
+            .unwrap_or_default();
+        if !self.vm_generations.contains_key(vm_id) && !self.vm_fragments.contains_key(vm_id) {
+            return None;
+        }
+        let retired = RetiredVmFragment {
+            generation,
+            retired_unix_ms: now_unix_ms,
+            reason: reason.to_string(),
+        };
+        self.retired_vm_fragments
+            .insert(vm_id.to_string(), retired.clone());
+        self.remove_vm_state(vm_id);
+        self.prune_retired_vm_fragments();
+        Some(retired)
+    }
+
+    /// Evict the oldest [`Self::retired_vm_fragments`] entries beyond
+    /// [`RETIRED_VM_FRAGMENT_MAX`]. Called on insert and load.
+    pub fn prune_retired_vm_fragments(&mut self) {
+        let excess = self
+            .retired_vm_fragments
+            .len()
+            .saturating_sub(RETIRED_VM_FRAGMENT_MAX);
+        if excess == 0 {
+            return;
+        }
+        let mut by_age: Vec<(i64, String)> = self
+            .retired_vm_fragments
+            .iter()
+            .map(|(id, retired)| (retired.retired_unix_ms, id.clone()))
+            .collect();
+        by_age.sort();
+        for (_, id) in by_age.into_iter().take(excess) {
+            self.retired_vm_fragments.remove(&id);
+        }
     }
 
     /// Record node-local evidence about this VM (#1005): `reason` is
@@ -1761,10 +1903,11 @@ impl NodeCache {
     /// know. A non-empty result means the on-disk cache is not a pure
     /// projection of the authority — either a stale projection (a mutation
     /// that committed to Core but crashed before the cache save) or a
-    /// restored legacy cache that activation did not import. In both cases
-    /// [`NodeCache::rebuild_from_core`] would destroy the only surviving
-    /// record of those VMs, so startup callers must refuse to overwrite and
-    /// leave the record for operator inspection.
+    /// restored legacy cache that activation did not import. [`Self::rebuild_from_core`]
+    /// would destroy the only surviving record of those VMs, so startup
+    /// callers must retire them first (#1070) — moving each into
+    /// [`Self::retired_vm_fragments`] under the authority/liveness guards —
+    /// or refuse the rebuild entirely when a guard fails.
     pub fn unadopted_cache_vm_ids(
         &self,
         authority: &[cellhv_core_types::VmDefinition],
@@ -3412,5 +3555,205 @@ mod tests {
             .unwrap();
         assert_eq!(decoded.node_id, report.node_id);
         assert_eq!(decoded.state, report.state);
+    }
+
+    fn vm_fragment(id: &str, generation: &str) -> DesiredStateFragment {
+        DesiredStateFragment {
+            id: id.to_string(),
+            kind: "vm".to_string(),
+            generation: generation.to_string(),
+            spec_json: b"{}".to_vec(),
+            policy_json: Vec::new(),
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+            updated_by: "cp".to_string(),
+        }
+    }
+
+    fn populate_vm_axis(cache: &mut NodeCache, id: &str, generation: &str) {
+        cache
+            .vm_generations
+            .insert(id.to_string(), generation.to_string());
+        cache
+            .vm_fragments
+            .insert(id.to_string(), vm_fragment(id, generation));
+        cache.vm_attachments.insert(
+            id.to_string(),
+            VmAttachmentState {
+                volume_ids: vec![format!("vol-{id}")],
+                volume_generations: HashMap::from([(format!("vol-{id}"), generation.to_string())]),
+                nics: Vec::new(),
+            },
+        );
+        cache.pre_existing_volume_generations.insert(
+            id.to_string(),
+            BTreeMap::from([(format!("vol-{id}"), generation.to_string())]),
+        );
+        cache.lease_fenced_vms.insert(
+            id.to_string(),
+            LeaseFence {
+                volume_id: format!("vol-{id}"),
+                epoch: 1,
+                action: LeaseFenceAction::Paused,
+                at_unix_ms: 1,
+                authorized_operation_id: None,
+            },
+        );
+        cache.migration_intents.insert(
+            id.to_string(),
+            MigrationIntent {
+                operation_id: format!("op-{id}"),
+                destination_node_id: "node-2".to_string(),
+                recorded_unix_ms: 1,
+            },
+        );
+    }
+
+    /// #1070: retirement must clear exactly the six per-VM projection maps,
+    /// retain the bounded audit record, and leave node-local evidence alone.
+    #[test]
+    fn retire_vm_fragment_clears_exactly_the_six_vm_maps() {
+        let mut cache = NodeCache::new("node-1");
+        populate_vm_axis(&mut cache, "vm-stale", "7");
+        populate_vm_axis(&mut cache, "vm-known", "3");
+        cache.record_local_vm_tombstone("vm-stale", "deleted");
+        cache.enqueue_pending_message(PendingControlPlaneMessage::node_state(
+            proto::NodeStateReport {
+                node_id: "node-1".to_string(),
+                ..Default::default()
+            },
+        ));
+        cache.retired_vm_fragments.insert(
+            "vm-older".to_string(),
+            RetiredVmFragment {
+                generation: "2".to_string(),
+                retired_unix_ms: 1,
+                reason: "authority_unknown".to_string(),
+            },
+        );
+
+        let retired = cache
+            .retire_vm_fragment("vm-stale", "authority_unknown", 42)
+            .expect("stale fragment must retire");
+        assert_eq!(retired.generation, "7");
+        assert_eq!(retired.retired_unix_ms, 42);
+
+        assert!(!cache.vm_generations.contains_key("vm-stale"));
+        assert!(!cache.vm_fragments.contains_key("vm-stale"));
+        assert!(!cache.vm_attachments.contains_key("vm-stale"));
+        assert!(!cache
+            .pre_existing_volume_generations
+            .contains_key("vm-stale"));
+        assert!(!cache.lease_fenced_vms.contains_key("vm-stale"));
+        assert!(!cache.migration_intents.contains_key("vm-stale"));
+
+        assert_eq!(
+            cache.retired_vm_fragments.get("vm-stale"),
+            Some(&RetiredVmFragment {
+                generation: "7".to_string(),
+                retired_unix_ms: 42,
+                reason: "authority_unknown".to_string(),
+            })
+        );
+        assert!(cache.retired_vm_fragments.contains_key("vm-older"));
+        assert_eq!(cache.vm_generations.get("vm-known"), Some(&"3".to_string()));
+        assert!(cache.vm_fragments.contains_key("vm-known"));
+        assert!(cache.vm_attachments.contains_key("vm-known"));
+        assert!(cache
+            .pre_existing_volume_generations
+            .contains_key("vm-known"));
+        assert!(cache.lease_fenced_vms.contains_key("vm-known"));
+        assert!(cache.migration_intents.contains_key("vm-known"));
+        assert!(
+            cache.has_local_vm_tombstone("vm-stale"),
+            "tombstones are node-local evidence, not projection state"
+        );
+        assert_eq!(
+            cache.pending_control_plane_messages().len(),
+            1,
+            "the pending queue must not be dropped with a retired fragment"
+        );
+    }
+
+    #[test]
+    fn retired_vm_fragments_are_bounded_and_drop_the_oldest() {
+        let mut cache = NodeCache::new("node-1");
+        for index in 0..(RETIRED_VM_FRAGMENT_MAX + 5) {
+            let id = format!("vm-{index}");
+            cache.vm_generations.insert(id.clone(), index.to_string());
+            cache
+                .retire_vm_fragment(&id, "authority_unknown", index as i64)
+                .unwrap();
+        }
+        assert_eq!(cache.retired_vm_fragments.len(), RETIRED_VM_FRAGMENT_MAX);
+        assert!(!cache.retired_vm_fragments.contains_key("vm-0"));
+        assert!(cache
+            .retired_vm_fragments
+            .contains_key(&format!("vm-{}", RETIRED_VM_FRAGMENT_MAX + 4)));
+    }
+
+    #[tokio::test]
+    async fn retired_vm_fragments_are_cache_compatible_both_ways() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.json");
+
+        // An old cache written before #1070 has no field at all.
+        let mut old = NodeCache::new("node-1");
+        old.vm_generations
+            .insert("vm-known".to_string(), "1".to_string());
+        let mut value: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&old).unwrap()).unwrap();
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("retired_vm_fragments");
+        assert!(value.get("retired_vm_fragments").is_none());
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let loaded = NodeCache::load(&path).await.unwrap();
+        assert!(loaded.retired_vm_fragments.is_empty());
+
+        // A new cache reloads the retained record.
+        std::fs::remove_file(&path).unwrap();
+        let mut new = NodeCache::new("node-1");
+        new.vm_generations
+            .insert("vm-stale".to_string(), "7".to_string());
+        new.retire_vm_fragment("vm-stale", "authority_unknown", 123)
+            .unwrap();
+        new.save(&path).await.unwrap();
+        let reloaded = NodeCache::load(&path).await.unwrap();
+        assert_eq!(
+            reloaded.retired_vm_fragments.get("vm-stale"),
+            Some(&RetiredVmFragment {
+                generation: "7".to_string(),
+                retired_unix_ms: 123,
+                reason: "authority_unknown".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn pending_message_subject_decodes_the_carried_id() {
+        let vm = PendingControlPlaneMessage::vm_state(proto::VmStateReport {
+            vm_id: "vm-1".to_string(),
+            ..Default::default()
+        });
+        assert_eq!(vm.subject(), "vm-1");
+
+        let node = PendingControlPlaneMessage::node_state(proto::NodeStateReport {
+            node_id: "node-1".to_string(),
+            ..Default::default()
+        });
+        assert_eq!(node.subject(), "node-1");
+
+        let migration = PendingControlPlaneMessage::migration_progress(proto::MigrationProgress {
+            vm_id: "vm-migrating".to_string(),
+            ..Default::default()
+        });
+        assert_eq!(migration.subject(), "vm-migrating");
+
+        let corrupt = PendingControlPlaneMessage {
+            kind: PendingControlPlaneMessageKind::VmStateReport,
+            payload: vec![0xff],
+        };
+        assert_eq!(corrupt.subject(), UNKNOWN_PENDING_SUBJECT);
     }
 }

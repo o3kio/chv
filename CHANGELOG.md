@@ -86,11 +86,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   no "control plane contact lost"/"restored" transition is emitted, and the
   message is not re-enqueued. Transient errors (`UNAVAILABLE`,
   `DEADLINE_EXCEEDED`, ...) still defer, record a failure, and retry.
-  **Residual:** the VM report set is rebuilt from the live runtime map every
-  tick, so a permanently stale local runtime record is re-reported and still
-  emits one bounded `dropping permanently undeliverable pending control-plane
-  message` warning per report tick. The stale agent-side VM runtime record and
-  the per-tick warning cadence are tracked in #1070.
+  **Residual resolved by #1070:** the stale agent-side VM fragment is retired
+  at startup and its runtime directory quarantined; the repeated warning is
+  downgraded after the first occurrence. See the #1070 entry below.
+- **Stale agent VM fragments are retired and quarantined at startup (#1070).**
+  When the Core authority definitively does not know a cached VM fragment and
+  has no `accepted`/`running` operation for it, startup removes the fragment
+  from the reported projection, records a bounded `retired_vm_fragments`
+  audit entry (64 entries, oldest dropped), and moves an existing runtime
+  directory by rename into
+  `/var/lib/chv/agent/orphaned-vms/<vm_id>-<unix_ms>/` (the `orphaned-vms/`
+  root is mode `0700`; the moved directory keeps the runtime directory's mode;
+  never auto-deleted). `orphaned-vms` is a same-filesystem sibling of `vms/`,
+  outside the VM-id namespace, so no VM id can collide with it — including
+  `.orphaned`, which is a valid id and is quarantined like any other. The `/proc` VMM scan
+  must prove no live owner; `Found` or `Unreadable` refuses the batch and
+  changes nothing. Quarantine is part of the fail-closed decision: a skip (for
+  example a directory newer than the agent start) or a rename error refuses the
+  whole batch, retires nothing, and saves nothing, so an orphan can never be
+  dropped from the cache while its directory stays live; moves already made in
+  that batch are rolled back. Repeated permanent-drop warnings are now WARN once
+  per `(kind, error_code, subject)` and DEBUG thereafter, cleared on acceptance
+  or when the subject leaves the cache.
 - **Firmware boot rejects raw images without an EFI system partition (#1032).**
   Before creating the VMM or its API socket, the agent inspects the declared
   boot disks' partition tables; the transient runtime dir and prepared

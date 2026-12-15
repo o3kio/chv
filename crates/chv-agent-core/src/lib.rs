@@ -25,6 +25,7 @@ pub mod projection;
 pub mod reconcile;
 pub mod resources;
 pub mod spec;
+pub mod startup_retirement;
 pub mod state_machine;
 pub mod stord_backend;
 pub mod supervisor;
