@@ -14,6 +14,24 @@ pub struct VmInfo {
     pub memory_bytes: u64,
 }
 
+/// What a start/reboot observed about guest execution (#1032).
+///
+/// Only [`BootObservation::Observed`] is positive evidence that the guest
+/// actually began executing (a kernel banner on the serial console). Callers
+/// must not report `Healthy` from the other variants.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BootObservation {
+    /// A kernel banner at/after the boot boundary proved execution.
+    #[default]
+    Observed,
+    /// The VM was already running; this call did not attempt a fresh boot.
+    AlreadyRunning,
+    /// The VM has no serial-console capture configured (serial mode `Off` or
+    /// `Null`), so guest execution cannot be observed. This is an
+    /// unverified-liveness configuration, not a qualified boot.
+    Unobservable,
+}
+
 /// Point-in-time runtime counters for one VM (legacy VmStateReport
 /// transport shape).
 ///
@@ -332,7 +350,11 @@ pub trait HypervisorAdapter: Send + Sync + 'static {
         config: &VmConfig,
         operation_id: Option<&str>,
     ) -> Result<String, ChvError>;
-    async fn start_vm(&self, vm_id: &str, operation_id: Option<&str>) -> Result<(), ChvError>;
+    async fn start_vm(
+        &self,
+        vm_id: &str,
+        operation_id: Option<&str>,
+    ) -> Result<BootObservation, ChvError>;
     async fn stop_vm(
         &self,
         vm_id: &str,
@@ -340,7 +362,11 @@ pub trait HypervisorAdapter: Send + Sync + 'static {
         operation_id: Option<&str>,
     ) -> Result<(), ChvError>;
     async fn delete_vm(&self, vm_id: &str, operation_id: Option<&str>) -> Result<(), ChvError>;
-    async fn reboot_vm(&self, vm_id: &str, operation_id: Option<&str>) -> Result<(), ChvError>;
+    async fn reboot_vm(
+        &self,
+        vm_id: &str,
+        operation_id: Option<&str>,
+    ) -> Result<BootObservation, ChvError>;
     async fn pause_vm(&self, vm_id: &str, operation_id: Option<&str>) -> Result<(), ChvError>;
     async fn resume_vm(&self, vm_id: &str, operation_id: Option<&str>) -> Result<(), ChvError>;
     async fn power_button(&self, vm_id: &str, operation_id: Option<&str>) -> Result<(), ChvError>;

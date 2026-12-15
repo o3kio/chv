@@ -122,6 +122,11 @@ listener and console are absent. Do not expect a legacy task record.
    - `failed to start vm` — the legacy reconciler path's provider start
      failed; inspect the wrapped error in the same event. Executor-mode
      failures are reported through the operation journal, not this marker.
+   - `guest execution was not observed on the serial console within the boot
+     liveness window` — the fresh boot was accepted by the VMM but no Linux
+     kernel banner appeared within 15 s. The start fails with the typed
+     `BOOT_DID_NOT_EXECUTE` code; the VM and its attached storage are retained
+     for delete or retry. Inspect `console.log` below.
    - `vmm process exited, re-spawning` — the VMM died; the adapter is trying
      to recover.
    - `cannot determine vmm liveness; refusing to re-spawn` — the retry is
@@ -183,19 +188,55 @@ listener and console are absent. Do not expect a legacy task record.
 2. **Terminal `failed` operation:** read its `error` code, fix the cause, then
    submit the mutation again. A terminal operation is never re-run in place.
    Use a fresh idempotency key/operation identity for a genuinely new attempt.
-3. **`unsupported`:** do not retry. Use the supported lifecycle surface for
+3. **`BACKEND_UNAVAILABLE` on a start/reboot/create boot:** the pre-boot
+   console generation barrier was not acknowledged within 2 s (or its channel
+   closed), so the agent deliberately did not issue `vm.boot`/`vm.reboot` and
+   retained the VMM/storage. This is retryable, not a terminal
+   `BOOT_DID_NOT_EXECUTE`. Check agent write access/space for
+   `/var/lib/chv/agent/vms/<VM_ID>/console.log` and re-drive the operation.
+   The same code is returned when a reboot succeeded but the replacement
+   console endpoint could not be opened (notably a Pty reboot whose new
+   `/config/serial/file` is unreadable): the guest may have booted fine, so
+   this is an observation gap rather than proof of failure. The VMM/storage
+   are retained; check `vm.info` and the new pty path, then retry. An
+   idempotent `start_vm` retry re-opens the pty reported by the current
+   `vm.info` (not the stale pre-reboot slave) and returns this same retryable
+   error if no broadcaster survives, so a retry that still reports failure
+   means capture really is unavailable, not that the guest failed. The agent
+   tracks producer state explicitly: a retry that catches a Socket producer
+   reconnecting waits for that attempt and returns this error if it exhausts,
+   a producer that exits before its startup acknowledgement is never reported
+   as established capture, and the startup acknowledgement comes from the
+   executing reader rather than from queueing it, so a retry cannot succeed
+   over a reader that has not started.
+4. **`BOOT_DID_NOT_EXECUTE`:** the VMM is deliberately left running because
+   the boot may still complete. First read `console.log` and `vm.info`: a
+   delayed kernel banner means the console/storage path is slow; no banner at
+   all means the guest never started executing (for example a firmware-only or
+   unbootable disk). Do not assume the Running VMM is healthy. Decide between
+   retrying the start (which re-probes once for the same generation) and
+   deleting the retained VM and its attached storage. In `core-managed` mode
+   the control plane retains the boot volume; the VM's observed health remains
+   `Unknown`. The same code is returned by a reboot that produced no new
+   kernel banner or whose non-2xx response was not proven by `vm.info`; a
+   failed reboot re-establishes capture on a fresh generation, and a Pty
+   reboot follows the new pty reported by `vm.info`. Serial
+   modes `Off`/`Null` cannot produce a banner: those boots are an unverified
+   liveness exemption with a one-time warning, and observed health stays
+   `Unknown`. A `resume` never clears a prior `Unhealthy` verdict.
+5. **`unsupported`:** do not retry. Use the supported lifecycle surface for
    the mode. In `core-managed`, resize/spec updates are refused until the
    executor implements `UpdateVm`; in `core-native`, power actions are
    deliberately unsupported in v1.
-4. **InspectRequired:** verify the real-world VM state, then resolve with the
+6. **InspectRequired:** verify the real-world VM state, then resolve with the
    matching disposition (`succeeded` when the intent happened, `failed` when
    it did not). Follow
    [Stuck Operations After Agent Crash](../OPERATIONS.md#stuck-operations-after-agent-crash-inspectrequired).
    The resolution is replay-idempotent and records your note.
-5. **Executor fatal / agent exit:** let systemd restart the agent. Then check
+7. **Executor fatal / agent exit:** let systemd restart the agent. Then check
    the new startup classification; any operation that was running becomes
    InspectRequired. Do not loop-restart the unit.
-6. **Storage data-loss risk:** stop destructive retries, preserve the volume
+8. **Storage data-loss risk:** stop destructive retries, preserve the volume
    and stord session state, and escalate to the storage owner before
    attempting delete again.
 

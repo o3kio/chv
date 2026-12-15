@@ -3519,19 +3519,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 vm_id: vm.vm_id.clone(),
                 runtime_status: vm.runtime_status.clone(),
                 observed_generation: vm.observed_generation.clone(),
-                // Core-managed telemetry reports the Core projection
-                // (desired state) as runtime_status — a documented
-                // residual, narrowed but not closed by the #368 P1 merge
-                // at the call site above (a terminally failed or in-flight
-                // create reports Failed/Pending with its public-safe code;
-                // converged VMs still report their desired state) — so
-                // observed health is genuinely not known here, and a stuck
-                // (inspect-required) VM must not be reported Healthy.
-                // Legacy reports keep their historical value.
+                // #1032: legacy telemetry emits the runtime record's observed
+                // health (Unknown until a start is observed, Healthy after a
+                // successful start, Unhealthy after a recorded failure). A VM
+                // whose explicit start timed out is Running + Unhealthy with
+                // the typed BOOT_DID_NOT_EXECUTE last_error, never a healthy
+                // Running phantom. Core-managed telemetry still reports the
+                // desired-state phantom, so its observed health stays Unknown.
                 health_status: if core_owner.is_some() {
                     "Unknown"
                 } else {
-                    "Healthy"
+                    vm.health_status.as_str()
                 }
                 .to_string(),
                 last_error: vm.last_error.unwrap_or_default(),

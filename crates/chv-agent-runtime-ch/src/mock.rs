@@ -5,7 +5,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use crate::adapter::{
-    AddDiskParams, AddNetParams, CloudHypervisorAdapter, VmConfig, VmCounters, VmInfo,
+    AddDiskParams, AddNetParams, BootObservation, CloudHypervisorAdapter, VmConfig, VmCounters,
+    VmInfo,
 };
 
 /// Options passed to one `open_volume` call: the volume id, the backend
@@ -372,6 +373,21 @@ pub struct MockCloudHypervisorAdapter {
     /// test pin that a failed explicit operator start does not clear a durable
     /// lease fence. Per-instance state; never a shared static.
     pub fail_start: Arc<Mutex<bool>>,
+    /// When true, `start_vm` returns the typed
+    /// `ChvError::BootDidNotExecute` (as the real adapter's console-liveness
+    /// timeout does) without changing the recorded state. The VMM is
+    /// deliberately left present/running, modelling a boot that may still
+    /// complete. Per-instance state; never a shared static.
+    pub boot_did_not_execute: Arc<Mutex<bool>>,
+    /// #1032: what a successful `start_vm` reports observing. Defaults to
+    /// [`BootObservation::Observed`] (the real adapter's console-proven path);
+    /// tests set [`BootObservation::Unobservable`] to model serial `Off`/`Null`.
+    pub start_outcome: Arc<Mutex<BootObservation>>,
+    /// When true, `start_vm` fails with the retryable
+    /// `ChvError::BackendUnavailable` the real adapter uses for a console
+    /// generation barrier that could not be acknowledged. The boot was never
+    /// issued; the VMM/storage stay materialised. Per-instance state.
+    pub start_backend_unavailable: Arc<Mutex<bool>>,
     /// One-shot `start_vm` failure with `ChvError::NotFound`, modelling a
     /// dead VMM process whose runtime state was lost. The reconciler treats
     /// the "not found" text as a re-create trigger; consumed on use.
@@ -552,7 +568,11 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
         Ok(config.vm_id.clone())
     }
 
-    async fn start_vm(&self, vm_id: &str, _operation_id: Option<&str>) -> Result<(), ChvError> {
+    async fn start_vm(
+        &self,
+        vm_id: &str,
+        _operation_id: Option<&str>,
+    ) -> Result<BootObservation, ChvError> {
         self.start_calls.lock().unwrap().push(vm_id.to_string());
         if std::mem::take(&mut *self.start_not_found.lock().unwrap()) {
             return Err(ChvError::NotFound {
@@ -560,9 +580,21 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
                 id: vm_id.to_string(),
             });
         }
+        if *self.start_backend_unavailable.lock().unwrap() {
+            return Err(ChvError::BackendUnavailable {
+                backend: "console-log".to_string(),
+                reason: "forced console generation barrier failure (mock)".to_string(),
+            });
+        }
         if *self.fail_start.lock().unwrap() {
             return Err(ChvError::Internal {
                 reason: "forced start failure (fail_start knob)".to_string(),
+            });
+        }
+        if *self.boot_did_not_execute.lock().unwrap() {
+            return Err(ChvError::BootDidNotExecute {
+                vm_id: vm_id.to_string(),
+                detail: "forced boot-liveness timeout (boot_did_not_execute knob)".to_string(),
             });
         }
         if self.vms.lock().unwrap().contains_key(vm_id) {
@@ -571,7 +603,7 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
                 .unwrap()
                 .insert(vm_id.to_string(), "Running".to_string());
         }
-        Ok(())
+        Ok(*self.start_outcome.lock().unwrap())
     }
 
     async fn stop_vm(
@@ -609,13 +641,23 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
         Ok(())
     }
 
-    async fn reboot_vm(&self, _vm_id: &str, _operation_id: Option<&str>) -> Result<(), ChvError> {
+    async fn reboot_vm(
+        &self,
+        vm_id: &str,
+        _operation_id: Option<&str>,
+    ) -> Result<BootObservation, ChvError> {
         if *self.fail_start.lock().unwrap() {
             return Err(ChvError::Internal {
                 reason: "forced reboot failure (fail_start knob)".to_string(),
             });
         }
-        Ok(())
+        if *self.boot_did_not_execute.lock().unwrap() {
+            return Err(ChvError::BootDidNotExecute {
+                vm_id: vm_id.to_string(),
+                detail: "forced reboot-liveness timeout (boot_did_not_execute knob)".to_string(),
+            });
+        }
+        Ok(BootObservation::Observed)
     }
 
     async fn pause_vm(&self, vm_id: &str, _operation_id: Option<&str>) -> Result<(), ChvError> {

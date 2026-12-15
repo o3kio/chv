@@ -410,6 +410,9 @@ VMM respawn MUST reconstruct the same logical boot payload.
 
 A missing required artifact after restart produces a recoverable precondition failure. It does not authorize fallback.
 
+A respawn is a fresh boot. It MUST also satisfy the guest-execution liveness
+gate in §20.1 before the start is reported successful.
+
 ## 15. Snapshot and restore
 
 A snapshot that claims VM recreation support MUST preserve the boot identity.
@@ -519,9 +522,159 @@ The implementation SHOULD distinguish these failures:
 | artifact integrity failure | resolved bytes do not match digest |
 | architecture mismatch | artifact architecture differs from execution architecture |
 | VMM boot payload rejected | Cloud Hypervisor rejects an otherwise resolved payload |
+| guest execution not observed | VMM accepted the boot and reports Running/Paused, but no Linux kernel banner appeared on the serial console within the liveness window (`BOOT_DID_NOT_EXECUTE`) |
+| console generation unprovable | the previous console writer did not acknowledge the generation barrier within the bound (or its channel closed), so no boot/reboot was issued; retryable (`BACKEND_UNAVAILABLE`, Core `RuntimeUnavailable`) with the VMM/storage retained |
+| console capture not re-established after reboot | `vm.reboot` succeeded but the replacement console endpoint could not be opened/read; retryable observation gap (`BACKEND_UNAVAILABLE`, Core `RuntimeUnavailable`), never `BOOT_DID_NOT_EXECUTE`, with the VMM/storage retained |
 | legacy boot state incomplete | old direct-kernel record lacks required v1 data |
 
 Errors MUST fail closed before VMM mutation when the failure is known before mutation.
+
+### 20.1 Guest-execution liveness
+
+A successful `vm.boot` request, a successful `vm.reboot` request, and a VMM
+that reports `Running`/`Paused`, prove only that Cloud Hypervisor accepted the
+request. They do not prove the guest executed. After a fresh boot — the normal
+start path, a reboot, and a VMM respawn — the agent MUST observe guest execution
+on the serial console before reporting the start/reboot successful.
+
+The observation is a bounded liveness proof:
+
+- the console log must contain a Linux kernel banner (`Linux version`);
+- the banner must appear at or after the watermark recorded immediately before
+  `vm.boot`, so output from an earlier boot generation is not evidence;
+- the agent polls the console for a bounded window of 15 seconds. This is a
+  liveness gate, not a boot-time SLO, and the window is not a qualified
+  latency;
+- the console-log generation boundary is ordered and generation-tagged. Every
+  fresh boot (create's first boot, a start after a previous guest boot, a VMM
+  respawn, and a reboot) owns a console generation. Generation is a property of
+  the producer, not of a read: a broadcaster captures the generation once, when
+  it starts, and tags every byte it later reads with that fixed value. Before
+  sampling the watermark the agent retires the old producer, advances the
+  shared generation, and flushes the writer; the writer acknowledges only after
+  every queued message is written or dropped as stale. Because the old producer
+  keeps its retired tag, a read already in flight when the generation advanced —
+  or any later read by that producer — is dropped at the source and by the
+  writer, which excludes the producer, not merely its queue. A retired producer
+  stands down instead of reconnecting and stealing the new listener. A VMM
+  respawn retires the producer and installs a fresh fan-out/writer/broadcaster;
+  a start after shutdown and a reboot start a new-generation broadcaster (a
+  reboot forces the old read to EOF only after the VMM has torn down the peer,
+  and connects the replacement reader after `vm.reboot`). An earlier
+  generation's `Linux version` line therefore cannot satisfy the new boot,
+  whether it is still queued, arrives after the barrier, or is emitted by a
+  retired producer.
+- the boundary fails closed. If the writer does not acknowledge the barrier
+  within the 2 s bound, or its channel is closed, the agent MUST NOT issue
+  `vm.boot`/`vm.reboot`. It returns the retryable
+  `BACKEND_UNAVAILABLE`/`RuntimeFailure::RuntimeUnavailable` failure instead;
+  the VMM and its attached storage are retained, and no positive liveness
+  observation is constructed. The same fail-closed rule applies to a VMM
+  respawn's retirement/flush.
+- a failed reboot MUST NOT restore the retired generation or its broadcaster
+  handle: that producer may already have exited, which would leave the
+  still-running guest with no console producer. The agent instead retires any
+  remaining producer, advances to a fresh generation, flushes (fail closed),
+  re-opens the current VMM's endpoint, and starts a replacement broadcaster
+  before returning the reboot failure. Capture therefore survives without
+  another lifecycle call.
+- a reboot on the Pty transport MUST re-open the endpoint Cloud Hypervisor
+  reports in the CURRENT `vm.info` (`/config/serial/file`), because the pinned
+  v53 reboot drops and re-creates console devices and allocates a new pty.
+  Re-duping the pre-reboot slave would read a dead pty and turn a successful
+  reboot into a false `BOOT_DID_NOT_EXECUTE`. Output written to the old pty
+  after the boundary is ignored. If the reboot succeeded but the replacement
+  endpoint cannot be opened, the operation returns the retryable
+  `BACKEND_UNAVAILABLE` observation gap above; the running VMM is retained and
+  health is not promoted.
+- an idempotent start of an already-running VM MUST repair console capture
+  from the endpoint the VMM reports in the CURRENT `vm.info` before returning
+  success. On the Pty transport it MUST NOT re-dup a stored slave that a
+  failed post-reboot open left behind. If no broadcaster can be established
+  (the endpoint cannot be opened/duplicated, or the generation is still
+  retired), the start MUST return the retryable
+  `BACKEND_UNAVAILABLE`/`RuntimeFailure::RuntimeUnavailable` error instead of
+  `AlreadyRunning` success with capture dead.
+- console capture MUST be tracked by an explicit producer lifecycle
+  (`Starting`, `Draining`, `Reconnecting`, `Exited`), not an alive flag.
+  `Draining` alone proves a producer passed the generation/staleness checks
+  and entered its read loop. It MUST be published by the blocking reader
+  itself, immediately before its first read, so a cycle that is still queued
+  (for example behind a saturated blocking pool) is not reported as
+  established capture. The reader MUST also publish the endpoint-loss state
+  (Socket: `Reconnecting`; Pty: the terminal `Exited`) before it returns, so a
+  concurrent retry cannot observe a stale `Draining` over an endpoint that is
+  already lost. A producer that exits at startup settles as `Exited` and MUST
+  NOT be reported as established. A superseded producer (or its RAII guard)
+  MUST NOT publish over the replacement that took over the endpoint. A retry
+  that arrives during `Starting` awaits the acknowledgement (bounded) and
+  re-evaluates; one that arrives during `Reconnecting` waits for that attempt
+  and MUST return the retryable `BACKEND_UNAVAILABLE` error if the reconnect
+  exhausts, never idempotent success. An observed `Exited` producer may be
+  replaced with a fresh endpoint.
+- if a failed reboot's re-establishment flush also fails, the agent MUST leave
+  the generation usable for a later retry (the old producer is already stale);
+  it MUST NOT leave the fan-out permanently retired, because a later
+  broadcaster would exit immediately and an idempotent start could report
+  success with no producer.
+
+If no banner is observed within the window, the start or reboot MUST fail with
+the typed `BOOT_DID_NOT_EXECUTE` code (`FAILED_PRECONDITION`; Core
+`RuntimeFailure::BootDidNotExecute`). The VMM and its attached storage are
+retained for an explicit delete or retry; the VM MUST NOT be reported as a
+healthy `Running` guest.
+
+A reboot is gated exactly like a start. A non-2xx `vm.reboot` response is only
+accepted when `vm.info` proves the VM is `Running`/`Paused` (and still carries
+every requested NIC); otherwise the reboot MUST fail. A liveness timeout,
+including on a reboot, returns `BOOT_DID_NOT_EXECUTE` and records the pending
+generation for the already-running re-probe.
+
+#### Serial-mode exemption (unverified liveness)
+
+Serial modes `Off` and `Null` create no host-side console endpoint, so a kernel
+banner can never be observed. They are a deliberate, documented exemption from
+the gate rather than a qualified boot:
+
+- the boot is not failed for lack of a banner and no liveness wait is run;
+- the outcome is explicitly reported as unobservable, and observed health is
+  never promoted to `Healthy` by that boot (a fresh VM stays `Unknown`);
+- the condition is logged once per VM process lifetime with a warning that
+  guest execution cannot be observed;
+- a reboot or respawn under `Off`/`Null` follows the same exemption.
+
+Operators relying on `Off`/`Null` MUST verify guest health in-band; the agent
+cannot distinguish a running guest from a VMM that accepted a boot it never
+executed.
+
+The gate does not require a userspace or `systemd-logind` marker. A kernel
+banner proves the guest began executing; it does not prove userspace readiness
+or application health.
+
+An already-running or adopted VM keeps idempotent start success
+(`AlreadyRunning`). That outcome proves only that the VM is running; it is NOT
+positive health evidence. It preserves the existing `health_status`,
+`last_error`, and failure bookkeeping. An adopted VM therefore stays `Unknown`,
+and a previously `Unhealthy` VM stays `Unhealthy` with its prior error until a
+fresh boot actually observes guest execution. Only `Observed` may set
+`Healthy` or clear the error/failure bookkeeping. Only a previous start of the
+same VMM generation (identified by the VMM pid and boot watermark) that timed
+out makes a repeated start re-check once, without blocking: a banner that
+appeared after the window clears the pending state; otherwise the same typed
+failure is returned.
+
+Legacy telemetry reports the runtime record's observed health (`Unknown` before
+a start is observed, `Healthy` only after guest execution was observed,
+`Unhealthy` after a recorded failure). Every explicit start/reboot failure
+records `Unhealthy` with its stable error code, and the runtime status is
+derived from the adapter's observed `vm.info` state when available (otherwise
+the previous status is preserved — a paused VM is not reported `Running` merely
+because an operation failed). A `resume` of an already-running VM is an adapter
+no-op, not evidence of guest execution, so it never clears a prior `Unhealthy`
+verdict. The migration completion hook (`mark_running`) likewise changes only
+the runtime status and preserves the source record's observed health and
+failure bookkeeping. Core-managed telemetry continues to report observed health
+as `Unknown`; it does not infer health from the gate.
 
 ## 21. Observability
 
@@ -541,6 +694,11 @@ Do not use these as metric labels:
 - kernel release.
 
 Logs MAY include a shortened digest for correlation. Security-sensitive paths SHOULD remain out of user-facing errors.
+
+A boot-liveness failure is logged with the VM id, boot watermark and bounded
+window. The typed code `BOOT_DID_NOT_EXECUTE` is stable across the agent and
+the Core executor; the human-readable message says the guest execution was not
+observed.
 
 ## 22. Qualification contract
 
@@ -598,6 +756,8 @@ This contract does not define:
 - a general-purpose artifact registry;
 - automatic in-VM kernel package tracking;
 - a boot-time service-level objective;
+- a guest userspace or application readiness probe (the liveness gate stops at
+  the Linux kernel banner);
 - Windows direct kernel boot;
 - arbitrary host-path injection;
 - another VMM backend.

@@ -484,6 +484,10 @@ impl CloudHypervisorCoreRuntime {
             // retryable create-failure set.
             ChvError::BootArtifactMissingEsp { .. } => RuntimeFailure::BootArtifactMissingEsp,
             ChvError::BootArtifactProbeFailed { .. } => RuntimeFailure::BootArtifactProbeFailed,
+            // #1032: the VMM accepted the boot but no guest execution was
+            // observed. Preserve the typed `BOOT_DID_NOT_EXECUTE` code so the
+            // control plane retains the materialised boot volume (#1042).
+            ChvError::BootDidNotExecute { .. } => RuntimeFailure::BootDidNotExecute,
             ChvError::BackendUnavailable { .. } | ChvError::NetworkUnavailable { .. } => {
                 RuntimeFailure::RuntimeUnavailable
             }
@@ -731,6 +735,24 @@ impl CloudHypervisorCoreRuntime {
         // not release the boot volume as "never materialised" (#1036/#1015).
         if definition.requested_power_state == RequestedPowerState::Running {
             if let Err(failure) = self.boot_guest_with_fence(vm_id, op_id).await {
+                // #1032 review: a fail-closed console generation barrier
+                // (`RuntimeUnavailable`) is a RETRYABLE lifecycle failure that
+                // deliberately never issued `vm.boot`. Preserve it instead of
+                // collapsing it into the terminal `BOOT_DID_NOT_EXECUTE`
+                // verdict; the side-effect handles are still retained so a
+                // retry/delete can drain the materialised VMM and storage.
+                // Every other boot failure keeps the #1036/#1015
+                // `BOOT_DID_NOT_EXECUTE` retention contract.
+                if matches!(failure, RuntimeFailure::RuntimeUnavailable) {
+                    warn!(
+                        vm_id,
+                        operation_id = op_id,
+                        "VM create materialised the VMM and storage but the console generation \
+                         barrier failed before boot; retaining the VMM/storage and reporting the \
+                         retryable runtime-unavailable failure"
+                    );
+                    return Err(failure);
+                }
                 warn!(
                     vm_id,
                     operation_id = op_id,
@@ -2327,6 +2349,19 @@ mod tests {
             reason: "root.img: short read of LBA0".to_string(),
         });
         assert_eq!(probe.code(), "BOOT_ARTIFACT_PROBE_FAILED");
+    }
+
+    #[test]
+    fn boot_did_not_execute_maps_to_the_executor_retention_code() {
+        // #1032: the adapter's typed boot-liveness failure must survive the
+        // public-safe mapping as the same code the executor/CP key retention
+        // on; a generic `Internal` would release the materialised boot volume.
+        let failure = CloudHypervisorCoreRuntime::map_err(ChvError::BootDidNotExecute {
+            vm_id: "vm-1".to_string(),
+            detail: "no Linux kernel banner appeared within 15s".to_string(),
+        });
+        assert!(matches!(failure, RuntimeFailure::BootDidNotExecute));
+        assert_eq!(failure.code(), "BOOT_DID_NOT_EXECUTE");
     }
 
     #[test]

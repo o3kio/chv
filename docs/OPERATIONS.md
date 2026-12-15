@@ -685,6 +685,70 @@ in [`docs/runbooks/multi-host-pki.md`](runbooks/multi-host-pki.md).
 | Volume prepared by stord | `journalctl -u chv-stord -n 50` |
 | Network bridge up | `ip addr show chvbr0` |
 
+A start that fails with `BOOT_DID_NOT_EXECUTE` means the VMM accepted the boot
+and reports Running/Paused, but no Linux kernel banner (`Linux version`)
+appeared on the serial console within the 15 s liveness window. The VMM and its
+attached storage are retained; the start is not a healthy success. Check
+`/var/lib/chv/agent/vms/<VM_ID>/console.log` and `vm.info`, then either retry
+the start (a same-generation retry re-probes once without blocking) or delete
+the retained VM. The banner proves guest execution began; it is not a userspace
+readiness check. In `core-managed` mode the control plane retains the boot
+volume and the VM's observed health remains `Unknown`.
+
+A reboot is gated the same way: a non-2xx `vm.reboot` is accepted only when
+`vm.info` proves Running/Paused, and a reboot without a new kernel banner also
+fails with `BOOT_DID_NOT_EXECUTE`. If the reboot request provably did not take
+effect, the agent does not restore the retired console generation (that
+producer may already have exited). It moves to a fresh generation, flushes,
+re-opens the still-running VMM's endpoint, and starts a replacement
+broadcaster, so console capture survives without another lifecycle call.
+
+On the Pty transport, pinned Cloud Hypervisor v53 re-creates the console
+device on `vm.reboot` and allocates a new pty. The agent re-opens the
+`/config/serial/file` reported by the current `vm.info` and ignores the old
+pty's later output. A reboot that succeeded but whose replacement endpoint
+cannot be opened returns retryable `BACKEND_UNAVAILABLE`: that is an
+observation gap, not evidence the guest failed to boot, and health is not
+promoted. Retrying with `start_vm` on the still-running VM re-opens the pty
+from the current `vm.info` (never the stale pre-reboot slave) and returns the
+same retryable error if no broadcaster survives; it never reports idempotent
+success with capture dead. If the failed reboot's re-establishment flush also
+fails, the generation is left usable so that retry can still repair capture.
+Capture establishment is tracked as an explicit producer lifecycle, not an
+alive flag. The `Draining` acknowledgement is published by the reader itself
+immediately before its first read, so a cycle that is merely queued behind the
+blocking pool is not reported as established; the reader also publishes the
+endpoint-loss state before it returns, so a retry cannot read a stale
+`Draining` over a lost endpoint. A retry that arrives while a Socket producer
+is reconnecting waits for that attempt, and a spawned producer that exits
+before entering its read loop is never reported as established. If no
+replacement producer can be established, the retry returns the same retryable
+`BACKEND_UNAVAILABLE` rather than idempotent success.
+
+Before any fresh boot or reboot, the agent retires the old console producer,
+advances the shared console generation, and waits up to 2 s for the
+console-log writer to acknowledge the barrier, so data from the previous boot
+is written or dropped before the watermark is sampled. A broadcaster captures
+its generation once at start, so a read already in flight at the boundary — or
+any later read by that retired producer — is tagged stale and dropped, and the
+retired producer stands down rather than reconnecting. A failure returns the
+retryable `BACKEND_UNAVAILABLE` (Core `RuntimeUnavailable`) and deliberately
+does not issue `vm.boot`/`vm.reboot`; the VMM and attached storage stay
+retained, so retry the operation after checking that the agent can write
+`/var/lib/chv/agent/vms/<VM_ID>/console.log`. This is distinct from
+`BOOT_DID_NOT_EXECUTE`: no boot was attempted.
+
+`AlreadyRunning` is NOT positive health evidence. An adopted VM stays
+`Unknown`, and a previously `Unhealthy` VM keeps its `last_error` and failure
+bookkeeping until a fresh boot is actually observed (`Healthy`). A `resume` of
+an already-running VM, and the migration completion hook, likewise change only
+runtime status and do not clear a prior `Unhealthy` verdict.
+
+Serial modes `Off`/`Null` have no console endpoint, so the banner gate cannot
+run. Those boots are a documented unverified-liveness exemption: they are not
+failed for a missing banner, a one-time warning is logged, and observed health
+stays `Unknown` (never promoted to `Healthy`). Monitor those guests in-band.
+
 For a sustained p99 start-latency alert (`VmStartLatencyHighP99`) use
 [VM Start Latency](runbooks/vm-start-slow.md); for lifecycle errors
 (`VmOpFailureRateHigh`) use [VM Operation Failures](runbooks/vm-op-failures.md).

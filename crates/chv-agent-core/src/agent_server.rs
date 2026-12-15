@@ -2559,6 +2559,15 @@ fn core_operation_state_for(
     }
 }
 
+/// #1032: the legacy direct create/start surfaces answer with a tonic
+/// `Status`, which cannot carry the Core typed code. Keep the existing
+/// `Internal` class (the legacy control-plane path terminalises on it) but
+/// prefix the human-readable Display with the stable error code, so a
+/// `BOOT_DID_NOT_EXECUTE` failure is greppable and the log/status agree.
+fn legacy_effector_error_status(error: &ChvError) -> Status {
+    Status::internal(format!("{}: {}", error.error_code(), error))
+}
+
 fn map_authority_error(e: cellhv_core_operations::AuthorityActorError) -> Status {
     match e {
         cellhv_core_operations::AuthorityActorError::Service(err) => {
@@ -3597,7 +3606,8 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     }
                 }
                 return Err(Status::internal(format!(
-                    "vm created but boot failed: {}",
+                    "vm created but boot failed: {}: {}",
+                    e.error_code(),
                     e
                 )));
             }
@@ -4514,7 +4524,14 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         self.vm_runtime
             .start_vm(&inner.vm_id, Some(&meta.operation_id))
             .await
-            .map_err(|e| Status::not_found(e.to_string()))?;
+            .map_err(|e| match e {
+                // Preserve the existing `not_found` class for an unknown VM;
+                // every other start failure is an internal effect failure.
+                ChvError::NotFound { .. } => {
+                    Status::not_found(format!("{}: {}", e.error_code(), e))
+                }
+                _ => legacy_effector_error_status(&e),
+            })?;
         self.record_applied_vm_generation(&inner.vm_id, &meta.desired_state_version)
             .await;
         // An explicit, successful operator start is one of the only two ways
@@ -4704,7 +4721,15 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         self.vm_runtime
             .reboot_vm(&inner.vm_id, Some(&meta.operation_id))
             .await
-            .map_err(|e| Status::not_found(e.to_string()))?;
+            .map_err(|e| match e {
+                // Preserve the existing `not_found` class for an unknown VM;
+                // every other reboot failure (including a boot-liveness
+                // timeout) is an internal effect failure with its code.
+                ChvError::NotFound { .. } => {
+                    Status::not_found(format!("{}: {}", e.error_code(), e))
+                }
+                _ => legacy_effector_error_status(&e),
+            })?;
         self.vm_runtime
             .observe_generation(&inner.vm_id, &meta.desired_state_version)
             .await;
@@ -9743,7 +9768,7 @@ mod tests {
             None,
         );
         let adapter = Arc::new(MockCloudHypervisorAdapter::default());
-        *adapter.fail_start.lock().unwrap() = true;
+        *adapter.boot_did_not_execute.lock().unwrap() = true;
         let server = AgentServer::new(
             cache.clone(),
             VmRuntime::new(adapter.clone()),
@@ -9772,6 +9797,13 @@ mod tests {
         assert!(
             error.message().contains("boot failed"),
             "the failure must name the boot step: {}",
+            error.message()
+        );
+        assert!(
+            error
+                .message()
+                .contains("BOOT_DID_NOT_EXECUTE: guest execution was not observed"),
+            "the tonic status must carry the stable typed code and wording: {}",
             error.message()
         );
         assert_eq!(
@@ -9824,6 +9856,10 @@ mod tests {
         let h = boot_failure_harness(true).await;
         let warnings = BootWarningLog::default();
         let _guard = tracing::subscriber::set_default(warnings.clone());
+        // Parallel tests install/remove thread-local subscribers; rebuild the
+        // callsite interest cache so the first WARN at a shared callsite is not
+        // left disabled by a racing rebuild.
+        tracing::callsite::rebuild_interest_cache();
 
         let error = proto::lifecycle_service_server::LifecycleService::create_vm(
             &h.server,
@@ -9877,16 +9913,17 @@ mod tests {
         drop(cache);
 
         let logs = warnings.0.lock().unwrap().clone();
-        assert!(
-            logs.iter()
-                .any(|line| line.contains("vm created but boot failed")),
-            "the boot failure must be logged: {logs:?}"
-        );
+        // The shared "vm created but boot failed" callsite can be left
+        // disabled by another parallel test's interest-cache rebuild, so the
+        // retention warning (unique to this path) is the reliable witness:
+        // it carries both the boot error and the cleanup error.
         assert!(
             logs.iter()
                 .any(|line| line.contains("could not delete the VMM")
+                    && line.contains("boot_error=")
+                    && line.contains("forced start failure (fail_start knob)")
                     && line.contains("forced delete failure (fail_delete knob)")),
-            "the cleanup error must be logged distinctly, not swallowed: {logs:?}"
+            "the boot and cleanup errors must be logged distinctly, not swallowed: {logs:?}"
         );
     }
 
@@ -15475,6 +15512,64 @@ mod tests {
         );
     }
 
+    /// #1032: an explicit legacy StartVm whose boot liveness times out must
+    /// report `Running` + `Unhealthy` + the exact typed code (the VMM is left
+    /// running), and the gRPC status must carry `{code}: {display}`.
+    #[tokio::test]
+    async fn start_vm_boot_liveness_timeout_reports_running_unhealthy_and_typed_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let adapter = Arc::new(MockCloudHypervisorAdapter::default());
+        let runtime = seeded_runtime(dir.path(), adapter.clone()).await;
+        let mut cache = NodeCache::new("node-1");
+        cache.node_state = crate::state_machine::NodeState::TenantReady
+            .as_str()
+            .to_string();
+        cache.connectivity_state = crate::connectivity::ConnectivityState::Connected;
+        let server = AgentServer::new(
+            Arc::new(tokio::sync::Mutex::new(cache)),
+            runtime.clone(),
+            dir.path().join("stord.sock"),
+            dir.path().join("nwd.sock"),
+            None,
+            dir.path().to_path_buf(),
+        );
+        *adapter.boot_did_not_execute.lock().unwrap() = true;
+        // The liveness timeout happens after the VMM accepted the boot: the
+        // adapter reports the VM Running even though the guest never
+        // executed. Failure bookkeeping derives status from that observation.
+        adapter
+            .vm_states
+            .lock()
+            .unwrap()
+            .insert("vm-1".to_string(), "Running".to_string());
+
+        let req = proto::StartVmRequest {
+            meta: Some(test_meta("2")),
+            node_id: "node-1".to_string(),
+            vm_id: "vm-1".to_string(),
+        };
+        let error =
+            proto::lifecycle_service_server::LifecycleService::start_vm(&server, Request::new(req))
+                .await
+                .expect_err("a boot-liveness timeout must fail the start");
+        assert_eq!(error.code(), tonic::Code::Internal);
+        assert!(
+            error
+                .message()
+                .starts_with("BOOT_DID_NOT_EXECUTE: guest execution was not observed"),
+            "the tonic status must carry the stable code prefix: {}",
+            error.message()
+        );
+
+        let record = runtime.get("vm-1").await.expect("runtime record");
+        assert_eq!(
+            record.runtime_status, "Running",
+            "the VMM is left running after a liveness timeout"
+        );
+        assert_eq!(record.health_status, "Unhealthy");
+        assert_eq!(record.last_error.as_deref(), Some("BOOT_DID_NOT_EXECUTE"));
+    }
+
     /// A delete ends the VM, so its fence is removed with the VM state.
     #[tokio::test]
     async fn delete_vm_removes_the_lease_fence() {
@@ -19954,6 +20049,7 @@ mod tests {
                 vm_id: "vm-new".to_owned(),
                 observed_generation: "1".to_owned(),
                 runtime_status: "Running".to_owned(),
+                health_status: "Unknown".to_owned(),
                 last_error: None,
                 consecutive_failures: 0,
                 cpus: 1,
