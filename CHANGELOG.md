@@ -97,9 +97,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   directory by rename into
   `/var/lib/chv/agent/vms/.orphaned/<vm_id>-<unix_ms>/` (mode `0700`, never
   auto-deleted). The `/proc` VMM scan must prove no live owner; `Found` or
-  `Unreadable` refuses the batch and changes nothing. Repeated permanent-drop
-  warnings are now WARN once per `(kind, error_code, subject)` and DEBUG
-  thereafter, cleared on acceptance or when the subject leaves the cache.
+  `Unreadable` refuses the batch and changes nothing. Quarantine is part of the
+  fail-closed decision: a skip (for example a directory newer than the agent
+  start) or a rename error refuses the whole batch, retires nothing, and saves
+  nothing, so an orphan can never be dropped from the cache while its directory
+  stays live; moves already made in that batch are rolled back. Repeated
+  permanent-drop warnings are now WARN once per `(kind, error_code, subject)`
+  and DEBUG thereafter, cleared on acceptance or when the subject leaves the
+  cache. `.orphaned` is ignored by startup adoption, so it no longer produces a
+  spurious per-boot "no parseable ch.pid" warning.
 - **Firmware boot rejects raw images without an EFI system partition (#1032).**
   Before creating the VMM or its API socket, the agent inspects the declared
   boot disks' partition tables; the transient runtime dir and prepared

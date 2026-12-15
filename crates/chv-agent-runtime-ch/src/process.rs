@@ -8910,6 +8910,13 @@ impl AdoptedVmHandle {
     }
 }
 
+/// Reserved subdirectory of `{runtime_root}/vms/` holding quarantined
+/// authority-unknown VM runtime directories (#1070).
+///
+/// Agent-core moves orphaned directories here; the adoption scan below must
+/// ignore it. Sharing the constant keeps the two crates from drifting.
+pub const ORPHANED_VM_DIR: &str = ".orphaned";
+
 impl ProcessCloudHypervisorAdapter {
     /// Post-receive bookkeeping for a migrated destination VM (E09).
     ///
@@ -9409,6 +9416,12 @@ impl ProcessCloudHypervisorAdapter {
                 continue;
             }
             let vm_id = entry.file_name().to_string_lossy().to_string();
+            // #1070: `.orphaned` is the quarantine namespace for retired
+            // authority-unknown runtime dirs. It is not a VM and must not
+            // produce an adoption skip warning every boot.
+            if vm_id == ORPHANED_VM_DIR {
+                continue;
+            }
             // Layer-B path-safety: the directory name becomes a map key
             // and (via start) a re-spawn source; never build entries for
             // ids the authority layer would reject.
@@ -9626,6 +9639,84 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Arc;
+
+    /// Minimal warning capture so the adoption test can prove `.orphaned`
+    /// produces no skip event (and that the capture itself works).
+    mod warn_capture {
+        use std::sync::{Arc, Mutex as StdMutex};
+        use tracing::field::Visit;
+        use tracing::span::{Attributes, Id};
+        use tracing::{Event, Metadata, Subscriber};
+
+        #[derive(Clone, Debug)]
+        pub struct CapturedWarn {
+            fields: Vec<(String, String)>,
+        }
+
+        impl CapturedWarn {
+            pub fn field(&self, name: &str) -> Option<&str> {
+                self.fields
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .map(|(_, v)| v.as_str())
+            }
+
+            pub fn message(&self) -> &str {
+                self.field("message").unwrap_or("")
+            }
+        }
+
+        #[derive(Clone, Default)]
+        pub struct WarnCollector {
+            warnings: Arc<StdMutex<Vec<CapturedWarn>>>,
+        }
+
+        impl WarnCollector {
+            pub fn warnings(&self) -> Vec<CapturedWarn> {
+                self.warnings.lock().unwrap().clone()
+            }
+        }
+
+        struct FieldVisitor(Vec<(String, String)>);
+
+        impl Visit for FieldVisitor {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0
+                    .push((field.name().to_string(), format!("{:?}", value)));
+            }
+
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                self.0.push((field.name().to_string(), value.to_string()));
+            }
+        }
+
+        impl Subscriber for WarnCollector {
+            fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+                *metadata.level() == tracing::Level::WARN
+            }
+
+            fn new_span(&self, _span: &Attributes<'_>) -> Id {
+                Id::from_u64(1)
+            }
+
+            fn record(&self, _span: &Id, _record: &tracing::span::Record<'_>) {}
+
+            fn record_follows_from(&self, _span: &Id, _follows_from: &Id) {}
+
+            fn event(&self, event: &Event<'_>) {
+                let mut visitor = FieldVisitor(Vec::new());
+                event.record(&mut visitor);
+                self.warnings
+                    .lock()
+                    .unwrap()
+                    .push(CapturedWarn { fields: visitor.0 });
+            }
+
+            fn enter(&self, _span: &Id) {}
+
+            fn exit(&self, _span: &Id) {}
+        }
+    }
 
     #[test]
     fn live_add_disk_body_uses_declared_image_type_only() {
@@ -15626,6 +15717,72 @@ mod tests {
 
         reap_shell_standin(&mut orphan, orphan_pid).await;
         acceptor.join().expect("acceptor thread");
+    }
+
+    /// #1070: `.orphaned` is the quarantine namespace, not a VM. Adoption
+    /// must ignore it silently instead of logging a "no parseable ch.pid"
+    /// skip every boot, while a real pid-less dir still warns on its own
+    /// merits.
+    #[tokio::test]
+    async fn adoption_ignores_the_quarantine_directory_without_warning() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let runtime_root = dir.path().join("runtime");
+        let vms_base = runtime_root.join("vms");
+
+        // A real dead-VMM directory: adopted on its own merits.
+        let dead_dir = vms_base.join("vm-dead");
+        std::fs::create_dir_all(&dead_dir).unwrap();
+        let mut dead_child = tokio::process::Command::new("true").spawn().unwrap();
+        let dead_pid = dead_child.id().expect("freshly spawned child has a pid");
+        let _ = dead_child.wait().await;
+        std::fs::write(dead_dir.join("ch.pid"), format!("{dead_pid}")).unwrap();
+
+        // A real directory with no pidfile: still skipped with a warning.
+        std::fs::create_dir_all(vms_base.join("vm-nopid")).unwrap();
+
+        // The quarantine directory, holding a retired runtime dir. It has no
+        // top-level ch.pid and must never be interpreted as a VM id.
+        std::fs::create_dir_all(
+            vms_base
+                .join(super::ORPHANED_VM_DIR)
+                .join("vm-retired-1700000000000"),
+        )
+        .unwrap();
+
+        let logs = warn_capture::WarnCollector::default();
+        let _subscriber = tracing::subscriber::set_default(logs.clone());
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv-missing"));
+        adapter.adopt_running_vms(&runtime_root).await.unwrap();
+
+        let vms = adapter.vms.read().await;
+        assert!(
+            vms.contains_key("vm-dead"),
+            "a real runtime dir must still be adopted"
+        );
+        assert!(
+            !vms.contains_key("vm-nopid"),
+            "a pid-less real dir keeps its NotFound semantics"
+        );
+        assert!(
+            !vms.contains_key(super::ORPHANED_VM_DIR),
+            "the quarantine namespace must not become a VM entry"
+        );
+        drop(vms);
+
+        let warnings = logs.warnings();
+        assert!(
+            warnings.iter().any(|warning| {
+                warning.field("vm_id") == Some("vm-nopid")
+                    && warning.message().contains("without a parseable ch.pid")
+            }),
+            "the harness must capture the real pid-less warning: {warnings:?}"
+        );
+        assert!(
+            !warnings
+                .iter()
+                .any(|warning| warning.field("vm_id") == Some(super::ORPHANED_VM_DIR)),
+            "adoption must not warn about the quarantine namespace: {warnings:?}"
+        );
     }
 
     /// start_vm on a tracked VM whose VMM has exited routes to the

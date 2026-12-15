@@ -926,7 +926,7 @@ kill -HUP "$(cat /run/chv/nwd/dnsmasq-<network>.pid)"
 
 A core-managed agent no longer keeps re-reporting a VM fragment that exists only
 in its local NodeCache. At startup, before the projection rebuild, the agent
-retires a cached VM id only when all three guards pass:
+retires a cached VM id only when every guard below passes:
 
 - **Authority:** the id has no Core `vms` row.
 - **No in-flight operation:** no journaled `accepted` or `running` operation
@@ -934,11 +934,20 @@ retires a cached VM id only when all three guards pass:
 - **No live VMM:** the real `/proc` scan of
   `/var/lib/chv/agent/vms/<vm_id>/vm.sock` must prove that no live
   cloud-hypervisor owns the directory. Both `Found` and `Unreadable` refuse.
+- **Quarantine:** an existing runtime directory must be absent or successfully
+  renamed into `.orphaned/`. A directory newer than the agent start, a path that
+  is not a real directory, an unreadable mtime, or a rename failure refuses the
+  batch instead of retiring the fragment and leaving the directory in the live
+  `vms/` namespace.
 
 An authority read failure also refuses the batch. If any id fails any guard, the
 whole batch is refused: the cache and every runtime directory are left
 unchanged, and startup logs `refusing startup retirement of an
-authority-unknown VM fragment`.
+authority-unknown VM fragment`. Quarantine runs before the cache is saved, so a
+skipped or failed move can never commit a retirement. Any move already made for
+an earlier id in the same batch is rolled back. A directory that disappears
+between the liveness guard and the rename is treated as absent, so retirement
+proceeds normally.
 
 After a successful retirement the fragment is removed from the telemetry report
 set (`vm_fragments`/`vm_generations`), so the control plane stops answering
@@ -964,10 +973,12 @@ An existing runtime directory is renamed once, on the same filesystem, to:
 /var/lib/chv/agent/vms/.orphaned/<vm_id>-<unix_ms>/
 ```
 
-`.orphaned` is mode `0700`. Nothing under it is automatically deleted. A
-directory newer than the agent start (or one that is not a real directory, or
-whose mtime cannot be read) is left in place with a warning. A destination
-collision appends `-1`, `-2`, and so on.
+`.orphaned` is mode `0700`, is ignored by the adoption scan, and nothing under
+it is automatically deleted. A destination collision appends `-1`, `-2`, and so
+on. If the directory is newer than the agent start, the move is refused for
+this boot; the next boot sees an older mtime and quarantines it, provided the
+authority and liveness guards still pass. If the rename itself fails, startup
+keeps today's refuse-and-warn behavior rather than orphaning the directory.
 
 Inspect the retained evidence and quarantine:
 
