@@ -128,6 +128,50 @@ class CellHvCorePackagingTests(unittest.TestCase):
         self.assertIn("ExecStartPre=+/usr/bin/install -d -m 0700", standalone)
         self.assertNotIn("ExecStartPost=", standalone)
 
+    def test_controlplane_units_are_inert_without_their_config(self):
+        # #1066: chv-agent.service Wants=/After= chv-controlplane.service so a
+        # single-host install starts the control plane first. Agent-only nodes
+        # have no /etc/chv/controlplane.toml; without a condition systemd
+        # pulled the unit in, it exited 1 on the missing config, and
+        # Restart=on-failure looped it (restart counter ~29 739 in the lab).
+        # A failed ConditionPathExists skips the unit as inactive (not failed)
+        # and does not apply Restart=, so start/restart is a clean no-op.
+        directive = "ConditionPathExists=/etc/chv/controlplane.toml"
+        packaged = (ROOT / "packaging/systemd/chv-controlplane.service").read_text()
+        standalone = (ROOT / "docs/examples/systemd/chv-controlplane.service").read_text()
+        for relative, unit in (
+            ("packaging/systemd/chv-controlplane.service", packaged),
+            ("docs/examples/systemd/chv-controlplane.service", standalone),
+        ):
+            unit_section = unit.split("[Unit]", 1)[1].split("\n[", 1)[0]
+            self.assertIn(directive, unit_section, relative)
+        self.assertEqual(
+            packaged,
+            standalone,
+            "the packaged and example control-plane units must stay aligned",
+        )
+
+    def test_agent_unit_keeps_single_host_controlplane_ordering(self):
+        # The inert control-plane condition must not regress the single-host
+        # ordering: the agent still pulls the control plane in and starts after
+        # it. On an agent-only node the condition makes that a no-op.
+        for relative in (
+            "packaging/systemd/chv-agent.service",
+            "docs/examples/systemd/chv-agent.service",
+        ):
+            unit = (ROOT / relative).read_text()
+            self.assertIn(
+                "After=network.target chv-controlplane.service "
+                "chv-stord.service chv-nwd.service",
+                unit,
+                relative,
+            )
+            self.assertIn(
+                "Wants=chv-controlplane.service chv-stord.service chv-nwd.service",
+                unit,
+                relative,
+            )
+
     def test_agent_unit_allows_the_vm_nic_device(self):
         # Field blocker B1: any DeviceAllow switches the unit to a closed
         # device cgroup, and cloud-hypervisor runs as a child of this unit.

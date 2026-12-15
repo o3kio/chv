@@ -197,14 +197,27 @@ reference `/etc/chv/chv.yaml`).
 
 ### 5. Restart in order
 
-Start the control plane first so it can run migrations and serve the API, then
-the node daemons, then the agent:
+On a single-host install, start the control plane first so it can run migrations
+and serve the API, then the node daemons, then the agent:
 
 ```bash
 sudo systemctl restart chv-controlplane
 curl --retry 30 --retry-delay 1 --retry-connrefused -fsS \
   http://127.0.0.1:8080/health
 
+sudo systemctl restart chv-stord chv-nwd
+sudo systemctl restart chv-agent
+```
+
+The control-plane restart and its `/health` check apply to the control-plane
+host only. On an agent-only host (a multi-host node that runs `chv-node` but not
+`chv-controlplane`) there is no `/etc/chv/controlplane.toml`, so the
+control-plane unit's `ConditionPathExists=` makes it inert: restarting it is a
+clean no-op (the unit is skipped, not failed, and `Restart=on-failure` does not
+apply), and the `/health` check has nothing to query. Skip both and restart only
+the node daemons and the agent:
+
+```bash
 sudo systemctl restart chv-stord chv-nwd
 sudo systemctl restart chv-agent
 ```

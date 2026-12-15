@@ -127,7 +127,7 @@ Web UI in package mode".
 
 > **Note:** `chvctl` is not included in `chv-node` to avoid file conflicts. Operators who want the CLI on a node should install `chvctl` separately.
 
-> **Rationale:** The current agent unit file declares `Wants=chv-controlplane.service`. For single-node deployments this ensures ordering; for multi-node deployments operators may override this with drop-ins.
+> **Rationale:** The agent unit keeps `Wants=chv-controlplane.service` and `After=... chv-controlplane.service ...` so a single-host install starts the control plane first. On an agent-only node the packaged control-plane unit is gated by `ConditionPathExists=/etc/chv/controlplane.toml`; without that config it is skipped as inert (not failed, and `Restart=on-failure` does not apply), so the agent's `Wants=` is a clean no-op there and no drop-in is needed.
 
 **Scripts:**
 - `postinstall`: `packaging/scripts/postinstall.sh`
