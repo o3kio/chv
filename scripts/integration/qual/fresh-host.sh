@@ -314,7 +314,7 @@ fi
 # The container shares the host network namespace. A host CHV deployment or
 # any other listener on these ports would collide and, worse, would make the
 # lane look like it exercised the host install. Refuse before booting.
-HOST_PORTS="80 8080 8443 8444 9101 9102 9103 9901"
+HOST_PORTS="80 443 8080 8443 8444 9101 9102 9103 9901"
 busy="$(ss -ltnH 2>/dev/null | awk -v want="$HOST_PORTS" '
     BEGIN { n = split(want, a, " "); for (i = 1; i <= n; i++) w[a[i]] = 1 }
     { p = $4; sub(/^.*:/, "", p); if (p in w) print $4 }' | tr '\n' ' ')"
@@ -563,6 +563,60 @@ record() { printf '%s\n' "$*" >>"$OUT"; }
 ok() { printf 'PASS %s\n' "$*" >>"$OUT"; }
 bad() { printf 'FAIL %s\n' "$*" >>"$OUT"; }
 
+# Control-plane API mode used by the loopback helper checks. install.sh keeps
+# the control plane on plaintext loopback :8080 behind the nginx TLS edge;
+# quick-install's default puts [http_tls] directly on the binary (:443), so
+# those checks must use HTTPS with the CHV CA (never -k).
+API_SCHEME="http"
+API_PORT="8080"
+API_CACERT=""
+
+api_url() {
+    printf '%s://127.0.0.1:%s%s' "$API_SCHEME" "$API_PORT" "$1"
+}
+
+api_curl() {
+    local -a args=(curl)
+    if [ -n "${API_CACERT:-}" ]; then
+        args+=(--cacert "$API_CACERT")
+    fi
+    args+=("$@")
+    "${args[@]}"
+}
+
+# make_auth_header_file TOKEN — stage an Authorization header in a 0600 temp
+# file for curl -H @file and print its path. Keeps bearer tokens out of curl's
+# argv; the caller removes the file.
+make_auth_header_file() {
+    local header_file
+    header_file="$(mktemp /tmp/fresh-host-auth.XXXXXX)" || return 1
+    chmod 600 "$header_file" 2>/dev/null || { rm -f "$header_file"; return 1; }
+    if ! printf 'Authorization: Bearer %s\n' "$1" > "$header_file"; then
+        rm -f "$header_file"
+        return 1
+    fi
+    printf '%s' "$header_file"
+}
+
+detect_api_mode_from_config() {
+    local cfg=/etc/chv/controlplane.toml bind="" port=""
+    if [ -f "$cfg" ]; then
+        bind="$(sed -n 's/^[[:space:]]*http_bind[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$cfg" 2>/dev/null | head -n1)"
+    fi
+    [ -n "$bind" ] && port="${bind##*:}"
+    if [ -f "$cfg" ] && grep -Eq '^[[:space:]]*\[http_tls\][[:space:]]*(#.*)?$' "$cfg"; then
+        API_SCHEME="https"
+        API_PORT="${port:-443}"
+        API_CACERT="/etc/chv/certs/ca.crt"
+        record "API_MODE=https://127.0.0.1:${API_PORT} (CA ${API_CACERT})"
+    else
+        API_SCHEME="http"
+        API_PORT="${port:-8080}"
+        API_CACERT=""
+        record "API_MODE=http://127.0.0.1:${API_PORT}"
+    fi
+}
+
 wait_cmd() {
     local desc="$1" timeout="$2" waited=0
     shift 2
@@ -579,8 +633,12 @@ wait_cmd() {
 }
 
 http_code() {
-    local url="$1" out="$2"
-    curl -sS --max-time 10 -o "$out" -w '%{http_code}' "$url" 2>/dev/null || true
+    local url="$1" out="$2" ca="${3:-}"
+    if [ -n "$ca" ]; then
+        curl -sS --max-time 10 --cacert "$ca" -o "$out" -w '%{http_code}' "$url" 2>/dev/null || true
+    else
+        curl -sS --max-time 10 -o "$out" -w '%{http_code}' "$url" 2>/dev/null || true
+    fi
 }
 
 wait_http_200() {
@@ -759,10 +817,11 @@ LOGIN_HTTP=""
 # api_login <password> — control-plane API login; sets TOKEN on success.
 api_login() {
     local pw="$1" body=/tmp/fresh-host-login.json
-    LOGIN_HTTP="$(curl -sS --max-time 10 -o "$body" -w '%{http_code}' \
-        -X POST http://127.0.0.1:8080/api/v1/auth/login \
-        -H 'Content-Type: application/json' \
-        --data-binary "{\"username\":\"admin\",\"password\":\"${pw}\"}" 2>/dev/null || true)"
+    LOGIN_HTTP="$(printf '{"username":"admin","password":"%s"}' "$pw" \
+        | api_curl -sS --max-time 10 -o "$body" -w '%{http_code}' \
+            -X POST "$(api_url /api/v1/auth/login)" \
+            -H 'Content-Type: application/json' \
+            --data-binary @- 2>/dev/null || true)"
     if [ "$LOGIN_HTTP" = "200" ] && grep -q '"token"' "$body" 2>/dev/null; then
         TOKEN="$(grep -o '"token":"[^"]*"' "$body" | head -1 | sed 's/^"token":"//; s/"$//')"
         [ -n "$TOKEN" ]
@@ -815,17 +874,34 @@ check_admin_login() {
 # a test-only concurrent writer. The API path also proves the operator can
 # actually rotate the seeded credential, which the core contract depends on.
 rotate_admin_password() {
-    local new_pw code body=/tmp/fresh-host-change-password.json
+    local new_pw code body=/tmp/fresh-host-change-password.json auth_file
     if [ -z "$TOKEN" ]; then
         bad "first-login password change (no admin token)"
         return 1
     fi
+    auth_file="$(make_auth_header_file "$TOKEN")" || {
+        bad "first-login password change (could not stage auth header)"
+        return 1
+    }
     new_pw="FreshHost-$(openssl rand -hex 12)"
-    code="$(curl -sS --max-time 15 -o "$body" -w '%{http_code}' \
-        -X POST http://127.0.0.1:8080/v1/auth/change-password \
-        -H "Authorization: Bearer ${TOKEN}" \
-        -H 'Content-Type: application/json' \
-        --data-binary "{\"current_password\":\"${ADMIN_PW}\",\"new_password\":\"${new_pw}\"}" 2>/dev/null || true)"
+    # Both the bearer header (via 0600 file) and the password body (via stdin)
+    # stay out of curl's argv.
+    if [ "$API_SCHEME" = "https" ]; then
+        code="$(printf '{"current_password":"%s","new_password":"%s"}' "$ADMIN_PW" "$new_pw" \
+            | api_curl -sS --max-time 15 -o "$body" -w '%{http_code}' \
+                -X POST "https://127.0.0.1:${API_PORT}/v1/auth/change-password" \
+                -H "@${auth_file}" \
+                -H 'Content-Type: application/json' \
+                --data-binary @- 2>/dev/null || true)"
+    else
+        code="$(printf '{"current_password":"%s","new_password":"%s"}' "$ADMIN_PW" "$new_pw" \
+            | api_curl -sS --max-time 15 -o "$body" -w '%{http_code}' \
+                -X POST http://127.0.0.1:8080/v1/auth/change-password \
+                -H "@${auth_file}" \
+                -H 'Content-Type: application/json' \
+                --data-binary @- 2>/dev/null || true)"
+    fi
+    rm -f "$auth_file"
     if [ "$code" != "200" ] || ! grep -q '"ok":true' "$body" 2>/dev/null; then
         bad "first-login password change (HTTP ${code:-no-response})"
         return 1
@@ -941,9 +1017,10 @@ check_node_visible() {
         return 1
     fi
     for i in $(seq 1 75); do
-        code="$(curl -sS --max-time 10 -o "$out" -w '%{http_code}' -X POST http://127.0.0.1:8080/v1/nodes \
-            -H "Authorization: Bearer ${TOKEN}" \
-            -H 'Content-Type: application/json' -d '{}' 2>/dev/null || true)"
+        code="$(printf 'Authorization: Bearer %s\n' "$TOKEN" \
+            | api_curl -sS --max-time 10 -o "$out" -w '%{http_code}' -X POST "$(api_url /v1/nodes)" \
+                -H @- \
+                -H 'Content-Type: application/json' -d '{}' 2>/dev/null || true)"
         body="$(cat "$out" 2>/dev/null || true)"
         if printf '%s' "$body" | grep -q '"node_id"'; then
             record "NODES_HTTP=${code}"
@@ -975,8 +1052,11 @@ check_node_visible() {
 }
 
 check_webui() {
-    local url="${1:-http://127.0.0.1:8080/}" out=/tmp/fresh-host-ui.html code
-    code="$(http_code "$url" "$out")"
+    local url="${1:-${API_SCHEME}://127.0.0.1:${API_PORT}/}" out=/tmp/fresh-host-ui.html code ca=""
+    case "$url" in
+        https://*) [ "$API_SCHEME" = "https" ] && ca="$API_CACERT" ;;
+    esac
+    code="$(http_code "$url" "$out" "$ca")"
     if [ "$code" = "200" ] && grep -qi '<!doctype html>' "$out" 2>/dev/null; then
         ok "WebUI served on ${url}"
     else
@@ -1002,6 +1082,158 @@ check_metrics() {
             bad "${name} /metrics is HTTP ${code:-no-response} on :${port}"
         fi
     done
+}
+
+# Assert the D7 default TLS edge: certificate validity/modes, HTTPS UI,
+# HSTS, Secure cookie, and (nginx mode) the :80 redirect and wss proxy config.
+# mode=nginx is the install.sh edge; mode=quick is the binary-served [http_tls]
+# listener installed by quick-install.sh.
+check_tls_edge() {
+    local mode="${1:-nginx}"
+    local cert=/etc/chv/certs/edge.crt key=/etc/chv/certs/edge.key ca=/etc/chv/certs/ca.crt
+    local cert_stat key_stat expect_key san code headers body out
+    section "TLS edge (${mode}, D7 default)"
+
+    if [ -s "$cert" ] && [ -s "$key" ] && [ -s "$ca" ]; then
+        ok "edge certificate material present (${cert}, ${key}, ${ca})"
+    else
+        bad "edge certificate material missing (${cert}, ${key}, or ${ca})"
+        return 1
+    fi
+    cert_stat="$(stat -c '%a %U:%G' "$cert" 2>/dev/null || true)"
+    key_stat="$(stat -c '%a %U:%G' "$key" 2>/dev/null || true)"
+    record "TLS_EDGE_CERT_STAT=${cert_stat:-missing}"
+    record "TLS_EDGE_KEY_STAT=${key_stat:-missing}"
+    if [ "$cert_stat" = "644 root:root" ]; then
+        ok "edge certificate is 0644 root:root"
+    else
+        bad "edge certificate mode/owner is '${cert_stat:-missing}', expected 644 root:root"
+    fi
+    if [ "$mode" = "nginx" ]; then
+        expect_key="600 root:root"
+    else
+        expect_key="640 root:chv"
+    fi
+    if [ "$key_stat" = "$expect_key" ]; then
+        ok "edge private key is ${expect_key}"
+    else
+        bad "edge private key mode/owner is '${key_stat:-missing}', expected ${expect_key}"
+    fi
+    if openssl x509 -in "$cert" -noout -checkend 0 >/dev/null 2>&1; then
+        ok "edge certificate is unexpired and parseable"
+    else
+        bad "edge certificate is expired or unparseable"
+    fi
+    if openssl pkey -in "$key" -noout >/dev/null 2>&1; then
+        ok "edge private key is parseable"
+    else
+        bad "edge private key is unparseable"
+    fi
+    if openssl verify -CAfile "$ca" "$cert" >/dev/null 2>&1; then
+        ok "edge certificate chains to the CHV CA"
+    else
+        bad "edge certificate does not chain to the CHV CA"
+    fi
+    san="$(openssl x509 -in "$cert" -noout -ext subjectAltName 2>/dev/null || true)"
+    record "TLS_EDGE_SAN=$(printf '%s' "$san" | tr '\n' ' ')"
+    if printf '%s' "$san" | grep -q 'DNS:localhost' \
+        && printf '%s' "$san" | grep -q 'IP Address:127.0.0.1'; then
+        ok "edge certificate covers localhost and 127.0.0.1"
+    else
+        bad "edge certificate lacks localhost/127.0.0.1 SANs"
+    fi
+
+    if ss -ltnH 2>/dev/null | awk '$4 ~ /:443$/ { found = 1 } END { exit !found }'; then
+        ok "TLS listener active on :443"
+    else
+        bad "no listener on :443"
+    fi
+
+    body=/tmp/fresh-host-tls-ui.html
+    code="$(curl -sS --max-time 10 --cacert "$ca" -o "$body" -w '%{http_code}' https://127.0.0.1/ 2>/dev/null || true)"
+    if [ "$code" = "200" ] && grep -qi '<!doctype html>' "$body" 2>/dev/null; then
+        ok "WebUI served over HTTPS on https://127.0.0.1/ (CHV CA verified)"
+    else
+        bad "WebUI not served over HTTPS (HTTP ${code:-no-response})"
+    fi
+    headers="$(curl -sSI --max-time 10 --cacert "$ca" https://127.0.0.1/ 2>/dev/null || true)"
+    if printf '%s' "$headers" | grep -qi '^strict-transport-security:.*max-age=31536000'; then
+        ok "HTTPS response carries HSTS (Strict-Transport-Security)"
+    else
+        bad "HTTPS response lacks Strict-Transport-Security"
+    fi
+
+    # Secure cookie parity: browser login through the TLS edge must set the
+    # HttpOnly session cookie with Secure (CHV_COOKIE_SECURE=1 managed by the
+    # installer in /etc/chv/webui.env).
+    out=/tmp/fresh-host-tls-login.headers
+    if [ -n "${ADMIN_PW:-}" ]; then
+        code="$(printf '{"username":"admin","password":"%s"}' "$ADMIN_PW" \
+            | curl -sS --max-time 15 --cacert "$ca" -D "$out" -o /dev/null -w '%{http_code}' \
+                -X POST https://127.0.0.1/v1/auth/login \
+                -H 'Content-Type: application/json' \
+                --data-binary @- 2>/dev/null || true)"
+        if [ "$code" = "200" ] && grep -qi '^set-cookie:.*chv_session=.*; Secure' "$out" 2>/dev/null; then
+            ok "login over HTTPS sets Secure HttpOnly session cookie"
+        else
+            bad "login over HTTPS did not set a Secure chv_session cookie (HTTP ${code:-no-response})"
+        fi
+        if grep -qi '^set-cookie:.*chv_session=.*HttpOnly' "$out" 2>/dev/null \
+            && grep -qi '^set-cookie:.*chv_session=.*SameSite=Strict' "$out" 2>/dev/null; then
+            ok "session cookie keeps HttpOnly and SameSite=Strict"
+        else
+            bad "session cookie lost HttpOnly/SameSite=Strict"
+        fi
+    else
+        bad "cannot assert Secure cookie through TLS edge (no admin password)"
+    fi
+
+    if [ "$mode" = "nginx" ]; then
+        out=/tmp/fresh-host-redirect.headers
+        code="$(curl -sS --max-time 10 -D "$out" -o /dev/null -w '%{http_code}' http://127.0.0.1/ 2>/dev/null || true)"
+        if [ "$code" = "301" ] && grep -qi '^location: https://' "$out" 2>/dev/null; then
+            ok ":80 redirects to HTTPS with 301"
+        else
+            bad ":80 does not redirect to HTTPS with 301 (HTTP ${code:-no-response})"
+        fi
+        if command -v nginx >/dev/null 2>&1; then
+            out=/tmp/fresh-host-nginx-T.conf
+            nginx -T >"$out" 2>/dev/null || true
+            if grep -Fq 'listen 443 ssl;' "$out" \
+                && grep -Fq 'ssl_protocols TLSv1.2 TLSv1.3;' "$out" \
+                && grep -Fq 'add_header Strict-Transport-Security "max-age=31536000" always;' "$out" \
+                && grep -Fq 'return 301 https://$host$request_uri;' "$out"; then
+                ok "nginx site config has TLS :443, HSTS, and :80 redirect"
+            else
+                bad "nginx site config is missing TLS :443/HSTS/redirect directives"
+            fi
+            if grep -Fq 'map $http_upgrade $connection_upgrade' "$out" \
+                && grep -Fq 'proxy_set_header Upgrade $http_upgrade;' "$out" \
+                && grep -Fq 'proxy_set_header Connection $connection_upgrade;' "$out" \
+                && grep -Fq 'location ~ ^/ws/vms/' "$out" \
+                && grep -Fq 'proxy_set_header X-Forwarded-Proto $scheme;' "$out"; then
+                ok "wss:// console proxy configured through the TLS edge"
+            else
+                bad "nginx wss:// console proxy/Upgrade/forwarded-proto config missing"
+            fi
+        else
+            bad "nginx unavailable to assert wss:// proxy configuration"
+        fi
+    else
+        if [ -f /etc/chv/webui.env ] && grep -qx 'CHV_COOKIE_SECURE=1' /etc/chv/webui.env; then
+            ok "webui.env pins CHV_COOKIE_SECURE=1 for the binary TLS listener"
+        else
+            bad "webui.env does not pin CHV_COOKIE_SECURE=1"
+        fi
+        if grep -Eq '^[[:space:]]*\[http_tls\]' /etc/chv/controlplane.toml 2>/dev/null \
+            && grep -Fq 'http_bind = "0.0.0.0:443"' /etc/chv/controlplane.toml 2>/dev/null \
+            && grep -Fq 'server_cert_path = "/etc/chv/certs/edge.crt"' /etc/chv/controlplane.toml 2>/dev/null; then
+            ok "controlplane.toml enables [http_tls] on 0.0.0.0:443 with edge.crt"
+        else
+            bad "controlplane.toml lacks the default [http_tls] :443 configuration"
+        fi
+        record "WSS_CONSOLE=unavailable-on-binary-path (documented #447 boundary; no nginx edge)"
+    fi
 }
 
 assert_binary_build_line() {
@@ -1035,7 +1267,7 @@ check_binaries_version() {
 
 check_bringup() {
     local encryption_mode="${1:-candidate}"
-    local webui_url="${2:-http://127.0.0.1:8080/}"
+    local webui_url="${2:-${API_SCHEME}://127.0.0.1:${API_PORT}/}"
     local expected_node_version="${3:-}"
     section "bring-up contract"
     wait_units_active 180 || true
@@ -1050,7 +1282,7 @@ check_bringup() {
 
 check_chv_ports_free() {
     local port
-    for port in 8080 8443 8444 9101 9102 9103 9901; do
+    for port in 443 8080 8443 8444 9101 9102 9103 9901; do
         if ss -ltnH 2>/dev/null | awk -v p=":${port}" '$4 ~ p "$" { found = 1 } END { exit !found }'; then
             bad "listener on :${port} remains after uninstall"
         else
@@ -1217,8 +1449,7 @@ fi
 check_bringup candidate http://127.0.0.1:8080/ "$CANDIDATE_VERSION"
 check_credential_persistence
 check_binaries_version "$CANDIDATE_VERSION" "$CANDIDATE_SHA"
-section "WebUI edge"
-wait_http_200 "nginx edge serves the WebUI" http://127.0.0.1/ /tmp/fresh-host-edge.html 60 || true
+check_tls_edge nginx
 
 section "uninstall (software removed, data preserved)"
 bash "$QUICK_INSTALL_LOCAL" --uninstall > /var/fresh-host-uninstall.log 2>&1
@@ -1239,7 +1470,7 @@ for u in chv-controlplane chv-agent chv-stord chv-nwd; do
     fi
 done
 check_chv_ports_free
-for p in /etc/chv/controlplane.toml /var/lib/chv/controlplane.db /etc/chv/encryption.key /etc/chv/encryption.env; do
+for p in /etc/chv/controlplane.toml /var/lib/chv/controlplane.db /etc/chv/encryption.key /etc/chv/encryption.env /etc/chv/certs/edge.crt /etc/chv/certs/edge.key /etc/chv/webui.env; do
     if [ -e "$p" ]; then ok "uninstall preserved ${p}"; else bad "uninstall removed ${p}"; fi
 done
 for p in /opt/chv/ui /usr/local/share/chv/migrations /etc/nginx/sites-enabled/chv; do
@@ -1404,21 +1635,29 @@ probe_pw="$(openssl rand -hex 12)"
 
 api_user_list() {
     local body=/tmp/fresh-host-users.json code
-    code="$(curl -sS --max-time 10 -o "$body" -w '%{http_code}' \
-        -X POST http://127.0.0.1:8080/v1/users \
-        -H "Authorization: Bearer ${TOKEN}" \
-        -H 'Content-Type: application/json' -d '{}' 2>/dev/null || true)"
+    code="$(printf 'Authorization: Bearer %s\n' "$TOKEN" \
+        | curl -sS --max-time 10 -o "$body" -w '%{http_code}' \
+            -X POST http://127.0.0.1:8080/v1/users \
+            -H @- \
+            -H 'Content-Type: application/json' -d '{}' 2>/dev/null || true)"
     record "USERS_HTTP=${code}"
     cat "$body" 2>/dev/null || true
 }
 
 create_probe_user() {
-    local body=/tmp/fresh-host-create-user.json code
-    code="$(curl -sS --max-time 15 -o "$body" -w '%{http_code}' \
-        -X POST http://127.0.0.1:8080/v1/users/create \
-        -H "Authorization: Bearer ${TOKEN}" \
-        -H 'Content-Type: application/json' \
-        --data-binary "{\"username\":\"${PROBE_USER}\",\"password\":\"${probe_pw}\",\"role\":\"operator\",\"display_name\":\"Fresh Host Upgrade Probe\"}" 2>/dev/null || true)"
+    local body=/tmp/fresh-host-create-user.json code auth_file
+    auth_file="$(make_auth_header_file "$TOKEN")" || {
+        bad "failed to stage upgrade-probe auth header"
+        return 1
+    }
+    code="$(printf '{"username":"%s","password":"%s","role":"operator","display_name":"Fresh Host Upgrade Probe"}' \
+        "$PROBE_USER" "$probe_pw" \
+        | curl -sS --max-time 15 -o "$body" -w '%{http_code}' \
+            -X POST http://127.0.0.1:8080/v1/users/create \
+            -H "@${auth_file}" \
+            -H 'Content-Type: application/json' \
+            --data-binary @- 2>/dev/null || true)"
+    rm -f "$auth_file"
     if [ "$code" = "200" ] && grep -q "\"username\":\"${PROBE_USER}\"" "$body" 2>/dev/null; then
         ok "created identifiable operator account ${PROBE_USER}"
         return 0
@@ -1618,6 +1857,7 @@ else
     tail -n 30 /var/fresh-host-quick.log >>"$OUT"
     finish
 fi
+detect_api_mode_from_config
 if [ "$QUICK_VERSION" = "$CANDIDATE_VERSION" ] \
     || [ "${QUICK_INSTALL_CANDIDATE:-0}" = "1" ]; then
     # A manual run may point the quick leg at the candidate itself, and a
@@ -1626,17 +1866,29 @@ if [ "$QUICK_VERSION" = "$CANDIDATE_VERSION" ] \
     # Only a strictly older release may use the weaker previous-mode
     # assertion; the workflow sets --quick-install-candidate for the exact
     # tag it is qualifying.
+    if [ "$API_SCHEME" != "https" ]; then
+        bad "quick installer did not enable the default TLS listener"
+    fi
     check_bringup
     check_credential_persistence
+    check_tls_edge quick
 elif [ "$(printf '%s\n%s\n' "$QUICK_VERSION" "$CANDIDATE_VERSION" | sort -V | head -1)" = "$QUICK_VERSION" ]; then
     # QUICK_VERSION sorts strictly before the candidate: a previous release,
     # whose dedicated-key path logs nothing, so only the absence of the
-    # fallback warning can be asserted.
+    # fallback warning can be asserted. It also predates the D7 TLS default,
+    # so its plaintext preserved-config surface is expected here and is not a
+    # failure of the candidate; the candidate TLS edge is asserted above and
+    # in the tarball install leg.
+    record "QUICK_TLS_EDGE=previous-release (D7 default introduced by candidate; not asserted for ${QUICK_VERSION})"
     check_bringup previous
 else
     # Newer than the candidate (manual misuse): assert the full candidate
     # contract rather than silently weakening it.
+    if [ "$API_SCHEME" != "https" ]; then
+        bad "quick installer did not enable the default TLS listener"
+    fi
     check_bringup
+    check_tls_edge quick
 fi
 # RC binaries report the base version from VERSION (release.yml takes the
 # -rc.N suffix from the tag), so compare against 0.4.0 for a 0.4.0-rc.1 run.

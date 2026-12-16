@@ -18,6 +18,9 @@ ExecStart=/usr/bin/chv-controlplane /etc/chv/controlplane.toml
 # absence (e.g., before install.sh has run). Legacy hosts whose file still
 # contains CHV_ENCRYPTION_KEY=... keep working until the installer migrates it.
 EnvironmentFile=-/etc/chv/encryption.env
+# Optional Web UI edge/binary TLS flags managed by install.sh/quick-install.sh
+# (e.g. CHV_COOKIE_SECURE=1). Leading '-' tolerates absence on plaintext hosts.
+EnvironmentFile=-/etc/chv/webui.env
 Restart=on-failure
 RestartSec=5
 KillMode=mixed
@@ -28,6 +31,11 @@ LogsDirectory=chv
 
 # Security hardening
 NoNewPrivileges=true
+# The binary-served TLS default ([http_tls] on :443, quick-install/package
+# shape) binds a privileged port as the non-root chv user. Keep the cap set
+# minimal: only CAP_NET_BIND_SERVICE.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 ProtectSystem=strict
 ProtectHome=true
 ReadWritePaths=/run/chv/controlplane /var/lib/chv

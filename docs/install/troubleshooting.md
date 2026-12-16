@@ -10,8 +10,8 @@ tier. Release and path tiers are in
 |---|---|---|
 | `install.sh` exits: `Expected exactly one interface to own the default gateway 10.200.0.1` | `ip -o -4 addr show \| grep '10.200.0.1/'` | Remove the legacy `chvbr0` and CHV's persisted network files, then restart nwd/agent. `--wipe` only if expendable. [Detail](#gateway-owner-conflict) |
 | `Interface ens19 not found — bridge created without upstream port`, or guests have no egress | `ip link show ens19`; `sysctl net.ipv4.ip_forward` | Only the legacy `NO_SEED` path uses the uplink name. Set `INSTALL_CHV_BRIDGE_IFACE`, or use the default seeded path. Check `NO_BRIDGE` and the host firewall. [Detail](#legacy-uplink-interface-and-guest-egress) |
-| A service fails with `Address already in use` on 80, 8080, 8443, 8444, 9101, 9102, 9103, or 9901 | `sudo ss -ltnp \| grep -E ':(80\|8080\|8443\|8444\|9101\|9102\|9103\|9901)\b'` | Stop or rebind the conflicting listener. `install.sh` uses loopback `:8080` behind nginx `:80`; `quick-install.sh` uses `0.0.0.0:8080` with no nginx. [Detail](#port-already-in-use) |
-| UI returns 404 or a blank page | `curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/` | Package mode: enable `[webui]` and set the right `dir`; ensure the edge proxies to the control plane. [Detail](#web-ui-returns-404) |
+| A service fails with `Address already in use` on 80, 443, 8080, 8443, 8444, 9101, 9102, 9103, or 9901 | `sudo ss -ltnp \| grep -E ':(80\|443\|8080\|8443\|8444\|9101\|9102\|9103\|9901)\b'` | Stop or rebind the conflicting listener. `install.sh` uses loopback `:8080` behind nginx TLS `:443` (`:80` redirect); `quick-install.sh` uses binary `[http_tls]` on `0.0.0.0:443` with no nginx (plaintext `:8080` only with explicit opt-out/preserved config). [Detail](#port-already-in-use) |
+| UI returns 404, a blank page, or a TLS certificate warning | `curl -sS --cacert /etc/chv/certs/ca.crt -o /dev/null -w '%{http_code}\n' https://127.0.0.1/` for all-in-one/quick-install/package paths (multi-host `--role=control-plane` uses `--cacert /etc/chv/pki/cp-server-ca.crt`), and `http://127.0.0.1:8080/` for the loopback backend | Trust the generated CHV CA (`/etc/chv/certs/ca.crt`; on the multi-host control-plane role trust `/etc/chv/pki/cp-server-ca.crt`, which signs its edge cert) or supply `INSTALL_CHV_TLS_CERT`/`INSTALL_CHV_TLS_KEY`; never use `curl -k`. Package mode: enable `[webui]`, set the right `dir`, and ensure the edge/cert paths are valid. [Detail](#web-ui-returns-404) |
 | Login page loads but API calls return 401/403, often `PASSWORD_CHANGE_REQUIRED` | `stat -c '%a %U:%G' /etc/chv/initial_admin_password` | Rotate the seeded admin password in the UI first. The API login returns a bearer token; the browser login sets an HttpOnly cookie. [Detail](#login-page-loads-but-api-returns-401-or-403) |
 | Node never enrolls; node list stays empty | `journalctl -u chv-agent -n 100`; `ls -l /etc/chv/bootstrap.token` | Check the token path, content, and mode, then the CA, `control_plane_addr`, control-plane health, and unit order. [Detail](#agent-not-enrolled) |
 | Installer aborts during GPG verification | Key and fingerprint; `gpg --verify <tarball>.sha256.sig <tarball>.sha256` | Use the correct release key, or omit the key for checksum-only (unsigned) verification. [Detail](#gpg-verification-abort) |
@@ -118,39 +118,51 @@ that does not route the `10.200.0.0/24` subnet. The installer warns when
 The bind is fatal, not a warning. List the listeners:
 
 ```bash
-sudo ss -ltnp | grep -E ':(80|8080|8443|8444|9101|9102|9103|9901)\b'
+sudo ss -ltnp | grep -E ':(80|443|8080|8443|8444|9101|9102|9103|9901)\b'
 ```
 
 | Port | `install.sh` | `quick-install.sh` |
 |---|---|---|
-| 80 | nginx edge, `0.0.0.0` | not used |
-| 8080 | control plane, `127.0.0.1` | control plane, `0.0.0.0`, plain HTTP |
+| 80 | nginx plaintext redirect to HTTPS (`0.0.0.0`) | not used |
+| 443 | nginx TLS edge (`0.0.0.0`) | binary `[http_tls]` listener (`0.0.0.0`) |
+| 8080 | control plane, `127.0.0.1` (plaintext upstream) | explicit `INSTALL_CHV_PLAINTEXT_HTTP=1` opt-out or preserved pre-D7 config (`0.0.0.0`) |
 | 8443 | control-plane gRPC, loopback | same |
 | 8444 | agent console, loopback | same |
 | 9103 / 9901 / 9101 / 9102 | control plane / agent / stord / nwd metrics, loopback | same |
 
 Stop the conflicting service, or change the listener in the relevant config
 (`http_bind`, `grpc_bind`, `metrics_bind`) and restart. For `install.sh`, keep
-`:8080` on loopback; the supported front door is nginx on `:80`. Do not move
-the quick path's `:8080` onto an untrusted network: it has no TLS edge. See
-[DEPLOYMENT § Default Ports](../DEPLOYMENT.md#default-ports).
+`:8080` on loopback; the supported front door is nginx on `:443` (with `:80`
+redirecting to HTTPS). The quick path defaults to binary-served HTTPS on
+`:443`; only an explicit plaintext opt-out or preserved plaintext config binds
+`:8080` on `0.0.0.0`, and that must never be exposed to untrusted networks.
+See [DEPLOYMENT § Default Ports](../DEPLOYMENT.md#default-ports).
 
 ## Web UI returns 404
 
-First determine whether the control plane or the edge is at fault:
+First determine whether the control plane or the edge is at fault. On an
+`install.sh` host the backend is loopback HTTP; on a default `quick-install.sh`
+or package binary-TLS host the listener itself is HTTPS on `:443`:
 
 ```bash
+# install.sh loopback backend / explicit plaintext quick path:
 curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/
+# default TLS edge or binary [http_tls] listener (never use -k):
+# all-in-one/quick-install/package paths use /etc/chv/certs/ca.crt; a
+# multi-host control-plane role edge is signed by /etc/chv/pki/cp-server-ca.crt.
+curl -sS --cacert /etc/chv/certs/ca.crt -o /dev/null -w '%{http_code}\n' https://127.0.0.1/
 ```
 
 If this host uses the nginx edge (`install.sh` or a manual package edge), also
-inspect the proxy config:
+inspect the proxy and certificate configuration and verify nginx accepts it:
 
 ```bash
-sudo nginx -T | grep -n 'proxy_pass'
+sudo nginx -T | grep -nE 'proxy_pass|ssl_certificate|listen 443'
+sudo nginx -t
 ```
 
-`quick-install.sh` hosts have no nginx; skip that check there.
+`quick-install.sh` hosts have no nginx; skip those checks there and verify
+`[http_tls]` in `/etc/chv/controlplane.toml` plus `/etc/chv/webui.env`.
 
 - `:8080` returns `404`: the control plane is not serving static assets.
   Serving is opt-in in package mode and disabled by default:
@@ -170,8 +182,18 @@ sudo nginx -T | grep -n 'proxy_pass'
 
   Then `sudo systemctl restart chv-controlplane` and re-check `:8080`.
 
-- `:8080` serves the UI but `:80` does not: fix the edge. The binary serves
-  the UI; nginx is proxy-only. `sudo nginx -t && sudo systemctl restart nginx`.
+- `:8080` (or the binary HTTPS listener on `:443`) serves the UI but the
+  HTTPS edge does not: fix the edge certificate/configuration. The binary
+  serves the UI; nginx is proxy-only. `sudo nginx -t && sudo systemctl restart
+  nginx`. A `:80` request is expected to return a 301 to HTTPS under D7.
+- Browser TLS warning / `curl` certificate error: use
+  `--cacert /etc/chv/certs/ca.crt` (all-in-one, quick-install, and package
+  paths), install/trust the CHV CA on the client, or supply an operator
+  certificate through `INSTALL_CHV_TLS_CERT`/`INSTALL_CHV_TLS_KEY`. On a
+  multi-host `--role=control-plane` host the generated edge certificate is
+  signed by the control-plane server CA `/etc/chv/pki/cp-server-ca.crt`; trust
+  that CA (or the issuer of an operator-supplied certificate) instead, not
+  `/etc/chv/certs/ca.crt`. Do not bypass verification with `-k`.
 
 The two trees are not interchangeable: `install.sh` writes `/opt/chv/ui` and
 `/usr/local/share/chv/migrations`; packages ship `/usr/share/chv/ui` and
@@ -230,11 +252,16 @@ systemctl status chv-controlplane
 ss -ltnp | grep 8443
 curl -fsS http://127.0.0.1:8080/health
 grep -n 'control_plane_addr\|bootstrap_token_path' /etc/chv/agent.toml
-ls -l /etc/chv/certs/ca.crt
+ls -l /etc/chv/certs/ca.crt          # all-in-one/quick-install/package paths
+ls -l /etc/chv/pki/cp-server-ca.crt  # multi-host node (--control-plane-ca-cert)
 ```
 
 `:8443` is the control-plane gRPC listener, not an HTTP endpoint; use the
-loopback HTTP `/health` check on `:8080`.
+loopback HTTP `/health` check on `:8080` for `install.sh`, or
+`curl --cacert /etc/chv/certs/ca.crt https://127.0.0.1/health` for the default
+binary-served TLS path on all-in-one/quick-install/package hosts (never `-k`).
+For the multi-host control-plane role, the UI edge is signed by
+`/etc/chv/pki/cp-server-ca.crt`; use that as `--cacert` when checking it.
 
 Common causes:
 

@@ -44,6 +44,20 @@ controlplane:
     server_key_path: /etc/chv/certs/server.key
     client_ca_path: /etc/chv/certs/ca.crt
 
+  # Optional binary-served TLS listener (D7 default on the quick-install /
+  # [webui] no-edge path): binds http_bind on 0.0.0.0:443 with the edge cert.
+  # Not set by scripts/install.sh, which terminates TLS in nginx on :443 and
+  # keeps the binary on plaintext loopback 127.0.0.1:8080.
+  # http_tls:
+  #   server_cert_path: /etc/chv/certs/edge.crt
+  #   server_key_path: /etc/chv/certs/edge.key
+
+  # Web UI served by the binary itself (#447). Disabled by default in the
+  # packaged example; scripts/install.sh and scripts/quick-install.sh enable it.
+  webui:
+    enabled: false
+    dir: /usr/share/chv/ui
+
 # ---------------------------------------------------------------------------
 # Node Agent
 # ---------------------------------------------------------------------------

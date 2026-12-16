@@ -21,17 +21,23 @@ local git history (`git log --all`, not a shallow checkout):
 3. every pre-#334 `cat > /etc/systemd/system/<unit> <<'EOF'` heredoc body in
    the historical root `install.sh` and `scripts/install.sh`.
 
-The current result is **69 distinct `(unit, sha256)` entries**:
+The current result is **70 distinct `(unit, sha256)` entries**:
 
-- **43** are file-history blobs: 41 from the two canonical unit directories
-  plus two standalone root `chv-agent.service` copies. A full
-  `git cat-file --batch` sweep of every blob reachable from `--all` found the
-  same file-backed set. Three of the 43 also appear as embedded installer
-  heredocs.
-- **26** are not any file blob in repository history. All 26 are validated as
-  exact embedded heredoc outputs from the root `install.sh` or
+- **44** are discovered through the validator's file-history sources: 42 from
+  the two canonical unit directories plus two standalone root
+  `chv-agent.service` copies. Three of the 44 also appear as embedded
+  installer heredocs.
+- **26** are not found through those file-history sources. All 26 are validated
+  as exact embedded heredoc outputs from the root `install.sh` or
   `scripts/install.sh`; together with the three dual-source entries, the
   installer heredoc corpus is 29 entries.
+
+The validator's final `git cat-file --batch` hash-presence sweep is a
+cross-check over every blob reachable from `--all`, not an independent source
+classification. Because the frozen fixture files themselves are tracked in git,
+that sweep matches all fixture blobs once committed (currently 70/0) and
+therefore cannot distinguish provenance classes; provenance remains the 44
+file-history plus 26 embedded-only classification above.
 
 `chv-monitor-agent.service` is deliberately excluded: it belongs to the
 separate monitor-agent package and was never installed by `install.sh` or

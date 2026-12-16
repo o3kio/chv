@@ -8,8 +8,12 @@
 # chv-agent console listener behind the edge's /ws/ proxy — then
 # smoke-tests the single-listener shape end to end.
 #
-# Assertions (all against the edge's single :80 listener):
-#   1. GET /                      -> 200, HTML shell, no-cache header
+# Assertions (all against the edge's TLS default front door on :443; :80 only
+# redirects to HTTPS, D7):
+#   0. GET http://127.0.0.1:80/   -> 301 Location https://... (redirect only)
+#   1. GET /                      -> 200 over HTTPS, HTML shell, no-cache header,
+#                                    HSTS header (Strict-Transport-Security)
+#      login via BFF /v1/auth/login -> Secure HttpOnly SameSite session cookie
 #   2. GET /_app/immutable/...    -> 200, 1-year immutable cache header
 #   3. GET /observability         -> 200, HTML shell (hard-load, the
 #                                    #447 review rename)
@@ -36,11 +40,12 @@
 #                                    query-string form is ignored.
 #
 # All requests run from INSIDE the stack container (engine exec,
-# 127.0.0.1:80): host-side port publishing is unreliable on locked-down
-# hosts (rootless podman without routed netns access), and the leg's
-# contract is the edge's single listener, not the host mapping. The
-# published host port (WEBUI_SMOKE_PORT) remains as a debugging
-# convenience on hosts where it works.
+# https://127.0.0.1 verified with /etc/chv/certs/ca.crt — never -k):
+# host-side port publishing is unreliable on locked-down hosts (rootless
+# podman without routed netns access), and the leg's contract is the
+# edge's single TLS front door, not the host mapping. The published host
+# ports (WEBUI_SMOKE_PORT / WEBUI_SMOKE_TLS_PORT) remain a debugging
+# convenience on hosts where they work.
 #
 # Usage: ./scripts/package/smoke-webui.sh [packages_dir]
 #   packages_dir defaults to dist/packages (make package-deb output).
@@ -57,8 +62,11 @@
 #                       packages were built on a glibc-newer host — the
 #                       release.yml ubuntu-22.04 build pin exists for
 #                       exactly this reason).
-#   WEBUI_SMOKE_PORT  - host port mapped to the edge's :80 for manual
-#                       debugging (default 18080; assertions do not
+#   WEBUI_SMOKE_PORT  - host port mapped to the edge's :80 redirect for
+#                       manual debugging (default 18080; assertions do not
+#                       depend on it).
+#   WEBUI_SMOKE_TLS_PORT - host port mapped to the edge's :443 for manual
+#                       debugging (default 18443; assertions do not
 #                       depend on it).
 #   IMAGE              - image tag (default chv-webui-smoke:<version>).
 #   PACKAGE_VERSION    - exact package version to smoke (the CI
@@ -76,6 +84,7 @@ PKGDIR="${1:-${REPO_ROOT}/dist/packages}"
 
 CONTAINER_ENGINE="${CONTAINER_ENGINE:-docker}"
 WEBUI_SMOKE_PORT="${WEBUI_SMOKE_PORT:-18080}"
+WEBUI_SMOKE_TLS_PORT="${WEBUI_SMOKE_TLS_PORT:-18443}"
 
 ERRORS=0
 
@@ -136,11 +145,13 @@ CONTAINER="chv-webui-smoke-$$"
 # entrypoint — never the whole repo tree) ------------------------------------
 
 CONTEXT="$(mktemp -d)"
+TMP="$(mktemp -d)"
 cleanup() {
     "${CONTAINER_ENGINE}" rm -f "${CONTAINER}" > /dev/null 2>&1 || true
     rm -rf "${CONTEXT}" "${TMP:-}"
 }
 trap cleanup EXIT
+chmod 700 "${CONTEXT}" "${TMP}"
 cp "${REPO_ROOT}/packaging/container/Dockerfile.webui-smoke" "${CONTEXT}/Dockerfile"
 cp "${REPO_ROOT}/packaging/container/webui-smoke-entrypoint.sh" "${CONTEXT}/"
 cp "${CONTROLPLANE_DEB}" "${NODE_DEB}" "${CONTEXT}/"
@@ -165,30 +176,40 @@ fi
 # --- run ---------------------------------------------------------------------
 
 ADMIN_PASSWORD="$(openssl rand -base64 18 | tr -d '\n' | tr '+/' '-_')"
+ADMIN_ENV="${TMP}/admin.env"
+(
+    umask 077
+    printf 'CHV_SMOKE_ADMIN_PASSWORD=%s\n' "${ADMIN_PASSWORD}" > "${ADMIN_ENV}"
+) || { echo "ERROR: failed to stage the smoke admin credential" >&2; exit 1; }
+chmod 600 "${ADMIN_ENV}"
 
 # The host port publish is a DEBUGGING convenience only (assertions run
 # in-container); on hosts where publishing fails (locked-down rootless
-# setups), fall back to running unpublished rather than aborting.
-info "running ${CONTAINER} (edge on container :80; host debug port ${WEBUI_SMOKE_PORT})"
+# setups), fall back to running unpublished rather than aborting. The
+# credential is passed with --env-file, never on the engine command line.
+info "running ${CONTAINER} (TLS edge on container :443, redirect on :80; host debug ports ${WEBUI_SMOKE_PORT}/${WEBUI_SMOKE_TLS_PORT})"
 if ! "${CONTAINER_ENGINE}" run -d --rm --name "${CONTAINER}" \
     -p "127.0.0.1:${WEBUI_SMOKE_PORT}:80" \
-    -e "CHV_SMOKE_ADMIN_PASSWORD=${ADMIN_PASSWORD}" \
+    -p "127.0.0.1:${WEBUI_SMOKE_TLS_PORT}:443" \
+    --env-file "${ADMIN_ENV}" \
     "${IMAGE}" > /dev/null; then
     info "port publish unavailable on this host; running without -p (assertions are in-container)"
     "${CONTAINER_ENGINE}" run -d --rm --name "${CONTAINER}" \
-        -e "CHV_SMOKE_ADMIN_PASSWORD=${ADMIN_PASSWORD}" \
+        --env-file "${ADMIN_ENV}" \
         "${IMAGE}" > /dev/null
 fi
+rm -f "${ADMIN_ENV}"
 
 # --- request layer: curl from inside the stack container ---------------------
 # One request = one engine exec; headers and body come back on stdout
 # between ===HDRS=== / ===BODY=== markers (the container's /tmp holds
 # the intermediate files).
-TMP="$(mktemp -d)"
+
+EDGE_URL="https://127.0.0.1"
 
 edge_request() {
     "${CONTAINER_ENGINE}" exec "${CONTAINER}" bash -c '
-        curl -sS --max-time 10 -D /tmp/webui-smoke.h -o /tmp/webui-smoke.b "$@" 2>/dev/null || true
+        curl -sS --max-time 10 --cacert /etc/chv/certs/ca.crt -D /tmp/webui-smoke.h -o /tmp/webui-smoke.b "$@" 2>/dev/null || true
         printf "===HDRS===\n"
         cat /tmp/webui-smoke.h 2>/dev/null
         printf "===BODY===\n"
@@ -196,11 +217,60 @@ edge_request() {
     ' smoke "$@"
 }
 
+split_response() {
+    awk '/^===BODY===$/{exit} !/^===HDRS===$/{print}' "${TMP}/resp.raw" > "${TMP}/h"
+    awk 'f{print} /^===BODY===$/{f=1}' "${TMP}/resp.raw" > "${TMP}/b"
+}
+
 # do_request <url> [curl args...] -> ${TMP}/h (headers), ${TMP}/b (body)
 do_request() {
     edge_request "$@" > "${TMP}/resp.raw"
-    awk '/^===BODY===$/{exit} !/^===HDRS===$/{print}' "${TMP}/resp.raw" > "${TMP}/h"
-    awk 'f{print} /^===BODY===$/{f=1}' "${TMP}/resp.raw" > "${TMP}/b"
+    split_response
+}
+
+# Secret-bearing request: the optional Authorization header line and request
+# body travel on stdin and become root-only files inside the container, so
+# neither the host engine exec argv nor the container curl argv sees them.
+# Usage: <header> <body> <url> [nonsecret curl args...]
+# shellcheck disable=SC2016 # the single-quoted body runs inside the container
+edge_request_secret() {
+    local header="$1" body="$2"
+    shift 2
+    {
+        printf '%s\n' "$header"
+        printf '%s' "$body"
+    } | "${CONTAINER_ENGINE}" exec -i "${CONTAINER}" bash -c '
+        umask 077
+        auth_header=""
+        IFS= read -r auth_header || auth_header=""
+        body_file="$(mktemp /tmp/webui-smoke.body.XXXXXX)" || exit 1
+        hdr_file=""
+        cleanup_secret_files() {
+            rm -f "$body_file"
+            [ -z "$hdr_file" ] || rm -f "$hdr_file"
+        }
+        trap cleanup_secret_files EXIT
+        cat > "$body_file"
+        extra=()
+        if [ -n "$auth_header" ]; then
+            hdr_file="$(mktemp /tmp/webui-smoke.hdr.XXXXXX)" || exit 1
+            printf "%s\n" "$auth_header" > "$hdr_file"
+            extra+=(-H "@$hdr_file")
+        fi
+        if [ -s "$body_file" ]; then
+            extra+=(--data-binary "@$body_file")
+        fi
+        curl -sS --max-time 10 --cacert /etc/chv/certs/ca.crt -D /tmp/webui-smoke.h -o /tmp/webui-smoke.b "${extra[@]}" "$@" 2>/dev/null || true
+        printf "===HDRS===\n"
+        cat /tmp/webui-smoke.h 2>/dev/null
+        printf "===BODY===\n"
+        cat /tmp/webui-smoke.b 2>/dev/null
+    ' smoke "$@"
+}
+
+do_secret_request() {
+    edge_request_secret "$@" > "${TMP}/resp.raw"
+    split_response
 }
 
 container_logs() {
@@ -211,7 +281,7 @@ container_logs() {
 
 STACK_UP=0
 for _ in $(seq 1 90); do
-    if "${CONTAINER_ENGINE}" exec "${CONTAINER}" curl -sf "http://127.0.0.1:80/health" > /dev/null 2>&1; then
+    if "${CONTAINER_ENGINE}" exec "${CONTAINER}" curl -sf --cacert /etc/chv/certs/ca.crt "https://127.0.0.1/health" > /dev/null 2>&1; then
         STACK_UP=1
         break
     fi
@@ -223,10 +293,19 @@ if [ "${STACK_UP}" -ne 1 ]; then
     echo "[webui-smoke] RESULT: FAILED"
     exit 1
 fi
-pass "stack up: /health reachable through the edge"
+pass "stack up: /health reachable through the TLS edge"
 
-# 1. Console shell + no-cache ------------------------------------------------
+# 0. Plaintext :80 only redirects to HTTPS ------------------------------------
 do_request "http://127.0.0.1:80/"
+grep -qi '^HTTP/.* 301' "${TMP}/h" \
+    && pass "GET http://127.0.0.1:80/ -> 301" \
+    || error "GET http://127.0.0.1:80/ did not redirect with 301 (got: $(head -n1 "${TMP}/h"))"
+grep -qi '^location: https://' "${TMP}/h" \
+    && pass ":80 redirect targets https://" \
+    || error ":80 redirect is missing an https:// Location header"
+
+# 1. Console shell + no-cache + HSTS -----------------------------------------
+do_request "${EDGE_URL}/"
 grep -qi '^HTTP/.* 200' "${TMP}/h" \
     && pass "GET / -> 200" \
     || error "GET / did not return 200"
@@ -236,11 +315,14 @@ grep -qi '<!doctype html>' "${TMP}/b" \
 grep -qi '^cache-control: no-cache, no-store, must-revalidate' "${TMP}/h" \
     && pass "GET / index no-cache header" \
     || error "GET / missing no-cache cache-control (got: $(grep -i '^cache-control' "${TMP}/h" || echo none))"
+grep -qi '^strict-transport-security:.*max-age=31536000' "${TMP}/h" \
+    && pass "HTTPS edge carries HSTS header" \
+    || error "HTTPS edge missing Strict-Transport-Security header"
 
 # 2. Immutable asset ---------------------------------------------------------
 IMMUTABLE="$(sed -n 's/.*\(\/_app\/immutable\/[^"]*\).*/\1/p' "${TMP}/b" | head -n1)"
 if [ -n "${IMMUTABLE}" ]; then
-    do_request "http://127.0.0.1:80${IMMUTABLE}"
+    do_request "${EDGE_URL}${IMMUTABLE}"
     grep -qi '^HTTP/.* 200' "${TMP}/h" \
         && pass "immutable asset ${IMMUTABLE} -> 200" \
         || error "immutable asset ${IMMUTABLE} did not return 200"
@@ -252,7 +334,7 @@ else
 fi
 
 # 3. /observability hard-load ------------------------------------------------
-do_request "http://127.0.0.1:80/observability"
+do_request "${EDGE_URL}/observability"
 grep -qi '^HTTP/.* 200' "${TMP}/h" \
     && pass "GET /observability -> 200" \
     || error "GET /observability did not return 200"
@@ -261,7 +343,7 @@ grep -qi '<!doctype html>' "${TMP}/b" \
     || error "GET /observability did not serve the SPA shell"
 
 # 4. Reserved prefix: JSON 404, never the shell -------------------------------
-do_request "http://127.0.0.1:80/v1/definitely-not-a-route"
+do_request "${EDGE_URL}/v1/definitely-not-a-route"
 grep -qi '^HTTP/.* 404' "${TMP}/h" \
     && pass "GET /v1/<missing> -> 404" \
     || error "GET /v1/<missing> did not return 404"
@@ -270,25 +352,25 @@ grep -qi 'content-type: application/json' "${TMP}/h" \
     || error "reserved-prefix miss is not JSON (the SPA shell must never shadow API 404s)"
 
 # 4a. Internal management routes are never exposed through the edge ----------
-do_request "http://127.0.0.1:80/internal/bootstrap-token" \
+do_secret_request "" '{"token":"edge-must-not-reach-this"}' \
+    "${EDGE_URL}/internal/bootstrap-token" \
     -H 'Content-Type: application/json' \
-    -X POST \
-    -d '{"token":"edge-must-not-reach-this"}'
+    -X POST
 grep -qi '^HTTP/.* 404' "${TMP}/h" \
     && pass "POST /internal/bootstrap-token -> 404 (not proxied)" \
     || error "POST /internal/bootstrap-token was exposed through the edge (got: $(head -n1 "${TMP}/h"))"
 
 # 5. /metrics stays the admin-gated prometheus route --------------------------
-do_request "http://127.0.0.1:80/metrics"
+do_request "${EDGE_URL}/metrics"
 grep -qi '^HTTP/.* 401' "${TMP}/h" \
     && pass "GET /metrics unauthenticated -> 401 (route not shadowed by the UI)" \
     || error "GET /metrics unauthenticated did not return 401 (got: $(head -n1 "${TMP}/h"))"
 
 # 6. Login round-trip ----------------------------------------------------------
-do_request "http://127.0.0.1:80/api/v1/auth/login" \
+do_secret_request "" "$(printf '{"username":"admin","password":"%s"}' "${ADMIN_PASSWORD}")" \
+    "${EDGE_URL}/api/v1/auth/login" \
     -H 'Content-Type: application/json' \
-    -X POST \
-    -d "{\"username\":\"admin\",\"password\":\"${ADMIN_PASSWORD}\"}"
+    -X POST
 grep -qi '^HTTP/.* 200' "${TMP}/h" \
     && pass "POST /api/v1/auth/login -> 200" \
     || error "login did not return 200 (body: $(head -c 200 "${TMP}/b"))"
@@ -301,8 +383,8 @@ fi
 
 # 7. /api/v1/auth/me (with the bootstrap token) ------------------------------
 if [ -n "${TOKEN}" ]; then
-    do_request "http://127.0.0.1:80/api/v1/auth/me" \
-        -H "Authorization: Bearer ${TOKEN}"
+    do_secret_request "Authorization: Bearer ${TOKEN}" "" \
+        "${EDGE_URL}/api/v1/auth/me"
     grep -qi '^HTTP/.* 200' "${TMP}/h" \
         && pass "GET /api/v1/auth/me -> 200" \
         || error "GET /api/v1/auth/me did not return 200"
@@ -319,21 +401,21 @@ fi
 NEW_PASSWORD="webui-smoke-$(openssl rand -hex 8)"
 TOKEN2=""
 if [ -n "${TOKEN}" ]; then
-    do_request "http://127.0.0.1:80/v1/auth/change-password" \
-        -H "Authorization: Bearer ${TOKEN}" \
+    do_secret_request "Authorization: Bearer ${TOKEN}" \
+        "$(printf '{"current_password":"%s","new_password":"%s"}' "${ADMIN_PASSWORD}" "${NEW_PASSWORD}")" \
+        "${EDGE_URL}/v1/auth/change-password" \
         -H 'Content-Type: application/json' \
-        -X POST \
-        -d "{\"current_password\":\"${ADMIN_PASSWORD}\",\"new_password\":\"${NEW_PASSWORD}\"}"
+        -X POST
     grep -qi '^HTTP/.* 200' "${TMP}/h" \
         && pass "POST /v1/auth/change-password -> 200" \
         || error "change-password did not return 200 (body: $(head -c 200 "${TMP}/b"))"
 
     # The changed token's must_change_password claim is minted at issue
     # time — the flow re-logs-in for a clean one, like the UI does.
-    do_request "http://127.0.0.1:80/api/v1/auth/login" \
+    do_secret_request "" "$(printf '{"username":"admin","password":"%s"}' "${NEW_PASSWORD}")" \
+        "${EDGE_URL}/api/v1/auth/login" \
         -H 'Content-Type: application/json' \
-        -X POST \
-        -d "{\"username\":\"admin\",\"password\":\"${NEW_PASSWORD}\"}"
+        -X POST
     grep -qi '^HTTP/.* 200' "${TMP}/h" \
         && pass "re-login with the new password -> 200" \
         || error "re-login did not return 200 (body: $(head -c 200 "${TMP}/b"))"
@@ -345,16 +427,31 @@ if [ -n "${TOKEN}" ]; then
     fi
 fi
 
+# 7b. BFF login cookie is Secure behind the TLS edge (CHV_COOKIE_SECURE=1)
+if [ -n "${NEW_PASSWORD}" ]; then
+    do_secret_request "" "$(printf '{"username":"admin","password":"%s"}' "${NEW_PASSWORD}")" \
+        "${EDGE_URL}/v1/auth/login" \
+        -H 'Content-Type: application/json' \
+        -X POST
+    grep -qi '^set-cookie:.*chv_session=.*; Secure' "${TMP}/h" \
+        && pass "BFF login sets Secure chv_session cookie" \
+        || error "BFF login missing Secure chv_session cookie"
+    grep -qi '^set-cookie:.*chv_session=.*HttpOnly' "${TMP}/h" \
+        && grep -qi '^set-cookie:.*chv_session=.*SameSite=Strict' "${TMP}/h" \
+        && pass "BFF session cookie keeps HttpOnly and SameSite=Strict" \
+        || error "BFF session cookie lost HttpOnly/SameSite=Strict"
+fi
+
 # 8. API through the single listener -------------------------------------------
 # The BFF namespace the UI itself drives: JSON-body POSTs at /v1/*
 # (bff_router merged bare into the CP listener — ui/src/lib/bff/
 # endpoints.ts; the /api/v1/* namespace is the CP's own auth surface,
 # exercised by the login assertions above).
 if [ -n "${TOKEN2}" ]; then
-    do_request "http://127.0.0.1:80/v1/overview" \
-        -H "Authorization: Bearer ${TOKEN2}" \
+    do_secret_request "Authorization: Bearer ${TOKEN2}" '{}' \
+        "${EDGE_URL}/v1/overview" \
         -H 'Content-Type: application/json' \
-        -X POST -d '{}'
+        -X POST
     grep -qi '^HTTP/.* 200' "${TMP}/h" \
         && pass "POST /v1/overview -> 200 (BFF API through the edge)" \
         || error "POST /v1/overview did not return 200 (got: $(head -n1 "${TMP}/h"); body: $(head -c 200 "${TMP}/b"))"
@@ -363,7 +460,7 @@ if [ -n "${TOKEN2}" ]; then
         || error "overview response is not JSON"
 fi
 
-# 9. /ws/ console proxy reaches the agent --------------------------------------
+# 9. /ws/ console proxy reaches the agent over wss:// (TLS edge) ---------------
 # A websocket upgrade attempt with an invalid console token: the AGENT must
 # answer (401/403/400/404 for the bogus token/VM, or 101 if a console
 # existed) — an nginx 502/504 would mean the edge cannot reach the
@@ -371,7 +468,7 @@ fi
 # offered as the `Sec-WebSocket-Protocol` value (#660); a query-string token
 # is ignored. The JWT-shaped value reaches the token-validation branch rather
 # than the missing-token branch.
-do_request "http://127.0.0.1:80/ws/vms/smoke-node/smoke-vm/console" \
+do_request "${EDGE_URL}/ws/vms/smoke-node/smoke-vm/console" \
     -H 'Connection: Upgrade' \
     -H 'Upgrade: websocket' \
     -H 'Sec-WebSocket-Version: 13' \

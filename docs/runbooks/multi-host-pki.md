@@ -206,6 +206,14 @@ existing complete PKI instead of rotating the node CA. Release tarballs from
 the tarball layout is fully supported; the three-node qualification lane is
 still pending.
 
+The same role install brings up the nginx TLS edge (D7): the generated
+`/etc/chv/certs/edge.crt` is signed by `cp-server-ca.crt`, so browsers and
+`curl` verifying `https://<control-plane>/` trust
+`/etc/chv/pki/cp-server-ca.crt` (or the issuer of an operator-supplied
+`INSTALL_CHV_TLS_CERT`/`INSTALL_CHV_TLS_KEY` certificate). That is the same
+CA nodes pin as `control_plane_ca_cert_path`, distinct from the single-host
+all-in-one `/etc/chv/certs/ca.crt`.
+
 ## 4. Agent configuration
 
 `/etc/chv/agent.toml` *is* the agent table, so these keys are top-level

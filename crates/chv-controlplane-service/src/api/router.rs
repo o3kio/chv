@@ -26,7 +26,17 @@ async fn not_found_handler() -> (StatusCode, Json<serde_json::Value>) {
     )
 }
 
+/// Marker placed on requests by the TLS-aware router so
+/// [`security_headers`] can emit HSTS only when the listener serves HTTPS.
+#[derive(Clone, Copy)]
+struct TlsEnabled(bool);
+
 async fn security_headers(req: Request, next: Next) -> impl IntoResponse {
+    let hsts_enabled = req
+        .extensions()
+        .get::<TlsEnabled>()
+        .map(|tls| tls.0)
+        .unwrap_or(false);
     let mut response = next.run(req).await;
     let headers = response.headers_mut();
     headers.insert(
@@ -47,6 +57,12 @@ async fn security_headers(req: Request, next: Next) -> impl IntoResponse {
         header::HeaderName::from_static("referrer-policy"),
         header::HeaderValue::from_static("strict-origin-when-cross-origin"),
     );
+    if hsts_enabled {
+        headers.insert(
+            header::HeaderName::from_static("strict-transport-security"),
+            header::HeaderValue::from_static("max-age=31536000"),
+        );
+    }
     response
 }
 
@@ -202,6 +218,30 @@ pub fn admin_router_with_guest_agents(
     agent_browser: Option<(Router<AppState>, Router<AppState>)>,
     agent_ingest: Option<Router<AppState>>,
     build_info: chv_common::build_info::BuildInfo,
+) -> Router {
+    admin_router_with_guest_agents_and_tls(
+        bff_state,
+        convergence_metrics,
+        webui,
+        agent_browser,
+        agent_ingest,
+        build_info,
+        false,
+    )
+}
+
+/// TLS-aware variant of [`admin_router_with_guest_agents`]. When
+/// `tls_enabled` is true (the listener is serving HTTPS via `[http_tls]`)
+/// every response also carries `Strict-Transport-Security`. The
+/// plaintext/default router emits no HSTS header.
+pub fn admin_router_with_guest_agents_and_tls(
+    bff_state: AppState,
+    convergence_metrics: SharedConvergenceMetrics,
+    webui: chv_config::WebUiConfig,
+    agent_browser: Option<(Router<AppState>, Router<AppState>)>,
+    agent_ingest: Option<Router<AppState>>,
+    build_info: chv_common::build_info::BuildInfo,
+    tls_enabled: bool,
 ) -> Router {
     // The BFF's /v1 surface WITHOUT its own audit/metrics/correlation
     // wrappers: this router applies them at the very end so they wrap
@@ -434,6 +474,7 @@ pub fn admin_router_with_guest_agents(
             chv_webui_bff::metrics_middleware::track_metrics,
         ))
         .layer(middleware::from_fn(security_headers))
+        .layer(Extension(TlsEnabled(tls_enabled)))
         // Correlation outermost: the id is in request extensions by the
         // time the audit row is built, and every response (including
         // audit's 500 replacement) carries x-correlation-id.

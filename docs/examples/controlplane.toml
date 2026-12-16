@@ -207,18 +207,26 @@ ca_key_path = "/etc/chv/certs/ca.key"
 server_cert_path = "/etc/chv/certs/server.crt"
 server_key_path = "/etc/chv/certs/server.key"
 
-# HTTPS listener for the WebUI/BFF and guest agent ingestion. When
-# unset, the HTTP listener serves the browser API only and guest
-# ingestion stays disabled. When set, the listener serves TLS for
-# everything; browser sessions connect without a client certificate,
-# guest agents present one signed by [monitoring.guest_ingestion]'s
-# agent CA (optional client verification — the agent routes require
-# the certificate, the browser routes ignore it).
+# Optional HTTPS listener for the WebUI/BFF and guest agent ingestion
+# (D7 default on the binary-served / quick-install path). When unset, the
+# HTTP listener serves the browser API only and guest ingestion stays
+# disabled. When set, the listener serves TLS for everything and emits HSTS
+# (Strict-Transport-Security); browser sessions connect without a client
+# certificate, and guest agents present one signed by the CA configured in
+# [monitoring.guest_ingestion] (optional client verification — the agent
+# routes require the certificate, the browser routes ignore it).
+#
+# scripts/install.sh terminates TLS in its nginx edge on :443 and leaves
+# [http_tls] unset in its generated config behind the edge (the control
+# plane stays on plaintext loopback 127.0.0.1:8080). scripts/quick-install.sh
+# generates this section with http_bind = "0.0.0.0:443" and the
+# installer-managed edge certificate; INSTALL_CHV_PLAINTEXT_HTTP=1 is the
+# explicit plaintext opt-out. Example values here use the installer-managed
+# edge paths; replace them with your own operator-supplied cert/key for
+# package installs.
 [http_tls]
-server_cert_path = "/etc/chv/certs/http-server.crt"
-server_key_path = "/etc/chv/certs/http-server.key"
-# Client CA for mTLS verification (agents present certs signed by this CA)
-client_ca_path = "/etc/chv/certs/ca.crt"
+server_cert_path = "/etc/chv/certs/edge.crt"
+server_key_path = "/etc/chv/certs/edge.key"
 
 # Web UI static serving (issue #447, decision D3 target). Disabled by
 # default — fail-closed: no static assets are served unless enabled.

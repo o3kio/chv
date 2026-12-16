@@ -170,9 +170,15 @@ The tarball includes:
 ## After the installer runs
 
 `install.sh` writes the daemon configs under `/etc/chv`, generates the TLS CA
-and certificates, seeds the admin and node-enrollment token, creates the
-default network and `dev-vm-1`, and starts and enables the services. Do not
-start them a second time by hand.
+and service certificates plus a CHV-CA-signed edge certificate
+(`/etc/chv/certs/edge.{crt,key}`), pins `CHV_COOKIE_SECURE=1` in
+`/etc/chv/webui.env`, configures the nginx TLS edge (`:443` + `:80` redirect,
+HSTS, `wss://` console proxy), seeds the admin and node-enrollment token,
+creates the default network and `dev-vm-1`, and starts and enables the
+services. Do not start them a second time by hand. Continue at
+`https://<host>/` (trust `/etc/chv/certs/ca.crt` or supply
+`INSTALL_CHV_TLS_CERT`/`INSTALL_CHV_TLS_KEY`); plaintext requires the explicit
+`INSTALL_CHV_PLAINTEXT_HTTP=1` opt-out.
 
 Continue from [first login](quickstart.md#5-first-login). Install-time
 overrides are environment variables (see the

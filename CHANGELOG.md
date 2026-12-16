@@ -57,6 +57,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   symlink is rejected before `tar` can follow it. A clean root-created
   deployment tree remains reusable with `--reuse-test-dir`. See
   [`docs/release/self-hosted-runner-requirements.md`](docs/release/self-hosted-runner-requirements.md#qualification-root-trust-boundary-1033).
+- **Default TLS for the Web UI/API/login/console edge (#1055, resolves D7).**
+  `scripts/install.sh` now installs nginx as a TLS edge on `:443`
+  (TLSv1.2/1.3) with a `:80` 301 redirect to HTTPS, `Strict-Transport-Security`
+  when TLS is active, `CHV_COOKIE_SECURE=1` pinned in `/etc/chv/webui.env`,
+  and the serial console proxied over `wss://`. It mints a CHV-CA-signed edge
+  certificate with SANs for `localhost`, `127.0.0.1`, hostname, and local IPs,
+  or validates and copies operator-supplied `INSTALL_CHV_TLS_CERT` /
+  `INSTALL_CHV_TLS_KEY` (both required, readable regular files, matching,
+  parseable, unexpired PEM, key not world-readable; material never logged) to
+  `/etc/chv/certs/edge.{crt,key}` with restricted modes. `scripts/quick-install.sh`
+  and the binary-served `[webui]` path get the same TLS default through
+  `[http_tls]` on `0.0.0.0:443` (CHV-CA-signed or supplied cert, HSTS emitted
+  by the control plane when `[http_tls]` is set, `CHV_COOKIE_SECURE=1` via
+  `/etc/chv/webui.env`); the control-plane unit adds `CAP_NET_BIND_SERVICE` so
+  the non-root `chv` user can bind `:443`. Secure-cookie handling is unified
+  across BFF login/logout and legacy control-plane logout, with truthy env
+  parsing. Plaintext requires the explicit, logged
+  `INSTALL_CHV_PLAINTEXT_HTTP=1` opt-out on a fresh install (or a preserved
+  pre-D7 config on rerun, which is disclosed rather than silently rewritten);
+  missing/invalid cert/key material fails closed. Fresh-host/install-sh-leg
+  container qualification, packaging tests, nginx examples, and the WebUI
+  smoke test now assert the TLS edge, redirect, HSTS, secure cookie, cert
+  validity/modes, and `wss://`; the fresh-host lane remains container-tier
+  (not bare-metal/production qualification). Installer/smoke/qualification
+  curl calls pass credential headers and bodies via stdin or restricted temp
+  files instead of argv, bcrypt/htpasswd seed hashing reads passwords from
+  stdin, the multi-host control-plane completion banner and docs name the
+  role-specific `/etc/chv/pki/cp-server-ca.crt` trust CA, and
+  quick-install's edge signing uses a temporary CA serial file (no
+  `/etc/chv/certs/ca.srl` side effect).
 
 ### Fixed
 

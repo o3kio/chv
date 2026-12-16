@@ -27,27 +27,6 @@ const MIN_NEW_PASSWORD_LEN: usize = 12;
 static LOGIN_ATTEMPTS: LazyLock<Mutex<HashMap<String, Vec<Instant>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// `Secure` attribute for the session cookie, read once at process start
-/// from `CHV_COOKIE_SECURE` (truthy = set the flag; default off). Enable it
-/// when the BFF is only reachable over TLS — i.e. when a TLS-terminating
-/// proxy fronts the BFF. The flag is deliberately NOT derived from the
-/// request (e.g. `X-Forwarded-Proto`), because that header is
-/// client-supplied and an attacker could trivially claim https.
-static COOKIE_SECURE: LazyLock<bool> =
-    LazyLock::new(|| cookie_secure_enabled(std::env::var("CHV_COOKIE_SECURE").ok().as_deref()));
-
-/// Truthiness mapping for `CHV_COOKIE_SECURE`: any non-empty value other
-/// than `0`/`false` (trimmed, ASCII case-insensitive) enables `Secure`.
-fn cookie_secure_enabled(value: Option<&str>) -> bool {
-    match value {
-        Some(v) => {
-            let v = v.trim().to_ascii_lowercase();
-            !v.is_empty() && v != "0" && v != "false"
-        }
-        None => false,
-    }
-}
-
 async fn check_rate_limit(username: &str) -> Result<(), BffError> {
     let mut attempts = LOGIN_ATTEMPTS.lock().await;
     let now = Instant::now();
@@ -211,11 +190,11 @@ pub async fn login(
     .map_err(|e| BffError::Internal(format!("failed to encode token: {}", e)))?;
 
     // Session cookie (Security S1, 3.B). `Secure` comes from the
-    // `CHV_COOKIE_SECURE` env var read once at startup (see [`COOKIE_SECURE`])
-    // — never from a client-supplied header. Behind nginx the BFF sees
-    // plain http, so the default is NO Secure flag; operators enable it
-    // when the BFF is reachable only over TLS.
-    let secure_suffix = if *COOKIE_SECURE { "; Secure" } else { "" };
+    // `CHV_COOKIE_SECURE` env var read once at startup (see `chv_webui_bff::auth::cookie_secure`)
+    // — never from a client-supplied header. Behind the TLS edge the BFF
+    // itself sees plain http, so the installers pin CHV_COOKIE_SECURE=1 in
+    // /etc/chv/webui.env; unset/opt-out keeps the Secure flag off.
+    let secure_suffix = crate::auth::secure_cookie_suffix();
     let session_cookie = format!(
         "{}={token}; HttpOnly; Path=/; SameSite=Strict; Max-Age={TOKEN_TTL_SECS}{secure_suffix}",
         crate::auth::SESSION_COOKIE_NAME
@@ -302,20 +281,21 @@ pub async fn logout(
         }
     }
 
+    let secure_suffix = crate::auth::secure_cookie_suffix();
     let mut headers = axum::http::HeaderMap::new();
     for cookie in [
         // Credential: also HttpOnly to match the original.
         format!(
-            "{}=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict",
+            "{}=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict{secure_suffix}",
             crate::auth::SESSION_COOKIE_NAME
         ),
         // Non-credential UX hints.
         format!(
-            "{}=; Max-Age=0; Path=/; SameSite=Strict",
+            "{}=; Max-Age=0; Path=/; SameSite=Strict{secure_suffix}",
             crate::auth::ROLE_COOKIE_NAME
         ),
         format!(
-            "{}=; Max-Age=0; Path=/; SameSite=Strict",
+            "{}=; Max-Age=0; Path=/; SameSite=Strict{secure_suffix}",
             crate::auth::AUTH_HINT_COOKIE_NAME
         ),
     ] {
@@ -877,7 +857,7 @@ mod tests {
         // accepts headers). Unset in the test process, so off by default.
         assert_eq!(
             cookie.contains("; Secure"),
-            *COOKIE_SECURE,
+            crate::auth::cookie_secure(),
             "Secure must follow CHV_COOKIE_SECURE, not the request"
         );
 
@@ -906,17 +886,17 @@ mod tests {
     #[test]
     fn cookie_secure_flag_truthiness() {
         // Absent / empty / explicit off → no Secure attribute.
-        assert!(!cookie_secure_enabled(None));
-        assert!(!cookie_secure_enabled(Some("")));
-        assert!(!cookie_secure_enabled(Some("   ")));
-        assert!(!cookie_secure_enabled(Some("0")));
-        assert!(!cookie_secure_enabled(Some("false")));
-        assert!(!cookie_secure_enabled(Some(" FALSE ")));
+        assert!(!crate::auth::cookie_secure_enabled(None));
+        assert!(!crate::auth::cookie_secure_enabled(Some("")));
+        assert!(!crate::auth::cookie_secure_enabled(Some("   ")));
+        assert!(!crate::auth::cookie_secure_enabled(Some("0")));
+        assert!(!crate::auth::cookie_secure_enabled(Some("false")));
+        assert!(!crate::auth::cookie_secure_enabled(Some(" FALSE ")));
         // Any other non-empty value → Secure.
-        assert!(cookie_secure_enabled(Some("1")));
-        assert!(cookie_secure_enabled(Some("true")));
-        assert!(cookie_secure_enabled(Some("TRUE")));
-        assert!(cookie_secure_enabled(Some(" yes ")));
+        assert!(crate::auth::cookie_secure_enabled(Some("1")));
+        assert!(crate::auth::cookie_secure_enabled(Some("true")));
+        assert!(crate::auth::cookie_secure_enabled(Some("TRUE")));
+        assert!(crate::auth::cookie_secure_enabled(Some(" yes ")));
     }
 
     #[tokio::test]
@@ -1296,14 +1276,21 @@ mod tests {
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        assert!(resp
+        let cleared: Vec<&str> = resp
             .headers()
             .get_all(axum::http::header::SET_COOKIE)
             .iter()
-            .any(|v| v
-                .to_str()
-                .map(|c| c.starts_with("chv_session=;"))
-                .unwrap_or(false)));
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert!(cleared.iter().any(|c| c.starts_with("chv_session=;")));
+        for cookie in &cleared {
+            assert!(cookie.contains("Max-Age=0"), "got: {cookie}");
+            assert_eq!(
+                cookie.contains("; Secure"),
+                crate::auth::cookie_secure(),
+                "logout must match the login Secure attribute: {cookie}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -764,7 +764,7 @@ pub async fn build_service(
         }
     };
 
-    let router = chv_controlplane_service::api::router::admin_router_with_guest_agents(
+    let router = chv_controlplane_service::api::router::admin_router_with_guest_agents_and_tls(
         bff_state,
         convergence_metrics.clone(),
         config.webui.clone(),
@@ -776,6 +776,7 @@ pub async fn build_service(
             env!("CHV_BUILD_DATE"),
             env!("CHV_RELEASE_CHANNEL"),
         ),
+        config.http_tls.is_some(),
     );
 
     // HTTPS on the HTTP listener when [http_tls] is configured. The

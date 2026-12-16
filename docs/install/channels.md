@@ -54,7 +54,8 @@ and the full first-start sequence.
 
 > **The current stable may predate `0.4.0`.** `v0.3.0`, for example, has no
 > control-plane-served Web UI and no control-plane `:9103` metrics listener.
-> Its packages are also layout-only: no TLS, admin, or bootstrap token. If you
+> Its packages are also layout-only: no TLS material, admin, or bootstrap
+> token (the shipped TLS edge example is not enabled). If you
 > need the current binary-served UI, use an installer pinned to a `0.4.0` RC
 > (see [RC](#rc-release-candidate)) rather than a `0.3.0` package install.
 
@@ -87,7 +88,7 @@ status page names.
 curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/install.sh \
   | sudo INSTALL_CHV_VERSION=0.4.0-rc.19 bash -s
 
-# Lab path (no nginx/TLS edge).
+# Lab path (binary-served [http_tls] on :443; no nginx edge).
 curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/quick-install.sh \
   | sudo bash -s -- --version 0.4.0-rc.19
 ```

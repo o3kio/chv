@@ -34,8 +34,9 @@
 #     withholds when not using --private-network. Both are environment
 #     constraints, not install.sh defects; the deb-path legs cover the
 #     daemon-side behavior.
-#   - Pre-flight: the host must not have anything bound on port 80 (the
-#     container shares the host netns, and nginx binds 0.0.0.0:80).
+#   - Pre-flight: the host must not have anything bound on ports 80 or 443
+#     (the container shares the host netns, and nginx binds 0.0.0.0:80 for
+#     the redirect and 0.0.0.0:443 for the D7 default TLS edge).
 #
 # Usage:
 #   sudo ./install-sh-leg.sh --tarball dist/chv-0.2.0-linux-amd64.tar.gz
@@ -87,12 +88,15 @@ qual_assert_root_owned_file "$BASE_TARBALL" "cached base tarball"
 command -v bootctl >/dev/null 2>&1 || true
 
 # Pre-flight: the container shares the host network namespace, so nginx's
-# 0.0.0.0:80 bind collides with anything already on host port 80.
-if ss -xltne 2>/dev/null | grep -q ':80 '; then
-    holder="$(ss -xltnp 2>/dev/null | grep ':80 ' | head -1 | sed 's/.*users:(("//' | cut -d'"' -f1)"
-    qual_die "host port 80 is occupied (by '${holder:-unknown}'); the container shares the host netns and install.sh starts nginx on :80. Stop the host service first (e.g. 'systemctl stop nginx')."
-fi
-qual_pass "host port 80 free for the container leg"
+# 0.0.0.0:80 (redirect) and 0.0.0.0:443 (D7 default TLS edge) binds collide
+# with anything already on those host ports.
+for port in 80 443; do
+    if ss -xltne 2>/dev/null | grep -q ":${port} "; then
+        holder="$(ss -xltnp 2>/dev/null | grep ":${port} " | head -1 | sed 's/.*users:(("//' | cut -d'"' -f1)"
+        qual_die "host port ${port} is occupied (by '${holder:-unknown}'); the container shares the host netns and install.sh starts nginx on :80/:443. Stop the host service first (e.g. 'systemctl stop nginx')."
+    fi
+    qual_pass "host port ${port} free for the container leg"
+done
 
 # ---------------------------------------------------------------------------
 # Fresh container from the cached base
@@ -174,6 +178,105 @@ fi
 for d in /var/lib/chv/storage /var/lib/chv/storage/localdisk /var/lib/chv/storage/lvm /var/lib/chv/agent /var/lib/chv/agent/vms; do
   stat -c "CHECK \${d} %a %U:%G" "\$d" >> "\$out" 2>&1 || echo "CHECK \${d} MISSING" >> "\$out"
 done
+echo "=== TLS edge (D7 default) ===" >> "\$out"
+stat -c 'TLS-EDGE-CERT-STAT %a %U:%G' /etc/chv/certs/edge.crt >> "\$out" 2>&1 || echo "TLS-EDGE-CERT-STAT MISSING" >> "\$out"
+stat -c 'TLS-EDGE-KEY-STAT %a %U:%G' /etc/chv/certs/edge.key >> "\$out" 2>&1 || echo "TLS-EDGE-KEY-STAT MISSING" >> "\$out"
+if openssl x509 -in /etc/chv/certs/edge.crt -noout -checkend 0 >/dev/null 2>&1 \
+    && openssl pkey -in /etc/chv/certs/edge.key -noout >/dev/null 2>&1; then
+  echo "TLS-EDGE-CERT-VALID" >> "\$out"
+else
+  echo "TLS-EDGE-CERT-INVALID" >> "\$out"
+fi
+if openssl verify -CAfile /etc/chv/certs/ca.crt /etc/chv/certs/edge.crt >/dev/null 2>&1; then
+  echo "TLS-EDGE-CERT-CA-OK" >> "\$out"
+else
+  echo "TLS-EDGE-CERT-CA-BAD" >> "\$out"
+fi
+if openssl x509 -in /etc/chv/certs/edge.crt -noout -ext subjectAltName 2>/dev/null \
+    | grep -q 'DNS:localhost' \
+    && openssl x509 -in /etc/chv/certs/edge.crt -noout -ext subjectAltName 2>/dev/null \
+    | grep -q 'IP Address:127.0.0.1'; then
+  echo "TLS-EDGE-CERT-SAN-OK" >> "\$out"
+else
+  echo "TLS-EDGE-CERT-SAN-BAD" >> "\$out"
+fi
+if [ -f /etc/chv/webui.env ] && grep -qx 'CHV_COOKIE_SECURE=1' /etc/chv/webui.env; then
+  echo "WEBUI-ENV-OK" >> "\$out"
+else
+  echo "WEBUI-ENV-BAD" >> "\$out"
+fi
+code=""
+for _ in $(seq 1 30); do
+  code="\$(curl -sS --max-time 10 --cacert /etc/chv/certs/ca.crt -o /tmp/tls-ui.html -w '%{http_code}' https://127.0.0.1/ 2>/dev/null || true)"
+  [ "\$code" = "200" ] && break
+  sleep 2
+done
+if [ "\$code" = "200" ] && grep -qi '<!doctype html>' /tmp/tls-ui.html 2>/dev/null; then
+  echo "TLS-EDGE-HTTPS-UI-OK" >> "\$out"
+else
+  echo "TLS-EDGE-HTTPS-UI-BAD (HTTP \${code:-no-response})" >> "\$out"
+fi
+if curl -sSI --max-time 10 --cacert /etc/chv/certs/ca.crt https://127.0.0.1/ 2>/dev/null \
+    | grep -qi '^strict-transport-security:.*max-age=31536000'; then
+  echo "TLS-EDGE-HSTS-OK" >> "\$out"
+else
+  echo "TLS-EDGE-HSTS-BAD" >> "\$out"
+fi
+# Login through the TLS edge as the seeded admin: session cookie must be
+# HttpOnly+SameSite=Strict+Secure (webui.env CHV_COOKIE_SECURE=1). Never
+# record the cookie or password material.
+admin_pw="\$(cat /etc/chv/initial_admin_password 2>/dev/null || true)"
+if [ -n "\$admin_pw" ]; then
+  # Password body on stdin, never curl argv.
+  code="\$(printf '{"username":"admin","password":"%s"}' "\$admin_pw" \
+      | curl -sS --max-time 15 --cacert /etc/chv/certs/ca.crt \
+          -D /tmp/tls-login.headers -o /dev/null -w '%{http_code}' \
+          -X POST https://127.0.0.1/v1/auth/login \
+          -H 'Content-Type: application/json' \
+          --data-binary @- 2>/dev/null || true)"
+  if [ "\$code" = "200" ] \
+      && grep -qi '^set-cookie:.*chv_session=.*; Secure' /tmp/tls-login.headers 2>/dev/null \
+      && grep -qi '^set-cookie:.*chv_session=.*HttpOnly' /tmp/tls-login.headers 2>/dev/null \
+      && grep -qi '^set-cookie:.*chv_session=.*SameSite=Strict' /tmp/tls-login.headers 2>/dev/null; then
+    echo "TLS-EDGE-COOKIE-SECURE-OK" >> "\$out"
+  else
+    echo "TLS-EDGE-COOKIE-SECURE-BAD (HTTP \${code:-no-response})" >> "\$out"
+  fi
+else
+  echo "TLS-EDGE-COOKIE-SECURE-BAD (no initial admin password)" >> "\$out"
+fi
+rm -f /tmp/tls-login.headers /tmp/tls-ui.html
+code=""
+for _ in $(seq 1 15); do
+  code="\$(curl -sS --max-time 10 -D /tmp/tls-redirect.headers -o /dev/null -w '%{http_code}' http://127.0.0.1/ 2>/dev/null || true)"
+  [ "\$code" = "301" ] && break
+  sleep 2
+done
+if [ "\$code" = "301" ] && grep -qi '^location: https://' /tmp/tls-redirect.headers 2>/dev/null; then
+  echo "TLS-EDGE-REDIRECT-OK" >> "\$out"
+else
+  echo "TLS-EDGE-REDIRECT-BAD (HTTP \${code:-no-response})" >> "\$out"
+fi
+rm -f /tmp/tls-redirect.headers
+nginx -T > /tmp/tls-nginx.conf 2>/dev/null || true
+if grep -Fq 'listen 443 ssl;' /tmp/tls-nginx.conf \
+    && grep -Fq 'ssl_protocols TLSv1.2 TLSv1.3;' /tmp/tls-nginx.conf \
+    && grep -Fq 'add_header Strict-Transport-Security "max-age=31536000" always;' /tmp/tls-nginx.conf \
+    && grep -Fq 'return 301 https://\$host\$request_uri;' /tmp/tls-nginx.conf; then
+  echo "TLS-EDGE-NGINX-TLS-OK" >> "\$out"
+else
+  echo "TLS-EDGE-NGINX-TLS-BAD" >> "\$out"
+fi
+if grep -Fq 'map \$http_upgrade \$connection_upgrade' /tmp/tls-nginx.conf \
+    && grep -Fq 'proxy_set_header Upgrade \$http_upgrade;' /tmp/tls-nginx.conf \
+    && grep -Fq 'proxy_set_header Connection \$connection_upgrade;' /tmp/tls-nginx.conf \
+    && grep -Fq 'location ~ ^/ws/vms/' /tmp/tls-nginx.conf \
+    && grep -Fq 'proxy_set_header X-Forwarded-Proto \$scheme;' /tmp/tls-nginx.conf; then
+  echo "TLS-EDGE-WSS-PROXY-OK" >> "\$out"
+else
+  echo "TLS-EDGE-WSS-PROXY-BAD" >> "\$out"
+fi
+rm -f /tmp/tls-nginx.conf
 echo "=== install log tail ===" >> "\$out"
 tail -15 /var/installsh.log >> "\$out"
 systemctl poweroff
@@ -292,6 +395,34 @@ assert_contains "control plane loaded the key — no plaintext/fallback/no-key w
     "$RESULTS_TEXT" "ENCKEY-LOADED (no plaintext/no-key/deprecated warning in CP journal)"
 assert_not_contains "no plaintext credential storage (#335)" \
     "$RESULTS_TEXT" "ENCKEY-NOT-LOADED"
+
+# D7 default TLS edge on install.sh (nginx :443 + :80 redirect + wss proxy).
+assert_contains "edge certificate is 0644 root:root" \
+    "$RESULTS_TEXT" "TLS-EDGE-CERT-STAT 644 root:root"
+assert_contains "edge private key is 0600 root:root" \
+    "$RESULTS_TEXT" "TLS-EDGE-KEY-STAT 600 root:root"
+assert_contains "edge certificate/key are parseable and unexpired" \
+    "$RESULTS_TEXT" "TLS-EDGE-CERT-VALID"
+assert_not_contains "edge certificate/key material is invalid" \
+    "$RESULTS_TEXT" "TLS-EDGE-CERT-INVALID"
+assert_contains "edge certificate chains to the CHV CA" \
+    "$RESULTS_TEXT" "TLS-EDGE-CERT-CA-OK"
+assert_contains "edge certificate covers localhost/127.0.0.1" \
+    "$RESULTS_TEXT" "TLS-EDGE-CERT-SAN-OK"
+assert_contains "webui.env pins CHV_COOKIE_SECURE=1 under TLS" \
+    "$RESULTS_TEXT" "WEBUI-ENV-OK"
+assert_contains "WebUI is served over HTTPS on :443 (CHV CA verified)" \
+    "$RESULTS_TEXT" "TLS-EDGE-HTTPS-UI-OK"
+assert_contains "HTTPS response carries HSTS" \
+    "$RESULTS_TEXT" "TLS-EDGE-HSTS-OK"
+assert_contains "login over HTTPS sets Secure HttpOnly SameSite cookie" \
+    "$RESULTS_TEXT" "TLS-EDGE-COOKIE-SECURE-OK"
+assert_contains ":80 redirects to HTTPS with 301" \
+    "$RESULTS_TEXT" "TLS-EDGE-REDIRECT-OK"
+assert_contains "nginx site config has TLS :443, HSTS, and :80 redirect" \
+    "$RESULTS_TEXT" "TLS-EDGE-NGINX-TLS-OK"
+assert_contains "nginx wss:// console proxy/Upgrade/forwarded-proto config present" \
+    "$RESULTS_TEXT" "TLS-EDGE-WSS-PROXY-OK"
 
 assert_not_contains "no unit diverged from the canonical copies" \
     "$RESULTS_TEXT" "UNIT-DIFFERS"

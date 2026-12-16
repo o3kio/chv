@@ -1,0 +1,45 @@
+[Unit]
+Description=CHV Control Plane
+After=network.target
+# Agent-only hosts must not run a control plane, and the ordered agent unit
+# (After=) does not pull this one in. This condition is defense in depth for
+# role-installed agent-only hosts that have the unit but no config: a failed
+# condition makes the unit skipped instead (inactive, not failed),
+# Restart=on-failure does not apply, and start/restart is a clean no-op (#1066).
+ConditionPathExists=/etc/chv/controlplane.toml
+
+[Service]
+Type=simple
+User=chv
+Group=chv
+ExecStart=/usr/bin/chv-controlplane /etc/chv/controlplane.toml
+# Loads CHV_ENCRYPTION_KEY_FILE=/etc/chv/encryption.key (the dedicated 0600
+# credential key file) from the env compatibility shim. Leading '-' tolerates
+# absence (e.g., before install.sh has run). Legacy hosts whose file still
+# contains CHV_ENCRYPTION_KEY=... keep working until the installer migrates it.
+EnvironmentFile=-/etc/chv/encryption.env
+# Optional Web UI edge/binary TLS flags managed by install.sh/quick-install.sh
+# (e.g. CHV_COOKIE_SECURE=1). Leading '-' tolerates absence on plaintext hosts.
+EnvironmentFile=-/etc/chv/webui.env
+Restart=on-failure
+RestartSec=5
+KillMode=mixed
+TimeoutStopSec=5
+RuntimeDirectory=chv/controlplane
+StateDirectory=chv
+LogsDirectory=chv
+
+# Security hardening
+NoNewPrivileges=true
+# The binary-served TLS default ([http_tls] on :443, quick-install/package
+# shape) binds a privileged port as the non-root chv user. Keep the cap set
+# minimal: only CAP_NET_BIND_SERVICE.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/run/chv/controlplane /var/lib/chv
+ReadOnlyPaths=/etc/chv /usr/share/chv
+
+[Install]
+WantedBy=multi-user.target

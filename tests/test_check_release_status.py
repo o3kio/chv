@@ -638,7 +638,7 @@ escaped: "a\"b # c" # real
         status_text = status_path.read_text(encoding="utf-8")
         status_path.write_text(
             status_text.replace(
-                "it predates the binary-served Web UI and the proxy-only nginx shape",
+                "it predates the binary-served Web UI and the proxy-only nginx TLS edge shape",
                 "it predates the binary-served Web UI",
             ),
             encoding="utf-8",

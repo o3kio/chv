@@ -31,10 +31,11 @@ This guide deploys CHV on a single Linux host. The host runs the **control plane
 
 The qualified path for a fresh Ubuntu 24.04 amd64 host with `/dev/kvm` and root.
 It installs the four CHV daemons (`chv-controlplane`, `chv-agent`,
-`chv-stord`, `chv-nwd`), a proxy-only nginx edge on `:80`, self-signed TLS
-material, a seeded `admin` (forced password rotation),
-the default network, and a `dev-vm-1` VM (created with desired state `Running`;
-the installer does not wait for guest boot).
+`chv-stord`, `chv-nwd`), a proxy-only nginx TLS edge on `:443` with `:80`
+redirecting to HTTPS, a self-signed CHV CA plus a CHV-CA-signed edge
+certificate, HSTS, `CHV_COOKIE_SECURE=1` session cookies, a seeded `admin`
+(forced password rotation), the default network, and a `dev-vm-1` VM (created
+with desired state `Running`; the installer does not wait for guest boot).
 
 Pin the current candidate until `0.4.0` is stable:
 
@@ -79,19 +80,33 @@ variable list is in
 1. Installs system dependencies (`nginx`, `qemu-kvm`, `bridge-utils`, `iptables`, etc.)
 2. Downloads and installs CHV binaries, Web UI assets, and database migrations
 3. Downloads and installs the pinned Cloud Hypervisor v53.0 and `ch-remote`
-4. Generates a self-signed TLS CA and service certificates
+4. Generates a self-signed CHV TLS CA, service certificates, and a CHV-CA-signed
+   edge certificate at `/etc/chv/certs/edge.{crt,key}` (or validates and copies
+   operator-supplied `INSTALL_CHV_TLS_CERT`/`INSTALL_CHV_TLS_KEY`), and pins
+   `CHV_COOKIE_SECURE=1` in `/etc/chv/webui.env`
 5. Writes `controlplane.toml`, `agent.toml`, `stord.toml`, and `nwd.toml`
 6. Creates a one-time bootstrap token at `/etc/chv/bootstrap.token`
 7. Installs systemd services for the four CHV daemons
-8. Configures nginx as a proxy-only edge (the control plane serves the static UI)
+8. Configures nginx as a proxy-only TLS edge on `:443` (the control plane
+   serves the static UI on loopback `127.0.0.1:8080`); `:80` redirects to HTTPS
+   with 301 and HSTS is emitted on HTTPS responses
 9. Starts the services and enrolls the local agent
 10. Creates the default network through the API, so `chv-nwd` is the single owner of `10.200.0.1/24`, and seeds `dev-vm-1`
 
 When the run completes (the services settle within about a minute), open
-`http://<host-ip>/` and log in as `admin` with the password in
+`https://<host-ip>/` and log in as `admin` with the password in
 `/etc/chv/initial_admin_password` (mode 0600, root-owned, printed once).
-Rotation is forced on first login; protected API routes return
-`403 PASSWORD_CHANGE_REQUIRED` until you rotate.
+The edge certificate is signed by the generated CHV CA at
+`/etc/chv/certs/ca.crt`; browsers will warn until that CA is trusted or you
+supply an operator certificate. Rotation is forced on first login; protected
+API routes return `403 PASSWORD_CHANGE_REQUIRED` until you rotate.
+
+Plaintext HTTP is an explicit opt-out for fresh installs:
+`INSTALL_CHV_PLAINTEXT_HTTP=1` logs a warning and serves `:80` without TLS
+(HSTS and Secure-cookie guarantees are lost, and `/etc/chv/webui.env` is
+removed). Use `INSTALL_CHV_TLS_CERT` and `INSTALL_CHV_TLS_KEY` together to
+supply an existing certificate/key instead of the generated CHV-CA-signed
+pair.
 
 **Release artifact and trust:** the remote tarball's `.sha256` sidecar is
 always required and verified. Set `CHV_RELEASE_GPG_PUBKEY` or
@@ -143,6 +158,19 @@ database migrations; seeds the `admin` user exactly as the all-in-one path does;
 and leaves the control plane healthy. It also writes the shared
 `/etc/chv/jwt.secret` (`root:chv 0640`) that every node needs. It does not
 install Cloud Hypervisor, base images, or a default network.
+
+The role host also gets the default D7 TLS edge: nginx on `:443` (`:80`
+redirects to HTTPS, HSTS is emitted, and `CHV_COOKIE_SECURE=1` is written to
+`/etc/chv/webui.env`). Its generated edge certificate
+(`/etc/chv/certs/edge.crt`) is signed by the multi-host control-plane server
+CA `/etc/chv/pki/cp-server-ca.crt`, **not** by the single-host all-in-one CA
+`/etc/chv/certs/ca.crt`. Browsers and `curl` verifying
+`https://<control-plane>/` should trust `/etc/chv/pki/cp-server-ca.crt` (or
+trust the issuer of an operator-supplied `INSTALL_CHV_TLS_CERT`/
+`INSTALL_CHV_TLS_KEY` pair) and must not use `-k`; the completion banner
+prints the applicable trust CA. The same `cp-server-ca.crt` is the node's
+`--control-plane-ca-cert` trust anchor. `INSTALL_CHV_PLAINTEXT_HTTP=1` is the
+explicit logged plaintext opt-out on fresh role installs.
 
 ### 2. Mint one bootstrap credential and token per node
 
@@ -232,11 +260,16 @@ being destroyed. On the control plane, a short `CHV_JWT_SECRET` and
 ## Quick Install (single command, from GitHub releases)
 
 A lab path for a fresh Linux host. It prefers `.deb`/`.rpm` packages and falls
-back to the release tarball; the control plane serves the WebUI itself on
-`:8080` with **no nginx and no TLS edge**. It seeds the admin and bootstrap
-token but no default network, base image, or test VM, and the `/ws/` serial
-console does not work. Tier: `[CONTAINER-VERIFIED]`; `scripts/install.sh`
-above remains the qualified path.
+back to the release tarball; the control plane serves the WebUI itself over
+HTTPS on `0.0.0.0:443` via `[http_tls]` (D7 default, with a CHV-CA-signed edge
+certificate, HSTS, and `CHV_COOKIE_SECURE=1` in `/etc/chv/webui.env`), with
+**no nginx**. It seeds the admin and bootstrap token but no default network,
+base image, or test VM, and the `/ws/` serial console does not work on the
+binary-served path. Fresh installs can explicitly opt out to plaintext
+`:8080` with `INSTALL_CHV_PLAINTEXT_HTTP=1` (logged warning); existing
+configs are preserved on rerun, so a pre-D7 plaintext config stays plaintext.
+Tier: `[CONTAINER-VERIFIED]`; `scripts/install.sh` above remains the qualified
+path.
 
 Pin the current candidate until `0.4.0` is stable:
 
@@ -279,7 +312,7 @@ uninstall/purge, and the 0.4.0 floor.
 │           ▲                        │                        │
 │           │                        ├─► chv-stord (daemon)   │
 │           │                        └─► chv-nwd   (daemon)   │
-│      nginx :80 (proxy edge — the binary serves the UI)      │
+│  nginx :443 TLS + :80→https redirect (binary serves UI)     │
 │  ┌─────────────────────────────────────────────────────┐    │
 │  │  br-<id> (10.200.0.1/24) ─NAT─► uplink ──► internet │    │
 │  │  (chv-nwd owns the seeded default network)          │    │
@@ -297,7 +330,8 @@ uninstall/purge, and the 0.4.0 floor.
 | `/etc/chv/agent.toml` | Agent config |
 | `/etc/chv/stord.toml` | Storage daemon config |
 | `/etc/chv/nwd.toml` | Network daemon config (socket, runtime dir; bridges are API-created from the network id via `chv_common::bridge_name_for_network`) |
-| `/etc/chv/certs/` | TLS CA and certificates |
+| `/etc/chv/certs/` | TLS CA and certificates (including edge.crt/edge.key on the TLS edge) |
+| `/etc/chv/webui.env` | Optional systemd env file pinning `CHV_COOKIE_SECURE=1` under TLS (root-owned) |
 | `/var/lib/chv/controlplane.db` | SQLite database |
 | `/var/lib/chv/cache/` | Agent durable cache |
 | `/var/lib/chv/storage/localdisk/` | Local disk storage pool |
@@ -310,8 +344,9 @@ uninstall/purge, and the 0.4.0 floor.
 |------|---------|----------|
 | 8443 | gRPC (control plane ↔ agent) | `127.0.0.1` |
 | 8444 | Agent serial-console WebSocket (nginx `/ws/` proxy target) | `127.0.0.1` |
-| 8080 | HTTP admin API (+ Web UI when `[webui]` is enabled) | `127.0.0.1` |
-| 80 | Edge proxy (nginx; Web UI + API) | `0.0.0.0` |
+| 8080 | HTTP admin API (+ Web UI when `[webui]` is enabled); loopback behind nginx, or explicit plaintext opt-out on quick-install | `127.0.0.1` (install.sh) / `0.0.0.0` (quick-install plaintext opt-out) |
+| 443 | Default HTTPS edge: nginx TLS (install.sh) or binary `[http_tls]` (quick-install/packages) | `0.0.0.0` |
+| 80 | nginx plaintext redirect to `https://` (install.sh TLS default) | `0.0.0.0` |
 | 9103 | Control-plane metrics (`metrics_bind`) | `127.0.0.1` |
 | 9901 | Agent metrics (optional) | `127.0.0.1` |
 | 9101 | Storage daemon metrics (`metrics_bind`) | `127.0.0.1` |
@@ -346,7 +381,10 @@ systemctl status nginx
 curl http://127.0.0.1:8080/health
 
 # The seeded admin must rotate its password on first login. Do that in the UI
-# (http://<host>/) first; then use the new password for the API checks below.
+# (https://<host>/) first; then use the new password for the API checks below.
+# Verify the HTTPS edge with the generated CHV CA (never -k):
+curl -fsS --cacert /etc/chv/certs/ca.crt https://127.0.0.1/ >/dev/null
+curl -sI http://127.0.0.1/ | grep -i '^location: https://'
 # The API-only login returns a bearer token; the browser login sets a cookie
 # instead and never returns the JWT. jq is used to build/parse JSON.
 command -v jq >/dev/null || sudo apt-get install -y jq
@@ -548,6 +586,19 @@ sudo chmod 640 /etc/chv/certs/ca.key
 sudo chmod 644 /etc/chv/certs/ca.crt
 sudo chown root:chv /etc/chv/certs/ca.key /etc/chv/certs/ca.crt
 ```
+
+The edge certificate/key (`/etc/chv/certs/edge.crt`, `/etc/chv/certs/edge.key`)
+can be minted by `scripts/install.sh` (CHV-CA-signed with localhost,
+127.0.0.1, hostname, and local-IP SANs) or supplied through
+`INSTALL_CHV_TLS_CERT`/`INSTALL_CHV_TLS_KEY` (validated for readable regular
+files, matching cert/key, parseable unexpired PEM, and a root-only key; never
+logged/copied into logs). Manual deployments must provision these paths before
+starting the nginx/toml TLS configuration. To have the binary itself serve
+HTTPS/WSS, add an `[http_tls]` table with `server_cert_path` and
+`server_key_path`; when `[webui]` is enabled (or on fresh quick-install), TLS
+on `0.0.0.0:443` is the default and HSTS is emitted. Do not enable
+`[http_tls]` behind the nginx edge, which already terminates TLS and holds
+the control plane on plaintext loopback `127.0.0.1:8080`.
 
 ### 7. Configuration
 
@@ -839,6 +890,11 @@ sudo systemctl start chv-controlplane
 ### 11. Web UI (nginx)
 
 ```bash
+# Provide /etc/chv/certs/edge.crt (0644) and /etc/chv/certs/edge.key (0600)
+# before reloading nginx; the example terminates HTTPS on :443 by default and
+# redirects :80 to HTTPS with 301 + HSTS.
+printf 'CHV_COOKIE_SECURE=1\n' | sudo tee /etc/chv/webui.env >/dev/null
+sudo chmod 0600 /etc/chv/webui.env && sudo chown root:root /etc/chv/webui.env
 sudo cp docs/examples/nginx/chv-ui.conf /etc/nginx/sites-available/chv
 sudo ln -sf /etc/nginx/sites-available/chv /etc/nginx/sites-enabled/chv
 sudo rm -f /etc/nginx/sites-enabled/default
@@ -921,7 +977,7 @@ nginx strips the `/ws/vms/{node_id}` prefix and forwards the request to the corr
 
 #### Security Considerations
 
-- Terminate TLS in nginx and set `X-Forwarded-Proto: https` so the BFF generates `wss://` URLs for direct mode.
+- The example terminates TLS in nginx on `:443` by default, emits HSTS, and sets `X-Forwarded-Proto: https` so the BFF generates `wss://` URLs for direct mode.
 - In proxied mode, the WebSocket inherits nginx's TLS termination automatically because the browser connects to the same `wss://` origin.
 - Do **not** expose agent console ports (`:8444`) to untrusted networks unless you are using direct mode with mTLS or WSS.
 
@@ -937,20 +993,26 @@ The static `map` approach is production-standard for small-to-medium clusters (t
 > shape — `[webui] enabled` behind the packaged proxy-only example
 > edge, from the `.deb` layout — is exercised end to end by the
 > container package-smoke leg (`scripts/package/smoke-webui.sh`, wired
-> into `package-pr.yml`; #549, passed 2026-10-08). The operator still
-> owns the edge, including TLS (decision D7), and guest-level UI
-> behavior is a separate surface (#355). `scripts/install.sh` remains
-> the qualified deployment path.
+> into `package-pr.yml`; #549, passed 2026-10-08; updated for the D7 TLS
+> default). The operator still owns the edge configuration/certificate
+> material, and guest-level UI behavior is a separate surface (#355).
+> `scripts/install.sh` remains the qualified deployment path.
 
 The `chv-controlplane` package ships the Web UI static tree at
 `/usr/share/chv/ui`, and the control plane can serve it directly from
-its own HTTP listener (`http_bind`, `127.0.0.1:8080` by default) —
-decision D3 target, issue #447. Serving is **opt-in and disabled by
-default** (fail-closed): no static assets are served unless the
-operator enables the `[webui]` section. The package also ships an
-example proxy-only nginx configuration at
+its own listener (`http_bind`, `127.0.0.1:8080` by default) — decision
+D3 target, issue #447. Serving is **opt-in and disabled by default**
+(fail-closed): no static assets are served unless the operator enables
+the `[webui]` section. On the binary-served path the D7 default is TLS:
+configure `[http_tls]` with `/etc/chv/certs/edge.crt` and
+`/etc/chv/certs/edge.key`, bind `http_bind = "0.0.0.0:443"`, and set
+`CHV_COOKIE_SECURE=1` (for example in `/etc/chv/webui.env`); the binary
+then serves HTTPS/WSS (including `/v1/*` and `/api/*`) and emits HSTS.
+The package also ships an example proxy-only nginx configuration at
 `/usr/share/chv/examples/chv-example.conf` for operators who want an
-edge (TLS termination, gzip, the `/ws/` console proxy) in front.
+nginx edge (HTTPS `:443` + `:80` 301 redirect + HSTS + gzip + the `/ws/`
+console `wss://` proxy). The example is TLS-by-default; serving plaintext
+requires an explicit replacement configuration.
 
 ### Prerequisites
 
@@ -980,17 +1042,29 @@ edge (TLS termination, gzip, the `/ws/` console proxy) in front.
    curl -s http://127.0.0.1:8080/ | head
    ```
 
-3. Optional edge: install the example proxy-only configuration (TLS
-   termination, gzip, and the `/ws/` serial-console proxy):
+3. Edge or binary TLS:
+   - **nginx edge (recommended for the `/ws/` console proxy):** provision
+     `/etc/chv/certs/edge.crt` (0644) and `/etc/chv/certs/edge.key` (0600),
+     then install the example proxy-only configuration. It terminates HTTPS
+     on `:443`, redirects `:80` to HTTPS with 301, emits HSTS, and proxies
+     `/ws/vms/{node_id}/…` over `wss://`. Set `CHV_COOKIE_SECURE=1` in
+     `/etc/chv/webui.env` for the control-plane service.
 
-   ```bash
-   sudo cp /usr/share/chv/examples/chv-example.conf \
-        /etc/nginx/sites-available/chv
-   sudo ln -sf /etc/nginx/sites-available/chv /etc/nginx/sites-enabled/chv
-   sudo rm -f /etc/nginx/sites-enabled/default
-   sudo nginx -t
-   sudo systemctl enable --now nginx
-   ```
+     ```bash
+     sudo cp /usr/share/chv/examples/chv-example.conf \
+          /etc/nginx/sites-available/chv
+     sudo ln -sf /etc/nginx/sites-available/chv /etc/nginx/sites-enabled/chv
+     sudo rm -f /etc/nginx/sites-enabled/default
+     sudo nginx -t
+     sudo systemctl enable --now nginx
+     ```
+   - **Binary-served TLS (no nginx):** add `[http_tls]` with
+     `server_cert_path = "/etc/chv/certs/edge.crt"` and
+     `server_key_path = "/etc/chv/certs/edge.key"`, set
+     `http_bind = "0.0.0.0:443"`, and pin `CHV_COOKIE_SECURE=1` in
+     `/etc/chv/webui.env`. This is the quick-install default shape; the
+     `/ws/` serial console remains unavailable without an edge (documented
+     #447 boundary).
 
 ### What the binary serves (and what it does not)
 
@@ -1023,10 +1097,11 @@ without it.
 
 ### Notes
 
-- TLS termination at the edge is an operator concern. See
+- D7 is resolved: TLS is the default on both the nginx edge and the
+  binary-served `[http_tls]` path; plaintext is an explicit opt-out. See
   [DEPLOYMENT-ARCHITECTURE.md](DEPLOYMENT-ARCHITECTURE.md) §8 D7.
 - The example configuration mirrors the one written by
-  `scripts/install.sh` (both are proxy-only edges since #447; the
+  `scripts/install.sh` (both are proxy-only TLS edges since #447; the
   binary owns static serving). The two copies can still drift.
 - The tier label for serving-from-packages moved to
   [CONTAINER-VERIFIED] on 2026-10-08: the container package-smoke leg
@@ -1103,8 +1178,11 @@ sudo journalctl -u chv-nwd -f
 
 ### Post-deploy Web UI smoke test
 ```bash
-./scripts/smoke-webui-auth.sh http://<host-or-ip>
+CURL_CA_BUNDLE=/etc/chv/certs/ca.crt ./scripts/smoke-webui-auth.sh https://<host-or-ip>
 ```
+For a multi-host `--role=control-plane` host, use
+`CURL_CA_BUNDLE=/etc/chv/pki/cp-server-ca.crt` (or the issuer of an
+operator-supplied edge certificate) instead.
 
 ### Agent Fails to Enroll
 - Ensure `/etc/chv/bootstrap.token` exists and is readable by the `chv` user
@@ -1202,4 +1280,4 @@ restore a missing `config.net` (rc.6 blocker B6).
 - **Multi-node expansion (code-supported, unqualified):** The enrollment protocol is code-supported, but control-plane dispatch resolves a local Unix-socket path and cannot reach remote nodes. The qualified topology is single-host.
 - **External storage:** Configure `chv-stord` backends for shared storage.
 - **Networking:** Define tenant bridges and network segments via the Web UI or API.
-- **TLS hardening:** Replace the self-signed CA with your organization's PKI.
+- **TLS hardening:** Replace the self-signed CA/edge certificate with your organization's PKI (`INSTALL_CHV_TLS_CERT`/`INSTALL_CHV_TLS_KEY` or the paths in the nginx/`[http_tls]` config). Rotate `edge.key` root-only and never use `curl -k` for verification.

@@ -83,7 +83,10 @@ curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/install.sh \
 ```
 <!-- END GENERATED: readme-install-pin -->
 
-Open `http://<host-ip>/` and read the bootstrap admin password on the host:
+Open `https://<host-ip>/` (trust `/etc/chv/certs/ca.crt` or supply
+`INSTALL_CHV_TLS_CERT`/`INSTALL_CHV_TLS_KEY`; `:80` redirects to HTTPS, and
+plaintext requires `INSTALL_CHV_PLAINTEXT_HTTP=1`) and read the bootstrap admin
+password on the host:
 
 ```bash
 sudo cat /etc/chv/initial_admin_password
@@ -93,7 +96,7 @@ sudo cat /etc/chv/initial_admin_password
 **Why pin the version?** The pin avoids depending on whatever
 `releases/latest` currently resolves to. `v0.3.0` is the last stable release
 documented in the [current release status](docs/release/current-status.md), but
-it predates the binary-served Web UI and the proxy-only nginx shape.
+it predates the binary-served Web UI and the proxy-only nginx TLS edge shape.
 `v0.4.0-rc.19` is the latest **published** candidate (2026-12-14), but it is
 **not qualified, superseded as the stable base, Stage C invalidated**. Pin it only when you need the latest
 published artifact. It also has the disclosed create-path defect [#1036](https://github.com/o3kio/chv/issues/1036). `v0.4.0-rc.20` has not been cut.

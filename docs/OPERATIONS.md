@@ -10,10 +10,11 @@ Day-2 operations for CHV deployments: monitoring, troubleshooting, backups, and 
 
 | Endpoint | Purpose | Expected |
 |----------|---------|----------|
-| `curl http://127.0.0.1:8080/health` | Control plane liveness | `200 OK` |
+| `curl http://127.0.0.1:8080/health` | Control plane liveness (loopback HTTP, install.sh shape; quick-install binary TLS uses `https://127.0.0.1:443/health` with `--cacert /etc/chv/certs/ca.crt`) | `200 OK` |
 | `curl http://127.0.0.1:8080/ready` | Control plane readiness | `200 OK` after migrations |
 | `curl http://127.0.0.1:8080/health/deep` | Component-level deep health | `200 OK` (degraded) or `503` (unhealthy) |
 | `curl http://127.0.0.1:9901/metrics` | Agent Prometheus metrics | Prometheus text format |
+| `curl --cacert /etc/chv/certs/ca.crt https://127.0.0.1/health` | Edge/binary HTTPS health through the default TLS listener (multi-host `--role=control-plane` trust CA is `/etc/chv/pki/cp-server-ca.crt`) | `200 OK` |
 
 #### Deep Health Check
 
@@ -357,7 +358,9 @@ For detailed step-by-step procedures covering VM snapshot restore, volume snapsh
 > multi-host three-CA shape and writes the corresponding TOMLs (covered by
 > offline contract tests and tarball assembly, not by a bare-metal qualification
 > lane). The runbook below remains authoritative for the trust model and for
-> hand-configured deployments.
+> hand-configured deployments. The `--role=control-plane` TLS edge is signed
+> by `/etc/chv/pki/cp-server-ca.crt`; trust that CA (not
+> `/etc/chv/certs/ca.crt`) for the role host's HTTPS UI/API.
 
 ### Add a hypervisor-only node
 
@@ -1015,6 +1018,9 @@ quarantine directory manually after confirming the path.
 | JSON parse error | Ensure the nginx `proxy_pass` has NO trailing slash after the port |
 | 502 Bad Gateway | Verify control plane is running: `systemctl status chv-controlplane` |
 | Console disconnected | Check the edge's WebSocket `/ws/` proxy config (the binary does not proxy `/ws/`); verify agent PTY process is running |
+| Browser shows CA warning / curl `SSL certificate problem` | The default edge cert is CHV-CA-signed: trust `/etc/chv/certs/ca.crt` (or `/etc/chv/pki/cp-server-ca.crt` on a multi-host `--role=control-plane` host) or supply `INSTALL_CHV_TLS_CERT`/`INSTALL_CHV_TLS_KEY`. Verify with `curl --cacert /etc/chv/certs/ca.crt https://127.0.0.1/` (use the role CA path on a role host; never use `-k`) |
+| `:80` returns 301 to HTTPS | Expected under the D7 default. A plaintext deployment requires the explicit `INSTALL_CHV_PLAINTEXT_HTTP=1` opt-out on a fresh install |
+| Secure cookie missing after login | Confirm `/etc/chv/webui.env` contains `CHV_COOKIE_SECURE=1` and the unit loads `EnvironmentFile=-/etc/chv/webui.env`; `CHV_COOKIE_SECURE=1` is required for `Secure` on session/logout cookies |
 
 For a sustained BFF 5xx alert (`BffApiErrorRate`) or a user-visible error
 code, use [BFF API Errors](runbooks/bff-errors.md). The `request_id` in the
@@ -1898,13 +1904,43 @@ sudo systemctl start chv-controlplane
 
 ## Security Hardening
 
+- **Default TLS edge (D7):** both install paths serve the Web UI/API/login/console
+  over TLS by default — `install.sh` via nginx on `:443` with a `:80` 301
+  redirect, and the binary-served `[webui]`/quick-install path via `[http_tls]`
+  on `0.0.0.0:443`. Plaintext requires the explicit
+  `INSTALL_CHV_PLAINTEXT_HTTP=1` opt-out on a fresh install (logged warning;
+  removes `/etc/chv/webui.env`). Keep firewall exposure restricted to `80/443`
+  plus the mTLS gRPC port as designed; never expose `8080`, `8443`, `8444`, or
+  the metrics ports beyond loopback/management networks.
+- **Edge certificate handling:** `/etc/chv/certs/edge.crt` is `0644 root:root`,
+  `/etc/chv/certs/edge.key` is `0600 root:root` (nginx) or `0640 root:chv`
+  (binary listener), and the private key is never logged. Operator-supplied
+  `INSTALL_CHV_TLS_CERT`/`INSTALL_CHV_TLS_KEY` pairs are validated (readable
+  regular files, parseable unexpired PEM, matching cert/key, key not
+  world-readable) before being copied to the managed paths. Rotate by replacing
+  the pair and reloading/restarting nginx or `chv-controlplane`; verify the
+  chain/SAN with `openssl verify -CAfile /etc/chv/certs/ca.crt
+  /etc/chv/certs/edge.crt` (use `/etc/chv/pki/cp-server-ca.crt` on a
+  multi-host control-plane role host) and `nginx -t`.
+- **HSTS and secure cookies:** the TLS edge emits
+  `Strict-Transport-Security "max-age=31536000"` when TLS is active, and the
+  binary router emits `strict-transport-security` only when `[http_tls]` is
+  configured. `/etc/chv/webui.env` carries `CHV_COOKIE_SECURE=1` so login,
+  logout, and session/hint cookies get `Secure` (plus existing
+  `HttpOnly`/`SameSite=Strict`); the legacy control-plane and BFF logout
+  endpoints share the same cookie-attribute semantics.
+- **Verify TLS without `-k`:** use `--cacert /etc/chv/certs/ca.crt` (or
+  `/etc/chv/pki/cp-server-ca.crt` on a multi-host control-plane role host, or
+  trust an operator/public CA) for both loopback and remote checks.
 - Replace self-signed CA with organization PKI
 - Rotate bootstrap tokens after each use
-- Restrict `/etc/chv/certs/` to `root:chv` with `640` permissions
+- Restrict `/etc/chv/certs/` to `root:chv` with `640` permissions (edge key
+   `0600 root:root` for nginx, certificate `0644 root:root`)
 - Run `chv-stord` under a dedicated service account with device/path allowlists
 - Enable firewall rules limiting gRPC port 8443 to known hypervisor IPs
 - Set `CHV_COOKIE_SECURE=1` when the BFF is reachable only over TLS (adds
-  `Secure` to the session and hint cookies)
+  `Secure` to the session and hint cookies); the installers manage this in
+  `/etc/chv/webui.env` automatically under the TLS default
 
 ### Browser sessions, revocation, and console tickets (#660)
 

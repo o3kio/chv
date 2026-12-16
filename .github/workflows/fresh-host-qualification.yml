@@ -18,8 +18,8 @@ name: Fresh-host qualification
 #   - labels: self-hosted, linux, x64, chv-kvm
 #   - passwordless sudo -E; /dev/kvm is asserted because this runner fleet
 #     is shared with the KVM lane (the container itself does not use it)
-#   - host ports 80/8080/8443/8444/9101-9103/9901 free (the container
-#     shares the host netns)
+#   - host ports 80/443/8080/8443/8444/9101-9103/9901 free (the container
+#     shares the host netns; D7 default TLS edge listens on 443)
 #   - the job installs debootstrap, systemd-container, iproute2 and sqlite3
 #     via apt when the runner image does not already provide them
 #
