@@ -1,0 +1,243 @@
+# ADR-050 — Retire the Legacy Lifecycle Authority Mode
+
+## Status
+
+**Proposed — 2026-12-16.** Decision record for
+[issue #1050](https://github.com/o3kio/chv/issues/1050).
+
+This record is a deprecation and retirement plan, not removal evidence. It
+does not delete a legacy code path, does not collapse `AgentAuthorityMode`, and
+does not claim that legacy mode is safe to remove today. The current readiness
+verdict is **NO-GO**; the blocking parity gaps are tracked in
+[`legacy-authority-retirement.md`](../ops/legacy-authority-retirement.md).
+
+Relationship to existing decisions:
+
+- **Extends** [ADR-016](016-evolve-chv-agent-into-cellhv-core.md): the
+  `chv-agent`/CellHV Core single-runtime direction and the requirement that
+  compatibility paths enter one authority. This ADR sets the retirement
+  boundary for the legacy authority path.
+- **Extends** [ADR-019](019-stable-core-host-identity-and-nodecache-authority.md):
+  the stable host identity, NodeCache authority transition, and
+  checksum-bound import/cutover remain the compatibility/migration route for
+  existing legacy nodes. This ADR does not weaken those fail-closed rules.
+- **Extends** [ADR-029](029-multi-host-dispatch.md): multi-host transport is
+  new cluster-1.0 work and is fenced on the legacy authority path; existing
+  single-host legacy compatibility is unchanged.
+- **Uses** the existing maintainer removal target (`2027-06-30`) and exit
+  criteria in the [authority-mode feature matrix](../ops/mode-feature-matrix.md).
+  It **supersedes no ADR** and creates no new authority.
+
+The freeze rule and the retirement sequence below are decisions made by this
+record. The target date is the maintainer target already recorded in the mode
+matrix; this ADR does not claim that the date has arrived, that any feature
+gate has passed, or that any qualification lane has completed.
+
+## Context
+
+`chv-agent` accepts three authority modes:
+
+- `core-managed` — the shipped default and qualified single-authority
+  composition; the legacy Controller gRPC surface remains as a compatibility
+  adapter over the Core journal/executor.
+- `core-native` — explicit opt-in standalone composition that returns before
+  the legacy Controller/`AgentServer`/reconciler/console/metrics/supervisor
+  stack.
+- `legacy` — explicit opt-in compatibility mode that retains the legacy
+  Controller-facing `AgentServer`, mutation-capable `Reconciler`, provider
+  effectors, console, metrics, supervisor, and NodeCache authority.
+
+The legacy path is no longer the default, but it has not been removed. New
+work (cluster-1.0 features such as multi-host dispatch, live migration,
+access-mode VLANs, interim NFS, HA, and backup) has continued to reach the
+legacy path because the feature gates are independent of the authority mode.
+That is the drift this ADR stops: **new work is core-managed only, and the
+legacy path is frozen.**
+
+### Readiness baseline (2026-12-16)
+
+This baseline is a code and documentation truth statement, not a qualification
+claim. The published support matrix remains artifact-scoped, and newer lab or
+unit evidence is not transferred to an older candidate.
+
+| Area | Current truthful state | Readiness |
+|---|---|---|
+| Legacy code removal / `AgentAuthorityMode` collapse | Not attempted in #1050. `AgentAuthorityMode::Legacy` and `Reconciler::new_legacy` remain selectable. | **NO-GO** |
+| Core-managed standalone volume create | BFF refuses `POST /v1/volumes/create` on core-managed nodes; `AgentServer::create_volume` returns `unimplemented` in core-managed mode. | Blocking gap |
+| Core-managed volume delete | Implemented by #1080 (`6b1b66b0`): journaled `DeleteVolume`, orchestrator dispatch, executor/reclaim path, and tests. Delete-only; legacy parity remains incomplete while standalone create is open. | Closed for delete |
+| Volume restore / delete-snapshot, VM restore-snapshot | `restore_volume`, `delete_volume_snapshot`, and `restore_snapshot` are `unimplemented` in core-managed mode; BFF/CP reject the still-unsupported volume restore/delete-snapshot surfaces on core-managed nodes. | Blocking gap / disposition required |
+| Live migration and CP re-homing | Core-managed `migrate_vm` returns `unimplemented`; the E09 two-node lab ran with `authority_mode = "legacy"` (recorded as a lane deviation). In core-managed mode the observe-only reconciler blocks drain and alerts (`drain_blocked`); no CP-driven re-home path is implemented. | Blocking gap |
+| Core executor operation coverage | Executor supports create/delete/start/stop/reboot VM, attach/detach volume, snapshot/clone/delete volume, and snapshot VM. `UpdateVm`, `AttachNetwork`, and `DetachNetwork` still return `Unsupported`. | Blocking gap / disposition required |
+| Legacy gRPC-only mutation surfaces | Fail closed as `unimplemented` in core-managed mode (see the parity checklist inventory). Removal requires replacing, explicitly removing from the supported product surface, or documenting as intentionally unsupported before deleting the handlers. | Blocking gap / disposition required |
+| Legacy copy replay / CP supervised copy lane | `legacy_copy_replay.rs`, the `legacy_copy_replay_v1` inventory capability, and the CP `SupervisedLegacyCopy` lane remain part of copy-operation dispatch. Snapshot/clone RPCs route to Core in core-managed mode, but the replay/observation compatibility lane is not replaced by a Core-native path. | Blocking gap |
+| NodeCache migration/cutover | `cellhv-nodecache-migration` plus the checksum-bound `StartupTransaction` import/cutover remain the supported path for existing legacy nodes. Some cache fields fail closed as unsupported; no automatic adoption or data deletion. | Retained compatibility path |
+| Existing qualification/rollback claims | No published release has removed legacy, no deprecation release window has completed, and the compatibility matrix still needs a removal-era rollback statement. | Blocking gate |
+
+## Decision
+
+### 1. Deprecate legacy now; target retirement at the 2027-06-30 gate
+
+Legacy mode is deprecated effective with the `v0.4.0` release line (the
+current `VERSION` line is `0.4.0`; the release status page remains the source
+of truth for what has actually published). The removal target is the
+maintainer date already recorded in the mode matrix: **2027-06-30**.
+
+The **target removal release is the first published release cut after
+2027-06-30 whose maintainer go/no-go record shows every legacy exit criterion
+and every parity-gap blocker closed or explicitly dispositioned.** No version
+number is assigned to that release now, and the date may slip only by amending
+this ADR with reasons. Being past the date does not remove legacy
+automatically, and this ADR does not authorize a flag-day removal in #1050.
+
+### 2. Freeze new features on the legacy path with an enforceable fence
+
+New features are implemented and qualified in `core-managed` (or
+`core-native` where explicitly decided) only. They are fenced on `legacy` at
+config load, before secret materialization or startup side effects:
+
+- `AgentConfig::validate_authority_mode_features()` in
+  `crates/chv-config/src/lib.rs` is invoked by `load_agent_config()` and is
+  public for programmatic configs. With `authority_mode = "legacy"` it fails
+  closed (typed `ConfigError::Invalid`) when any of these are enabled:
+  `cluster.enabled`, `migration.live.enabled`, `storage.nfs.enabled`,
+  `network.vlan.enabled`, `ha.enabled`, `backup.enabled`, or
+  `deployment.topology = multi-host`.
+- The error names every fenced key and the remediation (`core-managed`). The
+  fence is configuration-enforced, not merely documentation; targeted tests
+  cover every gate, the combined error, single-host legacy acceptance, and
+  core-managed/core-native acceptance.
+- This intentionally closes the previously exercised legacy multi-host and
+  legacy live-migration lab configuration shape. Those lanes must run in
+  `core-managed` once the migration parity gap is implemented; they cannot be
+  re-enabled on legacy by config.
+
+The fence does not remove legacy compatibility for existing single-host
+nodes: a single-host `authority_mode = "legacy"` config with cluster-1.0 gates
+off still loads, starts the compatibility adapter, logs the existing warning,
+and keeps the NodeCache/import path available.
+
+### 3. Track parity gaps to closure before deleting code
+
+The blocking gaps are enumerated in
+[`legacy-authority-retirement.md`](../ops/legacy-authority-retirement.md).
+Each row is either **closed** with linked code/test evidence, **dispositioned**
+by a recorded decision that the surface is intentionally unsupported (with the
+call path removed or fenced), or **open** (blocking removal). The checklist is
+the working inventory of legacy-only call paths; the mode matrix remains the
+feature-by-mode contract.
+
+The known baseline gaps that block this ADR are:
+
+1. standalone volume create on core-managed nodes;
+2. volume restore/delete-snapshot and VM restore-snapshot (replace or
+   explicitly remove from the supported surface);
+3. Core-managed live migration and control-plane-driven re-homing/drain parity;
+4. executor `UpdateVm`, `AttachNetwork`, and `DetachNetwork` (implement or
+   explicitly scope out for the supported lifecycle);
+5. every legacy gRPC-only mutation handler that is not given a Core
+   replacement or an explicit unsupported disposition;
+6. the legacy copy replay capability and CP supervised copy lane replacement;
+7. the removal-era migration/upgrade/rollback statement for existing legacy
+   nodes and the compatibility matrix.
+
+### 4. Removal sequence (not performed by this ADR)
+
+Removal lands only as a separate reviewed change after the go/no-go gate:
+
+1. **Gate closure and announcement.** All seven mode-matrix exit criteria are
+   met and cited; all checklist rows are closed or dispositioned; at least one
+   published minor release has shipped the deprecation and migration guidance
+   in `CHANGELOG.md` and release notes; the compatibility/rollback matrix no
+   longer lists `legacy` as a supported target; a maintainer records the
+   removal decision and date.
+2. **Code removal.** Delete the legacy mutation authority and its branches:
+   the mutation-capable `Reconciler` provider path (`Reconciler::new_legacy`
+   and its `reconcile_networks`/`reconcile_volumes`/`reconcile_vms` effectors),
+   the legacy `AgentServer` effectors that remain after compatibility
+   replacement, legacy-only adapter and copy-replay call paths once Core
+   covers the supported lifecycle, and the legacy walk/reconcile arms that no
+   longer have a caller. Shared Controller-facing surfaces used by
+   `core-managed` are decoupled rather than blindly deleted.
+3. **Mode collapse.** Collapse `AgentAuthorityMode` by removing the `Legacy`
+   variant after no supported configuration selects it. A stale
+   `authority_mode = "legacy"` config must then fail closed at startup with an
+   explicit migration error, not silently fall through to another mode.
+   Removing the enum variant is not a schema migration; historical
+   `node_inventory.authority_mode = 'legacy'` rows and retained NodeCache
+   archives are preserved, never rewritten or deleted by the upgrade.
+4. **Proto/schema discipline.** Any proto or schema cleanup follows ADR-014
+   and the additive-migration rules. No existing migration is edited; if a
+   schema change is ever needed it is additive/new and guarded. Wire fields
+   that must remain compatible are retained or reserved rather than reused.
+5. **No automatic data motion.** Removal never auto-deletes or force-migrates
+   VMs, volumes, NodeCache files, or archives.
+
+### 5. Existing legacy nodes and rollback boundary
+
+Existing legacy nodes keep the compatibility path until they complete the
+reviewed migration:
+
+- The supported transition is the checksum-bound NodeCache import/cutover via
+  `cellhv-nodecache-migration` and `StartupTransaction`, not a raw
+  `authority_mode` edit. Unsupported or malformed caches fail closed for
+  operator recovery; no field is silently discarded.
+- While legacy remains supported on single-host nodes, an operator may keep
+  the node on legacy or perform the documented cutover; legacy remains an
+  explicit opt-in with a warning. Rolling back **after** a cutover is governed
+  by the startup-authority/checksum rules, not by flipping the config string.
+- After legacy removal, rollback to the removal release is a binary/package
+  revert only if the operator still has a pre-removal compatibility path and
+  has not relied on a new schema or data format; state that pre-removal
+  binaries cannot read remains roll-forward-only. The removal PR must record
+  the exact rollback boundary before merge.
+
+## Truthfulness and qualification rules
+
+1. This ADR, the checklist, and the mode matrix MUST NOT describe legacy as
+   removed, `AgentAuthorityMode` as collapsed, or any parity gap as closed
+   without linked code/test evidence.
+2. Unit tests, CI, and nested-KVM lab lanes are not qualification claims. No
+   support-matrix tier changes in this ADR.
+3. Every removal or migration-path change is a high-risk lifecycle/storage/
+   migration change under `CONTRIBUTING.md` and requires PR disclosure plus
+   linked verification evidence.
+4. The maintainer go/no-go record for the removal release must state the
+   verdict, date, target release, closed/dispositioned checklist rows, and
+   remaining risks. A NO-GO keeps the compatibility path in place.
+
+## Consequences
+
+### Positive
+
+- New cluster-1.0 features can no longer multiply the authority-mode matrix or
+  silently depend on the deprecated mutation path.
+- Legacy compatibility for existing single-host nodes is preserved while the
+  migration/import checksum path remains the supported transition.
+- The remaining removal work is an explicit, testable checklist instead of an
+  implicit claim that "core-managed is the default" means legacy is gone.
+
+### Negative and risks
+
+- Fencing `migration.live.enabled` and multi-host on legacy means those
+  capabilities are unavailable on legacy and currently have a known
+  core-managed gap (notably `migrate_vm` and CP re-homing). The capability is
+  fail-closed until the Core path lands; the existing E09 lab lane does not
+  become a supported path by keeping the legacy gate.
+- Legacy code remains in-tree until the gate closes, carrying maintenance and
+  review cost. The fence limits new feature growth but does not remove that
+  cost.
+- A calendar target can slip if migration/re-homing, volume create/restore, or
+  executor update/network work is not completed and qualified; the remedy is
+  an explicit ADR amendment, not silent removal or a fabricated readiness
+  claim.
+
+## Related documents
+
+- [Authority-mode feature matrix](../ops/mode-feature-matrix.md)
+- [Legacy authority retirement inventory and parity checklist](../ops/legacy-authority-retirement.md)
+- [CellHV Core legacy gRPC adapter](../cellhv-core-legacy-grpc-adapter.md)
+- [CellHV Core startup authority coordinator](../cellhv-core-startup-authority.md)
+- [CellHV NodeCache migration contract](../cellhv-nodecache-migration.md)
+- [CellHV Core native authority mode](../cellhv-core-native-authority-mode.md)
+- [Compatibility matrix](../ops/compatibility-matrix.md)
+- [v0.4.0-rc.18 support matrix](../../release/v0.4.0-rc.18-support-matrix.md)

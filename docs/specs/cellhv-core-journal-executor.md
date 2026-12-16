@@ -135,8 +135,9 @@ derived from Core execution** — never an independent authority.
   executor's Succeeded path (`Ok(None)`) projects the outcome into NodeCache:
   `CreateVm` writes the legacy VmSpec fragment + generation + VM attachments;
   `DeleteVm` removes the VM axis state; `StartVm`/`RebootVm` set desired state
-  `Running`; `StopVm` sets `Stopped`; `UpdateVm`/attach/detach are no-ops
-  (out-of-lifecycle, fail closed as `Unsupported`). Projection is **best-effort**:
+  `Running`; `StopVm` sets `Stopped`; `AttachVolume`/`DetachVolume` project the
+  disk/attachment axis changes (E07); `UpdateVm`/network attach/detach remain
+  no-ops because the executor fails them closed as `Unsupported`. Projection is **best-effort**:
   any request-parse, projection, or cache-save failure warns and skips; it never
   changes the `Result` the executor sees. The cache is persisted only when a
   projection actually mutated it (a no-op arm or a skipped projection leaves no
@@ -160,6 +161,11 @@ derived from Core execution** — never an independent authority.
   statement. The core-managed composition (`cmd/chv-agent::main`) selects
   `new_observe_only` via an exhaustive `AgentAuthorityMode` match, so a future
   mode variant is a compile error rather than a silent fallback to mutation.
+  *(Historical note: the enumeration below is dated 2026-10-08 and predates
+  later Core routing. As of 2026-12-16, `AttachVolume`/`DetachVolume`,
+  `snapshot_volume`/`clone_volume`/`snapshot_vm`, and standalone
+  `delete_volume` (#1080) are also core-routed; the current parity-gap
+  inventory is [`legacy-authority-retirement.md`](ops/legacy-authority-retirement.md).)*
   Completing the enforcement, every legacy
   `agent_server` gRPC handler that would otherwise write a fragment or drive a
   provider (CH/stord/nwd) side effect FAILS CLOSED in core-managed mode with

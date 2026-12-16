@@ -3,13 +3,16 @@
 Status: **implemented, wired in core-managed authority mode**
 
 The existing `chv.controlplane.node.v1.LifecycleService` remains the production
-VM lifecycle path, but in core-managed authority mode its five lifecycle
+VM lifecycle path, but in core-managed authority mode its supported lifecycle
 handlers route through `chv-agent-core::legacy_core_adapter`, which provides the
 bounded, transport-independent conversion needed to make that API a
 compatibility adapter over the single `cellhv-core-operations::OperationService`
 authority. The adapter itself does not create an executor, store, daemon, or
 provider path; it only translates legacy requests into Core submission
-envelopes.
+envelopes. Legacy mode is deprecated and frozen by
+[ADR-050](adr/050-retire-legacy-authority.md); the remaining adapter/legacy
+retirement work is tracked in
+[`legacy-authority-retirement.md`](ops/legacy-authority-retirement.md).
 
 ## Identity and idempotency mapping
 
@@ -76,12 +79,13 @@ never memory-only. `LegacyMutationIntent` also retains its own copy for the
 in-memory compatibility path; both always agree by construction.
 
 Requester/audit identity is therefore available in the durable journal even
-before a separate authorization story lands. The only remaining cutover
-condition is that the legacy NodeCache must either be derived from Core state
-or updated through a proven crash-consistent compatibility mechanism, so that
-no two partially committed views of desired state can disagree after a crash.
-Until that is proven, core-managed mode is an explicit opt-in, and the default
-authority mode is unchanged.
+before a separate authorization story lands. NodeCache in core-managed mode is
+a projection derived from Core state and updated only after successful Core
+execution (see
+[`cellhv-core-journal-executor.md`](cellhv-core-journal-executor.md)), and
+NodeCache migration/import remains checksum-bound by ADR-019. The shipped
+config-loader default is `core-managed`, and every shipped configuration
+selects it explicitly.
 
 ## Evidence
 

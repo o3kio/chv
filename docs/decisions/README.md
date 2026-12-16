@@ -43,6 +43,7 @@ This directory indexes all Architecture Decision Records for CHV. The canonical 
 | [ADR-035](../specs/adr/035-rolling-upgrade-and-cluster-compatibility.md) | Rolling Upgrade and Cluster Compatibility | **Proposed** | Adds component version/capability handshakes, an N-1 compatibility matrix, and a cluster rollback model based on backup restore plus reinstall. |
 | [ADR-036](../specs/adr/036-backup-and-restore-architecture.md) | Backup and Restore Architecture | **Proposed** | Defines crash-consistent per-VM volume-group backups with VM metadata; control-plane state is a separate backup unit for a two-part DR procedure. |
 | [ADR-049](../specs/adr/049-storage-class-roadmap.md) | Storage Class Roadmap and Interim NFS Sunset | **Proposed** | Per-class owners and lifetimes for `local`, `lvm`, `nfs`, `iscsi`, and `ceph`; the interim NFS sunset trigger plus a proposed 2027-12-31 backstop; and the Volvisor integration start gate. Roadmap policy only; no evidence-tier change. |
+| [ADR-050](../specs/adr/050-retire-legacy-authority.md) | Retire the Legacy Lifecycle Authority Mode | **Proposed** | Deprecates `authority_mode = "legacy"`, freezes new features on the legacy path with a fail-closed config fence, targets retirement at the 2027-06-30 gate, and requires the parity-gap checklist to close before code removal or `AgentAuthorityMode` collapse. Plan only; no removal or qualification claim. |
 
 ## Web UI ADRs
 
@@ -88,6 +89,7 @@ assigned sequentially across the whole repository, never reset per track:
 - **Architecture Designer ADRs** are `ADR-037` through `ADR-042`.
 - **Web UI ADRs** are `ADR-043` through `ADR-048`.
 - **Storage roadmap:** `ADR-049`.
+- **Legacy authority retirement:** `ADR-050`.
 
 A new ADR takes the next free number after the highest canonical ADR. Do not
 reuse a number in another track. Cross-references use the bare `ADR-NNN` form;

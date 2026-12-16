@@ -67,6 +67,7 @@ EXPECTED_CANONICAL_FILES = """
 047-webui-design-system-direction.md
 048-webui-navigation-revised.md
 049-storage-class-roadmap.md
+050-retire-legacy-authority.md
 """.split()
 
 EXPECTED_REDIRECTS = {
@@ -1435,7 +1436,7 @@ class AdrIdentifierTests(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(
-            "check-adr-identifiers: OK (49 canonical ADRs, 12 redirects)",
+            "check-adr-identifiers: OK (50 canonical ADRs, 12 redirects)",
             result.stdout,
         )
 
@@ -1479,7 +1480,7 @@ class AdrIdentifierTests(unittest.TestCase):
             int(filename[:3]): filename for filename in EXPECTED_CANONICAL_FILES
         }
         self.assertEqual(canonical, expected_canonical)
-        self.assertEqual(len(canonical), 49)
+        self.assertEqual(len(canonical), 50)
 
         expected_redirects = {
             legacy_id: (target_id, (filename,))

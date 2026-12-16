@@ -1770,6 +1770,11 @@ pub fn load_agent_config(path: Option<&Path>) -> Result<AgentConfig, ConfigError
         let text = std::fs::read_to_string(p)?;
         cfg = toml::from_str(&text)?;
     }
+    // Legacy mode is a frozen, single-host compatibility path (#1050, ADR-050).
+    // Reject cluster-1.0 features before any secret materialization or other
+    // startup validation side effects so a new feature can never be enabled on
+    // the legacy authority path.
+    cfg.validate_authority_mode_features()?;
     materialize_agent_jwt_secret(&mut cfg);
     cfg.validate_secrets()?;
     cfg.validate_deployment()?;
@@ -1789,6 +1794,51 @@ pub fn load_agent_config(path: Option<&Path>) -> Result<AgentConfig, ConfigError
 }
 
 impl AgentConfig {
+    /// Enforce the #1050 feature freeze on the legacy authority path.
+    ///
+    /// New work is core-managed only. `legacy` remains available as a
+    /// single-host compatibility adapter for existing nodes, but it MUST NOT
+    /// compose cluster-1.0 features or multi-host transport. Run by
+    /// [`load_agent_config`]; kept public so startup code can re-check a
+    /// programmatically constructed config.
+    pub fn validate_authority_mode_features(&self) -> Result<(), ConfigError> {
+        if self.authority_mode != AgentAuthorityMode::Legacy {
+            return Ok(());
+        }
+        let mut fenced = Vec::new();
+        if self.cluster.enabled {
+            fenced.push("cluster.enabled");
+        }
+        if self.migration.live.enabled {
+            fenced.push("migration.live.enabled");
+        }
+        if self.storage.nfs.enabled {
+            fenced.push("storage.nfs.enabled");
+        }
+        if self.network.vlan.enabled {
+            fenced.push("network.vlan.enabled");
+        }
+        if self.ha.enabled {
+            fenced.push("ha.enabled");
+        }
+        if self.backup.enabled {
+            fenced.push("backup.enabled");
+        }
+        if self.deployment.topology != DeploymentTopology::SingleHost {
+            fenced.push("deployment.topology = multi-host");
+        }
+        if fenced.is_empty() {
+            return Ok(());
+        }
+        Err(ConfigError::Invalid(format!(
+            "authority_mode = legacy is a frozen single-host compatibility path and refuses \
+             cluster-1.0 features: {}; new features are core-managed only. Set \
+             authority_mode = \"core-managed\" (or remove the legacy-only feature opt-in). \
+             See ADR-050 and docs/specs/ops/mode-feature-matrix.md",
+            fenced.join(", ")
+        )))
+    }
+
     /// Validate the agent's `[migration]` section. Run by
     /// [`load_agent_config`]; kept public so startup code can re-check a
     /// programmatically constructed config.
@@ -5302,6 +5352,121 @@ client_ca_path = "/etc/chv/tls/control-plane-client-ca.crt"
             grpc.allowed_client_identity,
             default_allowed_client_identity()
         );
+    }
+
+    fn legacy_agent_toml(extra: &str) -> String {
+        minimal_agent_toml(extra).replace(
+            "authority_mode = \"core-native\"",
+            "authority_mode = \"legacy\"",
+        )
+    }
+
+    #[test]
+    fn legacy_single_host_config_still_loads() {
+        let cfg = load_agent_config_from_str(&legacy_agent_toml(""))
+            .expect("single-host legacy compatibility config must load");
+        assert_eq!(cfg.authority_mode, AgentAuthorityMode::Legacy);
+        assert_eq!(cfg.deployment.topology, DeploymentTopology::SingleHost);
+    }
+
+    #[test]
+    fn legacy_authority_refuses_cluster_1_0_feature_gates_and_multi_host() {
+        let cases = [
+            ("cluster.enabled", "[cluster]\nenabled = true\n"),
+            (
+                "migration.live.enabled",
+                "[migration.live]\nenabled = true\n",
+            ),
+            (
+                "storage.nfs.enabled",
+                "[storage.nfs]\nenabled = true\nmount_path = \"/mnt/nfs\"\n",
+            ),
+            ("network.vlan.enabled", "[network.vlan]\nenabled = true\n"),
+            ("ha.enabled", "[ha]\nenabled = true\n"),
+            ("backup.enabled", "[backup]\nenabled = true\n"),
+            (
+                "deployment.topology = multi-host",
+                "[deployment]\ntopology = \"multi-host\"\n",
+            ),
+        ];
+        for (feature, extra) in cases {
+            let err = load_agent_config_from_str(&legacy_agent_toml(extra))
+                .expect_err("legacy must fail closed on cluster-1.0 features");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("authority_mode = legacy is a frozen single-host compatibility path"),
+                "unexpected error for {feature}: {msg}"
+            );
+            assert!(
+                msg.contains(feature),
+                "error for {feature} must name the fenced feature: {msg}"
+            );
+            assert!(
+                msg.contains("core-managed"),
+                "error for {feature} must name the remediation: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_authority_fence_reports_every_enabled_gate() {
+        let mut cfg = AgentConfig {
+            authority_mode: AgentAuthorityMode::Legacy,
+            ..AgentConfig::default()
+        };
+        cfg.cluster.enabled = true;
+        cfg.migration.live.enabled = true;
+        cfg.storage.nfs.enabled = true;
+        cfg.network.vlan.enabled = true;
+        cfg.ha.enabled = true;
+        cfg.backup.enabled = true;
+        cfg.deployment.topology = DeploymentTopology::MultiHost;
+        let msg = cfg
+            .validate_authority_mode_features()
+            .expect_err("legacy with every cluster-1.0 gate must be refused")
+            .to_string();
+        for feature in [
+            "cluster.enabled",
+            "migration.live.enabled",
+            "storage.nfs.enabled",
+            "network.vlan.enabled",
+            "ha.enabled",
+            "backup.enabled",
+            "deployment.topology = multi-host",
+        ] {
+            assert!(msg.contains(feature), "missing {feature} in {msg}");
+        }
+    }
+
+    #[test]
+    fn core_managed_and_core_native_accept_cluster_feature_gates() {
+        let gates = r#"
+[cluster]
+enabled = true
+[migration.live]
+enabled = true
+[storage.nfs]
+enabled = true
+mount_path = "/mnt/nfs"
+[network.vlan]
+enabled = true
+[ha]
+enabled = true
+[backup]
+enabled = true
+"#;
+        let managed = load_agent_config_from_str(&minimal_agent_toml(gates).replace(
+            "authority_mode = \"core-native\"",
+            "authority_mode = \"core-managed\"",
+        ))
+        .expect("core-managed may enable cluster-1.0 features");
+        assert_eq!(managed.authority_mode, AgentAuthorityMode::CoreManaged);
+        assert!(managed.cluster.enabled);
+
+        let native = load_agent_config_from_str(&minimal_agent_toml(gates))
+            .expect("core-native may enable cluster-1.0 features");
+        assert_eq!(native.authority_mode, AgentAuthorityMode::CoreNative);
+        assert!(native.backup.enabled);
     }
 
     #[test]
