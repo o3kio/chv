@@ -7962,6 +7962,11 @@ async fn test_logout_clears_session_cookie() {
     assert!(set_cookie.contains("Path=/"), "got: {set_cookie}");
     assert!(set_cookie.contains("HttpOnly"), "got: {set_cookie}");
     assert!(set_cookie.contains("SameSite=Strict"), "got: {set_cookie}");
+    assert_eq!(
+        set_cookie.contains("; Secure"),
+        chv_webui_bff::auth::cookie_secure(),
+        "logout cookie Secure must match the login cookie attribute"
+    );
 
     for hint in ["chv_role=;", "chv_logged_in=;"] {
         let cookie = set_cookies
@@ -7970,6 +7975,11 @@ async fn test_logout_clears_session_cookie() {
             .unwrap_or_else(|| panic!("logout must clear {hint}: {set_cookies:?}"));
         assert!(cookie.contains("Max-Age=0"), "got: {cookie}");
         assert!(cookie.contains("Path=/"), "got: {cookie}");
+        assert_eq!(
+            cookie.contains("; Secure"),
+            chv_webui_bff::auth::cookie_secure(),
+            "logout hint cookie Secure must match the login cookie attribute"
+        );
     }
 }
 
@@ -13399,6 +13409,84 @@ async fn webui_assets_get_the_security_headers() {
         Some("DENY")
     );
     assert!(headers.get("referrer-policy").is_some());
+}
+
+#[tokio::test]
+async fn security_headers_hsts_only_when_tls_configured() {
+    use axum::http::StatusCode;
+    use tower::ServiceExt;
+
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let (viewer, operator) = crate::api::agent_admin::agent_admin_disabled_routers();
+    let plaintext = crate::api::router::admin_router_with_guest_agents(
+        test_app_state(test_db.pool.clone()),
+        crate::convergence_metrics::new_shared(),
+        chv_config::WebUiConfig::default(),
+        Some((viewer, operator)),
+        None,
+        chv_common::build_info::BuildInfo::unknown(),
+    );
+    let response = plaintext
+        .oneshot(
+            axum::http::Request::get("/health")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response
+            .headers()
+            .get("strict-transport-security")
+            .is_none(),
+        "plaintext listener must not emit HSTS"
+    );
+    assert!(response.headers().get("content-security-policy").is_some());
+
+    let (viewer, operator) = crate::api::agent_admin::agent_admin_disabled_routers();
+    let tls = crate::api::router::admin_router_with_guest_agents_and_tls(
+        test_app_state(test_db.pool.clone()),
+        crate::convergence_metrics::new_shared(),
+        chv_config::WebUiConfig::default(),
+        Some((viewer, operator)),
+        None,
+        chv_common::build_info::BuildInfo::unknown(),
+        true,
+    );
+    let response = tls
+        .oneshot(
+            axum::http::Request::get("/health")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get("strict-transport-security")
+            .and_then(|v| v.to_str().ok()),
+        Some("max-age=31536000")
+    );
+    // Existing hardening headers stay intact alongside HSTS.
+    assert!(response.headers().get("content-security-policy").is_some());
+    assert_eq!(
+        response
+            .headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        response
+            .headers()
+            .get("x-frame-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("DENY")
+    );
+    assert!(response.headers().get("referrer-policy").is_some());
 }
 
 #[tokio::test]

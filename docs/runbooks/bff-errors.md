@@ -21,13 +21,16 @@ correlation ID end-to-end; there is no automatic BFF remediation.
 ## What the BFF is
 
 - `chv-webui-bff` is **embedded in `chv-controlplane`**, not a separate
-  daemon. The packaged/`install.sh` HTTP listener is `127.0.0.1:8080` behind
-  nginx (`quick-install.sh` binds `0.0.0.0:8080`, plain HTTP, and must be
-  firewalled).
+  daemon. On `install.sh` the HTTP listener is `127.0.0.1:8080` behind the
+  nginx TLS edge on `:443` (`:80` redirects); on `quick-install.sh` the
+  binary serves `[http_tls]` directly on `0.0.0.0:443` by default and
+  `:8080` plaintext only with an explicit `INSTALL_CHV_PLAINTEXT_HTTP=1`
+  opt-out or a preserved pre-D7 config (firewall it).
 - Browser traffic uses `/v1/*` and the `chv_session` HttpOnly cookie
-  (`SameSite=Strict`, `Path=/`, `Max-Age=86400`; `Secure` only when
-  `CHV_COOKIE_SECURE` is set). `chvctl` and other non-browser clients use the
-  API-only `POST /api/v1/auth/login` bearer endpoint.
+  (`SameSite=Strict`, `Path=/`, `Max-Age=86400`; `Secure` when
+  `CHV_COOKIE_SECURE` is set, which the installers pin under TLS). `chvctl`
+  and other non-browser clients use the API-only `POST /api/v1/auth/login`
+  bearer endpoint.
 - The BFF records `http_requests_total{method,status}` and
   `http_request_duration_seconds{method,path}` in the control-plane process
   registry. Scrape the control-plane metrics listener (`metrics_bind`,
@@ -73,9 +76,12 @@ path. `http_request_duration_seconds` separates timeouts from fast errors.
 systemctl status chv-controlplane nginx --no-pager
 journalctl -u chv-controlplane -n 200 --no-pager
 journalctl -u nginx -n 50 --no-pager
+# install.sh loopback backend or explicit/preserved plaintext quick-install:
 curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/health
 curl -sS http://127.0.0.1:8080/ready
 curl -sS http://127.0.0.1:8080/health/deep | jq .
+# quick-install default binary [http_tls] listener (never use -k):
+# curl -sS --cacert /etc/chv/certs/ca.crt https://127.0.0.1/health
 ```
 
 - A **502 from nginx** means nginx could not reach the control plane. Start

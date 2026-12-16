@@ -4,18 +4,24 @@ This page documents both CHV host installers:
 
 - `scripts/install.sh` — the qualified production path. It installs the
   release tarball, runs the control plane on loopback `:8080` behind an nginx
-  edge on `:80`, generates a TLS CA and certificates, proxies the `/ws/`
-  serial console to the agent, and seeds the admin login, default network, and
-  `dev-vm-1`. It does not install `chvctl`.
+  TLS edge on `:443` (with `:80` redirecting to HTTPS), generates a TLS CA,
+  service certificates, and a CHV-CA-signed edge certificate (or validates and
+  copies `INSTALL_CHV_TLS_CERT`/`INSTALL_CHV_TLS_KEY`), pins
+  `CHV_COOKIE_SECURE=1` in `/etc/chv/webui.env`, proxies the `/ws/` serial
+  console over `wss://` to the agent, and seeds the admin login, default
+  network, and `dev-vm-1`. It does not install `chvctl`.
 - `scripts/quick-install.sh` — the lab path, currently
   `[CONTAINER-VERIFIED]`. It prefers `.deb`/`.rpm` packages (or the tarball),
-  has the control-plane binary serve the UI directly on `0.0.0.0:8080`, and
-  installs no nginx/TLS edge. The `/ws/` console does not work on this path.
-  It seeds the admin login and a bootstrap token but no network, VM, or base
-  image, and it installs `chvctl`.
+  has the control-plane binary serve the UI directly over HTTPS on
+  `0.0.0.0:443` via `[http_tls]` (D7 default, HSTS, Secure cookies via
+  `/etc/chv/webui.env`), and installs no nginx. The `/ws/` console does not
+  work on this path. A fresh install can explicitly opt out to plain HTTP on
+  `0.0.0.0:8080` with `INSTALL_CHV_PLAINTEXT_HTTP=1`; existing configs are
+  preserved on rerun. It seeds the admin login and a bootstrap token but no
+  network, VM, or base image, and it installs `chvctl`.
 
 The scripts are the source of truth. This page describes them as of
-2026-12-03; if the page and a script disagree, the script wins. For the
+2026-12-16; if the page and a script disagree, the script wins. For the
 step-by-step path, see the [Quickstart](quickstart.md).
 
 > **Warning:** `scripts/install.sh` has no `--help` or usage function, and it
@@ -46,6 +52,8 @@ step-by-step path, see the [Quickstart](quickstart.md).
 | `INSTALL_CHV_BRIDGE_CIDR` | `10.200.0.1/24` | Gateway CIDR for the seeded default network; the same value configures the legacy bridge/NAT path when seeding is disabled. | Must not collide with an existing network or gateway owner. The seeded network uses the derived subnet (for the default, `10.200.0.0/24`). |
 | `INSTALL_CHV_NO_SEED` | `0` | Set to `1` to skip default network and test-VM creation. | The install ends without the seeded `dev-vm-1` and default network. The legacy bridge path is used instead of the seeded API path. |
 | `INSTALL_CHV_NO_BRIDGE` | `0` | Set to `1` to skip the installer's bridge/NAT bootstrap, including the forwarding and `MASQUERADE` rules it would add. | The seeded default network still exists, but guests have no external connectivity unless you provide forwarding and NAT out of band; the installer warns about this. |
+| `INSTALL_CHV_PLAINTEXT_HTTP` | `0` | Set to `1` to opt out of the D7 default TLS edge and serve plain HTTP `:80` (logs a warning and removes `/etc/chv/webui.env`). | Explicit opt-out only; loses HSTS and Secure-cookie guarantees. A later run without the opt-out returns to TLS; persistent data blocks an in-place `install.sh` re-run (`--wipe` for a rebuild). |
+| `INSTALL_CHV_TLS_CERT` / `INSTALL_CHV_TLS_KEY` | generated CHV-CA-signed pair | Paths to an operator-supplied edge certificate/key pair. | Both must be set together and name readable regular files with parseable, matching, unexpired PEM; the key must not be world-readable. Validated and copied to `/etc/chv/certs/edge.{crt,key}` (cert `0644 root:root`, key `0600 root:root`); material is never logged. |
 | `INSTALL_CHV_WIPE` | `0` | Set to `1` to wipe the previous deployment first, including VMs and the control-plane database. | Destructive. See the wipe table below. Equivalent to `--wipe` / `--fresh`. |
 | `GITHUB_REPO` | `o3kio/chv` | GitHub repository used for release and API URLs. | A fork or mirror must publish the same release asset names and API shape. |
 | `CHV_HOST_ETC` | `/etc` | Host configuration root for files CHV creates. | Primarily a sandbox/test override; changing it on a real host diverges from the documented paths and systemd units. |
@@ -77,7 +85,7 @@ A plain re-run **refuses** when persistent data is present (`/var/lib/chv/agent/
 | `/var/lib/chv/cache`, `/var/lib/chv/storage`, and `/var/lib/chv/monitoring` | Installed apt packages and nginx itself |
 | Legacy agent certificates and the control-plane database (including WAL/SHM) | `/var/lib/chv/backups` (pre-migration DB snapshots) |
 | `/run/chv`, `/var/log/chv`, `/opt/chv/ui`, `/usr/local/share/chv/migrations`, `/usr/local/share/chv/monitoring-migrations`, CHV binaries | `/usr/local/bin/cloud-hypervisor` and `ch-remote` |
-| The nginx CHV site and the CHV tmpfiles entry | — |
+| The nginx CHV site, `/etc/nginx/conf.d/chv-websocket-map.conf`, `/etc/chv/webui.env`, and the CHV tmpfiles entry | — |
 
 ### Multi-host role installs
 
@@ -135,6 +143,8 @@ An unknown argument is fatal.
 | `INSTALL_CHV_SKIP_CLOUD_HV` | `0` | Set to `1` to skip the pinned Cloud Hypervisor and `ch-remote` install entirely. | No version gate runs on this path. The host must already provide compatible binaries; otherwise VMs fail later at runtime. |
 | `INSTALL_CHV_ALLOW_VMM_MISMATCH` | `0` | Set to `1` to keep off-pin host VMM binaries. | The resulting install is **OFF-PIN and UNQUALIFIED**. |
 | `INSTALL_CHV_BRIDGE_NAME` | `chvbr0` | Legacy bridge name cleaned up by install/uninstall. | This path does not create the bridge; it removes CHV's legacy bridge and NAT state. |
+| `INSTALL_CHV_PLAINTEXT_HTTP` | `0` | Set to `1` on a fresh install to opt out of the D7 default `[http_tls]` listener and serve plain HTTP on `0.0.0.0:8080` (logs a warning; removes `/etc/chv/webui.env`). | Explicit opt-out only; loses HSTS and Secure-cookie guarantees. Preserved configs from an existing install keep their `[http_tls]`/plaintext shape on rerun. |
+| `INSTALL_CHV_TLS_CERT` / `INSTALL_CHV_TLS_KEY` | generated CHV-CA-signed pair | Paths to an operator-supplied edge certificate/key pair for `[http_tls]`. | Both must be set together and name readable regular files with parseable, matching, unexpired PEM; the key must not be world-readable. Validated and copied to `/etc/chv/certs/edge.{crt,key}` (cert `0644 root:root`, key `0640 root:chv`); material is never logged. |
 
 `quick-install.sh` also honors the sandbox path overrides `CHV_CONFIG_DIR`,
 `CHV_DATA_DIR`, `CHV_LOG_DIR`, `CHV_RUN_DIR`, `CHV_UI_DIR`,
@@ -318,25 +328,30 @@ host with `--force` leaves the old nginx edge and `/opt/chv` tree in place.
 |---|---|---|
 | Purpose and tier | Qualified production installer; the candidate is not qualified until its Stage C window completes. | Lab path; `[CONTAINER-VERIFIED]`. |
 | Artifact | Release tarball only. | `.deb`/`.rpm` preferred; tarball fallback. |
-| UI | Control plane on loopback `:8080` behind nginx `:80`. | Control-plane binary serves the UI directly on `0.0.0.0:8080`. |
-| TLS / edge | Self-signed CA and certs for gRPC; plain-HTTP nginx edge on `:80` (no HTTPS). | Self-signed CA and certs for gRPC; no edge proxy (plain HTTP on `0.0.0.0:8080`). |
+| UI | Control plane on loopback `:8080` behind nginx TLS `:443` (`:80` 301 redirect). | Control-plane binary serves the UI directly with `[http_tls]` on `0.0.0.0:443`. |
+| TLS / edge | HTTPS edge on `:443` by default (TLSv1.2/1.3, HSTS, `CHV_COOKIE_SECURE=1`); CHV CA + service certs + CHV-CA-signed edge cert or supplied cert/key. | HTTPS listener on `:443` by default (HSTS, `CHV_COOKIE_SECURE=1`); CHV CA + service certs + CHV-CA-signed edge cert or supplied cert/key; no nginx edge proxy. Explicit `INSTALL_CHV_PLAINTEXT_HTTP=1` opt-out serves plain HTTP on `0.0.0.0:8080`. |
 | `/ws/` console | Works through the nginx proxy to the agent on `:8444`. | Does not work. |
 | Seeded resources | Admin, bootstrap token, default network, `dev-vm-1`. | Admin and bootstrap token; no network, VM, or base image. |
 | `chvctl` | Not installed. | Installed. |
 | Re-run | Refuses with persistent data; `--wipe` for a rebuild. | Upgrades in place; `--force` for a foreign layout. |
 | Removal | `--wipe` (destructive teardown/rebuild); no data-preserving uninstall. | `--uninstall` (keeps data) or `--uninstall --purge`. |
 
-**Exposure warning.** `quick-install.sh` serves the UI, admin login, and API on
-`0.0.0.0:8080` over plain HTTP and has no edge proxy. Do not expose `:8080` to
-untrusted networks; put a TLS-terminating edge in front of it. See
+**Exposure warning.** `quick-install.sh` serves the UI, admin login, and API
+over HTTPS on `0.0.0.0:443` by default, but has no nginx edge proxy (so the
+`/ws/` serial console is unavailable). Only an explicit
+`INSTALL_CHV_PLAINTEXT_HTTP=1` opt-out on a fresh install falls back to plain
+HTTP on `0.0.0.0:8080`; never expose that plaintext listener to untrusted
+networks. Preserved configs from pre-D7 installs remain plaintext on rerun.
+See
 [DEPLOYMENT.md § Serving the Web UI in package mode](../DEPLOYMENT.md#serving-the-web-ui-in-package-mode).
 
 ## Ports
 
 | Port | Service | Notes |
 |---|---|---|
-| `80` | nginx edge | `install.sh` only. |
-| `8080` | HTTP / BFF | `install.sh`: loopback behind nginx. `quick-install.sh`: `0.0.0.0`, no TLS. |
+| `80` | nginx plaintext redirect | `install.sh` only; returns 301 to HTTPS under the D7 default. |
+| `443` | Default HTTPS UI/API | `install.sh`: nginx TLS edge. `quick-install.sh`: binary `[http_tls]` listener (no nginx). |
+| `8080` | HTTP / BFF | `install.sh`: loopback behind nginx (plaintext upstream only). `quick-install.sh`: only on explicit `INSTALL_CHV_PLAINTEXT_HTTP=1` opt-out or preserved plaintext config. |
 | `8443` | gRPC | Control plane. |
 | `8444` | Agent console | `/ws/` proxy target on the `install.sh` path. |
 | `9103` | Control-plane metrics | Loopback listener. |

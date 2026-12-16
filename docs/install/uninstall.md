@@ -27,7 +27,7 @@ final step.
 | Resource | `install.sh --wipe` | `quick-install.sh --uninstall` | `quick-install.sh --uninstall --purge` |
 |---|---|---|---|
 | Users/groups `chv`, `chv-stord` | Preserved | Preserved | Preserved |
-| `/etc/chv` (configs, certs, secrets, bootstrap token, firmware provenance) | Removed | Preserved | Removed |
+| `/etc/chv` (configs, certs including edge cert/key, secrets, `webui.env`, bootstrap token, firmware provenance) | Removed | Preserved | Removed |
 | `/var/lib/chv` (DB, VM/agent state, images) | Partly: agent VM state (`agent/vms`, `agent/*.img`), cache, storage, control-plane DB, monitoring DB, and agent certs removed; images, `hypervisor-fw`, and pre-migration DB backups preserved | Preserved | Removed |
 | Core authority state (`core.db*`, lease, node-cache) | Removed | Preserved | Removed with `/var/lib/chv` |
 | `/var/log/chv` | Removed | Preserved | Removed |
@@ -35,7 +35,7 @@ final step.
 | `/usr/local/share/chv/migrations` (installer operational migrations) | Removed | Removed | Removed |
 | `/usr/local/share/chv/monitoring-migrations` (installer monitoring migrations) | Removed | Not removed by script | Not removed by script |
 | `/usr/share/chv` (package UI/migrations tree) | Not touched | Removed | Removed |
-| nginx CHV site (`sites-available`/`sites-enabled`) | Removed | Removed | Removed |
+| nginx CHV site (`sites-available`/`sites-enabled`) and `/etc/nginx/conf.d/chv-websocket-map.conf` | Removed | Removed | Removed |
 | Host network state (bridges, netns, taps, nftables/NAT, `12-*.network`) | Removed | Removed | Removed |
 | `/run/chv` | Removed | Not removed by script | Removed |
 
@@ -92,7 +92,7 @@ After standard removal, the following remain on disk:
 |------|----------|------------|
 | `/var/lib/chv` | SQLite database, agent cache, storage volumes, images | ✅ Yes (the `chv-nwd` network journal is cleared) |
 | `/etc/chv` conffiles | `*.toml` and `chv.yaml` | ✅ Yes on `dpkg -r`; RPM leaves modified files as `.rpmsave` |
-| `/etc/chv` generated files | Certs, `encryption.key`, `encryption.env`, bootstrap token, admin password, `firmware-provenance.json` | ✅ Yes |
+| `/etc/chv` generated files | Certs (including `edge.crt`/`edge.key`), `encryption.key`, `encryption.env`, `webui.env`, bootstrap token, admin password, `firmware-provenance.json` | ✅ Yes |
 | `/var/log/chv` | Service logs | ✅ Yes |
 | `chv` user and group | System user | ✅ Yes |
 | `chv-stord` user and group | Reserved system user | ✅ Yes |
@@ -112,7 +112,7 @@ reinstall resumes from it.
 | `/lib/systemd/system/chv-*.service` | Systemd units | ✅ Yes |
 | `/usr/share/chv` | UI assets, operational migrations, monitoring migrations (ADR-027) | ✅ Yes |
 | `/usr/lib/tmpfiles.d/chv-node.conf` | tmpfiles entry (`chv-node` package) | ✅ Yes |
-| `/opt/chv`, `/usr/local/share/chv/migrations`, nginx site | `scripts/install.sh` UI tree, migrations, and edge config (when present) | ✅ Only via `scripts/install.sh --wipe` or `scripts/quick-install.sh --uninstall`; package remove/purge and an `install.sh` re-run leave them |
+| `/opt/chv`, `/usr/local/share/chv/migrations`, nginx site + websocket map | `scripts/install.sh` UI tree, migrations, and edge config (when present) | ✅ Only via `scripts/install.sh --wipe` or `scripts/quick-install.sh --uninstall`; package remove/purge and an `install.sh` re-run leave them |
 | Host network state | Per-network bridges, namespaces, CHV tap slaves, and `inet chv-*` nftables tables (including the seeded default network, whose generated id yields `br-<id>`; plus the legacy baseline `chvbr0` bridge when one exists), the live and persisted CHV `MASQUERADE` rules, `99-chv-forward.conf`, and the networkd/ifupdown bridge config | ✅ Yes (remove/purge, not upgrade) |
 
 ### Package purge (Debian only)
@@ -206,8 +206,8 @@ sudo ./scripts/quick-install.sh --uninstall --purge  # also remove data and conf
 `--uninstall` stops and disables the four services, terminates CHV-owned VMMs,
 deletes `chv-nwd`'s bridges, taps, namespaces, and nftables state, removes the
 packages/binaries/units, `/usr/share/chv`, `/opt/chv`,
-`/usr/local/share/chv/migrations`, and the CHV nginx site (if an edge was
-present). It preserves `/etc/chv` and `/var/lib/chv` (database, volumes, agent
+`/usr/local/share/chv/migrations`, and the CHV nginx site/websocket map (if an
+edge was present). It preserves `/etc/chv` and `/var/lib/chv` (database, volumes, agent
 state, and Core authority state). `--purge` also removes `/etc/chv`,
 `/var/lib/chv`, `/var/log/chv`, and `/run/chv`, which removes the Core
 authority state with the data root. The `chv` and `chv-stord` service users are
@@ -348,7 +348,8 @@ Critical files to back up:
 - `/var/lib/chv/controlplane.db` — control plane database
 - `/var/lib/chv/cache/agent-cache.json` — agent enrollment state
 - `/var/lib/chv/storage/` — volume data and images
-- `/etc/chv/certs/` — TLS certificates
+- `/etc/chv/certs/` — TLS CA/service certificates and the edge certificate/key (`edge.crt`/`edge.key`)
+- `/etc/chv/webui.env` — optional systemd environment pinning `CHV_COOKIE_SECURE=1` under TLS
 - `/etc/chv/encryption.key` — credential encryption key (required to decrypt stored S3/NetBox credentials; `/etc/chv/encryption.env` only points at it)
 - `/etc/chv/bootstrap.token` — enrollment token (if still needed)
 

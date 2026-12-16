@@ -48,7 +48,7 @@ release:
     released_on: "2026-10-04"
     latest_url: "https://github.com/o3kio/chv/releases/latest"
     install_note: >-
-      it predates the binary-served Web UI and the proxy-only nginx shape
+      it predates the binary-served Web UI and the proxy-only nginx TLS edge shape
   candidate:
     version: "v0.4.0-rc.19"
     published_at: "2026-12-14T15:39:30Z"

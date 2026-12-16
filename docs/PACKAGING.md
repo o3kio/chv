@@ -57,15 +57,19 @@ and a VM without it is fully usable).
 > shipped default is `enabled = false` (fail-closed), so an unedited
 > package install exposes the BFF API only. The packaged example nginx
 > configuration (`/usr/share/chv/examples/chv-example.conf`) is a
-> **proxy-only** edge: it forwards to the control plane and proxies `/ws/`
-> to the agent; it does not serve `/usr/share/chv/ui/` itself. Serving the
-> packaged tree this way is [CONTAINER-VERIFIED] (the container
-> package-smoke leg — #549, passed 2026-10-08:
-> `scripts/package/smoke-webui.sh`, wired into `package-pr.yml`). The
-> operator's TLS, auth, and edge configuration remains unqualified. The
-> qualified UI path is still `scripts/install.sh`, which uses its own tree
-> at `/opt/chv/ui/`, enables `[webui]` for it, and configures nginx as a
-> proxy-only edge.
+> **proxy-only TLS** edge: it terminates HTTPS `:443` (TLSv1.2/1.3), redirects
+> `:80` to HTTPS with 301, emits HSTS, forwards to the control plane, and
+> proxies `/ws/` to the agent over `wss://`; it does not serve
+> `/usr/share/chv/ui/` itself and expects `/etc/chv/certs/edge.{crt,key}`.
+> The binary-served `[webui]` path also supports `[http_tls]` on `:443`
+> (D7 default) and emits HSTS when configured. Serving the packaged tree this
+> way is [CONTAINER-VERIFIED] (the container package-smoke leg — #549, passed
+> 2026-10-08, updated for TLS — `scripts/package/smoke-webui.sh`, wired into
+> `package-pr.yml`) with TLS-edge assertions. The operator's TLS, auth, and
+> edge provisioning remains unqualified around that contract. The qualified UI
+> path is still `scripts/install.sh`, which uses its own tree at
+> `/opt/chv/ui/`, enables `[webui]` for it, and configures nginx as a
+> proxy-only TLS edge.
 
 ### `chv-node`
 
@@ -147,8 +151,9 @@ and ADR-026 for the enrollment flow and the security contract.
 
 The postinstall deliberately does **not**:
 
-- generate or install TLS certificates (there is no CA, server cert, or
-  client cert under `/etc/chv/certs/`);
+- generate or install TLS certificates or an edge cert/key (there is no CA,
+  server cert, edge cert/key, or client cert under `/etc/chv/certs/`) or
+  `/etc/chv/webui.env`;
 - write a real `jwt_secret` (the packaged example contains
   `<replace-me>`), per-purpose `[secrets]`, or any admin credential;
 - create `/etc/chv/bootstrap.token` or `/etc/chv/initial_admin_password`,
@@ -232,9 +237,15 @@ first produces a failing deployment.
 
 2. **Enable the Web UI (optional).** Set `[webui] enabled = true` in
    `/etc/chv/controlplane.toml`; the package default `dir` is
-   `/usr/share/chv/ui`. The binary then serves the SPA and the BFF API on the
-   configured `http_bind` (loopback `:8080` by default). For the packaged
-   proxy-only edge and the `/ws/` console proxy, follow
+   `/usr/share/chv/ui`. For the D7 TLS default, either put the packaged
+   proxy-only nginx edge in front (it terminates HTTPS `:443`, redirects `:80`,
+   proxies to loopback `:8080`, and serves `/ws/` over `wss://`; provide
+   `/etc/chv/certs/edge.{crt,key}` and pin `CHV_COOKIE_SECURE=1` in
+   `/etc/chv/webui.env`) or configure `[http_tls]` on the binary with
+   `http_bind = "0.0.0.0:443"` and the same `/etc/chv/webui.env`. Do not use
+   `[http_tls]` behind nginx. Without either, the binary serves plaintext on
+   its configured `http_bind` (loopback `:8080` by default) — an explicit
+   opt-out. Follow
    [Serving the Web UI in package mode](DEPLOYMENT.md#serving-the-web-ui-in-package-mode).
 
 3. **Provision enrollment and a login.** Create `/etc/chv/bootstrap.token`
@@ -256,6 +267,8 @@ first produces a failing deployment.
 
    systemctl status chv-controlplane chv-agent chv-stord chv-nwd
    curl -fsS http://127.0.0.1:8080/health
+   # If [http_tls] is configured, verify with the CHV CA instead (never -k):
+   # curl -fsS --cacert /etc/chv/certs/ca.crt https://127.0.0.1/health
    ```
 
    The control plane must be up before the agent enrolls, and `stord`/`nwd`
@@ -351,12 +364,12 @@ RPM has no separate purge operation. Modified conffiles are left as
   firewall rules. `preremove.sh` removes CHV-owned NAT state on removal, but
   postinstall makes no firewall changes.
 - **No auto-start.** Units are installed but not enabled or started, and no
-  TLS, admin, or bootstrap token is created; see
+  TLS material, `webui.env`, admin, or bootstrap token is created; see
   [Post-install behavior](#post-install-behavior).
 - **No package-managed full purge.** `dpkg -P` removes registered conffiles,
-  but `/var/lib/chv`, `/var/log/chv`, and generated secrets (certs,
-  `encryption.key`, `encryption.env`, bootstrap token) require explicit
-  cleanup. RPM has no purge at all.
+  but `/var/lib/chv`, `/var/log/chv`, and generated secrets (certs including
+  `edge.{crt,key}`, `encryption.key`, `encryption.env`, `webui.env`, bootstrap
+  token) require explicit cleanup. RPM has no purge at all.
 
 ## Related install documentation
 

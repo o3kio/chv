@@ -572,6 +572,222 @@ grep -q 'quick_is_candidate=1' "$fresh_workflow" \
     || fail "fresh-host workflow weakens the published RC quick leg"
 
 # ---------------------------------------------------------------------------
+# 6b. D7 default TLS edge (#1055)
+# ---------------------------------------------------------------------------
+# Every install path serves HTTPS by default; plaintext requires an explicit
+# opt-out. These offline guards keep the qualification harness, installers,
+# examples, and smoke contract from silently falling back to plaintext.
+grep -Eq 'HOST_PORTS="[^"]*\b443\b' "$fresh" \
+    && pass "fresh-host port preflight covers the default TLS edge :443" \
+    || fail "fresh-host port preflight omits :443"
+grep -q 'check_tls_edge() {' "$fresh" \
+    && pass "fresh-host defines the shared TLS edge assertion helper" \
+    || fail "fresh-host lost check_tls_edge"
+for needle in \
+    'cert=/etc/chv/certs/edge.crt key=/etc/chv/certs/edge.key ca=/etc/chv/certs/ca.crt' \
+    'openssl verify -CAfile "$ca" "$cert"' \
+    'DNS:localhost' \
+    'Strict-Transport-Security' \
+    'chv_session=.*; Secure' \
+    'HttpOnly' \
+    'SameSite=Strict' \
+    'TLS listener active on :443' \
+    'https://127.0.0.1/v1/auth/login' \
+    'return 301 https://$host$request_uri;' \
+    'proxy_set_header Connection $connection_upgrade;' \
+    'CHV_COOKIE_SECURE=1' \
+    'http_bind = "0.0.0.0:443"'; do
+    grep -Fq -- "$needle" "$fresh" \
+        && pass "fresh-host TLS edge checks ${needle}" \
+        || fail "fresh-host TLS edge check lost: ${needle}"
+done
+grep -q 'check_tls_edge nginx' "$fresh" \
+    && pass "fresh-host install-tarball leg asserts the nginx TLS edge" \
+    || fail "fresh-host install-tarball leg does not call check_tls_edge nginx"
+grep -q 'check_tls_edge quick' "$fresh" \
+    && pass "fresh-host candidate quick leg asserts the binary TLS edge" \
+    || fail "fresh-host candidate quick leg does not call check_tls_edge quick"
+grep -q 'detect_api_mode_from_config' "$fresh" \
+    && pass "fresh-host derives the loopback API scheme from controlplane.toml" \
+    || fail "fresh-host assumes plaintext loopback for every install path"
+grep -qF 'QUICK_TLS_EDGE=previous-release (D7 default introduced by candidate; not asserted for ${QUICK_VERSION})' "$fresh" \
+    && pass "fresh-host discloses the previous-release quick TLS boundary" \
+    || fail "fresh-host hides the previous-release quick TLS expectation"
+grep -q 'args+=(--cacert "$API_CACERT")' "$fresh" \
+    && pass "fresh-host verifies HTTPS bootstrap calls against the CHV CA" \
+    || fail "fresh-host HTTPS bootstrap calls skip CA verification"
+if grep -Eq 'curl[^\n]*(^|[[:space:]])(-k|--insecure)([[:space:]]|$)' "$fresh"; then
+    fail "fresh-host disables TLS verification with curl -k/--insecure"
+else
+    pass "fresh-host never disables TLS verification"
+fi
+grep -q 'for port in 80 443; do' "$install_sh_leg" \
+    && pass "install-sh-leg preflight checks host ports 80 and 443" \
+    || fail "install-sh-leg preflight omits the TLS edge ports"
+for marker in \
+    'TLS-EDGE-CERT-STAT 644 root:root' \
+    'TLS-EDGE-KEY-STAT 600 root:root' \
+    'TLS-EDGE-CERT-CA-OK' \
+    'TLS-EDGE-CERT-SAN-OK' \
+    'WEBUI-ENV-OK' \
+    'TLS-EDGE-HTTPS-UI-OK' \
+    'TLS-EDGE-HSTS-OK' \
+    'TLS-EDGE-COOKIE-SECURE-OK' \
+    'TLS-EDGE-REDIRECT-OK' \
+    'TLS-EDGE-NGINX-TLS-OK' \
+    'TLS-EDGE-WSS-PROXY-OK'; do
+    count="$(grep -cF -- "$marker" "$install_sh_leg" || true)"
+    case "$marker" in
+        TLS-EDGE-CERT-STAT*|TLS-EDGE-KEY-STAT*)
+            # The in-container emitter uses stat -c '%a %U:%G'; the literal
+            # expectation appears once on the host assertion side.
+            [ "$count" -ge 1 ] ;;
+        *)
+            [ "$count" -ge 2 ] ;;
+    esac \
+        && pass "install-sh-leg emits and asserts ${marker}" \
+        || fail "install-sh-leg TLS marker/assertion drifted: ${marker}"
+done
+installer="${REPO_ROOT}/scripts/install.sh"
+quick_installer="${REPO_ROOT}/scripts/quick-install.sh"
+for script in "$installer" "$quick_installer"; do
+    name="$(basename "$script")"
+    for needle in \
+        'INSTALL_CHV_PLAINTEXT_HTTP="${INSTALL_CHV_PLAINTEXT_HTTP:-0}"' \
+        'INSTALL_CHV_TLS_CERT="${INSTALL_CHV_TLS_CERT:-}"' \
+        'INSTALL_CHV_TLS_KEY="${INSTALL_CHV_TLS_KEY:-}"' \
+        'ensure_edge_cert() {' \
+        'configure_webui_env() {' \
+        'CHV_COOKIE_SECURE=1' \
+        'rm -f "$env_file"'; do
+        grep -Fq -- "$needle" "$script" \
+            && pass "${name} implements ${needle}" \
+            || fail "${name} lost TLS default/opt-out logic: ${needle}"
+    done
+    if grep -Eq 'curl[^\n]*(^|[[:space:]])(-k|--insecure)([[:space:]]|$)' "$script"; then
+        fail "${name} disables TLS verification with curl -k/--insecure"
+    else
+        pass "${name} never disables TLS verification"
+    fi
+done
+for needle in \
+    'listen 443 ssl;' \
+    'ssl_protocols TLSv1.2 TLSv1.3;' \
+    'add_header Strict-Transport-Security "max-age=31536000" always;' \
+    'return 301 https://$host$request_uri;' \
+    'proxy_set_header X-Forwarded-Proto $scheme;'; do
+    grep -Fq -- "$needle" "$installer" \
+        && pass "install.sh nginx edge emits ${needle}" \
+        || fail "install.sh nginx edge lost: ${needle}"
+done
+grep -Fq 'http_bind="0.0.0.0:443"' "$quick_installer" \
+    && pass "quick-install.sh default config binds [http_tls] on :443" \
+    || fail "quick-install.sh default config no longer binds :443"
+grep -Fq 'args+=(--cacert "$ca")' "$quick_installer" \
+    && pass "quick-install.sh verifies its HTTPS bootstrap/health calls" \
+    || fail "quick-install.sh HTTPS calls skip CA verification"
+grep -q 'quick_config_has_http_tls' "$quick_installer" \
+    && pass "quick-install.sh follows preserved config [http_tls] on reruns" \
+    || fail "quick-install.sh ignores preserved plaintext/TLS config on reruns"
+grep -Fq '443' "$fresh_workflow" \
+    && grep -Eiq 'ports?.*(80/443|443)' "$fresh_workflow" \
+    && pass "fresh-host workflow prerequisites document the :443 edge" \
+    || fail "fresh-host workflow prerequisites omit :443"
+for conf in "${REPO_ROOT}/packaging/nginx/chv-example.conf" \
+    "${REPO_ROOT}/docs/examples/nginx/chv-ui.conf"; do
+    name="${conf#"${REPO_ROOT}/"}"
+    grep -Fq 'listen 443 ssl;' "$conf" \
+        && grep -Fq 'ssl_certificate /etc/chv/certs/edge.crt;' "$conf" \
+        && grep -Fq 'ssl_certificate_key /etc/chv/certs/edge.key;' "$conf" \
+        && grep -Fq 'add_header Strict-Transport-Security "max-age=31536000" always;' "$conf" \
+        && grep -Fq 'return 301 https://$host$request_uri;' "$conf" \
+        && pass "${name} defaults to TLS :443 with :80 redirect and HSTS" \
+        || fail "${name} still serves plaintext :80 by default"
+done
+smoke_webui="${REPO_ROOT}/scripts/package/smoke-webui.sh"
+for needle in \
+    'EDGE_URL="https://127.0.0.1"' \
+    '--cacert /etc/chv/certs/ca.crt' \
+    'strict-transport-security' \
+    'WEBUI_SMOKE_TLS_PORT'; do
+    grep -Fq -- "$needle" "$smoke_webui" \
+        && pass "smoke-webui.sh asserts TLS edge contract (${needle})" \
+        || fail "smoke-webui.sh lost TLS edge assertion: ${needle}"
+done
+grep -Fq 'chv_session=.*; Secure' "$smoke_webui" \
+    && pass "smoke-webui.sh asserts the Secure session cookie" \
+    || fail "smoke-webui.sh no longer checks the Secure cookie attribute"
+
+# Credential values must not travel in curl/container argv (#1055 review).
+for secret_arg in \
+    '--data-binary "{\"username\"' \
+    '--data-binary "{\"current_password\"' \
+    '--data-binary "{\"token\"' \
+    '-d "{\"username\"' \
+    '-d "{\"current_password\"' \
+    '-d "{\"token\"' \
+    '-H "Authorization: Bearer' \
+    '-H "$auth_header"' \
+    'htpasswd -nbBC 12 admin "$plaintext_pw"' \
+    'htpasswd -nbBC 12 admin "${ADMIN_PASSWORD}"' \
+    'pw = sys.argv[1].encode("utf-8")'; do
+    if grep -RFq -- "$secret_arg" "$fresh" "$install_sh_leg" "$smoke_webui" "$installer" "$quick_installer"; then
+        fail "credential still passed in curl argv pattern: ${secret_arg}"
+    else
+        pass "no credential argv pattern in touched scripts: ${secret_arg}"
+    fi
+done
+for needle in \
+    'make_auth_header_file() {' \
+    '--data-binary @-' \
+    '-H "@${auth_file}"' \
+    '-H @-'; do
+    grep -Fq -- "$needle" "$fresh" \
+        && pass "fresh-host keeps credentials out of curl argv (${needle})" \
+        || fail "fresh-host lost credential-safe curl form: ${needle}"
+done
+grep -Fq -- '--data-binary @-' "$install_sh_leg" \
+    && pass "install-sh-leg pipes password body on stdin" \
+    || fail "install-sh-leg lost stdin password body"
+for needle in '--data-binary @-' '-H @-'; do
+    grep -Fq -- "$needle" "$installer" \
+        && pass "install.sh keeps credentials out of curl argv (${needle})" \
+        || fail "install.sh lost credential-safe curl form: ${needle}"
+done
+grep -Fq -- '--data-binary @-' "$quick_installer" \
+    && pass "quick-install.sh pipes bootstrap token body on stdin" \
+    || fail "quick-install.sh lost stdin bootstrap token body"
+for needle in \
+    'edge_request_secret() {' \
+    '--env-file "${ADMIN_ENV}"' \
+    '--data-binary "@$body_file"' \
+    '-H "@$hdr_file"'; do
+    grep -Fq -- "$needle" "$smoke_webui" \
+        && pass "smoke-webui.sh keeps secrets off process argv (${needle})" \
+        || fail "smoke-webui.sh lost secret-safe request form: ${needle}"
+done
+if grep -Eq -- '-e[[:space:]]+"?CHV_SMOKE_ADMIN_PASSWORD' "$smoke_webui"; then
+    fail "smoke-webui.sh passes the admin password via container argv"
+else
+    pass "smoke-webui.sh passes the admin password via --env-file"
+fi
+grep -Fq -- 'htpasswd -niBC 12 admin' "$installer" \
+    && grep -Fq -- 'htpasswd -niBC 12 admin' "$quick_installer" \
+    && grep -Fq -- 'htpasswd -niBC 12 admin' "${REPO_ROOT}/packaging/container/webui-smoke-entrypoint.sh" \
+    && pass "password hashing reads seeds from stdin, not argv" \
+    || fail "htpasswd still receives the seed password in argv"
+grep -Fq -- '-CAserial "${ext_dir}/edge.srl" -CAcreateserial' "$quick_installer" \
+    && pass "quick-install.sh edge signing uses a temporary CA serial file" \
+    || fail "quick-install.sh can write /etc/chv/certs/ca.srl"
+grep -Fq -- 'TLS trust CA:   ${CHV_CONFIG_DIR}/pki/cp-server-ca.crt' "$installer" \
+    && pass "install.sh control-plane banner prints the role-specific trust CA" \
+    || fail "install.sh control-plane banner lost the role trust CA"
+grep -Fq -- '/etc/chv/pki/cp-server-ca.crt' "${REPO_ROOT}/docs/DEPLOYMENT.md" \
+    && grep -Fq -- '/etc/chv/pki/cp-server-ca.crt' "${REPO_ROOT}/docs/install/troubleshooting.md" \
+    && pass "role-specific control-plane trust CA is documented" \
+    || fail "role install docs still imply /etc/chv/certs/ca.crt is the role trust CA"
+
+# ---------------------------------------------------------------------------
 # Release packaging: every nfpm package's binary must reach the Package job.
 # ---------------------------------------------------------------------------
 # The Package job runs `build-packages.sh --skip-build` on the

@@ -59,16 +59,37 @@
 #                                qualified pin (v53.0) instead of replacing it
 #                                with the pinned, digest-verified static
 #                                binaries. OFF-PIN and UNQUALIFIED.
+#   INSTALL_CHV_PLAINTEXT_HTTP - "1" to explicitly opt out of the default TLS
+#                                Web UI/API listener and serve plaintext HTTP
+#                                on :8080 instead. Logged loudly; disables TLS,
+#                                HSTS, and Secure cookies. Default: 0 (HTTPS on
+#                                :443 with the binary serving TLS directly and
+#                                [http_tls] configured in controlplane.toml).
+#   INSTALL_CHV_TLS_CERT       - Path to an operator-supplied PEM certificate
+#                                chain for the Web UI/API listener (readable
+#                                regular file, must cover the host names/IP the
+#                                operator uses to reach the host). Requires
+#                                INSTALL_CHV_TLS_KEY. When unset, quick-install
+#                                generates a host-facing certificate signed by
+#                                the CHV CA (SAN localhost, 127.0.0.1, hostname,
+#                                local IP) at /etc/chv/certs/edge.crt.
+#   INSTALL_CHV_TLS_KEY        - Path to the matching PEM private key (readable
+#                                regular file, must not be world-readable).
+#                                Copied to /etc/chv/certs/edge.key with mode
+#                                0640 root:chv; key material is never logged.
 #
 # Disclosed judgments (full list in docs/DEPLOYMENT.md and the PR body):
 #   - Packages (.deb/.rpm) are preferred when the distro family matches; the
 #     release tarball is the fallback for any other Linux. Both legs produce
 #     the same on-disk layout and the same generated config.
-#   - http_bind is 0.0.0.0:8080 (not install.sh's 127.0.0.1): with no nginx
-#     edge, the binary's own listener is the only front door. The WebUI static
-#     assets are unauthenticated by design (login page); every API route
-#     keeps its auth. There is no TLS on this path — do not expose it to
-#     untrusted networks.
+#   - http_bind is 0.0.0.0:443 (not install.sh's 127.0.0.1): with no nginx
+#     edge, the binary's own listener is the only front door. TLS is enabled by
+#     default via [http_tls] in controlplane.toml (D7): the binary serves
+#     HTTPS/WSS with a CHV-CA-signed (or operator-supplied) certificate and
+#     CHV_COOKIE_SECURE=1 in /etc/chv/webui.env. The WebUI static assets are
+#     unauthenticated by design (login page); every API route keeps its auth.
+#     INSTALL_CHV_PLAINTEXT_HTTP=1 explicitly opts out to the legacy plaintext
+#     :8080 listener (logged loudly, unqualified/insecure).
 #   - The serial console (/ws/) does NOT work on this path: the control plane
 #     binary does not proxy /ws/ (the #447 decision, maintainer-ratified
 #     2026-10-07) and this path installs no edge. VM lifecycle, not console.
@@ -89,6 +110,9 @@ INSTALL_CHV_VERSION="${INSTALL_CHV_VERSION:-latest}"
 GITHUB_REPO="${GITHUB_REPO:-o3kio/chv}"
 INSTALL_CHV_SKIP_DEPS="${INSTALL_CHV_SKIP_DEPS:-0}"
 INSTALL_CHV_SKIP_CLOUD_HV="${INSTALL_CHV_SKIP_CLOUD_HV:-0}"
+INSTALL_CHV_PLAINTEXT_HTTP="${INSTALL_CHV_PLAINTEXT_HTTP:-0}"
+INSTALL_CHV_TLS_CERT="${INSTALL_CHV_TLS_CERT:-}"
+INSTALL_CHV_TLS_KEY="${INSTALL_CHV_TLS_KEY:-}"
 
 CHV_USER="chv"
 CHV_CONFIG_DIR="${CHV_CONFIG_DIR:-/etc/chv}"
@@ -194,6 +218,11 @@ Environment:
   INSTALL_CHV_ALLOW_VMM_MISMATCH
                              "1" to keep an off-pin host cloud-hypervisor /
                              ch-remote (OFF-PIN and UNQUALIFIED)
+  INSTALL_CHV_PLAINTEXT_HTTP "1" to explicitly opt out of default HTTPS (:443)
+                             and serve plaintext HTTP on :8080 (insecure)
+  INSTALL_CHV_TLS_CERT       operator-supplied PEM certificate for the Web UI
+                             API listener (requires INSTALL_CHV_TLS_KEY)
+  INSTALL_CHV_TLS_KEY        matching PEM private key (not world-readable)
 
 Deployment status: [CONTAINER-VERIFIED] — the rc.12 fresh-host lane ran this
 installer on a clean Ubuntu noble container (quick-install leg passed). The
@@ -1453,6 +1482,178 @@ agent_client_cert_pair_reusable() {
 }
 
 # -----------------------------------------------------------------------------
+# Web UI/API TLS default (D7): the binary serves HTTPS/WSS by default
+# -----------------------------------------------------------------------------
+# quick_config_has_http_tls — true when the installed controlplane.toml has an
+# active [http_tls] table (TLS listener). Commented examples do not count.
+quick_config_has_http_tls() {
+    [ -f "${CHV_CONFIG_DIR}/controlplane.toml" ] \
+        && grep -Eq '^[[:space:]]*\[http_tls\][[:space:]]*(#.*)?$' "${CHV_CONFIG_DIR}/controlplane.toml"
+}
+
+# quick_edge_tls_enabled — effective TLS default for this install. Fresh
+# installs follow INSTALL_CHV_PLAINTEXT_HTTP (default: TLS); existing installs
+# keep the TLS/plaintext shape already present in their preserved config.
+quick_edge_tls_enabled() {
+    if [ "${FRESH_INSTALL:-1}" = "1" ]; then
+        [ "${INSTALL_CHV_PLAINTEXT_HTTP:-0}" != "1" ]
+    else
+        quick_config_has_http_tls
+    fi
+}
+
+# quick_edge_cert_san — host-facing SAN set for the binary TLS listener.
+quick_edge_cert_san_value() {
+    local san="DNS:localhost,IP:127.0.0.1" host local_ip
+    host="$(hostname -s 2>/dev/null || hostname 2>/dev/null || true)"
+    if [ -n "$host" ] && [ "$host" != "localhost" ] \
+        && [[ "$host" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ ]]; then
+        san="${san},DNS:${host}"
+    fi
+    local_ip="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+    if [ -n "$local_ip" ] && [ "$local_ip" != "127.0.0.1" ] \
+        && [[ "$local_ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+        san="${san},IP:${local_ip}"
+    fi
+    printf '%s' "$san"
+}
+
+quick_edge_cert_key_match() {
+    local cert="$1" key="$2" cert_pub key_pub
+    cert_pub="$(openssl x509 -in "$cert" -noout -pubkey 2>/dev/null \
+        | openssl pkey -pubin -outform DER 2>/dev/null | sha256sum | awk '{print $1}')"
+    key_pub="$(openssl pkey -in "$key" -pubout -outform DER 2>/dev/null \
+        | sha256sum | awk '{print $1}')"
+    [ -n "$cert_pub" ] && [ "$cert_pub" = "$key_pub" ]
+}
+
+# quick_edge_cert_time_valid CERT — unexpired and already valid.
+quick_edge_cert_time_valid() {
+    local cert="$1" start start_ts now
+    openssl x509 -in "$cert" -noout -checkend 0 >/dev/null 2>&1 || return 1
+    start="$(openssl x509 -in "$cert" -noout -startdate 2>/dev/null | sed 's/^notBefore=//')"
+    [ -n "$start" ] || return 1
+    start_ts="$(date -d "$start" +%s 2>/dev/null)" || return 1
+    now="$(date +%s 2>/dev/null)" || return 1
+    [ "$start_ts" -le "$now" ]
+}
+
+# validate_supplied_edge_tls — fail closed on operator-supplied cert/key.
+# Never logs key/cert material.
+validate_supplied_edge_tls() {
+    local cert="$INSTALL_CHV_TLS_CERT" key="$INSTALL_CHV_TLS_KEY" key_mode
+    command -v openssl >/dev/null 2>&1 \
+        || fatal "openssl is required to validate INSTALL_CHV_TLS_CERT/INSTALL_CHV_TLS_KEY; install openssl and re-run"
+    if [ -z "$cert" ] || [ -z "$key" ]; then
+        fatal "INSTALL_CHV_TLS_CERT and INSTALL_CHV_TLS_KEY must be supplied together"
+    fi
+    if [ ! -f "$cert" ] || [ ! -r "$cert" ]; then
+        fatal "INSTALL_CHV_TLS_CERT must be a readable regular file: ${cert}"
+    fi
+    if [ ! -f "$key" ] || [ ! -r "$key" ]; then
+        fatal "INSTALL_CHV_TLS_KEY must be a readable regular file: ${key}"
+    fi
+    key_mode="$(stat -L -c '%a' "$key" 2>/dev/null || true)"
+    case "$key_mode" in
+        ''|*[!0-7]*) fatal "could not determine the mode of INSTALL_CHV_TLS_KEY: ${key}" ;;
+        *) ;;
+    esac
+    if [ $(( 8#$key_mode & 0004 )) -ne 0 ]; then
+        fatal "INSTALL_CHV_TLS_KEY must not be world-readable (mode ${key_mode}): ${key}"
+    fi
+    openssl x509 -in "$cert" -noout >/dev/null 2>&1 \
+        || fatal "INSTALL_CHV_TLS_CERT is not a valid PEM certificate: ${cert}"
+    openssl pkey -in "$key" -noout >/dev/null 2>&1 \
+        || fatal "INSTALL_CHV_TLS_KEY is not a valid PEM private key: ${key}"
+    quick_edge_cert_time_valid "$cert" \
+        || fatal "INSTALL_CHV_TLS_CERT is expired or not yet valid: ${cert}"
+    if ! quick_edge_cert_key_match "$cert" "$key"; then
+        fatal "INSTALL_CHV_TLS_CERT and INSTALL_CHV_TLS_KEY do not match"
+    fi
+}
+
+# ensure_edge_cert — /etc/chv/certs/edge.{crt,key} for the binary TLS listener.
+# Operator material is validated then copied to restricted installer-managed
+# paths (cert 0644 root, key 0640 root:chv). Otherwise reuse a valid managed
+# pair or mint one signed by the CHV CA with host-facing SANs.
+ensure_edge_cert() {
+    quick_edge_tls_enabled || return 0
+
+    local cert_dir="${CHV_CONFIG_DIR}/certs"
+    local cert="${cert_dir}/edge.crt"
+    local key="${cert_dir}/edge.key"
+
+    mkdir -p "$cert_dir"
+    chmod 750 "$cert_dir"
+    chown root:"$CHV_USER" "$cert_dir" 2>/dev/null || true
+
+    if [ -n "$INSTALL_CHV_TLS_CERT" ] || [ -n "$INSTALL_CHV_TLS_KEY" ]; then
+        validate_supplied_edge_tls
+        local tmp_crt="${cert}.new.$$" tmp_key="${key}.new.$$"
+        (umask 027; install -m 0640 -o root -g "$CHV_USER" "$INSTALL_CHV_TLS_KEY" "$tmp_key") \
+            || { rm -f "$tmp_crt" "$tmp_key"; fatal "failed to copy INSTALL_CHV_TLS_KEY to ${key}"; }
+        install -m 0644 -o root -g root "$INSTALL_CHV_TLS_CERT" "$tmp_crt" \
+            || { rm -f "$tmp_crt" "$tmp_key"; fatal "failed to copy INSTALL_CHV_TLS_CERT to ${cert}"; }
+        mv -f "$tmp_crt" "$cert" || { rm -f "$tmp_crt" "$tmp_key"; fatal "failed to install ${cert}"; }
+        mv -f "$tmp_key" "$key" || { rm -f "$tmp_crt" "$tmp_key"; fatal "failed to install ${key}"; }
+        chmod 0644 "$cert"
+        chmod 0640 "$key"
+        chown root:root "$cert" 2>/dev/null || true
+        chown root:"$CHV_USER" "$key" 2>/dev/null || true
+        info "Installed operator-supplied Web UI TLS certificate at ${cert} (key ${key}, mode 0640 root:${CHV_USER})."
+        return 0
+    fi
+
+    if [ -s "$cert" ] && [ -s "$key" ] \
+        && openssl x509 -in "$cert" -noout >/dev/null 2>&1 \
+        && openssl pkey -in "$key" -noout >/dev/null 2>&1 \
+        && quick_edge_cert_time_valid "$cert" \
+        && quick_edge_cert_key_match "$cert" "$key"; then
+        chmod 0644 "$cert"
+        chmod 0640 "$key"
+        chown root:root "$cert" 2>/dev/null || true
+        chown root:"$CHV_USER" "$key" 2>/dev/null || true
+        info "Preserving existing Web UI TLS certificate at ${cert}."
+        return 0
+    fi
+
+    info "Generating Web UI TLS certificate for the binary listener..."
+    local san ext_dir
+    san="$(quick_edge_cert_san_value)"
+    ext_dir="$(mktemp -d "${TMPDIR:-/tmp}/chv-edge-cert.XXXXXX")" \
+        || fatal "could not create a temporary directory for edge certificate generation"
+    printf 'subjectAltName=%s\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n' \
+        "$san" > "${ext_dir}/edge.ext"
+
+    if ! (umask 077; openssl genrsa -out "${ext_dir}/edge.key" 2048 2>/dev/null); then
+        rm -rf "$ext_dir"
+        fatal "failed to generate the Web UI TLS private key"
+    fi
+
+    openssl req -new -key "${ext_dir}/edge.key" \
+        -out "${ext_dir}/edge.csr" -subj "/O=CHV/CN=chv-edge" 2>/dev/null
+    if ! openssl x509 -req -in "${ext_dir}/edge.csr" \
+        -CA "${cert_dir}/ca.crt" -CAkey "${cert_dir}/ca.key" \
+        -CAserial "${ext_dir}/edge.srl" -CAcreateserial \
+        -out "${ext_dir}/edge.crt" -days 825 -sha256 \
+        -extfile "${ext_dir}/edge.ext" 2>/dev/null; then
+        rm -rf "$ext_dir"
+        fatal "failed to sign the Web UI TLS certificate with the CHV CA"
+    fi
+
+    install -m 0644 -o root -g root "${ext_dir}/edge.crt" "$cert" \
+        || { rm -rf "$ext_dir"; fatal "failed to install ${cert}"; }
+    (umask 027; install -m 0640 -o root -g "$CHV_USER" "${ext_dir}/edge.key" "$key") \
+        || { rm -rf "$ext_dir"; fatal "failed to install ${key}"; }
+    rm -rf "$ext_dir"
+    chmod 0644 "$cert"
+    chmod 0640 "$key"
+    chown root:root "$cert" 2>/dev/null || true
+    chown root:"$CHV_USER" "$key" 2>/dev/null || true
+    info "Generated Web UI TLS certificate at ${cert} (SAN: ${san})."
+}
+
+# -----------------------------------------------------------------------------
 # TLS certificates (same shapes as scripts/install.sh generate_certs)
 # -----------------------------------------------------------------------------
 generate_certs() {
@@ -1524,6 +1725,99 @@ generate_certs() {
         chown root:"$CHV_USER" "$agent_key" "$agent_crt"
     fi
     rm -rf "$ext_dir"
+
+    # Host-facing Web UI/API listener certificate (D7).
+    if quick_edge_tls_enabled; then
+        ensure_edge_cert
+    fi
+}
+
+# quick_controlplane_port — port of the control plane HTTP/TLS listener from
+# controlplane.toml (falling back to the effective default for this mode).
+quick_controlplane_port() {
+    local bind="" port=""
+    if [ -f "${CHV_CONFIG_DIR}/controlplane.toml" ]; then
+        bind="$(sed -n 's/^[[:space:]]*http_bind[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' \
+            "${CHV_CONFIG_DIR}/controlplane.toml" 2>/dev/null | head -n1)"
+    fi
+    if [ -n "$bind" ]; then
+        port="${bind##*:}"
+    fi
+    if [ -z "$port" ]; then
+        if quick_edge_tls_enabled; then port=443; else port=8080; fi
+    fi
+    printf '%s' "$port"
+}
+
+# quick_controlplane_tls_host — URL host used for internal loopback checks.
+# Prefer 127.0.0.1 when the certificate covers it (generated certs always do);
+# otherwise use the first DNS/IP SAN so an operator-supplied public-CA cert
+# verifies while curl still connects to loopback via --connect-to.
+quick_controlplane_tls_host() {
+    local leaf="${CHV_CONFIG_DIR}/certs/edge.crt" san host
+    [ -s "$leaf" ] || { printf '127.0.0.1'; return 0; }
+    san="$(openssl x509 -in "$leaf" -noout -ext subjectAltName 2>/dev/null || true)"
+    if printf '%s' "$san" | grep -q 'IP Address:127\.0\.0\.1'; then
+        printf '127.0.0.1'
+        return 0
+    fi
+    host="$(printf '%s\n' "$san" | tr ',' '\n' \
+        | sed -n 's/.*DNS:\([^,[:space:]]*\).*/\1/p' | head -n1)"
+    if [ -n "$host" ]; then printf '%s' "$host"; return 0; fi
+    host="$(printf '%s\n' "$san" | tr ',' '\n' \
+        | sed -n 's/.*IP Address:\([^,[:space:]]*\).*/\1/p' | head -n1)"
+    case "$host" in
+        *:*) host="" ;;
+    esac
+    if [ -n "$host" ]; then printf '%s' "$host"; return 0; fi
+    printf '127.0.0.1'
+}
+
+# quick_controlplane_url PATH — loopback URL for internal health/bootstrap
+# checks (HTTPS under the default TLS listener, HTTP under explicit opt-out).
+quick_controlplane_url() {
+    local scheme=http host=127.0.0.1
+    if quick_edge_tls_enabled; then
+        scheme=https
+        host="$(quick_controlplane_tls_host)"
+    fi
+    if [ "$host" = "127.0.0.1" ]; then
+        printf '%s://127.0.0.1:%s%s' "$scheme" "$(quick_controlplane_port)" "$1"
+    else
+        printf '%s://%s:%s%s' "$scheme" "$host" "$(quick_controlplane_port)" "$1"
+    fi
+}
+
+# quick_controlplane_curl ARGS... — curl against the control-plane listener.
+# Under TLS the CHV CA is passed with --cacert (never -k): generated edge
+# certs verify against /etc/chv/certs/ca.crt, self-signed operator certs are
+# pinned directly, and public-CA operator certs use the system trust store.
+# If the cert does not cover 127.0.0.1, connect to loopback while preserving
+# the cert hostname in URL/SNI verification.
+quick_controlplane_curl() {
+    local -a args=(curl)
+    if quick_edge_tls_enabled; then
+        local ca="${CHV_CONFIG_DIR}/certs/ca.crt"
+        local leaf="${CHV_CONFIG_DIR}/certs/edge.crt"
+        local host
+        host="$(quick_controlplane_tls_host)"
+        if [ "$host" != "127.0.0.1" ]; then
+            args+=(--connect-to "::127.0.0.1:$(quick_controlplane_port)")
+        fi
+        if [ -s "$ca" ] && [ -s "$leaf" ] \
+            && openssl verify -CAfile "$ca" "$leaf" >/dev/null 2>&1; then
+            args+=(--cacert "$ca")
+        elif [ -s "$leaf" ]; then
+            local subj issu
+            subj="$(openssl x509 -in "$leaf" -noout -subject -nameopt RFC2253 2>/dev/null | sed 's/^subject=//')"
+            issu="$(openssl x509 -in "$leaf" -noout -issuer -nameopt RFC2253 2>/dev/null | sed 's/^issuer=//')"
+            if [ -n "$subj" ] && [ "$subj" = "$issu" ]; then
+                args+=(--cacert "$leaf")
+            fi
+        fi
+    fi
+    args+=("$@")
+    "${args[@]}"
 }
 
 # -----------------------------------------------------------------------------
@@ -1538,20 +1832,39 @@ write_configs() {
 
     JWT_SECRET=$(openssl rand -base64 32 | tr -d '=+/')
 
+    local http_bind="0.0.0.0:8080"
+    local tls_block=""
+    if quick_edge_tls_enabled; then
+        http_bind="0.0.0.0:443"
+        tls_block="$(cat <<TLSEOF
+
+# D7 default: the binary terminates TLS itself. The certificate is the
+# host-facing edge certificate (CHV-CA-signed with localhost/127.0.0.1/
+# hostname/local-IP SANs, or operator-supplied via INSTALL_CHV_TLS_CERT/KEY).
+[http_tls]
+server_cert_path = "${CHV_CONFIG_DIR}/certs/edge.crt"
+server_key_path = "${CHV_CONFIG_DIR}/certs/edge.key"
+TLSEOF
+)"
+    fi
+
     cat > "${CHV_CONFIG_DIR}/controlplane.toml" <<EOF
 # Generated by scripts/quick-install.sh (CHV quick install, issue #482).
 grpc_bind = "127.0.0.1:8443"
 # Quick-path judgment: the binary serves the WebUI itself (#447) with no
 # nginx edge, so its HTTP listener is the front door and must bind all
-# interfaces. Static assets are unauthenticated (login page); every API
-# route keeps its auth. No TLS on this path — keep it on a trusted network.
-http_bind = "0.0.0.0:8080"
+# interfaces. TLS is enabled by default (D7): [http_tls] below terminates
+# HTTPS/WSS on :443; INSTALL_CHV_PLAINTEXT_HTTP=1 is the explicit, logged
+# opt-out to plaintext :8080. Static assets are unauthenticated (login page);
+# every API route keeps its auth.
+http_bind = "${http_bind}"
 # Dedicated Prometheus listener (unauthenticated, loopback). The HTTP listener
 # above is the public edge; metrics stay off it and need no admin JWT.
 metrics_bind = "127.0.0.1:9103"
 log_level = "info"
 runtime_dir = "/run/chv/controlplane"
 jwt_secret = "${JWT_SECRET}"
+${tls_block}
 
 [database]
 url = "sqlite://${CHV_DB_PATH}"
@@ -1749,6 +2062,27 @@ create_encryption_env() {
     chmod 0600 "$env_file"
 }
 
+# configure_webui_env — /etc/chv/webui.env is loaded by the optional
+# EnvironmentFile in chv-controlplane.service. Under TLS it pins
+# CHV_COOKIE_SECURE=1 so session/hint cookies carry Secure; when the effective
+# config is plaintext HTTP the installer-managed file is removed so cookies
+# are not forced Secure over HTTP.
+configure_webui_env() {
+    local env_file="${CHV_CONFIG_DIR}/webui.env"
+    if quick_edge_tls_enabled; then
+        if ! { [ -f "$env_file" ] && grep -qx 'CHV_COOKIE_SECURE=1' "$env_file"; }; then
+            (
+                umask 027
+                printf 'CHV_COOKIE_SECURE=1\n' > "$env_file"
+            )
+        fi
+        chmod 0640 "$env_file"
+        chown root:"$CHV_USER" "$env_file" 2>/dev/null || true
+    else
+        rm -f "$env_file"
+    fi
+}
+
 # Run sqlite3 as the CHV service user — install.sh's proven shape for
 # touching the live WAL database. A root-run sqlite3 leaves root-owned
 # -wal/-shm files behind, and the controlplane (running as chv) then fails
@@ -1796,7 +2130,7 @@ chv_sqlite_offline() {
             rc=1
         elif cmd_exists curl; then
             while [ $attempt -le 30 ]; do
-                curl -sf "http://127.0.0.1:8080/health" &>/dev/null && break
+                quick_controlplane_curl -sf "$(quick_controlplane_url /health)" &>/dev/null && break
                 sleep 1
                 attempt=$((attempt + 1))
             done
@@ -1841,9 +2175,12 @@ create_bootstrap_token() {
 seed_bootstrap_token() {
     info "Seeding bootstrap token via the control plane API..."
     local seed_response
-    seed_response=$(curl -sf -X POST "http://127.0.0.1:8080/internal/bootstrap-token" \
-        -H "Content-Type: application/json" \
-        -d "{\"token\": \"${BOOTSTRAP_TOKEN}\", \"description\": \"CHV quick install\", \"one_time_use\": true}" 2>/dev/null) || true
+    # Pipe the one-time token body on stdin: never put it in curl's argv.
+    seed_response=$(printf '{"token": "%s", "description": "CHV quick install", "one_time_use": true}' \
+        "$BOOTSTRAP_TOKEN" \
+        | quick_controlplane_curl -sf -X POST "$(quick_controlplane_url /internal/bootstrap-token)" \
+            -H "Content-Type: application/json" \
+            --data-binary @- 2>/dev/null) || true
 
     if echo "$seed_response" | grep -q '"status":"ok"'; then
         info "Bootstrap token seeded via API successfully."
@@ -1940,14 +2277,15 @@ seed_admin_user() {
 
     local hashed_pw=""
     if python3 -c 'import bcrypt' 2>/dev/null; then
-        hashed_pw=$(python3 -c '
+        hashed_pw=$(printf '%s\n' "$plaintext_pw" | python3 -c '
 import bcrypt, sys
-pw = sys.argv[1].encode("utf-8")
+pw = sys.stdin.buffer.readline().rstrip(b"\n")
 print(bcrypt.hashpw(pw, bcrypt.gensalt(rounds=12)).decode("utf-8"))
-' "$plaintext_pw")
+')
     elif cmd_exists htpasswd; then
         # htpasswd emits '$2y$' which bcrypt verifiers accept identically to '$2b$'.
-        hashed_pw=$(htpasswd -nbBC 12 admin "$plaintext_pw" | sed 's/^admin://')
+        # Password goes over stdin (-i), never the process argv.
+        hashed_pw=$(printf '%s\n' "$plaintext_pw" | htpasswd -niBC 12 admin | sed 's/^admin://')
     else
         fatal "Neither python3-bcrypt nor htpasswd available — cannot bcrypt the admin password. Install one of: 'pip3 install bcrypt' or 'apt install apache2-utils' (Debian/Ubuntu) / 'dnf install httpd-tools' (RHEL/Fedora), then re-run."
     fi
@@ -1996,7 +2334,7 @@ wait_for_controlplane_health() {
     info "Waiting for control plane to apply database migrations (up to 60s)..."
     local attempt=1
     while [ $attempt -le 60 ]; do
-        if curl -sf "http://127.0.0.1:8080/health" &>/dev/null; then
+        if quick_controlplane_curl -sf "$(quick_controlplane_url /health)" &>/dev/null; then
             info "Control plane API is up (migrations applied)."
             return 0
         fi
@@ -2205,9 +2543,9 @@ print_success() {
   CHV Quick Install Complete (v${VERSION})
 ===============================================
 
-  Web UI:         http://${local_ip}:8080/
+  Web UI:         $(if quick_edge_tls_enabled; then printf 'https'; else printf 'http'; fi)://${local_ip}:$(quick_controlplane_port)/
                   (served by the control plane binary itself — no nginx;
-                   http_bind is 0.0.0.0:8080 on this path, plain HTTP)
+                   $(if quick_edge_tls_enabled; then printf 'TLS on :443 via [http_tls] (CHV-CA or operator cert at %s/certs/edge.crt;\n                   HSTS + Secure cookies enabled)' "$CHV_CONFIG_DIR"; else printf 'PLAINTEXT HTTP on :8080 via INSTALL_CHV_PLAINTEXT_HTTP=1 — INSECURE'; fi)
 
   Admin login:    admin / (see ${CHV_CONFIG_DIR}/initial_admin_password)
                   The bootstrap password is in that file (mode 0600, root),
@@ -2228,7 +2566,8 @@ print_success() {
   see docs/DEPLOYMENT.md "Serving the Web UI in package mode".
 
   NOTE — qualification: this path is [CONTAINER-VERIFIED] (the rc.12
-  fresh-host lane passed the quick-install leg).
+  fresh-host lane passed the quick-install leg; the default TLS edge is
+  asserted by the fresh-host qualification lane).
   The qualified production deployment path remains scripts/install.sh
   (see docs/DEPLOYMENT.md).
 
@@ -2568,7 +2907,8 @@ uninstall() {
     # package trees would leave a stale enabled site pointing at a deleted
     # backend.
     rm -rf /opt/chv /usr/local/share/chv/migrations
-    rm -f /etc/nginx/sites-available/chv /etc/nginx/sites-enabled/chv
+    rm -f /etc/nginx/sites-available/chv /etc/nginx/sites-enabled/chv \
+          /etc/nginx/conf.d/chv-websocket-map.conf
     if cmd_exists systemctl && systemctl is-active --quiet nginx 2>/dev/null; then
         systemctl reload nginx 2>/dev/null || true
     fi
@@ -2673,6 +3013,12 @@ main() {
     fi
 
     check_existing_install
+    # Validate operator-supplied edge TLS material BEFORE stopping services or
+    # replacing packages; a bad cert/key must fail closed without a partial run.
+    if quick_edge_tls_enabled \
+        && { [ -n "$INSTALL_CHV_TLS_CERT" ] || [ -n "$INSTALL_CHV_TLS_KEY" ]; }; then
+        validate_supplied_edge_tls
+    fi
     install_dependencies
     # Same-build contract (#1036/#1042): `BOOT_DID_NOT_EXECUTE` is only safe
     # when the control plane and agent are the same build. Package managers do
@@ -2706,14 +3052,19 @@ main() {
     # Resolve/persist the node id before minting the enrollment client cert:
     # its CN/SAN must equal the node id the inventory asserts.
     resolve_node_id
+    if [ "$FRESH_INSTALL" = "1" ] && [ "$INSTALL_CHV_PLAINTEXT_HTTP" = "1" ]; then
+        warn "INSECURE: INSTALL_CHV_PLAINTEXT_HTTP=1 — the Web UI/API will be served over plaintext HTTP on :8080; TLS, HSTS, and Secure cookies are disabled."
+    fi
     generate_certs
     if [ "$FRESH_INSTALL" = "1" ]; then
         write_configs
         create_encryption_env
+        configure_webui_env
         create_bootstrap_token
     else
         info "Existing configuration preserved — not rewriting ${CHV_CONFIG_DIR}/*.toml."
         create_encryption_env
+        configure_webui_env
     fi
 
     if [ "$FRESH_INSTALL" = "1" ]; then

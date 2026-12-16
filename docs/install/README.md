@@ -15,14 +15,14 @@ install CHV or extend it into guests.
 
 | I want… | Use | Tier |
 |---|---|---|
-| One host, fastest working stack: UI on `:80` behind nginx, seeded network and test VM | [Quickstart](quickstart.md) with `scripts/install.sh` | `[QUALIFIED — KVM-VERIFIED]` |
-| One host with the UI served by the control plane on `:8080`, no nginx | [Quickstart](quickstart.md) with `scripts/quick-install.sh` | `[CONTAINER-VERIFIED]` |
+| One host, fastest working stack: HTTPS UI on `:443` behind nginx (`:80` redirects), seeded network and test VM | [Quickstart](quickstart.md) with `scripts/install.sh` | `[QUALIFIED — KVM-VERIFIED]` |
+| One host with the UI served by the control plane over HTTPS on `:443` (`[http_tls]`), no nginx | [Quickstart](quickstart.md) with `scripts/quick-install.sh` | `[CONTAINER-VERIFIED]` |
 | A manual `.deb` install with my own TLS and edge proxy | [Debian / Ubuntu](debian-ubuntu.md) | `[CI-VERIFIED]` package mechanics; manual configuration unqualified |
 | A manual `.rpm` install | [RHEL / Rocky / AlmaLinux](rhel-rocky-alma.md) | `[CI-VERIFIED]` package mechanics; manual configuration unqualified |
 | An install from a local tarball, including offline/pre-staged artifacts | [From GitHub Releases](from-github-release.md), then [`INSTALL_CHV_TARBALL_PATH`](installer-reference.md#installsh-environment-variables) | `[CODE-SUPPORTED, UNQUALIFIED]` |
 | Guest monitoring inside a VM | [Guest monitoring agent](guest-monitor-agent.md) | optional guest package |
 
-Manual package installs ship the layout only: no TLS material, no admin user,
+Manual package installs ship the layout only: no TLS material (including the edge cert/key expected by the shipped TLS edge example), no admin user,
 no bootstrap token, and `[webui] enabled = false`. Both formats' package
 install/upgrade/remove mechanics are `[CI-VERIFIED]`; the TLS, auth, and edge
 configuration the guides describe is `[CODE-SUPPORTED, UNQUALIFIED]` and has

@@ -64,11 +64,11 @@ RUN rm -f /etc/nginx/sites-enabled/default \
 COPY webui-smoke-entrypoint.sh /entrypoint.sh
 RUN chmod 755 /entrypoint.sh
 
-# The single operator-facing listener is the edge on :80 (everything —
-# UI + API — proxies to the binary on 127.0.0.1:8080; /ws/ proxies to
-# the agent console on 127.0.0.1:8444). 8080/8443/8444 are loopback-only
-# inside the container by design: the converged shape has ONE front
-# door.
-EXPOSE 80
+# The single operator-facing front door is the TLS edge on :443 (:80 only
+# redirects to HTTPS; everything — UI + API — proxies to the binary on
+# 127.0.0.1:8080; /ws/ proxies to the agent console on 127.0.0.1:8444).
+# 8080/8443/8444 are loopback-only inside the container by design: the
+# converged shape has ONE front door (D7 default).
+EXPOSE 80 443
 
 ENTRYPOINT ["/entrypoint.sh"]

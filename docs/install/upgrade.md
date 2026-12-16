@@ -288,6 +288,10 @@ agent:
 sudo systemctl restart chv-controlplane
 curl --retry 30 --retry-delay 1 --retry-connrefused -fsS \
   http://127.0.0.1:8080/health
+# If the preserved config has [http_tls] enabled (binary-served TLS default),
+# check HTTPS with the CHV CA instead (never -k):
+# curl --retry 30 --retry-delay 1 --retry-connrefused -fsS \
+#   --cacert /etc/chv/certs/ca.crt https://127.0.0.1/health
 
 sudo systemctl restart chv-stord chv-nwd
 sudo systemctl restart chv-agent
@@ -341,8 +345,13 @@ all four services on the upgrade path before installing the new packages, so a
 documented re-run does not enter the mixed-build window.
 
 On an `install.sh` host, nginx does not need a restart unless its own
-configuration changed: it proxies to the control plane on `127.0.0.1:8080`.
-On a `quick-install.sh` host there is no nginx.
+configuration or edge certificate/key changed: it proxies to the control plane
+on `127.0.0.1:8080` (the control plane stays plaintext loopback behind the TLS
+edge; do not add `[http_tls]` there). On a `quick-install.sh` host there is no
+nginx; the binary listener follows the preserved config's `[http_tls]` shape
+(fresh installs default to HTTPS `:443`, while a pre-D7 plaintext config is
+preserved as plaintext on upgrade until the operator adopts `[http_tls]`).
+Existing `/etc/chv/webui.env` is updated to match the effective TLS mode.
 
 ## Historical transitions that still matter
 
@@ -446,8 +455,11 @@ Persistent CHV data exists (...) Refusing to overwrite it on a re-run.
 
 `--wipe` is a destructive rebuild, not an upgrade. It destroys the
 control-plane database, the monitoring telemetry store
-(`/var/lib/chv/monitoring`), `/etc/chv` (including certificates and node
-identity), the VMs, host network state, and Core authority state. It preserves
+(`/var/lib/chv/monitoring`), `/etc/chv` (including certificates, `webui.env`,
+and node identity), the VMs, host network state, and Core authority state. A
+fresh rebuild defaults to the D7 TLS edge (nginx `:443` + `:80` redirect,
+CHV-CA-signed `edge.{crt,key}`, `CHV_COOKIE_SECURE=1` in `webui.env`);
+plaintext requires the explicit `INSTALL_CHV_PLAINTEXT_HTTP=1` opt-out. It preserves
 `/var/lib/chv/images`, `/var/lib/chv/hypervisor-fw`, and
 `/var/lib/chv/backups`, plus the service users and installed packages. The full
 table is in the
@@ -495,8 +507,13 @@ boot, and there is no silent fallback between the modes.
 ### `scripts/quick-install.sh`
 
 Re-running the script on a host it configured upgrades in place: it preserves
-the config, certificates, secrets, and data under `/var/lib/chv`. For a
-different layout it refuses unless `--force` is given:
+the config, certificates, secrets, and data under `/var/lib/chv`. The effective
+TLS/plaintext shape follows the preserved `[http_tls]` in
+`controlplane.toml`, so a pre-D7 plaintext config remains plaintext on upgrade
+(logged/disclosed); fresh installs default to binary-served HTTPS on `:443`
+with a CHV-CA-signed edge cert, HSTS, and `CHV_COOKIE_SECURE=1` in
+`/etc/chv/webui.env`. `/etc/chv/webui.env` is reconciled to the effective mode
+each run. For a different layout it refuses unless `--force` is given:
 
 - `--force` preserves an existing config and upgrades the software only when
   the config and database are foreign. If the config is missing but a database
@@ -540,8 +557,11 @@ chv-nwd --version
 # 2. Four units active (add nginx only on an install.sh host).
 systemctl is-active chv-controlplane chv-agent chv-stord chv-nwd
 
-# 3. Control-plane health.
+# 3. Control-plane health. Use loopback HTTP when [http_tls] is unset
+# (install.sh / pre-D7 preserved config), or HTTPS with the CHV CA when it is
+# configured (never -k):
 curl -fsS http://127.0.0.1:8080/health
+# curl -fsS --cacert /etc/chv/certs/ca.crt https://127.0.0.1/health
 
 # 4. Node enrolled.
 command -v jq >/dev/null || {
@@ -563,9 +583,12 @@ ls -1 /var/lib/chv/agent/vms 2>/dev/null || true
 # 6. Gateway owner (seeded hosts: exactly one line).
 ip -o -4 addr show | grep '10.200.0.1/' || true
 
-# 7. UI shell.
+# 7. UI shell. Check the effective listener; never bypass TLS with -k:
 curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/
-# install.sh hosts: open http://<host>/ ; quick-install hosts: :8080
+# curl -sS --cacert /etc/chv/certs/ca.crt -o /dev/null -w '%{http_code}\n' https://127.0.0.1/
+# install.sh hosts: open https://<host>/ (nginx :443, :80 redirects);
+# quick-install fresh hosts: https://<host>/ (binary [http_tls] :443);
+# preserved pre-D7 quick-install configs remain on their configured listener.
 
 # 8. Recent service logs.
 journalctl -u 'chv-*' --since '15 min ago' --no-pager
@@ -576,15 +599,19 @@ journalctl -u 'chv-*' --since '15 min ago' --no-pager
 - **Units:** each of the four units should print `active`. `chv-agent` exiting
   into a restart loop usually means a config, certificate, or bootstrap-token
   problem; see [troubleshooting](troubleshooting.md#agent-not-enrolled).
-- **Health:** `/health` should return the healthy JSON body on loopback.
+- **Health:** `/health` should return the healthy JSON body on loopback (or
+  over HTTPS on `:443` with `--cacert /etc/chv/certs/ca.crt` when `[http_tls]`
+  is configured).
 - **Node:** the local node should be present and report a ready state. If the
   admin JWT predates the upgrade, log in again; a `403
   PASSWORD_CHANGE_REQUIRED` means the forced rotation is still pending.
 - **Seeded state:** on an `install.sh` host, the seeded `default` network and
   `dev-vm-1` should still exist. Package-only and quick-install hosts seed
   neither, so an empty list and no `10.200.0.1` owner are expected.
-- **UI:** open the UI and log in; `/` or `:8080/` should return the UI shell,
-  not `404`. On a package host, the UI is opt-in; see
+- **UI:** open the UI and log in; `https://<host>/` (TLS default; use
+  `--cacert /etc/chv/certs/ca.crt` or trust the CA) or the preserved plaintext
+  listener should return the UI shell, not `404`. On a package host, the UI is
+  opt-in; see
   [DEPLOYMENT § Serving the Web UI in package mode](../DEPLOYMENT.md#serving-the-web-ui-in-package-mode).
 - **Gateway:** on a seeded host, exactly one interface owns `10.200.0.1/24`.
   Two owners mean legacy residue; zero means nwd did not materialize the

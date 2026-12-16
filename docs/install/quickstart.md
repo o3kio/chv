@@ -14,9 +14,10 @@ the no-nginx lab variant, read the
 - **Control plane** (`chv-controlplane`) serving the API and the static Web UI
   from `127.0.0.1:8080`, plus the other three systemd daemons: `chv-agent`,
   `chv-stord`, `chv-nwd`.
-- **nginx as a proxy-only edge** on `:80`. The binary serves the UI; nginx
-  forwards everything to `:8080` and proxies `/ws/` to the agent console on
-  `127.0.0.1:8444`.
+- **nginx as a proxy-only TLS edge** on `:443` (with `:80` redirecting to
+  HTTPS via 301 and HSTS on HTTPS responses). The binary serves the UI; nginx
+  terminates TLS, forwards everything to loopback `127.0.0.1:8080`, and
+  proxies `/ws/` to the agent console on `127.0.0.1:8444` over `wss://`.
 - **An enrolled local node**, reporting `TenantReady`.
 - **A seeded `default` network** on `10.200.0.0/24` with gateway `10.200.0.1`,
   materialized by `chv-nwd` on its own `br-<id>` bridge. It is the only owner
@@ -24,8 +25,11 @@ the no-nginx lab variant, read the
 - **A `dev-vm-1` VM**: 1 vCPU, 512 MB, 10 GB disk, attached to the default
   network. It is created with desired power state `Running`, so the
   orchestrator starts it; confirm the power state in the UI (step 7).
-- **TLS material** under `/etc/chv/certs/`, a seeded `admin` user with forced
-  password rotation, and a one-time node-enrollment bootstrap token.
+- **TLS material** under `/etc/chv/certs/` (CHV CA, service certs, and a
+  CHV-CA-signed `edge.crt`/`edge.key` with localhost/127.0.0.1/hostname/local-IP
+  SANs), `CHV_COOKIE_SECURE=1` in `/etc/chv/webui.env`, a seeded `admin` user
+  with forced password rotation, and a one-time node-enrollment bootstrap
+  token.
 
 ## 2. Supported envelope
 
@@ -37,7 +41,7 @@ the no-nginx lab variant, read the
 | Virtualization | KVM with a working `/dev/kvm` |
 | VMM | Cloud Hypervisor v53.0 + `ch-remote` 53.0; the installer keeps a host pair already at that pin and replaces anything else |
 | Firmware | Cloud Hypervisor edk2 UEFI `ch-97eeb7b09` (`CLOUDHV.fd`, 4194304 bytes, SHA-256 verified) at `/var/lib/chv/hypervisor-fw`; a mismatch is replaced, and a failed verified replacement aborts the install |
-| Console | Serial console through the `:80` edge only |
+| Console | Serial console through the `:443` HTTPS edge (`wss://`) only |
 
 A local firmware image is never picked up implicitly from `/root/CLOUDHV.fd`.
 Set `INSTALL_CHV_FIRMWARE_OVERRIDE` explicitly to use one (the regular file
@@ -63,7 +67,7 @@ curl -fsSI https://api.github.com >/dev/null && echo "github ok"
 curl -fsSI https://cloud-images.ubuntu.com/ >/dev/null && echo "images ok"
 
 # the ports the stack binds must be free
-ss -ltnp | grep -E ':(80|8080|8443|8444|9101|9102|9103|9901)\b' \
+ss -ltnp | grep -E ':(80|443|8080|8443|8444|9101|9102|9103|9901)\b' \
   || echo "ports free"
 
 # no existing owner of the seeded gateway
@@ -108,6 +112,8 @@ Optional network overrides (environment variables, placed before `bash -s`):
 | `INSTALL_CHV_NO_SEED` | `0` | `1` skips the default network and `dev-vm-1`, and keeps the legacy bridge path |
 | `INSTALL_CHV_BRIDGE_NAME` | `chvbr0` | Legacy bridge name; the seeded path cleans up this bridge |
 | `INSTALL_CHV_BRIDGE_IFACE` | `ens19` | Legacy uplink; ignored unless seeding is disabled |
+| `INSTALL_CHV_PLAINTEXT_HTTP` | `0` | Explicit opt-out: `1` serves plain HTTP `:80` (logs a warning; removes `webui.env`; loses HSTS/Secure-cookie guarantees) |
+| `INSTALL_CHV_TLS_CERT` / `INSTALL_CHV_TLS_KEY` | generated | Supply an existing edge certificate/key pair (validated; key must not be world-readable; never logged). Both must be set together. |
 
 Optional supply-chain pins (full list: [installer reference](installer-reference.md)):
 
@@ -135,15 +141,17 @@ A successful run ends with:
 
 Version:        <version>
 Node ID:        <node-id>
-Web UI:         http://<host-ip>/
+Web UI:         https://<host-ip>/
 API:            http://127.0.0.1:8080/
 Database:       /var/lib/chv/controlplane.db
 ```
 
 ## 5. First login
 
-Open `http://<host-ip>/` and log in as `admin`. Read the bootstrap password on
-the host (mode `0600`, root only):
+Open `https://<host-ip>/` and log in as `admin`. The generated edge certificate
+is signed by `/etc/chv/certs/ca.crt`; trust that CA (or supply your own
+certificate/key) to avoid browser warnings. Read the bootstrap password on the
+host (mode `0600`, root only):
 
 ```bash
 sudo cat /etc/chv/initial_admin_password
@@ -166,6 +174,11 @@ Run as root. The authenticated checks use the **rotated** password (step 5).
 systemctl status chv-controlplane chv-agent chv-stord chv-nwd nginx
 curl -fsS http://127.0.0.1:8080/health
 
+# Verify the default TLS edge without -k: HTTPS UI, HSTS, and :80 redirect.
+curl -fsS --cacert /etc/chv/certs/ca.crt https://127.0.0.1/ >/dev/null
+curl -sI --cacert /etc/chv/certs/ca.crt https://127.0.0.1/ | grep -i strict-transport-security
+curl -sI http://127.0.0.1/ | grep -i '^location: https://'
+
 # Rotate the bootstrap password in the UI first, then use the new password.
 command -v jq >/dev/null || sudo apt-get install -y jq
 read -rsp 'admin password: ' ADMIN_PW; echo
@@ -179,7 +192,8 @@ curl -fsS -X POST http://127.0.0.1:8080/v1/nodes \
 ```
 
 What good looks like: all five units active, `/health` returns a healthy JSON
-body, and the node list contains the local node with state `TenantReady`. The
+body, HTTPS serves the UI with `Strict-Transport-Security`, `:80` returns a 301
+to HTTPS, and the node list contains the local node with state `TenantReady`. The
 API-only login returns a bearer token; the browser login sets a cookie and
 never returns the JWT. If `/v1/nodes` still answers
 `403 PASSWORD_CHANGE_REQUIRED`, the seeded admin's JWT carries
@@ -194,8 +208,8 @@ boot. Confirm the power state reaches **Running**; if the start is still in
 flight, give the operation a few seconds to settle, and if it has not started,
 press **Start** on the VM card.
 
-Its serial console lives behind the `:80` edge: the UI opens
-`/ws/vms/<node-id>/<vm-id>/console`, nginx proxies it to the agent on
+Its serial console lives behind the `:443` HTTPS edge over `wss://`: the UI
+opens `/ws/vms/<node-id>/<vm-id>/console`, nginx proxies it to the agent on
 `127.0.0.1:8444`. The console is **not** available on `:8080` directly. To check
 the edge and the agent console listener:
 
@@ -209,7 +223,8 @@ ss -ltnp | grep 8444
 | Path | Contents |
 |---|---|
 | `/etc/chv/controlplane.toml`, `agent.toml`, `stord.toml`, `nwd.toml` | Daemon configuration |
-| `/etc/chv/certs/` | Generated CA, server, and agent client certificates |
+| `/etc/chv/certs/` | Generated CA, server/agent client certificates, and edge certificate/key (`edge.crt` 0644, `edge.key` 0600) |
+| `/etc/chv/webui.env` | Systemd env file pinning `CHV_COOKIE_SECURE=1` under TLS (removed by the explicit plaintext opt-out) |
 | `/etc/chv/encryption.key` | Credential-encryption key (`0600`, owned by `chv`); `/etc/chv/encryption.env` points at it |
 | `/etc/chv/bootstrap.token` | One-time node-enrollment token. The normal API seeding path leaves its expiry unset; the sqlite fallback sets one hour. Delete it after the node enrolls. |
 | `/etc/chv/initial_admin_password` | Bootstrap admin password (`0600`, root) |
@@ -219,7 +234,7 @@ ss -ltnp | grep 8444
 | `/opt/chv/ui/` | Web UI static assets served by the control plane |
 | `/usr/local/share/chv/migrations/` | Database migrations |
 | `/var/log/chv/` and journald | Service logs (`journalctl -u <unit>`) |
-| `/etc/nginx/sites-available/chv` | The proxy-only edge configuration |
+| `/etc/nginx/sites-available/chv` | The proxy-only TLS edge configuration (`:443` + `:80` redirect) |
 
 Package installs use `/usr/share/chv/ui` and `/usr/share/chv/migrations`. See
 the [installer reference](installer-reference.md) for the full flag and path map.
@@ -243,10 +258,10 @@ persistent data exists, and `--wipe` is the destructive reset.
 | Symptom | Check | Fix |
 |---|---|---|
 | Install exits: `Expected exactly one interface to own the default gateway 10.200.0.1` | `ip -4 addr show \| grep '10.200.0.1/'` | Find the other owner and remove that bridge or address. The installer already removes CHV's own legacy `chvbr0` and NAT state; `--wipe` is the reset for an expendable prior CHV install. See [uninstall](uninstall.md). |
-| `/` returns 404 or a blank page | `systemctl status chv-controlplane nginx` and `curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/` | If `:8080` serves the UI but `:80` does not, fix the edge: `sudo nginx -t && sudo systemctl restart nginx`. If `:8080` also fails, inspect `journalctl -u chv-controlplane -n 100`. |
+| `/` returns 404, a blank page, or a TLS warning | `systemctl status chv-controlplane nginx`; `curl -sS --cacert /etc/chv/certs/ca.crt -o /dev/null -w '%{http_code}\n' https://127.0.0.1/`; `curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/` | If `:8080` serves the UI but the HTTPS edge does not, fix the edge/certificate: `sudo nginx -t && sudo systemctl restart nginx`. If `:8080` also fails, inspect `journalctl -u chv-controlplane -n 100`. Trust `/etc/chv/certs/ca.crt` or supply `INSTALL_CHV_TLS_CERT`/`INSTALL_CHV_TLS_KEY`; never use `curl -k`. |
 | Login page loads but API calls return 401/403 | `curl -sS -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:8080/api/v1/auth/login -H 'Content-Type: application/json' -d '{"username":"admin","password":"<password>"}'` | Complete the forced password rotation in the UI (step 5). `403 PASSWORD_CHANGE_REQUIRED` means the session predates the rotation. |
 | Node never enrolls / node list is empty | `systemctl status chv-agent`, `ls -l /etc/chv/bootstrap.token`, `journalctl -u chv-agent -n 100` | Check that `:8443` is listening and the token is valid; see [Agent Fails to Enroll](../DEPLOYMENT.md#agent-fails-to-enroll). |
-| A service fails to start with `Address already in use` | `ss -ltnp \| grep -E ':(80\|8080\|8443\|8444\|9101\|9102\|9103\|9901)\b'` | Stop the conflicting service, then restart in the [documented order](upgrade.md#5-restart-in-order) (control plane, node daemons, agent, then nginx). |
+| A service fails to start with `Address already in use` | `ss -ltnp \| grep -E ':(80\|443\|8080\|8443\|8444\|9101\|9102\|9103\|9901)\b'` | Stop the conflicting service, then restart in the [documented order](upgrade.md#5-restart-in-order) (control plane, node daemons, agent, then nginx). |
 
 More: the consolidated [troubleshooting guide](troubleshooting.md),
 [`docs/DEPLOYMENT.md` § Operations & Troubleshooting](../DEPLOYMENT.md#operations--troubleshooting),
@@ -256,8 +271,8 @@ and [`docs/OPERATIONS.md` § Troubleshooting Quick Reference](../OPERATIONS.md#t
 
 | Property | `install.sh` (qualified) | `quick-install.sh` (lab) |
 |---|---|---|
-| UI served by | Control plane on `:8080` behind nginx `:80` | Control plane on `:8080` directly |
-| TLS | No HTTPS edge (plain `:80`); self-signed CA and certs for gRPC | No HTTPS edge (plain `:8080`); self-signed CA and certs for gRPC |
+| UI served by | Control plane on loopback `:8080` behind nginx `:443` | Control plane binary directly on `0.0.0.0:443` (`[http_tls]`) |
+| TLS | HTTPS edge on `:443` by default (`:80` 301 redirect, HSTS, `CHV_COOKIE_SECURE=1`); self-signed CHV CA with CHV-CA-signed edge cert or supplied cert/key | HTTPS listener on `:443` by default (HSTS, `CHV_COOKIE_SECURE=1`); generated CHV-CA-signed edge cert or supplied cert/key; explicit `INSTALL_CHV_PLAINTEXT_HTTP=1` opt-out to plain `:8080` |
 | Console `/ws/` | Yes, nginx → agent `:8444` | **No** |
 | Admin seeded | Yes, forced rotation | Yes, forced rotation |
 | Bootstrap token | Yes, one-time | Yes, one-time |
@@ -267,9 +282,12 @@ and [`docs/OPERATIONS.md` § Troubleshooting Quick Reference](../OPERATIONS.md#t
 | Re-run | Refuses with data; `--wipe` | Upgrades in place; `--force` for foreign layouts |
 | Tier | `[QUALIFIED — KVM-VERIFIED]` | `[CONTAINER-VERIFIED]` |
 
-**Exposure warning:** the quick path binds `0.0.0.0:8080` over plain HTTP and
-has no edge proxy. Do not expose it to untrusted networks; put a
-TLS-terminating edge in front. See
+**Exposure warning:** the quick path serves the UI/API over HTTPS on
+`0.0.0.0:443` by default but has no nginx edge proxy (so `/ws/` serial console
+is unavailable). Only the explicit `INSTALL_CHV_PLAINTEXT_HTTP=1` opt-out on a
+fresh install falls back to plaintext `0.0.0.0:8080`; never expose that
+plaintext listener to untrusted networks. Preserved configs from pre-D7
+installs remain plaintext on rerun. See
 [installer reference § Mode differences](installer-reference.md#mode-differences).
 
 The quick path is a single command too:

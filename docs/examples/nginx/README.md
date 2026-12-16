@@ -8,13 +8,26 @@ This directory contains a reference nginx configuration for serving the CHV Web 
 
 ## Quick Start
 
+The example terminates TLS on `:443` by default and redirects `:80` to HTTPS
+(decision D7). Provide the edge certificate and key at
+`/etc/chv/certs/edge.crt` (mode `0644`) and `/etc/chv/certs/edge.key` (mode
+`0600`), for example the material written by `scripts/install.sh`, or edit the
+paths in the file. Set `CHV_COOKIE_SECURE=1` in `/etc/chv/webui.env` (or the
+service environment) so session cookies carry `Secure`.
+
 ```bash
+sudo install -d -m 0750 -o root -g root /etc/chv/certs
+# copy or generate edge.crt / edge.key under /etc/chv/certs/ (never world-readable)
 sudo cp chv-ui.conf /etc/nginx/sites-available/chv
 sudo ln -sf /etc/nginx/sites-available/chv /etc/nginx/sites-enabled/chv
 sudo rm -f /etc/nginx/sites-enabled/default
 sudo nginx -t
 sudo systemctl restart nginx
 ```
+
+Serving plaintext HTTP requires replacing this configuration with an explicit
+plaintext config and accepting that HSTS and Secure-cookie guarantees are
+unavailable.
 
 ## WebSocket Console Routing
 
@@ -49,7 +62,10 @@ The regex extracts the node from the request URI and selects the IP:port of that
 
 ## Security Notes
 
-- Use TLS/WSS in production.
+- TLS/WSS is the default: this edge serves HTTPS on `:443`, redirects `:80`
+  with a `301`, and emits `Strict-Transport-Security` when configured.
+- Keep `/etc/chv/certs/edge.key` root-only (`0600`) and never serve `/internal/`
+  through the edge.
 - In proxied mode, agent console ports do not need to be exposed to the browser — only nginx needs to reach them.
 - For large clusters, consider OpenResty/Lua or a dedicated API gateway instead of static map entries.
 

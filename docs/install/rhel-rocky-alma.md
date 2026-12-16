@@ -56,8 +56,10 @@ package-only host reaches a working stack on real hardware.
   but the CHV services do not invoke it at runtime.
 - Free ports: `8080` (HTTP/BFF), `8443` (gRPC), `8444` (agent console),
   `9101` (stord metrics), `9102` (nwd metrics), `9103` (control-plane metrics),
-  and `9901` (agent metrics). Port `80` is needed only if you add an edge
-  proxy; the packages install no web server.
+  and `9901` (agent metrics). Ports `443` (HTTPS edge or binary `[http_tls]`)
+  and optionally `80` (redirect) are needed if you serve the UI; the packages
+  install no web server. The shipped edge example defaults to TLS `:443` with
+  a `:80` 301 redirect and HSTS.
 - Space under `/var/lib/chv` for the database, volumes, and images, plus space
   for guest images and firmware. Packages install no guest images or firmware.
 - No network, bridge, NAT, or firewall state is created at install time. The
@@ -71,7 +73,7 @@ uname -m                                  # expect: x86_64
 test -r /dev/kvm && test -w /dev/kvm && echo "kvm ok"
 command -v cloud-hypervisor
 cloud-hypervisor --version
-ss -ltnp | grep -E ':(8080|8443|8444|9101|9102|9103|9901)\b' \
+ss -ltnp | grep -E ':(80|443|8080|8443|8444|9101|9102|9103|9901)\b' \
   || echo "ports free"
 
 # Awareness only: CHV does not configure either subsystem.
@@ -180,8 +182,8 @@ that the stack is configured.
 | Credential encryption | `/etc/chv/encryption.key` (mode `0600`, owned by `chv`), minted once when `chv-controlplane` is installed; `/etc/chv/encryption.env` is a pointer shim |
 | Users and directories | `chv` and `chv-stord`; `/var/lib/chv`, `/var/log/chv`, `/run/chv`, plus agent, cache, and storage subdirectories |
 | UI and migrations | `/usr/share/chv/ui`, `/usr/share/chv/migrations`, `/usr/share/chv/monitoring-migrations` |
-| Example edge | `/usr/share/chv/examples/chv-example.conf` (not enabled) |
-| Not created | TLS material, `/etc/chv/bootstrap.token`, an admin user, a usable `jwt_secret`; `[webui] enabled = false` |
+| Example edge | `/usr/share/chv/examples/chv-example.conf` (not enabled; TLS `:443` + `:80` redirect + HSTS by default, expects `/etc/chv/certs/edge.{crt,key}`) |
+| Not created | TLS material, edge cert/key, `/etc/chv/webui.env`, `/etc/chv/bootstrap.token`, an admin user, a usable `jwt_secret`; `[webui] enabled = false` |
 
 ### Minimum checklist
 
@@ -197,7 +199,14 @@ under `/etc/chv/certs/`, and point `[tls] ca_cert_path`, `ca_key_path`,
 `server_cert_path`, and `server_key_path` at them. The
 [DEPLOYMENT §6](../DEPLOYMENT.md#6-tls-setup) procedure covers the CA; you must
 also supply the server certificate/key pair that
-`docs/examples/controlplane.toml` references. The agent does not need
+`docs/examples/controlplane.toml` references. For the D7 TLS default UI/API
+front door, also provision an edge certificate/key at
+`/etc/chv/certs/edge.crt` (`0644 root:root`) and `/etc/chv/certs/edge.key`
+(`0600 root:root` for nginx, `0640 root:chv` for the binary listener) with
+SANs covering the host name/IP and loopback. On the binary-served path add
+`[http_tls]` with `server_cert_path`/`server_key_path`, bind
+`http_bind = "0.0.0.0:443"`, and pin `CHV_COOKIE_SECURE=1` in
+`/etc/chv/webui.env` (loaded by the optional `EnvironmentFile` in the unit). The agent does not need
 a pre-issued client certificate: it receives one at enrollment and publishes it
 as a managed generation under its `runtime_dir`
 (`/var/lib/chv/agent/identity/<generation>/client.crt`, with `client.key`,
@@ -243,7 +252,12 @@ dir = "/usr/share/chv/ui"
 
 The package config already has the `dir`; `enabled` is `false` by default. With
 `enabled = false`, `/` returns an API 404 and no UI is served, even through an
-edge proxy.
+edge proxy. For the default TLS front door, either put the shipped nginx edge
+in front (it terminates HTTPS `:443` and reaches loopback `:8080`) or configure
+`[http_tls]` on the binary with `http_bind = "0.0.0.0:443"` and
+`CHV_COOKIE_SECURE=1` in `/etc/chv/webui.env`; the binary emits HSTS when
+`[http_tls]` is configured. Serving plaintext is an explicit, deliberate
+opt-out.
 
 #### 5. Bootstrap token and admin
 
@@ -263,17 +277,22 @@ ready login, use the [quickstart](quickstart.md) instead.
 
 #### 6. Edge proxy (optional)
 
-Only if you want port 80/443 or the serial console: install an edge proxy. The
-package ships a proxy-only example at
-`/usr/share/chv/examples/chv-example.conf`; it forwards `/` to
-`127.0.0.1:8080` and `/ws/` to the agent console on `127.0.0.1:8444`. On the
+Only if you want the nginx edge or the serial console: install an edge proxy.
+The package ships a proxy-only example at
+`/usr/share/chv/examples/chv-example.conf`; it terminates HTTPS `:443`
+(TLSv1.2/1.3), redirects `:80` to HTTPS with 301, emits HSTS, forwards `/` to
+`127.0.0.1:8080`, and proxies `/ws/` over `wss://` to the agent console on
+`127.0.0.1:8444`. Provide `/etc/chv/certs/edge.{crt,key}` and pin
+`CHV_COOKIE_SECURE=1` in `/etc/chv/webui.env`; do not set `[http_tls]` behind
+nginx. On the
 RHEL family, place it in `/etc/nginx/conf.d/` rather than Debian's
 `sites-available`. The
 [DEPLOYMENT §11 nginx example](../DEPLOYMENT.md#11-web-ui-nginx) serves static
 files from `/opt/chv/ui` and is for the from-source installer layout, not the
 package tree. See
 [Serving the Web UI in package mode](../DEPLOYMENT.md#serving-the-web-ui-in-package-mode).
-TLS termination at the edge is your responsibility.
+TLS termination at the edge is your responsibility (the example is TLS by
+default; plaintext requires an explicit replacement configuration).
 
 Do not expose `8080`, `8443`, `8444`, or the metrics listeners directly to an
 untrusted network. They default to loopback for a reason.
@@ -281,16 +300,18 @@ untrusted network. They default to loopback for a reason.
 ### firewalld and SELinux
 
 CHV does not configure `firewalld`; the postinst does not modify firewall
-rules. If `firewalld` is active, open only the ports you actually use. For an
-HTTP edge, for example:
+rules. If `firewalld` is active, open only the ports you actually use. For the
+default TLS edge (HTTPS `:443` with `:80` redirecting to it), for example:
 
 ```bash
+sudo firewall-cmd --permanent --add-service=https
 sudo firewall-cmd --permanent --add-service=http
 sudo firewall-cmd --reload
 ```
 
-Add `https` or specific ports only when you have an edge that uses them. Leave
-`8080`, `8443`, `8444`, and the metrics ports closed to untrusted networks.
+Add `http` only if you keep the `:80` redirect or an explicit plaintext
+opt-out; leave `8080`, `8443`, `8444`, and the metrics ports closed to
+untrusted networks.
 
 No SELinux policy ships with CHV (a known
 [package-contract gap](../release/package-contract.md#gaps-and-future-work)).
@@ -324,7 +345,10 @@ easier to attribute.
 ```bash
 systemctl is-active chv-controlplane chv-agent chv-stord chv-nwd
 systemctl --no-pager --full status chv-controlplane chv-agent chv-stord chv-nwd
+# Use loopback HTTP when [http_tls] is unset (e.g. behind nginx); otherwise
+# verify the binary TLS listener with the CHV CA (never -k):
 curl -fsS http://127.0.0.1:8080/health
+# curl -fsS --cacert /etc/chv/certs/ca.crt https://127.0.0.1/health
 
 chv-controlplane --version
 chv-agent --version
@@ -353,8 +377,12 @@ login (`/v1/auth/login`) sets a cookie and never returns the JWT. `/v1/nodes`
 is protected, so a request without a token returns 401. A package host with no
 admin rejects the login; that is expected, not a misconfiguration.
 
-If `[webui] enabled = true`, `http://127.0.0.1:8080/` serves the UI locally.
-`http://<host>/` requires the edge proxy.
+If `[webui] enabled = true`, the control plane serves the UI on its configured
+listener: loopback `http://127.0.0.1:8080/` when `[http_tls]` is unset, or
+HTTPS on `:443` when `[http_tls]` is configured (the D7 default on the
+binary-served/quick-install path). `https://<host>/` requires either
+`[http_tls]` or the nginx TLS edge; verify with `--cacert /etc/chv/certs/ca.crt`
+and never `-k`.
 
 ## Upgrade
 
@@ -416,12 +444,14 @@ or a port conflict.
 ### `/health` does not answer
 
 ```bash
-ss -ltnp | grep 8080
+ss -ltnp | grep -E ':(443|8080)\b'
 sudo journalctl -u chv-controlplane -n 100 --no-pager
 ```
 
-Check `http_bind` in `controlplane.toml` and that `/var/lib/chv` is writable by
-the `chv` user.
+Check `http_bind`, `[http_tls]`, and certificate paths in `controlplane.toml`,
+and that `/var/lib/chv` is writable by the `chv` user. If `[http_tls]` is set,
+verify with `curl --cacert /etc/chv/certs/ca.crt https://127.0.0.1/health`
+(never `-k`); the unit grants `CAP_NET_BIND_SERVICE` so non-root binds `:443`.
 
 ### The agent never enrolls
 
@@ -437,13 +467,16 @@ exist, and `control_plane_addr` points at the control plane.
 ### The UI returns 404
 
 Check that `[webui] enabled = true`, that `dir` is
-`/usr/share/chv/ui`, and that the edge proxies to `127.0.0.1:8080`:
+`/usr/share/chv/ui`, and that the edge or binary TLS listener is configured:
 
 ```bash
+curl -sS --cacert /etc/chv/certs/ca.crt -o /dev/null -w '%{http_code}\n' https://127.0.0.1/
 curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/
 ```
 
-With `[webui] enabled = false`, there is no UI to serve.
+With `[webui] enabled = false`, there is no UI to serve. On a TLS default host
+the `:80` request is expected to return a 301 to HTTPS, and curl must trust
+`/etc/chv/certs/ca.crt` (or your supplied CA); never use `-k`.
 
 ### The edge is unreachable or SELinux denies a daemon
 

@@ -241,18 +241,19 @@ pub async fn logout_handler(
         }
     }
 
+    let secure_suffix = chv_webui_bff::auth::secure_cookie_suffix();
     let mut response_headers = axum::http::HeaderMap::new();
     for cookie in [
         format!(
-            "{}=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict",
+            "{}=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict{secure_suffix}",
             chv_webui_bff::auth::SESSION_COOKIE_NAME
         ),
         format!(
-            "{}=; Max-Age=0; Path=/; SameSite=Strict",
+            "{}=; Max-Age=0; Path=/; SameSite=Strict{secure_suffix}",
             chv_webui_bff::auth::ROLE_COOKIE_NAME
         ),
         format!(
-            "{}=; Max-Age=0; Path=/; SameSite=Strict",
+            "{}=; Max-Age=0; Path=/; SameSite=Strict{secure_suffix}",
             chv_webui_bff::auth::AUTH_HINT_COOKIE_NAME
         ),
     ] {

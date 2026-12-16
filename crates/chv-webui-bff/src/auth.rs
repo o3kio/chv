@@ -33,6 +33,49 @@ pub const AUTH_HINT_COOKIE_NAME: &str = "chv_logged_in";
 /// adds a shared `chv_common` constant and this will be unified at rebase.
 pub const SESSION_AUDIENCE: &str = "chv:session";
 
+/// Environment variable controlling the `Secure` attribute on browser
+/// session/hint cookies. Set by the installer under TLS termination and
+/// removed/disabled for the explicit plaintext opt-out.
+pub const COOKIE_SECURE_ENV: &str = "CHV_COOKIE_SECURE";
+
+/// Truthiness mapping for `CHV_COOKIE_SECURE`: any non-empty value other
+/// than `0`/`false` (trimmed, ASCII case-insensitive) enables `Secure`.
+pub fn cookie_secure_enabled(value: Option<&str>) -> bool {
+    match value {
+        Some(v) => {
+            let v = v.trim().to_ascii_lowercase();
+            !v.is_empty() && v != "0" && v != "false"
+        }
+        None => false,
+    }
+}
+
+/// `Secure` attribute for browser cookies, read once at process start
+/// from `CHV_COOKIE_SECURE` (truthy = set the flag; default off). Enable
+/// it when the UI/API is only reachable over TLS — i.e. when a
+/// TLS-terminating proxy fronts the control plane or `[http_tls]` is
+/// configured. Deliberately NOT derived from the request (e.g.
+/// `X-Forwarded-Proto`), because that header is client-supplied.
+static COOKIE_SECURE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    cookie_secure_enabled(std::env::var(COOKIE_SECURE_ENV).ok().as_deref())
+});
+
+/// True when session cookies should carry `Secure`.
+pub fn cookie_secure() -> bool {
+    *COOKIE_SECURE
+}
+
+/// Cookie attribute suffix (`"; Secure"` when enabled, empty otherwise).
+/// Shared by BFF login/logout and the legacy control-plane logout so every
+/// cookie-clearing path matches the attributes used when setting it.
+pub fn secure_cookie_suffix() -> &'static str {
+    if cookie_secure() {
+        "; Secure"
+    } else {
+        ""
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Claims {
     pub sub: String,

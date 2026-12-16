@@ -151,6 +151,211 @@ class CellHvCorePackagingTests(unittest.TestCase):
             "the packaged and example control-plane units must stay aligned",
         )
 
+    def test_controlplane_units_support_default_tls_edge_and_optional_webui_env(self):
+        # D7: the binary-served TLS default binds :443 as the unprivileged
+        # chv user (minimal CAP_NET_BIND_SERVICE), and install.sh/
+        # quick-install.sh pin CHV_COOKIE_SECURE=1 in the optional
+        # /etc/chv/webui.env rather than overloading the pointer-only
+        # encryption.env shim.
+        for relative in (
+            "packaging/systemd/chv-controlplane.service",
+            "docs/examples/systemd/chv-controlplane.service",
+        ):
+            unit = (ROOT / relative).read_text()
+            self.assertIn("EnvironmentFile=-/etc/chv/encryption.env", unit)
+            self.assertIn("EnvironmentFile=-/etc/chv/webui.env", unit)
+            self.assertIn("AmbientCapabilities=CAP_NET_BIND_SERVICE", unit)
+            self.assertIn("CapabilityBoundingSet=CAP_NET_BIND_SERVICE", unit)
+            self.assertNotIn("CHV_COOKIE_SECURE", unit.split("[Service]", 1)[1].split("ExecStart=", 1)[0])
+
+    def test_installers_default_to_tls_with_explicit_plaintext_opt_out(self):
+        installer = (ROOT / "scripts/install.sh").read_text()
+        for needle in (
+            'INSTALL_CHV_PLAINTEXT_HTTP="${INSTALL_CHV_PLAINTEXT_HTTP:-0}"',
+            'INSTALL_CHV_TLS_CERT="${INSTALL_CHV_TLS_CERT:-}"',
+            'INSTALL_CHV_TLS_KEY="${INSTALL_CHV_TLS_KEY:-}"',
+            'edge_tls_enabled() {',
+            'validate_supplied_edge_tls() {',
+            'ensure_edge_cert() {',
+            'configure_webui_env() {',
+            'listen 443 ssl;',
+            'ssl_protocols TLSv1.2 TLSv1.3;',
+            'add_header Strict-Transport-Security "max-age=31536000" always;',
+            'return 301 https://$host$request_uri;',
+            'location ^~ /internal/ {',
+            'map $http_upgrade $connection_upgrade',
+            'proxy_pass http://127.0.0.1:8444/vms/$1$is_args$args;',
+            'proxy_set_header X-Forwarded-Proto $scheme;',
+            'CHV_COOKIE_SECURE=1',
+            'rm -f "$env_file"',
+        ):
+            self.assertIn(needle, installer)
+
+        quick = (ROOT / "scripts/quick-install.sh").read_text()
+        for needle in (
+            'INSTALL_CHV_PLAINTEXT_HTTP="${INSTALL_CHV_PLAINTEXT_HTTP:-0}"',
+            'INSTALL_CHV_TLS_CERT="${INSTALL_CHV_TLS_CERT:-}"',
+            'INSTALL_CHV_TLS_KEY="${INSTALL_CHV_TLS_KEY:-}"',
+            'quick_edge_tls_enabled() {',
+            'validate_supplied_edge_tls() {',
+            'ensure_edge_cert() {',
+            'configure_webui_env() {',
+            'http_bind="0.0.0.0:443"',
+            '[http_tls]',
+            'server_cert_path = "${CHV_CONFIG_DIR}/certs/edge.crt"',
+            'server_key_path = "${CHV_CONFIG_DIR}/certs/edge.key"',
+            'http_bind="0.0.0.0:8080"',
+            'CHV_COOKIE_SECURE=1',
+            'args+=(--cacert "$ca")',
+            'https://127.0.0.1:',
+        ):
+            self.assertIn(needle, quick)
+        self.assertNotRegex(quick, r"curl[^\n]*(?:\s-k\b|--insecure)")
+        # Never force Secure cookies when the effective config is plaintext.
+        self.assertIn('if quick_edge_tls_enabled; then\n        if ! { [ -f "$env_file" ]', quick)
+        self.assertIn('else\n        rm -f "$env_file"', quick)
+
+    def test_packaged_webui_examples_default_to_tls_edge(self):
+        for relative in (
+            "packaging/nginx/chv-example.conf",
+            "docs/examples/nginx/chv-ui.conf",
+        ):
+            conf = (ROOT / relative).read_text()
+            for needle in (
+                "listen 443 ssl;",
+                "ssl_certificate /etc/chv/certs/edge.crt;",
+                "ssl_certificate_key /etc/chv/certs/edge.key;",
+                "ssl_protocols TLSv1.2 TLSv1.3;",
+                'add_header Strict-Transport-Security "max-age=31536000" always;',
+                "return 301 https://$host$request_uri;",
+                "location ^~ /internal/ {",
+                "proxy_set_header X-Forwarded-Proto $scheme;",
+            ):
+                self.assertIn(needle, conf, relative)
+        example = (ROOT / "packaging/nginx/chv-example.conf").read_text()
+        self.assertIn("map $http_upgrade $connection_upgrade", example)
+        self.assertIn("location ~ ^/ws/vms/[^/]+/(.*)$", example)
+
+        controlplane_example = (ROOT / "docs/examples/controlplane.toml").read_text()
+        http_tls = controlplane_example.split("\n[http_tls]\n", 1)[1].split("\n[", 1)[0]
+        self.assertIn("server_cert_path", http_tls)
+        self.assertIn("server_key_path", http_tls)
+        self.assertNotIn("client_ca_path", http_tls)
+
+    def test_webui_smoke_exercises_tls_edge_contract(self):
+        smoke = (ROOT / "scripts/package/smoke-webui.sh").read_text()
+        self.assertIn('EDGE_URL="https://127.0.0.1"', smoke)
+        self.assertIn("--cacert /etc/chv/certs/ca.crt", smoke)
+        self.assertIn("http://127.0.0.1:80/", smoke)  # redirect-only check
+        self.assertIn("strict-transport-security", smoke)
+        self.assertIn("chv_session=.*; Secure", smoke)
+        self.assertIn("WEBUI_SMOKE_TLS_PORT", smoke)
+        entrypoint = (ROOT / "packaging/container/webui-smoke-entrypoint.sh").read_text()
+        self.assertIn("edge.crt", entrypoint)
+        self.assertIn("CHV_COOKIE_SECURE=1", entrypoint)
+        dockerfile = (ROOT / "packaging/container/Dockerfile.webui-smoke").read_text()
+        self.assertIn("EXPOSE 80 443", dockerfile)
+
+    def test_credential_bearing_curl_calls_avoid_process_argv(self):
+        scripts = [
+            "scripts/install.sh",
+            "scripts/quick-install.sh",
+            "scripts/integration/qual/fresh-host.sh",
+            "scripts/integration/qual/install-sh-leg.sh",
+            "scripts/package/smoke-webui.sh",
+        ]
+        texts = {relative: (ROOT / relative).read_text() for relative in scripts}
+        forbidden = [
+            r'''--data-binary\s+['"]\{[^}]*"(?:password|token|current_password|new_password)"''',
+            r'''(?:^|\s)-d\s+['"]\{[^}]*"(?:password|token|current_password|new_password)"''',
+            r'''-H\s+['"]Authorization:\s*Bearer''',
+            r'''-H\s+['"]\$auth_header['"]''',
+        ]
+        for relative, text in texts.items():
+            for pattern in forbidden:
+                self.assertIsNone(
+                    re.search(pattern, text),
+                    f"{relative} still passes credentials in curl argv ({pattern})",
+                )
+
+        fresh = texts["scripts/integration/qual/fresh-host.sh"]
+        self.assertIn("make_auth_header_file() {", fresh)
+        self.assertIn("--data-binary @-", fresh)
+        self.assertIn('-H "@${auth_file}"', fresh)
+        self.assertIn("-H @-", fresh)
+
+        install_sh_leg = texts["scripts/integration/qual/install-sh-leg.sh"]
+        self.assertIn("--data-binary @-", install_sh_leg)
+
+        installer = texts["scripts/install.sh"]
+        self.assertIn("--data-binary @-", installer)
+        self.assertIn("-H @-", installer)
+
+        quick = texts["scripts/quick-install.sh"]
+        self.assertIn("--data-binary @-", quick)
+
+        smoke = texts["scripts/package/smoke-webui.sh"]
+        self.assertIn("edge_request_secret() {", smoke)
+        self.assertIn('--env-file "${ADMIN_ENV}"', smoke)
+        self.assertIn('--data-binary "@$body_file"', smoke)
+        self.assertIn('-H "@$hdr_file"', smoke)
+        self.assertIn("do_secret_request", smoke)
+        self.assertNotRegex(smoke, r'-e\s+"?CHV_SMOKE_ADMIN_PASSWORD')
+        self.assertNotIn("CHV_SMOKE_ADMIN_PASSWORD=${ADMIN_PASSWORD}", smoke)
+
+        # Password hashing helpers must read seeds from stdin, never argv.
+        for relative, expected in (
+            ("scripts/install.sh", "htpasswd -niBC 12 admin"),
+            ("scripts/quick-install.sh", "htpasswd -niBC 12 admin"),
+            ("packaging/container/webui-smoke-entrypoint.sh", "htpasswd -niBC 12 admin"),
+        ):
+            text = (ROOT / relative).read_text()
+            self.assertIn(expected, text, relative)
+            self.assertNotIn('sys.argv[1].encode', text, relative)
+            self.assertNotRegex(
+                text,
+                r"htpasswd\s+-[A-Za-z]*b[A-Za-z]*\s+[^\n]*\$(?:\{?plaintext_pw|\{?ADMIN_PASSWORD)",
+                relative,
+            )
+
+    def test_quick_install_edge_signing_uses_temp_ca_serial(self):
+        # Signing must not write a serial sidecar next to /etc/chv/certs/ca.key.
+        quick = (ROOT / "scripts/quick-install.sh").read_text()
+        self.assertIn('-CAserial "${ext_dir}/edge.srl" -CAcreateserial', quick)
+        self.assertNotIn('-CAcreateserial -out "${ext_dir}/edge.crt"', quick)
+        self.assertNotIn("${cert_dir}/ca.srl", quick)
+        installer = (ROOT / "scripts/install.sh").read_text()
+        self.assertIn('-CAserial "${ext_dir}/edge.srl" -CAcreateserial', installer)
+
+    def test_role_control_plane_trust_ca_banner_and_docs_align(self):
+        installer = (ROOT / "scripts/install.sh").read_text()
+        banner = installer.split("CHV Multi-Host Control Plane Ready", 1)[1].split(
+            "EOF", 1
+        )[0]
+        self.assertIn("${CHV_CONFIG_DIR}/pki/cp-server-ca.crt", banner)
+        self.assertIn("signs edge.crt", banner)
+        self.assertIn("node --control-plane-ca-cert", banner)
+
+        deployment = (ROOT / "docs/DEPLOYMENT.md").read_text()
+        role_section = deployment.split("## Multi-Host Role Install", 1)[1].split(
+            "\n## ", 1
+        )[0]
+        self.assertIn("/etc/chv/pki/cp-server-ca.crt", role_section)
+        self.assertIn("/etc/chv/certs/edge.crt", role_section)
+        self.assertIn("not** by the single-host all-in-one CA", role_section)
+
+        troubleshooting = (ROOT / "docs/install/troubleshooting.md").read_text()
+        self.assertIn("multi-host `--role=control-plane`", troubleshooting)
+        self.assertIn("/etc/chv/pki/cp-server-ca.crt", troubleshooting)
+        self.assertIn(
+            "instead, not `/etc/chv/certs/ca.crt`",
+            " ".join(troubleshooting.split()),
+        )
+
+        pki_runbook = (ROOT / "docs/runbooks/multi-host-pki.md").read_text()
+        self.assertIn("/etc/chv/certs/edge.crt", pki_runbook)
+        self.assertIn("/etc/chv/pki/cp-server-ca.crt", pki_runbook)
+
     def test_agent_unit_orders_controlplane_without_pulling_it_in(self):
         # #1066 follow-up: ordering is the whole contract; the agent must not
         # pull the control plane in. chv-controlplane ships
