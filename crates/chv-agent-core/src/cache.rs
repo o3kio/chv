@@ -597,6 +597,20 @@ impl LeaseFenceAction {
 /// start or re-create a VM that has one. Only an explicit, successful operator
 /// `StartVm`/`RebootVm` (or a delete) clears it: no automatic path — renewal,
 /// recovery, attach, or reconcile — may resume a lease-fenced VM.
+/// #1080: node-bound authoritative last-observed generation for a volume.
+///
+/// Kept outside `volume_generations` so a Core-managed `ObserveVolumeGeneration`
+/// backfill does not violate the migration invariant that
+/// `volume_generations` and `volume_fragments` have identical id sets. The
+/// recorded `node_id` binds the observation to the node identity that
+/// observed it; a cache loaded or re-identified under a different node never
+/// treats the previous node's observation as authorization to destroy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservedVolumeGeneration {
+    pub node_id: String,
+    pub generation: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeaseFence {
     /// Volume whose lost authority fenced this VM.
@@ -654,6 +668,13 @@ pub struct NodeCache {
     /// The legacy migration schema declares and ignores it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pre_existing_volume_generations: BTreeMap<String, BTreeMap<String, String>>,
+    /// #1080: node-bound authoritative last-observed volume generation used by
+    /// the Core-managed delete equality gate. Deliberately separate from
+    /// `volume_generations`, whose id set must exactly match
+    /// `volume_fragments` for the Core migration. The legacy migration schema
+    /// declares and ignores it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub observed_volume_generations: BTreeMap<String, ObservedVolumeGeneration>,
     /// #1005: node-local evidence that this agent accepted a create for the
     /// VM and later deleted it, or refused its create before journaling a
     /// fragment. A delete must not absorb a runtime `NotFound` for a VM this
@@ -723,6 +744,7 @@ impl NodeCache {
             vm_generations: HashMap::new(),
             volume_generations: HashMap::new(),
             pre_existing_volume_generations: BTreeMap::new(),
+            observed_volume_generations: BTreeMap::new(),
             local_vm_tombstones: BTreeMap::new(),
             network_generations: HashMap::new(),
             vm_fragments: HashMap::new(),
@@ -825,7 +847,13 @@ impl NodeCache {
         let gen = generation.into();
         match kind {
             "vm" => record_monotonic_generation(&mut self.vm_generations, id, gen),
-            "volume" => record_monotonic_generation(&mut self.volume_generations, id, gen),
+            "volume" => {
+                // The legacy observation path is authoritative for the delete
+                // equality gate too, so a legacy node and a Core-managed node
+                // agree on what this node last observed (#1080 F1).
+                self.record_observed_volume_generation(id, gen.clone());
+                record_monotonic_generation(&mut self.volume_generations, id, gen);
+            }
             "network" => {
                 self.network_generations.insert(id.to_string(), gen);
             }
@@ -834,6 +862,56 @@ impl NodeCache {
             }
             _ => {}
         };
+    }
+
+    /// Record the node-bound authoritative last-observed generation for a
+    /// volume (#1080 F1).
+    ///
+    /// An entry recorded under a different node identity is replaced rather
+    /// than treated as this node's observation. Within one node identity the
+    /// observed value is monotonic: an out-of-order older completion or
+    /// backfill must not regress a newer observation.
+    pub fn record_observed_volume_generation(&mut self, id: &str, generation: impl Into<String>) {
+        let generation = generation.into();
+        if let Some(current) = self.observed_volume_generations.get(id) {
+            if current.node_id == self.node_id
+                && is_lower_generation(&generation, &current.generation)
+            {
+                return;
+            }
+        }
+        self.observed_volume_generations.insert(
+            id.to_string(),
+            ObservedVolumeGeneration {
+                node_id: self.node_id.clone(),
+                generation,
+            },
+        );
+    }
+
+    /// The authoritative last-observed generation for a volume on THIS node.
+    ///
+    /// Returns `None` when the volume was never observed or when the recorded
+    /// observation belongs to another node identity (a re-enrolled cache must
+    /// fail closed rather than authorize a destroy from stale evidence).
+    pub fn observed_volume_generation(&self, id: &str) -> Option<&str> {
+        self.observed_volume_generations
+            .get(id)
+            .filter(|entry| entry.node_id == self.node_id)
+            .map(|entry| entry.generation.as_str())
+    }
+
+    /// Change this cache's node identity, clearing node-bound observations
+    /// when the identity actually changes. Every code path that adopts a new
+    /// enrolled node identity must use this instead of assigning `node_id`
+    /// directly so an observation from the previous node can never authorize a
+    /// delete on the new one.
+    pub fn set_node_id(&mut self, node_id: impl Into<String>) {
+        let node_id = node_id.into();
+        if node_id != self.node_id {
+            self.observed_volume_generations.clear();
+        }
+        self.node_id = node_id;
     }
 
     /// Record the control-plane generation a VM lifecycle intent applied.
@@ -1179,6 +1257,8 @@ impl NodeCache {
     pub fn forget_volume(&mut self, volume_id: &str) {
         self.volume_handles.remove(volume_id);
         self.volume_generations.remove(volume_id);
+        self.observed_volume_generations.remove(volume_id);
+        self.volume_fragments.remove(volume_id);
         let marker_vms = self
             .pre_existing_volume_generations
             .iter()
@@ -3761,5 +3841,46 @@ mod tests {
             payload: vec![0xff],
         };
         assert_eq!(corrupt.subject(), UNKNOWN_PENDING_SUBJECT);
+    }
+
+    #[test]
+    fn observed_volume_generation_is_node_bound_monotonic_and_forgotten() {
+        let mut cache = NodeCache::new("node-1");
+        cache.observe_generation("volume", "vol-a", "3");
+        assert_eq!(cache.observed_volume_generation("vol-a"), Some("3"));
+        // Same node: older observation never regresses; newer advances.
+        cache.record_observed_volume_generation("vol-a", "2");
+        assert_eq!(cache.observed_volume_generation("vol-a"), Some("3"));
+        cache.record_observed_volume_generation("vol-a", "4");
+        assert_eq!(cache.observed_volume_generation("vol-a"), Some("4"));
+
+        // A cache re-identified as another node must fail closed.
+        cache.set_node_id("node-2");
+        assert_eq!(cache.observed_volume_generation("vol-a"), None);
+        assert!(!cache.observed_volume_generations.contains_key("vol-a"));
+        cache.record_observed_volume_generation("vol-a", "5");
+        assert_eq!(cache.observed_volume_generation("vol-a"), Some("5"));
+        // A stale entry persisted under a foreign node id never authorizes.
+        cache.observed_volume_generations.insert(
+            "vol-foreign".to_string(),
+            ObservedVolumeGeneration {
+                node_id: "node-1".to_string(),
+                generation: "9".to_string(),
+            },
+        );
+        assert_eq!(cache.observed_volume_generation("vol-foreign"), None);
+        cache.forget_volume("vol-a");
+        assert_eq!(cache.observed_volume_generation("vol-a"), None);
+    }
+
+    #[tokio::test]
+    async fn observed_volume_generations_survive_cache_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.json");
+        let mut cache = NodeCache::new("node-1");
+        cache.record_observed_volume_generation("vol-persist", "7");
+        cache.save(&path).await.unwrap();
+        let loaded = NodeCache::load(&path).await.unwrap();
+        assert_eq!(loaded.observed_volume_generation("vol-persist"), Some("7"));
     }
 }

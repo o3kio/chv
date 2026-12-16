@@ -109,6 +109,20 @@ pub enum LegacyVolumeMutation {
         /// the stord local backend navigates (`{target}.img`).
         clone_name: String,
     },
+    /// #1080: standalone data-volume delete. The destroy carrier's class and
+    /// export identity are parsed and validated here before journaling; the
+    /// durable ownership/kind provenance travels in the Core command so the
+    /// runtime can enforce it again without trusting the control plane.
+    Delete {
+        volume_id: String,
+        /// #1080 F1: the caller's explicit pre-delete generation, distinct
+        /// from `meta.desired_state_version` (the dispatch target generation).
+        expected_generation: u64,
+        backend_class: String,
+        volume_spec_json: Vec<u8>,
+        owner_id: String,
+        volume_kind: String,
+    },
 }
 
 /// Translate a legacy request without executing or persisting it.
@@ -292,6 +306,58 @@ pub fn adapt_legacy_volume_mutation(
                     target_volume_id,
                     snapshot_name: clone_name,
                     source_generation,
+                },
+            )
+        }
+        LegacyVolumeMutation::Delete {
+            volume_id,
+            expected_generation,
+            backend_class,
+            volume_spec_json,
+            owner_id,
+            volume_kind,
+        } => {
+            // VolumeId::new only enforces non-empty; the path-safe gate is the
+            // shared Core rule so a crafted id cannot reach a destroy locator.
+            cellhv_core_types::require_safe_id(&volume_id, "volume_id")?;
+            let volume_id = cellhv_core_types::VolumeId::new(volume_id)?;
+            if expected_generation == 0 {
+                return invalid("expected_generation", "must be greater than zero");
+            }
+            let expected_generation = ResourceVersion::new(expected_generation)?;
+            let backend_class = if backend_class.is_empty() {
+                "local".to_owned()
+            } else {
+                backend_class
+            };
+            if !chv_hypervisor_api::resources::is_known_backend_class(&backend_class) {
+                return invalid(
+                    "backend_class",
+                    "must be one of local, iscsi, ceph, lvm, nfs",
+                );
+            }
+            cellhv_core_types::require_safe_id(&owner_id, "owner_id")?;
+            if volume_kind != "data" {
+                return invalid(
+                    "volume_kind",
+                    "must be 'data' for core-managed delete_volume",
+                );
+            }
+            let (nfs_mount_path, nfs_fsid, image_type, migratable) =
+                parse_delete_volume_spec(&backend_class, &volume_spec_json)?;
+            (
+                volume_id.clone(),
+                MutationCommand::DeleteVolume {
+                    volume_id,
+                    source_generation,
+                    expected_generation,
+                    backend_class,
+                    nfs_mount_path,
+                    nfs_fsid,
+                    image_type,
+                    migratable,
+                    owner_id,
+                    volume_kind,
                 },
             )
         }
@@ -610,6 +676,104 @@ fn convert_attach_spec(
     };
     attachment.validate()?;
     Ok(attachment)
+}
+
+/// Parse and validate the delete carrier's `volume_spec_json` (`{"nfs": {...}}`)
+/// against the declared backend class (#1080).
+///
+/// Mirrors the legacy `DiskSpec::locator_options` identity rules: `nfs`
+/// requires a complete export block with an absolute mount path, non-empty
+/// fsid, and canonical image format; every other class must not carry the
+/// block. A top-level `image_type`, when present, is normalized and must
+/// agree with an `nfs.image_type`.
+type DeleteVolumeNfsIdentity = (Option<String>, Option<String>, Option<String>, Option<bool>);
+
+fn parse_delete_volume_spec(
+    backend_class: &str,
+    spec_json: &[u8],
+) -> Result<DeleteVolumeNfsIdentity, ChvError> {
+    let spec: serde_json::Value = if spec_json.is_empty() {
+        serde_json::json!({})
+    } else {
+        serde_json::from_slice(spec_json).map_err(|error| ChvError::InvalidArgument {
+            field: "volume_spec_json".to_owned(),
+            reason: format!("is not valid JSON: {error}"),
+        })?
+    };
+    let declared_image_type = match spec.get("image_type") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .ok_or_else(|| ChvError::InvalidArgument {
+                    field: "image_type".to_owned(),
+                    reason: "must be a string".to_owned(),
+                })?
+                .to_owned(),
+        ),
+    };
+    let declared = declared_image_type
+        .as_deref()
+        .map(|raw| {
+            chv_hypervisor_api::resources::normalize_declared_image_type(raw)
+                .map(str::to_owned)
+                .map_err(|reason| ChvError::InvalidArgument {
+                    field: "image_type".to_owned(),
+                    reason,
+                })
+        })
+        .transpose()?;
+    match (backend_class, spec.get("nfs")) {
+        ("nfs", None | Some(serde_json::Value::Null)) => invalid(
+            "nfs",
+            "class nfs delete requires the export identity (nfs.mount_path, nfs.fsid, nfs.image_type, nfs.migratable)",
+        ),
+        ("nfs", Some(value)) => {
+            let nfs: crate::spec::NfsVolumeSpec = serde_json::from_value(value.clone())
+                .map_err(|error| ChvError::InvalidArgument {
+                    field: "nfs".to_owned(),
+                    reason: format!("is not a valid export identity: {error}"),
+                })?;
+            let nfs_image = chv_hypervisor_api::resources::normalize_declared_image_type(
+                &nfs.image_type,
+            )
+            .map_err(|reason| ChvError::InvalidArgument {
+                field: "nfs.image_type".to_owned(),
+                reason,
+            })?;
+            if let Some(declared) = declared.as_deref() {
+                if declared != nfs_image {
+                    return invalid(
+                        "image_type",
+                        &format!(
+                            "'{declared}' does not match nfs.image_type '{nfs_image}'"
+                        ),
+                    );
+                }
+            }
+            chv_hypervisor_api::resources::nfs_locator_options(
+                &nfs.mount_path,
+                &nfs.fsid,
+                nfs_image,
+                nfs.migratable,
+            )
+            .map_err(|reason| ChvError::InvalidArgument {
+                field: "nfs".to_owned(),
+                reason,
+            })?;
+            Ok((
+                Some(nfs.mount_path),
+                Some(nfs.fsid),
+                Some(nfs_image.to_owned()),
+                Some(nfs.migratable),
+            ))
+        }
+        (_, Some(_)) => invalid(
+            "nfs",
+            &format!("backend class '{backend_class}' must not carry the nfs export identity"),
+        ),
+        (_, None) => Ok((None, None, declared, None)),
+    }
 }
 
 fn convert_create_spec(vm_id: &str, spec: VmSpec) -> Result<VmDefinition, ChvError> {
@@ -1489,6 +1653,371 @@ mod tests {
             LegacyVolumeMutation::Snapshot {
                 volume_id: "vol-a".into(),
                 snapshot_name: "snap-1".into(),
+            },
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn delete_local_volume_maps_to_volume_subject_command_and_is_idempotent() {
+        let intent = adapt_legacy_volume_mutation(
+            &meta(),
+            "node-a",
+            LegacyVolumeMutation::Delete {
+                expected_generation: 7,
+                volume_id: "vol-a".into(),
+                backend_class: String::new(),
+                volume_spec_json: Vec::new(),
+                owner_id: "u-operator".into(),
+                volume_kind: "data".into(),
+            },
+        )
+        .expect("local volume delete must translate");
+
+        let volume_id = cellhv_core_types::VolumeId::new("vol-a").unwrap();
+        assert_eq!(
+            intent.submission.command,
+            MutationCommand::DeleteVolume {
+                volume_id: volume_id.clone(),
+                source_generation: version(7),
+                expected_generation: version(7),
+                backend_class: "local".into(),
+                nfs_mount_path: None,
+                nfs_fsid: None,
+                image_type: None,
+                migratable: None,
+                owner_id: "u-operator".into(),
+                volume_kind: "data".into(),
+            },
+            "an empty backend class must normalize to local and carry owner/kind provenance"
+        );
+        assert_eq!(
+            intent.submission.command.subject(),
+            cellhv_core_types::OperationSubject::Volume(volume_id.clone())
+        );
+        assert_eq!(intent.submission.expected_vm_version, None);
+        assert_eq!(intent.version.expected_core_version, None);
+        assert_eq!(intent.submission.metadata.legacy_generation, Some(7));
+        assert_eq!(intent.submission.metadata.external_operation_id, "op-42");
+        assert!(
+            intent
+                .submission
+                .operation_id
+                .as_str()
+                .contains("volume:5:vol-a"),
+            "operation id must be volume-subject: {}",
+            intent.submission.operation_id.as_str()
+        );
+        assert!(
+            intent
+                .submission
+                .idempotency_scope
+                .contains("volume/5:vol-a"),
+            "idempotency scope must be volume-subject: {}",
+            intent.submission.idempotency_scope
+        );
+        assert_eq!(
+            intent.submission.idempotency_key.as_str(),
+            "operation/5:op-42/generation/1:7"
+        );
+
+        let again = adapt_legacy_volume_mutation(
+            &meta(),
+            "node-a",
+            LegacyVolumeMutation::Delete {
+                expected_generation: 7,
+                volume_id: "vol-a".into(),
+                backend_class: String::new(),
+                volume_spec_json: Vec::new(),
+                owner_id: "u-operator".into(),
+                volume_kind: "data".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            intent, again,
+            "re-dispatch must be byte-identical for replay"
+        );
+    }
+
+    #[test]
+    fn delete_lvm_and_nfs_volume_carries_class_specific_identity() {
+        let lvm_intent = adapt_legacy_volume_mutation(
+            &meta(),
+            "node-a",
+            LegacyVolumeMutation::Delete {
+                expected_generation: 7,
+                volume_id: "vol-lvm".into(),
+                backend_class: "lvm".into(),
+                volume_spec_json: br#"{"image_type":"qcow2"}"#.to_vec(),
+                owner_id: "u-operator".into(),
+                volume_kind: "data".into(),
+            },
+        )
+        .expect("lvm delete must translate");
+        assert_eq!(
+            lvm_intent.submission.command,
+            MutationCommand::DeleteVolume {
+                volume_id: cellhv_core_types::VolumeId::new("vol-lvm").unwrap(),
+                source_generation: version(7),
+                expected_generation: version(7),
+                backend_class: "lvm".into(),
+                nfs_mount_path: None,
+                nfs_fsid: None,
+                image_type: Some("qcow2".into()),
+                migratable: None,
+                owner_id: "u-operator".into(),
+                volume_kind: "data".into(),
+            }
+        );
+
+        let nfs_spec = serde_json::json!({
+            "image_type": "raw",
+            "nfs": {
+                "mount_path": "/mnt/chv-shared",
+                "fsid": "0x5f3a1c2b0000000a",
+                "image_type": "raw",
+                "migratable": true
+            }
+        });
+        let nfs_intent = adapt_legacy_volume_mutation(
+            &meta(),
+            "node-a",
+            LegacyVolumeMutation::Delete {
+                expected_generation: 7,
+                volume_id: "vol-nfs".into(),
+                backend_class: "nfs".into(),
+                volume_spec_json: serde_json::to_vec(&nfs_spec).unwrap(),
+                owner_id: "u-operator".into(),
+                volume_kind: "data".into(),
+            },
+        )
+        .expect("nfs delete must translate");
+        assert_eq!(
+            nfs_intent.submission.command,
+            MutationCommand::DeleteVolume {
+                volume_id: cellhv_core_types::VolumeId::new("vol-nfs").unwrap(),
+                source_generation: version(7),
+                expected_generation: version(7),
+                backend_class: "nfs".into(),
+                nfs_mount_path: Some("/mnt/chv-shared".into()),
+                nfs_fsid: Some("0x5f3a1c2b0000000a".into()),
+                image_type: Some("raw".into()),
+                migratable: Some(true),
+                owner_id: "u-operator".into(),
+                volume_kind: "data".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn delete_volume_rejects_unsafe_provenance_and_malformed_class_identity() {
+        let cases: Vec<(&str, LegacyVolumeMutation)> = vec![
+            (
+                "empty owner",
+                LegacyVolumeMutation::Delete {
+                    expected_generation: 7,
+                    volume_id: "vol-a".into(),
+                    backend_class: "local".into(),
+                    volume_spec_json: Vec::new(),
+                    owner_id: String::new(),
+                    volume_kind: "data".into(),
+                },
+            ),
+            (
+                "path-like owner",
+                LegacyVolumeMutation::Delete {
+                    expected_generation: 7,
+                    volume_id: "vol-a".into(),
+                    backend_class: "local".into(),
+                    volume_spec_json: Vec::new(),
+                    owner_id: "../u-operator".into(),
+                    volume_kind: "data".into(),
+                },
+            ),
+            (
+                "non-data kind",
+                LegacyVolumeMutation::Delete {
+                    expected_generation: 7,
+                    volume_id: "vol-a".into(),
+                    backend_class: "local".into(),
+                    volume_spec_json: Vec::new(),
+                    owner_id: "u-operator".into(),
+                    volume_kind: "root".into(),
+                },
+            ),
+            (
+                "traversal volume id",
+                LegacyVolumeMutation::Delete {
+                    expected_generation: 7,
+                    volume_id: "../vol-a".into(),
+                    backend_class: "local".into(),
+                    volume_spec_json: Vec::new(),
+                    owner_id: "u-operator".into(),
+                    volume_kind: "data".into(),
+                },
+            ),
+            (
+                "unknown class",
+                LegacyVolumeMutation::Delete {
+                    expected_generation: 7,
+                    volume_id: "vol-a".into(),
+                    backend_class: "bogus".into(),
+                    volume_spec_json: Vec::new(),
+                    owner_id: "u-operator".into(),
+                    volume_kind: "data".into(),
+                },
+            ),
+            (
+                "nfs missing export identity",
+                LegacyVolumeMutation::Delete {
+                    expected_generation: 7,
+                    volume_id: "vol-nfs".into(),
+                    backend_class: "nfs".into(),
+                    volume_spec_json: Vec::new(),
+                    owner_id: "u-operator".into(),
+                    volume_kind: "data".into(),
+                },
+            ),
+            (
+                "malformed spec json",
+                LegacyVolumeMutation::Delete {
+                    expected_generation: 7,
+                    volume_id: "vol-a".into(),
+                    backend_class: "local".into(),
+                    volume_spec_json: b"{not json".to_vec(),
+                    owner_id: "u-operator".into(),
+                    volume_kind: "data".into(),
+                },
+            ),
+            (
+                "nfs relative mount path",
+                LegacyVolumeMutation::Delete {
+                    expected_generation: 7,
+                    volume_id: "vol-nfs".into(),
+                    backend_class: "nfs".into(),
+                    volume_spec_json: serde_json::to_vec(&serde_json::json!({
+                        "nfs": {
+                            "mount_path": "relative/path",
+                            "fsid": "0x1",
+                            "image_type": "raw",
+                            "migratable": false
+                        }
+                    }))
+                    .unwrap(),
+                    owner_id: "u-operator".into(),
+                    volume_kind: "data".into(),
+                },
+            ),
+            (
+                "nfs empty fsid",
+                LegacyVolumeMutation::Delete {
+                    expected_generation: 7,
+                    volume_id: "vol-nfs".into(),
+                    backend_class: "nfs".into(),
+                    volume_spec_json: serde_json::to_vec(&serde_json::json!({
+                        "nfs": {
+                            "mount_path": "/mnt/chv-shared",
+                            "fsid": " ",
+                            "image_type": "raw",
+                            "migratable": false
+                        }
+                    }))
+                    .unwrap(),
+                    owner_id: "u-operator".into(),
+                    volume_kind: "data".into(),
+                },
+            ),
+            (
+                "nfs invalid image type",
+                LegacyVolumeMutation::Delete {
+                    expected_generation: 7,
+                    volume_id: "vol-nfs".into(),
+                    backend_class: "nfs".into(),
+                    volume_spec_json: serde_json::to_vec(&serde_json::json!({
+                        "nfs": {
+                            "mount_path": "/mnt/chv-shared",
+                            "fsid": "0x1",
+                            "image_type": "vmdk",
+                            "migratable": false
+                        }
+                    }))
+                    .unwrap(),
+                    owner_id: "u-operator".into(),
+                    volume_kind: "data".into(),
+                },
+            ),
+            (
+                "non-nfs carrying export identity",
+                LegacyVolumeMutation::Delete {
+                    expected_generation: 7,
+                    volume_id: "vol-a".into(),
+                    backend_class: "local".into(),
+                    volume_spec_json: serde_json::to_vec(&serde_json::json!({
+                        "nfs": {
+                            "mount_path": "/mnt/chv-shared",
+                            "fsid": "0x1",
+                            "image_type": "raw",
+                            "migratable": false
+                        }
+                    }))
+                    .unwrap(),
+                    owner_id: "u-operator".into(),
+                    volume_kind: "data".into(),
+                },
+            ),
+            (
+                "top-level image_type disagrees with nfs block",
+                LegacyVolumeMutation::Delete {
+                    expected_generation: 7,
+                    volume_id: "vol-nfs".into(),
+                    backend_class: "nfs".into(),
+                    volume_spec_json: serde_json::to_vec(&serde_json::json!({
+                        "image_type": "qcow2",
+                        "nfs": {
+                            "mount_path": "/mnt/chv-shared",
+                            "fsid": "0x1",
+                            "image_type": "raw",
+                            "migratable": false
+                        }
+                    }))
+                    .unwrap(),
+                    owner_id: "u-operator".into(),
+                    volume_kind: "data".into(),
+                },
+            ),
+            (
+                "non-nfs invalid top-level image_type",
+                LegacyVolumeMutation::Delete {
+                    expected_generation: 7,
+                    volume_id: "vol-a".into(),
+                    backend_class: "local".into(),
+                    volume_spec_json: br#"{"image_type":"vmdk"}"#.to_vec(),
+                    owner_id: "u-operator".into(),
+                    volume_kind: "data".into(),
+                },
+            ),
+        ];
+        for (label, mutation) in cases {
+            let error = adapt_legacy_volume_mutation(&meta(), "node-a", mutation).expect_err(label);
+            assert!(
+                matches!(error, ChvError::InvalidArgument { .. }),
+                "{label} must fail with InvalidArgument, got {error:?}"
+            );
+        }
+
+        let mut zero = meta();
+        zero.desired_state_version = "0".into();
+        assert!(adapt_legacy_volume_mutation(
+            &zero,
+            "node-a",
+            LegacyVolumeMutation::Delete {
+                expected_generation: 7,
+                volume_id: "vol-a".into(),
+                backend_class: "local".into(),
+                volume_spec_json: Vec::new(),
+                owner_id: "u-operator".into(),
+                volume_kind: "data".into(),
             },
         )
         .is_err());

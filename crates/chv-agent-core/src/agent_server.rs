@@ -1948,6 +1948,8 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
         // because the CP seeds the journaled caller value and still refuses a
         // stale observation before journaling the operation.
         let inner = req.into_inner();
+        self.ensure_request_targets_this_node(&inner.node_id, "observe_volume_generation")
+            .await?;
         if !chv_common::is_safe_id(&inner.volume_id) {
             return Err(Status::invalid_argument("invalid volume_id"));
         }
@@ -1960,16 +1962,48 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
             .meta
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing meta"))?;
+        if meta.target_node_id != inner.node_id {
+            return Err(Status::invalid_argument(
+                "meta.target_node_id must match request node_id",
+            ));
+        }
         let mut cache = self.cache.lock().await;
-        let current = cache
-            .get_generation("volume", &inner.volume_id)
-            .and_then(|value| value.parse::<u64>().ok());
-        // Idempotent and monotonic: re-seeding the same value is a no-op and an
-        // older value never replaces a newer observation. If the node already
-        // observed a newer generation, the destroy equality still fails closed
-        // rather than accepting a stale caller value.
-        if current.is_none_or(|current| current < inner.generation) {
-            cache.observe_generation("volume", &inner.volume_id, inner.generation.to_string());
+        // #1080 F1: the RPC seeds this node's authoritative last-observed
+        // generation for the volume. In core-managed mode it writes only the
+        // dedicated node-bound observation map, because the compatibility
+        // projection requires `volume_generations` and `volume_fragments` to
+        // have identical id sets and a fragment-less generation entry would
+        // corrupt it. In legacy mode it also seeds `volume_generations` so
+        // the legacy direct-stord delete equality check sees the same value.
+        let previous = if self.core_authority.is_some() {
+            cache
+                .observed_volume_generation(&inner.volume_id)
+                .and_then(|value| value.parse::<u64>().ok())
+        } else {
+            cache
+                .get_generation("volume", &inner.volume_id)
+                .and_then(|value| value.parse::<u64>().ok())
+                .into_iter()
+                .chain(
+                    cache
+                        .observed_volume_generation(&inner.volume_id)
+                        .and_then(|value| value.parse::<u64>().ok()),
+                )
+                .max()
+        };
+        // Idempotent and monotonic: re-seeding the same value is a no-op and
+        // an older value never replaces a newer observation. A node that
+        // already observed a newer generation still refuses a stale caller
+        // value (including one seeded through this backfill) at delete time.
+        if previous.is_none_or(|current| current < inner.generation) {
+            if self.core_authority.is_some() {
+                cache.record_observed_volume_generation(
+                    &inner.volume_id,
+                    inner.generation.to_string(),
+                );
+            } else {
+                cache.observe_generation("volume", &inner.volume_id, inner.generation.to_string());
+            }
             self.persist_cache(&cache).await;
         }
         Ok(Response::new(proto::AckResponse {
@@ -3988,23 +4022,59 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
     ) -> Result<Response<proto::AckResponse>, Status> {
         self.ensure_request_targets_this_node(&req.get_ref().node_id, "delete_volume")
             .await?;
-        // #522 DP10 (the #378/#495 posture, mirroring create_volume):
-        // the destroy is a legacy-path stord side effect; on a
-        // core-managed node the single writer is Core. Fail closed
-        // exactly like the sibling legacy volume RPCs — the
-        // orchestrator's Unimplemented fast-fail takes the refused
-        // operation terminal without retry.
-        if self.core_authority.is_some() {
-            return Err(Status::unimplemented(
-                "delete_volume is unsupported in core-managed mode",
-            ));
-        }
-
         let inner = req.into_inner();
         let meta = inner
             .meta
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing meta"))?;
+        if meta.target_node_id != inner.node_id {
+            return Err(Status::invalid_argument(
+                "meta.target_node_id must match request node_id",
+            ));
+        }
+        // #1080: on a core-managed node the standalone data-volume delete is
+        // journaled and executed by Core under the volume's single-writer
+        // lock. The runtime owns session close, lease release, any-attachment
+        // refusal, path validation, destroy, and cache projection. The legacy
+        // direct-stord path below remains unchanged for non-core-managed nodes.
+        if let Some(ref authority) = self.core_authority {
+            let legacy_meta = crate::legacy_core_adapter::LegacyRequestMeta {
+                operation_id: meta.operation_id.clone(),
+                requested_by: meta.requested_by.clone(),
+                target_node_id: meta.target_node_id.clone(),
+                desired_state_version: meta.desired_state_version.clone(),
+                request_unix_ms: meta.request_unix_ms,
+            };
+            let intent = crate::legacy_core_adapter::adapt_legacy_volume_mutation(
+                &legacy_meta,
+                &inner.node_id,
+                crate::legacy_core_adapter::LegacyVolumeMutation::Delete {
+                    volume_id: inner.volume_id.clone(),
+                    expected_generation: inner.expected_generation,
+                    backend_class: inner.backend_class.clone(),
+                    volume_spec_json: inner.volume_spec_json.clone(),
+                    owner_id: inner.owner_id.clone(),
+                    volume_kind: inner.volume_kind.clone(),
+                },
+            )
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            let accepted = authority
+                .submit(intent.submission)
+                .await
+                .map_err(map_authority_error)?;
+            let (status, error_code, human_summary) =
+                core_accept_ack_result_wait_for_terminal(authority, &accepted).await;
+            return Ok(Response::new(proto::AckResponse {
+                result: Some(proto::ResultMeta {
+                    operation_id: meta.operation_id.clone(),
+                    status,
+                    node_observed_generation: self.cache.lock().await.observed_generation.clone(),
+                    error_code,
+                    human_summary,
+                    receiver_url: String::new(),
+                }),
+            }));
+        }
         // The volume id becomes a path component of the destroy
         // locator (`{volume_id}.img` under stord's runtime dir for
         // local, `/dev/mapper/{vg}-{vid}` for LVM): a crafted id
@@ -7524,6 +7594,14 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     cellhv_core_types::OperationSubject::Volume(target_volume_id),
                 )
             }
+            proto::CoreOperationKind::DeleteVolume => {
+                let volume_id = cellhv_core_types::VolumeId::new(&inner.subject_id)
+                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                (
+                    cellhv_core_types::OperationKind::DeleteVolume,
+                    cellhv_core_types::OperationSubject::Volume(volume_id),
+                )
+            }
             proto::CoreOperationKind::SnapshotVm => {
                 let vm_id = cellhv_core_types::VmId::new(&inner.subject_id)
                     .map_err(|e| Status::invalid_argument(e.to_string()))?;
@@ -7532,11 +7610,9 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     cellhv_core_types::OperationSubject::Vm(vm_id),
                 )
             }
-            proto::CoreOperationKind::Unspecified => {
-                return Err(Status::invalid_argument(
-                    "kind is required (SNAPSHOT_VOLUME, CLONE_VOLUME, or SNAPSHOT_VM)",
-                ))
-            }
+            proto::CoreOperationKind::Unspecified => return Err(Status::invalid_argument(
+                "kind is required (SNAPSHOT_VOLUME, CLONE_VOLUME, DELETE_VOLUME, or SNAPSHOT_VM)",
+            )),
         };
         if inner.generation == 0 {
             return Err(Status::invalid_argument(
@@ -13590,6 +13666,8 @@ mod tests {
             backend_class: backend_class.to_string(),
             volume_spec_json: volume_spec_json.to_vec(),
             expected_generation: 1,
+            owner_id: "u-operator".to_string(),
+            volume_kind: "data".to_string(),
         }
     }
 
@@ -13725,9 +13803,164 @@ mod tests {
             "the refusal must say the node has no observation: {error}"
         );
 
+        // A misdirected meta target, wrong node, or zero expected_generation
+        // must refuse before any close/destroy side effect.
+        let mut misdirected = delete_volume_request("vol-gen-mismatch", "");
+        misdirected.expected_generation = 1;
+        misdirected.meta.as_mut().unwrap().target_node_id = "node-2".to_string();
+        let error = proto::lifecycle_service_server::LifecycleService::delete_volume(
+            &server,
+            Request::new(misdirected),
+        )
+        .await
+        .expect_err("a misdirected meta target must be refused");
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+
+        let mut wrong_node = delete_volume_request("vol-gen-mismatch", "");
+        wrong_node.expected_generation = 1;
+        wrong_node.node_id = "node-2".to_string();
+        let error = proto::lifecycle_service_server::LifecycleService::delete_volume(
+            &server,
+            Request::new(wrong_node),
+        )
+        .await
+        .expect_err("a delete addressed to another node must be refused");
+        assert_eq!(error.code(), tonic::Code::PermissionDenied);
+
+        let mut zero_expected = delete_volume_request("vol-gen-mismatch", "");
+        zero_expected.expected_generation = 0;
+        let error = proto::lifecycle_service_server::LifecycleService::delete_volume(
+            &server,
+            Request::new(zero_expected),
+        )
+        .await
+        .expect_err("zero expected_generation must fail closed");
+        assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+
         assert!(
             opens.events.lock().unwrap().is_empty(),
             "a refused generation check must not close or destroy anything"
+        );
+    }
+
+    /// #1080 F1: ObserveVolumeGeneration validates node/meta targeting and
+    /// unsafe/zero inputs, seeds only the node-bound authoritative map on a
+    /// core-managed node (preserving the volume_generations/fragments
+    /// invariant), is monotonic, and is invalidated by a node identity switch.
+    #[tokio::test]
+    async fn observe_volume_generation_gates_targeting_and_seeds_core_authority() {
+        let (mut server, _opens, _dir) = create_volume_test_server().await;
+        server.core_authority = Some(cellhv_core_operations::AuthorityHandle::disconnected());
+
+        let request = |node: &str, target: &str, volume: &str, generation: u64| {
+            proto::ObserveVolumeGenerationRequest {
+                meta: Some(proto::RequestMeta {
+                    target_node_id: target.to_string(),
+                    ..test_meta(&generation.to_string())
+                }),
+                node_id: node.to_string(),
+                volume_id: volume.to_string(),
+                generation,
+            }
+        };
+        let call = |request| {
+            let server = &server;
+            async move {
+                proto::reconcile_service_server::ReconcileService::observe_volume_generation(
+                    server,
+                    Request::new(request),
+                )
+                .await
+            }
+        };
+
+        let error = call(request("node-2", "node-2", "vol-obs", 7))
+            .await
+            .expect_err("wrong node_id must be refused");
+        assert_eq!(error.code(), tonic::Code::PermissionDenied);
+        let error = call(request("node-1", "node-2", "vol-obs", 7))
+            .await
+            .expect_err("misdirected meta target must be refused");
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        let error = call(request("node-1", "node-1", "vol-obs", 0))
+            .await
+            .expect_err("zero generation must be refused");
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        let error = call(request("node-1", "node-1", "../vol", 7))
+            .await
+            .expect_err("unsafe volume id must be refused");
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+        {
+            let cache = server.cache.lock().await;
+            assert_eq!(cache.observed_volume_generation("vol-obs"), None);
+            assert_eq!(cache.get_generation("volume", "vol-obs"), None);
+        }
+
+        call(request("node-1", "node-1", "vol-obs", 7))
+            .await
+            .expect("valid backfill must succeed");
+        call(request("node-1", "node-1", "vol-obs", 5))
+            .await
+            .expect("older backfill is a monotonic no-op");
+        {
+            let cache = server.cache.lock().await;
+            assert_eq!(cache.observed_volume_generation("vol-obs"), Some("7"));
+            assert_eq!(
+                cache.get_generation("volume", "vol-obs"),
+                None,
+                "core-managed backfill must not create a fragment-less volume_generations entry"
+            );
+        }
+        call(request("node-1", "node-1", "vol-obs", 9))
+            .await
+            .expect("newer observation advances");
+        assert_eq!(
+            server
+                .cache
+                .lock()
+                .await
+                .observed_volume_generation("vol-obs"),
+            Some("9")
+        );
+
+        server.cache.lock().await.set_node_id("node-2");
+        let cache = server.cache.lock().await;
+        assert_eq!(
+            cache.observed_volume_generation("vol-obs"),
+            None,
+            "node identity switch must clear the old node's observations"
+        );
+    }
+
+    /// Legacy (non-core-managed) backfill seeds both maps so the direct-stord
+    /// delete equality and the authoritative observation agree.
+    #[tokio::test]
+    async fn observe_volume_generation_legacy_seeds_both_maps_monotonically() {
+        let (server, _opens, _dir) = create_volume_test_server().await;
+        let request = |generation: u64| proto::ObserveVolumeGenerationRequest {
+            meta: Some(test_meta(&generation.to_string())),
+            node_id: "node-1".to_string(),
+            volume_id: "vol-legacy-obs".to_string(),
+            generation,
+        };
+        for generation in [7, 5, 7, 9] {
+            proto::reconcile_service_server::ReconcileService::observe_volume_generation(
+                &server,
+                Request::new(request(generation)),
+            )
+            .await
+            .expect("legacy backfill");
+        }
+        let cache = server.cache.lock().await;
+        assert_eq!(
+            cache
+                .get_generation("volume", "vol-legacy-obs")
+                .map(String::as_str),
+            Some("9")
+        );
+        assert_eq!(
+            cache.observed_volume_generation("vol-legacy-obs"),
+            Some("9")
         );
     }
 
@@ -17275,27 +17508,12 @@ mod tests {
             }),
         )
         .await;
-        // #522 DP10: the volume-delete carrier joins the same set —
-        // the destroy is a legacy-path stord side effect, and on a
-        // core-managed node the single writer is Core (the refusal
-        // takes the operation terminal via the orchestrator's
-        // Unimplemented fast-fail, no retry).
-        let delete_vol = proto::lifecycle_service_server::LifecycleService::delete_volume(
-            &server,
-            Request::new(proto::DeleteVolumeRequest {
-                node_id: "node-1".into(),
-                ..Default::default()
-            }),
-        )
-        .await;
         // E04 moved snapshot_volume (and clone_volume) onto the Core
-        // journal path, so they are no longer part of this fail-closed
-        // legacy-effector set; the dedicated E04 tests pin their accept path.
-        for (name, result) in [
-            ("resize_volume", resize),
-            ("create_volume", create_vol),
-            ("delete_volume", delete_vol),
-        ] {
+        // journal path, and #1080 moved standalone data-volume delete onto
+        // the Core journal too; they are no longer part of this fail-closed
+        // legacy-effector set. Standalone create remains refused in
+        // core-managed mode; dedicated tests pin the Core-accepted paths.
+        for (name, result) in [("resize_volume", resize), ("create_volume", create_vol)] {
             assert_eq!(
                 result.unwrap_err().code(),
                 tonic::Code::Unimplemented,
@@ -18136,6 +18354,196 @@ mod tests {
         join.join().await.unwrap();
     }
 
+    /// #1080: on a core-managed node a standalone data-volume delete is
+    /// journaled as a volume-subject `DeleteVolume` Core operation carrying
+    /// durable owner/kind/class provenance. The first ack is in progress, the
+    /// read-only status RPC binds the same identity, and a replay after the
+    /// executor terminalizes the row Succeeded is the only ack that reports ok.
+    #[tokio::test]
+    async fn core_routed_delete_volume_journals_with_provenance_and_replays_terminal_success() {
+        let (server, authority, _dir, join) = shim_server().await;
+        let request = || proto::DeleteVolumeRequest {
+            meta: Some(lifecycle_meta("op-1080-delete", "8")),
+            node_id: "node-1".to_string(),
+            volume_id: "vol-1080-delete".to_string(),
+            backend_class: "local".to_string(),
+            volume_spec_json: Vec::new(),
+            expected_generation: 7,
+            owner_id: "u-operator".to_string(),
+            volume_kind: "data".to_string(),
+        };
+
+        let first = proto::lifecycle_service_server::LifecycleService::delete_volume(
+            &server,
+            Request::new(request()),
+        )
+        .await
+        .expect("core-managed volume delete must be accepted for journaling");
+        assert_eq!(
+            first.into_inner().result.unwrap().status,
+            chv_common::ACK_STATUS_IN_PROGRESS,
+            "submit alone is not success"
+        );
+
+        let operations = authority.operations().await.unwrap();
+        let entry = operations
+            .iter()
+            .find(|entry| entry.operation.kind == cellhv_core_types::OperationKind::DeleteVolume)
+            .expect("delete_volume must be journaled");
+        assert_eq!(
+            entry.operation.subject,
+            cellhv_core_types::OperationSubject::Volume(
+                cellhv_core_types::VolumeId::new("vol-1080-delete").unwrap()
+            )
+        );
+        assert_eq!(
+            entry
+                .request_metadata
+                .as_ref()
+                .expect("request metadata")
+                .external_operation_id,
+            "op-1080-delete"
+        );
+        // F1: caller expected_generation (7) and dispatch target
+        // meta.desired_state_version (8) are carried separately.
+        let envelope = cellhv_core_operations::CanonicalRequest::try_from_value(&entry.request)
+            .expect("canonical request parse")
+            .expect("canonical envelope");
+        assert_eq!(
+            envelope.command,
+            cellhv_core_operations::MutationCommand::DeleteVolume {
+                volume_id: cellhv_core_types::VolumeId::new("vol-1080-delete").unwrap(),
+                source_generation: cellhv_core_types::ResourceVersion::new(8).unwrap(),
+                expected_generation: cellhv_core_types::ResourceVersion::new(7).unwrap(),
+                backend_class: "local".to_string(),
+                nfs_mount_path: None,
+                nfs_fsid: None,
+                image_type: None,
+                migratable: None,
+                owner_id: "u-operator".to_string(),
+                volume_kind: "data".to_string(),
+            }
+        );
+        let operation_id = entry.operation.id.clone();
+
+        let status = observe_core_status(
+            &server,
+            core_status_request(
+                "op-1080-delete",
+                proto::CoreOperationKind::DeleteVolume,
+                "vol-1080-delete",
+                8,
+            ),
+        )
+        .await
+        .expect("delete status is readable");
+        let observation = observed_operation(status);
+        assert_eq!(
+            observation.state,
+            proto::CoreOperationState::Accepted as i32
+        );
+        assert_eq!(
+            observation.kind,
+            proto::CoreOperationKind::DeleteVolume as i32
+        );
+        assert_eq!(observation.subject_id, "vol-1080-delete");
+
+        let execution = authority.execution_handle();
+        let token = cellhv_core_operations::AttemptToken::new("delete-success-attempt").unwrap();
+        execution
+            .claim_attempt(operation_id.clone(), token.clone())
+            .await
+            .expect("claim the accepted delete");
+        execution
+            .finish(
+                operation_id,
+                token,
+                cellhv_core_operations::TerminalOutcome::Succeeded(None),
+            )
+            .await
+            .expect("terminalize the delete as succeeded");
+
+        let replay = proto::lifecycle_service_server::LifecycleService::delete_volume(
+            &server,
+            Request::new(request()),
+        )
+        .await
+        .expect("replay must return an ack, not an RPC error");
+        let ack = replay.into_inner().result.expect("ack result");
+        assert_eq!(ack.status, chv_common::ACK_STATUS_OK);
+        assert_eq!(ack.error_code, "");
+
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
+    /// #1080: core-managed delete refuses unsafe provenance, unbounded class
+    /// identity, and misrouted requests before any journal row is written.
+    #[tokio::test]
+    async fn core_routed_delete_volume_refuses_unsafe_provenance_and_wrong_node() {
+        let (server, authority, _dir, join) = shim_server().await;
+        let base = || proto::DeleteVolumeRequest {
+            meta: Some(lifecycle_meta("op-1080-refuse", "4")),
+            node_id: "node-1".to_string(),
+            volume_id: "vol-1080-refuse".to_string(),
+            backend_class: "local".to_string(),
+            volume_spec_json: Vec::new(),
+            expected_generation: 4,
+            owner_id: "u-operator".to_string(),
+            volume_kind: "data".to_string(),
+        };
+
+        let mut missing_owner = base();
+        missing_owner.owner_id.clear();
+        let mut unsafe_owner = base();
+        unsafe_owner.owner_id = "../u-operator".to_string();
+        let mut non_data = base();
+        non_data.volume_kind = "root".to_string();
+        let mut malformed_nfs = base();
+        malformed_nfs.backend_class = "nfs".to_string();
+        let mut wrong_node = base();
+        wrong_node.node_id = "node-2".to_string();
+        let mut zero_expected = base();
+        zero_expected.expected_generation = 0;
+        let mut misdirected_meta = base();
+        misdirected_meta.meta.as_mut().unwrap().target_node_id = "node-2".to_string();
+
+        for (label, request) in [
+            ("missing owner", missing_owner),
+            ("unsafe owner", unsafe_owner),
+            ("non-data kind", non_data),
+            ("malformed nfs identity", malformed_nfs),
+            ("zero expected generation", zero_expected),
+            ("misdirected meta target", misdirected_meta),
+        ] {
+            let status = proto::lifecycle_service_server::LifecycleService::delete_volume(
+                &server,
+                Request::new(request),
+            )
+            .await
+            .expect_err(label);
+            assert_eq!(
+                status.code(),
+                tonic::Code::InvalidArgument,
+                "{label} must be refused before journaling"
+            );
+        }
+        let status = proto::lifecycle_service_server::LifecycleService::delete_volume(
+            &server,
+            Request::new(wrong_node),
+        )
+        .await
+        .expect_err("wrong node must be refused");
+        assert_eq!(status.code(), tonic::Code::PermissionDenied);
+        assert!(
+            authority.operations().await.unwrap().is_empty(),
+            "refused delete requests must not journal a Core operation"
+        );
+
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
     /// M6a/#938: an idempotent replay of a snapshot operation whose Core
     /// journal entry is terminally FAILED must not be acked `"ok"`. The first
     /// submission only journals the command (`"in_progress"`), and a replay
@@ -18402,6 +18810,29 @@ mod tests {
                         target_volume_id,
                         snapshot_name: "clone-status".to_owned(),
                         source_generation: cellhv_core_types::ResourceVersion::ONE,
+                    },
+                )
+            }
+            proto::CoreOperationKind::DeleteVolume => {
+                let volume_id = status_volume(subject_id);
+                (
+                    crate::legacy_core_adapter::legacy_volume_operation_id(
+                        node_id,
+                        &volume_id,
+                        external_operation_id,
+                    )
+                    .unwrap(),
+                    cellhv_core_operations::MutationCommand::DeleteVolume {
+                        volume_id,
+                        source_generation: cellhv_core_types::ResourceVersion::ONE,
+                        expected_generation: cellhv_core_types::ResourceVersion::ONE,
+                        backend_class: "local".to_owned(),
+                        nfs_mount_path: None,
+                        nfs_fsid: None,
+                        image_type: None,
+                        migratable: None,
+                        owner_id: "u-operator".to_owned(),
+                        volume_kind: "data".to_owned(),
                     },
                 )
             }

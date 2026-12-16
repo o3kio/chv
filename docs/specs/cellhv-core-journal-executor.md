@@ -174,7 +174,8 @@ derived from Core execution** — never an independent authority.
   `restore_snapshot` / `coredump_vm` / `migrate_vm` (CH live-VM), and
   `start_network` / `stop_network` / `restart_network` / `update_overlay` /
   `send_gratuitous_arp` (nwd). **Deliberate boundaries:** the lifecycle handlers
-  the control plane needs in core-managed remain core-routed (`create_vm`/`start_vm`/`stop_vm`/`reboot_vm`/`delete_vm`); `resize_vm` /
+  the control plane needs in core-managed remain core-routed (`create_vm`/`start_vm`/`stop_vm`/`reboot_vm`/`delete_vm`,
+  and since #1080 the delete-only standalone `delete_volume`); `resize_vm` /
   `attach_volume` / `detach_volume` were already gated; read-only/handshake
   handlers (`acknowledge_desired_state_version`, `ping_vmm`) remain; and the
   operator node-state transitions (`pause/resume_node_scheduling`,
@@ -194,6 +195,12 @@ derived from Core execution** — never an independent authority.
   journal; the handler writes no cache and does no unprompted topology ensure,
   which are the two behaviors this gate exists to refuse. Pinned by the
   agent-side test `apply_network_policy_accepted_in_core_managed_mode`.)*
+  *(Dated note, 2026-12-16 — #1080: standalone `delete_volume` is core-routed
+  in core-managed mode as a volume-subject Core operation (`delete_volume`,
+  additive migration 0008) with provenance/path/attachment/lease fail-closed
+  checks; standalone create remains refused. See
+  [`docs/design/issue-522-volume-delete-api.md`](../design/issue-522-volume-delete-api.md)
+  §5.1.1.)*
 - **Power-op generation staleness residual.** `StartVm`/`StopVm`/`RebootVm`
   project only the desired-state patch (`update_vm_desired_state`); the VM's
   fragment `generation` and attachments are NOT re-projected by these power

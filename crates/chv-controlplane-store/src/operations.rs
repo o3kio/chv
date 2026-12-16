@@ -5772,9 +5772,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_completion_stamps_the_delete_generation() {
+    async fn delete_completion_stamps_the_delete_generation_and_clears_attachment_evidence() {
         let pool = create_test_pool().await;
         seed_volume_operation(&pool, "op-delete-complete", "DeleteVolume", 9).await;
+        sqlx::query(
+            "INSERT INTO nodes (node_id, hostname, display_name) \
+             VALUES ('node-delete-complete', 'node-delete-complete', 'node')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed node");
+        sqlx::query(
+            "INSERT INTO volume_observed_state \
+             (volume_id, observed_generation, runtime_status, health_status, attached_vm_id, \
+              legacy_observed_generation, legacy_runtime_status, legacy_attached_vm_id) \
+             VALUES ('vol-complete', 8, 'Attached', 'healthy', NULL, 8, 'Attached', NULL)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed observed state with legacy fallback");
+        sqlx::query(
+            "INSERT INTO volume_attachment_observed_state \
+             (volume_id, source_node_id, observed_generation, runtime_status, attached_vm_id) \
+             VALUES ('vol-complete', 'node-delete-complete', 8, 'Attached', NULL)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed per-source attachment observation");
         let repo = OperationRepository::new(pool.clone());
 
         let converged = repo
@@ -5792,6 +5816,28 @@ mod tests {
             completed_volume_row(&pool, "op-delete-complete").await,
             ("Succeeded".to_string(), "Deleted".to_string(), 9, None),
             "the delete must stamp Deleted at the delete generation"
+        );
+        let legacy: (Option<i64>, Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT legacy_observed_generation, legacy_runtime_status, legacy_attached_vm_id \
+             FROM volume_observed_state WHERE volume_id = 'vol-complete'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("read legacy observed fallback");
+        assert_eq!(
+            legacy,
+            (None, None, None),
+            "the tombstone must clear legacy observed fallback fields"
+        );
+        let attachment_rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM volume_attachment_observed_state WHERE volume_id = 'vol-complete'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("count per-source attachment observations");
+        assert_eq!(
+            attachment_rows, 0,
+            "the tombstone must remove per-source attachment evidence"
         );
     }
 

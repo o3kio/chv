@@ -47,7 +47,7 @@ fn require_non_empty(field: &str, value: &str) -> Result<(), ChvError> {
 ///
 /// Path-safe ids keep the runtime's `{runtime_dir}/vms/<id>` and
 /// `{vm_dir}/<id>.img` derives inside the intended tree.
-fn require_safe_id(value: &str, field: &str) -> Result<(), ChvError> {
+pub fn require_safe_id(value: &str, field: &str) -> Result<(), ChvError> {
     require_non_empty(field, value)?;
     if value.contains('/')
         || value.contains('\\')
@@ -202,6 +202,7 @@ pub enum OperationKind {
     DetachNetwork,
     SnapshotVolume,
     CloneVolume,
+    DeleteVolume,
     SnapshotVm,
 }
 
@@ -210,7 +211,10 @@ impl OperationKind {
     /// than a VM subject (E04). Volume-subject operations never touch the
     /// VM desired-state axis and are not serialized behind unrelated VMs.
     pub fn is_volume_subject(self) -> bool {
-        matches!(self, Self::SnapshotVolume | Self::CloneVolume)
+        matches!(
+            self,
+            Self::SnapshotVolume | Self::CloneVolume | Self::DeleteVolume
+        )
     }
 }
 

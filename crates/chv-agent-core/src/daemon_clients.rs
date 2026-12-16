@@ -114,6 +114,13 @@ fn map_prepare_result(
             volume_id: volume_id.to_string(),
             reason,
         }),
+        // #1080: a volume delete refused because a live attachment, pending
+        // session, or lease still owns the backing store keeps the
+        // destructive-action refusal class distinct from copy refusal.
+        ErrorCode::VOLUME_IN_USE => Err(ChvError::VolumeInUse {
+            volume_id: volume_id.to_string(),
+            reason,
+        }),
         ErrorCode::CLONE_CAPACITY => Err(ChvError::CloneCapacity {
             volume_id: volume_id.to_string(),
             reason,
@@ -801,22 +808,12 @@ impl StordClient {
                 reason: e.to_string(),
             })?
             .into_inner();
-        // The stord rpc returns the bare `Result` message (not a
-        // wrapper): a non-ok status is the destroy's refusal (session
-        // open, unimplemented class, allowlist) — surface it loudly.
-        if !resp.status.eq_ignore_ascii_case("ok")
-            && !resp.status.eq_ignore_ascii_case("0")
-            && !resp.status.is_empty()
-        {
-            return Err(ChvError::BackendUnavailable {
-                backend: "stord".to_string(),
-                reason: format!(
-                    "stord destroy_volume failed (code {}): {}",
-                    resp.error_code, resp.human_summary
-                ),
-            });
-        }
-        Ok(())
+        // The stord rpc returns the bare `Result` message (not a wrapper): a
+        // non-ok status is the destroy's refusal (session open, held NFS
+        // witness, unimplemented class, allowlist). Preserve the contract's
+        // typed class through the shared mapping so a deterministic refusal
+        // is never flattened into a retryable backend outage (#1080).
+        map_prepare_result(&resp, "destroy_volume", volume_id)
     }
 
     /// #990: read-only stat of a volume's carrier artifact. The stord RPC
@@ -2210,6 +2207,7 @@ mod tests {
                 "SnapshotUnsupportedBackend",
             ),
             (ErrorCode::SNAPSHOT_IN_USE, "SnapshotInUse"),
+            (ErrorCode::VOLUME_IN_USE, "VolumeInUse"),
             (ErrorCode::CLONE_CAPACITY, "CloneCapacity"),
             (ErrorCode::RESOURCE_EXHAUSTED, "ResourceExhausted"),
             (ErrorCode::INVALID_ARGUMENT, "InvalidArgument"),
@@ -2222,6 +2220,7 @@ mod tests {
             let variant = match &mapped {
                 ChvError::SnapshotUnsupportedBackend { .. } => "SnapshotUnsupportedBackend",
                 ChvError::SnapshotInUse { .. } => "SnapshotInUse",
+                ChvError::VolumeInUse { .. } => "VolumeInUse",
                 ChvError::CloneCapacity { .. } => "CloneCapacity",
                 ChvError::ResourceExhausted { .. } => "ResourceExhausted",
                 ChvError::InvalidArgument { .. } => "InvalidArgument",

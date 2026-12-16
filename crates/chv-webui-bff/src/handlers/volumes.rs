@@ -985,10 +985,11 @@ pub async fn reclaim_clone_target(
 /// directly, so they do not depend on a living `volumes` row.
 ///
 /// Guard order, every rejection journaling zero rows: operator tier;
-/// `volume_id` required; existence → 404; DP10 core-managed rejection
-/// BEFORE the transaction (the create route's #378 mirror — the destroy
-/// is a legacy-path stord side effect, and on a core-managed node the
-/// single writer is Core); then `BEGIN IMMEDIATE`, and inside it:
+/// `volume_id` required; existence → 404; then `BEGIN IMMEDIATE`, and
+/// inside it (on core-managed nodes the journaled `DeleteVolume` is
+/// executed by Core, while legacy nodes keep the direct-stord path —
+/// #1080 made standalone data-volume deletion delete-only supported on
+/// both; standalone create remains refused on core-managed nodes):
 /// ownership (`require_volume_owner`, the #386/#481 gate), the #406
 /// idempotent replay (a retried delete replays the recorded outcome
 /// BEFORE any guard or mutation can refuse it — the guards below would
@@ -1056,33 +1057,12 @@ pub async fn delete_volume(
             .await
             .map_err(|e| BffError::Internal(format!("failed to check volume existence: {}", e)))?;
 
-    let Some((node_id, display_name)) = volume else {
+    let Some((_node_id, display_name)) = volume else {
         return Err(BffError::NotFound(format!(
             "volume {} not found",
             volume_id
         )));
     };
-
-    // DP10 (#378 mirror): reject at accept on core-managed nodes — the
-    // same authority-mode resolution the create surface uses
-    // (`get_authority_mode`, compared against
-    // `AUTHORITY_MODE_CORE_MANAGED`, fail-open on every other value —
-    // an unreported node never rejects here; the agent handler's
-    // fail-closed `unimplemented` remains the enforcement). The destroy
-    // is a legacy-path stord side effect; on a core-managed node the
-    // single writer is Core. Before the transaction, so a rejection
-    // journals nothing.
-    if let Some(node_str) = node_id.as_deref() {
-        if let Ok(node) = chv_controlplane_types::domain::NodeId::new(node_str.to_string()) {
-            let mode = state.node_repo.get_authority_mode(&node).await?;
-            if mode.as_deref() == Some(chv_controlplane_store::AUTHORITY_MODE_CORE_MANAGED) {
-                tracing::warn!(%volume_id, node = %node_str, "delete_volume: rejecting delete on core-managed node");
-                return Err(BffError::BadRequest(
-                    "volume delete is not supported on core-managed nodes".into(),
-                ));
-            }
-        }
-    }
 
     // BEGIN IMMEDIATE (the delete_vm discipline): acquire SQLite's
     // RESERVED lock at tx start, serializing concurrent writers — a

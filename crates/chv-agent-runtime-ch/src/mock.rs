@@ -18,6 +18,10 @@ use crate::adapter::{
 /// class the runtime threaded into the open, and the option map.
 pub type RecordedOpenOptions = (String, String, HashMap<String, String>);
 
+/// Arguments passed to one `destroy_volume` call: the volume id, backend
+/// class, validated locator, and class option map.
+pub type RecordedDestroyOptions = (String, String, String, HashMap<String, String>);
+
 /// One live stord session the mock controller knows about, used by the
 /// post-restart detached-session sweep (#711).
 #[derive(Debug, Clone)]
@@ -76,6 +80,9 @@ pub struct MockHostResourceController {
     /// `(source_volume_id, clone_name)` passed to `prepare_volume_clone`
     /// (E04), in call order.
     pub clone_calls: Arc<Mutex<Vec<(String, String)>>>,
+    /// `(volume_id, backend_class, locator, options)` passed to
+    /// `destroy_volume` (#1080), in call order.
+    pub destroy_calls: Arc<Mutex<Vec<RecordedDestroyOptions>>>,
 }
 
 impl MockHostResourceController {
@@ -94,6 +101,7 @@ impl MockHostResourceController {
             volume_sessions: Arc::new(Mutex::new(Vec::new())),
             snapshot_calls: Arc::new(Mutex::new(Vec::new())),
             clone_calls: Arc::new(Mutex::new(Vec::new())),
+            destroy_calls: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -260,6 +268,40 @@ impl HostResourceController for MockHostResourceController {
             self.record("close", volume_id);
         }
         Ok(count)
+    }
+
+    async fn destroy_volume(
+        &self,
+        volume_id: &str,
+        backend_class: &str,
+        locator: &str,
+        options: HashMap<String, String>,
+        _operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
+        self.begin_step("destroy")?;
+        self.record("destroy", volume_id);
+        self.destroy_calls.lock().unwrap().push((
+            volume_id.to_string(),
+            backend_class.to_string(),
+            locator.to_string(),
+            options,
+        ));
+        // Mirror stord's session guard: any surviving session (an attached
+        // one, since the delete path closed unattached sessions first) blocks
+        // the destroy with the typed VOLUME_IN_USE refusal.
+        if self
+            .volume_sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|session| session.volume_id == volume_id)
+        {
+            return Err(ChvError::VolumeInUse {
+                volume_id: volume_id.to_string(),
+                reason: "a live session still exists for the volume".to_string(),
+            });
+        }
+        Ok(())
     }
 
     async fn prepare_volume_snapshot(

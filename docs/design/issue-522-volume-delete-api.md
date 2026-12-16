@@ -12,7 +12,9 @@ consumes.
 
 **Status:** **ADOPTED 2026-10-06** — all 12 decision points below
 were adopted as recommended by the maintainer, with the 4-PR mirror
-decomposition recorded in §5.1. This is **PR 1 of the decomposition**,
+decomposition recorded in §5.1; **DP10 was superseded for delete-only
+standalone volumes by the #1080 follow-up (2026-12-16)**, recorded in
+§5.1.1. This is **PR 1 of the decomposition**,
 and it carries both reclaim layers merged (the stord `DestroyVolume`
 primitive of DP3 and the `DeleteVolume` node RPC of DP2, one atomic
 dead-but-live unit — the §5.1 argument). The census below was taken at
@@ -307,8 +309,11 @@ destroy locator to the CARRIER's (§8, residual 4).
 - Every accept-time discipline holds: attached → loud 400 naming
   detach-first; boot disks → loud 400 naming the VM lifecycle; in-flight
   ops → 409; enabled backup schedule → 400; ownership via
-  `require_volume_owner`; core-managed → 400 at accept and
-  `unimplemented` at dispatch; quota releases on tombstone.
+  `require_volume_owner`; quota releases on tombstone. Core-managed nodes
+  originally refused at accept and dispatch under DP10; since #1080
+  (`§5.1.1`) standalone detached `data` volumes are deletable on
+  core-managed nodes through the Core journal (delete-only; standalone
+  create remains refused there).
 - The destroy is idempotent (absent artifact = success) and
   session-checked (an open stord session refuses), so crash-redrive is
   safe. Only a direct API request repeating the original
@@ -420,6 +425,86 @@ argued):**
 3. **PR 3 — chvctl `volume delete` + harness rows + cli-spec flip**
    (DP11; the 43-row/zero-pinned-broken terminal state preserved).
 4. **PR 4 — UI** (DP12): the detail-page Delete button + confirm.
+
+### 5.1.1 #1080 follow-up — core-managed standalone delete (2026-12-16)
+
+The #1080 defect: a standalone `volume_kind = 'data'` volume on a
+core-managed node could be accepted by the BFF but then failed closed at
+the agent (no Core `delete_volume` kind/handler), so its backing
+artifact could never be reclaimed through the product API. The chosen
+scope is **Core-managed `DeleteVolume` (delete-only)**:
+
+- **Core contract and migration.** Additive migration
+  `0008_delete_volume_operation.sql` rebuilds the Core `operations`
+  CHECK constraints for `delete_volume` with volume subject, preserves
+  every existing row (including prior snapshot/clone `volume_id`),
+  rowid order, and all five indexes; pinned in
+  `tests/fixtures/immutable-migrations.sha256`. `DeleteVolume` is a
+  standalone operation with no VM desired-state mutation.
+- **Provenance is durable and re-validated at every boundary.** The CP
+  claim/dispatch carries `volumes.owner_id` and `volumes.volume_kind`
+  through additive proto fields into the legacy adapter, Core command,
+  and node runtime. A missing/unsafe `owner_id` or
+  `volume_kind != 'data'` is refused unconditionally at CP dispatch
+  (typed pre-send refusal stays on the bounded-retry path) and again in
+  the agent/runtime. Legacy non-core delete handlers ignore the new
+  provenance fields for wire compatibility, but old rows with NULL
+  owner/kind fail closed on the core path (fixtures seed provenance).
+- **Safety gates fail closed.** The CP dispatch rechecks the durable
+  `volume_desired_state` tombstone (`Deleting`, matching generation,
+  operation generation strictly newer than caller `expected_generation`)
+  before any agent RPC. The runtime rejects any durable attachment or
+  cached handle (including stopped VMs), in-memory VM side-effect
+  ownership, local live opens, unconfirmed NFS lease release/cached
+  epochs; NFS delete releases the lease with `reason=volume_delete`
+  before destroy. The caller `expected_generation` is carried separately
+  from the dispatch desired generation and must equal the node's
+  authoritative last-observed volume generation before any side effect;
+  unobserved/mismatched values fail closed with
+  `VOLUME_GENERATION_MISMATCH`. `ObserveVolumeGeneration` validates
+  node/meta targeting and seeds a dedicated node-bound monotonic map
+  (legacy mode seeds both maps), cleared on node identity switch.
+  Attach/detach Core commands lock both VM and backing-volume subjects
+  via canonical sorted/deduplicated lock sets, serializing same-volume
+  deletes without deadlock. Stord's session guard and witness guard
+  return typed `VOLUME_IN_USE`; local path handling runs the existing
+  canonicalized allowlist (symlink escapes refused), NFS locators are
+  re-fenced against mount/fsid, missing local/LVM artifacts are
+  idempotent success, and iscsi/ceph continue to refuse loudly.
+- **Cleanup and replay.** In-progress acks replay the same operation id
+  without consuming retry budget; post-send transport errors enter Core
+  observation rather than terminalising; terminal success converges
+  `volume_observed_state` to `Deleted` at the generation, deletes
+  per-source attachment observations, clears legacy observed fallback
+  fields, and retains the `volumes`/`volume_desired_state` tombstones.
+  Projection forgets the volume from the compatibility cache.
+- **Retained limitations.** Standalone create stays guarded
+  (`volume create is not supported on core-managed nodes`), and
+  VM-created embedded disks still carry NULL `volume_kind` so the DP6
+  guard continues to refuse them (VM delete never deletes volumes).
+  iscsi/ceph destroy remains unsupported.
+
+**High-risk data-deletion evidence:** tests added/targeted across
+`cellhv-core-store` (migration 0008 rowid-order/index/CHECK preservation
+and DeleteVolume accept/claim/reopen + tombstone cleanup),
+`cellhv-core-operations` (provenance/class/NFS/generation validation and
+canonical lock subjects), `cellhv-core-executor` (attach-vs-delete and
+detach-vs-delete lock-overlap serialization, canonical lock order),
+`chv-agent-core` (legacy adapter refusal matrix, projection cache forget,
+destroy session/lease/attachment/validation, generation observation
+targeting/monotonic/node-bound/legacy parity, core-routed journal replay
+and status/refusal), `chv-agent-runtime-ch` (local/LVM/NFS success and
+attachment/generation refusal tests), `chv-controlplane-service`
+(provenance/tombstone-generation dispatch recheck/lease/NFS/backfill/
+generation dispatch, in-progress replay, terminal failure, dispatch-error
+observation, status identity), `chv-controlplane-store` (DeleteVolume
+tombstone cleanup), `chv-stord-core` (session/idempotency/allowlist/
+symlink/witness refusals and typed error), and `chv-webui-bff` route
+acceptance/guards.
+**Rollback:** migration 0008 is roll-forward only; an older binary cannot
+read the v8 schema, so binary rollback requires restoring a pre-0008
+control-plane DB backup, and already-reclaimed backing artifacts are
+irreversible (restoring DB rows does not restore storage data).
 
 **PR 1 = the PR carrying this document.** Census note: §2's line
 references are pinned to `14460ead`; PR 1 adds the stord rpc beside
@@ -644,7 +729,11 @@ scarce resource #525/#526 existed to make honest. *Alternative:*
 release only on a post-ack reaper — rejected with DP1's reaper.
 
 **DP10 — core-managed nodes: reject at accept, fail closed at
-dispatch.** *Recommendation:* mirror #513 DP7 on all three halves: the
+dispatch.** *[Superseded for standalone delete by #1080 §5.1.1: the BFF
+no longer rejects a core-managed delete, the agent's core-managed
+`delete_volume` executes through the Core journal, and CP/agent/runtime
+re-validate provenance and safety. Standalone create remains refused on
+core-managed nodes.]* *Recommendation:* mirror #513 DP7 on all three halves: the
 BFF handler rejects a delete targeting a core-managed node's volume
 with a 400 before journaling (the `get_authority_mode` read beside the
 create surface's arm, `volumes.rs:401-407`); the agent's handler

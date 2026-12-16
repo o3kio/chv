@@ -90,6 +90,17 @@ pub trait VolumeInUseOracle: Send + Sync {
     /// `Some(vm_id)` means `volume_id` is attached to a running VM. `None`
     /// means the volume is detached or attached only to stopped VMs.
     async fn running_attachment(&self, volume_id: &str) -> Option<String>;
+
+    /// #1080 delete gate: `Some(owner)` means ANY attachment or live handle
+    /// for `volume_id` exists — including an attachment to a stopped VM, an
+    /// open-but-unattached session, or cached attachment evidence. A destroy
+    /// must fail closed on any such evidence, not only on a running writer.
+    ///
+    /// Defaults fail closed so a custom oracle that only implements the
+    /// snapshot/clone check cannot accidentally authorize a delete.
+    async fn any_attachment(&self, _volume_id: &str) -> Option<String> {
+        Some("<unknown>".to_string())
+    }
 }
 
 /// Fail-closed [`VolumeInUseOracle`] default: every volume is treated as
@@ -100,6 +111,31 @@ pub struct AssumeVolumeInUse;
 impl VolumeInUseOracle for AssumeVolumeInUse {
     async fn running_attachment(&self, _volume_id: &str) -> Option<String> {
         Some("<unknown>".to_string())
+    }
+}
+
+/// #1080 F1 delete-generation authority: the generation this node last
+/// observed for a volume.
+///
+/// A Core-managed `DeleteVolume` must carry a caller `expected_generation`
+/// that equals this authoritative observation before any session close, lease
+/// release, or backing-store destroy. `None` means unobserved and fails
+/// closed; production wires `NodeCacheVolumeGeneration` over the node-bound
+/// authoritative observation map, seeded from Core/legacy observation paths
+/// and from the side-effect-free `ObserveVolumeGeneration` backfill.
+#[async_trait::async_trait]
+pub trait VolumeGenerationOracle: Send + Sync {
+    async fn observed_generation(&self, volume_id: &str) -> Option<u64>;
+}
+
+/// Fail-closed [`VolumeGenerationOracle`] default: no volume generation is
+/// considered observed until composition wires a real authority.
+pub struct AssumeVolumeUnobserved;
+
+#[async_trait::async_trait]
+impl VolumeGenerationOracle for AssumeVolumeUnobserved {
+    async fn observed_generation(&self, _volume_id: &str) -> Option<u64> {
+        None
     }
 }
 
@@ -360,6 +396,10 @@ pub struct CloudHypervisorCoreRuntime {
     /// E04 M2: live-disk copy gate. Fail-closed by default; production wires
     /// the NodeCache-backed oracle.
     volume_in_use: Arc<dyn VolumeInUseOracle>,
+    /// #1080 F1: authoritative last-observed volume generation for the
+    /// Core-managed delete equality gate. Fail-closed by default; production
+    /// wires the NodeCache-backed oracle.
+    volume_generation: Arc<dyn VolumeGenerationOracle>,
 }
 
 impl CloudHypervisorCoreRuntime {
@@ -379,6 +419,7 @@ impl CloudHypervisorCoreRuntime {
             lvm_volume_group: chv_hypervisor_api::resources::DEFAULT_LVM_VOLUME_GROUP.to_string(),
             lease_fence: None,
             volume_in_use: Arc::new(AssumeVolumeInUse),
+            volume_generation: Arc::new(AssumeVolumeUnobserved),
         }
     }
 
@@ -387,6 +428,14 @@ impl CloudHypervisorCoreRuntime {
     /// refuses every volume copy.
     pub fn with_volume_in_use(mut self, oracle: Arc<dyn VolumeInUseOracle>) -> Self {
         self.volume_in_use = oracle;
+        self
+    }
+
+    /// Wire the durable last-observed volume-generation authority for the
+    /// #1080 Core-managed delete equality gate. Without it the fail-closed
+    /// default refuses every delete.
+    pub fn with_volume_generation(mut self, oracle: Arc<dyn VolumeGenerationOracle>) -> Self {
+        self.volume_generation = oracle;
         self
     }
 
@@ -466,6 +515,7 @@ impl CloudHypervisorCoreRuntime {
             // terminal outcome (same family as the old fail-closed arm).
             ChvError::SnapshotUnsupportedBackend { .. } => RuntimeFailure::Unsupported,
             ChvError::SnapshotInUse { .. } => RuntimeFailure::SnapshotInUse,
+            ChvError::VolumeInUse { .. } => RuntimeFailure::VolumeInUse,
             ChvError::CloneCapacity { .. } | ChvError::ResourceExhausted { .. } => {
                 RuntimeFailure::ResourceExhausted
             }
@@ -2127,6 +2177,173 @@ impl CloudHypervisorCoreRuntime {
         Ok(None)
     }
 
+    /// Execute a standalone data-volume delete (#1080).
+    ///
+    /// Defense in depth: even a pre-journaled row that bypassed the Core
+    /// authority validator must carry safe provenance, a `data` kind, a
+    /// known class, a coherent NFS identity, and no attachment or live
+    /// handle before any backing-store destroy reaches stord. The runtime
+    /// derives the locator/options exactly like the legacy delete carrier
+    /// (`local`/`iscsi`/`ceph` relative `{volume_id}.img`, `lvm`
+    /// `/dev/mapper/{vg}-{vid}`, `nfs` validated absolute export locator +
+    /// the four export options).
+    async fn delete_volume(
+        &self,
+        operation: &OperationJournalEntry,
+        op_id: &str,
+    ) -> Result<Option<serde_json::Value>, RuntimeFailure> {
+        use chv_hypervisor_api::resources::{
+            is_known_backend_class, lvm_locator, nfs_locator_options, nfs_volume_locator,
+        };
+        let MutationCommand::DeleteVolume {
+            volume_id,
+            source_generation,
+            expected_generation,
+            backend_class,
+            nfs_mount_path,
+            nfs_fsid,
+            image_type,
+            migratable,
+            owner_id,
+            volume_kind,
+        } = Self::request_command(&operation.request)?
+        else {
+            return Err(RuntimeFailure::InvalidRequest);
+        };
+        let subject_volume = operation
+            .operation
+            .volume_id()
+            .ok_or(RuntimeFailure::InvalidRequest)?;
+        if subject_volume.as_str() != volume_id.as_str() {
+            return Err(RuntimeFailure::InvalidRequest);
+        }
+        cellhv_core_types::require_safe_id(volume_id.as_str(), "volume_id")
+            .map_err(|_| RuntimeFailure::InvalidRequest)?;
+        cellhv_core_types::require_safe_id(&owner_id, "owner_id")
+            .map_err(|_| RuntimeFailure::InvalidRequest)?;
+        if volume_kind != "data" || source_generation.get() == 0 || expected_generation.get() == 0 {
+            return Err(RuntimeFailure::InvalidRequest);
+        }
+        if !is_known_backend_class(&backend_class) {
+            return Err(RuntimeFailure::InvalidRequest);
+        }
+        let mut options = HashMap::new();
+        let locator = if backend_class == "nfs" {
+            let mount = nfs_mount_path
+                .as_deref()
+                .ok_or(RuntimeFailure::InvalidRequest)?;
+            let fsid = nfs_fsid.as_deref().ok_or(RuntimeFailure::InvalidRequest)?;
+            let format = image_type
+                .as_deref()
+                .ok_or(RuntimeFailure::InvalidRequest)?;
+            let migratable = migratable.ok_or(RuntimeFailure::InvalidRequest)?;
+            options = nfs_locator_options(mount, fsid, format, migratable)
+                .map_err(|reason| ChvError::InvalidArgument {
+                    field: "nfs".to_string(),
+                    reason,
+                })
+                .map_err(Self::map_err)?;
+            nfs_volume_locator(mount, volume_id.as_str())
+                .map_err(|reason| ChvError::InvalidArgument {
+                    field: "nfs".to_string(),
+                    reason,
+                })
+                .map_err(Self::map_err)?
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            if nfs_mount_path.is_some() || nfs_fsid.is_some() || migratable.is_some() {
+                return Err(RuntimeFailure::InvalidRequest);
+            }
+            if let Some(declared) = image_type.as_deref() {
+                let normalized = declared_image_type(Some(declared)).map_err(Self::map_err)?;
+                if let Some(normalized) = normalized {
+                    options.insert("image_type".to_string(), normalized.to_string());
+                }
+            }
+            if backend_class == "lvm" {
+                lvm_locator(&self.lvm_volume_group, volume_id.as_str())
+            } else {
+                format!("{}.img", volume_id.as_str())
+            }
+        };
+        // #1080 F1 contract rule 10: the caller's explicit
+        // `expected_generation` (distinct from the dispatch target
+        // `source_generation`/`meta.desired_state_version`) must equal this
+        // node's authoritative last-observed generation. Fail closed when
+        // unobserved or mismatched, BEFORE any session close, lease release,
+        // attachment drain, or backing-store destroy.
+        let expected = expected_generation.get();
+        match self
+            .volume_generation
+            .observed_generation(volume_id.as_str())
+            .await
+        {
+            Some(observed) if observed > 0 && observed == expected => {}
+            Some(observed) => {
+                warn!(
+                    volume_id = volume_id.as_str(),
+                    expected_generation = expected,
+                    observed_generation = observed,
+                    operation_id = op_id,
+                    "refusing volume delete: expected_generation does not match the last observed generation"
+                );
+                return Err(RuntimeFailure::VolumeGenerationMismatch);
+            }
+            None => {
+                warn!(
+                    volume_id = volume_id.as_str(),
+                    expected_generation = expected,
+                    operation_id = op_id,
+                    "refusing volume delete: this node has no authoritative generation observation"
+                );
+                return Err(RuntimeFailure::VolumeGenerationMismatch);
+            }
+        }
+        // Fail closed on ANY durable attachment or cached handle, not only a
+        // running VM: destroying a volume a stopped VM still references (or
+        // an open session still holds) would orphan that consumer.
+        if let Some(owner) = self.volume_in_use.any_attachment(volume_id.as_str()).await {
+            warn!(
+                volume_id = volume_id.as_str(),
+                owner = %owner,
+                operation_id = op_id,
+                "refusing volume delete: durable attachment or handle evidence exists"
+            );
+            return Err(RuntimeFailure::VolumeInUse);
+        }
+        let in_memory_attachment = match self.side_effects.lock() {
+            Ok(map) => map.iter().find_map(|(vm_id, effects)| {
+                effects
+                    .volumes
+                    .iter()
+                    .any(|(id, _, _)| id == volume_id.as_str())
+                    .then(|| vm_id.clone())
+            }),
+            Err(_) => Some("<unknown>".to_string()),
+        };
+        if let Some(vm_id) = in_memory_attachment {
+            warn!(
+                volume_id = volume_id.as_str(),
+                vm_id,
+                operation_id = op_id,
+                "refusing volume delete: an in-memory VM side-effect entry still owns the volume"
+            );
+            return Err(RuntimeFailure::VolumeInUse);
+        }
+        self.resources
+            .destroy_volume(
+                volume_id.as_str(),
+                backend_class.as_str(),
+                &locator,
+                options,
+                Some(op_id),
+            )
+            .await
+            .map_err(Self::map_err)?;
+        Ok(None)
+    }
+
     /// Execute a VM snapshot (E04).
     ///
     /// A running guest is paused first so the hypervisor snapshot is
@@ -2235,6 +2452,7 @@ impl CoreVmRuntime for CloudHypervisorCoreRuntime {
             // executor's lock set keeps the source volume single-writer.
             OperationKind::SnapshotVolume => self.snapshot_volume(&operation, op_id).await,
             OperationKind::CloneVolume => self.clone_volume(&operation, op_id).await,
+            OperationKind::DeleteVolume => self.delete_volume(&operation, op_id).await,
             OperationKind::SnapshotVm => self.snapshot_vm(&operation, op_id).await,
             // Out-of-RC-lifecycle in M2.2a: these mutate a running VM's
             // attachment set, which needs the M2.2b/M3 projection work and

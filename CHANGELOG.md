@@ -88,6 +88,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   quick-install's edge signing uses a temporary CA serial file (no
   `/etc/chv/certs/ca.srl` side effect).
 
+### Added
+- **Core-managed standalone volume reclamation (#1080).** Deleting a detached,
+  leased-clean standalone `volume_kind = 'data'` volume now works on
+  core-managed nodes through a Core-journaled `DeleteVolume` operation
+  (operation kind/subject added to the Core store by additive migration 0008)
+  instead of failing closed at accept/dispatch. This is **delete-only**:
+  standalone `volume create` remains refused on core-managed nodes, and
+  VM-delete still detaches and retains disks by default (no implicit volume
+  deletion). The BFF guard chain is unchanged (ownership, `data`-only kind,
+  attached/in-flight/schedule guards, idempotent replay); the control-plane
+  dispatch now additionally requires durable `owner_id` + `volume_kind` data
+  provenance, checks the live NFS lease gate and fresh NFS facts, backfills the
+  agent generation, and routes the delete to the owning node. The node runtime
+  re-validates provenance/class/NFS identity and fails closed on **any**
+  durable attachment (including stopped-VM attachments), cached volume handle,
+  in-memory VM side-effect ownership, pending/unreleased NFS lease authority,
+  or live local open; the NFS lease is released with
+  `reason=volume_delete` and must be confirmed absent before destroy. The
+  runtime also requires a positive caller `expected_generation` to equal this
+  node's authoritative last-observed volume generation, checked before any
+  close/lease/destroy side effect; observations are seeded monotonically
+  through the targeted, node-bound `ObserveVolumeGeneration` backfill (legacy
+  mode seeds both cache maps for parity), fail closed when absent, and are
+  cleared on a node identity switch. Attach/detach Core commands lock both
+  their VM and backing-volume subjects, with canonical sorted/deduplicated
+  multi-subject lock sets so same-volume delete serializes and cannot
+  deadlock. Stord's session-checked destroy returns typed `VOLUME_IN_USE`
+  instead of `InvalidArgument`, rejects paths outside the configured allowlist
+  including symlink escapes, and keeps missing local/LVM artifacts idempotent
+  (iscsi/ceph still refuse loudly). Successful terminal delete converges the
+  volume observed row to `Deleted` at the delete generation, removes
+  per-source attachment observations and legacy observed fallback fields, and
+  retains the `volumes`/`volume_desired_state` tombstone rows. **High-risk data
+  deletion disclosure:** the target backing file or LV is irreversibly
+  reclaimed on the node; rollback of the binary/schema is roll-forward only
+  because earlier binaries cannot read the 0008 schema, so a true rollback
+  requires restoring a pre-0008 control-plane DB backup and already-reclaimed
+  artifacts remain gone. Legacy NULL-owner or NULL/non-`data`-kind volume
+  deletion fails closed at dispatch (legacy/admin fixtures must seed
+  provenance). Targeted coverage: migration 0008 rowid-order/index/CHECK and
+  DeleteVolume accept/claim/reopen store tests; Core command
+  provenance/class/NFS/generation validation and canonical lock-subject tests;
+  executor attach-vs-delete/detach-vs-delete lock-overlap serialization tests;
+  legacy adapter normalization/refusal tests; projection volume-forget tests;
+  agent-core destroy ordering/lease/strict-validation plus generation
+  observation targeting/monotonic/node-bound/legacy-parity tests; core-routed
+  journal replay/status/refusal tests; runtime local/LVM/NFS/any-attachment and
+  generation match/mismatch/zero/unobserved tests; orchestrator
+  provenance/tombstone-generation dispatch recheck/lease/NFS/backfill/
+  in-progress replay/terminal failure/dispatch-error tests; stord
+  session/idempotency/allowlist/symlink/`VOLUME_IN_USE` tests; and BFF
+  core-managed accept/journal route tests.
+
 ### Fixed
 
 - **A stord restart during a disk migration fails fast and cleans up owned partial destination volumes (#1057).** Source and destination migration state is now durably journaled under the stord runtime directory (`<runtime_dir>/migrations/`) with atomic short target-independent temp-sibling + `sync_all` + rename + directory sync writes and an explicit schema version. The journal directory must be a real directory (symlink/non-directory refused) and its `0700` mode is enforced (setup failure is fatal); journal ids are validated against the actual record filename length before any pre-stat/journal/artifact filesystem side effect (and mapped to `invalid_argument` at the gRPC boundary), so oversize ids are clean validation errors rather than `ENAMETOOLONG` I/O. Each source checkpoint records role, peer, volume, phase, dirty-round/bitmap progress, bytes, digest, and a monotonically increasing generation; on startup, an active pre-restart source task is rehydrated as terminal `Failed` with a restart explanation and `needs_vm_pause = false`, so a status poll from the agent resumes the paused source VM without waiting for the control-plane reaper. Terminal source records are rehydrated as-is for post-restart status and retained rather than auto-pruned (a disclosed journal-growth residual). Destination records prove ownership before creation (`Preparing`/`Receiving`/`Finalized`/`Retained`): restart recovery destroys a provably stord-created partial volume and retires its record idempotently only after validating that a local-class locator is exactly `{volume_id}.img`, canonically contained under `runtime_dir`, and a regular file if present (absolute/`..`/unexpected/symlink-escaping locators fail closed before `destroy`); it preserves a verified `Finalized` volume (with the record removed only after the verified `FinalizeAck` is queued, so a crash either side leaves the committed volume and either clears a leftover record or finds none), never touches a pre-existing carrier, and preserves an explicitly `Retained` verification/protocol-failure partial for operator inspection. Explicit rejection retention is ordered before the rejection response: `Retained` is persisted (or the stale active record removed) before `Ack{ACK_CRC_MISMATCH}` or `FinalizeAck{verified:false}` is sent (out-of-bounds persists/removes before the stream fails, with no Ack), so a crash right after the peer observes a rejection cannot cause restart recovery to delete the retained partial. If persisting `Retained` fails, the receiver retries and then removes the stale `Receiving` record as a fail-closed fallback so restart will not destroy the retained partial, surfaces a severe outcome without claiming retention was persisted, and explicitly warns if that removal also fails. An ambiguous pre-create intent, a create-failure race with an externally appeared artifact, an invalid local locator, or a backend that refuses `destroy` (Ceph/iSCSI) fails closed loudly with the journal record retained for operator cleanup. If persisting the ambiguous `preexisting_artifact = None` downgrade after a create failure fails, the stale destructive `Preparing(Some(false))` record is removed (or quarantined out of the `*.json` recovery set as a `.migration-quarantine-*.stale` stray if removal fails) and a severe error is surfaced; if neutralization also fails, the operation fails closed with `DESTINATION_CREATE_FAILURE_JOURNAL_UNSAFE` rather than continuing the ordinary create-failure path. Only regular `*.json` journal entries are considered: `.tmp` siblings, non-`.json` files, and non-UTF-8 filenames are ignored as strays; a `*.json` entry that is symlink/non-regular, corrupt, misnamed, or unsupported-version fails startup instead of silently dropping ownership; a missing journal directory is the normal empty state. Journal write/removal failures are surfaced rather than silent: a failed initial trigger checkpoint refuses the migration (and a failed cleanup removal of that initial record is logged at error level rather than discarded), a failed sender checkpoint fails it, a failed `Receiving`/`Finalized` persist aborts/cleans up before readiness/ack, a failed terminal source-failure write leaves the last durable active checkpoint for restart recovery to convert to `Failed`, and failed cleanup removals are logged and retried idempotently on restart. Transport/premature stream aborts now destroy the stord-owned partial destination volume (explicit CRC/out-of-bounds/digest rejections keep the existing retained-partial contract with the retention-persistence fallback above), and local create failures remove their own half-created carrier. This is fast-fail plus cleanup, not stream/bitmap resumption: a retried migration is a fresh full transfer. The detached-local snapshot/clone/restore/delete lifecycle is pinned by a restart test; non-local or unknown snapshot classes keep the #376 cross-restart caveat.

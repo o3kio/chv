@@ -1498,8 +1498,8 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             .any(|s| s.volume_id == req.volume_id)
         {
             return Ok(Response::new(
-                ChvError::InvalidArgument {
-                    field: "volume_id".to_string(),
+                ChvError::VolumeInUse {
+                    volume_id: req.volume_id.clone(),
                     reason: format!(
                         "an open session exists for volume {}; close it before destroying",
                         req.volume_id
@@ -1549,8 +1549,8 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
                         if record.state == crate::lease_witness::WitnessState::Held =>
                     {
                         return Ok(Response::new(
-                            ChvError::InvalidArgument {
-                                field: "volume_id".to_string(),
+                            ChvError::VolumeInUse {
+                                volume_id: req.volume_id.clone(),
                                 reason: format!(
                                     "NFS_LEASE_FENCED: volume {} still has a held lease witness \
                                      (epoch {}, node {}); release it before destroying",
@@ -3303,8 +3303,12 @@ mod tests {
         .await
         .unwrap();
         let inner = resp.into_inner();
-        let (status, _, summary) = result_fields(&inner);
+        let (status, code, summary) = result_fields(&inner);
         assert_ne!(status, "ok", "an open session must refuse the destroy");
+        assert_eq!(
+            code, "VOLUME_IN_USE",
+            "an open session must surface the typed in-use refusal"
+        );
         assert!(
             summary.contains("close it before destroying"),
             "the refusal must name the close-first path: {summary}"
@@ -3333,6 +3337,42 @@ mod tests {
         .unwrap();
         let (status, _, _) = result_fields(&resp.into_inner());
         assert_ne!(status, "ok", "a traversal locator must be refused");
+    }
+
+    #[tokio::test]
+    async fn destroy_volume_rejects_a_symlink_escaping_the_path_allowlist() {
+        // A symlink inside the approved root that resolves outside it must not
+        // turn the removal path into an arbitrary unlink.
+        let dir = tempfile::tempdir().unwrap();
+        let allowed = dir.path().join("allowed");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let target = outside.join("keep.img");
+        std::fs::write(&target, b"keep").unwrap();
+        std::os::unix::fs::symlink(&target, allowed.join("vol-link.img")).unwrap();
+        let svc = make_service(dir.path(), vec![allowed.clone()]);
+
+        let resp = proto::storage_service_server::StorageService::destroy_volume(
+            &svc,
+            Request::new(destroy_request("vol-link", "vol-link.img")),
+        )
+        .await
+        .unwrap();
+        let (status, code, summary) = result_fields(&resp.into_inner());
+        assert_ne!(
+            status, "ok",
+            "a symlink escaping the allowlist must be refused"
+        );
+        assert!(
+            !code.is_empty(),
+            "the refusal must carry a typed code: {summary}"
+        );
+        assert!(target.exists(), "the symlink target must survive");
+        assert!(
+            allowed.join("vol-link.img").symlink_metadata().is_ok(),
+            "the refused symlink itself must remain"
+        );
     }
 
     // ============================================================
@@ -3966,8 +4006,12 @@ mod tests {
         .await
         .unwrap()
         .into_inner();
-        let (status, _, summary) = result_fields(&response);
+        let (status, code, summary) = result_fields(&response);
         assert_ne!(status, "OK", "a held witness must refuse the destroy");
+        assert_eq!(
+            code, "VOLUME_IN_USE",
+            "a held witness must surface the typed in-use refusal"
+        );
         assert!(
             summary.contains("NFS_LEASE_FENCED:"),
             "the refusal must carry the fenced code: {summary}"

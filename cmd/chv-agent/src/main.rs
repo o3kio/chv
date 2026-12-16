@@ -399,6 +399,11 @@ where
         .with_volume_in_use(Arc::new(
             chv_agent_core::resources::NodeCacheVolumeInUse::new(cache.clone()),
         ))
+        // #1080 F1: the delete equality gate reads this node's authoritative
+        // last-observed volume generation; absent/mismatched values fail closed.
+        .with_volume_generation(Arc::new(
+            chv_agent_core::resources::NodeCacheVolumeGeneration::new(cache.clone()),
+        ))
         // E07 round-4 (D-CL1 rule 3): the Core executor itself consults the
         // durable lease fence, so a fenced VM cannot be started from the Core
         // journal without the explicit handler's operation-scoped
@@ -479,7 +484,7 @@ async fn start_core_native(
     // holder must be that identity, never the cache bootstrap default.
     match activated.service().host() {
         Ok(host) => {
-            cache.lock().await.node_id = host.identity.id.to_string();
+            cache.lock().await.set_node_id(host.identity.id.to_string());
         }
         Err(error) => {
             warn!(
@@ -547,6 +552,10 @@ async fn start_core_native(
         // a Running Core VM is refused instead of copied.
         .with_volume_in_use(Arc::new(
             chv_agent_core::resources::NodeCacheVolumeInUse::new(cache.clone()),
+        ))
+        // #1080 F1: same authoritative generation gate as core-managed.
+        .with_volume_generation(Arc::new(
+            chv_agent_core::resources::NodeCacheVolumeGeneration::new(cache.clone()),
         ))
         // E07 round-4 (D-CL1 rule 3): same executor fence oracle as
         // core-managed. core-native cannot use `cache.json` (a live NodeCache
@@ -1013,7 +1022,7 @@ async fn finalize_enrollment_from_marker(config: &AgentConfig, cache: &mut NodeC
 
     record_generation_paths(cache, &adopted.paths);
     let previously_complete = cache.enrollment_complete;
-    cache.node_id = metadata.node_id.clone();
+    cache.set_node_id(metadata.node_id.clone());
     cache.last_certificate_rotation_unix_ms = Some(metadata.issued_unix_ms);
     cache.enrollment_complete = true;
     if let Err(error) = cache.save(&config.cache_path).await {
@@ -1930,7 +1939,7 @@ async fn persist_enrollment_material_with_hooks(
     };
 
     record_generation_paths(cache, &published.paths);
-    cache.node_id = issued.node_id.clone();
+    cache.set_node_id(issued.node_id.clone());
     cache.last_certificate_rotation_unix_ms = Some(now);
     cache.enrollment_complete = true;
     if let Err(e) = cache.save(&config.cache_path).await {
@@ -6509,7 +6518,7 @@ mod tests {
         // already records the generation and the marker is still present.
         let mut cache = NodeCache::new("unknown");
         record_generation_paths(&mut cache, &published.paths);
-        cache.node_id = issued.node_id.clone();
+        cache.set_node_id(issued.node_id.clone());
         cache.enrollment_complete = true;
         cache.save(&config.cache_path).await.unwrap();
 

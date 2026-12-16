@@ -152,6 +152,22 @@ impl chv_agent_runtime_ch::core_runtime::VolumeInUseOracle for NoVolumeInUse {
     async fn running_attachment(&self, _volume_id: &str) -> Option<String> {
         None
     }
+
+    async fn any_attachment(&self, _volume_id: &str) -> Option<String> {
+        None
+    }
+}
+
+/// #1080 F1: test generation oracle; `Some(value)` models this node's
+/// authoritative last-observed volume generation, `None` models unobserved
+/// (fail closed).
+struct StaticVolumeGeneration(Option<u64>);
+
+#[async_trait::async_trait]
+impl chv_agent_runtime_ch::core_runtime::VolumeGenerationOracle for StaticVolumeGeneration {
+    async fn observed_generation(&self, _volume_id: &str) -> Option<u64> {
+        self.0
+    }
 }
 
 struct StaticVolumeInUse(String);
@@ -159,6 +175,21 @@ struct StaticVolumeInUse(String);
 #[async_trait::async_trait]
 impl chv_agent_runtime_ch::core_runtime::VolumeInUseOracle for StaticVolumeInUse {
     async fn running_attachment(&self, _volume_id: &str) -> Option<String> {
+        Some(self.0.clone())
+    }
+}
+
+/// #1080: models a volume attached to a stopped VM (or one with an open but
+/// unattached session): snapshot/clone may proceed, delete must fail closed.
+struct StaticAnyAttachment(String);
+
+#[async_trait::async_trait]
+impl chv_agent_runtime_ch::core_runtime::VolumeInUseOracle for StaticAnyAttachment {
+    async fn running_attachment(&self, _volume_id: &str) -> Option<String> {
+        None
+    }
+
+    async fn any_attachment(&self, _volume_id: &str) -> Option<String> {
         Some(self.0.clone())
     }
 }
@@ -173,7 +204,8 @@ fn harness(fail_on: Option<&str>) -> Harness {
     });
     let runtime = Arc::new(
         CloudHypervisorCoreRuntime::new(adapter.clone(), controller.clone(), runtime_dir.clone())
-            .with_volume_in_use(Arc::new(NoVolumeInUse)),
+            .with_volume_in_use(Arc::new(NoVolumeInUse))
+            .with_volume_generation(Arc::new(StaticVolumeGeneration(Some(3)))),
     );
     Harness {
         _dir: dir,
@@ -209,7 +241,8 @@ fn harness_with(
     let controller = Arc::new(MockHostResourceController::new());
     let runtime = Arc::new(configure(
         CloudHypervisorCoreRuntime::new(adapter.clone(), controller.clone(), runtime_dir.clone())
-            .with_volume_in_use(Arc::new(NoVolumeInUse)),
+            .with_volume_in_use(Arc::new(NoVolumeInUse))
+            .with_volume_generation(Arc::new(StaticVolumeGeneration(Some(3)))),
     ));
     Harness {
         _dir: dir,
@@ -4674,4 +4707,467 @@ async fn stopped_vm_attach_reaches_the_live_vmms_device_manager() {
         "the disk must reach the live VMM's device manager for the in-place boot"
     );
     assert!(params[0].direct, "O_DIRECT must survive the stopped attach");
+}
+
+fn delete_volume_command(volume_id: &str) -> MutationCommand {
+    MutationCommand::DeleteVolume {
+        volume_id: VolumeId::new(volume_id).expect("volume id"),
+        source_generation: ResourceVersion::new(3).expect("version"),
+        expected_generation: ResourceVersion::new(3).expect("version"),
+        backend_class: "local".to_string(),
+        nfs_mount_path: None,
+        nfs_fsid: None,
+        image_type: None,
+        migratable: None,
+        owner_id: "u-operator".to_string(),
+        volume_kind: "data".to_string(),
+    }
+}
+
+async fn execute_delete(
+    h: &Harness,
+    volume_id: &str,
+    command: MutationCommand,
+) -> Result<Option<serde_json::Value>, RuntimeFailure> {
+    h.runtime
+        .execute(volume_entry(
+            OperationKind::DeleteVolume,
+            volume_id,
+            "op-delete-1080",
+            envelope(command),
+        ))
+        .await
+}
+
+#[tokio::test]
+async fn delete_volume_local_executes_through_the_resource_controller() {
+    let h = harness(None);
+    let volume_id = "vol-delete-local";
+    let result = execute_delete(&h, volume_id, delete_volume_command(volume_id)).await;
+    assert!(
+        result.is_ok(),
+        "detached data volume delete must succeed: {result:?}"
+    );
+    let destroy_calls = h.controller.destroy_calls.lock().unwrap().clone();
+    assert_eq!(destroy_calls.len(), 1);
+    assert_eq!(destroy_calls[0].0, volume_id);
+    assert_eq!(destroy_calls[0].1, "local");
+    assert_eq!(destroy_calls[0].2, "vol-delete-local.img");
+    assert!(destroy_calls[0].3.is_empty());
+    assert_eq!(
+        calls(&h.controller),
+        vec![format!("destroy:{volume_id}")],
+        "no other storage side effect may run"
+    );
+}
+
+#[tokio::test]
+async fn delete_volume_lvm_shapes_dm_locator_and_normalizes_image_type() {
+    let h = harness_with_lvm("vg-custom");
+    let volume_id = "vol-delete-lvm";
+    let mut command = delete_volume_command(volume_id);
+    if let MutationCommand::DeleteVolume {
+        backend_class,
+        image_type,
+        ..
+    } = &mut command
+    {
+        *backend_class = "lvm".to_string();
+        *image_type = Some("QCOW2".to_string());
+    }
+    let result = execute_delete(&h, volume_id, command).await;
+    assert!(
+        result.is_ok(),
+        "detached LVM volume delete must succeed: {result:?}"
+    );
+    let destroy_calls = h.controller.destroy_calls.lock().unwrap().clone();
+    assert_eq!(destroy_calls.len(), 1);
+    assert_eq!(destroy_calls[0].1, "lvm");
+    assert_eq!(destroy_calls[0].2, "/dev/mapper/vg-custom-vol-delete-lvm");
+    assert_eq!(
+        destroy_calls[0].3.get("image_type").map(String::as_str),
+        Some("qcow2"),
+        "declared image_type must be normalized through the shared producer"
+    );
+}
+
+#[tokio::test]
+async fn delete_volume_nfs_shapes_locator_and_export_options() {
+    let h = harness(None);
+    let volume_id = "vol-delete-nfs";
+    let command = MutationCommand::DeleteVolume {
+        volume_id: VolumeId::new(volume_id).expect("volume id"),
+        source_generation: ResourceVersion::new(3).expect("version"),
+        expected_generation: ResourceVersion::new(3).expect("version"),
+        backend_class: "nfs".to_string(),
+        nfs_mount_path: Some("/mnt/chv-shared".to_string()),
+        nfs_fsid: Some("0x5f3a1c2b0000000a".to_string()),
+        image_type: Some("raw".to_string()),
+        migratable: Some(true),
+        owner_id: "u-operator".to_string(),
+        volume_kind: "data".to_string(),
+    };
+    let result = execute_delete(&h, volume_id, command).await;
+    assert!(
+        result.is_ok(),
+        "detached NFS volume delete must succeed: {result:?}"
+    );
+    let destroy_calls = h.controller.destroy_calls.lock().unwrap().clone();
+    assert_eq!(destroy_calls.len(), 1);
+    assert_eq!(destroy_calls[0].1, "nfs");
+    assert_eq!(destroy_calls[0].2, "/mnt/chv-shared/vol-delete-nfs.img");
+    assert_eq!(destroy_calls[0].3.len(), 4);
+    assert_eq!(
+        destroy_calls[0].3.get("nfs_mount_path").map(String::as_str),
+        Some("/mnt/chv-shared")
+    );
+    assert_eq!(
+        destroy_calls[0].3.get("nfs_fsid").map(String::as_str),
+        Some("0x5f3a1c2b0000000a")
+    );
+    assert_eq!(
+        destroy_calls[0].3.get("image_type").map(String::as_str),
+        Some("raw")
+    );
+    assert_eq!(
+        destroy_calls[0].3.get("migratable").map(String::as_str),
+        Some("true")
+    );
+}
+
+#[tokio::test]
+async fn delete_volume_refuses_any_attachment_not_only_running() {
+    let h = harness_with(|rt| {
+        rt.with_volume_in_use(Arc::new(StaticAnyAttachment("vm-stopped".to_string())))
+    });
+    let result = execute_delete(
+        &h,
+        "vol-attached-stopped",
+        delete_volume_command("vol-attached-stopped"),
+    )
+    .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::VolumeInUse)),
+        "any durable attachment must refuse delete with VolumeInUse, got {result:?}"
+    );
+    assert!(
+        h.controller.destroy_calls.lock().unwrap().is_empty(),
+        "refused delete must never reach the storage seam"
+    );
+    assert!(calls(&h.controller).is_empty());
+}
+
+#[tokio::test]
+async fn delete_volume_default_oracles_refuse_fail_closed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let controller = Arc::new(MockHostResourceController::new());
+    let runtime = Arc::new(CloudHypervisorCoreRuntime::new(
+        Arc::new(MockCloudHypervisorAdapter::default()),
+        controller.clone(),
+        dir.path().join("runtime"),
+    ));
+    let command = delete_volume_command("vol-default-refuse");
+    let result = runtime
+        .execute(volume_entry(
+            OperationKind::DeleteVolume,
+            "vol-default-refuse",
+            "op-delete-default",
+            envelope(command.clone()),
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::VolumeGenerationMismatch)),
+        "a runtime without a wired generation oracle must fail closed before side effects, got {result:?}"
+    );
+    assert!(controller.destroy_calls.lock().unwrap().is_empty());
+
+    // With only a matching generation oracle, the default fail-closed
+    // attachment oracle still refuses before the storage seam.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let controller = Arc::new(MockHostResourceController::new());
+    let runtime = Arc::new(
+        CloudHypervisorCoreRuntime::new(
+            Arc::new(MockCloudHypervisorAdapter::default()),
+            controller.clone(),
+            dir.path().join("runtime"),
+        )
+        .with_volume_generation(Arc::new(StaticVolumeGeneration(Some(3)))),
+    );
+    let result = runtime
+        .execute(volume_entry(
+            OperationKind::DeleteVolume,
+            "vol-default-refuse",
+            "op-delete-default-in-use",
+            envelope(command),
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::VolumeInUse)),
+        "a runtime without a wired in-use oracle must fail closed, got {result:?}"
+    );
+    assert!(controller.destroy_calls.lock().unwrap().is_empty());
+    assert!(calls(&controller).is_empty());
+}
+
+#[tokio::test]
+async fn delete_volume_expected_generation_mismatch_fails_closed_before_side_effects() {
+    let h = harness_with(|rt| rt.with_volume_generation(Arc::new(StaticVolumeGeneration(Some(4)))));
+    let volume_id = "vol-gen-mismatch";
+    // Even an unattached session that a successful delete would close must
+    // survive untouched: the equality gate precedes every side effect.
+    h.controller
+        .add_volume_session(volume_id, "", "handle-open");
+    let result = execute_delete(&h, volume_id, delete_volume_command(volume_id)).await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::VolumeGenerationMismatch)),
+        "a mismatched expected_generation must fail closed, got {result:?}"
+    );
+    assert!(
+        calls(&h.controller).is_empty(),
+        "no close/lease/destroy side effect may run before the generation gate"
+    );
+    assert!(
+        h.controller.destroy_calls.lock().unwrap().is_empty(),
+        "destroy must never be reached on a generation mismatch"
+    );
+}
+
+#[tokio::test]
+async fn delete_volume_zero_expected_generation_fails_invalid_request() {
+    let h = harness(None);
+    let volume_id = "vol-gen-zero";
+    let command = delete_volume_command(volume_id);
+    let mut request = envelope(command);
+    request["command"]["expected_generation"] = serde_json::json!(0);
+    let result = h
+        .runtime
+        .execute(volume_entry(
+            OperationKind::DeleteVolume,
+            volume_id,
+            "op-delete-1080",
+            request,
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::InvalidRequest)),
+        "zero expected_generation must be InvalidRequest, got {result:?}"
+    );
+    assert!(calls(&h.controller).is_empty());
+    assert!(h.controller.destroy_calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn delete_volume_unobserved_generation_fails_closed_before_side_effects() {
+    let h = harness_with(|rt| rt.with_volume_generation(Arc::new(StaticVolumeGeneration(None))));
+    let volume_id = "vol-gen-unobserved";
+    let result = execute_delete(&h, volume_id, delete_volume_command(volume_id)).await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::VolumeGenerationMismatch)),
+        "an unobserved volume generation must fail closed, got {result:?}"
+    );
+    assert!(calls(&h.controller).is_empty());
+    assert!(h.controller.destroy_calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn delete_volume_zero_observed_generation_is_not_authoritative() {
+    let h = harness_with(|rt| rt.with_volume_generation(Arc::new(StaticVolumeGeneration(Some(0)))));
+    let volume_id = "vol-gen-zero-observed";
+    let result = execute_delete(&h, volume_id, delete_volume_command(volume_id)).await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::VolumeGenerationMismatch)),
+        "a zero observation must fail closed, got {result:?}"
+    );
+    assert!(calls(&h.controller).is_empty());
+}
+
+#[tokio::test]
+async fn delete_volume_refuses_in_memory_side_effect_attachment() {
+    let h = harness(None);
+    let vm_id = "vm-delete-owned";
+    let command = MutationCommand::CreateVm {
+        definition: definition(vm_id, 1, 0),
+    };
+    h.runtime
+        .execute(entry(
+            OperationKind::CreateVm,
+            vm_id,
+            "op-create-delete-owned",
+            envelope(command),
+        ))
+        .await
+        .expect("create must succeed");
+    let result = execute_delete(&h, "vol-0", delete_volume_command("vol-0")).await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::VolumeInUse)),
+        "an in-memory VM side-effect entry must refuse delete, got {result:?}"
+    );
+    assert!(h.controller.destroy_calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn delete_volume_maps_a_surviving_stord_session_to_volume_in_use() {
+    let h = harness(None);
+    h.controller
+        .add_volume_session("vol-session", "vm-live", "handle-live");
+    let result = execute_delete(&h, "vol-session", delete_volume_command("vol-session")).await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::VolumeInUse)),
+        "stord's surviving-session refusal must map to VolumeInUse, got {result:?}"
+    );
+}
+
+#[tokio::test]
+async fn delete_volume_refuses_mismatched_subject_and_provenance() {
+    let h = harness(None);
+    // The journal subject must match the command's target volume.
+    let command = delete_volume_command("vol-command-target");
+    let result = h
+        .runtime
+        .execute(volume_entry(
+            OperationKind::DeleteVolume,
+            "vol-journal-subject",
+            "op-delete-mismatch",
+            envelope(command),
+        ))
+        .await;
+    assert!(matches!(result, Err(RuntimeFailure::InvalidRequest)));
+
+    let cases: Vec<(&str, MutationCommand)> = vec![
+        (
+            "non-data volume kind",
+            MutationCommand::DeleteVolume {
+                volume_id: VolumeId::new("vol-bad-kind").unwrap(),
+                source_generation: ResourceVersion::new(3).unwrap(),
+                expected_generation: ResourceVersion::new(3).expect("version"),
+                backend_class: "local".to_string(),
+                nfs_mount_path: None,
+                nfs_fsid: None,
+                image_type: None,
+                migratable: None,
+                owner_id: "u-operator".to_string(),
+                volume_kind: "root".to_string(),
+            },
+        ),
+        (
+            "empty owner",
+            MutationCommand::DeleteVolume {
+                volume_id: VolumeId::new("vol-bad-owner").unwrap(),
+                source_generation: ResourceVersion::new(3).unwrap(),
+                expected_generation: ResourceVersion::new(3).expect("version"),
+                backend_class: "local".to_string(),
+                nfs_mount_path: None,
+                nfs_fsid: None,
+                image_type: None,
+                migratable: None,
+                owner_id: String::new(),
+                volume_kind: "data".to_string(),
+            },
+        ),
+        (
+            "path-like owner",
+            MutationCommand::DeleteVolume {
+                volume_id: VolumeId::new("vol-bad-owner2").unwrap(),
+                source_generation: ResourceVersion::new(3).unwrap(),
+                expected_generation: ResourceVersion::new(3).expect("version"),
+                backend_class: "local".to_string(),
+                nfs_mount_path: None,
+                nfs_fsid: None,
+                image_type: None,
+                migratable: None,
+                owner_id: "../operator".to_string(),
+                volume_kind: "data".to_string(),
+            },
+        ),
+        (
+            "unknown backend class",
+            MutationCommand::DeleteVolume {
+                volume_id: VolumeId::new("vol-bad-class").unwrap(),
+                source_generation: ResourceVersion::new(3).unwrap(),
+                expected_generation: ResourceVersion::new(3).expect("version"),
+                backend_class: "bogus".to_string(),
+                nfs_mount_path: None,
+                nfs_fsid: None,
+                image_type: None,
+                migratable: None,
+                owner_id: "u-operator".to_string(),
+                volume_kind: "data".to_string(),
+            },
+        ),
+        (
+            "non-NFS carrying NFS fields",
+            MutationCommand::DeleteVolume {
+                volume_id: VolumeId::new("vol-bad-mix").unwrap(),
+                source_generation: ResourceVersion::new(3).unwrap(),
+                expected_generation: ResourceVersion::new(3).expect("version"),
+                backend_class: "local".to_string(),
+                nfs_mount_path: Some("/mnt/chv-shared".to_string()),
+                nfs_fsid: None,
+                image_type: None,
+                migratable: None,
+                owner_id: "u-operator".to_string(),
+                volume_kind: "data".to_string(),
+            },
+        ),
+        (
+            "NFS missing fsid",
+            MutationCommand::DeleteVolume {
+                volume_id: VolumeId::new("vol-bad-nfs").unwrap(),
+                source_generation: ResourceVersion::new(3).unwrap(),
+                expected_generation: ResourceVersion::new(3).expect("version"),
+                backend_class: "nfs".to_string(),
+                nfs_mount_path: Some("/mnt/chv-shared".to_string()),
+                nfs_fsid: None,
+                image_type: Some("raw".to_string()),
+                migratable: Some(false),
+                owner_id: "u-operator".to_string(),
+                volume_kind: "data".to_string(),
+            },
+        ),
+        (
+            "NFS relative mount path",
+            MutationCommand::DeleteVolume {
+                volume_id: VolumeId::new("vol-bad-nfs-rel").unwrap(),
+                source_generation: ResourceVersion::new(3).unwrap(),
+                expected_generation: ResourceVersion::new(3).expect("version"),
+                backend_class: "nfs".to_string(),
+                nfs_mount_path: Some("relative/path".to_string()),
+                nfs_fsid: Some("fsid".to_string()),
+                image_type: Some("raw".to_string()),
+                migratable: Some(false),
+                owner_id: "u-operator".to_string(),
+                volume_kind: "data".to_string(),
+            },
+        ),
+        (
+            "non-NFS invalid image type",
+            MutationCommand::DeleteVolume {
+                volume_id: VolumeId::new("vol-bad-image").unwrap(),
+                source_generation: ResourceVersion::new(3).unwrap(),
+                expected_generation: ResourceVersion::new(3).expect("version"),
+                backend_class: "local".to_string(),
+                nfs_mount_path: None,
+                nfs_fsid: None,
+                image_type: Some("vmdk".to_string()),
+                migratable: None,
+                owner_id: "u-operator".to_string(),
+                volume_kind: "data".to_string(),
+            },
+        ),
+    ];
+    for (label, command) in cases {
+        let volume_id = match &command {
+            MutationCommand::DeleteVolume { volume_id, .. } => volume_id.as_str().to_string(),
+            _ => unreachable!("test only constructs DeleteVolume"),
+        };
+        let result = execute_delete(&h, &volume_id, command).await;
+        assert!(
+            matches!(result, Err(RuntimeFailure::InvalidRequest)),
+            "{label} must be refused as InvalidRequest, got {result:?}"
+        );
+    }
+    assert!(
+        h.controller.destroy_calls.lock().unwrap().is_empty(),
+        "no invalid delete may reach the storage seam"
+    );
 }

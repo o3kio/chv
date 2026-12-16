@@ -145,7 +145,7 @@ pub fn normalize_declared_image_type(value: &str) -> Result<&'static str, String
 /// path. A relative path would silently resolve against stord's local
 /// runtime directory instead of the shared export (ADR-031 §2), so both the
 /// locator and the locator-option producers refuse it at this one seam.
-fn validate_nfs_mount_path(mount_path: &str) -> Result<(), String> {
+pub fn validate_nfs_mount_path(mount_path: &str) -> Result<(), String> {
     if mount_path.trim().is_empty() {
         return Err("nfs.mount_path must not be empty".to_string());
     }
@@ -542,6 +542,28 @@ pub trait HostResourceController: Send + Sync + 'static {
         &self,
         source_volume_id: &str,
         clone_name: &str,
+        operation_id: Option<&str>,
+    ) -> Result<(), ChvError>;
+
+    /// Destroy a volume's backing artifact (#1080).
+    ///
+    /// `locator` is the class-dependent carrier locator and `options` is the
+    /// validated class option map (empty for non-`nfs`, the four export
+    /// identity keys for `nfs`). Implementations MUST:
+    ///
+    /// - validate the safe volume id, class, locator/options contract, and
+    ///   path containment/symlink safety before any removal;
+    /// - refuse with [`ChvError::VolumeInUse`] while any live/attached/pending
+    ///   session or unconfirmed NFS lease authority remains;
+    /// - be idempotent when the backing artifact is already absent;
+    /// - never follow symlinks or remove a path outside the approved volume
+    ///   root.
+    async fn destroy_volume(
+        &self,
+        volume_id: &str,
+        backend_class: &str,
+        locator: &str,
+        options: HashMap<String, String>,
         operation_id: Option<&str>,
     ) -> Result<(), ChvError>;
 

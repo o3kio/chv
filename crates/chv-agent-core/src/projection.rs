@@ -81,6 +81,31 @@ impl ProjectingCoreRuntime {
     /// whose VM id disagrees with the durable operation id — in which case no
     /// save happens and the returned `Result` is still unchanged.
     async fn project(&self, entry: &OperationJournalEntry, request: &CanonicalRequest) -> bool {
+        // #1080: a standalone data-volume delete is volume-subject and has no
+        // VM to converge, but the compatibility cache still retains the
+        // volume's local facts (fragment, attachment, handle, generation).
+        // Forget them so telemetry stops reporting a destroyed backing store.
+        if let MutationCommand::DeleteVolume { volume_id, .. } = &request.command {
+            let Some(operation_volume) = entry.operation.volume_id() else {
+                warn!(
+                    operation_id = %entry.operation.id,
+                    "projection: DeleteVolume operation has no volume subject; skipping volume projection"
+                );
+                return false;
+            };
+            if operation_volume.as_str() != volume_id.as_str() {
+                warn!(
+                    operation_id = %entry.operation.id,
+                    command_volume_id = %volume_id.as_str(),
+                    operation_volume_id = %operation_volume.as_str(),
+                    "projection: canonical DeleteVolume volume id disagrees with the durable operation; skipping projection"
+                );
+                return false;
+            }
+            let mut cache = self.cache.lock().await;
+            cache.forget_volume(volume_id.as_str());
+            return true;
+        }
         // Only VM-subject operations project onto the VM axis. A volume-subject
         // snapshot/clone has no VM to converge and must never call
         // `command.vm_id()` unconditionally.
@@ -184,7 +209,8 @@ impl ProjectingCoreRuntime {
             | MutationCommand::DetachNetwork { .. }
             | MutationCommand::SnapshotVm { .. }
             | MutationCommand::SnapshotVolume { .. }
-            | MutationCommand::CloneVolume { .. } => false,
+            | MutationCommand::CloneVolume { .. }
+            | MutationCommand::DeleteVolume { .. } => false,
         }
     }
 }
@@ -1107,5 +1133,155 @@ mod tests {
         wrapper.execute(wrong_envelope).await.unwrap();
         assert_eq!(stub.calls(), 2);
         assert!(!f.cache_path.exists());
+    }
+
+    fn volume_fragment(volume_id: &str, generation: &str) -> crate::cache::DesiredStateFragment {
+        crate::cache::DesiredStateFragment {
+            id: volume_id.to_string(),
+            kind: "volume".to_string(),
+            generation: generation.to_string(),
+            spec_json: b"{}".to_vec(),
+            policy_json: Vec::new(),
+            updated_at: "2024-01-01T00:00:00Z".to_string(),
+            updated_by: "cp".to_string(),
+        }
+    }
+
+    fn delete_volume_command(volume_id: &str) -> MutationCommand {
+        MutationCommand::DeleteVolume {
+            volume_id: cellhv_core_types::VolumeId::new(volume_id).unwrap(),
+            source_generation: ResourceVersion::new(3).unwrap(),
+            expected_generation: ResourceVersion::new(3).unwrap(),
+            backend_class: "local".to_string(),
+            nfs_mount_path: None,
+            nfs_fsid: None,
+            image_type: None,
+            migratable: None,
+            owner_id: "u-operator".to_string(),
+            volume_kind: "data".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_volume_projection_forgets_volume_facts_and_persists() {
+        let f = fixture();
+        {
+            let mut cache = f.cache.lock().await;
+            cache.store_fragment("volume", "vol-del", volume_fragment("vol-del", "4"));
+            cache.store_fragment("volume", "vol-keep", volume_fragment("vol-keep", "2"));
+            cache.observe_generation("volume", "vol-del", "4");
+            cache.observe_generation("volume", "vol-keep", "2");
+            cache
+                .volume_handles
+                .insert("vol-del".to_string(), "handle-del".to_string());
+            cache
+                .volume_handles
+                .insert("vol-keep".to_string(), "handle-keep".to_string());
+            cache.observe_vm_attachment("vm-a", &["vol-del".to_string()], &[]);
+            cache.observe_vm_attachment(
+                "vm-b",
+                &["vol-del".to_string(), "vol-keep".to_string()],
+                &[],
+            );
+        }
+        let stub = Arc::new(StubRuntime::new(vec![Ok(None)]));
+        let wrapper = Arc::new(ProjectingCoreRuntime::new(
+            stub.clone(),
+            f.cache.clone(),
+            f.cache_path.clone(),
+        ));
+        let outcome = wrapper
+            .execute(volume_entry(
+                OperationKind::DeleteVolume,
+                "vol-del",
+                volume_envelope(delete_volume_command("vol-del")),
+            ))
+            .await
+            .unwrap();
+        assert!(outcome.is_none());
+        assert_eq!(stub.calls(), 1);
+        {
+            let cache = f.cache.lock().await;
+            assert!(cache.get_fragment("volume", "vol-del").is_none());
+            assert!(cache.get_generation("volume", "vol-del").is_none());
+            assert!(!cache.volume_handles.contains_key("vol-del"));
+            assert!(cache.vm_attachment_state("vm-a").is_none());
+            let vm_b = cache
+                .vm_attachment_state("vm-b")
+                .expect("vm-b remains attached");
+            assert_eq!(vm_b.volume_ids, vec!["vol-keep".to_string()]);
+            assert_eq!(
+                cache
+                    .get_fragment("volume", "vol-keep")
+                    .map(|fragment| fragment.generation.as_str()),
+                Some("2"),
+                "unrelated volumes must survive the delete projection"
+            );
+            assert_eq!(
+                cache
+                    .get_generation("volume", "vol-keep")
+                    .map(String::as_str),
+                Some("2")
+            );
+            assert!(cache.volume_handles.contains_key("vol-keep"));
+        }
+        let persisted = NodeCache::load(&f.cache_path).await.unwrap();
+        assert!(persisted.get_fragment("volume", "vol-del").is_none());
+        assert!(persisted.get_generation("volume", "vol-del").is_none());
+        assert!(!persisted.volume_handles.contains_key("vol-del"));
+        assert!(persisted.vm_attachment_state("vm-a").is_none());
+        assert!(persisted.get_fragment("volume", "vol-keep").is_some());
+    }
+
+    #[tokio::test]
+    async fn delete_volume_projection_skips_mismatched_or_non_volume_subject() {
+        let f = fixture();
+        {
+            let mut cache = f.cache.lock().await;
+            cache.store_fragment("volume", "vol-del", volume_fragment("vol-del", "4"));
+            cache.observe_generation("volume", "vol-del", "4");
+            cache
+                .volume_handles
+                .insert("vol-del".to_string(), "handle-del".to_string());
+        }
+        let stub = Arc::new(StubRuntime::new(vec![Ok(None), Ok(None)]));
+        let wrapper = Arc::new(ProjectingCoreRuntime::new(
+            stub.clone(),
+            f.cache.clone(),
+            f.cache_path.clone(),
+        ));
+        // Durable operation subject disagrees with the command volume id.
+        wrapper
+            .execute(volume_entry(
+                OperationKind::DeleteVolume,
+                "vol-other",
+                volume_envelope(delete_volume_command("vol-del")),
+            ))
+            .await
+            .unwrap();
+        // A VM-subject journal row carrying a DeleteVolume command is not a
+        // valid volume projection.
+        wrapper
+            .execute(entry(
+                OperationKind::DeleteVolume,
+                "vm-a",
+                volume_envelope(delete_volume_command("vol-del")),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(stub.calls(), 2);
+        assert!(
+            !f.cache_path.exists(),
+            "a skipped projection must not persist a cache snapshot"
+        );
+        let cache = f.cache.lock().await;
+        assert!(cache.get_fragment("volume", "vol-del").is_some());
+        assert_eq!(
+            cache
+                .get_generation("volume", "vol-del")
+                .map(String::as_str),
+            Some("4")
+        );
+        assert!(cache.volume_handles.contains_key("vol-del"));
     }
 }

@@ -190,20 +190,21 @@ const VM_LIFECYCLE_OPS: &[&str] = &[
 /// generation sequence as VM lifecycle operations.
 const VOLUME_ATTACHMENT_OPS: &[&str] = &["AttachVolume", "DetachVolume"];
 /// Operation types whose agent ack reports the EXECUTOR outcome rather than
-/// mere submit acceptance. The three core-managed async execution kinds, plus
+/// mere submit acceptance. The core-managed async execution kinds
+/// (`SnapshotVolume`, `CloneVolume`, `DeleteVolume`, `SnapshotVm`), plus
 /// `StopVm` since #1079: an explicit stop is only successful once the VMM has
 /// actually terminated, so the agent returns `in_progress` until the Core
 /// journal reaches a terminal state.
 ///
 /// This set governs ack handling only. Dispatch-error observation stays
-/// scoped to the three async execution kinds: a StopVm whose RPC failed
+/// scoped to the core-managed async execution kinds: a StopVm whose RPC failed
 /// before the agent could ack keeps the lifecycle family's bounded retry
 /// semantics (and node-removal escalation), while an accepted stop is
 /// observed through journal replay on re-dispatch.
 fn is_execution_acked_operation(operation_type: &str) -> bool {
     matches!(
         operation_type,
-        "SnapshotVolume" | "CloneVolume" | "SnapshotVm" | "StopVm"
+        "SnapshotVolume" | "CloneVolume" | "DeleteVolume" | "SnapshotVm" | "StopVm"
     )
 }
 
@@ -261,15 +262,16 @@ enum CoreOperationObservation {
 /// #947: build the Core-journal read identity for a core-managed execution
 /// operation from the same persisted row data the dispatch uses.
 ///
-/// Returns `None` when the row cannot be bound (not one of the three
+/// Returns `None` when the row cannot be bound (not one of the core-managed
 /// execution kinds, no positive desired generation, empty subject), in which
 /// case the poll must not attempt a read.
 ///
 /// The subject is exactly the dispatch's journal subject: the source volume
 /// for `SnapshotVolume`, the TARGET volume for `CloneVolume` (the target is
 /// `resource_id`; the source rides `correlation_id` and must never be the
-/// read subject), and the VM for `SnapshotVm`. The agent derives the Core
-/// operation id from this identity — the CP never sends it.
+/// read subject), the deleted volume for `DeleteVolume`, and the VM for
+/// `SnapshotVm`. The agent derives the Core operation id from this identity
+/// — the CP never sends it.
 fn core_operation_status_identity(
     row: &AcceptedOperationRow,
 ) -> Option<(
@@ -281,6 +283,7 @@ fn core_operation_status_identity(
     let kind = match row.operation_type.as_str() {
         "SnapshotVolume" => CoreOperationKind::SnapshotVolume,
         "CloneVolume" => CoreOperationKind::CloneVolume,
+        "DeleteVolume" => CoreOperationKind::DeleteVolume,
         "SnapshotVm" => CoreOperationKind::SnapshotVm,
         _ => return None,
     };
@@ -1126,7 +1129,8 @@ const CLAIM_ACCEPTED_OPERATIONS_SQL: &str = r#"
         (SELECT capacity_bytes FROM volumes WHERE volume_id = operations.resource_id) AS volume_capacity_bytes,
         (SELECT image_type FROM volumes WHERE volume_id = operations.resource_id) AS volume_image_type,
         (SELECT migratable FROM volumes WHERE volume_id = operations.resource_id) AS volume_migratable,
-        (SELECT volume_kind FROM volumes WHERE volume_id = operations.resource_id) AS volume_kind
+        (SELECT volume_kind FROM volumes WHERE volume_id = operations.resource_id) AS volume_kind,
+        (SELECT owner_id FROM volumes WHERE volume_id = operations.resource_id) AS volume_owner_id
 "#;
 
 /// #1081: retry-claim counterpart of [`CLAIM_ACCEPTED_OPERATIONS_SQL`], with
@@ -1172,7 +1176,8 @@ const CLAIM_RETRY_OPERATIONS_SQL: &str = r#"
         (SELECT capacity_bytes FROM volumes WHERE volume_id = operations.resource_id) AS volume_capacity_bytes,
         (SELECT image_type FROM volumes WHERE volume_id = operations.resource_id) AS volume_image_type,
         (SELECT migratable FROM volumes WHERE volume_id = operations.resource_id) AS volume_migratable,
-        (SELECT volume_kind FROM volumes WHERE volume_id = operations.resource_id) AS volume_kind
+        (SELECT volume_kind FROM volumes WHERE volume_id = operations.resource_id) AS volume_kind,
+        (SELECT owner_id FROM volumes WHERE volume_id = operations.resource_id) AS volume_owner_id
 "#;
 
 impl Orchestrator {
@@ -1647,10 +1652,25 @@ impl Orchestrator {
         // switches to the degraded cadence once the execution window
         // is exceeded. The deterministic arms above (Unimplemented,
         // StaleGenerationRefused, superseded intent) still terminalise.
+        // #1080: DeleteVolume joins the observation family for unexpected
+        // dispatch errors, but the dispatch arm's pre-send fail-closed
+        // refusals (missing/unsafe provenance, live lease, stale NFS export
+        // facts) provably never reached the agent. Those keep the generic
+        // bounded-retry arm so their typed code and backoff stay visible
+        // while the operator fixes the cause.
+        let delete_volume_pre_send_refusal = row.operation_type == "DeleteVolume"
+            && (matches!(
+                e,
+                ChvError::InvalidArgument { .. } | ChvError::LeaseRefused { .. }
+            ) || matches!(
+                e,
+                ChvError::BackendUnavailable { backend, .. } if backend == "nfs"
+            ));
         if !lane.is_supervised()
+            && !delete_volume_pre_send_refusal
             && matches!(
                 row.operation_type.as_str(),
-                "SnapshotVolume" | "CloneVolume" | "SnapshotVm"
+                "SnapshotVolume" | "CloneVolume" | "DeleteVolume" | "SnapshotVm"
             )
         {
             if let Err(poll_err) = self
@@ -4135,6 +4155,39 @@ impl Orchestrator {
             // stays on the retry curve while an operator fixes a
             // transient mount problem instead of terminalising.
             "DeleteVolume" => {
+                // #1080: Core-managed delete is delete-only for standalone
+                // `data` volumes. Require durable ownership/kind provenance at
+                // dispatch and forward it to the agent, which re-validates it
+                // (defense in depth: the agent never trusts CP guards alone).
+                let owner_id = row
+                    .volume_owner_id
+                    .as_deref()
+                    .filter(|owner| {
+                        let owner = *owner;
+                        !owner.trim().is_empty()
+                            && owner != "."
+                            && owner != ".."
+                            && !owner.contains(['/', '\\', '\0'])
+                    })
+                    .ok_or_else(|| ChvError::InvalidArgument {
+                        field: "owner_id".to_string(),
+                        reason: format!(
+                            "DeleteVolume operation {} has no safe owner_id provenance; refusing the destroy",
+                            row.operation_id
+                        ),
+                    })?
+                    .to_string();
+                let volume_kind = row.volume_kind.as_deref().unwrap_or_default();
+                if volume_kind != "data" {
+                    return Err(ChvError::InvalidArgument {
+                        field: "volume_kind".to_string(),
+                        reason: format!(
+                            "DeleteVolume operation {} targets volume_kind '{}', but core-managed delete is only supported for 'data' volumes",
+                            row.operation_id, volume_kind
+                        ),
+                    });
+                }
+                let volume_kind = volume_kind.to_string();
                 // Contract §4 rule 10: the caller-supplied expected
                 // generation must reach the agent, which requires equality
                 // with the generation it last observed. An operation without
@@ -4151,6 +4204,76 @@ impl Orchestrator {
                             row.operation_id
                         ),
                     })?;
+                // #1080 F1: recheck the durable tombstone and generation
+                // expectations at dispatch time, not only at BFF accept.
+                // A legitimate accepted delete wrote
+                // `volume_desired_state.desired_status = 'Deleting'` with a
+                // newly reserved desired generation strictly greater than the
+                // caller's pre-delete `expected_generation`, while the
+                // operation carries that same new desired generation. A
+                // replay observes the same tombstone because the accept
+                // idempotency key returns before mutating or bumping again.
+                // Any missing/mismatched tombstone or generation is refused
+                // before the agent RPC (pre-send), so a stale/buggy row can
+                // never authorize a destroy.
+                let operation_generation = row
+                    .desired_generation
+                    .filter(|generation| *generation > 0)
+                    .ok_or_else(|| ChvError::InvalidArgument {
+                        field: "desired_generation".to_string(),
+                        reason: format!(
+                            "DeleteVolume operation {} has no positive desired_generation",
+                            row.operation_id
+                        ),
+                    })?;
+                if operation_generation <= i64::try_from(expected_generation).unwrap_or(i64::MAX) {
+                    return Err(ChvError::InvalidArgument {
+                        field: "expected_generation".to_string(),
+                        reason: format!(
+                            "DeleteVolume operation {} expected_generation {} must be older than its tombstone desired_generation {}",
+                            row.operation_id, expected_generation, operation_generation
+                        ),
+                    });
+                }
+                let desired_row: Option<(Option<String>, Option<i64>)> = sqlx::query_as(
+                    "SELECT desired_status, desired_generation \
+                     FROM volume_desired_state WHERE volume_id = ?",
+                )
+                .bind(&row.resource_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| ChvError::Internal {
+                    reason: format!(
+                        "failed to recheck volume_desired_state for delete of {}: {e}",
+                        row.resource_id
+                    ),
+                })?;
+                let (desired_status, desired_generation) =
+                    desired_row.ok_or_else(|| ChvError::InvalidArgument {
+                        field: "volume_desired_state".to_string(),
+                        reason: format!(
+                            "DeleteVolume operation {} has no volume_desired_state tombstone row",
+                            row.operation_id
+                        ),
+                    })?;
+                if desired_status.as_deref() != Some("Deleting") {
+                    return Err(ChvError::InvalidArgument {
+                        field: "volume_desired_state.desired_status".to_string(),
+                        reason: format!(
+                            "DeleteVolume operation {} requires desired_status 'Deleting', found {:?}",
+                            row.operation_id, desired_status
+                        ),
+                    });
+                }
+                if desired_generation != Some(operation_generation) {
+                    return Err(ChvError::InvalidArgument {
+                        field: "volume_desired_state.desired_generation".to_string(),
+                        reason: format!(
+                            "DeleteVolume operation {} tombstone desired_generation {:?} does not match operation desired_generation {}",
+                            row.operation_id, desired_generation, operation_generation
+                        ),
+                    });
+                }
                 // D-CL1 / contract §4 rule 10 defense in depth: the BFF
                 // accept gate reads `volume_lease` and writes
                 // `desired_status = 'Deleting'` in the same `BEGIN IMMEDIATE`
@@ -4270,6 +4393,8 @@ impl Orchestrator {
                         row.volume_storage_class.as_deref(),
                         nfs_spec.as_ref(),
                         expected_generation,
+                        &owner_id,
+                        &volume_kind,
                     )
                     .await
             }
@@ -4599,7 +4724,7 @@ impl Orchestrator {
                 // B1: the ack status is a SUBMIT result for the synchronous
                 // lifecycle verbs (the agent journaled/accepted the intent)
                 // and an EXECUTION result for the core-managed async family
-                // (`snapshot_volume`/`clone_volume`/`snapshot_vm`). The latter
+                // (`snapshot_volume`/`clone_volume`/`delete_volume`/`snapshot_vm`). The latter
                 // report `in_progress` until the Core executor reaches a
                 // terminal state; only `ok` (Succeeded) or `failed` may write
                 // a terminal CP row. A terminal Core failure carries its typed
@@ -4862,7 +4987,7 @@ impl Orchestrator {
                 // via `terminalise_if_superseded` below.
                 if matches!(
                     row.operation_type.as_str(),
-                    "SnapshotVolume" | "CloneVolume" | "SnapshotVm"
+                    "SnapshotVolume" | "CloneVolume" | "DeleteVolume" | "SnapshotVm"
                 ) && !matches!(
                     e,
                     ChvError::Unimplemented { .. } | ChvError::StaleGenerationRefused { .. }
@@ -7270,6 +7395,11 @@ struct AcceptedOperationRow {
     /// locator as the #513 create carrier's — the same
     /// single-round-trip discipline as the class and capacity.
     volume_kind: Option<String>,
+    /// #1080: the volume's durable owner, resolved in the same claim
+    /// statement so Core-managed delete dispatch can refuse missing
+    /// provenance and forward it to the agent. NULL for non-volume rows and
+    /// for unstamped volumes.
+    volume_owner_id: Option<String>,
 }
 
 /// Derive the desired-topology revert for a terminal Attach/Detach failure
@@ -7768,22 +7898,43 @@ mod tests {
         operation_type: &str,
         requested_at: &str,
     ) {
+        let (desired_generation, expected_generation) = if operation_type == "DeleteVolume" {
+            (2, 1)
+        } else {
+            (1, 1)
+        };
         sqlx::query(
             "INSERT INTO operations \
              (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
               desired_generation, expected_generation, requested_at, updated_at) \
-             VALUES (?, ?, ?, ?, ?, 'Accepted', 1, 1, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, 'Accepted', ?, ?, ?, ?)",
         )
         .bind(operation_id)
         .bind(format!("idem-{operation_id}"))
         .bind(resource_kind)
         .bind(resource_id)
         .bind(operation_type)
+        .bind(desired_generation)
+        .bind(expected_generation)
         .bind(requested_at)
         .bind(requested_at)
         .execute(pool)
         .await
         .expect("insert operation");
+        if operation_type == "DeleteVolume" {
+            // Mirror the BFF accept transaction's tombstone for the delete
+            // dispatch-time recheck.
+            sqlx::query(
+                "INSERT OR IGNORE INTO volume_desired_state \
+                 (volume_id, desired_generation, desired_status, attached_vm_id) \
+                 VALUES (?, ?, 'Deleting', NULL)",
+            )
+            .bind(resource_id)
+            .bind(desired_generation)
+            .execute(pool)
+            .await
+            .expect("seed delete tombstone");
+        }
     }
 
     /// #1081: seed one volume Attach/Detach operation with the durable
@@ -7846,6 +7997,7 @@ mod tests {
             volume_image_type: None,
             volume_migratable: None,
             volume_kind: None,
+            volume_owner_id: None,
         }
     }
 
@@ -7936,6 +8088,7 @@ mod tests {
             volume_image_type: None,
             volume_migratable: None,
             volume_kind: None,
+            volume_owner_id: None,
         }
     }
 
@@ -8191,6 +8344,7 @@ mod tests {
             volume_image_type: None,
             volume_migratable: None,
             volume_kind: None,
+            volume_owner_id: None,
         };
         orchestrator
             .revert_volume_topology_after_failed_dispatch(&row)
@@ -8255,6 +8409,7 @@ mod tests {
             volume_image_type: None,
             volume_migratable: None,
             volume_kind: None,
+            volume_owner_id: None,
         };
         orchestrator
             .revert_volume_topology_after_failed_dispatch(&row)
@@ -8305,6 +8460,7 @@ mod tests {
             volume_image_type: None,
             volume_migratable: None,
             volume_kind: None,
+            volume_owner_id: None,
         };
         orchestrator
             .revert_volume_topology_after_failed_dispatch(&row)
@@ -8373,6 +8529,7 @@ mod tests {
             volume_image_type: None,
             volume_migratable: None,
             volume_kind: None,
+            volume_owner_id: None,
         };
         let applied = orchestrator
             .complete_terminal_and_clear_snapshot_intent(
@@ -8571,6 +8728,7 @@ mod tests {
             volume_image_type: None,
             volume_migratable: None,
             volume_kind: None,
+            volume_owner_id: None,
         };
         let applied = orchestrator
             .complete_terminal_and_clear_snapshot_intent(
@@ -8658,6 +8816,7 @@ mod tests {
             volume_image_type: None,
             volume_migratable: None,
             volume_kind: None,
+            volume_owner_id: None,
         };
         orchestrator
             .dispatch_operation(&row)
@@ -9793,6 +9952,7 @@ mod tests {
             volume_image_type: None,
             volume_migratable: None,
             volume_kind: None,
+            volume_owner_id: None,
         };
         orchestrator
             .mark_stale_generation(
@@ -12540,6 +12700,7 @@ mod tests {
             volume_image_type: None,
             volume_migratable: None,
             volume_kind: None,
+            volume_owner_id: None,
         };
         test_orchestrator(&pool, "/tmp/payload-terminal-{node_id}.sock")
             .fail_missing_dispatch_payload(&row, crate::dispatch_payload::RESIZE_SIZE_PREFIX)
@@ -13316,9 +13477,9 @@ mod tests {
         // schedulability gate is deliberately NOT joined (the
         // create arm's placement discipline does not apply).
         sqlx::query(
-            "INSERT INTO volumes (volume_id, node_id, display_name, capacity_bytes, storage_class) \
-             VALUES ('vol-dl-lvm', 'node-dl', 'Vol vol-dl-lvm', 1073741824, 'lvm'), \
-                     ('vol-dl-bare', 'node-dl', 'Vol vol-dl-bare', 536870912, NULL)",
+            "INSERT INTO volumes (volume_id, node_id, display_name, owner_id, capacity_bytes, storage_class, volume_kind) \
+             VALUES ('vol-dl-lvm', 'node-dl', 'Vol vol-dl-lvm', 'u-operator', 1073741824, 'lvm', 'data'), \
+                     ('vol-dl-bare', 'node-dl', 'Vol vol-dl-bare', 'u-operator', 536870912, NULL, 'data')",
         )
         .execute(&pool)
         .await
@@ -13328,7 +13489,7 @@ mod tests {
                 "INSERT INTO operations \
                  (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
                   desired_generation, expected_generation, requested_at, updated_at) \
-                 VALUES (?, ?, 'Volume', ?, 'DeleteVolume', 'Accepted', 1, 1, \
+                 VALUES (?, ?, 'Volume', ?, 'DeleteVolume', 'Accepted', 2, 1, \
                   '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
             )
             .bind(op_id)
@@ -13337,6 +13498,15 @@ mod tests {
             .execute(&pool)
             .await
             .expect("seed delete-volume op");
+            sqlx::query(
+                "INSERT INTO volume_desired_state \
+                 (volume_id, desired_generation, desired_status, attached_vm_id) \
+                 VALUES (?, 2, 'Deleting', NULL)",
+            )
+            .bind(volume_id)
+            .execute(&pool)
+            .await
+            .expect("seed delete-volume tombstone");
         }
 
         let dir = tempfile::tempdir().unwrap();
@@ -13391,6 +13561,11 @@ mod tests {
             "",
             "a NULL-class volume's delete must carry the empty class — no materialized \"local\""
         );
+        // #1080: durable provenance rides the carrier to the agent.
+        for call in &calls {
+            assert_eq!(call.owner_id, "u-operator");
+            assert_eq!(call.volume_kind, "data");
+        }
         // E07.2c: a non-nfs delete carries EMPTY spec bytes, so the
         // request is on-the-wire identical to the pre-E07 shape.
         assert!(
@@ -13518,8 +13693,8 @@ mod tests {
         let pool = create_test_pool().await;
         seed_node(&pool, "node-bf").await;
         sqlx::query(
-            "INSERT INTO volumes (volume_id, node_id, display_name, capacity_bytes, storage_class) \
-             VALUES ('vol-bf', 'node-bf', 'Vol vol-bf', 1073741824, 'lvm')",
+            "INSERT INTO volumes (volume_id, node_id, display_name, owner_id, capacity_bytes, storage_class, volume_kind) \
+             VALUES ('vol-bf', 'node-bf', 'Vol vol-bf', 'u-operator', 1073741824, 'lvm', 'data')",
         )
         .execute(&pool)
         .await
@@ -13534,6 +13709,14 @@ mod tests {
         .execute(&pool)
         .await
         .expect("seed delete op");
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id) \
+             VALUES ('vol-bf', 8, 'Deleting', NULL)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed delete tombstone");
 
         let dir = tempfile::tempdir().unwrap();
         let pattern = dir
@@ -13629,8 +13812,8 @@ mod tests {
         .expect("seed nfs inventory");
         sqlx::query(
             "INSERT INTO volumes \
-             (volume_id, node_id, display_name, capacity_bytes, storage_class, image_type, migratable) \
-             VALUES ('vol-dl-nfs', 'node-dlnfs', 'Vol vol-dl-nfs', 1024, 'nfs', 'raw', 1)",
+             (volume_id, node_id, display_name, owner_id, capacity_bytes, storage_class, image_type, migratable, volume_kind) \
+             VALUES ('vol-dl-nfs', 'node-dlnfs', 'Vol vol-dl-nfs', 'u-operator', 1024, 'nfs', 'raw', 1, 'data')",
         )
         .execute(&pool)
         .await
@@ -13733,8 +13916,8 @@ mod tests {
         .expect("seed nfs inventory");
         sqlx::query(
             "INSERT INTO volumes \
-             (volume_id, node_id, display_name, capacity_bytes, storage_class, image_type, migratable) \
-             VALUES ('vol-dl-nfs2', 'node-dlnfs2', 'Vol vol-dl-nfs2', 1024, 'nfs', 'raw', 1)",
+             (volume_id, node_id, display_name, owner_id, capacity_bytes, storage_class, image_type, migratable, volume_kind) \
+             VALUES ('vol-dl-nfs2', 'node-dlnfs2', 'Vol vol-dl-nfs2', 'u-operator', 1024, 'nfs', 'raw', 1, 'data')",
         )
         .execute(&pool)
         .await
@@ -13812,6 +13995,13 @@ mod tests {
         seed_node(&pool, "node-dl-lease").await;
         seed_node(&pool, "node-holder").await;
         seed_volume(&pool, "vol-dl-lease", "node-dl-lease").await;
+        sqlx::query(
+            "UPDATE volumes SET owner_id = 'u-operator', volume_kind = 'data' \
+             WHERE volume_id = 'vol-dl-lease'",
+        )
+        .execute(&pool)
+        .await
+        .expect("stamp delete provenance");
         seed_accepted_op(
             &pool,
             "op-dl-lease",
@@ -13884,19 +14074,528 @@ mod tests {
         );
     }
 
-    /// #522 DP10 (the CP half of the core-managed posture): an agent
-    /// refusing the delete with gRPC `Unimplemented` (the fail-closed
-    /// core-managed gate) takes the operation terminal on the FIRST
-    /// dispatch — `Failed`/`UNSUPPORTED_BY_AGENT` carrying the agent's
-    /// refusal text, zero retries — the #378 §7 fast-fail machinery,
-    /// pinned on the new arm (the create arm's twin).
+    /// #1080: Core-managed delete is delete-only for standalone `data`
+    /// volumes. Missing/unsafe owner provenance or a non-data kind refuses at
+    /// dispatch before any agent RPC. These are pre-send refusals, so they
+    /// stay on the ordinary bounded-retry arm (typed code, retry_count=1)
+    /// instead of entering the unknown-execution observation family.
+    #[tokio::test]
+    async fn delete_volume_dispatch_refuses_missing_unsafe_owner_and_non_data_provenance() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-dl-prov").await;
+        sqlx::query(
+            "INSERT INTO volumes \
+             (volume_id, node_id, display_name, owner_id, capacity_bytes, storage_class, volume_kind) \
+             VALUES ('vol-dl-noowner', 'node-dl-prov', 'Vol noowner', NULL, 1024, 'local', 'data'), \
+                    ('vol-dl-badowner', 'node-dl-prov', 'Vol badowner', '../u-operator', 1024, 'local', 'data'), \
+                    ('vol-dl-root', 'node-dl-prov', 'Vol root', 'u-operator', 1024, 'local', 'root')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed provenance volumes");
+        let cases = [
+            ("op-dl-noowner", "vol-dl-noowner", "owner_id"),
+            ("op-dl-badowner", "vol-dl-badowner", "owner_id"),
+            ("op-dl-root", "vol-dl-root", "volume_kind"),
+        ];
+        for (op_id, volume_id, _) in cases {
+            seed_accepted_op(
+                &pool,
+                op_id,
+                "Volume",
+                volume_id,
+                "DeleteVolume",
+                "2026-01-01T00:00:00Z",
+            )
+            .await;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        spawn_mock_lifecycle_agent(&pattern, "node-dl-prov", agent.clone());
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("tick");
+
+        assert!(
+            agent.delete_calls.lock().unwrap().is_empty(),
+            "no agent destroy RPC may be sent without safe data-volume provenance"
+        );
+        for (op_id, _, field) in cases {
+            let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+                op_row(&pool, op_id).await;
+            assert_eq!(
+                status, "RetryPending",
+                "{op_id}: a pre-send provenance refusal stays retryable"
+            );
+            assert_eq!(
+                error_code.as_deref(),
+                Some("AGENT_REJECTED"),
+                "{op_id}: the ordinary dispatch-retry path owns pre-send refusals"
+            );
+            let message = error_message.unwrap_or_default();
+            assert!(
+                message.contains(field),
+                "{op_id}: refusal must name the missing/invalid {field}: {message:?}"
+            );
+            assert_eq!(retry_count, 1, "{op_id}: the retry budget advances once");
+            assert!(next_retry_at.is_some(), "{op_id}: retry must be scheduled");
+            assert_eq!(completed_at, None, "{op_id}: never terminalised");
+        }
+    }
+
+    /// #1080 F1: the DeleteVolume dispatch-time recheck refuses a missing or
+    /// inconsistent tombstone, mismatched generation, or expected_generation
+    /// that is not older than the tombstone generation — all pre-send, with
+    /// no agent destroy RPC.
+    #[tokio::test]
+    async fn delete_volume_dispatch_rechecks_tombstone_and_generation_before_agent() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-dl-recheck").await;
+        sqlx::query(
+            "INSERT INTO volumes \
+             (volume_id, node_id, display_name, owner_id, capacity_bytes, storage_class, volume_kind) \
+             VALUES \
+                ('vol-r-notomb', 'node-dl-recheck', 'Vol notomb', 'u-operator', 1024, 'local', 'data'), \
+                ('vol-r-status', 'node-dl-recheck', 'Vol status', 'u-operator', 1024, 'local', 'data'), \
+                ('vol-r-gen', 'node-dl-recheck', 'Vol gen', 'u-operator', 1024, 'local', 'data'), \
+                ('vol-r-order', 'node-dl-recheck', 'Vol order', 'u-operator', 1024, 'local', 'data'), \
+                ('vol-r-zero', 'node-dl-recheck', 'Vol zero', 'u-operator', 1024, 'local', 'data')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed recheck volumes");
+
+        let seed_op = |op_id: &'static str,
+                       volume_id: &'static str,
+                       desired: Option<i64>,
+                       expected: Option<i64>| {
+            let pool = pool.clone();
+            async move {
+                sqlx::query(
+                    "INSERT INTO operations \
+                     (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
+                      desired_generation, expected_generation, requested_at, updated_at) \
+                     VALUES (?, ?, 'Volume', ?, 'DeleteVolume', 'Accepted', ?, ?, \
+                      '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                )
+                .bind(op_id)
+                .bind(format!("idem-{op_id}"))
+                .bind(volume_id)
+                .bind(desired)
+                .bind(expected)
+                .execute(&pool)
+                .await
+                .expect("seed recheck operation");
+            }
+        };
+        seed_op("op-r-notomb", "vol-r-notomb", Some(2), Some(1)).await;
+        seed_op("op-r-status", "vol-r-status", Some(2), Some(1)).await;
+        seed_op("op-r-gen", "vol-r-gen", Some(2), Some(1)).await;
+        seed_op("op-r-order", "vol-r-order", Some(2), Some(2)).await;
+        seed_op("op-r-zero", "vol-r-zero", Some(0), Some(1)).await;
+
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id) \
+             VALUES \
+                ('vol-r-status', 2, 'Available', NULL), \
+                ('vol-r-gen', 3, 'Deleting', NULL), \
+                ('vol-r-order', 2, 'Deleting', NULL), \
+                ('vol-r-zero', 0, 'Deleting', NULL)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed recheck tombstones");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        spawn_mock_lifecycle_agent(&pattern, "node-dl-recheck", agent.clone());
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("tick");
+
+        assert!(
+            agent.delete_calls.lock().unwrap().is_empty(),
+            "an inconsistent tombstone/generation must never dispatch a destroy"
+        );
+        for (op_id, expected_message) in [
+            ("op-r-notomb", "no volume_desired_state tombstone row"),
+            ("op-r-status", "requires desired_status 'Deleting'"),
+            ("op-r-gen", "does not match operation desired_generation"),
+            (
+                "op-r-order",
+                "must be older than its tombstone desired_generation",
+            ),
+            ("op-r-zero", "has no positive desired_generation"),
+        ] {
+            let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+                op_row(&pool, op_id).await;
+            assert_eq!(
+                status, "RetryPending",
+                "{op_id}: a pre-send recheck refusal stays retryable"
+            );
+            assert_eq!(
+                error_code.as_deref(),
+                Some("AGENT_REJECTED"),
+                "{op_id}: ordinary dispatch-retry classification"
+            );
+            let message = error_message.unwrap_or_default();
+            assert!(
+                message.contains(expected_message),
+                "{op_id}: expected {expected_message:?} in {message:?}"
+            );
+            assert_eq!(retry_count, 1, "{op_id}: retry budget advances once");
+            assert!(next_retry_at.is_some(), "{op_id}: retry scheduled");
+            assert_eq!(completed_at, None, "{op_id}: never terminalised");
+        }
+    }
+
+    /// #1080: a core-managed DeleteVolume ack while the Core executor is
+    /// running is `in_progress`: the row stays non-terminal, the retry budget
+    /// is untouched, and the exact same operation id is replayed. A later
+    /// terminal `ok` completes the tombstone and clears attachment evidence
+    /// and legacy observed fields while converging the observed row to
+    /// `Deleted`.
+    #[tokio::test]
+    async fn delete_volume_in_progress_ack_replays_and_terminal_success_cleans_observed_state() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-dlv").await;
+        seed_vm(&pool, "vm-dlv", "node-dlv").await;
+        seed_volume(&pool, "vol-dlv", "node-dlv").await;
+        sqlx::query(
+            "UPDATE volumes SET owner_id = 'u-operator', volume_kind = 'data' \
+             WHERE volume_id = 'vol-dlv'",
+        )
+        .execute(&pool)
+        .await
+        .expect("stamp delete provenance");
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id) \
+             VALUES ('vol-dlv', 2, 'Deleting', NULL)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed volume desired state");
+        sqlx::query(
+            "INSERT INTO volume_observed_state \
+             (volume_id, observed_generation, runtime_status, attached_vm_id, \
+              legacy_observed_generation, legacy_runtime_status, legacy_attached_vm_id) \
+             VALUES ('vol-dlv', 1, 'Attached', 'vm-dlv', 1, 'Attached', 'vm-dlv')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed observed state with legacy fallback");
+        sqlx::query(
+            "INSERT INTO volume_attachment_observed_state \
+             (volume_id, source_node_id, observed_generation, runtime_status, attached_vm_id) \
+             VALUES ('vol-dlv', 'node-dlv', 1, 'Attached', 'vm-dlv')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed per-source attachment observation");
+        seed_accepted_op(
+            &pool,
+            "op-dlv",
+            "Volume",
+            "vol-dlv",
+            "DeleteVolume",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_ack(
+            "delete_volume",
+            chv_common::ACK_STATUS_IN_PROGRESS,
+            "",
+            "core operation is Running",
+        );
+        spawn_mock_lifecycle_agent(&pattern, "node-dlv", agent.clone());
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("poll tick");
+
+        let (status, error_code, _, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, "op-dlv").await;
+        assert_eq!(
+            status, "RetryPending",
+            "in_progress keeps the delete non-terminal"
+        );
+        assert_eq!(error_code, None);
+        assert_eq!(
+            retry_count, 0,
+            "polling a live executor must not consume the dispatch budget"
+        );
+        assert!(next_retry_at.is_some(), "a poll re-dispatch is scheduled");
+        assert_eq!(completed_at, None);
+        let calls = agent.delete_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].volume_id, "vol-dlv");
+        assert_eq!(calls[0].expected_generation, 1);
+        assert_eq!(calls[0].owner_id, "u-operator");
+        assert_eq!(calls[0].volume_kind, "data");
+        let observed: (i64, String, Option<String>) = sqlx::query_as(
+            "SELECT observed_generation, runtime_status, attached_vm_id \
+             FROM volume_observed_state WHERE volume_id = 'vol-dlv'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("observed state still present");
+        assert_eq!(
+            (observed.0, observed.1.as_str(), observed.2.as_deref()),
+            (1, "Attached", Some("vm-dlv")),
+            "an in-flight delete must not clear the live attachment observation"
+        );
+
+        agent.set_ack(
+            "delete_volume",
+            chv_common::ACK_STATUS_OK,
+            "",
+            "volume deleted",
+        );
+        backdate_next_retry_at(&pool, "op-dlv").await;
+        orchestrator.tick().await.expect("terminal tick");
+
+        let (status, error_code, _, retry_count, _, completed_at) = op_row(&pool, "op-dlv").await;
+        assert_eq!(status, "Succeeded");
+        assert_eq!(error_code, None);
+        assert_eq!(retry_count, 0);
+        assert!(completed_at.is_some());
+        let calls = agent.delete_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2, "the same operation was re-dispatched");
+        assert_eq!(
+            calls[1]
+                .meta
+                .as_ref()
+                .map(|meta| meta.operation_id.as_str()),
+            calls[0]
+                .meta
+                .as_ref()
+                .map(|meta| meta.operation_id.as_str()),
+            "re-dispatch must replay the same operation id"
+        );
+        let observed: (
+            i64,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = sqlx::query_as(
+            "SELECT observed_generation, runtime_status, attached_vm_id, health_status, \
+                    legacy_observed_generation, legacy_runtime_status \
+             FROM volume_observed_state WHERE volume_id = 'vol-dlv'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("observed tombstone state");
+        assert_eq!(
+            observed.0, 2,
+            "the delete tombstone stamps the operation's desired generation"
+        );
+        assert_eq!(observed.1, "Deleted");
+        assert_eq!(observed.2, None);
+        assert_eq!(observed.3, None);
+        assert_eq!(
+            (observed.4, observed.5),
+            (None, None),
+            "the tombstone must clear legacy observed fallback fields"
+        );
+        let attachment_rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM volume_attachment_observed_state WHERE volume_id = 'vol-dlv'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("count attachment observations");
+        assert_eq!(
+            attachment_rows, 0,
+            "per-source attachment evidence is removed for a deleted volume"
+        );
+        let volume_rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM volumes WHERE volume_id = 'vol-dlv'")
+                .fetch_one(&pool)
+                .await
+                .expect("count volume tombstone");
+        let desired_rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM volume_desired_state WHERE volume_id = 'vol-dlv'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("count desired tombstone");
+        assert_eq!(
+            (volume_rows, desired_rows),
+            (1, 1),
+            "the volume row and desired row remain tombstones for live_volumes exclusion"
+        );
+    }
+
+    /// #1080: a post-send RPC failure for DeleteVolume leaves execution state
+    /// unknown, so the operation must enter Core observation (retry_count=0,
+    /// re-scheduled poll) rather than consume the dispatch failure budget.
+    #[tokio::test]
+    async fn delete_volume_dispatch_error_keeps_observing_without_burning_budget() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-dl-err").await;
+        seed_volume(&pool, "vol-dl-err", "node-dl-err").await;
+        sqlx::query(
+            "UPDATE volumes SET owner_id = 'u-operator', volume_kind = 'data' \
+             WHERE volume_id = 'vol-dl-err'",
+        )
+        .execute(&pool)
+        .await
+        .expect("stamp delete provenance");
+        seed_accepted_op(
+            &pool,
+            "op-dl-err",
+            "Volume",
+            "vol-dl-err",
+            "DeleteVolume",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let mut agent = mock_lifecycle_agent();
+        agent.delete_status = tonic::Status::unavailable("agent restarting");
+        spawn_mock_lifecycle_agent(&pattern, "node-dl-err", agent.clone());
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("observation tick");
+
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, "op-dl-err").await;
+        assert_eq!(status, "RetryPending");
+        assert_eq!(error_code, None);
+        assert_eq!(
+            retry_count, 0,
+            "unknown execution state must not consume the dispatch budget"
+        );
+        assert!(next_retry_at.is_some(), "the poll is rescheduled");
+        assert_eq!(completed_at, None);
+        assert!(
+            error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("unknown"),
+            "the observation row names the unknown execution state: {error_message:?}"
+        );
+        assert_eq!(
+            agent.delete_calls.lock().unwrap().len(),
+            1,
+            "the RPC was sent once before its result was lost"
+        );
+    }
+
+    /// #1080: a terminal failure ack for DeleteVolume lands Failed with the
+    /// agent's typed cause and leaves no observed-state deletion tombstone.
+    #[tokio::test]
+    async fn delete_volume_terminal_failure_lands_with_typed_cause() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-dl-fail").await;
+        seed_volume(&pool, "vol-dl-fail", "node-dl-fail").await;
+        sqlx::query(
+            "UPDATE volumes SET owner_id = 'u-operator', volume_kind = 'data' \
+             WHERE volume_id = 'vol-dl-fail'",
+        )
+        .execute(&pool)
+        .await
+        .expect("stamp delete provenance");
+        seed_accepted_op(
+            &pool,
+            "op-dl-fail",
+            "Volume",
+            "vol-dl-fail",
+            "DeleteVolume",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_ack(
+            "delete_volume",
+            chv_common::ACK_STATUS_FAILED,
+            "VOLUME_IN_USE",
+            "an open stord session remains for vol-dl-fail",
+        );
+        spawn_mock_lifecycle_agent(&pattern, "node-dl-fail", agent.clone());
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("tick");
+
+        let (status, error_code, error_message, retry_count, _, completed_at) =
+            op_row(&pool, "op-dl-fail").await;
+        assert_eq!(status, "Failed");
+        assert_eq!(error_code.as_deref(), Some("VOLUME_IN_USE"));
+        assert!(
+            error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("open stord session"),
+            "the agent's cause must be retained: {error_message:?}"
+        );
+        assert_eq!(retry_count, 0);
+        assert!(completed_at.is_some());
+        assert_eq!(agent.delete_calls.lock().unwrap().len(), 1);
+        let observed: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM volume_observed_state WHERE volume_id = 'vol-dl-fail'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("count observed rows");
+        assert_eq!(
+            observed, 0,
+            "a failed delete must not converge an observed Deleted tombstone"
+        );
+    }
+
+    /// An agent that does not implement `delete_volume` refuses with gRPC
+    /// `Unimplemented`; that deterministic refusal takes the operation
+    /// terminal on the FIRST dispatch — `Failed`/`UNSUPPORTED_BY_AGENT`
+    /// carrying the agent's refusal text, zero retries — the #378 §7
+    /// fast-fail machinery, pinned on the delete arm. (#1080: core-managed
+    /// nodes no longer return this refusal; their delete is a Core
+    /// execution operation.)
     #[tokio::test]
     async fn delete_volume_dispatch_refusal_fails_fast_without_retry() {
         let pool = create_test_pool().await;
         seed_node(&pool, "node-dl2").await;
         sqlx::query(
-            "INSERT INTO volumes (volume_id, node_id, display_name, capacity_bytes) \
-             VALUES ('vol-dl-cm', 'node-dl2', 'Vol vol-dl-cm', 1024)",
+            "INSERT INTO volumes (volume_id, node_id, display_name, owner_id, capacity_bytes, volume_kind) \
+             VALUES ('vol-dl-cm', 'node-dl2', 'Vol vol-dl-cm', 'u-operator', 1024, 'data')",
         )
         .execute(&pool)
         .await
@@ -13906,11 +14605,19 @@ mod tests {
              (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
               desired_generation, expected_generation, requested_at, updated_at) \
              VALUES ('op-dl-cm', 'idem-op-dl-cm', 'Volume', 'vol-dl-cm', 'DeleteVolume', \
-              'Accepted', 1, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+              'Accepted', 2, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
         )
         .execute(&pool)
         .await
         .expect("seed delete op");
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id) \
+             VALUES ('vol-dl-cm', 2, 'Deleting', NULL)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed delete tombstone");
 
         let dir = tempfile::tempdir().unwrap();
         let pattern = dir
@@ -13938,7 +14645,7 @@ mod tests {
             create_status: tonic::Status::ok(""),
             delete_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             delete_status: tonic::Status::unimplemented(
-                "delete_volume is unsupported in core-managed mode",
+                "delete_volume is not implemented by this agent",
             ),
             ..MockLifecycleAgent::default()
         };
@@ -13963,7 +14670,7 @@ mod tests {
             error_message
                 .as_deref()
                 .unwrap_or_default()
-                .contains("delete_volume is unsupported in core-managed mode"),
+                .contains("delete_volume is not implemented by this agent"),
             "the agent's refusal text must ride the error message: {error_message:?}"
         );
         assert_eq!(retry_count, 0, "no retry may be scheduled");
@@ -16604,13 +17311,24 @@ mod tests {
             if self.delete_status.code() != tonic::Code::Ok {
                 return Err(self.delete_status.clone());
             }
+            let ack = self
+                .ack_override("delete_volume")
+                .unwrap_or_else(|| MockAck {
+                    status: chv_common::ACK_STATUS_OK.to_string(),
+                    error_code: String::new(),
+                    human_summary: "volume deleted".to_string(),
+                    omit_result: false,
+                });
+            if ack.omit_result {
+                return Ok(tonic::Response::new(proto::AckResponse { result: None }));
+            }
             Ok(tonic::Response::new(proto::AckResponse {
                 result: Some(proto::ResultMeta {
                     operation_id: op_id,
-                    status: "ok".to_string(),
+                    status: ack.status,
                     node_observed_generation: "1".to_string(),
-                    error_code: "".to_string(),
-                    human_summary: "volume deleted".to_string(),
+                    error_code: ack.error_code,
+                    human_summary: ack.human_summary,
                     receiver_url: String::new(),
                 }),
             }))
@@ -18182,6 +18900,7 @@ mod tests {
             volume_image_type: None,
             volume_migratable: None,
             volume_kind: None,
+            volume_owner_id: None,
         };
         orchestrator
             .dispatch_operation(&row)
@@ -19000,6 +19719,13 @@ mod tests {
         assert_eq!(kind, proto::CoreOperationKind::SnapshotVolume);
         assert_eq!(subject, "vol-source");
         assert_eq!(generation, 4);
+
+        let delete = claimed_lifecycle_row("op-id", "DeleteVolume", "vol-deleted", 5);
+        let (kind, subject, generation) =
+            core_operation_status_identity(&delete).expect("delete identity is buildable");
+        assert_eq!(kind, proto::CoreOperationKind::DeleteVolume);
+        assert_eq!(subject, "vol-deleted");
+        assert_eq!(generation, 5);
 
         let vm = claimed_lifecycle_row("op-id", "SnapshotVm", "vm-1", 2);
         let (kind, subject, generation) =
