@@ -79,33 +79,33 @@ RC releases are tagged as `v<version>-rc.1`, `v<version>-rc.2`, and so on.
 ### Install RC
 
 Read [Current Release Status](../release/current-status.md) for the current
-candidate. This example pins `0.4.0-rc.12`; replace it with the candidate the
+candidate. This example pins `0.4.0-rc.19`; replace it with the candidate the
 status page names.
 
 ```bash
 # All-in-one installer path.
 curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/install.sh \
-  | sudo INSTALL_CHV_VERSION=0.4.0-rc.12 bash -s
+  | sudo INSTALL_CHV_VERSION=0.4.0-rc.19 bash -s
 
 # Lab path (no nginx/TLS edge).
 curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/quick-install.sh \
-  | sudo bash -s -- --version 0.4.0-rc.12
+  | sudo bash -s -- --version 0.4.0-rc.19
 ```
 
 For a manual package install, use the same `VERSION`/`ASSET_VERSION` download
 pattern as stable and then follow the distro guide:
 
 ```bash
-VERSION="0.4.0-rc.12"
-ASSET_VERSION="${VERSION/-rc./.rc.}"   # 0.4.0.rc.12
+VERSION="0.4.0-rc.19"
+ASSET_VERSION="${VERSION/-rc./.rc.}"   # 0.4.0.rc.19
 BASE_URL="https://github.com/o3kio/chv/releases/download/v${VERSION}"
 ```
 
 GitHub rewrites release-asset filenames: characters outside
 `[A-Za-z0-9._-]` become `.`. An RC whose internal package version is
-`0.4.0~rc.12` is therefore published as
-`chv-controlplane_0.4.0.rc.12_amd64.deb`. The installed package's `Version`
-still reads `0.4.0~rc.12`, so dpkg/rpm ordering (`~rc.N` sorts below the stable
+`0.4.0~rc.19` is therefore published as
+`chv-controlplane_0.4.0.rc.19_amd64.deb`. The installed package's `Version`
+still reads `0.4.0~rc.19`, so dpkg/rpm ordering (`~rc.N` sorts below the stable
 release) is unchanged; only the filename on the release page differs.
 
 ## Nightly

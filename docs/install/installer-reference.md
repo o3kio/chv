@@ -31,7 +31,7 @@ step-by-step path, see the [Quickstart](quickstart.md).
 
 | Variable | Default | Effect | Consequence / warning |
 |---|---|---|---|
-| `INSTALL_CHV_VERSION` | `latest` | Tag to install, without the leading `v`. `latest` resolves `releases/latest` through the GitHub API. | `install.sh` does **not** strip a leading `v`; `v0.4.0-rc.12` builds a `vv0.4.0-rc.12` URL and fails. If the API request fails or `curl` is unavailable, the script falls back to a hardcoded `0.3.0` offline pin and warns that it is not the resolved latest release. A 404 (no stable release) is fatal instead of falling back. |
+| `INSTALL_CHV_VERSION` | `latest` | Tag to install, without the leading `v`. `latest` resolves `releases/latest` through the GitHub API. | `install.sh` does **not** strip a leading `v`; `v0.4.0-rc.19` builds a `vv0.4.0-rc.19` URL and fails. If the API request fails or `curl` is unavailable, the script falls back to a hardcoded `0.3.0` offline pin and warns that it is not the resolved latest release. A 404 (no stable release) is fatal instead of falling back. |
 | `INSTALL_CHV_TARBALL_PATH` | unset | Use a local release file or directory instead of downloading from GitHub. | A file is verified only by `INSTALL_CHV_TARBALL_SHA256`. A directory is used as-is with **no authenticity or integrity check**. Local modes do not fetch published signatures even when a GPG key is configured. Keep the `chv-<version>-linux-amd64` filename or set `INSTALL_CHV_VERSION`; an unrecognized name with no explicit version is labeled with the `0.3.0` offline fallback. |
 | `INSTALL_CHV_TARBALL_SHA256` | unset | Expected 64-hex SHA-256 of the local tarball. | If unset, a local tarball is installed with **no integrity check**. The value must be exactly 64 hexadecimal characters. |
 | `CHV_RELEASE_GPG_PUBKEY` | unset | ASCII-armored release signing public key. | When set (or when `INSTALL_CHV_GPG_PUBKEY_FILE` is set), signatures are **required**: missing or invalid signatures are fatal. Mutually exclusive with `INSTALL_CHV_GPG_PUBKEY_FILE`. |
@@ -129,7 +129,7 @@ An unknown argument is fatal.
 
 | Variable | Default | Effect | Consequence / warning |
 |---|---|---|---|
-| `INSTALL_CHV_VERSION` | `latest` | Version to install, without the leading `v`. | `latest` currently resolves `0.3.0`, which fails the script's `0.4.0` floor. Pin `0.4.0-rc.12` until `0.4.0` is stable. |
+| `INSTALL_CHV_VERSION` | `latest` | Version to install, without the leading `v`. | `latest` currently resolves `0.3.0`, which fails the script's `0.4.0` floor. Pin `0.4.0-rc.19` until `0.4.0` is stable. |
 | `GITHUB_REPO` | `o3kio/chv` | GitHub repository used for release and API URLs. | Must publish the expected asset names. |
 | `INSTALL_CHV_SKIP_DEPS` | `0` | Set to `1` to skip dependency installation. | The operator must supply the package/runtime dependencies. |
 | `INSTALL_CHV_SKIP_CLOUD_HV` | `0` | Set to `1` to skip the pinned Cloud Hypervisor and `ch-remote` install entirely. | No version gate runs on this path. The host must already provide compatible binaries; otherwise VMs fail later at runtime. |
@@ -158,8 +158,8 @@ offline fallback: if the GitHub API cannot be reached, the run fails.
 | `quick-install.sh`, tarball | The tarball's `.sha256` sidecar. | No GPG or cosign verification. |
 
 Signatures (`SHA256SUMS.sig` and the tarball `.sha256.sig`) are published
-from `v0.4.0-rc.10` onward; earlier releases were unsigned. rc.12 publishes no
-cosign signature (the pipeline's cosign path is not configured), and
+from `v0.4.0-rc.10` onward; earlier releases were unsigned. RC releases publish
+no cosign signature (the pipeline's cosign path is not configured), and
 package-repository metadata is not signed.
 
 To verify signatures out of band, import the release key, check its
@@ -281,14 +281,14 @@ digest is set.
 
 ## Version and asset naming
 
-| Form | Stable | RC example (`v0.4.0-rc.12`) |
+| Form | Stable | RC example (`v0.4.0-rc.19`) |
 |---|---|---|
-| Git tag | `vX.Y.Z` | `v0.4.0-rc.12` |
-| Installed package version (deb and rpm) | `X.Y.Z` | `0.4.0~rc.12` |
-| GitHub asset filename version | `X.Y.Z` | `0.4.0.rc.12` |
-| Tarball | `chv-X.Y.Z-linux-amd64.tar.gz` | `chv-0.4.0-rc.12-linux-amd64.tar.gz` |
-| Debian package | `chv-<name>_X.Y.Z_amd64.deb` | `chv-controlplane_0.4.0.rc.12_amd64.deb` |
-| RPM package | `chv-<name>-X.Y.Z-1.x86_64.rpm` | `chv-controlplane-0.4.0.rc.12-1.x86_64.rpm` |
+| Git tag | `vX.Y.Z` | `v0.4.0-rc.19` |
+| Installed package version (deb and rpm) | `X.Y.Z` | `0.4.0~rc.19` |
+| GitHub asset filename version | `X.Y.Z` | `0.4.0.rc.19` |
+| Tarball | `chv-X.Y.Z-linux-amd64.tar.gz` | `chv-0.4.0-rc.19-linux-amd64.tar.gz` |
+| Debian package | `chv-<name>_X.Y.Z_amd64.deb` | `chv-controlplane_0.4.0.rc.19_amd64.deb` |
+| RPM package | `chv-<name>-X.Y.Z-1.x86_64.rpm` | `chv-controlplane-0.4.0.rc.19-1.x86_64.rpm` |
 
 GitHub replaces characters outside `[A-Za-z0-9._-]` with `.`, so the published
 filename uses `.rc.N` while the package's internal version keeps `~rc.N` for

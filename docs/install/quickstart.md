@@ -4,8 +4,8 @@ This is the canonical path from a fresh Ubuntu 24.04 amd64 host to a working
 CHV deployment: Web UI, enrolled node, default network, and a test VM — one
 command, about 10–15 minutes. Tier: `[QUALIFIED — KVM-VERIFIED]` for the
 `scripts/install.sh` path on Ubuntu 24.04 amd64 (the path is qualified; the
-current candidate is not a qualified release until its Stage C window
-completes — see [current release status](../release/current-status.md)). For
+current candidate is not qualified — it is superseded as the stable base and
+its Stage C window is invalidated; see [current release status](../release/current-status.md)). For
 the no-nginx lab variant, read the
 [comparison](#choosing-installsh-vs-quick-installsh) at the end.
 
@@ -89,7 +89,7 @@ is not a blocker. It cannot remove a different process or bridge that owns
 ## 4. Install
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/install.sh | sudo INSTALL_CHV_VERSION=0.4.0-rc.12 bash -s
+curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/install.sh | sudo INSTALL_CHV_VERSION=0.4.0-rc.19 bash -s
 ```
 
 - **Use `bash`, not `sh`.** The installer sets `set -o pipefail`, which dash
@@ -97,7 +97,8 @@ curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/install.sh |
 - **The version is pinned on purpose.** Until `0.4.0` is stable, an unpinned
   run resolves `0.3.0`, which predates the binary-served Web UI and the
   proxy-only nginx shape, so `/` would not serve the current UI. See
-  [current release status](../release/current-status.md) before changing it.
+  [current release status](../release/current-status.md) before changing it;
+  the pinned candidate is **not qualified**.
 
 Optional network overrides (environment variables, placed before `bash -s`):
 
@@ -274,7 +275,7 @@ TLS-terminating edge in front. See
 The quick path is a single command too:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/quick-install.sh | sudo bash -s -- --version 0.4.0-rc.12
+curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/quick-install.sh | sudo bash -s -- --version 0.4.0-rc.19
 ```
 
 It is unpinned-safe only after `0.4.0` is stable; today the unpinned form

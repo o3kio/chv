@@ -18,7 +18,7 @@ tier. Release and path tiers are in
 | Installer aborts on arm64 | `uname -m` | Use an `x86_64` host. Published artifacts are amd64 only. [Detail](#arm64-abort) |
 | `cloud-hypervisor` off-pin warning | `cloud-hypervisor --version`; `ch-remote --version` | The default replaces a mismatched pair with v53.0. Keeping it via `INSTALL_CHV_ALLOW_VMM_MISMATCH=1` is OFF-PIN and UNQUALIFIED. [Detail](#vmm-off-pin-warning) |
 | `install.sh` re-run refuses: `Persistent CHV data exists` | `ls -A /var/lib/chv/agent/vms /var/lib/chv/storage/localdisk` | There is no in-place upgrade. `--wipe` is destructive. `quick-install.sh` re-run semantics differ. [Detail](#installer-re-run-refuses-with-persistent-data) |
-| `quick-install.sh` refuses a release below `0.4.0` | The resolved version in the error text | Pin `--version 0.4.0-rc.12` or use `install.sh`. `0.3.0` has no binary-served UI or `:9103`. [Detail](#quick-install-refuses-a-release-below-040) |
+| `quick-install.sh` refuses a release below `0.4.0` | The resolved version in the error text | Pin `--version 0.4.0-rc.19` or use `install.sh`. `0.3.0` has no binary-served UI or `:9103`. [Detail](#quick-install-refuses-a-release-below-040) |
 | VMs fail with `Couldn't open /dev/net/tun: Operation not permitted` | `systemctl cat chv-agent \| grep DeviceAllow`; `lsmod \| grep '^tun'` | The unit needs both `DeviceAllow` entries; load the `tun` module; containers need the device passed through. [Detail](#vms-fail-with-devnettun) |
 | A service exits on an explicit `[secrets]` value that is short or the placeholder, or on an unreadable certificate path | `journalctl -u chv-controlplane -n 100`; `journalctl -u chv-agent -n 100` | Set explicit secrets to at least 32 characters and fix certificate paths. `production = true` refuses the development bypass. [Detail](#services-crash-on-secrets-or-certificates) |
 | `chvctl: command not found` after `install.sh` | `command -v chvctl` | `install.sh` does not install it. Install the `chvctl` package; `quick-install.sh` includes it but would take over an `install.sh` host. [Detail](#chvctl-missing-after-installsh) |
@@ -264,7 +264,7 @@ unsigned**.
 Verify by hand against the downloaded sidecar:
 
 ```bash
-VERSION="0.4.0-rc.12"
+VERSION="0.4.0-rc.19"
 gpg --verify "chv-${VERSION}-linux-amd64.tar.gz.sha256.sig" \
              "chv-${VERSION}-linux-amd64.tar.gz.sha256"
 gpg --fingerprint
@@ -358,11 +358,11 @@ Pin a supported release, or use the qualified installer:
 ```bash
 # Lab path, pinned to the current candidate.
 curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/quick-install.sh \
-  | sudo bash -s -- --version 0.4.0-rc.12
+  | sudo bash -s -- --version 0.4.0-rc.19
 
 # Qualified installer path.
 curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/install.sh \
-  | sudo INSTALL_CHV_VERSION=0.4.0-rc.12 bash -s
+  | sudo INSTALL_CHV_VERSION=0.4.0-rc.19 bash -s
 ```
 
 `latest` still resolves `0.3.0` until `0.4.0` is stable. See

@@ -76,10 +76,12 @@ One Ubuntu 24.04 x86_64/amd64 host with a working `/dev/kvm`, root access,
 `bash`, the documented ports free, and outbound HTTPS. The qualified all-in-one
 path takes about 10–15 minutes.
 
+<!-- BEGIN GENERATED: readme-install-pin -->
 ```bash
 curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/install.sh \
   | sudo INSTALL_CHV_VERSION=0.4.0-rc.19 bash -s
 ```
+<!-- END GENERATED: readme-install-pin -->
 
 Open `http://<host-ip>/` and read the bootstrap admin password on the host:
 
@@ -87,16 +89,16 @@ Open `http://<host-ip>/` and read the bootstrap admin password on the host:
 sudo cat /etc/chv/initial_admin_password
 ```
 
+<!-- BEGIN GENERATED: readme-pin-note -->
 **Why pin the version?** The pin avoids depending on whatever
 `releases/latest` currently resolves to. `v0.3.0` is the last stable release
 documented in the [current release status](docs/release/current-status.md), but
 it predates the binary-served Web UI and the proxy-only nginx shape.
 `v0.4.0-rc.19` is the latest **published** candidate (2026-12-14), but it is
-**not qualified and is superseded as the stable base** by the Phase 1 product
-merges; its Stage C window is invalidated. Pin it only when you need the latest
-published artifact. It also has the disclosed create-path defect
-[#1036](https://github.com/o3kio/chv/issues/1036). `v0.4.0-rc.20` has not been
-cut. Check the status page before changing the pin.
+**not qualified, superseded as the stable base, Stage C invalidated**. Pin it only when you need the latest
+published artifact. It also has the disclosed create-path defect [#1036](https://github.com/o3kio/chv/issues/1036). `v0.4.0-rc.20` has not been cut.
+Check the status page before changing the pin.
+<!-- END GENERATED: readme-pin-note -->
 
 The full prerequisites, verification steps, and teardown are in the
 [installation quickstart](docs/install/quickstart.md). Every installer flag and
@@ -104,14 +106,16 @@ environment variable is in the [installer reference](docs/install/installer-refe
 
 ## Scope and status
 
+<!-- BEGIN GENERATED: readme-status-table -->
 | Dimension | Current state |
 |---|---|
-| Status | **Technical Preview.** Latest published candidate: `v0.4.0-rc.19` (published 2026-12-14; **not qualified, superseded as the stable base, Stage C invalidated**). Last stable release documented: `v0.3.0`. Stable `v0.4.0` is not tagged and rc.20 is not cut. |
+| Status | **Technical Preview.** Latest published candidate: `v0.4.0-rc.19` (published 2026-12-14; **not qualified, superseded as the stable base, Stage C invalidated**). Last stable release documented: `v0.3.0`. Stable `v0.4.0` is not tagged and `v0.4.0-rc.20` is not cut. |
 | Deployment | Qualified path: one Linux host. Ubuntu 24.04 x86_64/amd64 is qualified; Ubuntu 22.04 amd64 is build-supported. arm64 is not supported. |
 | Hypervisor | Cloud Hypervisor v53.0, with KVM and `/dev/kvm`. |
 | Networking | One seeded network on `10.200.0.0/24` by default, on the single-host CHV-owned bridge/tap profile. `chv-nwd` owns topology; the agent reports network runtime/health into `network_observed_state` ([#794](https://github.com/o3kio/chv/issues/794), fixed by [#829](https://github.com/o3kio/chv/pull/829)). Core-managed generation acknowledgement remains a separate convergence boundary; VLAN and multi-host fabric are outside the qualified profile. |
 | Unsupported / not claimed | Multi-host transport is **code-supported and lab-exercised**, but multi-host operation is **not qualified or supported**; HA, live/concurrent-write migration, and tenant-data backup/restore are not implemented. Pause-first stop-the-world maintenance migration is the only operator-facing mode; backup/restore is hard-fenced with `501 NOT_IMPLEMENTED`. |
-| Support matrix | [v0.4.0-rc.18 support matrix](docs/release/v0.4.0-rc.18-support-matrix.md) — the current artifact-specific matrix. It covers rc.18 only; there is no rc.19 or rc.20 matrix, and none is a qualification. |
+| Support matrix | **[v0.4.0-rc.18 support matrix](docs/release/v0.4.0-rc.18-support-matrix.md)** — the current artifact-specific matrix. It describes the rc.18 artifact only; there is **no rc.19 or rc.20 support matrix yet**. None is a qualification. |
+<!-- END GENERATED: readme-status-table -->
 
 The supported envelope and its exclusions are defined in
 [`docs/DEPLOYMENT-ARCHITECTURE.md` §7](docs/DEPLOYMENT-ARCHITECTURE.md#7-supported-envelope).

@@ -33,35 +33,11 @@
 > (`2ed17803`), recorded in the
 > [nightly evidence note](evidence/production-readiness/v0.3.0-rc1/04-real-host-qualification/nightly-kvm-2026-11-04.md)
 > and §5 below.
-> Prompt 06 (reference deployment / field qualification): the rc.10 Stage C
-> 21–30 day window opened on 2026-12-01 (clean rc.10 install, day-1 baseline
-> recorded in
-> [01-deployment.md](evidence/production-readiness/v0.4.0/field-qualification/01-deployment.md))
-> and was **terminated on 2026-12-02** by the superseded-lifecycle-operation
-> defect ([#798](https://github.com/o3kio/chv/issues/798)). `v0.4.0-rc.11`
-> carried the #798 fix and reopened the window on 2026-12-02; its Stage C
-> window was **superseded before completion** because `pin-project-lite
-> 0.2.18` was yanked and `v0.4.0` cannot pass its release preflight on rc.11's
-> lockfile ([#803](https://github.com/o3kio/chv/issues/803)). `v0.4.0-rc.12`
-> carries the one-line lockfile fix (0.2.19), was published on 2026-12-03,
-> passed its exact-tag real-KVM (6/6) and fresh-host (4/4) lanes, and opened
-> its Stage C window with a clean install at 2026-12-03T12:16:44Z; day 1
-> completed, then the window **closed on 2026-12-04** when #815/#816 landed on
-> `main`. rc.12 is not qualified and no completion result is claimed. rc.13
-> through rc.17 were published in turn; each was superseded before completing
-> its window, and rc.17 closed on 2026-12-12 when the cluster-1.0 wave landed.
-> `v0.4.0-rc.18` was the stable-base candidate, published 2026-12-12 with a
-> green exact-tag real-KVM lane and an open Stage C window; it was **superseded
-> on 2026-12-14** by post-rc.18 product work and is not qualified.
-> `v0.4.0-rc.19` was cut from the frozen tree at `8d7b3a94` and published on
-> 2026-12-14. Its clean install opened a Stage C window that day, but the first
-> Phase 1 product merge invalidated that window; rc.19 is now **superseded as
-> the stable base** and is not qualified. Its exact-tag real-KVM 6/6 lane has
-> not run, and its fresh-host 4/4 lane passed locally at the tag rather than in
-> GitHub Actions. `v0.4.0-rc.20` has not been cut. See the
-> [release status page](release/current-status.md) for the current candidate,
-> evidence, and window. rc.10's pre-window drills and tag lanes are recorded in
-> §5 and are not claimed as field-window evidence.
+> **Current release status:** generated from
+> [`release/status.yaml`](release/status.yaml) and rendered in §7 and §9 below;
+> [`release/current-status.md`](release/current-status.md) carries the evidence
+> narrative and [`release/history.md`](release/history.md) carries the per-RC
+> record moved out of §7. The qualification cap above remains binding.
 
 ---
 
@@ -550,62 +526,31 @@ matrix no broader than the evidence.
 Only declaration-backed statements appear here. Anything not in this section
 is not supported.
 
-| Dimension | Supported statement | Source |
-|---|---|---|
-| Host count | **Single host for the qualified/supported envelope.** All qualification evidence is single-host (nested KVM on a shared self-hosted qualification host; 16 vCPU / 31 GiB at campaign close-out, reported as 12 vCPU / 31 GiB on the 2026-11-04 nightly runner). Multi-host transport has separate lab evidence but is not qualified or supported; see the Multi-host row. | Declaration §5; m4.9 §3; [nightly note](evidence/production-readiness/v0.3.0-rc1/04-real-host-qualification/nightly-kvm-2026-11-04.md) §2 |
-| VMM | Cloud Hypervisor only, pinned **v53.0** (moved from v43.0 via the #448 campaign — [campaign evidence root](evidence/vmm-requalification/v53.0/README.md); installer digest-verifies the qualified assets). The CH serial-console upstream defect (silent serial-manager thread death — present at both v43.0 and v53.0, campaign leg 02) is the recorded gate above KVM-VERIFIED; re-verify at any Cloud Hypervisor upgrade. | Declaration §3; m4.9 §3; #448 leg 02 |
-| Architecture / OS | Linux x86_64; `.deb` + `.rpm`. Qualified on Ubuntu noble amd64; `.rpm` built but not exercised end-to-end on a real host. arm64 is **not** a support claim (no released artifact). | Declaration §3; m4.2; declaration §10 |
-| Network profile | Single-host CHV-owned bridge overlay (local bridge + taps) with the nwd host-safety gate. Operator firewall policy materializes at attach time and on update, with the DP4 baseline for empty rulesets. Multi-host VXLAN fabric unproven. | Declaration §3 with the m4.9 §4.5 precision record; m4.4; run 41938443045 |
-| Storage profiles | **Local file + LVM, both VM-integrated** through per-volume `storage_class` (#379; PRs #510/#511/#512). LVM boot volumes are provisioned create-on-open and addressed by dm-path locators; the m4.5 Leg G end-to-end run passed in the 2026-11-04 full lane. Ceph RBD / iSCSI are coded but unqualified. | m4.5 §9; [run 41938443045](https://github.com/o3kio/chv/actions/runs/41938443045) |
-| Migration | **Pause-first stop-the-world is the only operator-facing mode** (#656/#683); the live/concurrent-write path is rejected. The underlying quiescent-source stord↔stord disk transfer over mTLS is qualified (m4.6). The pause-first BFF/CP/agent orchestration is CI-verified but not separately real-KVM-qualified. Multi-host migration unproven. | m4.6; [live-migration spec](specs/component/live-migration-spec.md); #578/#582 |
-| Lifecycle authority | Exactly one durable CellHV Core authority per node; legacy/control-plane paths are compatibility adapters only. | Declaration §3; prompt-02 |
-| Backup/restore | **Hard-fenced (`501 NOT_IMPLEMENTED`).** No execution engine or restore validation exists; tenant-data backup is the operator's responsibility. | Declaration §3; this document §5 UC-9 |
-| Upgrade | Package upgrade (deb/rpm) is CI-verified; migrations are forward-only and **downgrade is unsupported**. Rolling node upgrade is absent (the `SystemdNodeUpgrader` stack was deleted in #213; ADR-007 is not implemented). The fresh-host install + package upgrade + uninstall path (#666) and the published quick installer (#556) passed on `v0.4.0-rc.1` in a clean container — [CONTAINER-VERIFIED], not bare-metal evidence. `v0.4.0-rc.2`'s clean-install path has a blocker-class data-loss defect (acknowledged API writes lost on restart/upgrade, #722), fixed in `scripts/install.sh` for `v0.4.0-rc.3`; the rc.3 quick installer still had it, fixed in `v0.4.0-rc.4` (#725). rc.4's quick installer itself has two blocker-class defects (a fresh install can complete with no enrolled node; a documented re-run destroys the enrolled identity), fixed in `v0.4.0-rc.5` (#727); the rc.4 tarball/package and upgrade path is unaffected and passed its lane. `v0.4.0-rc.5` then failed the field plan §6.4 agent-restart-with-running-VMs drill blocker-class (the VMM was killed after `TimeoutStopSec`, and a plain stop/start removed `/run/chv`, unlinking the stord/nwd sockets), fixed in `v0.4.0-rc.6` (#732); every final removal path in rc.6 also stops surviving VMMs and deletes the host network state. **`v0.4.0-rc.6` is disqualified as the field/stable base:** a clean install from the published rc.6 tarball reproduced four blocker-class defects and two operational install defects (device cgroup denied `/dev/net/tun`; swallowed `vm.boot` failure; duplicate default gateway; unwritable dnsmasq lease file; `--wipe` identity conflict; and local release mode reporting `0.3.0` while installing the rc artifact), fixed in `v0.4.0-rc.7` (B1–B5 and B7, with B6 as the visible consequence). The rc.5 post-publication lane ([42159563210](https://github.com/o3kio/chv/actions/runs/42159563210)) passed all four legs, including the published quick installer in candidate mode (node enrolled, credential persistence across a restart, WAL retained); it is evidence for the #727 installer fixes, **not** for the rc.6/rc.7 runtime or removal paths. Neither the rc.6 nor the rc.7 post-publication lane has run at tag time. See the [rc.5 evidence report](evidence/production-readiness/v0.4.0-rc5/fresh-host-qualification.md), [rc.6 blocker report](evidence/production-readiness/v0.4.0/field-qualification/01-rc6-blockers.md), and [rc.7 release notes](release/v0.4.0-rc.7-release-notes.md). | §6; `scripts/package/lifecycle-{deb,rpm}.sh`; [fresh-host report](evidence/production-readiness/v0.4.0-rc1/fresh-host-qualification.md); [rc.5 release notes](release/v0.4.0-rc.5-release-notes.md) |
-| Scale | **No concurrency, density, throughput, or requests-per-second claim.** M4.8 numbers are baselines on the qualification host only. | m4.8; m4.9 §3 |
-| Multi-host | **[CODE-SUPPORTED, UNQUALIFIED] — not a supported deployment profile.** ADR-029 P1 transport is implemented: the control plane dials learned TCP endpoints over mTLS and the agent serves its managed-identity TCP listener. E01 is nested-KVM lab evidence, including a package-installed three-node lane; it is not `MULTI-HOST-VERIFIED`, `FIELD-QUALIFIED`, or a support claim. | §3.3, §5 UC-6; [ADR-029](specs/adr/029-multi-host-dispatch.md); [E01](evidence/cluster-1.0/E01-transport.md); [three-node lane](evidence/cluster-1.0/2026-12-15-e01-three-node-transport.md) |
-| Volvisor | **Design-only.** ADR-028 selects Volvisor as the future storage authority; runtime integration is pending (pin/contract work upstream). The qualified storage path remains `chv-stord`. | [ADR-028](specs/adr/028-volvisor-storage-orchestration.md) |
-| Hardware minimums | **No qualified minimum.** [DEPLOYMENT.md](DEPLOYMENT.md) states "Minimum 4 cores, 8 GB RAM, 50 GB disk" and labels it an **unevidenced recommendation**. ADR-011's "approximately 20 nodes" is a design target, not a qualified scale claim. | This document; [DEPLOYMENT.md](DEPLOYMENT.md) Prerequisites; ADR-011 |
-| Qualification status | The full real-KVM lane (m4.3–m4.8) is green on **run 41938443045** (`e82d49a1`) and on the `v0.4.0-rc.1` lineage (`c25360a8`) in **Stage A run 42055268623** for m4.3–m4.7. Stage A's m4.8 leg failed only the pre-#702 metric-cardinality baseline (the registry families materialize on first use); the harness verdict was corrected and the **rc.2 lane [42067288852](https://github.com/o3kio/chv/actions/runs/42067288852)** is green on the rc.2 product+harness tree (`c1effc71`; the tag adds docs only). rc.3, rc.4, and rc.5 change no runtime code, so that lane remains the runtime evidence for the pre-rc.6 runtime; the installer fixes (#722/#725/#727) are covered by the fresh-host lane instead. **rc.6 changes the agent runtime, the packaged agent unit, and the removal scripts (#732), so the rc.2 lane does not cover the rc.6 restart/drain or removal paths.** Those paths are covered by unit/runtime tests, packaging tests, and a pre-publication field-host drill; no rc.6 real-KVM lane has run. **rc.6 is disqualified by its own clean install** (B1–B5, B7 in the [blocker report](evidence/production-readiness/v0.4.0/field-qualification/01-rc6-blockers.md)); **rc.7 changes the agent unit, the boot-verdict path, the nwd dnsmasq spawn paths, three installer paths, and local-mode version reporting**, so no existing lane covers rc.7 either. rc.7's deltas are covered by targeted Rust tests, packaging contract tests, and the rc.6 pre-window mechanism probes; no rc.7 real-KVM lane or post-publication lane has run at tag time. **rc.7 is disqualified by its own pre-window upgrade drill on `field-host-1`** (B8/B9 — see the [rc.8 release notes](release/v0.4.0-rc.8-release-notes.md)). **rc.8 changes the nwd sandbox capabilities, the durable nwd topology/policy/DHCP journals, the `--wipe` durable-state cleanup, and persistent DHCP reservations**, so the rc.2 lane and the rc.6/rc.7 mechanism probes do not cover the rc.8 runtime. rc.8's deltas are covered by targeted Rust tests, packaging contract tests (22/22), and the pre-window drill evidence that reproduced B8/B9; **no rc.8 real-KVM lane or post-publication lane has run**, and neither is claimed. `main` has since advanced past rc.8 with product changes (#706 outbox adoption, #776 fixes, the Tailwind 3→4 move and dependency majors), so **`v0.4.0-rc.9` was cut from `main` on 2026-11-30** as the stable base. Its post-publication fresh-host lane passed ([46391384862](https://github.com/o3kio/chv/actions/runs/46391384862)) and the real-KVM full lane passed on the byte-identical product tree ([46438537855](https://github.com/o3kio/chv/actions/runs/46438537855), final harness); `m4.4` also passes on the literal tag when run alone ([46432615523](https://github.com/o3kio/chv/actions/runs/46432615523)). A literal-tag *full* lane fails m4.4 because m4.3's durable nwd journal survives the tag harness's teardown and is replayed — rc.9 introduced those journals, so this is a harness ordering defect, not a product result. **The §6.4 pre-window drill disqualified rc.9:** its upgrade leg passed, but the clean-install leg exited 1 because the single-owner gateway gate ran before the installer's VM attach could materialize the seeded network. `v0.4.0-rc.10` fixes that ordering and the silent seeding skips; it was qualified as an artifact (its §6.4 pre-window drills passed on `field-host-1` on 2026-12-01, [field profile](evidence/production-readiness/v0.4.0/field-qualification/00-profile-and-host.md#rc10-64-pre-window-drills-on-field-host-1-2026-12-01), its exact-tag real-KVM lane passed 6/6 on the literal tag ([run 46612877066](https://github.com/o3kio/chv/actions/runs/46612877066)), and its post-publication fresh-host lane passed 4/4 ([run 46622413438](https://github.com/o3kio/chv/actions/runs/46622413438), container tier)), but **its Stage C 21–30 day field window, opened 2026-12-01 with a clean rc.10 install and a day-1 baseline, was terminated on 2026-12-02** by a lifecycle state divergence that does not self-heal ([#798](https://github.com/o3kio/chv/issues/798)); see [01-deployment.md](evidence/production-readiness/v0.4.0/field-qualification/01-deployment.md). rc.10 is not the stable base; `v0.4.0-rc.11` carried the fix and reopened the window on 2026-12-02, but its Stage C window was superseded before completion because `pin-project-lite 0.2.18` was yanked and `v0.4.0` cannot pass its release preflight on rc.11's lockfile ([#803](https://github.com/o3kio/chv/issues/803)). `v0.4.0-rc.12` carries the one-line lockfile fix (0.2.19), was published on 2026-12-03, passed its exact-tag real-KVM lane 6/6 on the literal tag ([run 47094630524](https://github.com/o3kio/chv/actions/runs/47094630524)) and its post-publication fresh-host lane 4/4 ([run 47094636952](https://github.com/o3kio/chv/actions/runs/47094636952), container tier), and opened its Stage C window with a clean install at 2026-12-03T12:16:44Z; day 1 completed, then the window closed on 2026-12-04 when #815/#816 landed on `main`. rc.12 is not qualified, a new `v0.4.0-rc.13` is required, and no completion result is claimed. #666's fresh-host demonstration passed on `v0.4.0-rc.1` in a clean container (run [42042149140](https://github.com/o3kio/chv/actions/runs/42042149140)), which is [CONTAINER-VERIFIED], not bare metal; #556's published quick installer passed in the same run. The rc.3 post-publication lane ([42139285660](https://github.com/o3kio/chv/actions/runs/42139285660)) is green on the tarball/package path, but its quick leg did not run the persistence gate and the rc.3 quick installer is defective. The rc.4 post-publication lane ([42148690329](https://github.com/o3kio/chv/actions/runs/42148690329)) passed tarball, packages, and upgrade, but its quick leg failed `node enrolled and visible`; the rc.4 quick installer is defective and fixed in rc.5 (#727). The rc.5 post-publication lane ([42159563210](https://github.com/o3kio/chv/actions/runs/42159563210)) passed all four legs, including the quick leg in candidate mode (an enrolled node and credential persistence across a control-plane restart); it is evidence for the #727 installer fixes only, and rc.5 was superseded by rc.6 for the restart defect. **rc.6 is disqualified by its clean-install blocker report and superseded by rc.7.** See the [rc.5 evidence report](evidence/production-readiness/v0.4.0-rc5/fresh-host-qualification.md), [rc.6 blocker report](evidence/production-readiness/v0.4.0/field-qualification/01-rc6-blockers.md), and [rc.7 release notes](release/v0.4.0-rc.7-release-notes.md). | [nightly note](evidence/production-readiness/v0.3.0-rc1/04-real-host-qualification/nightly-kvm-2026-11-04.md) §4–§5; [fresh-host report](evidence/production-readiness/v0.4.0-rc1/fresh-host-qualification.md); Stage A run 42055268623 |
+<!-- BEGIN GENERATED: deployment-supported-envelope -->
+| Dimension | Tier | Supported statement | Source |
+|---|---|---|---|
+| Host count | [QUALIFIED — KVM-VERIFIED] | **Single host for the qualified/supported envelope.** All qualification evidence is single-host (nested KVM on the shared qualification host). Multi-host transport is lab-exercised only and is not qualified or supported (see Multi-host). | Declaration §5; m4.9 §3; [nightly note](evidence/production-readiness/v0.3.0-rc1/04-real-host-qualification/nightly-kvm-2026-11-04.md) §2 |
+| VMM | [QUALIFIED — KVM-VERIFIED] | Cloud Hypervisor only, pinned **v53.0** (installer digest-verifies the qualified assets). The upstream silent serial-manager thread-death defect is contained, not cured; re-verify at every Cloud Hypervisor upgrade. | Declaration §3; m4.9 §3; [v53.0 campaign](evidence/vmm-requalification/v53.0/README.md); #448 leg 02 |
+| Architecture / OS | [QUALIFIED — KVM-VERIFIED] | Linux x86_64; `.deb` packages are qualified on Ubuntu noble amd64. `.rpm` packages are built and lifecycle-tested but not exercised end-to-end on a real host. arm64 is not supported. | Declaration §3; m4.2; declaration §10 |
+| Network profile | [QUALIFIED — KVM-VERIFIED] | Single-host CHV-owned bridge overlay (local bridge + taps) with the nwd host-safety gate. Firewall policy materializes at attach and update; empty rulesets use the DP4 baseline. Multi-host VXLAN fabric is design-only and unproven. | Declaration §3; m4.4; [ADR-021](specs/adr/021-stretched-l2-vxlan-her-wireguard-fabric.md); run 41938443045 |
+| Storage profiles | [QUALIFIED — KVM-VERIFIED] | **Local file + LVM**, both VM-integrated through per-volume `storage_class` (#379). Ceph RBD and iSCSI are coded but unqualified; `nfs` is interim, single-export, lab-only, and unqualified (ADR-049 remains **Proposed — 2026-12-15**, proposed-unratified). | m4.5 §9; [run 41938443045](https://github.com/o3kio/chv/actions/runs/41938443045); [ADR-049](specs/adr/049-storage-class-roadmap.md) |
+| Migration | [QUALIFIED — KVM-VERIFIED] | **Pause-first stop-the-world is the only operator-facing mode** (#656/#683); live/concurrent-write is rejected. The quiescent-source stord↔stord disk transfer over mTLS is qualified (m4.6); pause-first orchestration is CI-verified but not separately real-KVM-qualified. Multi-host migration is unproven. | m4.6; [live-migration spec](specs/component/live-migration-spec.md); #578/#582 |
+| Lifecycle authority | [QUALIFIED — KVM-VERIFIED] | Exactly one durable CellHV Core authority per node; legacy and control-plane paths are compatibility adapters only. | Declaration §3; prompt-02 |
+| Backup/restore | [UNSUPPORTED/ABSENT] | **Hard-fenced (`501 NOT_IMPLEMENTED`).** No execution engine or restore validation exists; tenant-data backup is the operator's responsibility. | Declaration §3; this document §5 UC-9 |
+| Upgrade | [CI-VERIFIED] | Package upgrade (deb/rpm) is CI-verified; migrations are forward-only and **downgrade is unsupported**. Rolling node upgrade is absent (ADR-007 is not implemented). Fresh-host install/upgrade/uninstall is container-verified, not bare-metal. Per-RC history is in the [release history](release/history.md). | §6; `scripts/package/lifecycle-{deb,rpm}.sh`; [package contract](release/package-contract.md); [rc history](release/history.md) |
+| Scale | [UNSUPPORTED/ABSENT] | **No concurrency, density, throughput, or requests-per-second claim.** M4.8 numbers are baselines on the qualification host only. | m4.8; m4.9 §3 |
+| Multi-host | [CODE-SUPPORTED, UNQUALIFIED] | **Not a supported deployment profile.** ADR-029 P1 TCP/mTLS transport is implemented and lab-exercised (E01, including a package-installed three-node lane), but it is not `MULTI-HOST-VERIFIED`, field-qualified, or a support claim. | §3.3, §5 UC-6; [ADR-029](specs/adr/029-multi-host-dispatch.md); [E01 three-node lane](evidence/cluster-1.0/2026-12-15-e01-three-node-transport.md) |
+| Volvisor | [DESIGN-ONLY] | ADR-028 selects Volvisor as the future storage authority; runtime integration is pending. The qualified storage path remains `chv-stord`. | [ADR-028](specs/adr/028-volvisor-storage-orchestration.md) |
+| Hardware minimums | [UNSUPPORTED/ABSENT] | **No qualified minimum.** [DEPLOYMENT.md](DEPLOYMENT.md)'s "Minimum 4 cores, 8 GB RAM, 50 GB disk" is an unevidenced recommendation. ADR-011's "approximately 20 nodes" is a design target, not a qualified scale claim. | This document; [DEPLOYMENT.md](DEPLOYMENT.md) Prerequisites; ADR-011 |
 
-**Pending:** Prompt 06 (reference deployment / field qualification) will add the
-first field-evidence tier and is not pre-claimed here. The current release
-support matrix is
-[`release/v0.4.0-rc.18-support-matrix.md`](release/v0.4.0-rc.18-support-matrix.md);
-it governs the rc.18 artifact only, and the historical
-[rc.8 matrix](release/v0.4.0-rc.8-support-matrix.md) remains the record for
-the rc.8 artifact. `v0.4.0-rc.18` is a pre-release, not a stable support
-announcement. **rc.8 is no longer the
-stable base:** `main` received product changes that no rc lane had exercised,
-so `v0.4.0-rc.9` was cut from `main` on 2026-11-30 to supersede it; rc.9 was
-then disqualified by its own pre-window clean-install drill (the seeded default
-network was never materialized because the single-owner gate ran before the VM
-attach), so `v0.4.0-rc.10` superseded it as an artifact; rc.10's exact-tag
-real-KVM lane (6/6), post-publication fresh-host lane (4/4) and §6.4
-pre-window drills passed, but its Stage C field window was **terminated on
-2026-12-02** by a lifecycle state divergence that does not self-heal
-([#798](https://github.com/o3kio/chv/issues/798)). rc.10 is no longer the
-stable-base candidate; `v0.4.0-rc.11` carried the fix and reopened the 21–30
-day window on 2026-12-02, but its window was superseded before completion
-because `pin-project-lite 0.2.18` was yanked and `v0.4.0` cannot pass its
-release preflight on rc.11's lockfile
-([#803](https://github.com/o3kio/chv/issues/803)). `v0.4.0-rc.12` carries the
-one-line lockfile fix (0.2.19), was published on 2026-12-03, passed its
-exact-tag real-KVM (6/6) and fresh-host (4/4) lanes, and opened its Stage C
-window with a clean install at 2026-12-03T12:16:44Z; day 1 completed, then
-the window **closed on 2026-12-04** when #815/#816 landed on `main`. rc.12 is
-not qualified, no completion result is claimed, and a new `v0.4.0-rc.13` is
-required (see the 2026-12-04 amendment in the
-[field qualification plan](plans/2026-11-05-v0.4.0-field-qualification.md#amendment-2026-12-04--rc12-window-closed-by-post-rc12-fixes-rc13-required)).
-`v0.4.0-rc.2` is retained only
-as a historical, disclosed-defective build; the rc.3 quick installer is
-likewise disclosed as defective and superseded by rc.4, rc.4's quick installer
-is disclosed as defective and superseded by rc.5, `v0.4.0-rc.5` is disclosed
-as defective for agent restart with running VMs and superseded by rc.6,
-`v0.4.0-rc.6` is disclosed as defective for the default clean-install and
-superseded by rc.7, and `v0.4.0-rc.7` is disqualified by its own pre-window
-drill (B8: dnsmasq could not bind UDP/67 without `CAP_NET_BIND_SERVICE`;
-B9: an nwd restart lost the in-memory topology table, so the next policy
-update failed `NOT_FOUND`/`DISPATCH_FAILED`) and superseded by rc.8.
+**Current release status** (generated from [`status.yaml`](release/status.yaml)): **No current candidate is qualified.** The latest published candidate is `v0.4.0-rc.19` (published 2026-12-14); it is not qualified, superseded as the stable base, Stage C invalidated. The current support matrix is [**v0.4.0-rc.18**](release/v0.4.0-rc.18-support-matrix.md) (2026-12-12). It describes the rc.18 artifact only; there is **no rc.19 or rc.20 support matrix yet**. It is not a qualification. Stable target `v0.4.0` is not tagged; `v0.4.0-rc.20` is not cut. The Stage C window for `v0.4.0-rc.19` is **invalidated**. The first Phase 1 product merge invalidated the window before completion (recorded 2026-12-15). See [release status](release/current-status.md), [release history](release/history.md), and [`status.yaml`](release/status.yaml).
+<!-- END GENERATED: deployment-supported-envelope -->
+
+Prompt 06 (reference deployment / field qualification) remains pending and
+adds no claimed tier. **Per-RC history** (the previous qualification/lane
+narrative and support-matrix facts for rc.1–rc.19) lives in
+[`release/history.md`](release/history.md); it is historical, not a current
+capability claim.
 
 ## 8. Open design decisions
 
@@ -628,6 +573,10 @@ options, the trade-offs, and what would unblock it.
 Consolidated from [m4.9 §3](evidence/production-readiness/v0.3.0-rc1/04-real-host-qualification/m4.9-status.md).
 Nothing here is a surprise; each item is disclosed in the milestone that
 found it.
+
+<!-- BEGIN GENERATED: deployment-current-status -->
+**Current release boundary** (generated from [`status.yaml`](release/status.yaml)): **No current candidate is qualified.** The latest published candidate is `v0.4.0-rc.19` (published 2026-12-14); it is not qualified, superseded as the stable base, Stage C invalidated. The current support matrix is [**v0.4.0-rc.18**](release/v0.4.0-rc.18-support-matrix.md) (2026-12-12). It describes the rc.18 artifact only; there is **no rc.19 or rc.20 support matrix yet**. It is not a qualification. Stable target `v0.4.0` is not tagged; `v0.4.0-rc.20` is not cut. The Stage C window for `v0.4.0-rc.19` is **invalidated**. The first Phase 1 product merge invalidated the window before completion (recorded 2026-12-15). See [release status](release/current-status.md), [release history](release/history.md), and [`status.yaml`](release/status.yaml).
+<!-- END GENERATED: deployment-current-status -->
 
 **Infrastructure-provability boundaries:**
 
@@ -811,68 +760,10 @@ found it.
   delete-path kill-refusal (#351, #415), and the chvctl↔BFF contract drift
   (#372, #519–#521) are fixed on `main`. The pre-fix data caveats above
   remain.
-- **Installer and agent-restart defect lineage (#722/#725/#727/#732), rc.6
-  clean-install blockers (B1–B5, B7), and rc.7 pre-window blockers (B8/B9) —
-  fixed in rc.8; rc.9 was cut from `main` on 2026-11-30 but is disqualified by
-  its own clean-install drill, rc.10's field window was terminated on
-  2026-12-02 (#798), and rc.11's window was superseded before completion by
-  the yanked `pin-project-lite 0.2.18` (#803). rc.12 was published on
-  2026-12-03 and opened its window that day, but the window **closed on
-  2026-12-04** when #815/#816 landed on `main`; rc.12 is not qualified. rc.13
-  through rc.17 were superseded before completing their windows, and
-  `v0.4.0-rc.18` was superseded as the stable base on 2026-12-14 after its
-  window opened but before completion (not qualified). `v0.4.0-rc.19` was
-  published on 2026-12-14 and opened its Stage C window that day, but its
-  exact-tag real-KVM lane has not run and it is not qualified. The first Phase
-  1 product merge then invalidated that window; rc.19 is superseded as the
-  stable base.**
-  `v0.3.0`, `v0.4.0-rc.1`, and `v0.4.0-rc.2` could lose API writes
-  acknowledged during the install process lifetime (a direct `sqlite3` write
-  unlinked the WAL the live control plane still held open); fixed in
-  `scripts/install.sh` for rc.3 (#722) and in the quick installer for rc.4
-  (#725). rc.4's quick installer then had two further blocker-class defects:
-  a fresh install could complete with no enrolled node (the agent started
-  before the offline admin writes), and a documented re-run destroyed the
-  enrolled agent identity (deleted cache + consumed one-time token +
-  `RuntimeDirectory=chv` wiping `/run/chv`). Both are fixed in rc.5 (#727).
-  rc.5 itself then failed the §6.4 agent-restart drill blocker-class: the
-  unit-level causes (`RuntimeDirectory=chv` deleting the stord/nwd sockets,
-  `KillMode=mixed` killing the VMM cgroup, and the shutdown drain never
-  unblocking the serial reader) are fixed in rc.6 (#732), together with every
-  final removal path stopping surviving VMMs and deleting the host network
-  state. rc.6's own clean install then reproduced six further defects: the
-  packaged device cgroup denied `/dev/net/tun` (no VM could boot with a NIC),
-  `start_vm` reported success on a failed `vm.boot`, the legacy `chvbr0` and
-  nwd's bridge both owned the seeded default gateway, dnsmasq had no writable
-  lease file, `--wipe` regenerated the node identity while retaining the old
-  Core store (an `Identity(Conflict)` crash loop), and local release mode
-  reported `0.3.0` while installing the rc artifact. rc.7 fixes B1–B5 and B7,
-  adds the post-boot NIC assertion (B6), and makes `--wipe` remove the
-  identity-bound authority state after every Core writer stops. rc.5's quick
-  installer worked around the runtime-dir wipe by restarting stord/nwd after
-  the agent stop. The rc.5 post-publication lane
-  ([42159563210](https://github.com/o3kio/chv/actions/runs/42159563210))
-  then passed all four legs, including the published quick installer in
-  candidate mode (node enrolled, credential persistence across a restart, WAL
-  retained); that evidence covers the #727 installer fixes, not the rc.6/rc.7
-  runtime, network, or removal paths. Upgrading fixes the installers, the
-  restart/drain path, the boot verdict, the DHCP lease file, and the running
-  process's durability; a fresh install or `--wipe` rebuild creates a single
-  gateway owner, while a package-only upgrade needs the documented one-time
-  legacy-`chvbr0` removal. Upgrading cannot restore writes or VMs
-  already lost, and a VM that lost its NIC under rc.6 must be deleted and
-  recreated. The tarball/package path was unaffected by the rc.4
-  quick-install defects and passed the rc.4 lane. The rc.7 pre-window upgrade
-  drill on `field-host-1` then reproduced two further blocker-class defects:
-  the non-root nwd unit lacked `CAP_NET_BIND_SERVICE`, so dnsmasq could not
-  bind the DHCP server port (B8), and an nwd restart discarded the in-memory
-  topology table, so the next policy update failed `not found: topology <id>`
-  and the operation ended `DISPATCH_FAILED` (B9). rc.8 fixes both (capability
-  grant plus a durable topology/policy/DHCP-reservation journal that replays
-  on startup), adds persistent DHCP reservations, and makes `--wipe` remove
-  identity-bound durable state. The rc.7 → rc.8 upgrade requires the
-  documented nwd restart ordering so the journal replay seeds rc.8 nwd; a VM
-  re-create or clean rc.8 install repopulates any pre-journal state.
+- **Installer, restart, and rc.9–rc.19 release lineage** — moved to
+  [release/history.md](release/history.md) as historical detail; current
+  release and capability truth is in `release/status.yaml` and the generated
+  boundary above.
 
 **Documentation drift recorded at authoring time (not all of it is fixed in
 this pass):**
@@ -928,7 +819,9 @@ deploy them; do not file evidence against them.
 | [ARCHITECTURE.md](ARCHITECTURE.md) | System design and data flow | The deleted upgrade stack and the removed `chvctl upgrade` surface are recorded there in past tense; this document supersedes on deployment matters. |
 | [specs/adr/](specs/adr/) | Design authority | ADRs are decisions; this document records their qualification tier (for example ADR-021 is DESIGN-ONLY). |
 | [evidence/](evidence/) (frozen prompt-04 milestones) | Proof | Every [QUALIFIED — KVM-VERIFIED] label here cites a milestone doc. |
-| [prompts/production-readiness/](prompts/production-readiness/) | Campaign definitions | Prompt 06 is pending and will extend §5 and §7 when it has field evidence. The current [v0.4.0-rc.18 support matrix](release/v0.4.0-rc.18-support-matrix.md) governs the rc.18 artifact; the historical [v0.4.0-rc.8 support matrix](release/v0.4.0-rc.8-support-matrix.md) and [release notes](release/v0.4.0-rc.8-release-notes.md) remain the record for rc.8. The RC is a **pre-release**, not a stable support announcement. |
+| [release/status.yaml](release/status.yaml) | Current release facts and per-capability tiers | Machine-readable source; generated blocks in this document (§7, §9), [README](../README.md), and [release/current-status.md](release/current-status.md) are checked by [scripts/check-release-status.py](../scripts/check-release-status.py). |
+| [release/current-status.md](release/current-status.md) + [release/history.md](release/history.md) | Release evidence narrative and per-RC history | Current status narrative and generated at-a-glance/install blocks; history is the moved §7/§9 rc record and support-matrix lineage. |
+| [prompts/production-readiness/](prompts/production-readiness/) | Campaign definitions | Prompt 06 is pending and will extend §5 and §7 when it has field evidence. The [v0.4.0-rc.18 support matrix](release/v0.4.0-rc.18-support-matrix.md) governs the rc.18 artifact only (no rc.19/rc.20 matrix exists; it is not a qualification); the historical [v0.4.0-rc.8 support matrix](release/v0.4.0-rc.8-support-matrix.md) and [release notes](release/v0.4.0-rc.8-release-notes.md) remain the record for rc.8. |
 
 ---
 

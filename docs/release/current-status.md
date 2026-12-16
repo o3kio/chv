@@ -1,20 +1,26 @@
 # CHV Release Status
 
-> **Last updated:** 2026-12-16. This page is the single source of release
-> truth. Update this page, not the quickstarts, when the candidate, evidence,
-> or qualification window changes.
+> **Last updated:** 2026-12-16. The machine-readable source for current
+> release and capability status is [`status.yaml`](status.yaml); generated
+> blocks on this page (At a glance and install pins) and in the README and
+> deployment architecture are checked against it by
+> `scripts/check-release-status.py`. This page carries the human evidence
+> narrative. Update `status.yaml` (then run the checker with `--write`) when the
+> candidate, evidence, or qualification window changes.
 
 ## At a glance
 
+<!-- BEGIN GENERATED: current-status-at-a-glance -->
 | Item | Current state |
 |---|---|
 | Current stable | **v0.3.0**, served by [`releases/latest`](https://github.com/o3kio/chv/releases/latest). |
-| Latest published candidate | **v0.4.0-rc.19**, published 2026-12-14T15:39:30Z at tag commit `8d7b3a94f4790c0a48318d865cd76097b45871ca` ([release](https://github.com/o3kio/chv/releases/tag/v0.4.0-rc.19)). It is a GitHub pre-release; `releases/latest` still resolves to `v0.3.0`. **rc.19 is superseded as the stable base** by the Phase 1 product merges below; no rc.20 is cut yet. |
-| Candidate qualified? | **No.** rc.19 is cut and published, but the exact-tag real-KVM 6/6 lane has **not run** (no registered self-hosted runner; the local attempt was abandoned as non-evidence) and the fresh-host 4/4 lane passed **locally at the tag**, not in GitHub Actions. The rc.19 Stage C window is invalidated. No qualification is claimed. |
+| Latest published candidate | **v0.4.0-rc.19**, published 2026-12-14T15:39:30Z at tag commit `8d7b3a94f4790c0a48318d865cd76097b45871ca` ([release](https://github.com/o3kio/chv/releases/tag/v0.4.0-rc.19)). It is a GitHub pre-release; `releases/latest` still resolves to `v0.3.0`. **v0.4.0-rc.19 is superseded as the stable base** by the Phase 1 product merges below; `v0.4.0-rc.20` is not cut yet. |
+| Candidate qualified? | **No.** v0.4.0-rc.19 is cut and published, but the exact-tag real-KVM 6/6 lane has **not run** and the fresh-host 4/4 lane passed **locally at the tag**, not in GitHub Actions. The v0.4.0-rc.19 Stage C window is invalidated. No qualification is claimed. |
 | Frozen release branch | **Not cut yet.** Policy (#1046) adopted: `release/0.4` will be cut from the prepared `v0.4.0-rc.20` candidate commit. RC/stable tags, `check-rc-drift`, the exact-tag lanes, and the support matrix target `release/0.4`; cluster-1.0 / E-epic work continues on `main` without invalidating the Stage C window. Only blocker-class fixes and explicitly classified lane-only cosmetic/docs changes are backported with an explicit window-restart decision. |
-| Current support matrix | **[v0.4.0-rc.18](v0.4.0-rc.18-support-matrix.md)** (2026-12-12). It describes the rc.18 artifact only; there is **no rc.19 or rc.20 support matrix yet**. The [rc.8 matrix](v0.4.0-rc.8-support-matrix.md) remains the historical record for rc.8. None is a qualification. |
-| Stage C window | rc.12: opened 2026-12-03T12:16:44Z; **closed 2026-12-04 without qualification**. rc.13–rc.16: published 2026-12-05…12-07; **each superseded before any clean install or field day**. rc.17: opened 2026-12-08 with its clean install; **superseded 2026-12-12 without a completed window**. rc.18: opened 2026-12-12 with the clean install; **superseded 2026-12-14 before window completion**. rc.19: opened 2026-12-14T15:54:49Z; **invalidated 2026-12-14** by the first Phase 1 product merge (recorded 2026-12-15), before any completed window. A new 21–30 day window must open on the rc.20 line. |
-| Stable `v0.4.0` | **Not tagged.** It requires a cut rc.20 line, exact-tag real-KVM 6/6 and fresh-host 4/4 on that tag, its support matrix, a completed 21–30 day Stage C window opened by a clean install of that artifact, and the stable promotion gate (including the second-custodian key recovery). |
+| Current support matrix | **[v0.4.0-rc.18](v0.4.0-rc.18-support-matrix.md)** (2026-12-12). It describes the rc.18 artifact only; there is **no rc.19 or rc.20 support matrix yet**. The [v0.4.0-rc.8 matrix](v0.4.0-rc.8-support-matrix.md) remains the historical record for v0.4.0-rc.8. None is a qualification. |
+| Stage C window | v0.4.0-rc.19: opened 2026-12-14T15:54:49Z; **invalidated on 2026-12-14**. The first Phase 1 product merge invalidated the window before completion (recorded 2026-12-15). A new 21–30 day window must open on the rc.20 line with a clean install of that artifact. |
+| Stable `v0.4.0` | **Not tagged.** It requires a cut stable-base candidate line, exact-tag real-KVM 6/6 and fresh-host 4/4 on that tag, its support matrix, a completed 21–30 day Stage C window opened by a clean install of that artifact, and the stable promotion gate (including the second-custodian key recovery). |
+<!-- END GENERATED: current-status-at-a-glance -->
 
 ## Phase 1 status (2026-12-15)
 
@@ -153,6 +159,7 @@ superseded and should not be used for new work. The current stable `v0.3.0`
 predates the WebUI serving shape the current installer writes, and the quick
 installer refuses anything below `0.4.0`.
 
+<!-- BEGIN GENERATED: current-status-install -->
 ```bash
 # Installer path, pinned to the candidate.
 curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/install.sh \
@@ -164,6 +171,7 @@ curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/install.sh \
 curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/quick-install.sh \
   | sudo bash -s -- --version 0.4.0-rc.19
 ```
+<!-- END GENERATED: current-status-install -->
 
 **rc.19 has a known create-path defect (#1036):** a create lands with
 `desired_power_state = Running` and the API reports `Running`, but the guest is
@@ -332,10 +340,11 @@ capability.
   `docs/**` and `CHANGELOG.md`; editing either in a stable-prep commit would
   make the candidate non-promotable. The same allowlist governs the rc.20
   stable-prep delta. **Correction ([#1047](https://github.com/o3kio/chv/issues/1047),
-  2026-12-15):** both root documents now name rc.19 and point to this page.
-  This docs-only correction does not change the rc.19 tag or artifacts, cut
-  rc.20, or alter any release/qualification status. **This page remains the
-  source of truth.**
+  2026-12-15):** both root documents now name rc.19 and point to the current
+  release status. This docs-only correction does not change the rc.19 tag or
+  artifacts, cut rc.20, or alter any release/qualification status. **The
+  machine-readable source is [`status.yaml`](status.yaml); this page carries
+  the evidence narrative.**
 
 ## Qualification history
 
@@ -367,6 +376,9 @@ qualification rules.
 
 ## How to read status words
 
+Tier labels and definitions are maintained in
+[`status.yaml`](status.yaml).
+
 | Term | Meaning |
 |---|---|
 | **Published** | The artifact exists on a GitHub release and can be downloaded. This is not a quality or support claim. |
@@ -382,6 +394,8 @@ that the current candidate has completed qualification.
 
 ## Links
 
+- [Machine-readable status source](status.yaml)
+- [Per-RC release history](history.md)
 - [Installation quickstart](../install/quickstart.md)
 - [Install path router](../install/README.md)
 - [Installer reference](../install/installer-reference.md)
