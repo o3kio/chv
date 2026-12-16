@@ -666,6 +666,12 @@ message VolumeStateReport {
   string health_status = 5;
   string last_error = 6;
   int64 reported_unix_ms = 7;
+  // VM this volume is attached to, when the reporting agent has a local
+  // attachment for it. Empty means unknown/unattached. Additive: old agents
+  // leave it empty, and the control plane treats that as unknown identity.
+  // A shareable volume attached to multiple VMs reports the
+  // lexicographically smallest VM id so this scalar stays deterministic.
+  string attached_vm_id = 8;
 }
 
 message NetworkStateReport {

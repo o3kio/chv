@@ -9,6 +9,10 @@ fn config_path_from_args() -> Option<PathBuf> {
     std::env::args().nth(1).map(PathBuf::from)
 }
 
+#[allow(
+    clippy::print_stdout,
+    reason = "CLI --version output is part of the daemon operator interface"
+)]
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Capture the true process start before any work so the metrics listener
@@ -31,9 +35,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // `tls-rustls-ring`). Rustls 0.23.48 deprecates it only to prefer a
     // post-quantum-capable provider; that migration is separate.
     #[allow(deprecated)]
-    rustls::crypto::ring::default_provider()
+    if rustls::crypto::ring::default_provider()
         .install_default()
-        .expect("Failed to install rustls ring crypto provider");
+        .is_err()
+    {
+        return Err("failed to install rustls ring crypto provider".into());
+    }
 
     let config_path = config_path_from_args();
     let config = load_controlplane_config(config_path.as_deref())?;
@@ -51,10 +58,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let shutdown_tx = service.shutdown_tx();
 
     tokio::spawn(async move {
-        let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("failed to install SIGTERM handler");
-        let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
-            .expect("failed to install SIGINT handler");
+        let mut sigterm =
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(signal) => signal,
+                Err(error) => {
+                    tracing::error!(%error, "failed to install SIGTERM handler");
+                    let _ = shutdown_tx.send(());
+                    return;
+                }
+            };
+        let mut sigint =
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()) {
+                Ok(signal) => signal,
+                Err(error) => {
+                    tracing::error!(%error, "failed to install SIGINT handler");
+                    let _ = shutdown_tx.send(());
+                    return;
+                }
+            };
 
         tokio::select! {
             _ = sigterm.recv() => info!("received SIGTERM, shutting down gracefully"),

@@ -1,3 +1,9 @@
+#![allow(
+    clippy::expect_used,
+    clippy::panic,
+    reason = "test-only database setup helpers"
+)]
+
 use crate::{run_migrations, CredentialEncryption, StorePool};
 use sqlx::SqlitePool;
 

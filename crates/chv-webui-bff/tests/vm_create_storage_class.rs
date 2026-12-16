@@ -1,3 +1,9 @@
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "integration test code"
+)]
+
 //! Integration tests for the #379 PR 2 BFF payload field: the VM-create
 //! payload's optional per-disk `storage_class`.
 //!

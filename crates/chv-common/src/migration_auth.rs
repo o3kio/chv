@@ -347,6 +347,10 @@ impl MigrationTokenCodec {
     }
 
     fn sign_bytes(&self, payload: &[u8]) -> Vec<u8> {
+        #[allow(
+            clippy::expect_used,
+            reason = "HMAC-SHA256 accepts keys of any length; this fixed-size key is always valid"
+        )]
         let mut mac = HmacSha256::new_from_slice(&self.key).expect("HMAC accepts a 32-byte key");
         mac.update(SIGNING_DOMAIN);
         mac.update(payload);

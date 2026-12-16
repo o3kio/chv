@@ -1,3 +1,5 @@
+#![allow(clippy::expect_used, clippy::panic, reason = "integration test code")]
+
 //! Integration tests for `list_architectures` ownership scoping (Security
 //! H5).
 //!

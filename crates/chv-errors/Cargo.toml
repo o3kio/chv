@@ -8,3 +8,6 @@ publish = false
 [dependencies]
 thiserror = { workspace = true }
 tonic = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,22 @@
+-- #1081: record which AttachVolume/DetachVolume operation wrote the
+-- current volume attachment intent.
+--
+-- `volume_desired_state.desired_generation` is shared by every volume verb:
+-- resize and snapshot-family accepts advance it while preserving
+-- `attached_vm_id`. It therefore cannot prove that a Failed attachment
+-- operation's own intent write landed. A failed attach that never wrote
+-- intent would look committed as soon as an unrelated resize advanced the
+-- generation, and the orchestrator would wrongly fence an older, still
+-- valid attachment operation.
+--
+-- This nullable column is operation-specific evidence. The attachment patch
+-- writes it in the same statement as `attached_vm_id`, so the two cannot
+-- diverge. Resize/snapshot and agent metadata upserts preserve it while the
+-- attachment is unchanged and clear it when the attachment changes. Direct
+-- revert/node-removal writes deliberately leave it alone: it records whether
+-- the accept-time intent committed, not what the pointer says now.
+--
+-- Additive and nullable: rows written before this migration keep NULL, which
+-- is deliberately not evidence for any operation.
+
+ALTER TABLE volume_desired_state ADD COLUMN attachment_operation_id text;

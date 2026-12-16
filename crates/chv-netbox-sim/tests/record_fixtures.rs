@@ -1,3 +1,5 @@
+#![allow(clippy::expect_used, clippy::panic, reason = "integration test code")]
+
 //! Golden-fixture recorder — the `--record` half of the real-NetBox
 //! qualification lane (ADR-024 decision 4, issue kubedoio/chv#586,
 //! PR 5 of the #586 campaign).

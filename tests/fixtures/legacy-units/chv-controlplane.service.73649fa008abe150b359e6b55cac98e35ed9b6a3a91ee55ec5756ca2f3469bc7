@@ -1,0 +1,22 @@
+[Unit]
+Description=CHV Control Plane
+After=network.target
+
+[Service]
+Type=simple
+User=chv
+Group=chv
+ExecStart=/usr/local/bin/chv-controlplane /etc/chv/controlplane.toml
+# Pulls in CHV_ENCRYPTION_KEY for credentials-at-rest encryption.
+# Leading '-' tolerates absence (e.g., on the very first boot).
+EnvironmentFile=-/etc/chv/encryption.env
+Restart=on-failure
+RestartSec=5
+KillMode=mixed
+TimeoutStopSec=5
+RuntimeDirectory=chv/controlplane
+StateDirectory=chv
+LogsDirectory=chv
+
+[Install]
+WantedBy=multi-user.target

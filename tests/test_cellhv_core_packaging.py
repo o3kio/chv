@@ -1,3 +1,4 @@
+import hashlib
 import os
 import pathlib
 import re
@@ -604,6 +605,65 @@ class CellHvCorePackagingTests(unittest.TestCase):
         )
 
     @unittest.skipUnless(shutil.which("bash"), "bash is required")
+    def test_qual_unit_check_uses_literal_systemctl_cat(self):
+        # #1078: FragmentPath alone is not enough evidence. The literal
+        # `systemctl cat` view must contain the vendor unit and no legacy
+        # /etc full-unit override; drop-ins are allowed.
+        source = (ROOT / "scripts/integration/qual/fresh-host.sh").read_text()
+        match = re.search(
+            r"^check_unit_fragment_source\(\) \{(.*?)^}", source, re.S | re.M
+        )
+        self.assertIsNotNone(match, "check_unit_fragment_source() not found")
+        function = match.group(0)
+        clean = (
+            "# /usr/lib/systemd/system/chv-agent.service\n"
+            "[Unit]\n"
+            "Description=CHV agent\n"
+            "# /etc/systemd/system/chv-agent.service.d/override.conf\n"
+            "[Service]\n"
+            "Environment=EXAMPLE=1\n"
+        )
+        shadowed = (
+            "# /usr/lib/systemd/system/chv-agent.service\n"
+            "[Unit]\n"
+            "# /etc/systemd/system/chv-agent.service\n"
+            "[Unit]\n"
+        )
+        script = (
+            "set -uo pipefail\n"
+            'ok() { printf "OK %s\\n" "$*"; }\n'
+            'bad() { printf "BAD %s\\n" "$*"; }\n'
+            "systemctl() { "
+            "  if [ \"${1:-}\" = cat ]; then printf '%s\\n' \"${CAT_OUTPUT:-}\"; "
+            "  else return 1; fi; }\n"
+            + function
+            + "\n"
+            'CAT_OUTPUT="$CLEAN" check_unit_fragment_source '
+            "chv-agent /usr/lib/systemd/system/chv-agent.service\n"
+            'CAT_OUTPUT="$SHADOWED" check_unit_fragment_source '
+            "chv-agent /usr/lib/systemd/system/chv-agent.service\n"
+        )
+        env = dict(os.environ)
+        env.update(CLEAN=clean, SHADOWED=shadowed)
+        result = subprocess.run(
+            ["bash", "-c", script],
+            env=env,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        self.assertIn("OK systemctl cat chv-agent includes the vendor unit", result.stdout)
+        self.assertIn(
+            "OK systemctl cat chv-agent has no legacy /etc full-unit override",
+            result.stdout,
+        )
+        self.assertIn(
+            "BAD systemctl cat chv-agent still includes a legacy /etc "
+            "full-unit override",
+            result.stdout,
+        )
+
+    @unittest.skipUnless(shutil.which("bash"), "bash is required")
     def test_release_tarball_ships_the_multi_host_role_helpers(self):
         # cluster-1.0 E01: a released tarball must be able to run
         # `install.sh --role=control-plane` and mint-node-bootstrap.sh without
@@ -847,6 +907,277 @@ class CellHvCorePackagingTests(unittest.TestCase):
                     result.returncode, want_rc, (state, rc, result.stderr)
                 )
                 self.assertEqual(result.stdout.strip(), want_out, (state, rc))
+
+    def test_legacy_unit_allowlist_matches_all_historical_fixtures(self):
+        # #1078: the cleanup allowlist is a frozen set of every unit body the
+        # installers are known to have written into /etc/systemd/system. The
+        # fixtures are generated from full git history (all canonical source
+        # versions, standalone files copied by historical installers, and
+        # the pre-#334 embedded heredocs), so this test proves the allowlist
+        # and the exercised corpus cannot drift apart.
+        helper = (ROOT / "packaging/scripts/lib/systemd-unit-layout.sh").read_text()
+        allowlist = set(
+            re.findall(
+                r"^([0-9a-f]{64})  (chv-[a-z]+\.service)$", helper, re.M
+            )
+        )
+        fixtures = sorted(
+            (ROOT / "tests/fixtures/legacy-units").glob("chv-*.service.*")
+        )
+        self.assertGreaterEqual(len(fixtures), 69)
+        seen = set()
+        units_seen = set()
+        for fixture in fixtures:
+            unit, sep, expected_hash = fixture.name.rpartition(".")
+            self.assertTrue(sep, fixture.name)
+            actual_hash = hashlib.sha256(fixture.read_bytes()).hexdigest()
+            self.assertEqual(actual_hash, expected_hash, fixture.name)
+            seen.add((actual_hash, unit))
+            units_seen.add(unit)
+        self.assertEqual(seen, allowlist)
+        self.assertEqual(
+            units_seen,
+            {
+                "chv-controlplane.service",
+                "chv-agent.service",
+                "chv-stord.service",
+                "chv-nwd.service",
+            },
+        )
+        # Current canonical units must also be recognized: a fresh install
+        # that later downgrades through an older installer must still clean.
+        for directory in ("packaging/systemd", "docs/examples/systemd"):
+            for unit in units_seen:
+                digest = hashlib.sha256((ROOT / directory / unit).read_bytes()).hexdigest()
+                self.assertIn((digest, unit), allowlist, f"{directory}/{unit}")
+
+    def test_install_sh_units_use_vendor_dir_and_preserve_modified_legacy(self):
+        units = ("chv-controlplane", "chv-agent", "chv-stord", "chv-nwd")
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            extract = root / "extract"
+            etc = root / "etc"
+            vendor = root / "vendor"
+            state = root / "state"
+            tmpfiles = root / "tmpfiles"
+            bin_dir = root / "bin"
+            for directory in (extract / "systemd", extract / "tmpfiles", etc, vendor, state, tmpfiles, bin_dir):
+                directory.mkdir(parents=True, exist_ok=True)
+            for unit in units:
+                shutil.copy(
+                    ROOT / f"packaging/systemd/{unit}.service",
+                    extract / "systemd" / f"{unit}.service",
+                )
+                shutil.copy(
+                    extract / "systemd" / f"{unit}.service",
+                    etc / f"{unit}.service",
+                )
+            shutil.copy(
+                ROOT / "packaging/tmpfiles/chv-node.conf",
+                extract / "tmpfiles/chv-node.conf",
+            )
+            with (etc / "chv-nwd.service").open("a") as fh:
+                fh.write("\n# operator override\n")
+            systemctl_log = root / "systemctl.log"
+            (bin_dir / "systemctl").write_text(
+                '#!/bin/sh\necho "systemctl $*" >> "$SYSTEMCTL_LOG"\n'
+            )
+            (bin_dir / "systemd-tmpfiles").write_text("#!/bin/sh\nexit 0\n")
+            for tool in ("systemctl", "systemd-tmpfiles"):
+                (bin_dir / tool).chmod(0o755)
+            env = dict(os.environ)
+            env.update(
+                PATH=f"{bin_dir}:{env.get('PATH', os.defpath)}",
+                CHV_HOST_ETC=str(root / "host-etc"),
+                CHV_SYSTEMD_ETC_DIR=str(etc),
+                CHV_SYSTEMD_VENDOR_DIR=str(vendor),
+                CHV_SYSTEMD_STATE_DIR=str(state),
+                CHV_TMPFILES_DIR=str(tmpfiles),
+                SYSTEMCTL_LOG=str(systemctl_log),
+            )
+            env["CHV_TEST_INSTALLER"] = str(ROOT / "scripts/install.sh")
+            env["CHV_TEST_EXTRACT"] = str(extract)
+            script = (
+                'source "$CHV_TEST_INSTALLER"\n'
+                'EXTRACT_DIR="$CHV_TEST_EXTRACT"\n'
+                "install_systemd_services\n"
+            )
+            result = subprocess.run(
+                ["bash", "-c", script],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for unit in units:
+                self.assertTrue((vendor / f"{unit}.service").is_file(), unit)
+                self.assertTrue((state / f"{unit}.service").is_file(), unit)
+                self.assertEqual(
+                    (vendor / f"{unit}.service").read_bytes(),
+                    (ROOT / f"packaging/systemd/{unit}.service").read_bytes(),
+                    unit,
+                )
+            self.assertTrue((state / "systemd-unit-layout.sh").is_file())
+            self.assertEqual(
+                sorted(path.name for path in etc.glob("chv-*.service")),
+                ["chv-nwd.service"],
+                "only the operator-modified legacy unit may remain",
+            )
+            self.assertIn("preserving the local unit", result.stderr)
+            self.assertIn("daemon-reload", systemctl_log.read_text())
+            self.assertTrue((tmpfiles / "chv-node.conf").is_file())
+
+    def test_quick_install_tarball_units_use_vendor_dir_and_preserve_modified(self):
+        units = ("chv-controlplane", "chv-agent", "chv-stord", "chv-nwd")
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            extract = root / "extract"
+            etc = root / "etc"
+            vendor = root / "vendor"
+            state = root / "state"
+            tmpfiles = root / "tmpfiles"
+            bin_dir = root / "bin"
+            for directory in (extract / "systemd", extract / "tmpfiles", etc, vendor, state, tmpfiles, bin_dir):
+                directory.mkdir(parents=True, exist_ok=True)
+            for unit in units:
+                shutil.copy(
+                    ROOT / f"packaging/systemd/{unit}.service",
+                    extract / "systemd" / f"{unit}.service",
+                )
+                shutil.copy(
+                    extract / "systemd" / f"{unit}.service",
+                    etc / f"{unit}.service",
+                )
+            shutil.copy(
+                ROOT / "packaging/tmpfiles/chv-node.conf",
+                extract / "tmpfiles/chv-node.conf",
+            )
+            with (etc / "chv-agent.service").open("a") as fh:
+                fh.write("\n# operator override\n")
+            systemctl_log = root / "systemctl.log"
+            (bin_dir / "systemctl").write_text(
+                '#!/bin/sh\necho "systemctl $*" >> "$SYSTEMCTL_LOG"\n'
+            )
+            (bin_dir / "systemd-tmpfiles").write_text("#!/bin/sh\nexit 0\n")
+            for tool in ("systemctl", "systemd-tmpfiles"):
+                (bin_dir / tool).chmod(0o755)
+            env = dict(os.environ)
+            env.update(
+                PATH=f"{bin_dir}:{env.get('PATH', os.defpath)}",
+                CHV_SYSTEMD_ETC_DIR=str(etc),
+                CHV_SYSTEMD_VENDOR_DIR=str(vendor),
+                CHV_SYSTEMD_STATE_DIR=str(state),
+                CHV_TMPFILES_DIR=str(tmpfiles),
+                SYSTEMCTL_LOG=str(systemctl_log),
+            )
+            env["CHV_TEST_INSTALLER"] = str(ROOT / "scripts/quick-install.sh")
+            env["CHV_TEST_EXTRACT"] = str(extract)
+            script = (
+                'source "$CHV_TEST_INSTALLER"\n'
+                'install_tarball_systemd_units "$CHV_TEST_EXTRACT"\n'
+            )
+            result = subprocess.run(
+                ["bash", "-c", script],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for unit in units:
+                self.assertTrue((vendor / f"{unit}.service").is_file(), unit)
+                self.assertTrue((state / f"{unit}.service").is_file(), unit)
+            self.assertEqual(
+                sorted(path.name for path in etc.glob("chv-*.service")),
+                ["chv-agent.service"],
+                "only the operator-modified legacy unit may remain",
+            )
+            self.assertIn("preserving the local unit", result.stderr)
+            self.assertIn("daemon-reload", systemctl_log.read_text())
+
+    def test_package_scripts_clean_legacy_shadows_without_recursion(self):
+        postinstall = (ROOT / "packaging/scripts/postinstall.sh").read_text()
+        postremove = (ROOT / "packaging/scripts/postremove.sh").read_text()
+        for package in ("chv-controlplane", "chv-node"):
+            self.assertIn(
+                f"/usr/lib/chv/{package}/chv-clean-legacy-units.sh",
+                postinstall,
+            )
+            nfpm = (ROOT / f"packaging/nfpm/{package}.yaml").read_text()
+            self.assertIn(
+                "dst: /usr/lib/chv/" + package + "/systemd-unit-layout.sh",
+                nfpm,
+            )
+            self.assertIn(
+                "dst: /usr/lib/chv/" + package + "/chv-clean-legacy-units.sh",
+                nfpm,
+            )
+        self.assertIn('"$_chv_unit_cleanup" || true', postinstall)
+        # postinstall runs inside dpkg/rpm; it must never invoke a package
+        # manager (recursive dpkg locks / rpm ts state are unsafe).
+        for forbidden in (
+            "apt-get install",
+            "apt-get remove",
+            "apt install",
+            "dpkg -i",
+            "dpkg -r",
+            "rpm -i",
+            "rpm -e",
+            "yum install",
+            "dnf install",
+        ):
+            self.assertNotIn(forbidden, postinstall)
+            self.assertNotIn(forbidden, postremove)
+        # Package removal restores tarball-owned vendor units only when the
+        # vendor path is absent; it never overwrites another owner's file.
+        self.assertIn("CHV_SYSTEMD_STATE_DIR", postremove)
+        self.assertIn('[ -e "$_chv_path" ] || [ -L "$_chv_path" ]', postremove)
+        self.assertIn('cp -a "$_chv_saved" "$_chv_path"', postremove)
+
+    def test_package_postremove_restores_only_missing_tarball_units(self):
+        units = ("chv-controlplane", "chv-agent", "chv-stord", "chv-nwd")
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            vendor = root / "vendor"
+            state = root / "state"
+            bin_dir = root / "bin"
+            vendor.mkdir()
+            state.mkdir()
+            bin_dir.mkdir()
+            for unit in units:
+                shutil.copy(
+                    ROOT / f"packaging/systemd/{unit}.service",
+                    state / f"{unit}.service",
+                )
+            # An existing vendor file belongs to another package/admin and
+            # must not be overwritten by the restore.
+            (vendor / "chv-agent.service").write_text("# other owner\n")
+            (bin_dir / "systemctl").write_text("#!/bin/sh\nexit 0\n")
+            (bin_dir / "systemctl").chmod(0o755)
+            env = dict(os.environ)
+            env.update(
+                PATH=f"{bin_dir}:{env.get('PATH', os.defpath)}",
+                CHV_SYSTEMD_VENDOR_DIR=str(vendor),
+                CHV_SYSTEMD_STATE_DIR=str(state),
+            )
+            result = subprocess.run(
+                ["sh", str(ROOT / "packaging/scripts/postremove.sh")],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for unit in ("chv-controlplane", "chv-stord", "chv-nwd"):
+                self.assertEqual(
+                    (vendor / f"{unit}.service").read_bytes(),
+                    (state / f"{unit}.service").read_bytes(),
+                    unit,
+                )
+            self.assertEqual(
+                (vendor / "chv-agent.service").read_text(), "# other owner\n"
+            )
 
     def test_removal_paths_terminate_vms_left_running_by_the_agent(self):
         # `KillMode=process` lets VMMs outlive chv-agent by design, so every

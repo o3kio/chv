@@ -590,6 +590,13 @@ impl OperationService {
         Ok(self.store.list_vms()?)
     }
 
+    /// Ids of VM rows retained as delete tombstones (#792/#974). Their runtime
+    /// directories and volume backing are retained by design and must not be
+    /// treated as projection-less startup orphans (#1070).
+    pub fn retained_deleted_vm_ids(&self) -> Result<Vec<String>> {
+        Ok(self.store.list_retained_deleted_vm_ids()?)
+    }
+
     pub fn operations(&self) -> Result<Vec<OperationJournalEntry>> {
         Ok(self.store.list_operations(MAX_LISTED_OPERATIONS)?)
     }
@@ -1733,6 +1740,61 @@ mod tests {
             .unwrap();
         assert_eq!(replay.disposition, Acceptance::Replay);
         assert_eq!(replay.operation.id.as_str(), "op-2");
+    }
+
+    /// #1070 residual: accept-time tombstones are the authority evidence
+    /// that a runtime directory plus its volume backing belong to a normal
+    /// Core-managed delete. Expose them as retained ids, while keeping them
+    /// out of the live VM listing. A failed/in-flight delete is intentionally
+    /// protected too: reclamation is the explicit #974 path, never startup
+    /// guessing from directory shape.
+    #[test]
+    fn delete_tombstones_are_retained_runtime_owners() {
+        let (_dir, _path, mut service) = service();
+        service
+            .submit(submission(
+                MutationCommand::CreateVm {
+                    definition: vm("deleted"),
+                },
+                "op-create-deleted",
+                "create-deleted",
+                1,
+            ))
+            .unwrap();
+        service
+            .submit(submission(
+                MutationCommand::DeleteVm {
+                    vm_id: VmId::new("deleted").unwrap(),
+                },
+                "op-delete-deleted",
+                "delete-deleted",
+                1,
+            ))
+            .unwrap();
+        service
+            .submit(submission(
+                MutationCommand::CreateVm {
+                    definition: vm("live"),
+                },
+                "op-create-live",
+                "create-live",
+                1,
+            ))
+            .unwrap();
+
+        assert_eq!(
+            service
+                .vms()
+                .unwrap()
+                .into_iter()
+                .map(|definition| definition.id.to_string())
+                .collect::<Vec<_>>(),
+            vec!["live".to_string()]
+        );
+        assert_eq!(
+            service.retained_deleted_vm_ids().unwrap(),
+            vec!["deleted".to_string()]
+        );
     }
 
     #[test]

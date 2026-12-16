@@ -1988,24 +1988,26 @@ async fn prepare_vm_resources(
                 Some(&nic_op_id),
             )
             .await;
-        if let Err(e) = nic_result {
-            // The shared unwind detaches this path's NICs (none yet), the
-            // volumes it attached, closes their sessions and releases their
-            // leases only after a confirmed close.
-            prepared
-                .unwind(UnwindContext {
-                    stord: Some(stord),
-                    nwd: Some(nwd),
-                    cache,
-                    leases: volume_leases,
-                    vm_id,
-                    operation_id,
-                    reason: REASON_VM_DELETE,
-                })
-                .await;
-            return Err(e);
-        }
-        let (_namespace_handle, tap_handle) = nic_result.unwrap();
+        let (_namespace_handle, tap_handle) = match nic_result {
+            Ok(handles) => handles,
+            Err(e) => {
+                // The shared unwind detaches this path's NICs (none yet), the
+                // volumes it attached, closes their sessions and releases their
+                // leases only after a confirmed close.
+                prepared
+                    .unwind(UnwindContext {
+                        stord: Some(stord),
+                        nwd: Some(nwd),
+                        cache,
+                        leases: volume_leases,
+                        vm_id,
+                        operation_id,
+                        reason: REASON_VM_DELETE,
+                    })
+                    .await;
+                return Err(e);
+            }
+        };
         prepared.record_nic(&nic_id, &nic.network_id, &nic.mac_address);
         nics.push(VmNicConfig {
             network_id: nic.network_id.clone(),

@@ -1,3 +1,9 @@
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "integration test code"
+)]
+
 //! Integration tests for the G5 (prompt-06 task 2) BFF payload field:
 //! the VM-create payload's optional `vsock_enabled` opt-in for the
 //! virtio-vsock monitoring transport.

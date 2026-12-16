@@ -562,9 +562,9 @@ async fn drain_pending_control_plane_queue_with_timeout(
     // we were dispatching — the remainder goes back first, ahead of
     // the newer messages, to preserve queue order). Each dispatch is
     // bounded by the caller's deadline (see PENDING_DISPATCH_TIMEOUT).
-    let client = telemetry
-        .as_mut()
-        .expect("telemetry presence checked above");
+    let Some(client) = telemetry.as_mut() else {
+        return telemetry;
+    };
     let total = batch.len();
     let mut failed_from = None;
     for (i, message) in batch.iter().enumerate() {

@@ -113,6 +113,12 @@ qualification gates below.
    complete. Storage migration requires a proven storage handoff in addition
    to VM migration evidence.
 
+The per-class support lifetime and owner, the interim `nfs` sunset and
+migration-off path, the freeze/removal disposition of the stord iSCSI/Ceph
+adapters, and the gate for starting P3/P4 relative to cluster-1.0 are recorded
+in [ADR-049](049-storage-class-roadmap.md). Those sequencing decisions do not
+weaken the qualification gates below.
+
 ## Qualification gates
 
 No Volvisor-backed class is production-supported by this ADR alone. Each
@@ -163,3 +169,4 @@ their PR and link the matching verification evidence, per `CONTRIBUTING.md`.
 - [CHV volume backend contract v1](../contracts/chv-volume-backend-v1.md)
 - [Multi-host and Volvisor transition plan](../../plans/2026-11-02-multihost-and-volvisor-transition.md)
 - [ADR-029 — Multi-Host Dispatch](029-multi-host-dispatch.md)
+- [ADR-049 — Storage Class Roadmap and Interim NFS Sunset](049-storage-class-roadmap.md)

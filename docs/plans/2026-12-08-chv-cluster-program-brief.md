@@ -164,7 +164,7 @@ Implement **ADR-029 exactly** and the ratified P1/P2 work packages in
   replicated SQLite in v1 (ADR-011 stands).
 - Nodes keep running VMs and preserve local runtime state during a CP outage;
   new creates, migrations, and destructive topology mutations are denied
-  (ADR-003 partition policy).
+  (ADR-006 partition policy).
 - Cold standby: documented DB backup/restore plus certificate backup; no
   automatic CP failover.
 - CP HA is a **separate future ADR**, not a hidden requirement of this
@@ -217,6 +217,13 @@ behind an unimplemented prototype would not be the easiest path. Therefore:
   and P7 flips ownership, `nfs` volumes are migrated and the stord class is
   retired. Until then, the class is explicitly interim and must be labeled as
   such in the support matrix.
+- [ADR-049](../specs/adr/049-storage-class-roadmap.md) is the consolidated
+  per-class lifetime/ownership record. It retains this trigger and extends it
+  with proposed migration-path and successor-evidence conditions, adds a
+  **proposed 2027-12-31 calendar backstop**, and defines the required
+  (proposed, unimplemented) offline migration-off path and the Volvisor P3/P4
+  start gate. It does not change D4's class semantics or claim a qualified
+  successor.
 
 **Class requirements:**
 
@@ -427,6 +434,8 @@ live migration; live migration lands before HA.
 - `docs/specs/adr/034-ha-fencing-and-failure-recovery.md`
 - `docs/specs/adr/035-rolling-upgrade-and-cluster-compatibility.md`
 - `docs/specs/adr/036-backup-and-restore-architecture.md`
+- `docs/specs/adr/049-storage-class-roadmap.md` (cross-program storage
+  lifetime/sunset record; links D4's interim class to the Volvisor transition)
 
 ### Specifications (Subagent B)
 

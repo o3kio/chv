@@ -1,6 +1,6 @@
 # WebUI Design System Spec
 
-> **Status:** Executive summary. The canonical source for this material is [ADR-005-WebUI](../adr/005-webui-design-system-direction.md). Update there first; this file is a quick orientation pointer only.
+> **Status:** Executive summary. The canonical source for this material is [ADR-047](../adr/047-webui-design-system-direction.md). Update there first; this file is a quick orientation pointer only.
 
 ## Design goals
 - fast scanning

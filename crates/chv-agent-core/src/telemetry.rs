@@ -67,6 +67,7 @@ impl TelemetryReporter {
         runtime_status: &str,
         observed_generation: &str,
         health_status: &str,
+        attached_vm_id: Option<&str>,
     ) -> proto::VolumeStateReport {
         proto::VolumeStateReport {
             node_id: self.node_id.clone(),
@@ -79,6 +80,7 @@ impl TelemetryReporter {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_millis() as i64,
+            attached_vm_id: attached_vm_id.unwrap_or_default().to_string(),
         }
     }
 
@@ -246,6 +248,10 @@ pub fn network_state_reports_for_tick(
 pub struct VolumeTickState {
     pub observed_generation: String,
     pub runtime_status: &'static str,
+    /// VM this volume is attached to, when known. The telemetry contract
+    /// carries one scalar, so a volume attached to multiple VMs reports the
+    /// lexicographically smallest VM id deterministically.
+    pub attached_vm_id: Option<String>,
 }
 
 /// Build the volume reports for one telemetry tick.
@@ -284,6 +290,7 @@ pub fn volume_states_for_tick(
             VolumeTickState {
                 observed_generation: generation.clone(),
                 runtime_status: "Available",
+                attached_vm_id: None,
             },
         );
     }
@@ -298,11 +305,25 @@ pub fn volume_states_for_tick(
                     .cloned()
                     .unwrap_or_default(),
                 runtime_status: "Available",
+                attached_vm_id: None,
             });
     }
     // An attachment is the only local proof a volume is actually attached.
-    for state in vm_attachments.values() {
+    // The report has one scalar attachment identity, so visit VM ids in
+    // sorted order and keep the first attachment for each volume. This makes
+    // multi-VM (shareable) attachments deterministic: the lexicographically
+    // smallest VM id is reported. A future fan-out contract would need a
+    // repeated field; until then consumers must treat this as one identity.
+    let mut attachments: Vec<_> = vm_attachments.iter().collect();
+    attachments.sort_by_key(|(vm_id, _)| *vm_id);
+    for (vm_id, state) in attachments {
         for volume_id in &state.volume_ids {
+            if reports
+                .get(volume_id)
+                .is_some_and(|report| report.runtime_status == "Attached")
+            {
+                continue;
+            }
             let generation = volume_generations
                 .get(volume_id)
                 .cloned()
@@ -313,6 +334,7 @@ pub fn volume_states_for_tick(
                 VolumeTickState {
                     observed_generation: generation,
                     runtime_status: "Attached",
+                    attached_vm_id: Some(vm_id.clone()),
                 },
             );
         }
@@ -328,6 +350,7 @@ mod tests {
         VolumeTickState {
             observed_generation: generation.to_string(),
             runtime_status: "Available",
+            attached_vm_id: None,
         }
     }
 
@@ -362,6 +385,7 @@ mod tests {
             Some(&VolumeTickState {
                 observed_generation: "7".to_string(),
                 runtime_status: "Attached",
+                attached_vm_id: Some("vm-1".to_string()),
             })
         );
         assert_eq!(
@@ -374,8 +398,53 @@ mod tests {
             Some(&VolumeTickState {
                 observed_generation: "13".to_string(),
                 runtime_status: "Attached",
+                attached_vm_id: Some("vm-1".to_string()),
             }),
             "the frozen attach generation wins over any VM generation"
+        );
+    }
+
+    #[test]
+    fn volume_tick_multi_vm_attachment_has_deterministic_identity() {
+        use crate::cache::VmAttachmentState;
+
+        // A shareable volume attached to two VMs can only carry one scalar
+        // identity in VolumeStateReport. The lexicographically smallest VM
+        // id wins regardless of HashMap iteration order.
+        let vm_attachments = HashMap::from([
+            (
+                "vm-b".to_string(),
+                VmAttachmentState {
+                    volume_ids: vec!["vol-shared".to_string()],
+                    volume_generations: HashMap::from([(
+                        "vol-shared".to_string(),
+                        "22".to_string(),
+                    )]),
+                    nics: Vec::new(),
+                },
+            ),
+            (
+                "vm-a".to_string(),
+                VmAttachmentState {
+                    volume_ids: vec!["vol-shared".to_string()],
+                    volume_generations: HashMap::from([(
+                        "vol-shared".to_string(),
+                        "11".to_string(),
+                    )]),
+                    nics: Vec::new(),
+                },
+            ),
+        ]);
+
+        let reports = volume_states_for_tick(&HashMap::new(), &HashMap::new(), &vm_attachments);
+
+        assert_eq!(
+            reports.get("vol-shared"),
+            Some(&VolumeTickState {
+                observed_generation: "11".to_string(),
+                runtime_status: "Attached",
+                attached_vm_id: Some("vm-a".to_string()),
+            })
         );
     }
 
@@ -404,6 +473,7 @@ mod tests {
             Some(&VolumeTickState {
                 observed_generation: String::new(),
                 runtime_status: "Attached",
+                attached_vm_id: Some("vm-1".to_string()),
             }),
             "an unknown attach generation must stay empty, never the VM's generation"
         );
@@ -469,10 +539,11 @@ mod tests {
     #[test]
     fn volume_report_has_volume_id() {
         let rep = TelemetryReporter::new("node-1");
-        let report = rep.volume_state_report("vol-1", "Attached", "5", "Healthy");
+        let report = rep.volume_state_report("vol-1", "Attached", "5", "Healthy", Some("vm-1"));
         assert_eq!(report.node_id, "node-1");
         assert_eq!(report.volume_id, "vol-1");
         assert_eq!(report.runtime_status, "Attached");
+        assert_eq!(report.attached_vm_id, "vm-1");
     }
 
     #[test]

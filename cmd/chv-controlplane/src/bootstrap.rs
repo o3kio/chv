@@ -686,26 +686,22 @@ pub async fn build_service(
     }
 
     let guest_agent_service = if guest_ingest.is_ready(config.http_tls.is_some()) {
-        let ca_cert_pem = tokio::fs::read_to_string(
-            guest_ingest
-                .agent_ca_cert_path
-                .as_ref()
-                .expect("checked above"),
-        )
-        .await
-        .map_err(|e| {
+        let ca_cert_path = guest_ingest.agent_ca_cert_path.as_ref().ok_or_else(|| {
+            ControlPlaneServiceError::Internal(
+                "guest ingestion is ready but agent_ca_cert_path is missing".to_string(),
+            )
+        })?;
+        let ca_key_path = guest_ingest.agent_ca_key_path.as_ref().ok_or_else(|| {
+            ControlPlaneServiceError::Internal(
+                "guest ingestion is ready but agent_ca_key_path is missing".to_string(),
+            )
+        })?;
+        let ca_cert_pem = tokio::fs::read_to_string(ca_cert_path).await.map_err(|e| {
             ControlPlaneServiceError::Internal(format!(
                 "failed to read guest agent CA certificate: {e}"
             ))
         })?;
-        let ca_key_pem = tokio::fs::read_to_string(
-            guest_ingest
-                .agent_ca_key_path
-                .as_ref()
-                .expect("checked above"),
-        )
-        .await
-        .map_err(|e| {
+        let ca_key_pem = tokio::fs::read_to_string(ca_key_path).await.map_err(|e| {
             ControlPlaneServiceError::Internal(format!("failed to read guest agent CA key: {e}"))
         })?;
         let issuer = Arc::new(

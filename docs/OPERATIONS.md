@@ -2048,8 +2048,8 @@ Until the periodic pruner ships (tracked in [`docs/plans/2026-06-16-snapshot-pru
 | Table | Retention | Rationale |
 |-------|-----------|-----------|
 | `architecture_topologies` | Indefinite | Small, user-curated, no churn. |
-| `architecture_versions` | Indefinite | Append-only history of intent; per ADR-003-Designer the YAML is the source of truth. Small. |
-| `architecture_plans` | 30 days post-terminal status | Per ADR-005-Designer; expired/discarded plans are not re-runnable. Active plans never deleted. |
+| `architecture_versions` | Indefinite | Append-only history of intent; per ADR-039 the YAML is the source of truth. Small. |
+| `architecture_plans` | 30 days post-terminal status | Per ADR-041; expired/discarded plans are not re-runnable. Active plans never deleted. |
 | `architecture_apply_runs` | 90d for `succeeded`, indefinite for `failed`/`partially_failed` | Failed runs are audit material. Successful runs are operational telemetry. |
 | `architecture_drift_reports` | 14 days, **but** retain latest report per architecture indefinitely | Most recent report is the user-facing "current drift" view. |
 | `inventory_snapshots` | 7 days | High churn; only the recent ones drive plan determinism. |
@@ -2197,7 +2197,7 @@ The CAS guard makes this safe: if a live worker still owns the row, the `WHERE s
 
 **Plan returns `PLAN_EXPIRED` on retry within 15 minutes**
 
-Plans expire 15 minutes after generation (per ADR-005-Designer). If a fresh plan is rejected as expired, suspect clock skew between the BFF process and the controlplane.
+Plans expire 15 minutes after generation (per ADR-041). If a fresh plan is rejected as expired, suspect clock skew between the BFF process and the controlplane.
 
 | Diagnostic | Resolution |
 |-----------|------------|

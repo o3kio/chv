@@ -5,7 +5,7 @@ Status: Accepted (implemented 2026-10; status reconciled 2026-11-19; companion d
 
 ## Context
 
-The Architecture Designer (Phases 0–7, ADR-001-Designer…ADR-006-Designer) models,
+The Architecture Designer (Phases 0–7, ADR-037…ADR-042) models,
 validates, plans, applies, and drift-detects CHV infrastructure. Its original
 concept called out **NetBox as the next-step inventory target** (#239): operators
 running NetBox for IPAM/DCIM want the applied CHV topology reflected there.
@@ -18,7 +18,7 @@ the first surface in the repo that mutates **state owned by an external system**
 
 Two prior decisions shape the boundary:
 
-- **ADR-005-Designer** separates desired topology (editable) from live fleet
+- **ADR-041** separates desired topology (editable) from live fleet
   state (operational). A NetBox projection is neither: it is a *derived,
   downstream copy* of both, and must be labelled as such.
 - **ADR-016/ADR-017** lock `chv-agent`/CellHV Core as the sole lifecycle and

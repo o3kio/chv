@@ -1,3 +1,9 @@
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "integration test code"
+)]
+
 //! Security tests for the CSRF middleware's multipart path (issue #496)
 //! and the reachability of `POST /v1/vms/import` through the real router.
 //!

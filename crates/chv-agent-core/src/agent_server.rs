@@ -1582,8 +1582,7 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
                     // path; on replay the idempotency lookup short-circuits
                     // before any version check, so the pin only matters
                     // for a task the journal has never seen.
-                    cellhv_core_types::ResourceVersion::new(1)
-                        .expect("resource version 1 is representable"),
+                    cellhv_core_types::ResourceVersion::ONE,
                 )
                 .map_err(|e| Status::invalid_argument(e.to_string()))?;
                 let accepted = authority
@@ -1685,8 +1684,7 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
                 // A generation-1 task targets a VM Core has never accepted;
                 // the create submission pins expected version 1 (validated
                 // by Core; a duplicate create surfaces as already_exists).
-                cellhv_core_types::ResourceVersion::new(1)
-                    .expect("resource version 1 is representable"),
+                cellhv_core_types::ResourceVersion::ONE,
             )
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
             let accepted = authority
@@ -2445,14 +2443,17 @@ async fn core_accept_ack_result(
     )
 }
 
-/// Translate a Core acceptance for the three asynchronous execution handlers
-/// (`snapshot_volume`, `clone_volume`, `snapshot_vm`).
+/// Translate a Core acceptance for the executor-backed handlers whose ack
+/// reports the execution outcome: `snapshot_volume`, `clone_volume`,
+/// `snapshot_vm`, and explicit `stop_vm` (#1079).
 ///
 /// `authority.submit` only journals the command; the Core executor applies it
 /// asynchronously. Acking `"ok"` for a merely `Accepted`/`Running` row would
-/// tell the control plane the snapshot/clone succeeded before the executor ran
-/// — exactly the E04 defect where a refused snapshot (`SNAPSHOT_IN_USE`) was
-/// recorded as CP `Succeeded`. This variant therefore reports:
+/// tell the control plane the operation succeeded before the executor ran —
+/// exactly the E04 defect where a refused snapshot (`SNAPSHOT_IN_USE`) was
+/// recorded as CP `Succeeded`. An explicit stop has the same requirement: a
+/// `--no-shutdown` VMM is still alive until the executor tears it down. This
+/// variant therefore reports:
 ///
 /// * `Succeeded` → `"ok"`;
 /// * `Accepted`/`Running` → `"in_progress"`, so the control plane re-dispatches
@@ -2581,7 +2582,7 @@ fn map_authority_error(e: cellhv_core_operations::AuthorityActorError) -> Status
                 let mut status = Status::failed_precondition(err.to_string());
                 status.metadata_mut().insert(
                     REFUSAL_REASON_METADATA_KEY,
-                    STALE_GENERATION_REFUSAL.parse().expect("static ASCII"),
+                    tonic::metadata::MetadataValue::from_static(STALE_GENERATION_REFUSAL),
                 );
                 return status;
             }
@@ -3012,7 +3013,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     vm_id: vm.vm_id.clone(),
                     spec: Box::new(spec),
                 },
-                cellhv_core_types::ResourceVersion::new(1).unwrap(),
+                cellhv_core_types::ResourceVersion::ONE,
             )
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
             let accepted = authority
@@ -4599,8 +4600,15 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 .submit(intent.submission)
                 .await
                 .map_err(map_authority_error)?;
+            // #1079: a stop is not complete when the journal accepts it. The
+            // executor may still be waiting out the guest's graceful
+            // window, issuing `vmm.shutdown`, or verifying the kill; only
+            // a terminal journal state is a truthful ack. `in_progress`
+            // makes the control plane re-dispatch the same operation id
+            // (the Core store replays the journal row) until the actual
+            // stop outcome is known.
             let (status, error_code, human_summary) =
-                core_accept_ack_result(authority, &accepted).await;
+                core_accept_ack_result_wait_for_terminal(authority, &accepted).await;
             return Ok(Response::new(proto::AckResponse {
                 result: Some(proto::ResultMeta {
                     operation_id: meta.operation_id.clone(),
@@ -4627,7 +4635,17 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         self.vm_runtime
             .stop_vm(&inner.vm_id, inner.force, Some(&meta.operation_id))
             .await
-            .map_err(|e| Status::not_found(e.to_string()))?;
+            .map_err(|e| match e {
+                // Unknown VM keeps the legacy not-found class. A real
+                // teardown failure (VMM still alive, unreadable liveness
+                // evidence) is an internal effect failure, not a missing
+                // resource: misreporting it as NotFound hides the live VMM
+                // and drives the CP into retry-to-DISPATCH_FAILED.
+                ChvError::NotFound { .. } => {
+                    Status::not_found(format!("{}: {}", e.error_code(), e))
+                }
+                _ => legacy_effector_error_status(&e),
+            })?;
         self.record_applied_vm_generation(&inner.vm_id, &meta.desired_state_version)
             .await;
         let observed_generation = self.cache.lock().await.observed_generation.clone();
@@ -17752,7 +17770,7 @@ mod tests {
                     source_volume_id: cellhv_core_types::VolumeId::new("vol-source").unwrap(),
                     target_volume_id: cellhv_core_types::VolumeId::new("vol-target").unwrap(),
                     snapshot_name: "snap-resolve".to_owned(),
-                    source_generation: cellhv_core_types::ResourceVersion::new(1).unwrap(),
+                    source_generation: cellhv_core_types::ResourceVersion::ONE,
                 },
             })
             .await
@@ -17814,7 +17832,7 @@ mod tests {
                 operation_id: operation_id.clone(),
                 idempotency_scope: "resolve-tests".to_owned(),
                 idempotency_key: cellhv_core_types::IdempotencyKey::new("vm-resolve").unwrap(),
-                expected_vm_version: Some(cellhv_core_types::ResourceVersion::new(1).unwrap()),
+                expected_vm_version: Some(cellhv_core_types::ResourceVersion::ONE),
                 metadata: cellhv_core_types::OperationRequestMetadata {
                     requested_by: "test-requester".to_owned(),
                     external_operation_id: "external-resolve".to_owned(),
@@ -17831,7 +17849,7 @@ mod tests {
                         networks: vec![],
                         requested_power_state: cellhv_core_types::RequestedPowerState::Stopped,
                         observed_power_state: cellhv_core_types::ObservedPowerState::Unknown,
-                        resource_version: cellhv_core_types::ResourceVersion::new(1).unwrap(),
+                        resource_version: cellhv_core_types::ResourceVersion::ONE,
                         cloud_init_userdata: None,
                         hypervisor_tuning: None,
                         vsock: None,
@@ -17926,7 +17944,7 @@ mod tests {
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let host = cellhv_core_types::HostIdentity {
             id: cellhv_core_types::HostId::new("agent-server-test-host").unwrap(),
-            resource_version: cellhv_core_types::ResourceVersion::new(1).unwrap(),
+            resource_version: cellhv_core_types::ResourceVersion::ONE,
         };
         let service = cellhv_core_operations::OperationService::create_new(
             &dir.path().join("core.db"),
@@ -18002,7 +18020,7 @@ mod tests {
                 operation_id: cellhv_core_types::OperationId::new("op-e04-create").unwrap(),
                 idempotency_scope: "e04-handler-tests".to_owned(),
                 idempotency_key: cellhv_core_types::IdempotencyKey::new("e04-create").unwrap(),
-                expected_vm_version: Some(cellhv_core_types::ResourceVersion::new(1).unwrap()),
+                expected_vm_version: Some(cellhv_core_types::ResourceVersion::ONE),
                 metadata: cellhv_core_types::OperationRequestMetadata {
                     requested_by: "test-requester".to_owned(),
                     external_operation_id: "e04-create".to_owned(),
@@ -18019,7 +18037,7 @@ mod tests {
                         networks: vec![],
                         requested_power_state: cellhv_core_types::RequestedPowerState::Stopped,
                         observed_power_state: cellhv_core_types::ObservedPowerState::Unknown,
-                        resource_version: cellhv_core_types::ResourceVersion::new(1).unwrap(),
+                        resource_version: cellhv_core_types::ResourceVersion::ONE,
                         cloud_init_userdata: None,
                         hypervisor_tuning: None,
                         vsock: None,
@@ -18295,7 +18313,7 @@ mod tests {
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let host = cellhv_core_types::HostIdentity {
             id: cellhv_core_types::HostId::new("agent-server-test-host").unwrap(),
-            resource_version: cellhv_core_types::ResourceVersion::new(1).unwrap(),
+            resource_version: cellhv_core_types::ResourceVersion::ONE,
         };
         let service = cellhv_core_operations::OperationService::create_new(
             &dir.path().join("core.db"),
@@ -18366,7 +18384,7 @@ mod tests {
                     cellhv_core_operations::MutationCommand::SnapshotVolume {
                         volume_id,
                         snapshot_name: "snap-status".to_owned(),
-                        source_generation: cellhv_core_types::ResourceVersion::new(1).unwrap(),
+                        source_generation: cellhv_core_types::ResourceVersion::ONE,
                     },
                 )
             }
@@ -18383,7 +18401,7 @@ mod tests {
                         source_volume_id: status_volume("vol-status-clone-source"),
                         target_volume_id,
                         snapshot_name: "clone-status".to_owned(),
-                        source_generation: cellhv_core_types::ResourceVersion::new(1).unwrap(),
+                        source_generation: cellhv_core_types::ResourceVersion::ONE,
                     },
                 )
             }
@@ -18931,7 +18949,7 @@ mod tests {
             cellhv_core_operations::MutationCommand::SnapshotVolume {
                 volume_id: status_volume("vol-status-ext"),
                 snapshot_name: "snap-status-ext".to_owned(),
-                source_generation: cellhv_core_types::ResourceVersion::new(1).unwrap(),
+                source_generation: cellhv_core_types::ResourceVersion::ONE,
             },
             "external-different",
             Some(3),
@@ -18945,7 +18963,7 @@ mod tests {
             |volume_id: &str| cellhv_core_operations::MutationCommand::SnapshotVolume {
                 volume_id: status_volume(volume_id),
                 snapshot_name: "snap-status-kind".to_owned(),
-                source_generation: cellhv_core_types::ResourceVersion::new(1).unwrap(),
+                source_generation: cellhv_core_types::ResourceVersion::ONE,
             };
         let kind_id = crate::legacy_core_adapter::legacy_volume_operation_id(
             node,
@@ -19216,6 +19234,113 @@ mod tests {
             operation_id: operation_id.to_string(),
             ..submit_meta(desired_state_version)
         }
+    }
+
+    /// #1079: a core-managed stop ack must report the executor's actual outcome.
+    /// `authority.submit` only journals the stop, so the first ack is
+    /// `in_progress` even though the request was accepted; replaying the same
+    /// operation id after the journal reaches a terminal state returns the
+    /// terminal success or typed failure without re-executing the mutation.
+    #[tokio::test]
+    async fn core_managed_stop_ack_waits_for_terminal_outcome() {
+        let (server, authority, _dir, _join) = shim_server().await;
+        let vm_id = "vm-stop-ack";
+        let spec = format!(
+            r#"{{"name":"{vm_id}","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null","disks":[],"nics":[]}}"#
+        );
+        proto::reconcile_service_server::ReconcileService::apply_vm_desired_state(
+            &server,
+            Request::new(desired_state_request(submit_meta("1"), vm_id, vm_id, &spec)),
+        )
+        .await
+        .expect("generation-1 create must be accepted");
+
+        let stop_request = |operation_id: &str, generation: &str| proto::StopVmRequest {
+            meta: Some(lifecycle_meta(operation_id, generation)),
+            node_id: "node-1".to_string(),
+            vm_id: vm_id.to_string(),
+            force: false,
+        };
+
+        // Accepted/running: the control plane must keep polling.
+        let accepted = proto::lifecycle_service_server::LifecycleService::stop_vm(
+            &server,
+            Request::new(stop_request("op-stop-ok", "9")),
+        )
+        .await
+        .expect("stop accepted")
+        .into_inner()
+        .result
+        .expect("ack result");
+        assert_eq!(
+            accepted.status,
+            chv_common::ACK_STATUS_IN_PROGRESS,
+            "a merely journaled stop is not a successful stop"
+        );
+
+        // Terminal success: the same id replays the journaled outcome.
+        let vm = cellhv_core_types::VmId::new(vm_id).unwrap();
+        let core_id =
+            crate::legacy_core_adapter::legacy_operation_id("node-1", &vm, "op-stop-ok").unwrap();
+        let token = claim_status_row(&authority, &core_id, "attempt-stop-ok").await;
+        finish_status_row(
+            &authority,
+            &core_id,
+            token,
+            cellhv_core_operations::TerminalOutcome::Succeeded(None),
+        )
+        .await;
+        let succeeded = proto::lifecycle_service_server::LifecycleService::stop_vm(
+            &server,
+            Request::new(stop_request("op-stop-ok", "9")),
+        )
+        .await
+        .expect("terminal replay")
+        .into_inner()
+        .result
+        .expect("ack result");
+        assert_eq!(succeeded.status, chv_common::ACK_STATUS_OK);
+
+        // Terminal failure: the typed journal code reaches the ack unchanged.
+        let failed = proto::lifecycle_service_server::LifecycleService::stop_vm(
+            &server,
+            Request::new(stop_request("op-stop-fail", "10")),
+        )
+        .await
+        .expect("second stop accepted")
+        .into_inner()
+        .result
+        .expect("ack result");
+        assert_eq!(failed.status, chv_common::ACK_STATUS_IN_PROGRESS);
+        let failed_id =
+            crate::legacy_core_adapter::legacy_operation_id("node-1", &vm, "op-stop-fail").unwrap();
+        let token = claim_status_row(&authority, &failed_id, "attempt-stop-fail").await;
+        finish_status_row(
+            &authority,
+            &failed_id,
+            token,
+            cellhv_core_operations::TerminalOutcome::Failed(serde_json::json!({
+                "code": "VMM_STOP_FAILED",
+                "reason": "VMM survived the verified kill",
+            })),
+        )
+        .await;
+        let failed = proto::lifecycle_service_server::LifecycleService::stop_vm(
+            &server,
+            Request::new(stop_request("op-stop-fail", "10")),
+        )
+        .await
+        .expect("terminal failure replay")
+        .into_inner()
+        .result
+        .expect("ack result");
+        assert_eq!(failed.status, chv_common::ACK_STATUS_FAILED);
+        assert_eq!(failed.error_code, "VMM_STOP_FAILED");
+        assert!(
+            failed.human_summary.contains("VMM survived"),
+            "the journaled failure reason must survive: {}",
+            failed.human_summary
+        );
     }
 
     /// #801 acceptance: the older RPC is held at the agent past the newer

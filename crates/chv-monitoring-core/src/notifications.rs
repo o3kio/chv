@@ -39,6 +39,10 @@ pub struct NotificationEnvelope<'a> {
 /// Render the contract's versioned JSON webhook envelope
 /// (`schema_version` 1) as compact JSON.
 #[allow(clippy::too_many_arguments)] // the contract fixes the field set
+#[allow(
+    clippy::expect_used,
+    reason = "the closed envelope contains only strings and integers, which serde_json always serializes"
+)]
 pub fn render_envelope(
     event_id: &str,
     incident_id: &str,

@@ -375,8 +375,19 @@ count_logind() {
 }
 
 save_console_evidence() {
-    cp "$(vm_console_log "$1")" "${EVIDENCE_DIR}/console-$1-$2.log" 2>/dev/null \
-        || qual_warn "no console.log to save for $1/$2"
+    local vm="$1" label="$2" live rotated
+    live="$(vm_console_log "$vm")"
+    rotated="${live}.last"
+    if [ -f "$live" ]; then
+        cp "$live" "${EVIDENCE_DIR}/console-${vm}-${label}.log" 2>/dev/null \
+            || qual_warn "no console.log to save for ${vm}/${label}"
+    elif [ -f "$rotated" ]; then
+        # Explicit stop rotates the completed session's evidence aside.
+        cp "$rotated" "${EVIDENCE_DIR}/console-${vm}-${label}.log" 2>/dev/null \
+            || qual_warn "no console.log.last to save for ${vm}/${label}"
+    else
+        qual_warn "no console.log or console.log.last to save for ${vm}/${label}"
+    fi
 }
 
 # logind_ready DESC VM — the current boot already shows logind evidence
@@ -419,57 +430,16 @@ vm_ch_count() {
 vm_ch_gone() { [ "$(vm_ch_count "$1")" -eq 0 ]; }
 vm_ch_exists() { [ "$(vm_ch_count "$1")" -ge 1 ]; }
 
-# wait_vm_guest_stopped VM — wait for the GUEST to reach a terminal state
-# after a graceful `vm stop`.
-#
-# A graceful stop under `--no-shutdown` deliberately KEEPS the VMM alive when
-# the guest reaches Shutdown/Created, so a later StartVm can boot the same
-# VMM (and DeleteVm is what explicitly stops it). Waiting for the CH process
-# to exit here is therefore wrong and used to burn the full STOP_TIMEOUT.
-# Assert the product contract instead: terminal guest state, VMM retained.
-# A live process whose API socket never answers for 3 strikes is the known
-# #345 wedge and gets the documented SIGKILL remediation (warn, not error).
-wait_vm_guest_stopped() {
-    local vm="$1" waited=0 strikes=0 pid state info
-    while :; do
-        if ! ch_alive_of "$vm"; then
-            qual_pass "vm ${vm}: guest down (VMM exited)"
-            return 0
-        fi
-        info="$(curl -sg --max-time 2 --unix-socket "${VMS_DIR}/${vm}/vm.sock" \
-            http://localhost/api/v1/vm.info 2>/dev/null || true)"
-        state="$(printf '%s' "$info" | python3 -c \
-            'import json,sys; print(json.load(sys.stdin).get("state",""))' 2>/dev/null || true)"
-        case "$state" in
-            Shutdown|Created)
-                qual_pass "vm ${vm}: guest reached terminal state ${state}; VMM retained per --no-shutdown"
-                return 0
-                ;;
-            "")
-                strikes=$((strikes + 1))
-                if [ "$strikes" -ge 3 ]; then
-                    pid="$(ch_pid_of "$vm")"
-                    qual_warn "wait_vm_guest_stopped(${vm}): known #345 wedge — CH ${pid} alive with a dead API after the graceful stop; remediating with SIGKILL (the documented operator path)"
-                    [ -n "$pid" ] && kill -9 "$pid" 2>/dev/null || true
-                    strikes=0
-                fi
-                ;;
-            *) strikes=0 ;;
-        esac
-        sleep 2
-        waited=$((waited + 2))
-        if [ "$waited" -ge "$STOP_TIMEOUT" ]; then
-            qual_error "wait_vm_guest_stopped(${vm}): guest did not reach a terminal state within ${STOP_TIMEOUT}s"
-            return 1
-        fi
-    done
-}
+# wait_vm_guest_stopped comes from lib.sh: an explicit stop now completes
+# only when the guest is terminal AND the agent has torn down the VMM and
+# removed the runtime entry (#1079). The old local override expected a
+# retained `--no-shutdown` VMM and returned before that teardown.
 
-# wait_vm_stopped VM — graceful-stop wait with the #345 wedge detection
-# and SIGKILL remediation (M4.3/M4.5-proven: after a graceful stop of an
-# adopted VM the VMM can stay alive with a DEAD API socket; the stop loop
-# reports success on the dead-socket premise; the wedge blocks the next
-# start). 3 consecutive dead-API strikes while the process lives = wedge.
+# wait_vm_stopped VM — VMM-absence wait with the #345 wedge detection and
+# SIGKILL remediation. Used after explicit stop/delete: a live process with
+# a dead API is not completion, and the agent should have killed it through
+# the verified teardown path. 3 consecutive dead-API strikes = harness
+# remediation (WARN), so a regression cannot hide behind the full timeout.
 wait_vm_stopped() {
     local vm="$1" waited=0 strikes=0 pid
     while ! vm_ch_gone "$vm"; do
@@ -480,18 +450,18 @@ wait_vm_stopped() {
             strikes=$((strikes + 1))
             if [ "$strikes" -ge 3 ]; then
                 pid="$(ch_pid_of "$vm")"
-                qual_warn "wait_vm_stopped(${vm}): known #345 wedge — CH ${pid} alive with a dead API after the graceful stop; remediating with SIGKILL (the documented operator path)"
+                qual_warn "wait_vm_stopped(${vm}): CH ${pid} alive with a dead API after stop/delete; remediating with SIGKILL (the agent teardown should have done this)"
                 [ -n "$pid" ] && kill -9 "$pid" 2>/dev/null || true
             fi
         fi
         sleep 2
         waited=$((waited + 2))
         if [ "$waited" -ge "$STOP_TIMEOUT" ]; then
-            qual_error "wait_vm_stopped(${vm}): guest did not stop within ${STOP_TIMEOUT}s"
+            qual_error "wait_vm_stopped(${vm}): VMM did not exit within ${STOP_TIMEOUT}s"
             return 1
         fi
     done
-    qual_pass "vm ${vm}: guest down (CH process exited)"
+    qual_pass "vm ${vm}: VMM process exited"
     return 0
 }
 
@@ -639,6 +609,10 @@ core_vm_ops_terminal() {
 cp_op_status() {
     sqlite_query "$QUAL_DB" \
         "SELECT status FROM operations WHERE resource_kind='vm' AND resource_id='$1' AND operation_type='$2' ORDER BY requested_at DESC LIMIT 1" 2>/dev/null | head -1
+}
+cp_op_status_error_by_id() {
+    sqlite_query "$QUAL_DB" \
+        "SELECT status || '|' || COALESCE(error_code, '') FROM operations WHERE operation_id='$1'" 2>/dev/null | head -1
 }
 cp_create_op_count() {
     sqlite_query "$QUAL_DB" \
@@ -2100,32 +2074,74 @@ F7_DEL2_OUT="$(qual_chvctl vm delete "$BASE_VM" 2>&1)"; F7_DEL2_RC=$?
 classify_bff_result "F7: SECOND delete of the base VM (idempotent retry)" "$F7_DEL2_OUT" "$F7_DEL2_RC"
 
 # Stop an already-stopped VM — clean acceptance or clean refusal, never a
-# crash-class error, and never a CH spawn.
+# crash-class error, and never a CH spawn. The first explicit stop now tears
+# down the VMM itself, so the second one has no runtime entry to act on.
 logind_ready "F7 pre-stop (f2 VM)" "$F2_VM"
 F7_STOP_OUT="$(qual_chvctl vm stop "$F2_VM" 2>&1)"; F7_STOP_RC=$?
 classify_bff_result "F7: stop of the Running f2 VM" "$F7_STOP_OUT" "$F7_STOP_RC"
 wait_vm_guest_stopped "$F2_VM"
-F7_F2_CH_AFTER_STOP="$(ch_pid_of "$F2_VM")"
+CH_EXPECTED=$((CH_EXPECTED - 1))
+if vm_ch_gone "$F2_VM"; then
+    qual_pass "F7: first explicit stop removed the VMM"
+else
+    qual_error "F7: FORBIDDEN — VMM survived the first explicit stop"
+fi
+assert_one_ch_process "F7 (after f2 explicit stop)"
+F7_STOP_COUNT_BEFORE="$(sqlite_query "$QUAL_DB" \
+    "SELECT COUNT(*) FROM operations WHERE resource_kind='vm' AND resource_id='${F2_VM}' AND operation_type='StopVm'" 2>/dev/null | head -1)"
 F7_STOP2_OUT="$(qual_chvctl vm stop "$F2_VM" 2>&1)"; F7_STOP2_RC=$?
 classify_bff_result "F7: stop of the ALREADY-STOPPED f2 VM" "$F7_STOP2_OUT" "$F7_STOP2_RC"
-sleep 5
-# A second stop must not spawn a duplicate VMM. The retained VMM from the
-# first graceful stop is the expected shape (--no-shutdown), so assert ≤1
-# process and the SAME pid — not zero processes.
-assert_le_one_ch_for_vm "F7 (double-stop spawned nothing)" "$F2_VM"
-if [ -n "$F7_F2_CH_AFTER_STOP" ] && [ "$(ch_pid_of "$F2_VM")" = "$F7_F2_CH_AFTER_STOP" ] \
-    && ch_alive_of "$F2_VM"; then
-    qual_pass "F7 (double-stop reused the retained VMM): same CH pid ${F7_F2_CH_AFTER_STOP} (no respawn)"
+# #1079: the retry must converge its own CP operation. The old failure mode
+# was a second StopVm row terminalizing Failed/DISPATCH_FAILED because the
+# agent had already dropped the runtime entry; assert the terminal
+# status/error directly instead of accepting any clean-looking refusal.
+F7_STOP2_OP=""
+F7_DEADLINE=$((SECONDS + 30))
+while [ "$SECONDS" -lt "$F7_DEADLINE" ]; do
+    F7_STOP_COUNT_AFTER="$(sqlite_query "$QUAL_DB" \
+        "SELECT COUNT(*) FROM operations WHERE resource_kind='vm' AND resource_id='${F2_VM}' AND operation_type='StopVm'" 2>/dev/null | head -1)"
+    if [ "${F7_STOP_COUNT_AFTER:-0}" -gt "${F7_STOP_COUNT_BEFORE:-0}" ] 2>/dev/null; then
+        F7_STOP2_OP="$(sqlite_query "$QUAL_DB" \
+            "SELECT operation_id FROM operations WHERE resource_kind='vm' AND resource_id='${F2_VM}' AND operation_type='StopVm' ORDER BY rowid DESC LIMIT 1" 2>/dev/null | head -1)"
+        [ -n "$F7_STOP2_OP" ] && break
+    fi
+    sleep 0.2
+done
+if [ -z "$F7_STOP2_OP" ]; then
+    qual_error "F7: no second StopVm CP operation was journaled for the repeated stop"
 else
-    qual_error "F7 (double-stop respawned or lost the retained VMM): pid $(ch_pid_of "$F2_VM"), expected ${F7_F2_CH_AFTER_STOP}"
+    F7_STOP2_STATUS=""
+    F7_STOP2_ERROR=""
+    F7_DEADLINE=$((SECONDS + OPS_SETTLE))
+    while [ "$SECONDS" -lt "$F7_DEADLINE" ]; do
+        F7_STOP2_ROW="$(cp_op_status_error_by_id "$F7_STOP2_OP")"
+        F7_STOP2_STATUS="${F7_STOP2_ROW%%|*}"
+        F7_STOP2_ERROR="${F7_STOP2_ROW#*|}"
+        case "$F7_STOP2_STATUS" in
+            Succeeded | Failed | Rejected | Cancelled | Stale | Conflict) break ;;
+        esac
+        sleep 0.2
+    done
+    if [ "$F7_STOP2_STATUS" = "Succeeded" ] && [ -z "$F7_STOP2_ERROR" ]; then
+        qual_pass "F7: second StopVm CP operation ${F7_STOP2_OP} reached Succeeded"
+    else
+        qual_error "F7: second StopVm CP operation ${F7_STOP2_OP} terminal status=${F7_STOP2_STATUS:-unknown} error=${F7_STOP2_ERROR:-none} (expected Succeeded with no error)"
+    fi
 fi
+# No duplicate VMM may appear, and the original must stay gone.
+if vm_ch_gone "$F2_VM"; then
+    qual_pass "F7 (double-stop spawned nothing): VMM count is zero"
+else
+    qual_error "F7 (double-stop spawned a VMM): $(vm_ch_count "$F2_VM") process(es)"
+    pgrep -af "vms/${F2_VM}/" >&2 || true
+fi
+assert_one_ch_process "F7 (after double-stop)"
 
 F7_F2_DEL_OUT="$(qual_chvctl vm delete "$F2_VM" 2>&1)"; F7_F2_DEL_RC=$?
 classify_bff_result "F7: delete of the f2 VM" "$F7_F2_DEL_OUT" "$F7_F2_DEL_RC"
-# Delete explicitly stops the retained VMM (the documented --no-shutdown
-# contract); this is where the CH process must disappear.
+# Stop already reaped the VMM; delete now converges the remaining runtime
+# artifacts. The global CH count must stay at zero.
 wait_vm_stopped "$F2_VM"
-CH_EXPECTED=$((CH_EXPECTED - 1))
 mark_deleted "$F2_VM"
 TAPS_EXPECTED=$((TAPS_EXPECTED - 1))
 assert_taps_clean "F7 (f2 tap removed)"

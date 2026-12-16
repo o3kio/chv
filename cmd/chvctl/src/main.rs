@@ -1,3 +1,8 @@
+#![allow(
+    clippy::print_stdout,
+    reason = "chvctl is a CLI; stdout is its user-facing output (ADR-009)"
+)]
+
 use clap::{Parser, Subcommand};
 
 use chvctl::client;
@@ -200,6 +205,8 @@ mod tests {
 
         restore_default_sigpipe();
 
+        // SAFETY: `original` is the disposition returned by the preceding
+        // `signal` call; restoring it is process-local and test-scoped.
         let previous = unsafe { libc::signal(libc::SIGPIPE, original) };
         assert_eq!(previous, libc::SIG_DFL);
     }

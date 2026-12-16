@@ -88,6 +88,12 @@ cp docs/examples/systemd/chv-nwd.service          "${RELEASE_DIR}/systemd/"
 # install.sh fails closed without it — do not ship a tarball missing this.
 mkdir -p "${RELEASE_DIR}/tmpfiles"
 cp packaging/tmpfiles/chv-node.conf               "${RELEASE_DIR}/tmpfiles/"
+# Shared unit-layout helper (#1078). install.sh installs tarball units into
+# the vendor dir and removes pristine legacy /etc copies from older
+# installers; the helper must travel with the release for both paths.
+mkdir -p "${RELEASE_DIR}/lib"
+install -m 0644 packaging/scripts/lib/systemd-unit-layout.sh \
+    "${RELEASE_DIR}/lib/systemd-unit-layout.sh"
 cp docs/examples/nginx/chv-ui.conf               "${RELEASE_DIR}/nginx/"
 
 cp docs/examples/controlplane.toml "${RELEASE_DIR}/controlplane.toml.example"

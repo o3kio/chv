@@ -60,7 +60,7 @@ impl ConsoleServer {
             jwt_secret,
             rate_limiter: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             consumed_tokens: Arc::new(tokio::sync::Mutex::new(LruCache::new(
-                NonZeroUsize::new(2048).unwrap(),
+                NonZeroUsize::MIN.saturating_add(2047),
             ))),
         }
     }
@@ -398,6 +398,9 @@ fn set_pty_size(fd: std::os::fd::RawFd, cols: u16, rows: u16) -> Result<(), nix:
         ws_xpixel: 0,
         ws_ypixel: 0,
     };
+    // SAFETY: the generated ioctl wrapper reads the initialized `winsize`
+    // only for this call; `fd` is the caller's live PTY descriptor and the
+    // kernel validates the descriptor and request.
     unsafe { set_winsize(fd, &ws).map(|_| ()) }
 }
 

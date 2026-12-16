@@ -176,9 +176,10 @@ impl VmRuntime {
 
     /// Map Cloud Hypervisor's `vm.info` state to the runtime vocabulary.
     ///
-    /// `--no-shutdown` keeps the VMM process alive after the guest powers
-    /// off, so `Shutdown` is a *stopped* VM (the VMM is only the shell), not
-    /// a missing one.
+    /// `--no-shutdown` keeps the VMM process alive after a guest-initiated
+    /// poweroff, so `Shutdown` is a *stopped* VM (the VMM is only the shell),
+    /// not a missing one. An explicit operator StopVm does not use this
+    /// steady state: it terminates the VMM and removes the runtime entry.
     pub fn runtime_status_from_ch_state(state: &str) -> &'static str {
         match state {
             "Running" => "Running",

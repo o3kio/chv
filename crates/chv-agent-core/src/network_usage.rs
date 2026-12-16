@@ -107,7 +107,7 @@ mod tests {
             path,
             &HostIdentity {
                 id: HostId::new("node-test").unwrap(),
-                resource_version: ResourceVersion::new(1).unwrap(),
+                resource_version: ResourceVersion::ONE,
             },
         )
         .unwrap()
@@ -137,7 +137,7 @@ mod tests {
                 .collect(),
             requested_power_state: cellhv_core_types::RequestedPowerState::Stopped,
             observed_power_state: cellhv_core_types::ObservedPowerState::Unknown,
-            resource_version: cellhv_core_types::ResourceVersion::new(1).unwrap(),
+            resource_version: cellhv_core_types::ResourceVersion::ONE,
             cloud_init_userdata: None,
             hypervisor_tuning: None,
             vsock: None,
@@ -150,7 +150,7 @@ mod tests {
                 operation_id: OperationId::new(format!("op-create-{vm_id}")).unwrap(),
                 idempotency_scope: "test".to_owned(),
                 idempotency_key: IdempotencyKey::new(format!("key-{vm_id}")).unwrap(),
-                expected_vm_version: Some(ResourceVersion::new(1).unwrap()),
+                expected_vm_version: Some(ResourceVersion::ONE),
                 metadata: OperationRequestMetadata {
                     requested_by: "test".to_owned(),
                     external_operation_id: "test".to_owned(),
@@ -206,7 +206,7 @@ mod tests {
                 operation_id: OperationId::new("op-delete-vm-a").unwrap(),
                 idempotency_scope: "test".to_owned(),
                 idempotency_key: IdempotencyKey::new("key-delete-vm-a").unwrap(),
-                expected_vm_version: Some(ResourceVersion::new(1).unwrap()),
+                expected_vm_version: Some(ResourceVersion::ONE),
                 metadata: OperationRequestMetadata {
                     requested_by: "test".to_owned(),
                     external_operation_id: "test".to_owned(),

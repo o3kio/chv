@@ -1,3 +1,10 @@
+#![allow(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unwrap_used,
+    reason = "integration test code"
+)]
+
 //! G4 gate evidence (part 1): guest collectors, checks and the plugin
 //! sandbox on a REAL VM.
 //!

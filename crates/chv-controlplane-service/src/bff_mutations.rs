@@ -465,13 +465,50 @@ impl ControlPlaneMutationService {
         let ack = match action.as_str() {
             "attach" => {
                 let target_vm_id = vm_id.unwrap_or_else(|| row.vm_id.unwrap_or_default());
+                // #1081: resolve the VM's authoritative node before any
+                // lifecycle write. The BFF precheck gives the operator the
+                // synchronous typed 409; the lifecycle repeats the decision
+                // as the authoritative accept boundary. A shareable (nfs)
+                // cross-node attach instead resolves the VM node as the
+                // dispatch target, so its export facts must come from that
+                // node — the node that will actually open the volume.
+                let vm_node_id = crate::attach_placement::resolve_vm_authoritative_node(
+                    &self.pool,
+                    &target_vm_id,
+                )
+                .await
+                .map_err(|e| {
+                    BffError::Internal(format!(
+                        "failed to resolve the authoritative node for vm {target_vm_id}: {e}"
+                    ))
+                })?;
+                let dispatch_node_id = crate::attach_placement::resolve_attach_dispatch_node(
+                    &volume_id,
+                    &target_vm_id,
+                    Some(row.node_id.as_str()),
+                    vm_node_id.as_deref(),
+                    row.storage_class.as_deref(),
+                )
+                .map_err(|err| match err {
+                    ControlPlaneServiceError::ClusterApi {
+                        status,
+                        code,
+                        message,
+                    } => BffError::ClusterApi {
+                        status,
+                        code,
+                        message,
+                    },
+                    other => BffError::Internal(other.to_string()),
+                })?;
+                let nfs_node_id = dispatch_node_id.as_deref().unwrap_or(row.node_id.as_str());
                 // E07/E09: an `nfs` attach carries the same fresh export
                 // identity the create carrier sends, resolved through the
-                // shared create-path facts gate.
+                // shared create-path facts gate for the dispatch node.
                 let nfs_spec = if row.storage_class.as_deref() == Some("nfs") {
                     let record = crate::orchestrator::resolve_nfs_mount_record(
                         &self.pool,
-                        &row.node_id,
+                        nfs_node_id,
                         "volume attach dispatch",
                     )
                     .await
@@ -2303,6 +2340,204 @@ mod tests {
             spec_json_for("vol-a9-std"),
             br#"{"locator":"vol-a9-std.img"}"#.to_vec(),
             "a standalone ('data') volume's attach mutation must carry the create carrier's relative locator (#533)"
+        );
+    }
+
+    /// #1081: the BFF's synchronous precheck refuses a node-local volume
+    /// offered to a VM on another node before calling the lifecycle at all.
+    /// The typed 409/code/message survive, and there is no operation or
+    /// attachment residue.
+    #[tokio::test]
+    async fn mutate_volume_attach_refuses_cross_node_local_before_lifecycle() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        for node in ["node-1081-bff-vol", "node-1081-bff-vm"] {
+            sqlx::query(
+                "INSERT INTO nodes (node_id, hostname, display_name) VALUES (?, 'host', 'host')",
+            )
+            .bind(node)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO vms (vm_id, display_name, node_id)
+             VALUES ('vm-1081-bff', 'vm-1081-bff', 'node-1081-bff-vm')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO volumes (volume_id, node_id, display_name, capacity_bytes, storage_class)
+             VALUES ('vol-1081-bff', 'node-1081-bff-vol', 'vol-1081-bff', 1024, 'local')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO volume_desired_state
+             (volume_id, desired_generation, desired_status, attached_vm_id, read_only)
+             VALUES ('vol-1081-bff', 1, 'Pending', NULL, 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let attach_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let service = ControlPlaneMutationService::new(
+            pool.clone(),
+            std::sync::Arc::new(RecordingLifecycle {
+                attach_calls: attach_calls.clone(),
+                detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            }),
+        );
+
+        let err = service
+            .mutate_volume(
+                "vol-1081-bff".to_string(),
+                "attach".to_string(),
+                false,
+                None,
+                Some("vm-1081-bff".to_string()),
+                "test-user".to_string(),
+            )
+            .await
+            .expect_err("cross-node local attach must be refused synchronously");
+        match err {
+            BffError::ClusterApi {
+                status,
+                code,
+                message,
+            } => {
+                assert_eq!(status, 409);
+                assert_eq!(code, chv_errors::ErrorCode::VOLUME_NODE_MISMATCH);
+                assert!(
+                    message.contains("node-1081-bff-vol") && message.contains("node-1081-bff-vm"),
+                    "the refusal must name both nodes: {message}"
+                );
+            }
+            other => panic!("expected typed VOLUME_NODE_MISMATCH, got {other:?}"),
+        }
+        assert!(
+            attach_calls.lock().unwrap().is_empty(),
+            "the synchronous refusal must not reach the lifecycle"
+        );
+        let ops: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(ops, 0, "the BFF refusal must not journal an operation");
+        let attached: Option<String> = sqlx::query_scalar(
+            "SELECT attached_vm_id FROM volume_desired_state WHERE volume_id = 'vol-1081-bff'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(attached, None, "no attachment intent may be written");
+    }
+
+    /// #1081: for a shareable cross-node attach the BFF resolves NFS export
+    /// facts from the VM/dispatch node (the host that will open the volume),
+    /// not the volume's home node.
+    #[tokio::test]
+    async fn mutate_volume_attach_nfs_facts_use_vm_dispatch_node() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        for (node, class, fsid) in [
+            ("node-1081-nfs-vol", "[\"local\"]", "00000000000000a1"),
+            ("node-1081-nfs-vm", "[\"nfs\"]", "00000000000000b2"),
+        ] {
+            sqlx::query(
+                "INSERT INTO nodes (node_id, hostname, display_name) VALUES (?, 'host', 'host')",
+            )
+            .bind(node)
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO node_inventory
+                 (node_id, architecture, cpu_count, memory_bytes, storage_classes)
+                 VALUES (?, 'x86_64', 1, 1024, ?)",
+            )
+            .bind(node)
+            .bind(class)
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO node_nfs_mounts
+                 (node_id, mount_path, export_source, fsid, fstype, version, options,
+                  writable, sparse_capable, uid, gid, capacity_bytes, available_bytes,
+                  validated_unix_ms, status, detail)
+                 VALUES (?, '/mnt/chv-shared', '10.0.0.5:/export/chv', ?, 'nfs4', '4.1',
+                  'rw', 1, 1, 9001, 9002, 1099511627776, 824633720832, ?, 'ok', NULL)",
+            )
+            .bind(node)
+            .bind(fsid)
+            .bind(chv_common::now_unix_ms())
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO vms (vm_id, display_name, node_id)
+             VALUES ('vm-1081-nfs-bff', 'vm-1081-nfs-bff', 'node-1081-nfs-vm')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO volumes
+             (volume_id, node_id, display_name, capacity_bytes, storage_class, image_type)
+             VALUES ('vol-1081-nfs-bff', 'node-1081-nfs-vol', 'vol-1081-nfs-bff', 1024, 'nfs', 'raw')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO volume_desired_state
+             (volume_id, desired_generation, desired_status, attached_vm_id, read_only)
+             VALUES ('vol-1081-nfs-bff', 1, 'Pending', NULL, 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let attach_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let service = ControlPlaneMutationService::new(
+            pool,
+            std::sync::Arc::new(RecordingLifecycle {
+                attach_calls: attach_calls.clone(),
+                detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            }),
+        );
+        service
+            .mutate_volume(
+                "vol-1081-nfs-bff".to_string(),
+                "attach".to_string(),
+                false,
+                None,
+                Some("vm-1081-nfs-bff".to_string()),
+                "test-user".to_string(),
+            )
+            .await
+            .expect("shareable cross-node attach must pass the BFF precheck");
+
+        let calls = attach_calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "the attach must reach the lifecycle");
+        let spec = &calls[0]
+            .volume
+            .as_ref()
+            .expect("volume mutation")
+            .volume_spec_json;
+        let spec = std::str::from_utf8(spec).unwrap();
+        assert!(
+            spec.contains("00000000000000b2"),
+            "the VM node's export identity must be used: {spec}"
+        );
+        assert!(
+            !spec.contains("00000000000000a1"),
+            "the volume node's export identity must not be used: {spec}"
         );
     }
 

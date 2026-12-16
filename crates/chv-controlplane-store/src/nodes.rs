@@ -613,7 +613,16 @@ WHERE operation_id != $1
       )
       OR (
           LOWER(resource_kind) = 'volume'
-          AND resource_id IN (SELECT volume_id FROM volumes WHERE node_id = $2)
+          -- #1081: a shareable cross-node attach/detach is dispatched to
+          -- the VM's node recorded on the operation, not the volume's
+          -- home node. Removal of that dispatch node must terminalize
+          -- the queued operation; removal of the volume's home node must
+          -- not.
+          AND COALESCE(
+              CASE WHEN operation_type IN ('AttachVolume', 'DetachVolume')
+                       THEN dispatch_node_id END,
+              (SELECT node_id FROM volumes WHERE volume_id = operations.resource_id)
+          ) = $2
       )
       OR (
           LOWER(resource_kind) = 'network'
@@ -626,16 +635,22 @@ WHERE operation_id != $1
 /// before the mass terminal write so their optimistic volume topology can be
 /// reverted in the same transaction (review major 4). The predicate mirrors
 /// [`FAIL_NODE_OPERATIONS_ON_REMOVAL_SQL`] restricted to volume topology
-/// mutations.
+/// mutations, including #1081's dispatch-node target.
 const FAILED_VOLUME_TOPOLOGY_OPS_ON_REMOVAL_SQL: &str = r#"
-SELECT operation_type, resource_id, desired_generation, correlation_id
+SELECT operation_id, operation_type, resource_id, desired_generation, correlation_id
 FROM operations
 WHERE operation_id != $1
   AND operation_type IN ('AttachVolume', 'DetachVolume')
   AND status NOT IN ('Succeeded', 'Failed', 'Rejected', 'Cancelled', 'Stale', 'Conflict')
   AND LOWER(resource_kind) = 'volume'
-  AND resource_id IN (SELECT volume_id FROM volumes WHERE node_id = $2)
+  AND COALESCE(
+      CASE WHEN operation_type IN ('AttachVolume', 'DetachVolume')
+                       THEN dispatch_node_id END,
+      (SELECT node_id FROM volumes WHERE volume_id = operations.resource_id)
+  ) = $2
 "#;
+
+type FailedVolumeTopologyOpRow = (String, String, String, Option<i64>, Option<String>);
 
 /// The queued volume snapshot-family operations that removal will fail,
 /// captured before the mass terminal write so each one's own
@@ -672,7 +687,12 @@ WHERE operation_id != $1
       )
       OR (
           LOWER(resource_kind) = 'volume'
-          AND resource_id IN (SELECT volume_id FROM volumes WHERE node_id = $2)
+          -- #1081: same effective dispatch node as the terminal write.
+          AND COALESCE(
+              CASE WHEN operation_type IN ('AttachVolume', 'DetachVolume')
+                       THEN dispatch_node_id END,
+              (SELECT node_id FROM volumes WHERE volume_id = operations.resource_id)
+          ) = $2
       )
       OR (
           LOWER(resource_kind) = 'network'
@@ -682,6 +702,111 @@ WHERE operation_id != $1
 ORDER BY operation_id
 "#;
 
+/// Core-managed nodes require the service to observe the terminal executor
+/// outcome of every StopVm before tombstoning; a legacy stop intent is not a
+/// sufficient barrier. The service performs that wait, and this transaction
+/// -time guard closes the race where a stop is claimed after the service's
+/// last poll. Legacy authority intentionally keeps the historical behavior
+/// where stop intents do not block removal.
+const ACTIVE_CORE_MANAGED_STOP_OPERATIONS_ON_REMOVAL_SQL: &str = r#"
+SELECT o.operation_id
+FROM operations o
+WHERE o.operation_id != $1
+  AND o.operation_type IN ('StopVm', 'ForceStopVm')
+  AND o.status NOT IN (
+      'Succeeded', 'Failed', 'Rejected', 'Cancelled', 'Stale', 'Conflict'
+  )
+  AND EXISTS (
+      SELECT 1
+      FROM node_inventory ni
+      WHERE ni.node_id = $2
+        AND ni.authority_mode = 'core-managed'
+  )
+  AND LOWER(o.resource_kind) = 'vm'
+  AND (
+      o.resource_id IN (SELECT vm_id FROM vm_desired_state WHERE target_node_id = $2)
+      OR o.resource_id IN (SELECT vm_id FROM vm_observed_state WHERE node_id = $2)
+      OR o.resource_id IN (SELECT vm_id FROM vms WHERE node_id = $2)
+  )
+ORDER BY o.operation_id
+"#;
+
+/// Core-managed tombstone fence for start/power intents that are newer than
+/// the last terminal-successful StopVm for their VM.
+///
+/// The service's final poll is not atomic with the tombstone transaction. A
+/// StartVm can be admitted (and even reach CP `Succeeded` on the submit ack)
+/// after the service observed teardown proof but before this transaction.
+/// Such a row must block removal: the Core executor may still create the VMM
+/// after the submit-level ack. Because this query runs inside `BEGIN
+/// IMMEDIATE`, an operation admitted first is visible here, while one that
+/// arrives after the tombstone is refused by the live-node admission guard.
+///
+/// A StartVm row that predates a successful StopVm is only fenced when the
+/// stop's generation is strictly newer. Core accepts equal generations, so
+/// an equal-generation StartVm journaled before a direct-API StopVm can still
+/// reach the executor after teardown and must keep blocking removal. A
+/// removal-scoped StopVm reserves its generation at INSERT
+/// (`DESIRED_GENERATION_AUTO`), strictly above every operation committed
+/// before it, so the delayed older StartVm is rejected by Core's journaled-
+/// generation fence even when the executor sees it only after teardown.
+///
+/// The join through `live_vms` mirrors `NODE_WORKLOADS_SQL`: a successfully
+/// deleted VM no longer needs teardown proof. StopVm/ForceStopVm are excluded
+/// because they cannot create a VMM; the stop barrier itself is checked by
+/// `ACTIVE_CORE_MANAGED_STOP_OPERATIONS_ON_REMOVAL_SQL`.
+const UNFENCED_CORE_MANAGED_START_POWER_ON_REMOVAL_SQL: &str = r#"
+SELECT o.operation_id
+FROM operations o
+JOIN live_vms v ON v.vm_id = o.resource_id
+LEFT JOIN vm_desired_state vds ON vds.vm_id = o.resource_id
+LEFT JOIN vm_observed_state vos ON vos.vm_id = o.resource_id
+WHERE o.operation_id != $1
+  AND LOWER(o.resource_kind) = 'vm'
+  AND (
+      vds.target_node_id = $2
+      OR vos.node_id = $2
+      OR v.node_id = $2
+  )
+  AND EXISTS (
+      SELECT 1
+      FROM node_inventory ni
+      WHERE ni.node_id = $2
+        AND ni.authority_mode = 'core-managed'
+  )
+  AND o.operation_type NOT IN ('StopVm', 'ForceStopVm')
+  AND (
+      o.operation_type IN (
+          'ApplyVmDesiredState',
+          'CreateVm',
+          'DeleteVm',
+          'MigrateVm',
+          'PauseVm',
+          'PowerButtonVm',
+          'RebootVm',
+          'RecreateVm',
+          'ResizeVm',
+          'RestoreSnapshot',
+          'ResumeVm',
+          'StartVm'
+      )
+      OR o.operation_type = 'create'
+  )
+  AND NOT EXISTS (
+      SELECT 1
+      FROM operations stop
+      WHERE LOWER(stop.resource_kind) = 'vm'
+        AND stop.resource_id = o.resource_id
+        AND stop.operation_type = 'StopVm'
+        AND stop.status = 'Succeeded'
+        AND stop.rowid > o.rowid
+        -- Core accepts equal generations: a stop only fences a start/power
+        -- intent whose generation is strictly older. NULL generations cannot
+        -- be ordered and therefore leave the intent unfenced.
+        AND stop.desired_generation > o.desired_generation
+  )
+ORDER BY o.operation_id
+"#;
 const LATEST_REMOVAL_OPERATION_SQL: &str = r#"
 SELECT operation_id
 FROM operations
@@ -1815,6 +1940,53 @@ impl NodeRepository {
             });
         }
 
+        // Core-managed teardown is proven by terminal StopVm outcomes, not
+        // by observed guest state. Stop intents are excluded from the legacy
+        // Running guard above, so check them explicitly for Core authority
+        // while the tombstone transaction holds the write lock. This also
+        // closes the service poll/tombstone race.
+        let active_core_stops: Vec<String> =
+            sqlx::query_scalar(ACTIVE_CORE_MANAGED_STOP_OPERATIONS_ON_REMOVAL_SQL)
+                .bind(&input.operation_id)
+                .bind(input.node_id.as_str())
+                .fetch_all(&mut *tx)
+                .await?;
+        if !active_core_stops.is_empty() {
+            tx.rollback().await?;
+            return Ok(NodeRemovalOutcome {
+                removed_at: String::new(),
+                already_removed: false,
+                revoked_serial: None,
+                removal_operation_id: Some(input.operation_id.clone()),
+                in_flight_operations: active_core_stops,
+            });
+        }
+
+        // A terminal StartVm is not an active-operation barrier: the CP may
+        // already have recorded the submit ack while the Core executor has
+        // not yet created the VMM. Recheck start/power intent against the
+        // last successful StopVm inside this same write transaction so such
+        // an intent cannot slip between the service's final proof poll and
+        // the tombstone. The stop must also carry a strictly newer
+        // generation; Core accepts equal generations, so an equal-generation
+        // delayed StartVm remains unfenced.
+        let unfenced_start_power: Vec<String> =
+            sqlx::query_scalar(UNFENCED_CORE_MANAGED_START_POWER_ON_REMOVAL_SQL)
+                .bind(&input.operation_id)
+                .bind(input.node_id.as_str())
+                .fetch_all(&mut *tx)
+                .await?;
+        if !unfenced_start_power.is_empty() {
+            tx.rollback().await?;
+            return Ok(NodeRemovalOutcome {
+                removed_at: String::new(),
+                already_removed: false,
+                revoked_serial: None,
+                removal_operation_id: Some(input.operation_id.clone()),
+                in_flight_operations: unfenced_start_power,
+            });
+        }
+
         // Every other non-terminal operation is now known to be queued (or a
         // stop intent). Terminalize it in the same transaction as the
         // tombstone so nothing can be claimed afterwards.
@@ -1824,12 +1996,49 @@ impl NodeRepository {
         // naming the attachment to restore. Both are reverted in this same
         // transaction so a removed node's queued attach/detach never strands
         // the volume's desired topology (review major 4).
-        let volume_topology_ops: Vec<(String, String, Option<i64>, Option<String>)> =
+        let volume_topology_ops: Vec<FailedVolumeTopologyOpRow> =
             sqlx::query_as(FAILED_VOLUME_TOPOLOGY_OPS_ON_REMOVAL_SQL)
                 .bind(&input.operation_id)
                 .bind(input.node_id.as_str())
                 .fetch_all(&mut *tx)
                 .await?;
+        // Resolve each revert BEFORE the mass terminal write below. Both
+        // detach targets and attach prev= values are optimistic; they may
+        // only restore an attachment that was actually established. The
+        // evidence is the pre-removal status of the volume's attachment
+        // operations, which the mass write is about to overwrite (#1081).
+        let mut volume_topology_reverts: Vec<(String, i64, Option<String>, String)> = Vec::new();
+        for (operation_id, operation_type, volume_id, desired_generation, correlation_id) in
+            &volume_topology_ops
+        {
+            let Some(desired_generation) = *desired_generation else {
+                continue;
+            };
+            let Some(revert_target) = crate::operations::volume_topology_revert_target(
+                operation_type,
+                correlation_id.as_deref(),
+            ) else {
+                continue;
+            };
+            let Some(attached_vm_id) = crate::operations::volume_topology_revert_attachment_in(
+                &mut tx,
+                operation_type,
+                volume_id,
+                revert_target,
+                operation_id,
+                desired_generation,
+            )
+            .await?
+            else {
+                continue;
+            };
+            volume_topology_reverts.push((
+                volume_id.clone(),
+                desired_generation,
+                attached_vm_id,
+                operation_id.clone(),
+            ));
+        }
         // Snapshot-family markers are per-operation intents. Capture the
         // rows removal is about to fail, then clear each operation's own
         // marker (literal + owning operation id + name) in this same
@@ -1870,24 +2079,19 @@ impl NodeRepository {
                 .execute(&mut *tx)
                 .await?;
         }
-        for (operation_type, volume_id, desired_generation, correlation_id) in volume_topology_ops {
-            let Some(desired_generation) = desired_generation else {
-                continue;
-            };
-            let Some(attached_vm_id) = crate::operations::volume_topology_revert_target(
-                &operation_type,
-                correlation_id.as_deref(),
-            ) else {
-                continue;
-            };
-            sqlx::query(
-                "UPDATE volume_desired_state SET attached_vm_id = ?1 \
-                 WHERE volume_id = ?2 AND desired_generation = ?3",
+        for (volume_id, desired_generation, attached_vm_id, operation_id) in volume_topology_reverts
+        {
+            // #1081 review: use the failed operation's accept-time
+            // attachment marker when present, so a sibling resize that
+            // advanced the shared generation does not skip the revert. The
+            // generation CAS remains only for legacy NULL markers.
+            crate::operations::revert_volume_attachment_in(
+                &mut tx,
+                &volume_id,
+                &operation_id,
+                desired_generation,
+                attached_vm_id.as_deref(),
             )
-            .bind(attached_vm_id)
-            .bind(&volume_id)
-            .bind(desired_generation)
-            .execute(&mut *tx)
             .await?;
         }
 

@@ -140,7 +140,11 @@ pub fn plan(source: &[u8]) -> Result<ImportPlan> {
             )));
         }
         validate_fragment_metadata(map_id, fragment)?;
-        let generation = cache.vm_generations.get(map_id).expect("sets matched");
+        let Some(generation) = cache.vm_generations.get(map_id) else {
+            return Err(malformed(&format!(
+                "fragment {map_id} has no matching vm_generations entry"
+            )));
+        };
         if fragment.generation != *generation {
             return Err(malformed(&format!("fragment {map_id} generation mismatch")));
         }
@@ -163,7 +167,7 @@ pub fn plan(source: &[u8]) -> Result<ImportPlan> {
         checksum: hex::encode(Sha256::digest(source)),
         host: HostIdentity {
             id: HostId::new(cache.node_id).map_err(|error| malformed(&error.to_string()))?,
-            resource_version: ResourceVersion::new(1).expect("one is valid"),
+            resource_version: ResourceVersion::ONE,
         },
         definitions,
     })

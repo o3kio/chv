@@ -1,3 +1,9 @@
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "integration test code"
+)]
+
 //! Regression tests for C1 + H1: cross-node trust gap on agent-side gRPC handlers.
 //!
 //! Threat scenario: a compromised node holding a *valid* leaf certificate for

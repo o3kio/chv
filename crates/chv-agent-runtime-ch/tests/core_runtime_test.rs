@@ -1,3 +1,9 @@
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "integration test code"
+)]
+
 //! Integration tests for the single full-side-effect Core runtime (M2.2a).
 //!
 //! These drive `CloudHypervisorCoreRuntime::execute` with real journal entries
@@ -62,7 +68,7 @@ fn definition(vm_id: &str, nvols: usize, nnics: usize) -> VmDefinition {
         networks,
         requested_power_state: RequestedPowerState::Stopped,
         observed_power_state: ObservedPowerState::Unknown,
-        resource_version: ResourceVersion::new(1).expect("version"),
+        resource_version: ResourceVersion::ONE,
         cloud_init_userdata: None,
         hypervisor_tuning: None,
         vsock: None,
@@ -2085,6 +2091,80 @@ async fn delete_after_force_stop_is_idempotent() {
     assert!(
         vm_dir.join("vol-0.img").exists(),
         "storage-layer files (retained volume backing) must survive the runtime delete"
+    );
+}
+
+/// #1070 residual: normal Core-managed deletion is a retain-and-detach
+/// operation. Create materializes the runtime directory, delete removes only
+/// adapter-owned artifacts, and a freshly constructed post-restart runtime
+/// must still find the VM directory and volume backing in place. Startup
+/// orphan reclamation must not confuse this with a projection-less orphan.
+#[tokio::test]
+async fn create_delete_then_restart_preserves_vm_dir_and_volume_backing() {
+    let h = harness(None);
+    let vm_id = "vm-retained-delete";
+    let create = MutationCommand::CreateVm {
+        definition: definition(vm_id, 1, 0),
+    };
+    h.runtime
+        .execute(entry(
+            OperationKind::CreateVm,
+            vm_id,
+            "op-create-retained",
+            envelope(create),
+        ))
+        .await
+        .expect("create succeeds");
+
+    let vm_dir = vm_dir_path(&h, vm_id);
+    assert!(vm_dir.is_dir(), "create must materialize the VM directory");
+    let backing = vm_dir.join("vol-0.img");
+    std::fs::write(&backing, b"retained disk bytes").expect("storage-layer backing");
+
+    let delete = MutationCommand::DeleteVm {
+        vm_id: VmId::new(vm_id).expect("vm id"),
+    };
+    h.runtime
+        .execute(entry(
+            OperationKind::DeleteVm,
+            vm_id,
+            "op-delete-retained",
+            envelope(delete.clone()),
+        ))
+        .await
+        .expect("delete succeeds");
+    assert!(vm_dir.is_dir(), "normal delete retains the VM directory");
+    assert_eq!(
+        std::fs::read(&backing).unwrap(),
+        b"retained disk bytes",
+        "normal delete retains volume backing"
+    );
+
+    // Model the agent restart with a fresh runtime and adapter, then replay
+    // the idempotent delete the journal may still owe. Neither step may turn
+    // the retained directory/backing into startup-orphan reclamation.
+    let restarted = CloudHypervisorCoreRuntime::new(
+        Arc::new(MockCloudHypervisorAdapter::default()),
+        Arc::new(MockHostResourceController::new()),
+        h.runtime_dir.clone(),
+    );
+    restarted
+        .execute(entry(
+            OperationKind::DeleteVm,
+            vm_id,
+            "op-delete-retained-after-restart",
+            envelope(delete),
+        ))
+        .await
+        .expect("post-restart delete stays idempotent");
+    assert!(
+        vm_dir.is_dir(),
+        "the VM directory must survive the restart and replay"
+    );
+    assert_eq!(
+        std::fs::read(&backing).unwrap(),
+        b"retained disk bytes",
+        "the volume backing must survive the restart and replay"
     );
 }
 
@@ -4533,11 +4613,13 @@ async fn stopped_vm_attach_persists_the_disk_for_the_next_boot() {
     );
 }
 
-/// M1: a stopped-but-alive VMM (a graceful stop leaves the process under
-/// `--no-shutdown`, state `Shutdown`/`Created`) must receive the disk in its
-/// device manager so the *in-place* `/vm.boot` carries it. Persisting only
-/// `vm-config.json` would be a lie here: the same process boots again and
-/// never re-reads the payload.
+/// M1: a stopped-but-alive VMM (a guest-initiated shutdown leaves the
+/// process under `--no-shutdown`, state `Shutdown`/`Created`; this test
+/// seeds that shape directly) must receive the disk in its device manager so
+/// the *in-place* `/vm.boot` carries it. Persisting only `vm-config.json`
+/// would be a lie here: the same process boots again and never re-reads the
+/// payload. An explicit operator StopVm instead terminates the VMM and its
+/// next start replays the persisted payload through a fresh process.
 #[tokio::test]
 async fn stopped_vm_attach_reaches_the_live_vmms_device_manager() {
     let h = harness(None);

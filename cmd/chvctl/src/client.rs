@@ -53,6 +53,10 @@ pub struct BffClient {
 }
 
 impl BffClient {
+    #[allow(
+        clippy::expect_used,
+        reason = "BffClient is constructed once at CLI startup; TLS client initialization failure is fatal"
+    )]
     pub fn new(base_url: String, token: Option<String>) -> Self {
         let http = Client::builder()
             .build()
@@ -182,6 +186,10 @@ impl BffClient {
         file_name: &str,
         file_bytes: Vec<u8>,
     ) -> Result<Value, CliError> {
+        #[allow(
+            clippy::expect_used,
+            reason = "application/octet-stream is a valid static MIME type"
+        )]
         let file_part = reqwest::multipart::Part::bytes(file_bytes)
             .file_name(file_name.to_string())
             .mime_str("application/octet-stream")

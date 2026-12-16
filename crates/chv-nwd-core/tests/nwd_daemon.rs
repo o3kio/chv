@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, reason = "integration test code")]
+
 use async_trait::async_trait;
 use chv_errors::ChvError;
 use chv_nwd_api::chv_nwd_api::{

@@ -248,7 +248,7 @@
 
 	<!-- Scrollable content -->
 	<div class="flex-1 flex flex-col gap-6 overflow-y-auto pr-2 app-nav__scrollbox">
-		<!-- DESIGN group (Architecture Designer) — placed above Fleet Overview per ADR-001-Designer -->
+		<!-- DESIGN group (Architecture Designer) — placed above Fleet Overview per ADR-037 -->
 		<div class="flex flex-col gap-1" data-testid="nav-design-group">
 			<button
 				type="button"

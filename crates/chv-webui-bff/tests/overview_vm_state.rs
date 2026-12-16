@@ -1,3 +1,9 @@
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "integration test code"
+)]
+
 //! Integration tests for the #799 desired-vs-observed overview split.
 //!
 //! Issue kubedoio/chv#799: on a core-managed deployment every agent reports

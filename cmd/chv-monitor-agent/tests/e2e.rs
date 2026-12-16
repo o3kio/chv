@@ -1,3 +1,9 @@
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "integration test code"
+)]
+
 //! End-to-end agent tests against the real manager stack: the real
 //! TLS listener (`chv-controlplane-service::api::tls`), the real
 //! `MonitoringAgentService` over a real operational + monitoring

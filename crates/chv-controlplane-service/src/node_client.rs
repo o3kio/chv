@@ -166,6 +166,16 @@ pub(crate) const ADMINISTRATIVE_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 /// administrative headroom. Core-managed agents return at submit-ack.
 pub(crate) const LIFECYCLE_BOOT_RPC_TIMEOUT: Duration = Duration::from_secs(150);
 
+/// Stop dispatch bound. A legacy agent awaits the full explicit-stop
+/// teardown inside this RPC: the 60 s graceful guest window, the orderly
+/// `vmm.shutdown` confirmation, and (for a wedged VMM) the identity-checked
+/// SIGKILL confirmation. The 30 s administrative bound would cancel the RPC
+/// in the middle of that teardown, so the CP must keep waiting for the
+/// agent's truthful terminal ack. Core-managed agents use the same RPC but
+/// return `in_progress` while the executor works, so the longer bound is
+/// only an upper bound, not added latency.
+pub(crate) const LIFECYCLE_STOP_RPC_TIMEOUT: Duration = Duration::from_secs(150);
+
 /// Run one agent RPC under an explicit deadline.
 ///
 /// The tonic status → [`ChvError`] mapping is shared by every deadline so a
@@ -858,7 +868,7 @@ impl NodeClient {
         let method = "stop_vm";
         let span = tracing::info_span!("stop_vm", operation_id);
         self.circuit_breaker.check(method)?;
-        let result = with_timeout(
+        let result = with_deadline(
             self.lifecycle
                 .stop_vm(with_operation_id_metadata(
                     req,
@@ -868,6 +878,7 @@ impl NodeClient {
                 .instrument(span),
             "agent",
             method,
+            LIFECYCLE_STOP_RPC_TIMEOUT,
         )
         .await;
         match &result {

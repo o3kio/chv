@@ -1,0 +1,47 @@
+[Unit]
+Description=CHV Node Agent
+After=network.target chv-controlplane.service
+Wants=chv-controlplane.service
+
+[Service]
+Type=simple
+User=chv
+Group=chv
+UMask=002
+ExecStartPre=+/usr/bin/install -d -m 0700 -o chv -g chv /run/chv/core /var/lib/chv/agent /var/lib/chv/cache
+ExecStart=/usr/bin/chv-agent /etc/chv/agent.toml
+# UMask protects Core state. chv-agent explicitly sets its legacy API socket
+# mode after bind; no timing-dependent unit chmod is required.
+Restart=on-failure
+RestartSec=5
+KillMode=mixed
+# The agent's core executor drains in-flight journal operations for up to
+# CORE_EXECUTOR_DRAIN_BUDGET (60s) on SIGTERM before it marks anything
+# restart-interrupted. SIGKILL before that budget elapses strands in-flight
+# operations in the journal (the primary operator-triggerable
+# InspectRequired path on `systemctl restart`) — so the stop timeout must
+# exceed the drain budget with margin.
+TimeoutStopSec=75
+RuntimeDirectory=chv
+RuntimeDirectoryMode=0775
+StateDirectory=chv/agent
+StateDirectoryMode=0700
+LogsDirectory=chv
+
+# Device access for KVM
+DeviceAllow=/dev/kvm rw
+SupplementaryGroups=kvm
+
+# Security hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/run/chv /var/lib/chv
+ReadOnlyPaths=/etc/chv /usr/bin
+
+# Legacy cleanup retains its established behavior. Only the native Core
+# listener uses inode-safe cleanup. The persistent Core lease is never removed.
+ExecStopPost=-/bin/rm -f /run/chv/agent/api.sock
+
+[Install]
+WantedBy=multi-user.target

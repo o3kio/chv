@@ -18,7 +18,9 @@ fn marker(nonce: &str) -> OwnerMarkerV1 {
         proc_start_ticks: 456,
         boot_id: "018f6f20-7b6d-7d10-8000-000000000002".to_owned(),
         executable: file(1, 10),
+        // SAFETY: both getters take no arguments and only read process IDs.
         uid: unsafe { libc::geteuid() },
+        // SAFETY: both getters take no arguments and only read process IDs.
         gid: unsafe { libc::getegid() },
         cgroup_fingerprint: "/cellhv/vm-1".to_owned(),
         runtime_directory_name: "vm-1".to_owned(),
@@ -106,6 +108,8 @@ mod linux_tests {
                     root.join("owner-v1.json").as_os_str().as_encoded_bytes(),
                 )
                 .unwrap();
+                // SAFETY: `name` is a NUL-terminated path owned by this
+                // closure; `mkfifo` only reads it for the duration of the call.
                 assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
             }),
             Box::new(|root| {

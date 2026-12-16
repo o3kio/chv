@@ -1,6 +1,6 @@
 # WebUI Information Architecture
 
-> **Status:** Executive summary. The canonical source for this material is [ADR-003-WebUI](../adr/003-webui-navigation-model.md) and [left-panel-redesign-spec.md](../left-panel-redesign-spec.md). Update there first; this file is a quick orientation pointer only.
+> **Status:** Executive summary. The canonical source for this material is [ADR-045](../adr/045-webui-navigation-model.md) and [left-panel-redesign-spec.md](../left-panel-redesign-spec.md). Update there first; this file is a quick orientation pointer only.
 
 ## Top-level navigation
 
@@ -19,7 +19,7 @@
 ## UI label mapping
 
 The UI deliberately uses different labels from docs and API routes. The nav shows
-"Hosts" for nodes and "Instances" for VMs (ADR-006-WebUI). Route paths keep
+"Hosts" for nodes and "Instances" for VMs (ADR-048). Route paths keep
 `/nodes` and `/vms`.
 
 ## Overview page

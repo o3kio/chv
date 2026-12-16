@@ -46,6 +46,30 @@ members = [
 ]
 resolver = "2"
 
+# Workspace-wide lint policy (issue #1052).
+#
+# These lints are enforced for every workspace member through
+# `[lints] workspace = true` in each package manifest. CI runs
+# `cargo clippy --workspace --all-targets -- -D warnings`, so the `warn`
+# levels below are hard failures there while remaining advisory for local
+# `cargo clippy` runs. Test-only code is handled by clippy.toml's
+# `allow-*-in-tests` settings; production exceptions must be narrow,
+# individually justified `#[allow(..., reason = "...")]` attributes.
+[workspace.lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+todo = "warn"
+unimplemented = "warn"
+print_stdout = "warn"
+dbg_macro = "warn"
+undocumented_unsafe_blocks = "warn"
+
+[workspace.lints.rust]
+# Require explicit `unsafe { ... }` blocks inside `unsafe fn` bodies so the
+# safety obligation of each operation is visible at its call site.
+unsafe_op_in_unsafe_fn = "warn"
+
 [workspace.dependencies]
 tokio = { version = "1", features = ["full"] }
 # tonic 0.14 split the old `tls` feature by crypto provider

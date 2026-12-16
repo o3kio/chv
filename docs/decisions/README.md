@@ -2,12 +2,12 @@
 
 This directory indexes all Architecture Decision Records for CHV. The canonical storage location is [`docs/specs/adr/`](../specs/adr/); this file provides a quick-reference index.
 
-## Backend & Infrastructure ADRs
+## Core ADRs
 
 | ADR | Title | Status | Summary |
 |-----|-------|--------|---------|
 | [ADR-001](../specs/adr/001-node-runtime-split.md) | Node Runtime Split | **Accepted** | Defines `chv-agent` (orchestrator), `chv-stord` (storage), `chv-nwd` (network), and `cloud-hypervisor` (VMM) as separate node-side daemons. Forbids collapsing storage/network into the agent. |
-| [ADR-002](../specs/adr/002-control-plane-boundary.md) | Control Plane to Node Boundary | **Accepted** | Control plane communicates only with `chv-agent` over local Unix-socket gRPC, with a per-connection peer-UID check and a per-request agent bearer token (remote mTLS is design-only, ADR-029). Cloud Hypervisor is local-only. Control plane owns desired state; nodes report observed state. |
+| [ADR-002](../specs/adr/002-control-plane-boundary.md) | Control Plane to Node Boundary | **Accepted** | Control plane communicates only with `chv-agent`: single-host uses Unix-socket gRPC with a peer-UID check and per-request agent bearer token; explicitly configured multi-host uses TCP/mTLS with certificate identity (code-supported, unqualified; ADR-029). Cloud Hypervisor is local-only. Control plane owns desired state; nodes report observed state. |
 | [ADR-003](../specs/adr/003-node-state-machine.md) | Node State Machine | **Accepted** | Defines explicit node states (`Discovered` → `TenantReady`) and scheduling rules. Only `TenantReady` nodes are schedulable. |
 | [ADR-004](../specs/adr/004-storage-datapath.md) | Storage Datapath Model | **Accepted** | Rejects storage-VM/NBD for MVP-1 in favor of host-side `chv-stord`. Defines supported storage classes and runtime limits. |
 | [ADR-005](../specs/adr/005-network-service-model.md) | Network Service Model | **Accepted** | Defers network-VM approach; `chv-nwd` is a host-side Linux bridge/netns/veth/nftables daemon. Defers eBPF and distributed overlay. |
@@ -33,17 +33,27 @@ This directory indexes all Architecture Decision Records for CHV. The canonical 
 | [ADR-025](../specs/adr/025-native-monitoring-architecture.md) | Native Monitoring Without a Mandatory Stack | **Proposed** | Read-only Core sampling, truthful metrics, native BFF dashboards, bounded monitoring storage; external monitoring remains optional. |
 | [ADR-026](../specs/adr/026-optional-monitor-agent-and-guest-identity.md) | Optional Guest Monitoring Agent and Identity | **Proposed** | Opt-in Linux agent for guest OS checks, authenticated enrollment, bounded local plugins, and future vsock; no VM authority. |
 | [ADR-027](../specs/adr/027-monitoring-history-alerts-and-export.md) | Monitoring Storage, Alerts, and Optional Export | **Proposed** | Isolated bounded time-series history, native alert state, secure notifications, and optional external metrics backend. |
+| [ADR-028](../specs/adr/028-volvisor-storage-orchestration.md) | Adopt Volvisor for CHV Storage Orchestration | **Accepted; runtime integration pending** | Volvisor owns provider-side volume state, provisioning, and storage lifecycle; CHV keeps the tenant API, VM desired state, and scheduling. All node storage mutations still flow through `chv-agent`. |
+| [ADR-029](../specs/adr/029-multi-host-dispatch.md) | Multi-Host Dispatch: Opt-In Agent gRPC over mTLS | **Accepted; P1 transport implemented — code-supported and lab-exercised, not qualified or supported** | Adds an optional TCP/mTLS agent listener for multi-host dispatch while keeping the Unix socket as the default and the qualified/supported single-host path. Plaintext and optional-client-auth listeners are forbidden. |
+| [ADR-030](../specs/adr/030-cluster-topology-and-control-plane-availability.md) | Cluster Topology and Control-Plane Availability | **Proposed** | Defines a single active control plane plus 3–5 qualified workers (soft bound 20), persistent cluster identity/epoch, and the control-plane backup/restore unit. |
+| [ADR-031](../specs/adr/031-shared-storage-migration-substrate.md) | Shared-Storage Migration Substrate: the Interim `nfs` Class | **Proposed** | Defines a proposed, time-boxed interim `nfs` class using operator-mounted NFS v4.1 (with a constrained v3 fallback) at one absolute path on every host as the v1 live-migration substrate. No NFS support is claimed until qualification gates pass. |
+| [ADR-032](../specs/adr/032-cluster-network-vlan-model.md) | Cluster Network and VLAN Model | **Proposed** | Adds a per-network `vlan_id` (`1–4094` or explicitly untagged), access-mode host uplinks, and the L2 rules required for multi-host migration. |
+| [ADR-033](../specs/adr/033-live-migration-shared-storage.md) | Live Migration on Shared Storage (Memory-Only Cutover) | **Proposed** | Adds a `shared_storage_memory` migration mode that skips disk pre-copy when every volume is on validated shared storage, while leaving `local_precopy` unchanged. |
+| [ADR-034](../specs/adr/034-ha-fencing-and-failure-recovery.md) | HA-Lite: Fencing and Failure Recovery | **Proposed** | Permits failover only for nodes with tested IPMI/Redfish fencing, shared storage, and N-1 compatibility. No fence provider means HA is refused, never best-effort. |
+| [ADR-035](../specs/adr/035-rolling-upgrade-and-cluster-compatibility.md) | Rolling Upgrade and Cluster Compatibility | **Proposed** | Adds component version/capability handshakes, an N-1 compatibility matrix, and a cluster rollback model based on backup restore plus reinstall. |
+| [ADR-036](../specs/adr/036-backup-and-restore-architecture.md) | Backup and Restore Architecture | **Proposed** | Defines crash-consistent per-VM volume-group backups with VM metadata; control-plane state is a separate backup unit for a two-part DR procedure. |
+| [ADR-049](../specs/adr/049-storage-class-roadmap.md) | Storage Class Roadmap and Interim NFS Sunset | **Proposed** | Per-class owners and lifetimes for `local`, `lvm`, `nfs`, `iscsi`, and `ceph`; the interim NFS sunset trigger plus a proposed 2027-12-31 backstop; and the Volvisor integration start gate. Roadmap policy only; no evidence-tier change. |
 
 ## Web UI ADRs
 
 | ADR | Title | Status | Summary |
 |-----|-------|--------|---------|
-| [ADR-001-WebUI](../specs/adr/001-webui-product-principles.md) | WebUI Product Principles | **Accepted** | 7 principles: cluster-first nav, tasks as first-class, legible state, no browser-to-node coupling, progressive depth, predictable mutation UX, private-cloud-first usability. |
-| [ADR-002-WebUI](../specs/adr/002-webui-architecture-boundary.md) | WebUI Architecture Boundary | **Accepted** | Browser talks only to the control-plane backend-for-frontend (BFF). Direct access to `chv-agent`, `chv-stord`, `chv-nwd`, or Cloud Hypervisor APIs is forbidden. |
-| [ADR-003-WebUI](../specs/adr/003-webui-navigation-model.md) | WebUI Navigation Model | **Superseded by ADR-006-WebUI** | Primary navigation hierarchy and detail-page tab structure. |
-| [ADR-004-WebUI](../specs/adr/004-webui-task-and-state-model.md) | WebUI Task and State Model | **Accepted** | Tasks and state are first-class UI objects. Every mutation creates a task. Defines task states and resource health states. |
-| [ADR-005-WebUI](../specs/adr/005-webui-design-system-direction.md) | WebUI Design System Direction | **Accepted** | Modern but restrained, enterprise-serious, light-mode first, high information density, border-first surfaces, strong typography. Avoids copying Proxmox/Xen Orchestra visually. |
-| [ADR-006-WebUI](../specs/adr/006-webui-navigation-revised.md) | Revised WebUI Navigation Model (Cloud/Hosts/Instances) | **Accepted** | Supersedes ADR-003-WebUI. Operator-facing taxonomy: Default Cloud → Hosts → Instances. Renames Nodes→Hosts and Virtual Machines→Instances to match private/public cloud conventions. |
+| [ADR-043](../specs/adr/043-webui-product-principles.md) | WebUI Product Principles | **Accepted** | 7 principles: cluster-first nav, tasks as first-class, legible state, no browser-to-node coupling, progressive depth, predictable mutation UX, private-cloud-first usability. |
+| [ADR-044](../specs/adr/044-webui-architecture-boundary.md) | WebUI Architecture Boundary | **Accepted** | Browser talks only to the control-plane backend-for-frontend (BFF). Direct access to `chv-agent`, `chv-stord`, `chv-nwd`, or Cloud Hypervisor APIs is forbidden. |
+| [ADR-045](../specs/adr/045-webui-navigation-model.md) | WebUI Navigation Model | **Superseded by ADR-048** | Primary navigation hierarchy and detail-page tab structure. |
+| [ADR-046](../specs/adr/046-webui-task-and-state-model.md) | WebUI Task and State Model | **Accepted** | Tasks and state are first-class UI objects. Every mutation creates a task. Defines task states and resource health states. |
+| [ADR-047](../specs/adr/047-webui-design-system-direction.md) | WebUI Design System Direction | **Accepted** | Modern but restrained, enterprise-serious, light-mode first, high information density, border-first surfaces, strong typography. Avoids copying Proxmox/Xen Orchestra visually. |
+| [ADR-048](../specs/adr/048-webui-navigation-revised.md) | Revised WebUI Navigation Model (Cloud/Hosts/Instances) | **Accepted** | Supersedes ADR-045. Operator-facing taxonomy: Default Cloud → Hosts → Instances. Renames Nodes→Hosts and Virtual Machines→Instances to match private/public cloud conventions. |
 
 ## Architecture Designer ADRs
 
@@ -51,12 +61,12 @@ These ADRs scope the Architecture Designer feature (design-time topology editor 
 
 | ADR | Title | Status | Summary |
 |-----|-------|--------|---------|
-| [ADR-001-Designer](../specs/adr/001-designer-first-class-surface.md) | Architecture Designer as First-Class Surface | **Accepted** | Adds a `DESIGN` group above Fleet Overview with `Architecture Designer` and `Saved Topologies` routes. Designer is the design-time view; Fleet Overview remains the operational view. |
-| [ADR-002-Designer](../specs/adr/002-designer-svelte-flow.md) | Use Svelte Flow for the Editable Designer Canvas | **Accepted** | Adopts Svelte Flow for the editable canvas; existing CHV live-topology canvas stays as the read-only operational view. |
-| [ADR-003-Designer](../specs/adr/003-designer-yaml-source-of-truth.md) | CHVArchitecture YAML as Source of Truth | **Accepted** | `CHVArchitecture` YAML (`apiVersion: chv.kubedo.io/v1alpha1`) is the authoritative serialized form; the graph is derived. Schema lives at [`docs/schemas/chvarchitecture-v1alpha1.schema.json`](../schemas/chvarchitecture-v1alpha1.schema.json). |
-| [ADR-004-Designer](../specs/adr/004-designer-validation-plan-apply.md) | Validation-, Plan-, and Task-Gated Deployment | **Accepted** | Deployment is forbidden without static validation, fleet consistency check, and a confirmed plan. Apply runs through the existing CHV task system. |
-| [ADR-005-Designer](../specs/adr/005-designer-separate-desired-vs-live.md) | Separate Desired Topology from Live Fleet Topology | **Accepted** | The Designer's desired-state graph is intentionally separate from live-fleet topology data. Drift detection compares baseline vs current. |
-| [ADR-006-Designer](../specs/adr/006-designer-no-tosca-engine.md) | Do Not Adopt a Generic Cloudify/TOSCA Engine | **Accepted** | The Designer borrows the topology-orchestrator pattern but stays scoped to CHV-native virtualization resources. No generic TOSCA/Cloudify DSL compatibility. |
+| [ADR-037](../specs/adr/037-designer-first-class-surface.md) | Architecture Designer as First-Class Surface | **Accepted** | Adds a `DESIGN` group above Fleet Overview with `Architecture Designer` and `Saved Topologies` routes. Designer is the design-time view; Fleet Overview remains the operational view. |
+| [ADR-038](../specs/adr/038-designer-svelte-flow.md) | Use Svelte Flow for the Editable Designer Canvas | **Accepted** | Adopts Svelte Flow for the editable canvas; existing CHV live-topology canvas stays as the read-only operational view. |
+| [ADR-039](../specs/adr/039-designer-yaml-source-of-truth.md) | CHVArchitecture YAML as Source of Truth | **Accepted** | `CHVArchitecture` YAML (`apiVersion: chv.kubedo.io/v1alpha1`) is the authoritative serialized form; the graph is derived. Schema lives at [`docs/schemas/chvarchitecture-v1alpha1.schema.json`](../schemas/chvarchitecture-v1alpha1.schema.json). |
+| [ADR-040](../specs/adr/040-designer-validation-plan-apply.md) | Validation-, Plan-, and Task-Gated Deployment | **Accepted** | Deployment is forbidden without static validation, fleet consistency check, and a confirmed plan. Apply runs through the existing CHV task system. |
+| [ADR-041](../specs/adr/041-designer-separate-desired-vs-live.md) | Separate Desired Topology from Live Fleet Topology | **Accepted** | The Designer's desired-state graph is intentionally separate from live-fleet topology data. Drift detection compares baseline vs current. |
+| [ADR-042](../specs/adr/042-designer-no-tosca-engine.md) | Do Not Adopt a Generic Cloudify/TOSCA Engine | **Accepted** | The Designer borrows the topology-orchestrator pattern but stays scoped to CHV-native virtualization resources. No generic TOSCA/Cloudify DSL compatibility. |
 
 Feature documentation (contracts, prompts, research notes, READMEs) lives at [`docs/specs/architecture-designer/`](../specs/architecture-designer/). Component specs live alongside other component specs at [`docs/specs/component/architecture-designer-*.md`](../specs/component/). The phased implementation history is at [`docs/plans/2026-06-13-architecture-designer-implementation-plan.md`](../plans/2026-06-13-architecture-designer-implementation-plan.md).
 
@@ -70,19 +80,54 @@ Do not delete old ADRs. When a decision changes, write a new ADR that references
 
 ## Naming Convention
 
-ADRs use suffixes to disambiguate parallel namespaces with overlapping numbering:
+Every ADR has one globally unique numeric identifier (`ADR-NNN`). Numbers are
+assigned sequentially across the whole repository, never reset per track:
 
-- **Backend & Infrastructure ADRs** use no suffix (e.g., `ADR-001`).
-- **Web UI ADRs** use the `-WebUI` suffix (e.g., `ADR-001-WebUI`).
-- **Architecture Designer ADRs** use the `-Designer` suffix (e.g., `ADR-001-Designer`).
+- **Core ADRs** keep their original `ADR-001` through `ADR-036` identifiers;
+  later core decisions continue in the same global sequence.
+- **Architecture Designer ADRs** are `ADR-037` through `ADR-042`.
+- **Web UI ADRs** are `ADR-043` through `ADR-048`.
+- **Storage roadmap:** `ADR-049`.
 
-Cross-references to a non-backend ADR must include the suffix.
+A new ADR takes the next free number after the highest canonical ADR. Do not
+reuse a number in another track. Cross-references use the bare `ADR-NNN` form;
+the retired `-Designer`/`-WebUI` suffixes are redirect-only.
+
+### Legacy identifier redirects
+
+The designer and WebUI tracks originally reused `001`–`006`. They were
+renumbered into the free range after ADR-036 so that bare references are
+unambiguous. The old track-qualified identifiers remain valid as redirect
+stubs:
+
+| Legacy identifier | Canonical identifier |
+|-------------------|----------------------|
+| `ADR-001-Designer` | [ADR-037](../specs/adr/037-designer-first-class-surface.md) |
+| `ADR-002-Designer` | [ADR-038](../specs/adr/038-designer-svelte-flow.md) |
+| `ADR-003-Designer` | [ADR-039](../specs/adr/039-designer-yaml-source-of-truth.md) |
+| `ADR-004-Designer` | [ADR-040](../specs/adr/040-designer-validation-plan-apply.md) |
+| `ADR-005-Designer` | [ADR-041](../specs/adr/041-designer-separate-desired-vs-live.md) |
+| `ADR-006-Designer` | [ADR-042](../specs/adr/042-designer-no-tosca-engine.md) |
+| `ADR-001-WebUI` | [ADR-043](../specs/adr/043-webui-product-principles.md) |
+| `ADR-002-WebUI` | [ADR-044](../specs/adr/044-webui-architecture-boundary.md) |
+| `ADR-003-WebUI` | [ADR-045](../specs/adr/045-webui-navigation-model.md) |
+| `ADR-004-WebUI` | [ADR-046](../specs/adr/046-webui-task-and-state-model.md) |
+| `ADR-005-WebUI` | [ADR-047](../specs/adr/047-webui-design-system-direction.md) |
+| `ADR-006-WebUI` | [ADR-048](../specs/adr/048-webui-navigation-revised.md) |
+
+`scripts/check-adr-identifiers.py` enforces unique canonical numbers,
+filename/H1 agreement, index completeness, and redirect integrity. Every
+canonical ADR must have a first-cell index row linking its canonical filename.
+Redirects must use a legacy track-qualified identifier, point directly at a
+canonical ADR, and link that target from the stub body; chains and loops are
+rejected. ADR-looking malformed filenames are rejected; unrelated files such
+as `README.md` are ignored.
 
 ## Contributing
 
 When making a significant architectural decision:
 
 1. Write a new ADR following the documentation guidance in [`CONTRIBUTING.md`](../../CONTRIBUTING.md#documentation)
-2. Store it in `docs/specs/adr/` with sequential numbering
+2. Store it in `docs/specs/adr/` with the next globally unique number
 3. Update this index
 4. If the decision changes an existing ADR, mark the old one as `Superseded by ADR-XXX`

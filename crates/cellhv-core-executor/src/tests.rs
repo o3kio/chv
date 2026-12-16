@@ -30,7 +30,7 @@ fn submit(vm: &str, op: &str) -> SubmitMutation {
         operation_id: OperationId::new(op).unwrap(),
         idempotency_scope: "test".into(),
         idempotency_key: IdempotencyKey::new(op).unwrap(),
-        expected_vm_version: Some(ResourceVersion::new(1).unwrap()),
+        expected_vm_version: Some(ResourceVersion::ONE),
         metadata: OperationRequestMetadata {
             requested_by: "test-requester".to_owned(),
             external_operation_id: "external-test".to_owned(),
@@ -47,7 +47,7 @@ fn submit(vm: &str, op: &str) -> SubmitMutation {
                 networks: vec![],
                 requested_power_state: RequestedPowerState::Stopped,
                 observed_power_state: ObservedPowerState::Unknown,
-                resource_version: ResourceVersion::new(1).unwrap(),
+                resource_version: ResourceVersion::ONE,
                 cloud_init_userdata: None,
                 hypervisor_tuning: None,
                 vsock: None,
@@ -64,7 +64,7 @@ fn submit_start(vm: &str, op: &str) -> SubmitMutation {
         operation_id: OperationId::new(op).unwrap(),
         idempotency_scope: "test".into(),
         idempotency_key: IdempotencyKey::new(op).unwrap(),
-        expected_vm_version: Some(ResourceVersion::new(1).unwrap()),
+        expected_vm_version: Some(ResourceVersion::ONE),
         metadata: OperationRequestMetadata {
             requested_by: "test-requester".to_owned(),
             external_operation_id: "external-test".to_owned(),
@@ -104,7 +104,7 @@ async fn replay_quarantines_later_same_vm_work() {
             operation_id: OperationId::new("two").unwrap(),
             idempotency_scope: "test".into(),
             idempotency_key: IdempotencyKey::new("two").unwrap(),
-            expected_vm_version: Some(ResourceVersion::new(1).unwrap()),
+            expected_vm_version: Some(ResourceVersion::ONE),
             metadata: OperationRequestMetadata {
                 requested_by: "test-requester".to_owned(),
                 external_operation_id: "external-test".to_owned(),
@@ -159,7 +159,7 @@ async fn claim_ambiguity_quarantines_queued_successor() {
             operation_id: OperationId::new("two").unwrap(),
             idempotency_scope: "test".into(),
             idempotency_key: IdempotencyKey::new("two").unwrap(),
-            expected_vm_version: Some(ResourceVersion::new(1).unwrap()),
+            expected_vm_version: Some(ResourceVersion::ONE),
             metadata: OperationRequestMetadata {
                 requested_by: "test-requester".to_owned(),
                 external_operation_id: "external-test".to_owned(),
@@ -246,7 +246,7 @@ async fn restart_mid_clone_never_reaches_the_runtime() {
                 source_volume_id: VolumeId::new("vol-restart-src").unwrap(),
                 target_volume_id: target.clone(),
                 snapshot_name: target.as_str().to_string(),
-                source_generation: ResourceVersion::new(1).unwrap(),
+                source_generation: ResourceVersion::ONE,
             },
         })
         .await
@@ -465,7 +465,7 @@ async fn finish_ambiguity_does_not_launch_same_vm_successor() {
             operation_id: OperationId::new("two").unwrap(),
             idempotency_scope: "test".into(),
             idempotency_key: IdempotencyKey::new("two").unwrap(),
-            expected_vm_version: Some(ResourceVersion::new(1).unwrap()),
+            expected_vm_version: Some(ResourceVersion::ONE),
             metadata: OperationRequestMetadata {
                 requested_by: "test-requester".to_owned(),
                 external_operation_id: "external-test".to_owned(),
@@ -595,7 +595,7 @@ async fn complete_snapshot_quarantines_before_capacity_admission() {
             operation_id: OperationId::new("running-a").unwrap(),
             idempotency_scope: "test".into(),
             idempotency_key: IdempotencyKey::new("running-a").unwrap(),
-            expected_vm_version: Some(ResourceVersion::new(1).unwrap()),
+            expected_vm_version: Some(ResourceVersion::ONE),
             metadata: OperationRequestMetadata {
                 requested_by: "test-requester".to_owned(),
                 external_operation_id: "external-test".to_owned(),
@@ -948,7 +948,7 @@ async fn same_vm_is_ordered_while_different_vms_overlap() {
             operation_id: OperationId::new("a2").unwrap(),
             idempotency_scope: "test".into(),
             idempotency_key: IdempotencyKey::new("a2").unwrap(),
-            expected_vm_version: Some(ResourceVersion::new(1).unwrap()),
+            expected_vm_version: Some(ResourceVersion::ONE),
             metadata: OperationRequestMetadata {
                 requested_by: "test-requester".to_owned(),
                 external_operation_id: "external-test".to_owned(),
@@ -1688,7 +1688,7 @@ async fn tombstone_fence_refuses_a_create_without_executing_or_quarantining() {
             operation_id: OperationId::new("delete").unwrap(),
             idempotency_scope: "test".into(),
             idempotency_key: IdempotencyKey::new("delete").unwrap(),
-            expected_vm_version: Some(ResourceVersion::new(1).unwrap()),
+            expected_vm_version: Some(ResourceVersion::ONE),
             metadata: OperationRequestMetadata {
                 requested_by: "test-requester".to_owned(),
                 external_operation_id: "external-test".to_owned(),

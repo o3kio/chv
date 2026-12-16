@@ -1,3 +1,5 @@
+#![allow(clippy::expect_used, reason = "integration test code")]
+
 //! Host-level datapath verification for E03 access-mode VLAN networks
 //! (ADR-032). These tests drive the real [`LinuxExecutor`] against a real
 //! kernel, so they are `#[ignore]`d like the other root-only host fixtures.

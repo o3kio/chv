@@ -770,7 +770,7 @@ fn convert_create_spec(vm_id: &str, spec: VmSpec) -> Result<VmDefinition, ChvErr
             .collect(),
         requested_power_state,
         observed_power_state: ObservedPowerState::Unknown,
-        resource_version: ResourceVersion::new(1).expect("one is a valid resource version"),
+        resource_version: ResourceVersion::ONE,
         cloud_init_userdata: spec.cloud_init_userdata,
         hypervisor_tuning,
         vsock,

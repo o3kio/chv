@@ -1,3 +1,5 @@
+#![allow(clippy::expect_used, reason = "integration test code")]
+
 //! Wire-compatibility suite: the **real** `NetBoxClient` from
 //! `chv-netbox-adapter` (via its dev-only `test-http` constructor)
 //! running against the in-process simulator.

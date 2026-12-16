@@ -571,6 +571,8 @@ fn probe_space(path: &Path) -> Result<SpaceFacts, String> {
     // SAFETY: `statfs` writes into the zeroed `statfs` value only on success;
     // the path is a valid NUL-terminated C string for the call's duration.
     let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c_path` is a valid NUL-terminated path and `stat` is a
+    // writable `statfs` out-parameter; the kernel fills it only on success.
     if unsafe { libc::statfs(c_path.as_ptr(), &mut stat) } != 0 {
         return Err(format!(
             "statfs {} failed: {}",
@@ -586,6 +588,8 @@ fn probe_space(path: &Path) -> Result<SpaceFacts, String> {
 
     // SAFETY: same contract as `statfs` above.
     let mut vfs: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c_path` is a valid NUL-terminated path and `vfs` is a
+    // writable `statvfs` out-parameter; the kernel fills it only on success.
     if unsafe { libc::statvfs(c_path.as_ptr(), &mut vfs) } != 0 {
         return Err(format!(
             "statvfs {} failed: {}",

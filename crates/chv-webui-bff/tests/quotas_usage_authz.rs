@@ -1,3 +1,5 @@
+#![allow(clippy::expect_used, reason = "integration test code")]
+
 //! Integration tests for `/v1/usage` and `/v1/quotas/:user_id/usage` (CR1).
 //!
 //! Pre-fix shape: both routes were mounted to a single `get_usage` handler

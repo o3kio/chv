@@ -8,6 +8,10 @@ use tracing::{error, info, warn};
 
 const DEFAULT_CONFIG_PATH: &str = "/etc/chv-monitor/agent.toml";
 
+#[allow(
+    clippy::print_stdout,
+    reason = "CLI --version output is part of the daemon operator interface"
+)]
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().any(|a| a == "--version" || a == "-V") {

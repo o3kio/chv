@@ -579,12 +579,16 @@ fn statfs_export(mount: &Path) -> std::io::Result<(i64, u64)> {
     // SAFETY: `statfs` writes into the zeroed `statfs` value only on success;
     // the path is a valid NUL-terminated C string for the call's duration.
     let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c_path` is a valid NUL-terminated path and `stat` is a
+    // writable `statfs` out-parameter; the kernel fills it only on success.
     if unsafe { libc::statfs(c_path.as_ptr(), &mut stat) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
 
     // `fsid_t` is `#[repr(C)] { __val: [c_int; 2] }` on Linux. Concatenating
     // the words preserves the agent's `format!("{:08x}{:08x}")` ordering.
+    // SAFETY: Linux `fsid_t` is a two-`c_int` array and `stat` was
+    // initialized by the successful `statfs` call above.
     let fsid_words: [i32; 2] = unsafe { std::mem::transmute(stat.f_fsid) };
     let fsid = ((fsid_words[0] as u32 as u64) << 32) | (fsid_words[1] as u32 as u64);
     Ok((stat.f_type as i64, fsid))
@@ -1221,6 +1225,8 @@ impl LocalFileBackend {
         // SAFETY: `statfs` writes into the zeroed value only on success; the
         // path is a valid NUL-terminated C string for the call's duration.
         let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: `c_path` is a valid NUL-terminated path and `stat` is a
+        // writable `statfs` out-parameter; the kernel fills it only on success.
         if unsafe { libc::statfs(c_path.as_ptr(), &mut stat) } != 0 {
             return Err(ChvError::BackendUnavailable {
                 backend: "local".to_string(),

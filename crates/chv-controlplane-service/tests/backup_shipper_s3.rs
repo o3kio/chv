@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, reason = "integration test code")]
+
 //! Mock-S3 integration tests for the `aws-sdk-s3`-backed S3 shipper
 //! (issue #177: rust-s3 replacement; issue #756: object_store replacement).
 //!

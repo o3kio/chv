@@ -72,13 +72,16 @@ impl MonitoringHealth {
     pub fn snapshot(&self) -> MonitoringHealthSnapshot {
         self.inner
             .read()
-            .expect("monitoring health lock poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
     }
 
     /// Apply a mutation to the snapshot under the lock.
     pub fn update<F: FnOnce(&mut MonitoringHealthSnapshot)>(&self, f: F) {
-        let mut guard = self.inner.write().expect("monitoring health lock poisoned");
+        let mut guard = self
+            .inner
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         f(&mut guard);
     }
 

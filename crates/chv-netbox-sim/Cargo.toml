@@ -42,3 +42,6 @@ required-features = ["bin"]
 # the simulator); NEVER enable it in a production dependency graph.
 chv-netbox-adapter = { path = "../chv-netbox-adapter", features = ["test-http"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

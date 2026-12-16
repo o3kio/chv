@@ -1,3 +1,9 @@
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "integration test code"
+)]
+
 //! Integration tests for the Phase 6 Architecture Designer drift handler
 //! (`POST /v1/architectures/drift`).
 //!

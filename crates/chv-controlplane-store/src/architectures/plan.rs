@@ -27,7 +27,7 @@ pub struct PlanCreateInput {
     pub summary_json: Option<String>,
     pub created_by: Option<String>,
     /// Application code computes this as `created_at + 15min` per
-    /// ADR-004-Designer.
+    /// ADR-040.
     pub expires_at: time::OffsetDateTime,
 }
 

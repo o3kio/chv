@@ -132,6 +132,8 @@ pub(crate) struct StatData {
 /// is an honest absence.
 pub(crate) fn statvfs_mount(mountpoint: &str) -> Option<StatData> {
     let path = std::ffi::CString::new(mountpoint).ok()?;
+    // SAFETY: an all-zero `statvfs` is a valid initialized value; the
+    // kernel fills it only on success.
     let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
     // SAFETY: `path` is a valid NUL-terminated string and `st` is an
     // out-parameter of the matching libc type. Read-only call.

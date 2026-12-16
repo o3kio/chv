@@ -446,10 +446,9 @@ pub struct AuthorityActorJoin {
 impl AuthorityActorJoin {
     pub async fn join(mut self) -> Result<()> {
         self.sender.close();
-        let task = self
-            .task
-            .take()
-            .expect("authority thread owner lost its task");
+        let Some(task) = self.task.take() else {
+            return Err(AuthorityActorError::Unavailable);
+        };
         tokio::task::spawn_blocking(move || task.join())
             .await?
             .map_err(|_| AuthorityActorError::ThreadPanicked)

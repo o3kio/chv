@@ -2,10 +2,11 @@
 
 ## Status
 
-Accepted — implementation not started (ratified 2026-11-03). The decisions
-(D-MH1–D-MH8) are ratified at Gate P0 of the transition plan; no multi-host
-dispatch code exists. The multi-host posture may be declared and enforced only
-after the P1 dispatch gate, and console routing after the P2 gate. This ADR:
+Accepted — P1 transport implemented; code-supported and lab-exercised, not
+qualified or supported (ratified 2026-11-03; implementation status reconciled
+2026-12-15). The decisions (D-MH1–D-MH8) are ratified at Gate P0 of the
+transition plan. A qualified or supported multi-host posture still requires
+the P1 dispatch gate, and console routing requires the P2 gate. This ADR:
 
 - implements the external transport already required by
   [ADR-002](002-control-plane-boundary.md) ("gRPC over mTLS") for the
@@ -16,21 +17,29 @@ after the P1 dispatch gate, and console routing after the P2 gate. This ADR:
 - does **not** supersede ADR-021 (tenant fabric) or ADR-028 (storage
   authority).
 
-Until the P1 gate passes, the shipped posture remains single-host and every
-statement below is a design commitment, not an implemented capability.
+The qualified and supported deployment posture remains single-host. The
+decision text below is the ratified design baseline; only statements explicitly
+identified as implementation status describe shipped code.
 
-**Implemented today (#662):** the single-host control-plane → agent hop is
-gRPC over a `0600` Unix-domain socket. Each RPC carries the control plane's
-agent bearer token (`x-chv-agent-token`, constant-time comparison in the
-agent interceptor) and accepted connections are filtered by Unix `SO_PEERCRED`
-UID before HTTP/2 starts. The control plane has one token and sends it to
-every agent it serves, so all of those agents share it: this is not per-node
-isolation. Per-node token selection (and the remote transport) is part of the
-multi-host work this ADR tracks; it is not implemented. Per-purpose secrets
-are split under `[secrets]` so the agent token, console key, user-session key,
-and credential-encryption key are not the same value. Neither mechanism is a
-substitute for the remote transport described here: an agent on another host
-is still unreachable.
+**Single-host path (implemented, #662):** the control-plane → agent hop is gRPC
+over a `0600` Unix-domain socket. Each RPC carries the control plane's agent
+bearer token (`x-chv-agent-token`, constant-time comparison in the agent
+interceptor) and accepted connections are filtered by Unix `SO_PEERCRED` UID
+before HTTP/2 starts. The control plane has one token and sends it to every
+agent it serves, so all of those agents share it: this is not per-node
+isolation. Per-node bearer-token selection remains future work. Per-purpose
+secrets are split under `[secrets]` so the agent token, console key,
+user-session key, and credential-encryption key are not the same value.
+
+**Remote path (implemented, E01 #863):** the TCP/mTLS transport described below
+is code-supported and lab-exercised, but it is not qualified or supported. An
+agent on another host is unreachable from the default single-host
+configuration; reaching it requires an explicitly configured multi-host
+topology. The nested-KVM evidence is indexed by
+[E01](../../evidence/cluster-1.0/E01-transport.md), including the
+[package-installed three-node lane](../../evidence/cluster-1.0/2026-12-15-e01-three-node-transport.md).
+It does not satisfy the separate-host qualification gate below and makes no
+`MULTI-HOST-VERIFIED` claim.
 
 ## Date
 
@@ -44,9 +53,17 @@ is still unreachable.
   D-VS1–D-VS7 (the volume-backend contract) — plus P0.6 of the transition
   plan (`project_id` = VM tenant id; `seed_from` refused for Volvisor-owned
   volumes).
-- **Status:** accepted as the design baseline. **Implementation is pending** —
-  no multi-host dispatch or Volvisor code exists. Capability claims remain
-  gated by the P1/P2 (multi-host) and P3/P4 (Volvisor) evidence gates.
+- **Status at ratification:** accepted as the design baseline.
+  **Implementation was pending** — no multi-host dispatch or Volvisor code
+  existed at that time. Capability claims remained gated by the P1/P2
+  (multi-host) and P3/P4 (Volvisor) evidence gates.
+
+**Current implementation status (2026-12-15):** E01 (#863) has since
+implemented the ADR-029 P1 TCP/mTLS transport and exercised it on nested-KVM
+labs. That evidence does not pass the separate-host qualification gate and
+does not change the supported envelope. Volvisor integration remains
+design-only and unintegrated under ADR-028. The P1/P2 and P3/P4 evidence gates
+continue to govern capability claims.
 
 The decision statuses are recorded in
 [`../../plans/2026-11-02-multihost-and-volvisor-transition.md`](../../plans/2026-11-02-multihost-and-volvisor-transition.md)
@@ -54,27 +71,29 @@ The decision statuses are recorded in
 
 ## Context
 
-### 1. The documented boundary and the implemented boundary disagree
+### 1. The ratification-time transport gap
 
 ADR-002 originally stated that the control plane communicates with
 `chv-agent` over "gRPC over mTLS" with certificate-based steady-state trust.
-ADR-002 is now corrected: the shipped single-host hop is gRPC over a local
-Unix-domain socket with a per-request bearer token and Unix peer-UID checks
-(#662), while multi-host mTLS remains design-only. The remote-host gap below
-is unchanged — a remote agent still has no transport:
+At ratification, ADR-002 had been corrected: the shipped single-host hop was
+gRPC over a local Unix-domain socket with a per-request bearer token and Unix
+peer-UID checks (#662), while multi-host mTLS was design-only. The following
+pre-E01 code references and consequence are preserved as the historical
+problem statement, not as current transport status:
 
-- the control plane resolves `agent_socket_pattern` to a **filesystem path**
-  and connects with `UnixStream::connect`
+- the control plane resolved `agent_socket_pattern` to a **filesystem path**
+  and connected with `UnixStream::connect`
   (`crates/chv-controlplane-service/src/node_client.rs:204-211`);
-- the agent serves gRPC only from a `UnixListener`
+- the agent served gRPC only from a `UnixListener`
   (`crates/chv-agent-core/src/agent_server.rs:181-188`);
-- the address is *derived* from the node id, never learned
+- the address was *derived* from the node id, never learned
   (`crates/chv-controlplane-service/src/migration.rs:1654`);
-- the resolution is used by dispatch surfaces across `orchestrator.rs`,
+- the resolution was used by dispatch surfaces across `orchestrator.rs`,
   `migration.rs`, `migration_reaper.rs`, `overlay.rs`, and `lifecycle.rs`.
 
-Consequence: a control plane cannot reach an agent on another host, by
-construction.
+Consequence at that time: a control plane could not reach an agent on another
+host, by construction. E01 later added the explicit TCP/mTLS path; the
+qualified and supported envelope remains single-host.
 
 ### 2. The surrounding pieces already assume a fleet
 
@@ -85,14 +104,14 @@ carries `vtep_ip`, `wireguard_public_key`, `underlay_mtu`, and
 a node-addressed `/ws/vms/{node_id}/…` console URL (the nginx example proxies
 it). `peer_identity.rs` already extracts a node identity
 from a peer certificate and rejects an asserted `node_id` that does not match
-it. What is missing is the transport, not the model.
+it. At that point, the missing piece was the transport, not the model.
 
-### 3. Two exposures are unresolved today
+### 3. Two exposures at ratification
 
-- The control-plane gRPC listener is contractually loopback-only
-  (`DEPLOYMENT-ARCHITECTURE.md` §3.1) and its install-time certificate has
+- The then-current control-plane gRPC listener was contractually loopback-only
+  (`DEPLOYMENT-ARCHITECTURE.md` §3.1) and its install-time certificate had
   SANs `localhost`/`127.0.0.1` only (`scripts/install.sh`). A remote agent
-  cannot enroll against it even if a listener were opened.
+  could not enroll against that default even if a listener were opened.
 - **Historically**, every CHV service shared one symmetric `jwt_secret`
   (`crates/chv-config/src/lib.rs`; `scripts/install.sh` wrote the same value
   into the control-plane and agent configs). #662 replaced that with separate

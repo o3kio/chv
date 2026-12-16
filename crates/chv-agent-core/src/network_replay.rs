@@ -244,7 +244,7 @@ mod tests {
             networks,
             requested_power_state: RequestedPowerState::Running,
             observed_power_state: ObservedPowerState::Unknown,
-            resource_version: ResourceVersion::new(1).unwrap(),
+            resource_version: ResourceVersion::ONE,
             cloud_init_userdata: None,
             hypervisor_tuning: None,
             vsock: None,

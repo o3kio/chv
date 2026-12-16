@@ -1,0 +1,17 @@
+[Unit]
+Description=CHV Network Daemon
+After=network.target
+
+[Service]
+Type=simple
+ExecStartPre=/bin/mkdir -p /run/chv/nwd
+ExecStart=/usr/bin/chv-nwd /etc/chv/nwd.toml
+Restart=on-failure
+RestartSec=5
+KillMode=mixed
+TimeoutStopSec=5
+RuntimeDirectory=chv/nwd
+LogsDirectory=chv
+
+[Install]
+WantedBy=multi-user.target

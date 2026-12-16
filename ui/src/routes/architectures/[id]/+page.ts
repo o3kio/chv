@@ -1,16 +1,10 @@
 import type { PageLoad } from './$types';
 import { error } from '@sveltejs/kit';
 import { getStoredToken } from '#lib/api/client.ts';
-import { getArchitecture, type Architecture } from '#lib/bff/architectures.ts';
+import { getArchitecture } from '#lib/bff/architectures.ts';
+import type { ArchitectureDetailModel } from '#lib/architectures/detail-model.ts';
 
-export type ArchitectureDetailModel =
-	| {
-			state: 'ready';
-			architecture: Architecture;
-			designGraphJson: string | null;
-			latestYaml: string | null;
-	  }
-	| { state: 'error'; id: string; errorMessage: string };
+export type { ArchitectureDetailModel } from '#lib/architectures/detail-model.ts';
 
 export const load: PageLoad = async ({ params }) => {
 	const token = getStoredToken() ?? undefined;

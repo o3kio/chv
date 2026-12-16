@@ -1,3 +1,9 @@
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "integration test code"
+)]
+
 //! Integration tests for the vm-create → network resolution chain
 //! (`POST /v1/networks/create`, `POST /v1/vms/create`).
 //!

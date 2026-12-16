@@ -224,8 +224,19 @@ boot_count_gt() {
 }
 
 save_console_evidence() {
-    cp "$(vm_console_log "$1")" "${EVIDENCE_DIR}/console-$1-$2.log" 2>/dev/null \
-        || qual_warn "no console.log to save for $1/$2"
+    local vm="$1" label="$2" live rotated
+    live="$(vm_console_log "$vm")"
+    rotated="${live}.last"
+    if [ -f "$live" ]; then
+        cp "$live" "${EVIDENCE_DIR}/console-${vm}-${label}.log" 2>/dev/null \
+            || qual_warn "no console.log to save for ${vm}/${label}"
+    elif [ -f "$rotated" ]; then
+        # Explicit stop rotates the completed session's evidence aside.
+        cp "$rotated" "${EVIDENCE_DIR}/console-${vm}-${label}.log" 2>/dev/null \
+            || qual_warn "no console.log.last to save for ${vm}/${label}"
+    else
+        qual_warn "no console.log or console.log.last to save for ${vm}/${label}"
+    fi
 }
 
 wait_boot() {
@@ -475,10 +486,17 @@ save_evidence "leg-a booted"
 # ---------------------------------------------------------------------------
 qual_info "--- Leg B: stop → start → guest reads the SAME marker back"
 
+M45_CONSOLE_LIVE="$(vm_console_log "$VM1_ID")"
 qual_chvctl vm stop "$VM1_ID" >/dev/null || qual_error "vm stop failed for ${VM1_ID}"
-# --no-shutdown contract: graceful stop leaves the VMM retained; the guest
-# reaching a terminal state is the stop-completion signal.
+# Explicit stop powers the guest off, then terminates the VMM and rotates
+# the completed session's console evidence (#1079).
 wait_vm_guest_stopped "$VM1_ID" || qual_die "vm did not stop (Leg B)"
+if [ ! -e "$M45_CONSOLE_LIVE" ] && [ -f "${M45_CONSOLE_LIVE}.last" ] \
+    && grep -q "M45-MARKER-WRITTEN:${M45_MARKER}" "${M45_CONSOLE_LIVE}.last"; then
+    qual_pass "stop rotated boot 1's console evidence to console.log.last"
+else
+    qual_error "stop did not rotate the completed console evidence"
+fi
 
 # At rest: the backing persists, unchanged (data survives the stop).
 [ -f "$VOL1_PATH" ] && [ "$(stat -c %s "$VOL1_PATH" 2>/dev/null)" = "$VOL1_SIZE" ] \
@@ -492,14 +510,12 @@ wait_vm_guest_stopped "$VM1_ID" || qual_die "vm did not stop (Leg B)"
 
 qual_chvctl vm start "$VM1_ID" >/dev/null || qual_die "vm re-start failed for ${VM1_ID}"
 
-# Boot detection on the SECOND boot cannot count kernel banners: the
-# graceful stop TRUNCATES console.log (agent: "truncated console.log on
-# graceful stop") and the agent re-spawns CH quickly, so the fresh log
-# may already contain boot 2's banner when a snapshot is taken (run-4
-# finding: banner_before=1 with only one more boot coming → false
-# timeout). Instead wait for the boot-2 evidence directly: logind lines
-# in the truncated log (boot 1's are gone), then THE contract — the
-# readback, which only a boot with the persisted marker file can print.
+# Boot detection on the SECOND boot cannot count kernel banners in the old
+# session's log: explicit stop ROTATES console.log to console.log.last and
+# the agent re-spawns CH with a fresh writer, so the live log starts empty
+# and may already contain boot 2's banner when a snapshot is taken. Wait for
+# boot-2 evidence directly: logind lines in the fresh log, then THE contract
+# — the readback, which only a boot with the persisted marker file can print.
 wait_for "vm ${VM1_ID}: re-booted (logind lines in the fresh console)" \
     "$LOGIND_TIMEOUT" \
     console_has "$VM1_ID" "systemd-logind" \
@@ -508,7 +524,7 @@ wait_for "vm ${VM1_ID}: re-booted (logind lines in the fresh console)" \
 # THE guest read: bootcmd (every boot) cats the marker the FIRST boot
 # wrote — proving the bytes survived the stop/start cycle on the same
 # volume. This cannot false-positive: boot 1's bootcmd ran before the
-# marker existed, and boot 1's console was truncated at the stop — a
+# marker existed, and boot 1's console was rotated out of the live log — a
 # READBACK line in the current log can only come from boot 2 reading
 # the persisted file. It also proves start did NOT re-seed the volume
 # (a re-seed would delete the marker file).
@@ -518,14 +534,14 @@ wait_for "guest read the marker back (console)" "$LOGIND_TIMEOUT" \
 qual_pass "guest READ BACK the same marker after restart: ${M45_MARKER}"
 
 # runcmd is per-instance: boot 2 must NOT have re-written the marker
-# (its console is fresh post-truncation, so zero WRITTEN lines is the
-# expected shape; any WRITTEN line means runcmd re-ran or the console
-# was not truncated — either way worth recording).
+# (its console is fresh post-rotation, so zero WRITTEN lines is the
+# expected shape; any WRITTEN line means runcmd re-ran or the fresh
+# console was not used — either way worth recording).
 WRITTEN_ON_BOOT2="$(console_count "$VM1_ID" "M45-MARKER-WRITTEN")"
 if [ "$WRITTEN_ON_BOOT2" -eq 0 ]; then
     qual_pass "runcmd did not re-run on the second boot (per-instance; no re-seed)"
 else
-    qual_warn "M45-MARKER-WRITTEN appeared ${WRITTEN_ON_BOOT2}x in the second boot's console — runcmd re-ran (per-instance violation?) or the console was not truncated"
+    qual_warn "M45-MARKER-WRITTEN appeared ${WRITTEN_ON_BOOT2}x in the second boot's console — runcmd re-ran (per-instance violation?) or the console was not rotated"
 fi
 save_console_evidence "$VM1_ID" leg-b
 save_evidence "leg-b restarted"

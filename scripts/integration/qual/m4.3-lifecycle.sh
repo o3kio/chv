@@ -14,8 +14,9 @@
 # chvctl → BFF → control-plane → agent gRPC → CellHV Core → CH v53.0:
 #
 #   A. create → start → guest-boot evidence (console.log kernel banner +
-#      logind) → reboot (guest-level, same CH process) → stop (graceful)
-#      → start (same VMM process) → still healthy.
+#      logind) → reboot (guest-level, same CH process) → stop (graceful
+#      guest shutdown, then VMM teardown) → start (fresh VMM from the
+#      persisted payload) → still healthy.
 #   B. S1 replay: SIGKILL the agent while Running — CH survives, the
 #      restarted agent re-adopts it (same CH pid, exactly one CH process,
 #      no duplicate state).
@@ -166,12 +167,10 @@ ch_pid() {
 }
 
 # ch_alive — the CH process the agent persisted for this VM is a LIVE
-# process. Zombie-aware (state Z/X = gone): the graceful stop path leaves
-# the exited CH child unreaped until the next start reaps it via
-# prove_exited (verified by experiment: guest powers down orderly in
-# ~32 s, CH exits WITH the guest, /proc/<pid> lingers as Z with an empty
-# cmdline). This matches the product's own liveness semantics (pid_exists
-# treats Z as gone) and pgrep -f (zombies have no cmdline to match).
+# process. Zombie-aware (state Z/X = gone), matching the product's
+# `pid_exists` semantics and pgrep -f (zombies have no cmdline to match).
+# Explicit stop kills AND reaps the VMM before reporting success, so a
+# surviving zombie here is residue, not a retained-VMM contract.
 ch_alive() {
     local pid state
     pid="$(ch_pid)"
@@ -184,9 +183,19 @@ ch_alive() {
 console_has() { grep -q "$1" "$(vm_console_log)" 2>/dev/null; }
 
 save_console_evidence() {
-    local label="$1"
-    cp "$(vm_console_log)" "${EVIDENCE_DIR}/console-${label}.log" 2>/dev/null \
-        || qual_warn "no console.log to save for ${label}"
+    local label="$1" live rotated
+    live="$(vm_console_log)"
+    rotated="${live}.last"
+    if [ -f "$live" ]; then
+        cp "$live" "${EVIDENCE_DIR}/console-${label}.log" 2>/dev/null \
+            || qual_warn "no console.log to save for ${label}"
+    elif [ -f "$rotated" ]; then
+        # Explicit stop rotates the completed session's evidence aside.
+        cp "$rotated" "${EVIDENCE_DIR}/console-${label}.log" 2>/dev/null \
+            || qual_warn "no console.log.last to save for ${label}"
+    else
+        qual_warn "no console.log or console.log.last to save for ${label}"
+    fi
 }
 
 # ops_snapshot — deterministic fingerprint of the operation history:
@@ -261,11 +270,10 @@ assert_no_ch_process() {
     fi
 }
 
-# wait_no_ch_process desc timeout — delete stops the retained VMM
-# asynchronously (the authority-side delete op completes before the CH
-# process is reaped). Wait for the process to disappear before asserting
-# absence, mirroring m4.7's wait_vm_stopped after delete. Without this the
-# assertion races the teardown and records a false FORBIDDEN residue.
+# wait_no_ch_process desc timeout — wait for a teardown path (explicit stop
+# or delete) to finish reaping the CH process before asserting absence.
+# Authority-side operations can complete just before the host settles, so an
+# immediate assertion would race the teardown and record false residue.
 wait_no_ch_process() {
     local desc="$1" timeout="$2" waited=0
     while [ "$(count_cloud_hypervisor_processes)" != "0" ]; do
@@ -482,27 +490,25 @@ save_console_evidence "boot2"
 qual_chvctl vm stop "$VM_ID" >/dev/null 2>&1 \
     && qual_pass "vm stop accepted" \
     || qual_error "vm stop rejected"
-# A clean guest stop keeps the VMM and its API alive with --no-shutdown.
-# Wait for vm.info to report a terminal guest state, then pin the process
-# identity across the next start.
-guest_terminal() {
-    curl -sg --max-time 2 --unix-socket "${VMS_DIR}/${VM_ID}/vm.sock" \
-        http://localhost/api/v1/vm.info 2>/dev/null \
-        | grep -Eq '"state"[[:space:]]*:[[:space:]]*"(Shutdown|Created)"'
-}
-wait_for "guest terminal state after graceful stop" "$STOP_TIMEOUT" guest_terminal \
-    || qual_error "guest did not reach Shutdown/Created while the VMM remained available"
-assert_one_ch_process "Leg A after guest stop"
-CH_PID_STOPPED="$(ch_pid)"
-[ "$CH_PID_STOPPED" = "$CH_PID_A" ] \
-    && qual_pass "guest stop retained the same CH process (${CH_PID_A})" \
-    || qual_error "guest stop changed CH process (${CH_PID_A:-?} → ${CH_PID_STOPPED:-?})"
+# Explicit StopVm first asks the guest to power off, then terminates the
+# `--no-shutdown` VMM and removes its runtime entry (#1079). Completion is
+# therefore the CH process being gone, not a terminal vm.info state with a
+# retained VMM.
+wait_vm_guest_stopped "$VM_ID" "$STOP_TIMEOUT" \
+    || qual_error "guest stop did not converge to VMM absence"
+assert_no_ch_process "Leg A after explicit stop"
+if ch_alive; then
+    qual_error "explicit stop left the original CH process alive (${CH_PID_A})"
+else
+    qual_pass "explicit stop reaped the original CH process (${CH_PID_A})"
+fi
 vm_stopped_desired() { [ "$(vm_json_field power_state)" = "Stopped" ]; }
 wait_for "VM Stopped (desired state)" 60 vm_stopped_desired \
     || qual_error "VM power_state never reached Stopped"
 save_console_evidence "after-stop"
 
-# Second start — boot the stopped guest through the retained VMM.
+# Second start — explicit stop removed the entry, so start re-derives it
+# from the persisted payload and spawns a fresh VMM.
 qual_chvctl vm start "$VM_ID" >/dev/null 2>&1 \
     && qual_pass "second vm start accepted" \
     || qual_error "second vm start rejected"
@@ -510,10 +516,10 @@ wait_for "VM Running again (desired state)" 60 vm_running_desired \
     || qual_error "VM did not return to Running after second start"
 assert_one_ch_process "Leg A second start"
 CH_PID_B="$(ch_pid)"
-if [ -n "$CH_PID_B" ] && [ "$CH_PID_B" = "$CH_PID_A" ]; then
-    qual_pass "second start reused the retained CH process (${CH_PID_A})"
+if [ -n "$CH_PID_B" ] && [ "$CH_PID_B" != "$CH_PID_A" ] && ch_alive; then
+    qual_pass "second start spawned a fresh CH process (${CH_PID_A} → ${CH_PID_B})"
 else
-    qual_error "second start replaced the retained CH process (${CH_PID_A:-?} → ${CH_PID_B:-?})"
+    qual_error "second start did not produce a fresh live CH process (${CH_PID_A:-?} → ${CH_PID_B:-?})"
 fi
 wait_for "guest kernel banner after second start" "$BOOT_TIMEOUT" console_banner \
     || qual_error "no boot evidence after second start"
@@ -688,28 +694,21 @@ qual_chvctl vm stop "$VM_ID" >/dev/null 2>&1 \
     && qual_pass "final vm stop accepted" \
     || qual_error "final vm stop rejected"
 # This stop runs after the Leg E cold restart, i.e. against an ADOPTED VMM.
-# That path can fall back to the agent's force-kill after the 60 s window
-# (the documented #345-class residual: a guest on an adopted VMM does not
-# always process the power button). Both outcomes are a completed stop:
-#   - terminal guest state with the VMM retained (the normal contract), or
-#   - the VMM gone (force-kill fallback), which must be WARNed, not hidden.
-# The old wait required a terminal vm.info response, so a force-kill left
-# it polling a dead socket until the harness timeout.
+# The agent must prove the VMM's death through the same orderly-shutdown /
+# identity-checked-kill path, then remove its entry; an adopted process may
+# not be left behind merely because the graceful window expired.
 if wait_vm_guest_stopped "$VM_ID" "$STOP_TIMEOUT"; then
     if ch_alive; then
-        assert_one_ch_process "Leg F after guest stop"
-        CH_PID_F_STOPPED="$(ch_pid)"
-        [ "$CH_PID_F_STOPPED" = "$CH_PID_E" ] \
-            && qual_pass "Leg F guest stop retained the same CH process (${CH_PID_E})" \
-            || qual_error "Leg F guest stop changed CH process (${CH_PID_E:-?} → ${CH_PID_F_STOPPED:-?})"
+        qual_error "Leg F: explicit stop left the ADOPTED VMM alive (${CH_PID_E})"
     else
-        qual_warn "Leg F: graceful stop of the ADOPTED VMM used the force-kill fallback (VMM exited; known #345-class residual, not the retained-VMM contract)"
-        qual_pass "Leg F guest stop completed (VMM exited via the force-kill fallback)"
+        qual_pass "Leg F: explicit stop reaped the ADOPTED VMM (${CH_PID_E})"
     fi
 else
-    qual_error "Leg F guest did not reach a terminal state"
+    qual_error "Leg F explicit stop did not converge to VMM absence"
 fi
-wait_for "VM Stopped (desired state)" 60 vm_stopped_desired || true
+assert_no_ch_process "Leg F after explicit stop"
+wait_for "VM Stopped (desired state)" 60 vm_stopped_desired \
+    || qual_error "VM power_state never reached Stopped"
 save_console_evidence "final-stop"
 
 qual_chvctl vm delete "$VM_ID" >/dev/null 2>&1 \

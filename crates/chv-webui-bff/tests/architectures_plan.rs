@@ -1,3 +1,9 @@
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "integration test code"
+)]
+
 //! Integration tests for the Phase 4 Architecture Designer plan handlers
 //! (`POST /v1/architectures/plan`, `destroy-plan`, `discard-plan`).
 //!

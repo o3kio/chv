@@ -192,14 +192,22 @@ fn inventory_report_due(tick_count: u64) -> bool {
     tick_count > 0 && (tick_count - 1).is_multiple_of(6)
 }
 
-async fn start_core_managed(
+// Startup wiring carries both the adoption snapshot and the guarded release
+// callback; keeping them explicit makes the ordering contract testable.
+#[allow(clippy::too_many_arguments)]
+async fn start_core_managed<R>(
     config: &AgentConfig,
     adapter: Arc<dyn chv_agent_runtime_ch::adapter::CloudHypervisorAdapter>,
+    startup_adoption: &chv_agent_runtime_ch::StartupVmAdoption,
     cache: &Arc<tokio::sync::Mutex<NodeCache>>,
     cache_path: PathBuf,
     stord_backend: &StordBackendInfo,
     volume_leases: Option<chv_agent_core::VolumeLeaseManager>,
-) -> Result<cellhv_core_runtime_owner::CoreRuntimeOwner, Box<dyn std::error::Error>> {
+    release_stale_adopted: R,
+) -> Result<cellhv_core_runtime_owner::CoreRuntimeOwner, Box<dyn std::error::Error>>
+where
+    R: Fn(&str, u32) -> bool,
+{
     let paths = cellhv_core_startup::StartupPaths {
         node_cache: config.cache_path.clone(),
         core_database: config.core_store_path.clone(),
@@ -240,10 +248,14 @@ async fn start_core_managed(
     let startup_vms = activated.service().vms();
     match &startup_vms {
         Ok(rebuild_vms) => {
-            let mut cache = cache.lock().await;
+            // Snapshot the projection before the rebuild: ids in it are owned
+            // by fragment retirement, not by the projection-less pass below.
+            let mut cache_guard = cache.lock().await;
+            let projected_vm_ids: std::collections::BTreeSet<String> =
+                cache_guard.vm_generations.keys().cloned().collect();
             let outcome =
                 chv_agent_core::startup_retirement::rebuild_projection_from_core_at_startup(
-                    &mut cache,
+                    &mut cache_guard,
                     rebuild_vms.as_slice(),
                     |vm_id| {
                         activated
@@ -261,8 +273,9 @@ async fn start_core_managed(
                     agent_started_unix_ms,
                 )
                 .await;
+            drop(cache_guard);
             if let chv_agent_core::startup_retirement::StartupRebuildOutcome::Refused { refusals } =
-                outcome
+                &outcome
             {
                 warn!(
                     ?refusals,
@@ -270,6 +283,61 @@ async fn start_core_managed(
                      authority-unknown VMs could not be retired; Core remains authoritative \
                      and the on-disk cache is unchanged"
                 );
+            }
+
+            // #1070 residual: a runtime directory that never reached the
+            // projection is invisible to fragment retirement. Reconcile it
+            // after adoption and before the journal poller/executor starts,
+            // under the authority, retention, non-terminal-operation,
+            // liveness, and quarantine guards. This runs even when the
+            // rebuild was Refused: the refused cache fragment stays protected
+            // by `projected_vm_ids`, while unrelated orphan directories must
+            // still be reclaimed.
+            //
+            // A failed tombstone read fails closed for the whole pass: a
+            // directory that might belong to a normally deleted VM must never
+            // be mistaken for an orphan.
+            match activated.service().retained_deleted_vm_ids() {
+                Ok(retained_deleted_vm_ids) => {
+                    let protection = chv_agent_core::startup_retirement::ProjectionlessProtection {
+                        projected_vm_ids,
+                        adopted_vm_ids: startup_adoption.protected_vm_ids.clone(),
+                        dead_adopted_vm_pids: startup_adoption.dead_adopted_vm_pids.clone(),
+                        retained_deleted_vm_ids: retained_deleted_vm_ids.into_iter().collect(),
+                    };
+                    let reconciled
+                        = chv_agent_core::startup_retirement::reconcile_projectionless_runtime_dirs_at_startup(
+                            rebuild_vms.as_slice(),
+                            &protection,
+                            |vm_id| {
+                                activated
+                                    .service()
+                                    .has_non_terminal_vm_operation(vm_id)
+                                    .map_err(|error| ChvError::Internal {
+                                        reason: format!(
+                                            "cannot read non-terminal operations for vm {vm_id}: {error}"
+                                        ),
+                                    })
+                            },
+                            chv_agent_runtime_ch::probe_vm_runtime_liveness,
+                            &release_stale_adopted,
+                            &config.runtime_dir.join("vms"),
+                            agent_started_unix_ms,
+                        );
+                    if !reconciled.quarantined.is_empty() {
+                        info!(
+                            quarantined = reconciled.quarantined.len(),
+                            skipped = reconciled.skipped.len(),
+                            "reconciled projection-less VM runtime directories at startup"
+                        );
+                    }
+                }
+                Err(error) => {
+                    warn!(
+                        %error,
+                        "skipping projection-less runtime reconciliation: cannot read retained VM delete tombstones"
+                    );
+                }
             }
         }
         Err(e) => {
@@ -1578,17 +1646,16 @@ async fn poll_late_enrollment_task(
     task: &mut Option<LateEnrollmentTask>,
     timeout: Duration,
 ) -> LateEnrollmentPoll {
-    let Some(inflight) = task.as_ref() else {
+    let Some(inflight) = task.take() else {
         return LateEnrollmentPoll::Pending;
     };
     if inflight.is_finished() {
-        let inflight = task.take().expect("late enrollment task was checked");
         return LateEnrollmentPoll::Finished(inflight.join().await);
     }
     if inflight.expired(timeout) {
-        let inflight = task.take().expect("late enrollment task was checked");
         return LateEnrollmentPoll::TimedOut(inflight.abort_and_join().await);
     }
+    *task = Some(inflight);
     LateEnrollmentPoll::Pending
 }
 
@@ -2454,6 +2521,10 @@ async fn recover_adopted_vm_records(
     }
 }
 
+#[allow(
+    clippy::print_stdout,
+    reason = "CLI --version output is part of the daemon operator interface"
+)]
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().any(|a| a == "--version" || a == "-V") {
@@ -2472,9 +2543,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // `tls-rustls-ring`). Rustls 0.23.48 deprecates it only to prefer a
     // post-quantum-capable provider; that migration is separate.
     #[allow(deprecated)]
-    rustls::crypto::ring::default_provider()
+    if rustls::crypto::ring::default_provider()
         .install_default()
-        .expect("Failed to install rustls ring crypto provider");
+        .is_err()
+    {
+        return Err("failed to install rustls ring crypto provider".into());
+    }
 
     let config_path = std::env::args().nth(1).map(PathBuf::from);
     let config = load_agent_config(config_path.as_deref())?;
@@ -2643,6 +2717,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // state Cloud Hypervisor itself reports plus the desired-state fragment.
     recover_adopted_vm_records(&process_adapter, &vm_runtime, &cache).await;
 
+    // #1070 residual: classify startup adoption. Live/liveness-unknown
+    // entries keep their runtime directories unconditionally; a dead
+    // `Adopted(pid)` may be reclaimed only after the authority, journal, and
+    // real-/proc liveness guards pass, and its stale map entry is released
+    // immediately before the rename.
+    let startup_adoption = process_adapter.startup_adoption_state().await;
+
     // E01.3a §5 (upgrade window): a control plane upgraded before its agents
     // already minted a `server_certificate_serial` for a keypair this node
     // never adopted. One rotation at startup adopts both identities; a failure
@@ -2701,13 +2782,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut core_owner = None;
     if config.authority_mode == AgentAuthorityMode::CoreManaged {
+        let release_adapter = process_adapter.clone();
         let owner = match start_core_managed(
             &config,
             adapter.clone(),
+            &startup_adoption,
             &cache,
             config.cache_path.clone(),
             &stord_backend,
             Some(volume_leases.clone()),
+            move |vm_id, pid| release_adapter.release_stale_adopted_vm(vm_id, pid),
         )
         .await
         {
@@ -3653,6 +3737,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 // The agent cannot measure per-volume health; report the
                 // shared unknown casing instead of inventing "Healthy".
                 "unknown",
+                state.attached_vm_id.as_deref(),
             );
             send_or_defer_control_plane_message(
                 &cache,
@@ -4221,6 +4306,468 @@ mod tests {
         }
     }
 
+    fn core_managed_config(directory: &tempfile::TempDir) -> AgentConfig {
+        let mut config = core_config(directory);
+        config.authority_mode = AgentAuthorityMode::CoreManaged;
+        config.runtime_dir = directory.path().join("runtime");
+        std::fs::create_dir(&config.runtime_dir).unwrap();
+        std::fs::set_permissions(&config.runtime_dir, std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        config
+    }
+
+    fn startup_vm_definition(id: &str) -> cellhv_core_types::VmDefinition {
+        use cellhv_core_types::{
+            BootSpec, ComputeSpec, ObservedPowerState, RequestedPowerState, ResourceVersion,
+            VmDefinition, VmId,
+        };
+        VmDefinition {
+            id: VmId::new(id).unwrap(),
+            name: format!("{id}-guest"),
+            boot: BootSpec::new("/kernel").unwrap(),
+            compute: ComputeSpec::new(1, 1024).unwrap(),
+            storage: Vec::new(),
+            networks: Vec::new(),
+            requested_power_state: RequestedPowerState::Stopped,
+            observed_power_state: ObservedPowerState::Unknown,
+            resource_version: ResourceVersion::new(1).unwrap(),
+            cloud_init_userdata: None,
+            hypervisor_tuning: None,
+            vsock: None,
+        }
+    }
+
+    fn submit_startup_mutation(
+        service: &mut cellhv_core_operations::OperationService,
+        command: cellhv_core_operations::MutationCommand,
+        operation_id: &str,
+        expected_version: u64,
+    ) {
+        use cellhv_core_types::{
+            IdempotencyKey, OperationId, OperationRequestMetadata, ResourceVersion,
+        };
+        service
+            .submit(cellhv_core_operations::SubmitMutation {
+                operation_id: OperationId::new(operation_id).unwrap(),
+                idempotency_scope: "startup-test".to_owned(),
+                idempotency_key: IdempotencyKey::new(operation_id).unwrap(),
+                expected_vm_version: Some(ResourceVersion::new(expected_version).unwrap()),
+                metadata: OperationRequestMetadata {
+                    requested_by: "startup-test".to_owned(),
+                    external_operation_id: operation_id.to_owned(),
+                    request_unix_ms: 1_700_000_000_000,
+                    legacy_generation: None,
+                },
+                command,
+            })
+            .unwrap();
+    }
+
+    /// Seed live and tombstoned authority rows through the production
+    /// OperationService, then release the startup runtime lease before the
+    /// test invokes `start_core_managed`.
+    fn seed_core_authority(config: &AgentConfig, live_vm_ids: &[&str], deleted_vm_ids: &[&str]) {
+        use cellhv_core_operations::MutationCommand;
+        use cellhv_core_types::VmId;
+
+        let paths = cellhv_core_startup::StartupPaths {
+            node_cache: config.cache_path.clone(),
+            core_database: config.core_store_path.clone(),
+            node_cache_archive: config.core_archive_path.clone(),
+        };
+        let mut activated = cellhv_core_startup::StartupTransaction::begin(&paths)
+            .unwrap()
+            .activate(Some(config.node_id.clone()), None)
+            .unwrap();
+        for (index, vm_id) in live_vm_ids.iter().enumerate() {
+            submit_startup_mutation(
+                activated.service_mut(),
+                MutationCommand::CreateVm {
+                    definition: startup_vm_definition(vm_id),
+                },
+                &format!("op-create-live-{index}"),
+                1,
+            );
+        }
+        for (index, vm_id) in deleted_vm_ids.iter().enumerate() {
+            submit_startup_mutation(
+                activated.service_mut(),
+                MutationCommand::CreateVm {
+                    definition: startup_vm_definition(vm_id),
+                },
+                &format!("op-create-deleted-{index}"),
+                1,
+            );
+            submit_startup_mutation(
+                activated.service_mut(),
+                MutationCommand::DeleteVm {
+                    vm_id: VmId::new(*vm_id).unwrap(),
+                },
+                &format!("op-delete-deleted-{index}"),
+                1,
+            );
+        }
+        drop(activated);
+    }
+
+    /// A shell stand-in whose exe name and argv satisfy production VMM
+    /// identity checks. The shell blocks in the `read` builtin with its
+    /// stdin pipe held open, so there is no child process to leak; Drop
+    /// kills and reaps the shell itself.
+    struct StandinVmm {
+        child: std::process::Child,
+        _stdin: std::process::ChildStdin,
+    }
+
+    impl StandinVmm {
+        fn spawn(binary: &std::path::Path, api_socket: &std::path::Path) -> Self {
+            use std::process::Stdio;
+
+            let mut child = std::process::Command::new(binary)
+                .arg("-c")
+                .arg("read x")
+                .arg("--api-socket")
+                .arg(api_socket)
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let stdin = child.stdin.take().unwrap();
+            let mut standin = Self {
+                child,
+                _stdin: stdin,
+            };
+            standin.wait_until_identity_visible();
+            standin
+        }
+
+        fn pid(&self) -> u32 {
+            self.child.id()
+        }
+
+        fn wait_until_identity_visible(&mut self) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let cmdline =
+                    std::fs::read(format!("/proc/{}/cmdline", self.pid())).unwrap_or_default();
+                let exe_matches = std::fs::read_link(format!("/proc/{}/exe", self.pid()))
+                    .ok()
+                    .and_then(|path| path.file_name().map(|name| name == "cloud-hypervisor"))
+                    .unwrap_or(false);
+                if exe_matches
+                    && cmdline
+                        .windows(b"--api-socket".len())
+                        .any(|window| window == b"--api-socket")
+                {
+                    assert!(
+                        self.child.try_wait().unwrap().is_none(),
+                        "stand-in must still be running"
+                    );
+                    return;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "stand-in never became visible in /proc"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        }
+    }
+
+    impl Drop for StandinVmm {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    fn write_standin_binary(directory: &std::path::Path) -> std::path::PathBuf {
+        let binary = directory.join("cloud-hypervisor");
+        std::fs::copy("/bin/sh", &binary).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        binary
+    }
+
+    fn dead_pid() -> u32 {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        pid
+    }
+
+    fn quarantine_entries(runtime_dir: &std::path::Path) -> Vec<String> {
+        let orphaned = runtime_dir.join("orphaned-vms");
+        match std::fs::read_dir(orphaned) {
+            Ok(entries) => entries
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().to_string())
+                .collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => panic!("cannot read quarantine: {error}"),
+        }
+    }
+
+    /// #1070 residual (finding 1): a refused cache-fragment retirement must
+    /// not disable the independent projection-less pass for unrelated
+    /// directories. The refused fragment stays protected by the pre-rebuild
+    /// cache keys; the true orphan is still reclaimed.
+    #[tokio::test]
+    async fn core_managed_refused_fragment_does_not_block_unrelated_orphan_reclaim() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = core_managed_config(&directory);
+        seed_core_authority(&config, &[], &[]);
+
+        let mut stale_cache = NodeCache::new(config.node_id.clone());
+        stale_cache.project_vm_with_generation(
+            &startup_vm_definition("vm-refused"),
+            "1".to_string(),
+            "test".to_string(),
+            "test".to_string(),
+        );
+        stale_cache.save(&config.cache_path).await.unwrap();
+        let cache = Arc::new(tokio::sync::Mutex::new(
+            NodeCache::load(&config.cache_path).await.unwrap(),
+        ));
+
+        let vms_root = config.runtime_dir.join("vms");
+        std::fs::create_dir_all(&vms_root).unwrap();
+        // A non-directory runtime path is a deterministic fragment-retirement
+        // refusal (NotADirectory), leaving the cache untouched.
+        std::fs::write(vms_root.join("vm-refused"), b"not a directory").unwrap();
+        std::fs::create_dir_all(vms_root.join("vm-orphan")).unwrap();
+
+        let adapter: Arc<dyn chv_agent_runtime_ch::adapter::CloudHypervisorAdapter> =
+            Arc::new(chv_agent_runtime_ch::MockCloudHypervisorAdapter::default());
+        let owner = start_core_managed(
+            &config,
+            adapter,
+            &chv_agent_runtime_ch::StartupVmAdoption::default(),
+            &cache,
+            config.cache_path.clone(),
+            &StordBackendInfo::default(),
+            None,
+            |_, _| true,
+        )
+        .await
+        .unwrap();
+
+        assert!(vms_root.join("vm-refused").is_file());
+        assert!(
+            !vms_root.join("vm-orphan").exists(),
+            "the unrelated true orphan must be reclaimed despite the refused rebuild"
+        );
+        let quarantined = quarantine_entries(&config.runtime_dir);
+        assert_eq!(quarantined.len(), 1, "{quarantined:?}");
+        assert!(quarantined[0].starts_with("vm-orphan-"), "{quarantined:?}");
+        let cache = cache.lock().await;
+        assert!(
+            cache.vm_generations.contains_key("vm-refused")
+                && cache.vm_fragments.contains_key("vm-refused"),
+            "a refused rebuild must leave the cache fragment untouched"
+        );
+        drop(cache);
+        owner.shutdown().await.unwrap();
+    }
+
+    /// #1070 residual (finding 1), exercised through the real
+    /// `start_core_managed` sequence: a stale but parseable `ch.pid` creates
+    /// an `Adopted` map entry even though the VMM is dead. That entry must
+    /// not protect an authority-unknown directory forever. The live-ch.pid
+    /// control stays protected; the dead entry passes the guards, is released
+    /// from the adapter map, and only then is its directory quarantined.
+    #[tokio::test]
+    async fn core_managed_dead_adopted_pid_is_released_and_reclaimed() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = core_managed_config(&directory);
+        seed_core_authority(&config, &[], &[]);
+
+        let vms_root = config.runtime_dir.join("vms");
+        let dead_dir = vms_root.join("vm-dead-orphan");
+        let live_dir = vms_root.join("vm-live-control");
+        std::fs::create_dir_all(&dead_dir).unwrap();
+        std::fs::create_dir_all(&live_dir).unwrap();
+
+        let standin_binary = write_standin_binary(directory.path());
+        let dead_pid = dead_pid();
+        std::fs::write(dead_dir.join("ch.pid"), dead_pid.to_string()).unwrap();
+        std::fs::write(dead_dir.join("vm-config.json"), "{}").unwrap();
+
+        let live = StandinVmm::spawn(&standin_binary, &live_dir.join("vm.sock"));
+        std::fs::write(live_dir.join("ch.pid"), live.pid().to_string()).unwrap();
+        std::fs::write(live_dir.join("vm-config.json"), "{}").unwrap();
+
+        let process_adapter = Arc::new(ProcessCloudHypervisorAdapter::new(&standin_binary));
+        process_adapter
+            .adopt_running_vms(&config.runtime_dir)
+            .await
+            .unwrap();
+        let startup_adoption = process_adapter.startup_adoption_state().await;
+        assert_eq!(
+            startup_adoption.dead_adopted_vm_pids.get("vm-dead-orphan"),
+            Some(&dead_pid),
+            "the stale ch.pid is adopted as dead, not live: {startup_adoption:?}"
+        );
+        assert!(
+            startup_adoption
+                .protected_vm_ids
+                .contains("vm-live-control"),
+            "the live ch.pid control must be protected: {startup_adoption:?}"
+        );
+
+        let cache = Arc::new(tokio::sync::Mutex::new(
+            load_or_initialize_cache(&config).await,
+        ));
+        let adapter: Arc<dyn chv_agent_runtime_ch::adapter::CloudHypervisorAdapter> =
+            Arc::new(chv_agent_runtime_ch::MockCloudHypervisorAdapter::default());
+        let release_adapter = process_adapter.clone();
+        let owner = start_core_managed(
+            &config,
+            adapter,
+            &startup_adoption,
+            &cache,
+            config.cache_path.clone(),
+            &StordBackendInfo::default(),
+            None,
+            move |vm_id, pid| release_adapter.release_stale_adopted_vm(vm_id, pid),
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            !dead_dir.exists(),
+            "the authority-unknown dead-adopted directory must be reclaimed"
+        );
+        assert!(
+            live_dir.is_dir(),
+            "the live-ch.pid control directory must stay in the live namespace"
+        );
+        let quarantined = quarantine_entries(&config.runtime_dir);
+        assert_eq!(quarantined.len(), 1, "{quarantined:?}");
+        assert!(
+            quarantined[0].starts_with("vm-dead-orphan-"),
+            "{quarantined:?}"
+        );
+        let after = process_adapter.startup_adoption_state().await;
+        assert!(
+            !after.dead_adopted_vm_pids.contains_key("vm-dead-orphan"),
+            "the stale adapter entry must be released before the rename: {after:?}"
+        );
+        assert!(
+            after.protected_vm_ids.contains("vm-live-control"),
+            "the live control must remain tracked and protected: {after:?}"
+        );
+
+        drop(live);
+        owner.shutdown().await.unwrap();
+    }
+
+    /// #1070 residual (findings 2 and 3): the actual core-managed startup
+    /// sequence must distinguish four directory classes. Only the true
+    /// projection-less orphan may be quarantined; live adoption, an
+    /// authority-known stopped VM (even with a dead ch.pid), and normal
+    /// delete tombstone retention all keep their directories.
+    #[tokio::test]
+    async fn core_managed_startup_quarantines_only_the_true_orphan() {
+        use cellhv_core_types::VmId;
+
+        let directory = tempfile::tempdir().unwrap();
+        let config = core_managed_config(&directory);
+        seed_core_authority(&config, &["vm-stopped"], &["vm-deleted"]);
+
+        let vms_root = config.runtime_dir.join("vms");
+        for vm_id in ["vm-live", "vm-stopped", "vm-deleted", "vm-orphan"] {
+            std::fs::create_dir_all(vms_root.join(vm_id)).unwrap();
+        }
+
+        // Live adopted VMM.
+        let live_dir = vms_root.join("vm-live");
+        let standin_binary = write_standin_binary(directory.path());
+        let live = StandinVmm::spawn(&standin_binary, &live_dir.join("vm.sock"));
+        std::fs::write(live_dir.join("ch.pid"), live.pid().to_string()).unwrap();
+        std::fs::write(live_dir.join("vm-config.json"), "{}").unwrap();
+
+        // Authority-known stopped VM: a stale dead ch.pid is adopted, but the
+        // authority guard must protect it before any dead-entry release.
+        let stopped_pid = dead_pid();
+        std::fs::write(
+            vms_root.join("vm-stopped").join("ch.pid"),
+            stopped_pid.to_string(),
+        )
+        .unwrap();
+        std::fs::write(vms_root.join("vm-stopped").join("vm-config.json"), "{}").unwrap();
+
+        // Normal Core-managed deletion: the authority row is a tombstone and
+        // the storage-layer backing remains. This is not an orphan.
+        let backing = vms_root.join("vm-deleted").join("vol-0.img");
+        std::fs::write(&backing, b"retained disk bytes").unwrap();
+
+        let process_adapter = Arc::new(ProcessCloudHypervisorAdapter::new(&standin_binary));
+        process_adapter
+            .adopt_running_vms(&config.runtime_dir)
+            .await
+            .unwrap();
+        let startup_adoption = process_adapter.startup_adoption_state().await;
+        assert!(
+            startup_adoption.protected_vm_ids.contains("vm-live"),
+            "the live ch.pid entry must be protected: {startup_adoption:?}"
+        );
+        assert_eq!(
+            startup_adoption.dead_adopted_vm_pids.get("vm-stopped"),
+            Some(&stopped_pid),
+            "the stopped VM's dead ch.pid must be classified for guarded handling: {startup_adoption:?}"
+        );
+
+        let cache = Arc::new(tokio::sync::Mutex::new(
+            load_or_initialize_cache(&config).await,
+        ));
+        let adapter: Arc<dyn chv_agent_runtime_ch::adapter::CloudHypervisorAdapter> =
+            Arc::new(chv_agent_runtime_ch::MockCloudHypervisorAdapter::default());
+        let release_adapter = process_adapter.clone();
+        let owner = start_core_managed(
+            &config,
+            adapter,
+            &startup_adoption,
+            &cache,
+            config.cache_path.clone(),
+            &StordBackendInfo::default(),
+            None,
+            move |vm_id, pid| release_adapter.release_stale_adopted_vm(vm_id, pid),
+        )
+        .await
+        .unwrap();
+
+        for vm_id in ["vm-live", "vm-stopped", "vm-deleted"] {
+            assert!(
+                vms_root.join(vm_id).is_dir(),
+                "{vm_id} must remain in the live namespace"
+            );
+        }
+        assert_eq!(
+            std::fs::read(&backing).unwrap(),
+            b"retained disk bytes",
+            "normal delete retention must preserve volume backing"
+        );
+        assert!(!vms_root.join("vm-orphan").exists());
+        let quarantined = quarantine_entries(&config.runtime_dir);
+        assert_eq!(quarantined.len(), 1, "{quarantined:?}");
+        assert!(
+            quarantined[0].starts_with("vm-orphan-"),
+            "only the true orphan may be quarantined: {quarantined:?}"
+        );
+
+        // Neither live protection nor an authority-known dead entry may be
+        // released from the adapter map by the projection-less pass.
+        let after = process_adapter.startup_adoption_state().await;
+        assert!(after.protected_vm_ids.contains("vm-live"));
+        assert_eq!(
+            after.dead_adopted_vm_pids.get("vm-stopped"),
+            Some(&stopped_pid),
+            "authority-known stopped VM must not be released as an orphan"
+        );
+        let _ = VmId::new("vm-stopped").unwrap();
+        drop(live);
+        owner.shutdown().await.unwrap();
+    }
+
     async fn unix_http(config: &AgentConfig, request: &str) -> String {
         let mut stream = tokio::net::UnixStream::connect(&config.core_api_socket_path)
             .await
@@ -4510,7 +5057,7 @@ mod tests {
             }],
             requested_power_state: RequestedPowerState::Running,
             observed_power_state: ObservedPowerState::Unknown,
-            resource_version: ResourceVersion::new(1).unwrap(),
+            resource_version: ResourceVersion::ONE,
             cloud_init_userdata: None,
             hypervisor_tuning: None,
             vsock: None,

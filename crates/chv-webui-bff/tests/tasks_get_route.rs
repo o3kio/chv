@@ -1,3 +1,9 @@
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "integration test code"
+)]
+
 //! Integration tests for the single-task get route `POST /v1/tasks/get`
 //! (#372 DP6 — the route `chvctl task watch` polls).
 //!

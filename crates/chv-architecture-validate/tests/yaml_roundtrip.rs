@@ -1,3 +1,5 @@
+#![allow(clippy::panic, reason = "integration test code")]
+
 //! Phase-7 D4 — YAML round-trip test for `CHVArchitecture` fixtures.
 //!
 //! Asserts that every fixture survives a full

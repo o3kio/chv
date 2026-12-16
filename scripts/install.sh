@@ -408,6 +408,9 @@ CHV_DB_PATH="${CHV_DATA_DIR}/controlplane.db"
 # Host configuration root for files CHV itself creates. Env-overridable so
 # sandbox tests can redirect them; on a real host the default is /etc.
 CHV_HOST_ETC="${CHV_HOST_ETC:-/etc}"
+# Systemd vendor/tmpfiles locations are overridable so installer tests can
+# exercise the real unit-install path without touching the host.
+CHV_TMPFILES_DIR="${CHV_TMPFILES_DIR:-/usr/lib/tmpfiles.d}"
 
 GITHUB_REPO="${GITHUB_REPO:-o3kio/chv}"
 
@@ -967,6 +970,129 @@ if [ -f "${SCRIPT_DIR}/bin/chv-controlplane" ] && [ -z "$INSTALL_CHV_TARBALL_PAT
     info "Detected local release directory mode (binaries next to install.sh)"
     INSTALL_CHV_TARBALL_PATH="${SCRIPT_DIR}"
 fi
+
+# -----------------------------------------------------------------------------
+# systemd unit layout (#1078)
+# -----------------------------------------------------------------------------
+# Tarball units belong in the vendor directory, exactly like the packages.
+# /etc/systemd/system has higher precedence, so the historical tarball copies
+# there permanently shadowed package upgrades. The shared helper installs to
+# the vendor dir and removes only byte-identical legacy /etc copies.
+CHV_SYSTEMD_ETC_DIR="${CHV_SYSTEMD_ETC_DIR:-${CHV_HOST_ETC}/systemd/system}"
+export CHV_SYSTEMD_ETC_DIR CHV_TMPFILES_DIR
+CHV_SYSTEMD_UNIT_LAYOUT_LIB=""
+
+chv_load_systemd_unit_layout() {
+    [ -n "$CHV_SYSTEMD_UNIT_LAYOUT_LIB" ] && return 0
+    local candidate
+    for candidate in \
+        "${EXTRACT_DIR:+${EXTRACT_DIR}/lib/systemd-unit-layout.sh}" \
+        "${SCRIPT_DIR}/lib/systemd-unit-layout.sh" \
+        "${SCRIPT_DIR}/../packaging/scripts/lib/systemd-unit-layout.sh" \
+        "${CHV_SYSTEMD_STATE_DIR:-/usr/local/share/chv/systemd}/systemd-unit-layout.sh"
+    do
+        [ -n "$candidate" ] || continue
+        if [ -f "$candidate" ]; then
+            CHV_SYSTEMD_UNIT_LAYOUT_LIB="$candidate"
+            # shellcheck source=/dev/null
+            . "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Fallback for an older release tarball that predates the helper. It keeps
+# the non-shadowing vendor layout and only removes /etc copies that exactly
+# match the canonical units being installed (authenticated by the tarball).
+# Fallback package-ownership check for an old tarball with no helper. Mirrors
+# the helper's usrmerge handling so package-managed vendor units are not
+# overwritten just because the release predates the shared library.
+chv_path_owned_by_package_fallback() {
+    local path="$1" candidate alt="" real=""
+    case "$path" in
+        /usr/lib/*) alt="/lib/${path#/usr/lib/}" ;;
+        /lib/*) alt="/usr/lib/${path#/lib/}" ;;
+        /usr/lib64/*) alt="/lib64/${path#/usr/lib64/}" ;;
+        /lib64/*) alt="/usr/lib64/${path#/lib64/}" ;;
+    esac
+    if command -v readlink >/dev/null 2>&1; then
+        real="$(readlink -f "$path" 2>/dev/null || true)"
+    fi
+    for candidate in "$path" "$alt" "$real"; do
+        [ -n "$candidate" ] || continue
+        if command -v dpkg-query >/dev/null 2>&1 \
+            && dpkg-query -S "$candidate" >/dev/null 2>&1; then
+            return 0
+        fi
+        if command -v rpm >/dev/null 2>&1 \
+            && rpm -qf "$candidate" >/dev/null 2>&1; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+chv_install_units_vendor_fallback() {
+    local src="$1" unit vendor state vendor_path
+    vendor="${CHV_SYSTEMD_VENDOR_DIR:-/usr/lib/systemd/system}"
+    state="${CHV_SYSTEMD_STATE_DIR:-/usr/local/share/chv/systemd}"
+    case "$state" in
+        ""|/)
+            warn "refusing to use unsafe state directory '${state}'"
+            return 1
+            ;;
+    esac
+    mkdir -p "$vendor" "$state" || return 1
+    for unit in chv-controlplane chv-agent chv-stord chv-nwd; do
+        [ -f "${src}/${unit}.service" ] || return 1
+        install -m 0644 "${src}/${unit}.service" "${state}/${unit}.service" || return 1
+        vendor_path="${vendor}/${unit}.service"
+        if [ -L "$vendor_path" ]; then
+            warn "${vendor_path} is a symlink; leaving it in place"
+            continue
+        fi
+        if [ -e "$vendor_path" ] \
+            && chv_path_owned_by_package_fallback "$vendor_path"; then
+            info "leaving package-owned ${vendor_path} in place"
+            continue
+        fi
+        install -m 0644 "${src}/${unit}.service" "$vendor_path" || return 1
+    done
+    return 0
+}
+
+chv_remove_legacy_etc_units_fallback() {
+    local src="$1" unit etc path
+    etc="${CHV_SYSTEMD_ETC_DIR:-/etc/systemd/system}"
+    for unit in chv-controlplane chv-agent chv-stord chv-nwd; do
+        path="${etc}/${unit}.service"
+        [ -f "$path" ] || continue
+        [ ! -L "$path" ] || continue
+        if chv_path_owned_by_package_fallback "$path"; then
+            warn "${path} is package-owned; leaving it in place"
+            continue
+        fi
+        if [ -f "${src}/${unit}.service" ] && cmp -s "$path" "${src}/${unit}.service"; then
+            rm -f "$path"
+        else
+            warn "${path} is not a pristine CHV unit; preserving the local unit (it overrides the packaged unit)"
+        fi
+    done
+    return 0
+}
+
+chv_remove_state_dir_fallback() {
+    local state="${1:-}"
+    case "$state" in
+        ""|/)
+            warn "refusing to remove unsafe state directory '${state}'"
+            return 0
+            ;;
+    esac
+    rm -rf -- "$state" 2>/dev/null \
+        || warn "could not remove ${state}"
+}
 
 # -----------------------------------------------------------------------------
 # Install system dependencies
@@ -3330,10 +3456,20 @@ install_systemd_services() {
     fi
     info "Installing systemd units from: ${unit_src}"
 
-    local unit
-    for unit in chv-controlplane chv-agent chv-stord chv-nwd; do
-        install -m 0644 "${unit_src}/${unit}.service" /etc/systemd/system/
-    done
+    # Install into the vendor directory (the same path the packages use) and
+    # stage a tarball-owned copy so package removal can restore a standalone
+    # install. Then clear pristine legacy /etc copies left by older
+    # installers; operator-modified units are preserved and reported.
+    if chv_load_systemd_unit_layout; then
+        chv_install_tarball_units "$unit_src" "$CHV_SYSTEMD_UNIT_LAYOUT_LIB" \
+            || fatal "failed to install canonical systemd units into ${CHV_SYSTEMD_VENDOR_DIR:-/usr/lib/systemd/system}"
+        chv_remove_legacy_etc_units || true
+    else
+        warn "systemd unit layout helper not found; using the non-shadowing vendor layout"
+        chv_install_units_vendor_fallback "$unit_src" \
+            || fatal "failed to install canonical systemd units into ${CHV_SYSTEMD_VENDOR_DIR:-/usr/lib/systemd/system}"
+        chv_remove_legacy_etc_units_fallback "$unit_src"
+    fi
 
     # Same tmpfiles entry the .deb ships (#324): creates /run/netns with the
     # ownership/mode the hardened chv-nwd unit requires. Install the config
@@ -3347,14 +3483,14 @@ install_systemd_services() {
         tmpfiles_src="${SCRIPT_DIR}/../packaging/tmpfiles/chv-node.conf"
     fi
     if [ -n "$tmpfiles_src" ]; then
-        mkdir -p /usr/lib/tmpfiles.d
-        install -m 0644 "$tmpfiles_src" /usr/lib/tmpfiles.d/chv-node.conf
+        mkdir -p "$CHV_TMPFILES_DIR"
+        install -m 0644 "$tmpfiles_src" "${CHV_TMPFILES_DIR}/chv-node.conf"
         # Fail closed on invocation/config errors (previously
         # '2>/dev/null || true' swallowed even those). Caveat:
         # systemd-tmpfiles can exit 0 while skipping individual entries
         # for some failure classes — the qual legs' /run/netns mode/owner
         # assertions bound that residual gap.
-        if ! systemd-tmpfiles --create /usr/lib/tmpfiles.d/chv-node.conf \
+        if ! systemd-tmpfiles --create "${CHV_TMPFILES_DIR}/chv-node.conf" \
             >/dev/null 2>&1; then
             fatal "systemd-tmpfiles --create failed for chv-node.conf; the chv-nwd unit cannot start without /run/netns"
         fi
@@ -3362,7 +3498,9 @@ install_systemd_services() {
         fatal "canonical tmpfiles entry not found (looked in ${EXTRACT_DIR}/tmpfiles and ${SCRIPT_DIR}/../packaging/tmpfiles); the chv-nwd unit cannot start without /run/netns"
     fi
 
-    systemctl daemon-reload
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload
+    fi
 }
 
 # -----------------------------------------------------------------------------
@@ -3731,11 +3869,32 @@ wipe_deployment() {
     # Every Core writer is stopped now; the node identity is about to be
     # regenerated, so the old authority namespace must go with it (B5).
     remove_agent_authority_state
-    # Remove systemd units
-    rm -f /etc/systemd/system/chv-*.service
-    systemctl daemon-reload
-    systemctl reset-failed chv-controlplane chv-agent chv-stord chv-nwd \
-        2>/dev/null || true
+    # Remove systemd units. Tarball-owned vendor units and staged copies go
+    # first; pristine legacy /etc copies are removed only when they match a
+    # CHV-shipped unit, so an operator-modified local unit survives a wipe.
+    if chv_load_systemd_unit_layout; then
+        chv_remove_tarball_units || true
+        chv_remove_legacy_etc_units || true
+    else
+        local unit unit_path
+        for unit in chv-controlplane chv-agent chv-stord chv-nwd; do
+            unit_path="${CHV_SYSTEMD_VENDOR_DIR:-/usr/lib/systemd/system}/${unit}.service"
+            [ -f "$unit_path" ] || continue
+            [ ! -L "$unit_path" ] || continue
+            if chv_path_owned_by_package_fallback "$unit_path"; then
+                warn "${unit_path} is package-owned; leaving it in place"
+                continue
+            fi
+            rm -f "$unit_path"
+        done
+        chv_remove_state_dir_fallback \
+            "${CHV_SYSTEMD_STATE_DIR:-/usr/local/share/chv/systemd}"
+    fi
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload
+        systemctl reset-failed chv-controlplane chv-agent chv-stord chv-nwd \
+            2>/dev/null || true
+    fi
     # Remove replaceable deployment state. This includes the identity-bound
     # Core authority state (see remove_agent_authority_state): --wipe
     # deliberately discards the node identity, so retaining the old database

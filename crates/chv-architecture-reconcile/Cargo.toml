@@ -22,3 +22,6 @@ tracing = { workspace = true }
 [dev-dependencies]
 chv-controlplane-store = { path = "../chv-controlplane-store", features = ["test-util"] }
 proptest = "1"
+
+[lints]
+workspace = true

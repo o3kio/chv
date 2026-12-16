@@ -73,25 +73,25 @@ impl ManualClock {
     /// clock will move backwards in that case (useful for testing
     /// pathological skew).
     ///
-    /// Panics in tests if the inner mutex is poisoned. Production code does
-    /// not use [`ManualClock`].
+    /// Recovers the held instant if another test thread panicked while
+    /// holding the lock; production code does not use [`ManualClock`].
     pub fn advance(&self, delta: time::Duration) {
         let mut guard = self
             .inner
             .lock()
-            .expect("ManualClock mutex poisoned by panic in another thread");
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         *guard += delta;
     }
 
     /// Set the held instant to exactly `t`.
     ///
-    /// Panics in tests if the inner mutex is poisoned. Production code does
-    /// not use [`ManualClock`].
+    /// Recovers the held instant if another test thread panicked while
+    /// holding the lock; production code does not use [`ManualClock`].
     pub fn set(&self, t: OffsetDateTime) {
         let mut guard = self
             .inner
             .lock()
-            .expect("ManualClock mutex poisoned by panic in another thread");
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         *guard = t;
     }
 }
@@ -101,7 +101,7 @@ impl Clock for ManualClock {
         *self
             .inner
             .lock()
-            .expect("ManualClock mutex poisoned by panic in another thread")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 

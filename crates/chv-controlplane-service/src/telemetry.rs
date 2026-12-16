@@ -246,6 +246,21 @@ impl TelemetryService for TelemetryServiceImplementation {
             })?
         };
 
+        // #1081: an empty field is unknown/unattached. A non-empty value is
+        // an identity the agent claims, so validate it instead of silently
+        // persisting a malformed FK.
+        let attached_vm_id = if request.attached_vm_id.is_empty() {
+            None
+        } else {
+            Some(
+                ResourceId::new(request.attached_vm_id.as_str()).map_err(|e| {
+                    ControlPlaneServiceError::InvalidArgument(format!(
+                        "invalid attached_vm_id: {e}"
+                    ))
+                })?,
+            )
+        };
+
         self.ensure_reporting_node(&node_id, request.reported_unix_ms)
             .await?;
 
@@ -255,11 +270,12 @@ impl TelemetryService for TelemetryServiceImplementation {
                 observed_generation: gen,
                 runtime_status: request.runtime_status,
                 health_status: Some(request.health_status),
-                attached_vm_id: None,
+                attached_vm_id,
                 device_path: None,
                 export_path: None,
                 last_transition_unix_ms: None,
                 observed_unix_ms: request.reported_unix_ms,
+                reporting_node_id: Some(node_id.clone()),
             })
             .await?;
 

@@ -151,8 +151,13 @@ pub fn resolve_host_identity_with(
             FreshIdentitySource::PrecreationEnrollment,
         )),
         (None, None) => {
-            let generated = validate_raw(Some(generate()), "generated identity")?
-                .expect("provided generated identity is present");
+            let generated = validate_raw(Some(generate()), "generated identity")?;
+            let Some(generated) = generated else {
+                return Err(HostIdentityError::Invalid {
+                    identity_source: "generated identity",
+                    reason: "generator produced no identity".to_owned(),
+                });
+            };
             Ok(fresh(generated, FreshIdentitySource::Generated))
         }
     }
@@ -173,7 +178,7 @@ fn fresh(id: HostId, source: FreshIdentitySource) -> HostIdentityDecision {
     HostIdentityDecision::InitializeFresh(FreshHostIdentity {
         identity: HostIdentity {
             id,
-            resource_version: ResourceVersion::new(1).expect("one is a valid resource version"),
+            resource_version: ResourceVersion::ONE,
         },
         source,
     })

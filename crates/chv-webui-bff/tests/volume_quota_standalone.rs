@@ -1,3 +1,9 @@
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "integration test code"
+)]
+
 //! Integration tests for #525: standalone volumes accrue toward the
 //! aggregate storage quota.
 //!

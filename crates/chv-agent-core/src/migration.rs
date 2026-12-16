@@ -814,9 +814,9 @@ pub async fn source_migration_with_disk_precopy(
     // (volume_id, migration_id)
 
     if !disk_config.volumes.is_empty() {
-        let stord_client = stord_client
-            .as_mut()
-            .expect("stord client is connected for a non-empty disk migration");
+        let Some(stord_client) = stord_client.as_mut() else {
+            return Err("disk pre-copy failed: stord client is unavailable".to_string());
+        };
         info!(
             vm_id = %vm_id,
             operation_id = %operation_id,
@@ -879,7 +879,10 @@ pub async fn source_migration_with_disk_precopy(
                 vm_id = %vm_id,
                 operation_id = %operation_id,
                 volume_id = %volume.volume_id,
-                migration_id = %volume_migrations.last().unwrap().1,
+                migration_id = %volume_migrations
+                    .last()
+                    .map(|(_, migration_id)| migration_id.as_str())
+                    .unwrap_or("unknown"),
                 "source agent: disk migration triggered for volume"
             );
         }

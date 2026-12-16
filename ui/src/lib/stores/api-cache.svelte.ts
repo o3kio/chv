@@ -12,7 +12,7 @@ export function invalidatePattern(prefix: CacheKey): void {
 	// TODO: integrate structured logger instead of console
 	// eslint-disable-next-line no-console
 	console.warn(
-		`[api-cache] invalidatePattern("${prefix}") is deprecated. Use liveState.invalidateAndRefresh() or mutateWithRefresh() instead. See ADR-004-WebUI.`
+		`[api-cache] invalidatePattern("${prefix}") is deprecated. Use liveState.invalidateAndRefresh() or mutateWithRefresh() instead. See ADR-046.`
 	);
 	liveState.invalidateCachePattern(prefix);
 }
@@ -21,7 +21,7 @@ export function clearCache(): void {
 	// TODO: integrate structured logger instead of console
 	// eslint-disable-next-line no-console
 	console.warn(
-		`[api-cache] clearCache() is deprecated. Use liveState.invalidateAndRefresh() or mutateWithRefresh() instead. See ADR-004-WebUI.`
+		`[api-cache] clearCache() is deprecated. Use liveState.invalidateAndRefresh() or mutateWithRefresh() instead. See ADR-046.`
 	);
 	liveState.clearCache();
 }

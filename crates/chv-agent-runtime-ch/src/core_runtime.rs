@@ -1020,13 +1020,14 @@ impl CloudHypervisorCoreRuntime {
             direct: attachment.direct.unwrap_or(false),
         };
         // M1: a stopped VM must still end up with the disk, either attached to
-        // a live-but-powered-off VMM (Cloud Hypervisor keeps the device
-        // manager alive under `--no-shutdown`, and a later `/vm.boot` boots
-        // that same device set) or staged in the persisted `vm.create`
+        // a live-but-powered-off VMM (a guest-initiated shutdown keeps the
+        // device manager alive under `--no-shutdown`, and a later `/vm.boot`
+        // boots that same device set) or staged in the persisted `vm.create`
         // payload when the VMM process is gone (the next start respawns and
-        // replays it). Always going through `add_disk` for a reachable VMM is
-        // what makes the in-place reboot path carry the disk: persisting only
-        // the payload would be a lie for a graceful stop. A `NotFound` probe
+        // replays it; explicit operator StopVm always takes this branch). Go
+        // through `add_disk` for a reachable VMM so the in-place boot path
+        // carries the disk: persisting only the payload would be a lie for a
+        // guest-powered-off, still-live VMM. A `NotFound` probe
         // means there is no VMM to attach to, so the payload is the next
         // boot's source. Any other probe error fails closed — never guess
         // "stopped" and silently defer a disk.
@@ -1918,12 +1919,16 @@ impl CloudHypervisorCoreRuntime {
     /// post-materialisation bookkeeping failure. The panic is contained here;
     /// only the poisoned guard escapes.
     #[doc(hidden)]
+    #[allow(
+        clippy::panic,
+        reason = "intentional test-only mutex poisoning; the panic is contained by catch_unwind"
+    )]
     pub fn debug_poison_side_effects(&self) {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = self
                 .side_effects
                 .lock()
-                .expect("side-effects mutex must be healthy before poisoning");
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             panic!("intentional side-effects mutex poison for test");
         }));
     }

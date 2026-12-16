@@ -1,42 +1,8 @@
-# ADR-003-WebUI WebUI Navigation Model
+# Redirect: ADR-003-WebUI -> ADR-045
 
-## Status
-Superseded by ADR-006-WebUI (2026-06-13)
+Redirect: ADR-003-WebUI -> ADR-045
 
-## Date
-2026-04-15
-
-## Decision
-The primary navigation model is:
-
-- Overview
-- Datacenters / Clusters
-- Nodes
-- Virtual Machines
-- Volumes
-- Networks
-- Images / Templates
-- Tasks
-- Events / Alerts
-- Maintenance / Upgrades
-- Settings / Access
-
-## Detail navigation pattern
-Every major resource gets:
-- Summary
-- Configuration
-- Tasks
-- Events
-- Related resources
-
-## Reasoning
-This model is more legible for operators than purely technical left-tree structures or raw inventory lists.
-
-## Consequences
-Pros:
-- easier operator orientation
-- scalable for future cluster growth
-- easier to map to audits, troubleshooting, and task flow
-
-Cons:
-- requires careful cross-linking between related resources
+This legacy track-qualified identifier was retired when ADR numbers became
+globally unique across the core, designer, and WebUI tracks. The decision is
+unchanged; its canonical identifier is now
+[ADR-045 — WebUI Navigation Model](045-webui-navigation-model.md).

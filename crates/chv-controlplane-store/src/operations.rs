@@ -1,5 +1,10 @@
 use crate::audit_outbox::{enqueue_adopted_row, AuditOutboxInsert};
 use crate::generation::allocate_generation;
+use crate::observed_state::{
+    legacy_volume_attachment_observation_in, vm_is_delete_tombstone_in,
+    volume_vm_authoritative_clear_generation_in, volume_vm_placement_node_in,
+    ObservedStateRepository, VolumeAttachmentClaimants, VolumeAttachmentRetirements,
+};
 use crate::{StoreError, StorePool};
 use chv_controlplane_types::domain::{
     Generation, OperationId, OperationStatus, ResourceId, ResourceKind,
@@ -38,6 +43,122 @@ pub fn snapshot_name_from_correlation(correlation_id: Option<&str>) -> Option<&s
         return None;
     }
     Some(value)
+}
+
+/// #1081: the placement snapshot an attach/detach accept-time decision was
+/// made from. The operation journal write re-checks it inside the same
+/// `BEGIN IMMEDIATE` transaction, so a VM/volume move that commits between
+/// the lifecycle pre-check and the operation INSERT cannot leave an
+/// accepted cross-node attach or a misdirected detach behind.
+///
+/// `None` nodes are meaningful (unknown placement fails open at attach
+/// accept); the guard compares the current values against exactly what the
+/// decision saw, after normalizing blank node ids to `None`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolumePlacementGuard {
+    pub volume_id: String,
+    pub vm_id: String,
+    pub volume_node_id: Option<String>,
+    pub vm_node_id: Option<String>,
+    pub storage_class: Option<String>,
+}
+
+/// Backwards-compatible name used by the attach accept path.
+pub type AttachPlacementGuard = VolumePlacementGuard;
+
+fn normalized_guard_node(node: Option<&str>) -> Option<&str> {
+    node.map(str::trim).filter(|node| !node.is_empty())
+}
+
+/// Verify the volume-attachment placement snapshot under the caller's write
+/// transaction. A mismatch aborts the operation INSERT and therefore the
+/// whole acceptance; the caller maps the conflict to the typed
+/// `VOLUME_NODE_MISMATCH` refusal.
+///
+/// Attach resolves through `live_vms` because it must never target a
+/// tombstoned VM. Detach deliberately reads the physical `vms` row: a
+/// successfully deleted VM remains a placement-bearing tombstone so its
+/// retained volumes can still be released on the node that held them.
+async fn ensure_volume_placement_guard(
+    conn: &mut SqliteConnection,
+    guard: &VolumePlacementGuard,
+    operation_type: &str,
+) -> Result<(), StoreError> {
+    let (operation, entity) = match operation_type {
+        "DetachVolume" => ("detach", "volume_detach"),
+        _ => ("attach", "volume_attach"),
+    };
+    let volume = sqlx::query_as::<_, (Option<String>, Option<String>)>(
+        "SELECT node_id, storage_class FROM volumes WHERE volume_id = ?",
+    )
+    .bind(&guard.volume_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((volume_node_id, storage_class)) = volume else {
+        return Err(StoreError::Conflict {
+            entity,
+            id: guard.volume_id.clone(),
+            reason: format!(
+                "volume '{}' disappeared before {operation} admission; retry the {operation}",
+                guard.volume_id
+            ),
+        });
+    };
+    let vm_node_id = if operation_type == "DetachVolume" {
+        sqlx::query_scalar::<_, Option<String>>(
+            r#"
+            SELECT COALESCE(vds.target_node_id, v.node_id)
+            FROM vms v
+            LEFT JOIN vm_desired_state vds ON vds.vm_id = v.vm_id
+            WHERE v.vm_id = ?
+            "#,
+        )
+        .bind(&guard.vm_id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .flatten()
+    } else {
+        sqlx::query_scalar::<_, Option<String>>(
+            r#"
+            SELECT COALESCE(vds.target_node_id, v.node_id)
+            FROM live_vms v
+            LEFT JOIN vm_desired_state vds ON vds.vm_id = v.vm_id
+            WHERE v.vm_id = ?
+            "#,
+        )
+        .bind(&guard.vm_id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .flatten()
+    };
+
+    let actual_volume_node = normalized_guard_node(volume_node_id.as_deref());
+    let expected_volume_node = normalized_guard_node(guard.volume_node_id.as_deref());
+    let actual_vm_node = normalized_guard_node(vm_node_id.as_deref());
+    let expected_vm_node = normalized_guard_node(guard.vm_node_id.as_deref());
+    if actual_volume_node == expected_volume_node
+        && actual_vm_node == expected_vm_node
+        && storage_class == guard.storage_class
+    {
+        return Ok(());
+    }
+
+    let volume_node = actual_volume_node.unwrap_or("<unknown>");
+    let vm_node = actual_vm_node.unwrap_or("<unknown>");
+    let class = storage_class
+        .as_deref()
+        .map(str::trim)
+        .filter(|class| !class.is_empty())
+        .unwrap_or("local");
+    Err(StoreError::Conflict {
+        entity,
+        id: guard.volume_id.clone(),
+        reason: format!(
+            "volume '{}' is on node '{}' but VM '{}' is on node '{}'; placement changed \
+             before {operation} admission (storage class '{}'), so the {operation} was refused",
+            guard.volume_id, volume_node, guard.vm_id, vm_node, class
+        ),
+    })
 }
 
 /// #1036: the Core runtime's typed code for "the create materialised the VMM
@@ -177,6 +298,7 @@ INSERT INTO operations (
     desired_generation,
     observed_generation,
     correlation_id,
+    dispatch_node_id,
     requested_at,
     updated_at
 )
@@ -192,17 +314,22 @@ SELECT
     $9,
     $10,
     $11,
-    strftime('%Y-%m-%dT%H:%M:%SZ', $12 / 1000.0, 'unixepoch'),
-    strftime('%Y-%m-%dT%H:%M:%SZ', $12 / 1000.0, 'unixepoch')
--- cluster-1.0 E02: `$13` is the operation's target node. When supplied,
+    $12,
+    strftime('%Y-%m-%dT%H:%M:%SZ', $13 / 1000.0, 'unixepoch'),
+    strftime('%Y-%m-%dT%H:%M:%SZ', $13 / 1000.0, 'unixepoch')
+-- #1081: `$12` is the node this operation must dispatch to when the
+-- accept path resolved one (shareable cross-node attach); NULL keeps the
+-- claim-time resource-derived resolution.
+--
+-- cluster-1.0 E02: `$14` is the operation's target node. When supplied,
 -- the INSERT and the liveness check are one SQLite statement, so it is
 -- atomic with the removal transaction: a tombstone that commits first
 -- makes this statement produce zero rows, and an admission that commits
 -- first is visible to the tombstone's in-flight reconciliation.
-WHERE $13 IS NULL
+WHERE $14 IS NULL
    OR EXISTS (
        SELECT 1 FROM nodes
-       WHERE node_id = $13 AND removed_at IS NULL
+       WHERE node_id = $14 AND removed_at IS NULL
    )
 ON CONFLICT (idempotency_key) DO NOTHING
 "#;
@@ -417,10 +544,168 @@ SET
 WHERE volume_id = $1 AND attached_vm_id = $5
 "#;
 
-/// Volumes still attached to the VM being deleted. Read inside the same
-/// write transaction as the per-volume reservation and clear.
-const ATTACHED_VOLUME_IDS_SQL: &str =
-    "SELECT volume_id FROM volume_desired_state WHERE attached_vm_id = $1 ORDER BY volume_id";
+/// Volumes whose desired, source, scalar, legacy, or identity-less source
+/// evidence involves the VM being deleted. Read inside the same write
+/// transaction as the per-volume reservation and clear.
+///
+/// A shareable volume's desired row may name only one VM, so VDS alone is not
+/// enough: another VM's source evidence must also be retired when that VM is
+/// deleted. The union de-duplicates volumes that match more than one source.
+///
+/// An old-agent `Attached`/NULL source row has no VM identity. It is
+/// attributable to the deleted VM only when the attachment journal proves the
+/// VM had an attachment on that volume and the source node is attributable to
+/// it through the operation's dispatch node, the VM's placement, or an existing
+/// retirement's durable source attribution. Placement alone is deliberately
+/// insufficient: an unrelated VM that merely shares the node must not pull a
+/// co-located volume into the delete. A prior retirement's source node remains
+/// evidence after the VM row is tombstoned or hard-deleted.
+///
+/// The folded journal CTE applies the same topology rule as the claimant
+/// model: a successful detach cancels every earlier attach/ambiguous operation
+/// for that VM, including pre-0098 rows that cannot have a retirement. The
+/// identity-less frozen legacy baseline is discovered from the same folded
+/// evidence because it has no source node to match.
+const DELETE_VM_AFFECTED_VOLUME_IDS_SQL: &str = r#"
+WITH folded_journal AS (
+    SELECT
+        o.resource_id AS volume_id,
+        o.operation_type,
+        o.status,
+        o.dispatch_attempts,
+        o.dispatch_node_id,
+        o.desired_generation,
+        o.rowid AS operation_rowid,
+        CASE
+            WHEN o.correlation_id LIKE 'vm=%'
+            THEN substr(
+                o.correlation_id,
+                4,
+                instr(o.correlation_id || ':', ':') - 4
+            )
+        END AS vm_id
+    FROM operations o
+    WHERE LOWER(o.resource_kind) = 'volume'
+      AND o.operation_type IN ('AttachVolume', 'DetachVolume')
+),
+live_journal_evidence AS (
+    SELECT e.*
+    FROM folded_journal e
+    WHERE (
+        (
+            e.operation_type = 'AttachVolume'
+            AND (e.status = 'Succeeded' OR e.dispatch_attempts > 0)
+        )
+        OR (
+            e.operation_type = 'DetachVolume'
+            AND e.status != 'Succeeded'
+            AND e.dispatch_attempts > 0
+        )
+    )
+    AND NOT EXISTS (
+        SELECT 1
+        FROM folded_journal later
+        WHERE later.volume_id = e.volume_id
+          AND later.vm_id = e.vm_id
+          AND later.operation_type = 'DetachVolume'
+          AND later.status = 'Succeeded'
+          AND (
+              (
+                  e.desired_generation IS NULL
+                  AND later.desired_generation IS NOT NULL
+              )
+              OR (
+                  e.desired_generation IS NULL
+                  AND later.desired_generation IS NULL
+                  AND later.operation_rowid > e.operation_rowid
+              )
+              OR (
+                  e.desired_generation IS NOT NULL
+                  AND later.desired_generation IS NOT NULL
+                  AND (
+                      later.desired_generation > e.desired_generation
+                      OR (
+                          later.desired_generation = e.desired_generation
+                          AND later.operation_rowid > e.operation_rowid
+                      )
+                  )
+              )
+          )
+    )
+),
+retirement_sources AS (
+    -- Parent rows written before source history existed remain valid
+    -- attribution; child rows retain every source across later moves.
+    SELECT volume_id, vm_id, source_node_id
+    FROM volume_attachment_retirement
+    WHERE source_node_id IS NOT NULL
+    UNION
+    SELECT volume_id, vm_id, source_node_id
+    FROM volume_attachment_retirement_source
+)
+SELECT volume_id FROM volume_desired_state WHERE attached_vm_id = $1
+UNION
+SELECT volume_id FROM volume_attachment_observed_state WHERE attached_vm_id = $1
+UNION
+SELECT volume_id FROM volume_observed_state
+WHERE attached_vm_id = $1 OR legacy_attached_vm_id = $1
+UNION
+SELECT src.volume_id
+FROM volume_attachment_observed_state src
+WHERE src.runtime_status = 'Attached'
+  AND src.attached_vm_id IS NULL
+  AND (
+      EXISTS (
+          SELECT 1
+          FROM live_journal_evidence e
+          WHERE e.volume_id = src.volume_id
+            AND e.vm_id = $1
+            AND (
+                e.dispatch_node_id = src.source_node_id
+                -- Pre-0096 successful attaches have no dispatch node.
+                -- While that attach is live, every identity-less source
+                -- row is a fail-closed candidate for this VM only.
+                OR (
+                    e.operation_type = 'AttachVolume'
+                    AND e.status = 'Succeeded'
+                    AND e.dispatch_node_id IS NULL
+                )
+                OR src.source_node_id = (
+                    SELECT COALESCE(vds.target_node_id, v.node_id)
+                    FROM vms v
+                    LEFT JOIN vm_desired_state vds ON vds.vm_id = v.vm_id
+                    WHERE v.vm_id = $1
+                )
+                OR EXISTS (
+                    SELECT 1
+                    FROM retirement_sources r
+                    WHERE r.volume_id = src.volume_id
+                      AND r.vm_id = $1
+                      AND r.source_node_id = src.source_node_id
+                )
+            )
+      )
+      OR EXISTS (
+          SELECT 1
+          FROM retirement_sources r
+          WHERE r.volume_id = src.volume_id
+            AND r.vm_id = $1
+            AND r.source_node_id = src.source_node_id
+      )
+  )
+UNION
+SELECT vos.volume_id
+FROM volume_observed_state vos
+WHERE vos.legacy_runtime_status = 'Attached'
+  AND vos.legacy_attached_vm_id IS NULL
+  AND EXISTS (
+      SELECT 1
+      FROM live_journal_evidence e
+      WHERE e.volume_id = vos.volume_id
+        AND e.vm_id = $1
+  )
+ORDER BY volume_id
+"#;
 
 /// #1005: the boot volumes a failed `CreateVm` may release. Only a volume
 /// that is still `Pending` and has never been observed can be proven
@@ -757,6 +1042,30 @@ pub enum ReclaimCloneTargetOutcome {
     Retained(CloneRetentionReason),
 }
 
+/// The newest VMM power/lifecycle operation for a VM, used by node removal
+/// to decide whether an explicit StopVm is still evidence that no VMM owns
+/// the workload.
+///
+/// A terminal-successful StopVm only proves teardown while it is newer than
+/// every start/power intent for the same VM, both in journal order and in
+/// generation. Core accepts equal generations, so an equal-generation
+/// StartVm can still reach the executor after the stop; the caller owns that
+/// policy.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct VmTeardownOperation {
+    pub operation_id: String,
+    pub vm_id: String,
+    pub operation_type: String,
+    pub status: String,
+    pub error_code: Option<String>,
+    /// Acceptance-time desired generation. A StopVm only fences start/power
+    /// operations with a strictly older generation.
+    pub desired_generation: Option<i64>,
+    /// SQLite insertion order. Unlike the one-second timestamps, this
+    /// distinguishes two power operations journaled in the same second.
+    pub journal_sequence: i64,
+}
+
 #[derive(Clone)]
 pub struct OperationRepository {
     pool: StorePool,
@@ -864,7 +1173,7 @@ impl OperationRepository {
         &self,
         input: &OperationCreateInput,
     ) -> Result<OperationReceipt, StoreError> {
-        self.create_or_get_inner(input, None).await
+        self.create_or_get_inner(input, None, None, None).await
     }
 
     /// Create a new operation only while `node_id` is still live. The guard
@@ -877,7 +1186,55 @@ impl OperationRepository {
         input: &OperationCreateInput,
         node_id: &str,
     ) -> Result<OperationReceipt, StoreError> {
-        self.create_or_get_inner(input, Some(node_id)).await
+        self.create_or_get_inner(input, Some(node_id), None, None)
+            .await
+    }
+
+    /// [`Self::create_or_get_for_node`] that also records the node the
+    /// operation must dispatch to (#1081). Used by shareable volume
+    /// attach/detach, whose dispatch target is the VM's node rather than the
+    /// volume's home node.
+    pub async fn create_or_get_for_node_and_dispatch(
+        &self,
+        input: &OperationCreateInput,
+        node_id: &str,
+        dispatch_node_id: &str,
+    ) -> Result<OperationReceipt, StoreError> {
+        self.create_or_get_inner(input, Some(node_id), Some(dispatch_node_id), None)
+            .await
+    }
+
+    /// Volume attach/detach admission with an atomic placement re-check
+    /// (#1081).
+    ///
+    /// The lifecycle resolves VM/volume placement, decides whether the
+    /// operation may cross nodes and (for nfs) the VM-node dispatch target,
+    /// then passes that exact snapshot here. `BEGIN IMMEDIATE` serializes
+    /// this check+insert against concurrent VM placement writes: if the
+    /// snapshot is stale, no operation row is journaled and the caller
+    /// receives a conflict before it writes the desired attachment.
+    pub async fn create_or_get_for_volume_attachment(
+        &self,
+        input: &OperationCreateInput,
+        node_id: &str,
+        dispatch_node_id: Option<&str>,
+        placement: &VolumePlacementGuard,
+    ) -> Result<OperationReceipt, StoreError> {
+        self.create_or_get_inner(input, Some(node_id), dispatch_node_id, Some(placement))
+            .await
+    }
+
+    /// Backwards-compatible attach name for
+    /// [`Self::create_or_get_for_volume_attachment`].
+    pub async fn create_or_get_for_attach(
+        &self,
+        input: &OperationCreateInput,
+        node_id: &str,
+        dispatch_node_id: Option<&str>,
+        placement: &AttachPlacementGuard,
+    ) -> Result<OperationReceipt, StoreError> {
+        self.create_or_get_for_volume_attachment(input, node_id, dispatch_node_id, placement)
+            .await
     }
 
     /// Create (or replay) an operation whose desired generation is reserved
@@ -895,7 +1252,7 @@ impl OperationRepository {
         input: &AutoOperationCreateInput,
         key: AutoOperationKey,
     ) -> Result<(OperationReceipt, Generation), StoreError> {
-        self.create_or_get_auto_generation_inner(input, key, None)
+        self.create_or_get_auto_generation_inner(input, key, None, None, None)
             .await
     }
 
@@ -907,8 +1264,68 @@ impl OperationRepository {
         key: AutoOperationKey,
         node_id: &str,
     ) -> Result<(OperationReceipt, Generation), StoreError> {
-        self.create_or_get_auto_generation_inner(input, key, Some(node_id))
+        self.create_or_get_auto_generation_inner(input, key, Some(node_id), None, None)
             .await
+    }
+
+    /// [`Self::create_or_get_auto_generation_for_node`] that also records
+    /// the node the operation must dispatch to (#1081).
+    pub async fn create_or_get_auto_generation_for_node_and_dispatch(
+        &self,
+        input: &AutoOperationCreateInput,
+        key: AutoOperationKey,
+        node_id: &str,
+        dispatch_node_id: &str,
+    ) -> Result<(OperationReceipt, Generation), StoreError> {
+        self.create_or_get_auto_generation_inner(
+            input,
+            key,
+            Some(node_id),
+            Some(dispatch_node_id),
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::create_or_get_auto_generation_for_node`] with the #1081
+    /// atomic volume-attachment placement guard and optional durable
+    /// dispatch node.
+    pub async fn create_or_get_auto_generation_for_volume_attachment(
+        &self,
+        input: &AutoOperationCreateInput,
+        key: AutoOperationKey,
+        node_id: &str,
+        dispatch_node_id: Option<&str>,
+        placement: &VolumePlacementGuard,
+    ) -> Result<(OperationReceipt, Generation), StoreError> {
+        self.create_or_get_auto_generation_inner(
+            input,
+            key,
+            Some(node_id),
+            dispatch_node_id,
+            Some(placement),
+        )
+        .await
+    }
+
+    /// Backwards-compatible attach name for
+    /// [`Self::create_or_get_auto_generation_for_volume_attachment`].
+    pub async fn create_or_get_auto_generation_for_attach(
+        &self,
+        input: &AutoOperationCreateInput,
+        key: AutoOperationKey,
+        node_id: &str,
+        dispatch_node_id: Option<&str>,
+        placement: &AttachPlacementGuard,
+    ) -> Result<(OperationReceipt, Generation), StoreError> {
+        self.create_or_get_auto_generation_for_volume_attachment(
+            input,
+            key,
+            node_id,
+            dispatch_node_id,
+            placement,
+        )
+        .await
     }
 
     async fn create_or_get_auto_generation_inner(
@@ -916,6 +1333,8 @@ impl OperationRepository {
         input: &AutoOperationCreateInput,
         key: AutoOperationKey,
         admission_node_id: Option<&str>,
+        dispatch_node_id: Option<&str>,
+        placement: Option<&VolumePlacementGuard>,
     ) -> Result<(OperationReceipt, Generation), StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
 
@@ -939,6 +1358,14 @@ impl OperationRepository {
             }
         };
 
+        // #1081: the guard runs under this same BEGIN IMMEDIATE transaction,
+        // after the fixed-key replay check. A stale placement aborts before
+        // the INSERT; dropping the transaction rolls back the reserved
+        // generation too.
+        if let Some(placement) = placement {
+            ensure_volume_placement_guard(&mut tx, placement, &input.operation_type).await?;
+        }
+
         let insert = sqlx::query(INSERT_OPERATION_SQL)
             .bind(input.operation_id.as_str())
             .bind(idempotency_key.as_str())
@@ -956,6 +1383,7 @@ impl OperationRepository {
                     .transpose()?,
             )
             .bind(&input.correlation_id)
+            .bind(dispatch_node_id)
             .bind(input.requested_unix_ms)
             .bind(admission_node_id)
             .execute(&mut *tx)
@@ -1002,7 +1430,17 @@ impl OperationRepository {
         &self,
         input: &OperationCreateInput,
         admission_node_id: Option<&str>,
+        dispatch_node_id: Option<&str>,
+        placement: Option<&VolumePlacementGuard>,
     ) -> Result<OperationReceipt, StoreError> {
+        // #1081: only the attach accept path supplies a placement snapshot.
+        // Keep the legacy statement-only path for every other operation.
+        if let Some(placement) = placement {
+            return self
+                .create_or_get_guarded_inner(input, admission_node_id, dispatch_node_id, placement)
+                .await;
+        }
+
         let insert = sqlx::query(INSERT_OPERATION_SQL)
             .bind(input.operation_id.as_str())
             .bind(&input.idempotency_key)
@@ -1025,6 +1463,7 @@ impl OperationRepository {
                     .transpose()?,
             )
             .bind(&input.correlation_id)
+            .bind(dispatch_node_id)
             .bind(input.requested_unix_ms)
             .bind(admission_node_id)
             .execute(&self.pool)
@@ -1058,6 +1497,98 @@ impl OperationRepository {
                 },
             });
         };
+
+        Ok(OperationReceipt {
+            operation_id: OperationId::new(row.0).map_err(|e| {
+                StoreError::InvalidConfiguration {
+                    reason: e.to_string(),
+                }
+            })?,
+            status: row
+                .1
+                .parse()
+                .map_err(|e: _| StoreError::InvalidConfiguration {
+                    reason: format!("invalid operation status in database: {e}"),
+                })?,
+            operation_type: row.2,
+            resource_id: row.3.map(ResourceId::new).transpose().map_err(|e| {
+                StoreError::InvalidConfiguration {
+                    reason: format!("invalid operation resource id in database: {e}"),
+                }
+            })?,
+            created,
+        })
+    }
+
+    /// Transactional variant of [`Self::create_or_get_inner`] for #1081
+    /// volume attach/detach admission. The placement guard and the operation
+    /// INSERT share one `BEGIN IMMEDIATE`; an idempotent replay skips the
+    /// guard because it writes nothing (matching the legacy admission-guard
+    /// replay semantics).
+    async fn create_or_get_guarded_inner(
+        &self,
+        input: &OperationCreateInput,
+        admission_node_id: Option<&str>,
+        dispatch_node_id: Option<&str>,
+        placement: &VolumePlacementGuard,
+    ) -> Result<OperationReceipt, StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
+
+        let key_exists = select_operation_by_key(&mut tx, &input.idempotency_key)
+            .await?
+            .is_some();
+        if !key_exists {
+            ensure_volume_placement_guard(&mut tx, placement, &input.operation_type).await?;
+        }
+
+        let insert = sqlx::query(INSERT_OPERATION_SQL)
+            .bind(input.operation_id.as_str())
+            .bind(&input.idempotency_key)
+            .bind(input.resource_kind.as_str())
+            .bind(input.resource_id.as_ref().map(ResourceId::as_str))
+            .bind(&input.operation_type)
+            .bind(input.status.as_str())
+            .bind(&input.requested_by)
+            .bind(&input.updated_by)
+            .bind(
+                input
+                    .desired_generation
+                    .map(generation_to_i64)
+                    .transpose()?,
+            )
+            .bind(
+                input
+                    .observed_generation
+                    .map(generation_to_i64)
+                    .transpose()?,
+            )
+            .bind(&input.correlation_id)
+            .bind(dispatch_node_id)
+            .bind(input.requested_unix_ms)
+            .bind(admission_node_id)
+            .execute(&mut *tx)
+            .await?;
+        let created = insert.rows_affected() > 0;
+
+        let row =
+            sqlx::query_as::<_, (String, String, String, Option<String>)>(SELECT_OPERATION_SQL)
+                .bind(&input.idempotency_key)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some(row) = row else {
+            return Err(match admission_node_id {
+                Some(node_id) => StoreError::NotFound {
+                    entity: "node",
+                    id: node_id.to_string(),
+                },
+                None => StoreError::InvalidConfiguration {
+                    reason: "guarded operation insert produced no row and has no \
+                             idempotency record"
+                        .to_string(),
+                },
+            });
+        };
+        tx.commit().await?;
 
         Ok(OperationReceipt {
             operation_id: OperationId::new(row.0).map_err(|e| {
@@ -1625,7 +2156,11 @@ impl OperationRepository {
             .bind(None::<i64>)
             .bind(None::<i64>)
             .bind(&correlation)
+            // dispatch_node_id: reclaim is a control-plane audit row.
+            .bind(None::<&str>)
             .bind(reclaim.now_unix_ms)
+            // admission_node_id: the reclaim transaction already guards
+            // the volume/clone state; it is not node-dispatched work.
             .bind(None::<&str>)
             .execute(&mut *tx)
             .await?;
@@ -1664,6 +2199,219 @@ impl OperationRepository {
         .fetch_optional(&self.pool)
         .await?;
         Ok(row)
+    }
+
+    /// Newest VMM power/lifecycle operation for one VM.
+    ///
+    /// The operation sequence is ordered by SQLite's insertion `rowid`, not
+    /// by the human-readable timestamps (which have one-second resolution).
+    /// This lets removal reject an ancient successful StopVm when a later
+    /// StartVm/ApplyVmDesiredState/etc. may have created a new VMM
+    /// incarnation.
+    ///
+    /// The list deliberately contains operations that can create, start,
+    /// stop, reboot, migrate, or delete a VMM. Read-only or disk-only
+    /// operations do not invalidate a valid teardown proof.
+    pub async fn latest_vm_teardown_operation(
+        &self,
+        vm_id: &str,
+    ) -> Result<Option<VmTeardownOperation>, StoreError> {
+        let row = sqlx::query_as::<_, VmTeardownOperation>(
+            r#"
+            SELECT operation_id, resource_id AS vm_id, operation_type, status,
+                   error_code, desired_generation, rowid AS journal_sequence
+            FROM operations
+            WHERE LOWER(resource_kind) = 'vm'
+              AND resource_id = $1
+              AND (
+                  operation_type IN (
+                      'ApplyVmDesiredState',
+                      'CreateVm',
+                      'DeleteVm',
+                      'ForceStopVm',
+                      'MigrateVm',
+                      'PauseVm',
+                      'PowerButtonVm',
+                      'RebootVm',
+                      'RecreateVm',
+                      'ResizeVm',
+                      'RestoreSnapshot',
+                      'ResumeVm',
+                      'StartVm',
+                      'StopVm'
+                  )
+                  OR operation_type = 'create'
+              )
+            ORDER BY rowid DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(vm_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    /// Newest VMM operation that expresses start/power intent for one VM.
+    ///
+    /// StopVm/ForceStopVm are deliberately excluded: they are teardown
+    /// attempts, not intents that can create a fresh VMM incarnation. The
+    /// sequence is the same `rowid` ordering used by
+    /// [`Self::latest_vm_teardown_operation`], so removal can bind a StopVm
+    /// idempotency key to the exact start/power intent it must supersede.
+    pub async fn latest_vm_start_power_operation(
+        &self,
+        vm_id: &str,
+    ) -> Result<Option<VmTeardownOperation>, StoreError> {
+        let row = sqlx::query_as::<_, VmTeardownOperation>(
+            r#"
+            SELECT operation_id, resource_id AS vm_id, operation_type, status,
+                   error_code, desired_generation, rowid AS journal_sequence
+            FROM operations
+            WHERE LOWER(resource_kind) = 'vm'
+              AND resource_id = $1
+              AND operation_type NOT IN ('StopVm', 'ForceStopVm')
+              AND (
+                  operation_type IN (
+                      'ApplyVmDesiredState',
+                      'CreateVm',
+                      'DeleteVm',
+                      'MigrateVm',
+                      'PauseVm',
+                      'PowerButtonVm',
+                      'RebootVm',
+                      'RecreateVm',
+                      'ResizeVm',
+                      'RestoreSnapshot',
+                      'ResumeVm',
+                      'StartVm'
+                  )
+                  OR operation_type = 'create'
+              )
+            ORDER BY rowid DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(vm_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    /// Whether a terminal-successful StopVm carrying `stop_generation` fences
+    /// every start/power operation journaled for `vm_id`.
+    ///
+    /// Core accepts equal generations, so a StopVm only fences start/power
+    /// operations with a **strictly older** generation. A NULL stop generation
+    /// cannot be ordered, and a start/power row with a NULL generation is
+    /// treated as unfenced (fail closed). When the VM has no start/power
+    /// operations the predicate is vacuously true: there is no delayed intent
+    /// that could create a VMM after the stop.
+    ///
+    /// This is the lifecycle-side counterpart of the tombstone SQL's
+    /// `stop.desired_generation > o.desired_generation` predicate; the two must
+    /// stay in lockstep.
+    pub async fn vm_start_power_fenced_by_stop_generation(
+        &self,
+        vm_id: &str,
+        stop_generation: Option<i64>,
+    ) -> Result<bool, StoreError> {
+        let unfenced = sqlx::query_scalar::<_, i64>(
+            r#"
+            SELECT 1
+            FROM operations
+            WHERE LOWER(resource_kind) = 'vm'
+              AND resource_id = $1
+              AND operation_type NOT IN ('StopVm', 'ForceStopVm')
+              AND (
+                  operation_type IN (
+                      'ApplyVmDesiredState',
+                      'CreateVm',
+                      'DeleteVm',
+                      'MigrateVm',
+                      'PauseVm',
+                      'PowerButtonVm',
+                      'RebootVm',
+                      'RecreateVm',
+                      'ResizeVm',
+                      'RestoreSnapshot',
+                      'ResumeVm',
+                      'StartVm'
+                  )
+                  OR operation_type = 'create'
+              )
+              AND (
+                  $2 IS NULL
+                  OR desired_generation IS NULL
+                  OR desired_generation >= $2
+              )
+            LIMIT 1
+            "#,
+        )
+        .bind(vm_id)
+        .bind(stop_generation)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(unfenced.is_none())
+    }
+
+    /// SQLite insertion sequence for one operation row.
+    ///
+    /// Re-accepting an idempotent operation updates its status but preserves
+    /// its original `rowid`. Removal uses this to distinguish a newly
+    /// journaled StopVm from a replayed old row.
+    pub async fn operation_journal_sequence(
+        &self,
+        operation_id: &OperationId,
+    ) -> Result<Option<i64>, StoreError> {
+        let sequence =
+            sqlx::query_scalar::<_, i64>("SELECT rowid FROM operations WHERE operation_id = $1")
+                .bind(operation_id.as_str())
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(sequence)
+    }
+
+    /// Every non-terminal StopVm/ForceStopVm operation that could still reach
+    /// a VM associated with `node_id`.
+    ///
+    /// Node removal must wait for these barriers even when they are not the
+    /// newest lifecycle operation (for example an old stop racing a newer
+    /// start). The store's tombstone query intentionally leaves stop intents
+    /// alone for the legacy removal workflow; core-managed removal uses this
+    /// ledger scan so the same exclusion cannot hide an in-flight teardown.
+    pub async fn active_vm_stop_operations_for_node(
+        &self,
+        node_id: &str,
+    ) -> Result<Vec<VmTeardownOperation>, StoreError> {
+        let rows = sqlx::query_as::<_, VmTeardownOperation>(
+            r#"
+            SELECT operation_id, resource_id AS vm_id, operation_type, status,
+                   error_code, desired_generation, rowid AS journal_sequence
+            FROM operations
+            WHERE LOWER(resource_kind) = 'vm'
+              AND operation_type IN ('StopVm', 'ForceStopVm')
+              AND status NOT IN (
+                  'Succeeded', 'Failed', 'Rejected', 'Cancelled', 'Stale', 'Conflict'
+              )
+              AND (
+                  resource_id IN (
+                      SELECT vm_id FROM vm_desired_state WHERE target_node_id = $1
+                  )
+                  OR resource_id IN (
+                      SELECT vm_id FROM vm_observed_state WHERE node_id = $1
+                  )
+                  OR resource_id IN (
+                      SELECT vm_id FROM vms WHERE node_id = $1
+                  )
+              )
+            ORDER BY rowid
+            "#,
+        )
+        .bind(node_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
     }
 
     /// Most recent recorded operation for one resource/type/status, used to
@@ -1771,42 +2519,127 @@ impl OperationRepository {
             return Ok(0);
         }
 
-        // #972: reserve one generation per retained volume and stamp it in the
-        // same transaction. A row-local `+ 1` could land below a concurrent
-        // attach/delete acceptance and be refused `STALE_GENERATION` at the
-        // agent's #801 fence.
-        let volume_ids: Vec<String> = sqlx::query_scalar(ATTACHED_VOLUME_IDS_SQL)
+        // #972: reserve one generation per affected volume and stamp it in
+        // the same transaction. A row-local `+ 1` could land below a
+        // concurrent attach/delete acceptance and be refused
+        // `STALE_GENERATION` at the agent's #801 fence.
+        //
+        // A shareable volume can hold evidence for this VM while its VDS
+        // pointer names another VM. Such volumes are still affected: retire
+        // only this VM's evidence and leave the other VM's desired attachment
+        // untouched.
+        let volume_ids: Vec<String> = sqlx::query_scalar(DELETE_VM_AFFECTED_VOLUME_IDS_SQL)
             .bind(vm_id)
             .fetch_all(&mut *tx)
             .await?;
-        let mut detached = Vec::with_capacity(volume_ids.len());
+        let mut affected = Vec::with_capacity(volume_ids.len());
+        let mut detached_count = 0u64;
         for volume_id in volume_ids {
-            let generation = generation_to_i64(allocate_generation(&mut tx).await?)?;
-            sqlx::query(CLEAR_VOLUME_ATTACHMENT_SQL)
-                .bind(&volume_id)
-                .bind(generation)
-                .bind(&input.updated_by)
-                .bind(input.updated_unix_ms)
-                .bind(vm_id)
-                .execute(&mut *tx)
-                .await?;
-            detached.push((volume_id, generation));
+            let desired_names_vm: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                     SELECT 1 FROM volume_desired_state
+                     WHERE volume_id = ?1 AND attached_vm_id = ?2
+                 )",
+            )
+            .bind(&volume_id)
+            .bind(vm_id)
+            .fetch_one(&mut *tx)
+            .await?;
+
+            let generation = if desired_names_vm {
+                let generation = generation_to_i64(allocate_generation(&mut tx).await?)?;
+                let cleared = sqlx::query(CLEAR_VOLUME_ATTACHMENT_SQL)
+                    .bind(&volume_id)
+                    .bind(generation)
+                    .bind(&input.updated_by)
+                    .bind(input.updated_unix_ms)
+                    .bind(vm_id)
+                    .execute(&mut *tx)
+                    .await?;
+                if cleared.rows_affected() > 0 {
+                    detached_count += 1;
+                }
+                generation
+            } else {
+                // The volume's desired attachment belongs to another VM.
+                // Retire this VM's evidence at the durable floor without
+                // modifying the surviving VM's desired generation.
+                volume_retirement_generation_floor_in(&mut tx, &volume_id).await?
+            };
+
+            // The delete is authoritative for this VM only. Preserve any
+            // other VM's source evidence on a shareable volume, but fence
+            // this VM's old reports and legacy baseline at the generation
+            // minted for its detach (or the current floor for an
+            // evidence-only volume).
+            retire_volume_attachment_vm_in(
+                &mut tx,
+                &volume_id,
+                vm_id,
+                generation,
+                Some(input.operation_id.as_str()),
+                input.updated_unix_ms,
+            )
+            .await?;
+            affected.push((volume_id, generation, desired_names_vm));
         }
 
         // #876: the agent drops detached volumes from every telemetry
         // source during the same delete, so the control plane must converge
         // their observed row to the generation the detach just minted.
-        for (volume_id, desired_generation) in &detached {
-            sqlx::query(CONVERGE_VOLUME_OBSERVED_STATE_SQL)
+        let observed = ObservedStateRepository::new(self.pool.clone());
+        for (volume_id, generation, cleared) in &affected {
+            if *cleared {
+                sqlx::query(CONVERGE_VOLUME_OBSERVED_STATE_SQL)
+                    .bind(volume_id)
+                    .bind(generation)
+                    // #876 review: `Available` is the steady runtime state the
+                    // agent reports for a known, unattached volume. The desired
+                    // status stays `Detached` above because that is the intent
+                    // that was just applied.
+                    .bind("Available")
+                    .execute(&mut *tx)
+                    .await?;
+
+                // On a shareable volume another VM may still have
+                // authoritative attachment evidence. Rebuild the compatibility
+                // projection in this same transaction so the scalar immediately
+                // reflects that surviving attachment instead of waiting for the
+                // next report.
+                observed
+                    .project_volume_attachment_in(
+                        &mut tx,
+                        volume_id,
+                        *generation,
+                        "Available",
+                        None,
+                        None,
+                    )
+                    .await?;
+            } else {
+                // The desired attachment belongs to another VM. Do not touch
+                // it; only retire this VM's evidence and rebuild the scalar
+                // from the surviving source/legacy rows.
+                let fallback: Option<(i64, String, Option<String>)> = sqlx::query_as(
+                    "SELECT observed_generation, runtime_status, attached_vm_id \
+                     FROM volume_observed_state WHERE volume_id = ?1",
+                )
                 .bind(volume_id)
-                .bind(desired_generation)
-                // #876 review: `Available` is the steady runtime state the
-                // agent reports for a known, unattached volume. The desired
-                // status stays `Detached` above because that is the intent
-                // that was just applied.
-                .bind("Available")
-                .execute(&mut *tx)
+                .fetch_optional(&mut *tx)
                 .await?;
+                let (fallback_generation, fallback_status, fallback_vm) =
+                    fallback.unwrap_or_else(|| (*generation, "Available".to_string(), None));
+                observed
+                    .project_volume_attachment_in(
+                        &mut tx,
+                        volume_id,
+                        fallback_generation,
+                        &fallback_status,
+                        fallback_vm.as_deref(),
+                        None,
+                    )
+                    .await?;
+            }
         }
 
         // #855: converge the retained tombstone's observed row so it cannot
@@ -1818,7 +2651,7 @@ impl OperationRepository {
             .await?;
 
         tx.commit().await?;
-        Ok(detached.len() as u64)
+        Ok(detached_count)
     }
 
     /// #1005/#1015: detach the boot volumes a failed create provably never
@@ -2103,13 +2936,69 @@ impl OperationRepository {
             return Ok(false);
         }
 
+        if operation_type == "DetachVolume" {
+            // The detach is authoritative for its target VM only. Fence that
+            // VM's pre-detach source/legacy evidence without touching another
+            // VM's attachment on a shareable volume.
+            let target_vm =
+                detach_operation_target_vm_in(&mut tx, input.operation_id.as_str(), volume_id)
+                    .await?;
+            if let (Some(target_vm), Some(generation)) = (target_vm, observed_generation) {
+                retire_volume_attachment_vm_in(
+                    &mut tx,
+                    volume_id,
+                    &target_vm,
+                    generation_to_i64(generation)?,
+                    Some(input.operation_id.as_str()),
+                    input.updated_unix_ms,
+                )
+                .await?;
+            }
+        } else if operation_type == "DeleteVolume" {
+            // The volume itself is now a tombstone. Source/legacy attachment
+            // evidence has no live subject and must not be retained as a
+            // fallback for a later projection.
+            sqlx::query("DELETE FROM volume_attachment_observed_state WHERE volume_id = ?1")
+                .bind(volume_id)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(
+                "UPDATE volume_observed_state
+                 SET legacy_observed_generation = NULL,
+                     legacy_runtime_status = NULL,
+                     legacy_attached_vm_id = NULL
+                 WHERE volume_id = ?1",
+            )
+            .bind(volume_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+
         if let Some(generation) = observed_generation {
+            let generation = generation_to_i64(generation)?;
             sqlx::query(CONVERGE_VOLUME_OBSERVED_STATE_SQL)
                 .bind(volume_id)
-                .bind(generation_to_i64(generation)?)
+                .bind(generation)
                 .bind(runtime_status)
                 .execute(&mut *tx)
                 .await?;
+
+            if operation_type == "DetachVolume" {
+                // A shareable volume can retain another VM's authoritative
+                // attachment. Converge through that remaining evidence in the
+                // same transaction rather than leaving the scalar at
+                // Available until the next telemetry report.
+                ObservedStateRepository::new(self.pool.clone())
+                    .project_volume_attachment_in(
+                        &mut tx,
+                        volume_id,
+                        generation,
+                        runtime_status,
+                        None,
+                        None,
+                    )
+                    .await?;
+            }
         }
 
         tx.commit().await?;
@@ -2253,15 +3142,36 @@ async fn complete_terminal_and_clear_snapshot_intent_in(
         // the store.
         if input.status != OperationStatus::Succeeded {
             if let Some(revert) = revert {
-                sqlx::query(
-                    "UPDATE volume_desired_state SET attached_vm_id = ?1 \
-                     WHERE volume_id = ?2 AND desired_generation = ?3",
+                // #1081: both detach targets and attach `prev=` are optimistic
+                // desired-state values. Validate them against the runtime
+                // evidence so a failed operation cannot restore an
+                // attachment that was never established. An attach with an
+                // unestablished `prev=` restores detached (apply = Some(None))
+                // because its accept already overwrote the prior pointer.
+                let restore = volume_topology_revert_attachment_in(
+                    &mut *conn,
+                    operation_type,
+                    revert.volume_id,
+                    revert.attached_vm_id,
+                    input.operation_id.as_str(),
+                    revert.desired_generation,
                 )
-                .bind(revert.attached_vm_id)
-                .bind(revert.volume_id)
-                .bind(revert.desired_generation)
-                .execute(&mut *conn)
                 .await?;
+                if let Some(attached_vm_id) = restore {
+                    // #1081 review: a sibling resize/snapshot may have
+                    // advanced the shared generation while preserving this
+                    // operation's attachment marker. Fence by the
+                    // operation-specific marker when present, with the
+                    // generation CAS only for legacy NULL markers.
+                    revert_volume_attachment_in(
+                        &mut *conn,
+                        revert.volume_id,
+                        input.operation_id.as_str(),
+                        revert.desired_generation,
+                        attached_vm_id.as_deref(),
+                    )
+                    .await?;
+                }
             }
         }
     }
@@ -2370,6 +3280,445 @@ pub struct VolumeTopologyRevert<'a> {
     pub attached_vm_id: Option<&'a str>,
 }
 
+/// Current durable generation floor for retiring evidence on a volume whose
+/// desired attachment belongs to another VM.
+///
+/// Such a volume is not being detached, so minting a fresh generation would
+/// needlessly advance (and potentially fence) the surviving VM's attachment.
+/// The floor still covers every accepted operation and observed source for
+/// this volume, so a delayed pre-delete report cannot slip above it.
+async fn volume_retirement_generation_floor_in(
+    conn: &mut SqliteConnection,
+    volume_id: &str,
+) -> Result<i64, StoreError> {
+    let floor = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(generation), 0) FROM (
+             SELECT last_generation AS generation
+             FROM generation_sequence WHERE singleton = 1
+             UNION ALL
+             SELECT desired_generation AS generation
+             FROM volume_desired_state WHERE volume_id = ?1
+             UNION ALL
+             SELECT observed_generation AS generation
+             FROM volume_observed_state WHERE volume_id = ?1
+             UNION ALL
+             SELECT legacy_observed_generation AS generation
+             FROM volume_observed_state WHERE volume_id = ?1
+             UNION ALL
+             SELECT observed_generation AS generation
+             FROM volume_attachment_observed_state WHERE volume_id = ?1
+             UNION ALL
+             SELECT desired_generation AS generation
+             FROM operations WHERE resource_id = ?1
+         )",
+    )
+    .bind(volume_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(floor)
+}
+
+/// Every identity-less source row that may belong to the VM being retired.
+///
+/// The folded live journal decides whether the VM still has an attachment,
+/// but source attribution must also remember historical attachment nodes:
+/// a VM can attach on A, detach there, move to B, attach, and detach again.
+/// The old A row remains durable evidence and must stay retired after the
+/// second retirement. Pre-0096 successful attaches have no dispatch node, so
+/// they cannot identify their former node; while such an attach is live, every
+/// identity-less source row for the volume is a fail-closed candidate for that
+/// VM. The wildcard is scoped by `vm_id`, so an unrelated co-located VM does
+/// not inherit it.
+pub(crate) async fn identity_less_source_nodes_for_vm_in(
+    conn: &mut SqliteConnection,
+    volume_id: &str,
+    vm_id: &str,
+) -> Result<Vec<String>, StoreError> {
+    let nodes = sqlx::query_scalar(
+        r#"
+        WITH folded_journal AS (
+            SELECT
+                o.resource_id AS volume_id,
+                o.operation_type,
+                o.status,
+                o.dispatch_attempts,
+                o.dispatch_node_id,
+                o.desired_generation,
+                o.rowid AS operation_rowid,
+                CASE
+                    WHEN o.correlation_id LIKE 'vm=%'
+                    THEN substr(
+                        o.correlation_id,
+                        4,
+                        instr(o.correlation_id || ':', ':') - 4
+                    )
+                END AS vm_id
+            FROM operations o
+            WHERE LOWER(o.resource_kind) = 'volume'
+              AND o.operation_type IN ('AttachVolume', 'DetachVolume')
+        ),
+historical_attribution_evidence AS (
+            -- Source rows outlive the operation that produced them. Include
+            -- superseded attaches (and dispatched detaches) so a later
+            -- retirement can still attribute every old source node.
+            SELECT e.*
+            FROM folded_journal e
+            WHERE (
+                e.operation_type = 'AttachVolume'
+                AND (e.status = 'Succeeded' OR e.dispatch_attempts > 0)
+            )
+            OR (
+                e.operation_type = 'DetachVolume'
+                AND (e.status = 'Succeeded' OR e.dispatch_attempts > 0)
+            )
+        ),
+live_journal_evidence AS (
+            SELECT e.*
+            FROM folded_journal e
+            WHERE (
+                (
+                    e.operation_type = 'AttachVolume'
+                    AND (e.status = 'Succeeded' OR e.dispatch_attempts > 0)
+                )
+                OR (
+                    e.operation_type = 'DetachVolume'
+                    AND e.status != 'Succeeded'
+                    AND e.dispatch_attempts > 0
+                )
+            )
+            AND NOT EXISTS (
+                SELECT 1
+                FROM folded_journal later
+                WHERE later.volume_id = e.volume_id
+                  AND later.vm_id = e.vm_id
+                  AND later.operation_type = 'DetachVolume'
+                  AND later.status = 'Succeeded'
+                  AND (
+                      (
+                          e.desired_generation IS NULL
+                          AND later.desired_generation IS NOT NULL
+                      )
+                      OR (
+                          e.desired_generation IS NULL
+                          AND later.desired_generation IS NULL
+                          AND later.operation_rowid > e.operation_rowid
+                      )
+                      OR (
+                          e.desired_generation IS NOT NULL
+                          AND later.desired_generation IS NOT NULL
+                          AND (
+                              later.desired_generation > e.desired_generation
+                              OR (
+                                  later.desired_generation = e.desired_generation
+                                  AND later.operation_rowid > e.operation_rowid
+                              )
+                          )
+                      )
+                  )
+            )
+        ),
+pre_0096_live_attach AS (
+            SELECT 1
+            FROM live_journal_evidence e
+            WHERE e.volume_id = ?1
+              AND e.vm_id = ?2
+              AND e.operation_type = 'AttachVolume'
+              AND e.status = 'Succeeded'
+              AND e.dispatch_node_id IS NULL
+        )
+        SELECT src.source_node_id
+        FROM volume_attachment_observed_state src
+        WHERE src.volume_id = ?1
+          AND src.runtime_status = 'Attached'
+          AND src.attached_vm_id IS NULL
+          AND (
+              EXISTS (
+                  SELECT 1
+                  FROM historical_attribution_evidence e
+                  WHERE e.volume_id = src.volume_id
+                    AND e.vm_id = ?2
+                    AND e.dispatch_node_id = src.source_node_id
+              )
+              OR EXISTS (
+                  SELECT 1
+                  FROM live_journal_evidence e
+                  WHERE e.volume_id = src.volume_id
+                    AND e.vm_id = ?2
+                    AND src.source_node_id = (
+                        SELECT COALESCE(vds.target_node_id, v.node_id)
+                        FROM vms v
+                        LEFT JOIN vm_desired_state vds ON vds.vm_id = v.vm_id
+                        WHERE v.vm_id = ?2
+                    )
+              )
+              OR EXISTS (SELECT 1 FROM pre_0096_live_attach)
+              OR EXISTS (
+                  SELECT 1
+                  FROM volume_attachment_retirement r
+                  WHERE r.volume_id = src.volume_id
+                    AND r.vm_id = ?2
+                    AND r.source_node_id = src.source_node_id
+              )
+              OR EXISTS (
+                  SELECT 1
+                  FROM volume_attachment_retirement_source r
+                  WHERE r.volume_id = src.volume_id
+                    AND r.vm_id = ?2
+                    AND r.source_node_id = src.source_node_id
+              )
+          )
+        ORDER BY src.observed_generation DESC, src.rowid DESC
+        "#,
+    )
+    .bind(volume_id)
+    .bind(vm_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(nodes)
+}
+
+/// Resolve the primary source node and the complete source history for one
+/// retirement. The parent row keeps one newest/compatibility node; the child
+/// table receives every candidate so later movement cannot erase an old
+/// node's identity-less evidence.
+async fn volume_attachment_retirement_sources_in(
+    conn: &mut SqliteConnection,
+    volume_id: &str,
+    vm_id: &str,
+    operation_id: Option<&str>,
+) -> Result<(Option<String>, Vec<String>), StoreError> {
+    let operation: Option<(String, Option<String>)> = match operation_id {
+        Some(operation_id) => {
+            sqlx::query_as(
+                "SELECT operation_type, dispatch_node_id
+                 FROM operations WHERE operation_id = ?1",
+            )
+            .bind(operation_id)
+            .fetch_optional(&mut *conn)
+            .await?
+        }
+        None => None,
+    };
+    let dispatch_node = operation
+        .as_ref()
+        .and_then(|(_, node)| node.as_deref())
+        .map(str::trim)
+        .filter(|node| !node.is_empty())
+        .map(str::to_string);
+    let vm_node = sqlx::query_scalar::<_, Option<String>>(
+        "SELECT COALESCE(vds.target_node_id, v.node_id)
+         FROM vms v
+         LEFT JOIN vm_desired_state vds ON vds.vm_id = v.vm_id
+         WHERE v.vm_id = ?1",
+    )
+    .bind(vm_id)
+    .fetch_optional(&mut *conn)
+    .await?
+    .flatten();
+    let source_row_nodes =
+        identity_less_source_nodes_for_vm_in(&mut *conn, volume_id, vm_id).await?;
+    // A VM with unknown placement may still have durable attachment-journal
+    // evidence naming the node that reported its identity-less attachment.
+    // This is the final fallback for both DeleteVm (which often has no
+    // dispatch node) and a detach whose operation row predates durable
+    // dispatch attribution.
+    let journal_node =
+        if vm_node.is_none() && dispatch_node.is_none() && source_row_nodes.is_empty() {
+            let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+                "SELECT dispatch_node_id, correlation_id
+             FROM operations
+             WHERE LOWER(resource_kind) = 'volume'
+               AND resource_id = ?1
+               AND operation_type IN ('AttachVolume', 'DetachVolume')
+               AND dispatch_attempts > 0
+               AND dispatch_node_id IS NOT NULL
+               AND TRIM(dispatch_node_id) != ''
+             ORDER BY
+               CASE WHEN desired_generation IS NULL THEN 0 ELSE 1 END DESC,
+               desired_generation DESC,
+               rowid DESC",
+            )
+            .bind(volume_id)
+            .fetch_all(&mut *conn)
+            .await?;
+            rows.into_iter()
+                .find_map(|(dispatch_node, correlation_id)| {
+                    (correlation_target_vm(correlation_id.as_deref()) == Some(vm_id))
+                        .then_some(dispatch_node)
+                })
+        } else {
+            None
+        };
+    let is_delete = operation
+        .as_ref()
+        .is_some_and(|(operation_type, _)| operation_type == "DeleteVm");
+    let primary = if is_delete {
+        source_row_nodes
+            .first()
+            .cloned()
+            .or(vm_node)
+            .or(dispatch_node)
+            .or(journal_node)
+    } else {
+        dispatch_node
+            .or_else(|| source_row_nodes.first().cloned())
+            .or(vm_node)
+            .or(journal_node)
+    };
+    let mut all_sources = Vec::new();
+    if let Some(primary) = primary.as_ref() {
+        all_sources.push(primary.clone());
+    }
+    for node in source_row_nodes {
+        if !all_sources.iter().any(|existing| existing == &node) {
+            all_sources.push(node);
+        }
+    }
+    Ok((primary, all_sources))
+}
+
+/// Record that `vm_id`'s attachment evidence for `volume_id` has been
+/// authoritatively consumed through `generation` by a successful operation.
+///
+/// The retirement fence is per-VM because shareable volumes may hold
+/// attachments for several VMs; a successful detach of one must not erase
+/// another's evidence. `vm_id` deliberately has no foreign key in either the
+/// fence or its source-attribution child so the evidence outlives VM
+/// tombstones and hard cleanup. Source attribution is recorded separately
+/// for every node, while the generation fence remains per `(volume, VM)`.
+async fn retire_volume_attachment_vm_in(
+    conn: &mut SqliteConnection,
+    volume_id: &str,
+    vm_id: &str,
+    generation: i64,
+    operation_id: Option<&str>,
+    updated_unix_ms: i64,
+) -> Result<(), StoreError> {
+    let (source_node_id, all_source_node_ids) =
+        volume_attachment_retirement_sources_in(&mut *conn, volume_id, vm_id, operation_id).await?;
+    sqlx::query(
+        "INSERT INTO volume_attachment_retirement (
+             volume_id, vm_id, retired_through_generation, source_node_id,
+             operation_id, retired_at, updated_at
+         )
+         VALUES (
+             ?1, ?2, ?3, ?4, ?5,
+             strftime('%Y-%m-%dT%H:%M:%SZ', ?6 / 1000.0, 'unixepoch'),
+             strftime('%Y-%m-%dT%H:%M:%SZ', ?6 / 1000.0, 'unixepoch')
+         )
+         ON CONFLICT (volume_id, vm_id) DO UPDATE SET
+             retired_through_generation = MAX(
+                 volume_attachment_retirement.retired_through_generation,
+                 excluded.retired_through_generation
+             ),
+             source_node_id = CASE
+                 WHEN excluded.retired_through_generation
+                      >= volume_attachment_retirement.retired_through_generation
+                      AND excluded.source_node_id IS NOT NULL
+                 THEN excluded.source_node_id
+                 ELSE COALESCE(
+                     volume_attachment_retirement.source_node_id,
+                     excluded.source_node_id
+                 )
+             END,
+             operation_id = CASE
+                 WHEN excluded.retired_through_generation
+                      >= volume_attachment_retirement.retired_through_generation
+                 THEN excluded.operation_id
+                 ELSE volume_attachment_retirement.operation_id
+             END,
+             updated_at = CASE
+                 WHEN excluded.retired_through_generation
+                      >= volume_attachment_retirement.retired_through_generation
+                 THEN excluded.updated_at
+                 ELSE volume_attachment_retirement.updated_at
+             END",
+    )
+    .bind(volume_id)
+    .bind(vm_id)
+    .bind(generation)
+    .bind(source_node_id.as_deref())
+    .bind(operation_id)
+    .bind(updated_unix_ms)
+    .execute(&mut *conn)
+    .await?;
+
+    // A VM may be retired on node A, move, re-attach, and retire again on
+    // node B. Keep every source attribution even though the parent generation
+    // fence remains a single per-VM value.
+    for source_node_id in &all_source_node_ids {
+        sqlx::query(
+            "INSERT INTO volume_attachment_retirement_source (
+                 volume_id, vm_id, source_node_id, retired_through_generation,
+                 operation_id, retired_at, updated_at
+             )
+             VALUES (
+                 ?1, ?2, ?3, ?4, ?5,
+                 strftime('%Y-%m-%dT%H:%M:%SZ', ?6 / 1000.0, 'unixepoch'),
+                 strftime('%Y-%m-%dT%H:%M:%SZ', ?6 / 1000.0, 'unixepoch')
+             )
+             ON CONFLICT (volume_id, vm_id, source_node_id) DO UPDATE SET
+                 retired_through_generation = MAX(
+                     volume_attachment_retirement_source.retired_through_generation,
+                     excluded.retired_through_generation
+                 ),
+                 operation_id = CASE
+                     WHEN excluded.retired_through_generation
+                          >= volume_attachment_retirement_source.retired_through_generation
+                     THEN excluded.operation_id
+                     ELSE volume_attachment_retirement_source.operation_id
+                 END,
+                 updated_at = CASE
+                     WHEN excluded.retired_through_generation
+                          >= volume_attachment_retirement_source.retired_through_generation
+                     THEN excluded.updated_at
+                     ELSE volume_attachment_retirement_source.updated_at
+                 END",
+        )
+        .bind(volume_id)
+        .bind(vm_id)
+        .bind(source_node_id)
+        .bind(generation)
+        .bind(operation_id)
+        .bind(updated_unix_ms)
+        .execute(&mut *conn)
+        .await?;
+    }
+
+    // Retire the matching pre-source baseline too. The legacy columns are a
+    // frozen pre-0098 baseline: unlike source rows, they cannot represent a
+    // post-migration re-attach, so a matching identity is retired even when
+    // its generation is above the detach generation. Preserve a higher
+    // baseline generation rather than moving it backwards.
+    sqlx::query(
+        "UPDATE volume_observed_state
+         SET legacy_observed_generation = MAX(
+                 COALESCE(legacy_observed_generation, ?3),
+                 ?3
+             ),
+             legacy_runtime_status = 'Available',
+             legacy_attached_vm_id = NULL
+         WHERE volume_id = ?1
+           AND legacy_attached_vm_id = ?2",
+    )
+    .bind(volume_id)
+    .bind(vm_id)
+    .bind(generation)
+    .execute(&mut *conn)
+    .await?;
+
+    Ok(())
+}
+
+/// The VM named by a volume-attachment correlation id's leading `vm=`
+/// segment (`vm=<id>:prev=...` for attach, `vm=<id>:force=...` for detach).
+pub(crate) fn correlation_target_vm(correlation_id: Option<&str>) -> Option<&str> {
+    correlation_id?
+        .strip_prefix("vm=")
+        .and_then(|rest| rest.split(':').next())
+        .filter(|vm_id| !vm_id.is_empty())
+}
+
 /// Parse the attachment an Attach/Detach operation's correlation id says to
 /// restore after a terminal failure.
 ///
@@ -2393,14 +3742,1030 @@ pub fn volume_topology_revert_target<'a>(
                 .find_map(|segment| segment.strip_prefix("prev="))
                 .filter(|previous| !previous.is_empty()),
         ),
-        "DetachVolume" => Some(
-            correlation
-                .strip_prefix("vm=")
-                .and_then(|rest| rest.split(':').next())
-                .filter(|vm_id| !vm_id.is_empty()),
-        ),
+        "DetachVolume" => Some(correlation_target_vm(Some(correlation))),
         _ => None,
     }
+}
+
+/// The effect an attempted attachment operation has on `vm_id`'s attachment.
+///
+/// A shareable volume may be attached to several VMs at once, so an operation
+/// targeting another VM has no effect on the queried VM and must not be
+/// treated as a detach. `None` means the effect is unknown (a missing or
+/// malformed `vm=` correlation), which must fail closed rather than being
+/// assumed to establish, clear, or be irrelevant.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AttachmentEffect {
+    Establish,
+    Clear,
+    Irrelevant,
+}
+
+fn attachment_effect_for_vm(
+    operation_type: &str,
+    correlation_id: Option<&str>,
+    vm_id: &str,
+) -> Option<AttachmentEffect> {
+    let target = correlation_target_vm(correlation_id)?;
+    let applies_to_vm = target == vm_id;
+    match operation_type {
+        "AttachVolume" => Some(if applies_to_vm {
+            AttachmentEffect::Establish
+        } else {
+            AttachmentEffect::Irrelevant
+        }),
+        "DetachVolume" => Some(if applies_to_vm {
+            AttachmentEffect::Clear
+        } else {
+            AttachmentEffect::Irrelevant
+        }),
+        _ => None,
+    }
+}
+
+/// Resolve the VM a successful detach consumed.
+///
+/// New operations carry `vm=<id>` in their correlation id. Legacy/in-flight
+/// rows may predate that marker, so fall back to the current source/legacy
+/// evidence only when it names exactly one attached VM; ambiguity must never
+/// turn into a volume-wide retirement.
+async fn detach_operation_target_vm_in(
+    conn: &mut SqliteConnection,
+    operation_id: &str,
+    volume_id: &str,
+) -> Result<Option<String>, StoreError> {
+    let correlation_id: Option<String> =
+        sqlx::query_scalar("SELECT correlation_id FROM operations WHERE operation_id = ?1")
+            .bind(operation_id)
+            .fetch_optional(&mut *conn)
+            .await?
+            .flatten();
+    if let Some(vm_id) = correlation_target_vm(correlation_id.as_deref()) {
+        return Ok(Some(vm_id.to_string()));
+    }
+
+    let mut identities: Vec<String> = sqlx::query_scalar(
+        "SELECT attached_vm_id FROM (
+             SELECT attached_vm_id
+             FROM volume_attachment_observed_state
+             WHERE volume_id = ?1
+               AND runtime_status = 'Attached'
+               AND attached_vm_id IS NOT NULL
+             UNION
+             SELECT attached_vm_id
+             FROM volume_observed_state
+             WHERE volume_id = ?1
+               AND runtime_status = 'Attached'
+               AND attached_vm_id IS NOT NULL
+             UNION
+             SELECT legacy_attached_vm_id
+             FROM volume_observed_state
+             WHERE volume_id = ?1
+               AND legacy_runtime_status = 'Attached'
+               AND legacy_attached_vm_id IS NOT NULL
+         )",
+    )
+    .bind(volume_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    if identities.len() == 1 {
+        Ok(identities.pop())
+    } else {
+        Ok(None)
+    }
+}
+
+/// Decide whether the attachment a failed attachment-topology operation is
+/// about to restore was actually established at the runtime.
+///
+/// The accept paths write `volume_desired_state.attached_vm_id`
+/// optimistically, so a terminal failure can only restore a pointer the
+/// runtime really held. Without this guard, an attach that was accepted but
+/// superseded before it ever dispatched would be resurrected as a phantom
+/// attachment by a later failed operation (#1081).
+///
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AttachmentObservationKind {
+    /// The scalar report names the queried VM.
+    Established,
+    /// An authoritative report says the VM is not attached.
+    Cleared,
+    /// `Attached` with no identity: the attachment exists, but its VM is
+    /// unknown (an old agent's additive-empty field).
+    UnknownIdentity,
+    /// The scalar report names a different VM. On a shareable volume this
+    /// cannot prove the queried VM is detached.
+    OtherIdentity,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AttachmentObservation {
+    pub(crate) generation: i64,
+    pub(crate) kind: AttachmentObservationKind,
+}
+
+fn classify_attachment_observation(
+    runtime_status: &str,
+    attached_vm_id: Option<&str>,
+    vm_id: &str,
+) -> AttachmentObservationKind {
+    if !runtime_status.eq_ignore_ascii_case("Attached") {
+        return AttachmentObservationKind::Cleared;
+    }
+    match attached_vm_id {
+        Some(attached) if attached == vm_id => AttachmentObservationKind::Established,
+        Some(_) => AttachmentObservationKind::OtherIdentity,
+        None => AttachmentObservationKind::UnknownIdentity,
+    }
+}
+
+/// Apply a successful operation's per-VM retirement fence to one observation.
+///
+/// Evidence at or below the fence cannot establish the queried VM, and an
+/// identity-less report at or below it cannot keep that VM's attachment
+/// ambiguous. A report naming a different VM stays inconclusive: a shareable
+/// volume may still hold that other attachment. Evidence above the fence is a
+/// later re-attach and remains valid.
+fn apply_attachment_retirement(
+    kind: AttachmentObservationKind,
+    generation: i64,
+    retired_through: Option<i64>,
+) -> AttachmentObservationKind {
+    if retired_through.is_some_and(|retired| generation <= retired) {
+        match kind {
+            AttachmentObservationKind::Established | AttachmentObservationKind::UnknownIdentity => {
+                AttachmentObservationKind::Cleared
+            }
+            AttachmentObservationKind::OtherIdentity | AttachmentObservationKind::Cleared => kind,
+        }
+    } else {
+        kind
+    }
+}
+
+/// Per-VM evidence shared by all source and legacy classifications for one
+/// attachment-establishment query.
+struct AttachmentObservationScope<'a> {
+    vm_id: &'a str,
+    retirements: &'a VolumeAttachmentRetirements,
+    claimants: &'a VolumeAttachmentClaimants,
+    retired_through: Option<i64>,
+    /// Newest authoritative non-`Attached` report for this VM, including the
+    /// durable 0099 clear. It fences observations exactly as it fences scalar
+    /// survivor reconstruction.
+    authoritative_clear_generation: Option<i64>,
+}
+
+/// Classify one source-aware telemetry row for a queried VM.
+///
+/// An old-agent `Attached`/NULL row is identity-less, so it is classified
+/// through the same active-claimant model as the scalar projection. The
+/// scalar asks whether *any* live VM keeps the row; this per-VM view asks
+/// whether the queried VM is one of those claimants. That distinction is
+/// required on a shareable volume: when VM A is retired but VM B keeps the
+/// row alive, A must not be re-established by B's evidence.
+///
+/// A placed VM claims the row only with active attachment evidence
+/// (journal/desired/named/legacy); mere placement on the reporting node is
+/// not ownership. An unplaced VM keeps the existing fail-closed semantics.
+/// This matches the scalar projection's identity-less authority, so a row
+/// that cannot keep the volume attached cannot establish one VM either.
+///
+/// Named rows keep the per-VM generation fence.
+fn source_attachment_observation_kind(
+    source_node_id: &str,
+    generation: i64,
+    runtime_status: &str,
+    attached_vm_id: Option<&str>,
+    scope: &AttachmentObservationScope<'_>,
+) -> AttachmentObservationKind {
+    let kind = classify_attachment_observation(runtime_status, attached_vm_id, scope.vm_id);
+    match kind {
+        AttachmentObservationKind::UnknownIdentity => {
+            if scope.claimants.vm_claims_source(
+                scope.vm_id,
+                source_node_id,
+                generation,
+                scope.retirements,
+            ) {
+                AttachmentObservationKind::UnknownIdentity
+            } else {
+                AttachmentObservationKind::Cleared
+            }
+        }
+        AttachmentObservationKind::OtherIdentity => {
+            // The source row names at most one VM. Once that identity is
+            // retired, the row must not block a different VM whose own
+            // journal/desired/source evidence proves a surviving attachment.
+            // A live other identity remains the existing inconclusive
+            // `OtherIdentity` observation.
+            let named_vm_retired = attached_vm_id
+                .is_some_and(|vm_id| scope.retirements.retired_at_or_below(vm_id, generation));
+            if named_vm_retired
+                && scope
+                    .claimants
+                    .vm_is_attachment_survivor(scope.vm_id, scope.retirements)
+            {
+                AttachmentObservationKind::Established
+            } else {
+                apply_attachment_retirement(kind, generation, scope.retired_through)
+            }
+        }
+        _ => apply_attachment_retirement(kind, generation, scope.retired_through),
+    }
+}
+
+/// Apply the per-VM durable authoritative clear to one observation.
+///
+/// Evidence strictly above the clear is a genuine re-attach. At or below it,
+/// the clear is the authoritative observation even when a stale source row or
+/// scalar projection still says `Attached`. Returning the clear generation
+/// also lets failed-operation revert compare the clear against its attempt.
+fn apply_authoritative_clear_to_observation(
+    observation: Option<AttachmentObservation>,
+    clear_generation: Option<i64>,
+) -> Option<AttachmentObservation> {
+    let Some(clear_generation) = clear_generation else {
+        return observation;
+    };
+    match observation {
+        Some(observation) if observation.generation > clear_generation => Some(observation),
+        Some(observation) => Some(AttachmentObservation {
+            generation: observation.generation.max(clear_generation),
+            kind: AttachmentObservationKind::Cleared,
+        }),
+        None => Some(AttachmentObservation {
+            generation: clear_generation,
+            kind: AttachmentObservationKind::Cleared,
+        }),
+    }
+}
+
+/// Classify the frozen pre-source legacy baseline for a queried VM.
+///
+/// The identity-less baseline uses the same retirement/claimant model as the
+/// scalar projection, but with the queried VM's claim: the scalar consumes
+/// the baseline when no live claimant remains, while establishment must not
+/// let a retired VM borrow a surviving VM's claim. With no retirement at all
+/// the frozen `Attached`/NULL report is still an unknown identity, not proof
+/// of detachment. The frozen baseline generation cannot fence this decision.
+/// A named legacy identity keeps the existing rule that any retirement of the
+/// named VM consumes the snapshot.
+fn legacy_attachment_observation_kind(
+    runtime_status: &str,
+    attached_vm_id: Option<&str>,
+    generation: i64,
+    legacy_source_superseded: bool,
+    frozen_baseline: bool,
+    scope: &AttachmentObservationScope<'_>,
+) -> AttachmentObservationKind {
+    let kind = classify_attachment_observation(runtime_status, attached_vm_id, scope.vm_id);
+    // The frozen pre-source baseline cannot represent a post-clear re-attach.
+    // A source-derived scalar compatibility row, by contrast, may legitimately
+    // be newer than the clear and is handled by generation below.
+    let clear_consumes_frozen_baseline =
+        frozen_baseline && scope.authoritative_clear_generation.is_some();
+    if matches!(kind, AttachmentObservationKind::UnknownIdentity) {
+        if !legacy_source_superseded
+            && !clear_consumes_frozen_baseline
+            && (scope.retirements.is_empty()
+                || scope
+                    .claimants
+                    .vm_claims_legacy(scope.vm_id, scope.retirements))
+        {
+            AttachmentObservationKind::UnknownIdentity
+        } else {
+            AttachmentObservationKind::Cleared
+        }
+    } else if attached_vm_id == Some(scope.vm_id)
+        && (scope.retired_through.is_some() || clear_consumes_frozen_baseline)
+    {
+        // The legacy baseline is frozen before source-aware telemetry and
+        // cannot prove a post-migration re-attach. A successful detach or an
+        // authoritative clear of the VM it names consumes it even if its
+        // generation is above the fence.
+        AttachmentObservationKind::Cleared
+    } else {
+        apply_attachment_retirement(kind, generation, scope.retired_through)
+    }
+}
+
+/// Read attachment evidence for one VM from the source-aware telemetry
+/// projection, falling back to the pre-source legacy scalar snapshot when the
+/// VM's authoritative node has not reported.
+///
+/// The scalar `volume_observed_state.observed_generation` is volume-wide; the
+/// source rows carry the generation of the report that actually speaks to the
+/// attachment. A VM's authoritative source is its placement node. A source
+/// row for that node supersedes the legacy snapshot even when it clears the
+/// attachment, while an unrelated home-node row does not. When legacy rows
+/// have no placement, a positive identity from any source wins over a
+/// negative from another node, but an `Attached`+empty report stays unknown
+/// rather than becoming proof of detachment.
+pub(crate) async fn volume_attachment_observation_in(
+    conn: &mut SqliteConnection,
+    volume_id: &str,
+    vm_id: &str,
+    excluded_attachment_operation_id: Option<&str>,
+) -> Result<Option<AttachmentObservation>, StoreError> {
+    let retired_through: Option<i64> = sqlx::query_scalar(
+        "SELECT retired_through_generation FROM volume_attachment_retirement \
+         WHERE volume_id = ?1 AND vm_id = ?2",
+    )
+    .bind(volume_id)
+    .bind(vm_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if vm_is_delete_tombstone_in(&mut *conn, vm_id).await? {
+        // A successful DeleteVm is authoritative for the deleted VM. Do not
+        // feed its source rows through the unplaced-VM merge below: a late
+        // home-node report (including one above the retirement fence) must
+        // not resurrect it. The explicit clear also lets revert resolution
+        // observe that the runtime attachment is gone.
+        return Ok(Some(AttachmentObservation {
+            generation: retired_through.unwrap_or(i64::MAX),
+            kind: AttachmentObservationKind::Cleared,
+        }));
+    }
+    let retirements = VolumeAttachmentRetirements::load(&mut *conn, volume_id).await?;
+    // Revert/establishment queries are operation-scoped: the current
+    // operation's own optimistic desired write must not become the evidence
+    // that makes its revert target look established.
+    let claimants =
+        VolumeAttachmentClaimants::load(&mut *conn, volume_id, excluded_attachment_operation_id)
+            .await?;
+    let scope = AttachmentObservationScope {
+        vm_id,
+        retirements: &retirements,
+        claimants: &claimants,
+        retired_through,
+        authoritative_clear_generation: claimants.vm_authoritative_clear_generation(vm_id),
+    };
+    let legacy_source_superseded =
+        ObservedStateRepository::vm_nodes_have_source_in(&mut *conn, volume_id).await?;
+
+    let scalar: Option<(i64, String, Option<String>)> = sqlx::query_as(
+        "SELECT observed_generation, runtime_status, attached_vm_id \
+         FROM volume_observed_state WHERE volume_id = ?1",
+    )
+    .bind(volume_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+
+    let has_source_rows: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM volume_attachment_observed_state WHERE volume_id = ?1)",
+    )
+    .bind(volume_id)
+    .fetch_one(&mut *conn)
+    .await?;
+
+    if !has_source_rows {
+        // The scalar may itself be the compatibility projection of the
+        // current operation's optimistic desired write (for example when all
+        // source rows have since been cleaned up). Do not let that write
+        // establish its own revert target. The ownership check is deliberately
+        // narrower than the source-row path: with no source rows the scalar
+        // can also be genuine pre-source legacy evidence, which must survive
+        // exclusion of an unrelated operation's desired pointer.
+        let current_operation_owns_scalar_vm =
+            match (excluded_attachment_operation_id, scalar.as_ref()) {
+                (Some(operation_id), Some((_, runtime_status, Some(attached_vm_id))))
+                    if runtime_status.eq_ignore_ascii_case("Attached") =>
+                {
+                    sqlx::query_scalar(
+                        "SELECT EXISTS (
+                         SELECT 1 FROM volume_desired_state
+                         WHERE volume_id = ?1
+                           AND attached_vm_id = ?2
+                           AND attachment_operation_id = ?3
+                     )",
+                    )
+                    .bind(volume_id)
+                    .bind(attached_vm_id)
+                    .bind(operation_id)
+                    .fetch_one(&mut *conn)
+                    .await?
+                }
+                _ => false,
+            };
+        let observation = scalar.map(|(generation, runtime_status, attached_vm_id)| {
+            let mut kind = legacy_attachment_observation_kind(
+                &runtime_status,
+                attached_vm_id.as_deref(),
+                generation,
+                false,
+                false,
+                &scope,
+            );
+            if current_operation_owns_scalar_vm
+                && attached_vm_id
+                    .as_deref()
+                    .is_some_and(|vm_id| !claimants.vm_is_attachment_survivor(vm_id, &retirements))
+            {
+                kind = AttachmentObservationKind::Cleared;
+            }
+            AttachmentObservation { generation, kind }
+        });
+        return Ok(apply_authoritative_clear_to_observation(
+            observation,
+            scope.authoritative_clear_generation,
+        ));
+    }
+
+    // Once source-aware telemetry exists, the scalar row is a compatibility
+    // projection and cannot be the legacy baseline by itself. Use the
+    // pre-source snapshot captured in the legacy columns; the scalar fallback
+    // only covers rows that predate the capture mechanism.
+    let legacy_observation =
+        match legacy_volume_attachment_observation_in(&mut *conn, volume_id).await? {
+            Some(legacy) => {
+                let legacy_attached_vm_id = legacy.attached_vm_id;
+                Some(AttachmentObservation {
+                    generation: legacy.generation,
+                    kind: legacy_attachment_observation_kind(
+                        &legacy.runtime_status,
+                        legacy_attached_vm_id.as_deref(),
+                        legacy.generation,
+                        legacy_source_superseded,
+                        true,
+                        &scope,
+                    ),
+                })
+            }
+            None => scalar.map(|(generation, runtime_status, attached_vm_id)| {
+                let mut kind = legacy_attachment_observation_kind(
+                    &runtime_status,
+                    attached_vm_id.as_deref(),
+                    generation,
+                    legacy_source_superseded,
+                    false,
+                    &scope,
+                );
+                // With no true pre-source baseline, the scalar is the
+                // source-derived compatibility projection. It must not feed
+                // the current operation's own optimistic desired pointer back
+                // into its revert decision. The projection itself remains
+                // fail-closed; this operation-scoped read validates the named
+                // survivor against evidence that excludes the caller.
+                if excluded_attachment_operation_id.is_some()
+                    && runtime_status.eq_ignore_ascii_case("Attached")
+                    && attached_vm_id.as_deref().is_some_and(|vm_id| {
+                        !claimants.vm_is_attachment_survivor(vm_id, &retirements)
+                    })
+                {
+                    kind = AttachmentObservationKind::Cleared;
+                }
+                AttachmentObservation { generation, kind }
+            }),
+        };
+    let legacy_observation = apply_authoritative_clear_to_observation(
+        legacy_observation,
+        scope.authoritative_clear_generation,
+    );
+
+    let vm_node_id = volume_vm_placement_node_in(&mut *conn, vm_id).await?;
+    if let Some(vm_node_id) = vm_node_id {
+        let row: Option<(i64, String, Option<String>)> = sqlx::query_as(
+            "SELECT observed_generation, runtime_status, attached_vm_id \
+             FROM volume_attachment_observed_state \
+             WHERE volume_id = ?1 AND source_node_id = ?2",
+        )
+        .bind(volume_id)
+        .bind(&vm_node_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some((generation, runtime_status, attached_vm_id)) = row {
+            // The VM's own node has spoken after the upgrade. Its report
+            // supersedes the legacy scalar even when it clears the
+            // attachment.
+            return Ok(apply_authoritative_clear_to_observation(
+                Some(AttachmentObservation {
+                    generation,
+                    kind: source_attachment_observation_kind(
+                        &vm_node_id,
+                        generation,
+                        &runtime_status,
+                        attached_vm_id.as_deref(),
+                        &scope,
+                    ),
+                }),
+                scope.authoritative_clear_generation,
+            ));
+        }
+
+        // A source row for an unrelated node (for example the volume home)
+        // must not suppress the legacy scalar fallback for this VM.
+        return Ok(legacy_observation);
+    }
+
+    // No placement authority: merge source rows with the legacy baseline.
+    // Positive evidence wins over a negative from another node, and an
+    // unknown identity remains inconclusive rather than detached.
+    let rows: Vec<(String, i64, String, Option<String>)> = sqlx::query_as(
+        "SELECT source_node_id, observed_generation, runtime_status, attached_vm_id \
+         FROM volume_attachment_observed_state WHERE volume_id = ?1",
+    )
+    .bind(volume_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut established: Option<i64> = None;
+    let mut unknown: Option<i64> = None;
+    let mut other: Option<i64> = None;
+    let mut cleared: Option<i64> = None;
+    {
+        let mut merge = |observation: AttachmentObservation| {
+            let slot = match observation.kind {
+                AttachmentObservationKind::Established => &mut established,
+                AttachmentObservationKind::UnknownIdentity => &mut unknown,
+                AttachmentObservationKind::OtherIdentity => &mut other,
+                AttachmentObservationKind::Cleared => &mut cleared,
+            };
+            if slot.is_none_or(|current| observation.generation > current) {
+                *slot = Some(observation.generation);
+            }
+        };
+        // The durable clear is itself an observation for the queried VM. Add
+        // it before source/legacy rows so an older OtherIdentity cannot win
+        // the kind-priority merge over an authoritative clear.
+        if let Some(observation) =
+            apply_authoritative_clear_to_observation(None, scope.authoritative_clear_generation)
+        {
+            merge(observation);
+        }
+        for (source_node_id, generation, runtime_status, attached_vm_id) in rows {
+            let observation = AttachmentObservation {
+                generation,
+                kind: source_attachment_observation_kind(
+                    &source_node_id,
+                    generation,
+                    &runtime_status,
+                    attached_vm_id.as_deref(),
+                    &scope,
+                ),
+            };
+            if let Some(observation) = apply_authoritative_clear_to_observation(
+                Some(observation),
+                scope.authoritative_clear_generation,
+            ) {
+                merge(observation);
+            }
+        }
+        if let Some(observation) = legacy_observation {
+            merge(observation);
+        }
+    }
+
+    let (generation, kind) = if let Some(generation) = established {
+        (generation, AttachmentObservationKind::Established)
+    } else if let Some(generation) = unknown {
+        (generation, AttachmentObservationKind::UnknownIdentity)
+    } else if let Some(generation) = other {
+        (generation, AttachmentObservationKind::OtherIdentity)
+    } else if let Some(generation) = cleared {
+        (generation, AttachmentObservationKind::Cleared)
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(AttachmentObservation { generation, kind }))
+}
+
+/// Evidence, in order:
+///
+/// 1. **Successful operations are the per-VM topology baseline.** The
+///    newest `Succeeded` Attach/Detach relevant to `vm_id` before
+///    `current_generation` decides whether its attachment was established.
+///    A successful attach of `vm_id` establishes it; a successful detach of
+///    `vm_id` disestablishes it. On a shareable volume an attach/detach
+///    targeting another VM is irrelevant and is skipped, not treated as a
+///    detachment. A non-successful row never changes this baseline, even
+///    when its RPC was attempted: the agent may have applied it before the
+///    ack was lost, so its outcome is ambiguous, not proof.
+/// 2. **The newest same-effect ambiguous run may consult a fresh
+///    observation.** For the queried VM, an attempted attach targeting it
+///    has the effect "established" and an attempted detach targeting it has
+///    the effect "not established"; operations targeting another VM are
+///    skipped without breaking the run. An observation at or above the run's
+///    newest generation covers every attempt in it. An observation between
+///    the oldest and newest generation is used only when it already shows
+///    the run's effect: later same-effect attempts are idempotent and cannot
+///    undo it. A partial-run observation of the opposite effect, or one
+///    older than the whole run, must not override the baseline.
+/// 3. **The scalar observation is only positive evidence for the VM it
+///    names.** `attached_vm_id = vm_id` proves the queried attachment is
+///    live and NULL proves it is not. A different VM name is inconclusive
+///    (telemetry reports only one identity for a multi-VM shareable
+///    volume), so the successful baseline stands.
+/// 4. **Legacy fallback.** When the journal contains no successful
+///    attachment operation relevant to `vm_id` (an embedded/pre-journal
+///    attachment, or only other-VM operations), the observed
+///    `attached_vm_id` remains the baseline. This preserves the pre-#1081
+///    behavior for attachments that have no successful AttachVolume row.
+///
+/// The operation whose revert is being resolved is excluded by id: a legacy
+/// row with a NULL `desired_generation` must not become its own evidence.
+/// Operations at or after `current_generation` are excluded as well; the
+/// generation-CAS on the desired-state write already prevents an older
+/// terminal failure from clobbering a newer intent.
+pub async fn volume_attachment_established_in(
+    conn: &mut SqliteConnection,
+    volume_id: &str,
+    vm_id: &str,
+    current_operation_id: &str,
+    current_generation: i64,
+) -> Result<bool, StoreError> {
+    // A succeeded DeleteVm is terminal for this VM even if a late telemetry
+    // row names it. This must not depend on whether the delete discovered a
+    // retirement row for this particular volume.
+    if vm_is_delete_tombstone_in(&mut *conn, vm_id).await? {
+        return Ok(false);
+    }
+
+    // (operation_type, status, dispatch_attempts, correlation_id,
+    //  desired_generation)
+    type AttachmentJournalRow = (String, String, i64, Option<String>, Option<i64>);
+
+    // Newest first. Generation-bearing rows sort after legacy NULL-generation
+    // rows in the DESC ordering, and rowid breaks same-generation ties.
+    let rows: Vec<AttachmentJournalRow> = sqlx::query_as(
+        r#"
+        SELECT operation_type, status, dispatch_attempts, correlation_id,
+               desired_generation
+        FROM operations
+        WHERE LOWER(resource_kind) = 'volume'
+          AND resource_id = ?1
+          AND operation_id != ?2
+          AND operation_type IN ('AttachVolume', 'DetachVolume')
+          AND (desired_generation IS NULL OR desired_generation < ?3)
+        ORDER BY
+          CASE WHEN desired_generation IS NULL THEN 0 ELSE 1 END DESC,
+          desired_generation DESC,
+          rowid DESC
+        "#,
+    )
+    .bind(volume_id)
+    .bind(current_operation_id)
+    .bind(current_generation)
+    .fetch_all(&mut *conn)
+    .await?;
+
+    // The first Succeeded row relevant to this VM is the topology baseline.
+    // Other-VM operations on a shareable volume are skipped. A malformed
+    // correlation cannot be classified safely, so stop and use the legacy
+    // observed fallback instead of guessing which VM it targeted.
+    let mut baseline_index = None;
+    let mut successful_baseline = None;
+    for (index, (operation_type, status, _, correlation_id, _)) in rows.iter().enumerate() {
+        if status != "Succeeded" {
+            continue;
+        }
+        match attachment_effect_for_vm(operation_type, correlation_id.as_deref(), vm_id) {
+            Some(AttachmentEffect::Establish) => {
+                baseline_index = Some(index);
+                successful_baseline = Some(true);
+                break;
+            }
+            Some(AttachmentEffect::Clear) => {
+                baseline_index = Some(index);
+                successful_baseline = Some(false);
+                break;
+            }
+            Some(AttachmentEffect::Irrelevant) => continue,
+            None => break,
+        }
+    }
+
+    let observation =
+        volume_attachment_observation_in(&mut *conn, volume_id, vm_id, Some(current_operation_id))
+            .await?;
+    let authoritative_clear_generation =
+        volume_vm_authoritative_clear_generation_in(&mut *conn, volume_id, vm_id).await?;
+
+    // With no relevant successful journal entry, the observed projection is
+    // the legacy baseline (it may describe an attachment that predates the
+    // journal). Once a relevant successful operation exists it is
+    // authoritative and an older observation must not override it.
+    //
+    // An unknown identity is deliberately not treated as detachment: an old
+    // agent's additive-empty field cannot say which VM is attached. A scalar
+    // naming another VM is also inconclusive, but with no baseline at all it
+    // must not manufacture an attachment for the queried VM (the
+    // never-dispatched/phantom guard).
+    let (Some(baseline_index), Some(successful_baseline)) = (baseline_index, successful_baseline)
+    else {
+        return Ok(match observation.map(|observation| observation.kind) {
+            Some(AttachmentObservationKind::Established) => true,
+            Some(AttachmentObservationKind::UnknownIdentity) => true,
+            Some(AttachmentObservationKind::Cleared)
+            | Some(AttachmentObservationKind::OtherIdentity)
+            | None => false,
+        });
+    };
+
+    // A successful attach is only a baseline while it is above the durable
+    // authoritative clear. An older successful journal row is exactly the
+    // stale evidence 0099 fences; a newer successful attach remains a genuine
+    // re-attach. A NULL generation cannot prove it is above the clear.
+    let baseline_fenced_by_clear = successful_baseline
+        && authoritative_clear_generation.is_some_and(|clear| {
+            rows[baseline_index]
+                .4
+                .is_none_or(|generation| generation <= clear)
+        });
+    let baseline_after_clear = successful_baseline && !baseline_fenced_by_clear;
+
+    // Only attempted non-successful operations newer than the successful
+    // baseline can make the runtime state ambiguous. Never-dispatched
+    // (dispatch_attempts = 0) rows are not evidence of anything.
+    let ambiguous: Vec<&AttachmentJournalRow> = rows[..baseline_index]
+        .iter()
+        .filter(|(_, status, dispatch_attempts, ..)| {
+            status != "Succeeded" && *dispatch_attempts > 0
+        })
+        .collect();
+
+    // Find the newest ambiguous operation that actually targets the queried
+    // VM. Other-VM operations are irrelevant on a shareable volume: skip them
+    // without breaking the run. An unknown correlation fails closed.
+    let mut run = None;
+    for (index, row) in ambiguous.iter().enumerate() {
+        match attachment_effect_for_vm(&row.0, row.3.as_deref(), vm_id) {
+            Some(AttachmentEffect::Irrelevant) => continue,
+            Some(effect) => {
+                let Some(generation) = row.4 else {
+                    return Ok(baseline_after_clear);
+                };
+                run = Some((effect, index, generation));
+                break;
+            }
+            None => return Ok(baseline_after_clear),
+        }
+    }
+    let Some((run_effect, run_index, newest_generation)) = run else {
+        // A successful operation is the topology baseline, but a later
+        // successful DetachVolume/DeleteVm may have consumed that exact
+        // attachment through the per-VM retirement fence. DeleteVm does not
+        // write a DetachVolume journal row, so without this check its
+        // retirement would leave the old successful AttachVolume baseline
+        // authoritative forever. A successful operation above the fence is a
+        // genuine re-attach; otherwise the post-retirement observation is
+        // authoritative, and it applies the same active-claimant/retirement
+        // model as the scalar projection (including the source-scoped and
+        // frozen-legacy identity-less decisions).
+        let retired_through: Option<i64> = sqlx::query_scalar(
+            "SELECT retired_through_generation
+             FROM volume_attachment_retirement
+             WHERE volume_id = ?1 AND vm_id = ?2",
+        )
+        .bind(volume_id)
+        .bind(vm_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some(retired_through) = retired_through {
+            // Retirement and the durable authoritative clear are independent
+            // per-VM fences. The baseline must be strictly above both; when it
+            // is not, only a post-fence positive observation can establish.
+            let fence = authoritative_clear_generation
+                .map_or(retired_through, |clear| clear.max(retired_through));
+            let baseline_after_fence = successful_baseline
+                && rows[baseline_index]
+                    .4
+                    .is_some_and(|generation| generation > fence);
+            if !baseline_after_fence {
+                return Ok(observation.is_some_and(|observation| {
+                    observation.generation > fence
+                        && matches!(
+                            observation.kind,
+                            AttachmentObservationKind::Established
+                                | AttachmentObservationKind::UnknownIdentity
+                        )
+                }));
+            }
+        } else if baseline_fenced_by_clear {
+            let Some(clear) = authoritative_clear_generation else {
+                return Ok(false);
+            };
+            return Ok(observation.is_some_and(|observation| {
+                observation.generation > clear
+                    && matches!(
+                        observation.kind,
+                        AttachmentObservationKind::Established
+                            | AttachmentObservationKind::UnknownIdentity
+                    )
+            }));
+        } else if !successful_baseline {
+            return Ok(false);
+        }
+        return Ok(successful_baseline);
+    };
+    let mut oldest_generation = newest_generation;
+
+    // Extend the run backwards across attempted operations with the same
+    // effect. Irrelevant other-VM operations are skipped; an opposite effect
+    // or unknown correlation breaks the run.
+    for row in ambiguous.iter().skip(run_index + 1) {
+        match attachment_effect_for_vm(&row.0, row.3.as_deref(), vm_id) {
+            Some(AttachmentEffect::Irrelevant) => continue,
+            Some(effect) if effect == run_effect => {
+                let Some(generation) = row.4 else {
+                    // A legacy row has no generation to compare against the
+                    // observation. Do not let it poison the newer, known run.
+                    break;
+                };
+                oldest_generation = generation;
+            }
+            Some(_) | None => break,
+        }
+    }
+
+    let Some(observation) = observation else {
+        return Ok(baseline_after_clear);
+    };
+    if observation.generation < oldest_generation {
+        return Ok(baseline_after_clear);
+    }
+    match observation.kind {
+        AttachmentObservationKind::Established => {
+            // A same-effect run is idempotent. An observation that already
+            // shows the run's effect at any covered generation proves the
+            // final state: a later same-effect operation cannot undo it.
+            if run_effect == AttachmentEffect::Establish {
+                Ok(true)
+            } else if observation.generation >= newest_generation {
+                // The opposite observation is authoritative only when it
+                // covers the whole run.
+                Ok(true)
+            } else {
+                Ok(baseline_after_clear)
+            }
+        }
+        AttachmentObservationKind::Cleared => {
+            if run_effect == AttachmentEffect::Clear || observation.generation >= newest_generation
+            {
+                Ok(false)
+            } else {
+                Ok(baseline_after_clear)
+            }
+        }
+        // #1081: an old agent's empty identity and a scalar naming another
+        // VM are both inconclusive for the queried VM. Once a fresh
+        // ambiguous run exists, clearing the attachment could destroy a
+        // runtime effect the scalar cannot see. Fail safe toward keeping the
+        // possible attachment; never-dispatched operations are already
+        // filtered out of `ambiguous`.
+        AttachmentObservationKind::UnknownIdentity | AttachmentObservationKind::OtherIdentity => {
+            Ok(true)
+        }
+    }
+}
+
+/// Resolve the desired attachment a failed/removed topology operation should
+/// restore, validating optimistic correlation against the runtime evidence.
+///
+/// Returns `Ok(None)` when no desired-state write is needed,
+/// `Ok(Some(None))` to restore "detached", and `Ok(Some(Some(vm)))` to restore
+/// that VM. An Attach's `prev=` is read from optimistic desired state at
+/// accept time, so it needs the same establishment proof as a Detach target;
+/// an unestablished `prev=` restores detached instead of manufacturing the
+/// prior intent.
+pub async fn volume_topology_revert_attachment_in(
+    conn: &mut SqliteConnection,
+    operation_type: &str,
+    volume_id: &str,
+    revert_target: Option<&str>,
+    operation_id: &str,
+    desired_generation: i64,
+) -> Result<Option<Option<String>>, StoreError> {
+    match operation_type {
+        "AttachVolume" => {
+            // An attach that was actually dispatched may have reached the
+            // runtime even though its terminal ack is a failure. Unless a
+            // fresh authoritative observation proves the target is absent,
+            // clearing the optimistic pointer could destroy that effect.
+            // A never-dispatched attach has no such ambiguity and still
+            // restores `prev=` (including the empty-`prev=` detached case).
+            let current: Option<(i64, Option<String>, Option<String>)> = sqlx::query_as(
+                "SELECT dispatch_attempts, correlation_id, error_code \
+                 FROM operations WHERE operation_id = ?1",
+            )
+            .bind(operation_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+            if let Some((dispatch_attempts, correlation_id, error_code)) = current {
+                // These terminal refusals are produced before the agent can
+                // apply the attach: a journaled-generation fence and a
+                // spec-level InvalidArgument. They are not ambiguous runtime
+                // outcomes and must still restore the optimistic topology.
+                let refused_before_runtime = matches!(
+                    error_code.as_deref(),
+                    Some("STALE_GENERATION" | "INVALID_ARGUMENT")
+                );
+                if dispatch_attempts > 0 && !refused_before_runtime {
+                    if let Some(target_vm) = correlation_target_vm(correlation_id.as_deref()) {
+                        let observation = volume_attachment_observation_in(
+                            &mut *conn,
+                            volume_id,
+                            target_vm,
+                            Some(operation_id),
+                        )
+                        .await?;
+                        let cleared_after_attempt = observation.is_some_and(|observation| {
+                            observation.kind == AttachmentObservationKind::Cleared
+                                && observation.generation >= desired_generation
+                        });
+                        if !cleared_after_attempt {
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
+
+            let Some(vm_id) = revert_target else {
+                return Ok(Some(None));
+            };
+            let established = volume_attachment_established_in(
+                &mut *conn,
+                volume_id,
+                vm_id,
+                operation_id,
+                desired_generation,
+            )
+            .await?;
+            Ok(Some(established.then(|| vm_id.to_string())))
+        }
+        "DetachVolume" => {
+            let Some(vm_id) = revert_target else {
+                return Ok(None);
+            };
+            let established = volume_attachment_established_in(
+                &mut *conn,
+                volume_id,
+                vm_id,
+                operation_id,
+                desired_generation,
+            )
+            .await?;
+            Ok(established.then(|| Some(vm_id.to_string())))
+        }
+        _ => Ok(Some(revert_target.map(str::to_string))),
+    }
+}
+
+/// Restore a failed topology operation's optimistic attachment pointer with
+/// operation-specific ownership.
+///
+/// `volume_desired_state.desired_generation` is shared with resize/snapshot
+/// accepts, so it cannot fence this write after a sibling verb advanced the
+/// row. When the accept wrote `attachment_operation_id`, that marker is the
+/// ownership proof and the generation is deliberately ignored: a sibling
+/// resize preserves the marker, while a later attachment accept replaces it.
+/// Legacy rows with a NULL marker fall back to the original generation CAS.
+///
+/// Returns whether the desired row was updated.
+pub async fn revert_volume_attachment_in(
+    conn: &mut SqliteConnection,
+    volume_id: &str,
+    operation_id: &str,
+    desired_generation: i64,
+    attached_vm_id: Option<&str>,
+) -> Result<bool, StoreError> {
+    let result = sqlx::query(
+        "UPDATE volume_desired_state SET attached_vm_id = ?1 \
+         WHERE volume_id = ?2 \
+           AND (\
+               (attachment_operation_id IS NOT NULL \
+                AND attachment_operation_id = ?3)\
+               OR (attachment_operation_id IS NULL \
+                   AND desired_generation = ?4)\
+           )",
+    )
+    .bind(attached_vm_id)
+    .bind(volume_id)
+    .bind(operation_id)
+    .bind(desired_generation)
+    .execute(&mut *conn)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
+/// Pool-backed form of [`volume_attachment_established_in`] for callers that
+/// do not already hold a transaction (the orchestrator's test-only direct
+/// revert helper).
+pub async fn volume_attachment_established(
+    pool: &StorePool,
+    volume_id: &str,
+    vm_id: &str,
+    detach_operation_id: &str,
+    detach_generation: i64,
+) -> Result<bool, StoreError> {
+    let mut conn = pool.acquire().await?;
+    volume_attachment_established_in(
+        &mut conn,
+        volume_id,
+        vm_id,
+        detach_operation_id,
+        detach_generation,
+    )
+    .await
 }
 
 #[derive(Clone)]

@@ -205,6 +205,16 @@ ON CONFLICT (volume_id) DO UPDATE SET
     read_only = EXCLUDED.read_only,
     resize_to_bytes = EXCLUDED.resize_to_bytes,
     clone_source_volume_id = EXCLUDED.clone_source_volume_id,
+    -- #1081: a metadata/fragment upsert must not steal or erase the
+    -- operation-specific attachment evidence while it leaves the
+    -- attachment itself unchanged (resize, snapshot, and agent fragment
+    -- reconciles all preserve the pointer). A genuine pointer change makes
+    -- the previous operation's evidence stale, so clear it.
+    attachment_operation_id = CASE
+        WHEN volume_desired_state.attached_vm_id IS EXCLUDED.attached_vm_id
+        THEN volume_desired_state.attachment_operation_id
+        ELSE NULL
+    END,
     requested_at = EXCLUDED.requested_at,
     updated_at = EXCLUDED.updated_at
 WHERE volume_desired_state.desired_generation <= EXCLUDED.desired_generation
@@ -368,7 +378,8 @@ INSERT INTO volume_desired_state (
     updated_by,
     attached_vm_id,
     requested_at,
-    updated_at
+    updated_at,
+    attachment_operation_id
 )
 SELECT
     $1,
@@ -378,7 +389,8 @@ SELECT
     $5,
     $6,
     strftime('%Y-%m-%dT%H:%M:%SZ', $7 / 1000.0, 'unixepoch'),
-    strftime('%Y-%m-%dT%H:%M:%SZ', $7 / 1000.0, 'unixepoch')
+    strftime('%Y-%m-%dT%H:%M:%SZ', $7 / 1000.0, 'unixepoch'),
+    $8
 -- #792 review: the accept-time `live_vms` check in the service is not
 -- transactional with this write, so re-check the VM's liveness inside the
 -- same statement. A NULL target is a detach and always passes; an attach
@@ -393,6 +405,8 @@ ON CONFLICT (volume_id) DO UPDATE SET
     requested_by = EXCLUDED.requested_by,
     updated_by = EXCLUDED.updated_by,
     attached_vm_id = EXCLUDED.attached_vm_id,
+    -- #1081: evidence commits atomically with the attachment intent.
+    attachment_operation_id = EXCLUDED.attachment_operation_id,
     requested_at = EXCLUDED.requested_at,
     updated_at = EXCLUDED.updated_at
 WHERE volume_desired_state.desired_generation <= EXCLUDED.desired_generation
@@ -927,6 +941,7 @@ impl DesiredStateRepository {
             .bind(&input.updated_by)
             .bind(input.attached_vm_id.as_ref().map(ResourceId::as_str))
             .bind(input.requested_unix_ms)
+            .bind(&input.attachment_operation_id)
             .execute(&mut *conn)
             .await
             .map_err(|e| match &e {
@@ -1764,6 +1779,12 @@ pub struct VolumeAttachmentPatchInput {
     pub requested_by: Option<String>,
     pub updated_by: Option<String>,
     pub attached_vm_id: Option<ResourceId>,
+    /// #1081: the `operations.operation_id` whose attachment intent this
+    /// patch writes. It commits in the same statement as `attached_vm_id`,
+    /// so a Failed row can later prove its intent landed even though
+    /// resize/snapshot advance the shared desired generation. `None` is for
+    /// direct/non-lifecycle writes and clears prior evidence.
+    pub attachment_operation_id: Option<String>,
     pub requested_unix_ms: i64,
 }
 

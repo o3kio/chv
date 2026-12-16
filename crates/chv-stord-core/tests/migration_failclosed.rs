@@ -1,3 +1,10 @@
+#![allow(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unwrap_used,
+    reason = "integration test code"
+)]
+
 //! Fail-closed receiver semantics of the storage-migration protocol,
 //! pinned end-to-end at the served gRPC boundary (M4.6 close-out, F1).
 //!

@@ -58,6 +58,9 @@ fn bpf_map_update(pin_path: &str, key: &[u8], value: &[u8]) -> Result<(), ChvErr
         flags: BPF_ANY,
     };
 
+    // SAFETY: `attr` is a fully initialized `#[repr(C)]` value whose
+    // layout matches the BPF_MAP_UPDATE_ELEM subset of `bpf_attr`; the
+    // kernel reads exactly `size_of::<BpfMapUpdateAttr>()` bytes from it.
     let ret = unsafe {
         libc::syscall(
             libc::SYS_bpf,
@@ -636,6 +639,10 @@ impl MockEbpfManager {
 }
 
 #[async_trait]
+#[allow(
+    clippy::unwrap_used,
+    reason = "public in-memory test double; lock poisoning means the test already failed"
+)]
 impl EbpfManager for MockEbpfManager {
     async fn load_policy_program(&self, tap_name: &str) -> Result<(), ChvError> {
         self.loaded_programs

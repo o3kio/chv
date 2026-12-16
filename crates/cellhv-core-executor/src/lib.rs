@@ -232,6 +232,14 @@ fn lock_subjects_for_entry(entry: &OperationJournalEntry) -> Vec<OperationSubjec
 
 type TokenFactory = Arc<dyn Fn() -> AttemptToken + Send + Sync>;
 
+#[allow(
+    clippy::expect_used,
+    reason = "the fallback VM id is a non-empty printable ASCII identifier"
+)]
+fn unknown_vm_subject() -> OperationSubject {
+    OperationSubject::Vm(VmId::new("vm-unknown").expect("fallback vm id is valid"))
+}
+
 /// Failure containment by operation subject, split by lifetime. VM subjects
 /// keep the existing per-VM quarantine; volume subjects (snapshot/clone)
 /// quarantine only that volume and never serialize behind unrelated VMs.
@@ -400,7 +408,14 @@ impl JournalExecutor {
             runtime,
             concurrency,
             queue_capacity,
-            Arc::new(|| AttemptToken::new(uuid::Uuid::now_v7().to_string()).unwrap()),
+            Arc::new(|| {
+                #[allow(
+                    clippy::unwrap_used,
+                    reason = "a UUID v7 string is non-empty, bounded, and printable ASCII"
+                )]
+                let token = AttemptToken::new(uuid::Uuid::now_v7().to_string()).unwrap();
+                token
+            }),
         )
     }
 
@@ -606,11 +621,8 @@ impl JournalExecutor {
 
     pub async fn shutdown(mut self) -> Result<ExecutionReport> {
         self.close_ingress();
-        Ok(self
-            .task
-            .take()
-            .expect("executor task is present before shutdown")
-            .await?)
+        let task = self.task.take().ok_or(ExecutorError::Closed)?;
+        Ok(task.await?)
     }
 
     /// Graceful shutdown bounded by `budget`, as used by production
@@ -628,10 +640,7 @@ impl JournalExecutor {
     /// Returns [`ExecutorError::DrainTimedOut`] when the budget expires.
     pub async fn shutdown_bounded(mut self, budget: Duration) -> Result<ExecutionReport> {
         self.close_ingress();
-        let task = self
-            .task
-            .take()
-            .expect("executor task is present before shutdown");
+        let task = self.task.take().ok_or(ExecutorError::Closed)?;
         let deadline = tokio::time::Instant::now() + budget;
         loop {
             if task.is_finished() {
@@ -660,10 +669,7 @@ impl JournalExecutor {
     /// startup classification.
     pub async fn abort(mut self) -> Result<()> {
         drop(self.sender.take());
-        let task = self
-            .task
-            .take()
-            .expect("executor task is present before abort");
+        let task = self.task.take().ok_or(ExecutorError::Closed)?;
         task.abort();
         match task.await {
             Err(error) if error.is_cancelled() => Ok(()),
@@ -746,7 +752,9 @@ async fn run_scheduler(
             }) else {
                 break;
             };
-            let work = pending.remove(index).expect("pending index exists");
+            let Some(work) = pending.remove(index) else {
+                break;
+            };
             for lock in &work.locks {
                 active_subjects.insert(lock.clone());
             }
@@ -840,9 +848,7 @@ async fn run_scheduler(
                                 // A spawned task always has an owner entry;
                                 // fall back to the null VM rather than
                                 // panicking in the scheduler loop.
-                                vec![OperationSubject::Vm(
-                                    VmId::new("vm-unknown").expect("fallback vm id is valid"),
-                                )]
+                                vec![unknown_vm_subject()]
                             });
                             for lock in &locks {
                                 active_subjects.remove(lock);
@@ -851,10 +857,7 @@ async fn run_scheduler(
                                 .first()
                                 .cloned()
                                 .unwrap_or_else(|| {
-                                    OperationSubject::Vm(
-                                        VmId::new("vm-unknown")
-                                            .expect("fallback vm id is valid"),
-                                    )
+                                    unknown_vm_subject()
                                 });
                             let code = if error.is_cancelled() { ExecutionFailureCode::TaskCancelled } else { ExecutionFailureCode::TaskPanicked };
                             report.failures.push(ExecutionFailure {

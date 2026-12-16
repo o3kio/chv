@@ -30,9 +30,11 @@ Stage C window is invalidated**. Stable `v0.4.0` moves to the rc.20 line; no
 rc.20 is cut and no qualification is claimed for it. #974 (remaining
 reclamation) and #1024 (`serde-saphyr` 3.x) remain deferred post-stable.
 
-Stage 1.3 (the first three-node nested-KVM lab lanes) has **not run yet**. Lab
-results, when recorded, are lab evidence only and are never qualification
-claims.
+Stage 1.3 is partially exercised: the E01 package-installed three-node
+nested-KVM lane ran at `e3302e15` (a descendant of Phase 1 closure `91db2531`;
+evidence merged at `159d91d9`). The remaining Stage 1.3 lanes (E07, E04, E03,
+E08/#893, E09, #480) have not run on the Phase 1 tree. These records are lab
+evidence only and are never qualification claims.
 
 ## Candidate history
 
@@ -299,9 +301,12 @@ capability.
   commit. A local driver run is honest container-tier evidence but is **not**
   that run. No decision has been recorded accepting a local run in place of
   CI; until it is, a self-hosted-runner run remains part of the gate.
-- **Stage 1.3 lab lanes.** The first three-node nested-KVM lanes (E01, E07,
-  E04, E03, E08/#893, E09, #480) have not run on the Phase 1 tree. Their
-  records will be lab evidence, not qualification.
+- **Stage 1.3 lab lanes.** E01's package-installed three-node nested-KVM lane
+  ran at `e3302e15` and is recorded in
+  [its evidence](../evidence/cluster-1.0/2026-12-15-e01-three-node-transport.md);
+  it is lab evidence only. The remaining Stage 1.3 lanes (E07, E04, E03,
+  E08/#893, E09, #480) have not run on the Phase 1 tree. Their records will be
+  lab evidence, not qualification.
 - **A stable `v0.4.0` tag and the second-custodian key recovery.** Both remain
   release gates in the field plan.
 - **rc.9–rc.18 dedicated release notes.** The rc.18 [support
@@ -318,14 +323,17 @@ capability.
   **without** `/dev/kvm`; the exact-tag real-KVM lane has not run; the
   abandoned local attempt is not evidence. None of these is a bare-metal
   claim.
-- **Root documentation still names rc.18.** `README.md` and
-  `PHASED_IMPLEMENTATION_PLAN.md` were not updated in this change because the
-  post-RC drift gate allows only `docs/**` and `CHANGELOG.md`; editing either
-  in a stable-prep commit would make the candidate non-promotable. They must be
-  updated during rc.20 preparation, before the rc.20 cut, because the same
-  allowlist governs the stable-prep commit and the stable release would
-  otherwise inherit the stale root docs. **This page is the source of truth in
-  the meantime.**
+- **Root documentation rc.18 drift (historical; corrected on `main`
+  2026-12-15).** At the rc.19 cut, `README.md` and
+  `PHASED_IMPLEMENTATION_PLAN.md` still named rc.18. They were not updated in
+  the rc.19 release-prep change because the post-RC drift gate allows only
+  `docs/**` and `CHANGELOG.md`; editing either in a stable-prep commit would
+  make the candidate non-promotable. The same allowlist governs the rc.20
+  stable-prep delta. **Correction ([#1047](https://github.com/o3kio/chv/issues/1047),
+  2026-12-15):** both root documents now name rc.19 and point to this page.
+  This docs-only correction does not change the rc.19 tag or artifacts, cut
+  rc.20, or alter any release/qualification status. **This page remains the
+  source of truth.**
 
 ## Qualification history
 

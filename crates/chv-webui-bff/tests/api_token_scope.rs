@@ -1,3 +1,9 @@
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "integration test code"
+)]
+
 //! Integration tests for `api_tokens.scope` enforcement (Security T1).
 //!
 //! Token auth (the `chv_...` bearer path in `crate::auth::BearerToken`)

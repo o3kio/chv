@@ -7,32 +7,33 @@
 > the known boundaries are in §9. Stale entries that were verified against the
 > code are corrected inline below.
 
-## Current Status (2026-12-14)
+## Current Status (2026-12-15)
 
 **Actual phase:** early-to-MVP transitioning to stability (`AGENTS.md`). This
 section is the current status; the sprint-era plan body below is historical and
 is not a capability claim.
 
 **Release line:** [`VERSION`](VERSION) is `0.4.0`. The latest stable release is
-`v0.3.0` (2026-10-04). The latest published candidate is `v0.4.0-rc.18`
-(published 2026-12-12); its exact-tag real-KVM full lane passed (m4.3–m4.8) and
-its clean install opened a Stage C window, but it is **superseded as the stable
-base on 2026-12-14**. The count is a dated snapshot: at `c996d9af` on
+`v0.3.0` (2026-10-04). The latest published candidate is `v0.4.0-rc.19`
+(published 2026-12-14), but it is **not qualified and is superseded as the
+stable base** by the Phase 1 product merges. Its exact-tag real-KVM 6/6 lane
+has not run; the fresh-host 4/4 lane passed locally at the tag, not in GitHub
+Actions. Its Stage C window is invalidated. `v0.4.0-rc.20` has **not been cut**
+and no qualification is claimed for it. **No stable `v0.4.0` has been
+published.**
+
+The rc.18 commit count is retained as a dated snapshot: at `c996d9af` on
 2026-12-14 `main` was 188 commits past the rc.18 tag, and at `3ab3ff4e` after
 #1027 merged it was 190. The delta is post-rc.18 Phase 0 product work
 (#1001–#1017 correctness, E04–E07 fixes, installer hardening, and dependency
-updates), so `check-rc-drift` fails from
-rc.18 and the rc.18 window is no longer operable. `v0.4.0-rc.19` is the next
-stable-base candidate and has **not been cut**; it requires a frozen tree,
-exact-tag lanes on rc.19, and a fresh 21–30 day Stage C window opened by a
-clean rc.19 install. **No stable `v0.4.0` has been published.** The release
-status page
+updates), so `check-rc-drift` fails from rc.18 and the rc.18 window is no
+longer operable. The release status page
 ([`docs/release/current-status.md`](docs/release/current-status.md)) is the
 single source of truth for the current candidate and evidence; the
 [field-qualification plan](docs/plans/2026-11-05-v0.4.0-field-qualification.md)
 records the rc.18 → rc.19 amendment.
 
-The rc.9–rc.18 history below is retained as history and is not a current
+The rc.9–rc.19 history below is retained as history and is not a current
 candidate claim:
 
 `v0.4.0-rc.10`'s Stage C field window was terminated on 2026-12-02 by a
@@ -68,26 +69,34 @@ for the rc.19 amendment.
   API, schema, or storage-format change
   ([rc.8 notes](docs/release/v0.4.0-rc.8-release-notes.md) §2.1).
 
-**Not shipped:** backup/restore (hard-fenced, `501 NOT_IMPLEMENTED`),
-multi-host dispatch ([ADR-029](docs/specs/adr/029-multi-host-dispatch.md)
-design-only), Volvisor storage ([ADR-028](docs/specs/adr/028-volvisor-storage-orchestration.md)
-design-only), HA, live/concurrent-write migration, and qualified iSCSI/Ceph
-storage (coded, but `destroy()` refuses).
+**Not shipped:** qualified or supported multi-host operation (the mTLS TCP
+transport is implemented and lab-exercised under E01, but that evidence makes
+no `MULTI-HOST-VERIFIED` claim), backup/restore (hard-fenced,
+`501 NOT_IMPLEMENTED`), Volvisor storage
+([ADR-028](docs/specs/adr/028-volvisor-storage-orchestration.md) design-only),
+HA, live/concurrent-write migration, and qualified iSCSI/Ceph storage (coded,
+but `destroy()` refuses).
 
 **Quality baseline (main @ `95e23f8b`):** nextest 3,303 passed / 26 skipped;
 Vitest 451; Playwright 66 passed of 69; line coverage 78.97% against the CI
-floor of 76%; 43 workspace packages. The coverage floor and reproducible
-baseline are recorded in [`docs/release/PIPELINE.md`](docs/release/PIPELINE.md).
+floor of 76%; 43 workspace packages. The package count was re-confirmed on
+2026-12-15 with
+`cargo metadata --no-deps --format-version 1 | jq '.packages | length'`:
+33 packages under `crates/`, six under `cmd/`, and four generated API packages
+under `gen/rust/`. The coverage floor and reproducible baseline are recorded in
+[`docs/release/PIPELINE.md`](docs/release/PIPELINE.md).
 
 **Remaining before stable `v0.4.0`:**
 
 - Pass the stable-promotion gate in
   [`docs/plans/2026-11-05-v0.4.0-field-qualification.md`](docs/plans/2026-11-05-v0.4.0-field-qualification.md)
-  §7: freeze the product, cut `v0.4.0-rc.19` from the frozen tree, pass the
-  exact-tag real-KVM (6/6) and fresh-host (4/4) lanes on the rc.19 ref, then
-  complete a fresh 21–30 day field campaign opened by a clean rc.19 install,
-  with zero blocker-class defects, an approved field report, and a support
-  decision.
+  §7: freeze the product, cut `v0.4.0-rc.20` from the frozen tree, pass the
+  exact-tag real-KVM (6/6) lane and the exact-tag fresh-host (4/4) lane in
+  GitHub Actions on the rc.20 ref, publish its support matrix, then complete a
+  fresh 21–30 day field campaign opened by
+  a clean rc.20 install, with zero blocker-class defects, an approved field
+  report, a support decision, and completion of the second-custodian key
+  recovery.
 - Complete the operator drills tracked in #738.
 - Keep the residual dispositions current: #336 is resolved in this release
   (the JWT-secret fallback was removed in rc.14); #706 is closed but its
@@ -108,7 +117,7 @@ Based on the comprehensive repository review and existing roadmap, the following
 
 ## Historical Status Summary (Sprint 15)
 
-As of Sprint 15 (PRs 49-52), the platform had transitioned from early-MVP toward stability, but several production-readiness areas remained partial. This sprint-era summary is superseded by [Current Status (2026-12-03)](#current-status-2026-12-03).
+As of Sprint 15 (PRs 49-52), the platform had transitioned from early-MVP toward stability, but several production-readiness areas remained partial. This sprint-era summary is superseded by [Current Status (2026-12-15)](#current-status-2026-12-15).
 
 **Delivered in recent sprints:**
 - Compatibility matrix boot gate (version validation before upgrade)
@@ -184,13 +193,12 @@ As of Sprint 15 (PRs 49-52), the platform had transitioned from early-MVP toward
 *   ~~**Overview Logic Extraction**: Extracted `dashboard.ts` helpers and `dashboard.svelte.ts` store; reduced `+page.svelte` from 635 → 292 lines.~~
 *   ~~**Tailwind-first Migration**: Design system fully aligned with Tailwind config; `app.css` uses design tokens. Dark mode implemented with `[data-theme="dark"]` tokens.~~
 *   **Remaining**: Some components still exceed 300 lines. Re-checked
-    2026-11-29: `ui/src/routes/architectures/[id]/+page.svelte` is 767 lines,
+    2026-12-15: `ui/src/routes/architectures/[id]/+page.svelte` is 767 lines,
     `ui/src/lib/components/vms/VmConsole.svelte` is 520,
-    `ui/src/lib/components/shell/SidebarNav.svelte` is 346, and
-    `ui/src/routes/vms/[id]/+page.svelte` is 385. The earlier counts for
-    `vms/[id]/+page.svelte` (467) and `CreateVMModal.svelte` (580) are stale;
-    `CreateVMModal.svelte` is now 294. Full Tailwind-first purge of legacy CSS
-    selectors is also not complete.
+    `ui/src/lib/components/shell/SidebarNav.svelte` is 346,
+    `ui/src/routes/vms/[id]/+page.svelte` is 425, and
+    `ui/src/lib/components/vms/CreateVMModal.svelte` is 334. Full
+    Tailwind-first purge of legacy CSS selectors is also not complete.
 
 ### 3.2 Backups & Role-Based Access [PARTIAL]
 *   **Backup/DR (`B2`)**: **Decision (2026-11-03): fenced, not implemented for
@@ -243,7 +251,7 @@ As of Sprint 15 (PRs 49-52), the platform had transitioned from early-MVP toward
 ## Remaining Work
 
 This table is sprint-era. Current pre-stable blockers are listed under
-[Current Status (2026-12-03)](#current-status-2026-12-03).
+[Current Status (2026-12-15)](#current-status-2026-12-15).
 
 | Area | Item | Priority |
 |------|------|----------|

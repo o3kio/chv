@@ -14,9 +14,11 @@ The control plane communicates only with `chv-agent`.
 
 ### External transport
 
-The shipped single-host topology and the design-only multi-host topology use
-different transports. ADR-029 tracks the transition; until its P1 gate passes,
-the implementation is the single-host row below.
+The shipped single-host topology and the explicitly configured multi-host
+topology use different transports. ADR-029 tracks the design and qualification
+gates; its P1 TCP/mTLS transport is implemented and lab-exercised, but remains
+unqualified and unsupported. Until that qualification gate passes, single-host
+is the only qualified and supported row below.
 
 - **Single host (shipped):** gRPC over a local Unix-domain socket
   (`0600`) at the agent's configured `socket_path`.
@@ -35,8 +37,9 @@ the implementation is the single-host row below.
   - `[security] allow_insecure_agent_auth = true` is an explicit local-dev
     bypass. It is refused when `security.production = true` (the default) and
     requires a `dev`-feature agent build.
-- **Multi-host (design only, ADR-029):** gRPC over mTLS with
-  certificate-based steady-state trust. Not implemented.
+- **Multi-host (code-supported, unqualified; ADR-029):** gRPC over mTLS with
+  certificate-based steady-state trust. E01 (#863) implemented this transport
+  and exercised it on nested-KVM labs; it is not qualified or supported.
 - Bootstrap token for initial enrollment.
 - Certificate-based steady-state trust after enrollment.
 
@@ -62,7 +65,7 @@ and the derived keys rotate together with the master. Explicit values are
 required for independent rotation. Validation is fail-closed: explicit values
 must be at least 32 characters, must not be the development placeholder, and
 must not duplicate another purpose. Rotation and migration are documented in
-[`../runbooks/agent-auth-and-secret-rotation.md`](../runbooks/agent-auth-and-secret-rotation.md).
+[`../../runbooks/agent-auth-and-secret-rotation.md`](../../runbooks/agent-auth-and-secret-rotation.md).
 
 ### Local VMM boundary
 - only `chv-agent` may call Cloud Hypervisor
@@ -90,7 +93,10 @@ Cons:
 - every control-plane → agent RPC carries the control plane's agent bearer
   token (shared by all agents that control plane serves); the agent rejects
   unauthenticated requests before running a handler
-- the agent socket is Unix-only, `0600`, and gated by peer UID
+- the single-host agent listener is a Unix-domain socket, `0600`, and gated
+  by peer UID; the explicitly configured multi-host listener is TCP with
+  mTLS and certificate identity (code-supported and lab-exercised, but
+  unqualified and unsupported — ADR-029)
 - user, console, agent, and credential-encryption keys are distinct and may
   not be reused for another purpose
 - desired-state generations are monotonic decimal strings

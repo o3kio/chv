@@ -1,0 +1,12 @@
+# Clippy configuration for the workspace lint policy (issue #1052).
+#
+# Test code is allowed to use the conveniences that production code must
+# avoid: `unwrap`/`expect` on fixtures, `panic!` for assertion failures,
+# `dbg!`, and direct stdout/stderr output for diagnostics. These settings
+# only apply to `#[cfg(test)]` modules and `#[test]` functions; production
+# code in the same crates is still linted.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-print-in-tests = true
+allow-dbg-in-tests = true

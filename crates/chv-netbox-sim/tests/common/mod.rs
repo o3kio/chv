@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used, reason = "integration test code")]
 #![allow(dead_code)] // shared scaffolding; not every suite uses every helper
 
 //! Shared scaffolding for the simulator's integration test suites.

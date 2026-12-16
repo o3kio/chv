@@ -104,6 +104,20 @@ impl From<chv_controlplane_store::StoreError> for ControlPlaneServiceError {
             // HTTP 409 through the BFF's map_ack) instead of a generic
             // store error — the race loser's request was well-formed and
             // the target genuinely existed at persist time.
+            // #1081: the store-side attach/detach placement guard uses this
+            // Conflict shape to abort an operation journal write whose
+            // placement snapshot went stale. It is the synchronous
+            // cross-node refusal, not generic write contention, so preserve
+            // the typed 409/VOLUME_NODE_MISMATCH contract.
+            chv_controlplane_store::StoreError::Conflict {
+                entity: "volume_attach" | "volume_detach",
+                id: _,
+                reason,
+            } => Self::ClusterApi {
+                status: 409,
+                code: chv_errors::ErrorCode::VOLUME_NODE_MISMATCH.to_string(),
+                message: reason,
+            },
             chv_controlplane_store::StoreError::Conflict { entity, id, reason } => {
                 Self::Conflict(format!("{} '{}': {}", entity, id, reason))
             }

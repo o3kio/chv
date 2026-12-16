@@ -1,0 +1,38 @@
+[Unit]
+Description=CHV Control Plane
+After=network.target
+# Agent-only nodes (chv-node without chv-controlplane) have no
+# /etc/chv/controlplane.toml. chv-agent.service Wants=/After= this unit for
+# single-host ordering, so without a condition it was pulled in there, exited 1
+# on the missing config, and Restart=on-failure looped it. A failed condition
+# makes the unit skipped instead (inactive, not failed), so starting or
+# restarting it on such a node is a clean no-op (#1066).
+ConditionPathExists=/etc/chv/controlplane.toml
+
+[Service]
+Type=simple
+User=chv
+Group=chv
+ExecStart=/usr/bin/chv-controlplane /etc/chv/controlplane.toml
+# Loads CHV_ENCRYPTION_KEY_FILE=/etc/chv/encryption.key (the dedicated 0600
+# credential key file) from the env compatibility shim. Leading '-' tolerates
+# absence (e.g., before install.sh has run). Legacy hosts whose file still
+# contains CHV_ENCRYPTION_KEY=... keep working until the installer migrates it.
+EnvironmentFile=-/etc/chv/encryption.env
+Restart=on-failure
+RestartSec=5
+KillMode=mixed
+TimeoutStopSec=5
+RuntimeDirectory=chv/controlplane
+StateDirectory=chv
+LogsDirectory=chv
+
+# Security hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/run/chv/controlplane /var/lib/chv
+ReadOnlyPaths=/etc/chv /usr/share/chv
+
+[Install]
+WantedBy=multi-user.target

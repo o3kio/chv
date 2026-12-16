@@ -1161,13 +1161,13 @@ pub async fn update_network(
 fn firewall_rules_payload(payload: &serde_json::Value) -> Result<Option<String>, BffError> {
     match payload.get("firewall_rules") {
         None => Ok(None),
-        Some(v) if v.is_array() => {
-            validate_firewall_ruleset(v.as_array().expect("checked is_array"))?;
-            Ok(Some(v.to_string()))
+        Some(value) => {
+            let rules = value.as_array().ok_or_else(|| {
+                BffError::BadRequest("firewall_rules must be an array of rules".into())
+            })?;
+            validate_firewall_ruleset(rules)?;
+            Ok(Some(value.to_string()))
         }
-        Some(_) => Err(BffError::BadRequest(
-            "firewall_rules must be an array of rules".into(),
-        )),
     }
 }
 

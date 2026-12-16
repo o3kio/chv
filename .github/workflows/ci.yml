@@ -74,6 +74,13 @@ jobs:
         # that only fails when compiled in a non-default target.
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: cargo clippy (feature-gated netbox-sim binary)
+        # The netbox-sim launcher is intentionally behind `required-features
+        # = ["bin"]`, so the workspace command above never compiles it. Lint
+        # that dev-tool target explicitly rather than leaving it outside the
+        # production lint policy.
+        run: cargo clippy -p chv-netbox-sim --all-targets --features bin -- -D warnings
+
       - name: ADR-009 println!/eprintln! ban (library crates)
         run: ./scripts/check-no-println.sh
 
@@ -83,6 +90,41 @@ jobs:
         # breaks every fresh DB boot and merge-ref CI cannot see
         # cross-PR collisions (run 8a / PR #289 renumber recurrence).
         run: ./scripts/check-migrations-unique.sh
+
+      - name: Compute migration base commit
+        id: migration-base
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+          CALLED_REF: ${{ inputs.ref }}
+        # Outside reusable release calls, compare shipped migrations against
+        # the PR base or the pre-push commit. Empty/all-zero refs (new branch,
+        # tag push, workflow_call without an input ref) stay empty so the
+        # test falls back to fixture/current-tree integrity checks.
+        run: |
+          base=""
+          if [[ -z "$CALLED_REF" ]]; then
+            base="${PR_BASE_SHA:-$PUSH_BEFORE_SHA}"
+          fi
+          if [[ ! "$base" =~ ^[0-9a-f]{40}$ || "$base" =~ ^0+$ ]]; then
+            base=""
+          fi
+          echo "ref=$base" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch migration base commit
+        if: steps.migration-base.outputs.ref != ''
+        env:
+          BASE_REF: ${{ steps.migration-base.outputs.ref }}
+        run: git fetch --no-tags --depth=1 origin "$BASE_REF"
+
+      - name: Shipped migrations are immutable
+        # sqlx validates SHA-384 checksums of already-applied migrations, so
+        # editing or deleting a shipped .sql file breaks existing databases
+        # with VersionMismatch. New migration files remain allowed once pinned
+        # in tests/fixtures/immutable-migrations.sha256.
+        env:
+          CHV_MIGRATION_BASE_REF: ${{ steps.migration-base.outputs.ref }}
+        run: python3 -B -m unittest tests/test_migrations_immutable.py
 
       - name: CellHV Core architecture and compatibility guards
         run: |
@@ -102,6 +144,13 @@ jobs:
         # #334 but was never added to this job, so the #334 heredoc removal
         # broke it silently on main.
         run: python3 -B -m unittest tests/test_cellhv_core_packaging.py
+
+      - name: Systemd unit layout regression (#1078)
+        # Tarball installs must not leave /etc/systemd/system shadows that
+        # outrank package units. The harness covers all historical allowlist
+        # bodies, tarball <-> package transitions, package postinstall
+        # cleanup, fallbacks, and paths with spaces.
+        run: ./tests/scripts/systemd-unit-layout.sh
 
       - name: CellHV OpenStack discovery evidence guards
         run: |
@@ -401,7 +450,8 @@ jobs:
     name: Documentation links
     runs-on: ubuntu-latest
     # Stdlib Python only: no build, no network. Guards the install docs
-    # surface against broken relative links and heading anchors.
+    # surface against broken relative links and heading anchors, and keeps
+    # ADR identifiers globally unique with valid legacy redirects.
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7 (pinned 2026-09-30)
@@ -412,8 +462,17 @@ jobs:
       - name: Test the docs link checker
         run: python3 -B -m unittest tests/test_check_docs_links.py
 
+      - name: Test the ADR identifier checker
+        run: python3 -B -m unittest tests/test_check_adr_identifiers.py
+
+      - name: Check ADR identifiers and redirects
+        run: python3 -B scripts/check-adr-identifiers.py
+
       - name: Check install-doc links and anchors
         run: python3 -B scripts/check-docs-links.py
+
+      - name: Check ADR and decision links
+        run: python3 -B scripts/check-docs-links.py docs/specs/adr docs/decisions
   coverage:
     name: Rust coverage (ratchet, lines >= 76%)
     runs-on: ubuntu-latest

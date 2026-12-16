@@ -12,3 +12,6 @@ description = "Read-only /proc collectors for the chv guest monitoring agent (AD
 libc = "0.2"
 
 [dev-dependencies]
+
+[lints]
+workspace = true

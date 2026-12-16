@@ -504,7 +504,9 @@ impl ReconcileService for ReconcileServiceImplementation {
                 operation_id: op_id,
                 node_id: Some(node_id.clone()),
                 resource_kind: Some(ResourceKind::Node),
-                resource_id: Some(ResourceId::new(node_id.as_str()).unwrap()),
+                resource_id: Some(ResourceId::new(node_id.as_str()).map_err(|error| {
+                    ControlPlaneServiceError::Internal(format!("invalid node resource id: {error}"))
+                })?),
                 severity: EventSeverity::Warning,
                 event_type: EventType::DesiredStateRejected,
                 message: "failed to apply node desired state".into(),
@@ -535,7 +537,9 @@ impl ReconcileService for ReconcileServiceImplementation {
             operation_id: op_id,
             node_id: Some(node_id.clone()),
             resource_kind: Some(ResourceKind::Node),
-            resource_id: Some(ResourceId::new(node_id.as_str()).unwrap()),
+            resource_id: Some(ResourceId::new(node_id.as_str()).map_err(|error| {
+                ControlPlaneServiceError::Internal(format!("invalid node resource id: {error}"))
+            })?),
             severity: EventSeverity::Info,
             event_type: EventType::DesiredStateApplied,
             message: "node desired state applied".into(),

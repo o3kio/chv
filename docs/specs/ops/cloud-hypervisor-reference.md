@@ -172,15 +172,25 @@ and stderr appended to `cloud-hypervisor.stderr.log` in the VM runtime directory
 cloud-hypervisor --no-shutdown --api-socket /var/lib/chv/agent/vms/{vm_id}/vm.sock
 ```
 
-With this option, a guest poweroff leaves Cloud Hypervisor running and reports
-the VM in a terminal state. A later start calls `/vm.boot` on that same VMM;
-the agent still re-spawns and re-creates the VM when the VMM itself exited
-unexpectedly. Delete requests `/vmm.shutdown`, verifies process exit, and then
-uses the existing identity-checked SIGKILL fallback if needed. Force stop also
-continues to use that verified kill path. The lifecycle regression tests are
-in [`process.rs`](../../../crates/chv-agent-runtime-ch/src/process.rs); the
-KVM lifecycle qualification covers same-process stop/start in
-[`m4.3-lifecycle.sh`](../../../scripts/integration/qual/m4.3-lifecycle.sh).
+With this option, a **guest-initiated** poweroff leaves Cloud Hypervisor running
+and reports the VM in a terminal state. A later start calls `/vm.boot` on that
+same VMM; the agent still re-spawns and re-creates the VM when the VMM itself
+exited unexpectedly.
+
+An **explicit operator `StopVm`** is different: after the bounded ACPI graceful
+window it requests `/vmm.shutdown`, verifies actual process death, and falls
+back to the identity-checked SIGKILL path if needed. A successful stop removes
+the runtime entry and vsock relay and rotates `console.log` to
+`console.log.last`; the next start re-derives the VM from the persisted create
+payload and spawns a fresh VMM. Delete uses the same verified VMM teardown,
+with artifact removal. Force stop continues to use the verified kill path. A
+refused or ineffective kill restores the live runtime entry and fails the
+operation rather than reporting success over a surviving VMM.
+
+The lifecycle regression tests are in
+[`process.rs`](../../../crates/chv-agent-runtime-ch/src/process.rs); the KVM
+lifecycle qualification checks explicit-stop VMM absence and fresh-VMM respawn
+in [`m4.3-lifecycle.sh`](../../../scripts/integration/qual/m4.3-lifecycle.sh).
 Verification status and the high-risk lifecycle disclosure are recorded in
 [`issue-457-no-shutdown.md`](../../evidence/issue-457-no-shutdown.md).
 

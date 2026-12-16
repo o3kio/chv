@@ -1,3 +1,10 @@
+#![allow(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unwrap_used,
+    reason = "integration test code"
+)]
+
 //! Integration tests for the NetBox projection BFF surface (#239, PR 5).
 //!
 //! Covers the eight POST-only endpoints of

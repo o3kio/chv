@@ -1,3 +1,9 @@
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "integration test code"
+)]
+
 //! Integration tests for the operator health routes (`chvctl health ...`).
 //!
 //! Issue #320: `chvctl health check | cluster | report <id>` issue GET

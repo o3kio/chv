@@ -21,3 +21,6 @@ tracing = { workspace = true }
 http-body-util = "0.1"
 tempfile = { workspace = true }
 tower = { workspace = true }
+
+[lints]
+workspace = true
