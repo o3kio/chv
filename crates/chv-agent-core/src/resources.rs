@@ -24,9 +24,9 @@
 
 use crate::cache::NodeCache;
 use crate::daemon_clients::{NwdClient, StordClient};
-use crate::volume_lease_client::{VolumeLeaseManager, REASON_VM_DELETE};
+use crate::volume_lease_client::{VolumeLeaseManager, REASON_VM_DELETE, REASON_VOLUME_DELETE};
 use async_trait::async_trait;
-use chv_agent_runtime_ch::core_runtime::VolumeInUseOracle;
+use chv_agent_runtime_ch::core_runtime::{VolumeGenerationOracle, VolumeInUseOracle};
 use chv_errors::ChvError;
 use chv_hypervisor_api::resources::HostResourceController;
 use chv_hypervisor_api::resources::NetworkL2Spec;
@@ -250,6 +250,51 @@ impl HostResourceController for AgentResourceController {
             }
         }
         Ok(closed)
+    }
+
+    async fn destroy_volume(
+        &self,
+        volume_id: &str,
+        backend_class: &str,
+        locator: &str,
+        options: HashMap<String, String>,
+        operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
+        validate_destroy_volume_request(volume_id, backend_class, locator, &options)?;
+        let mut client = StordClient::connect(&self.stord_socket).await?;
+        // Close every unattached session row (both `open` and `detached`) so
+        // stord's destroy session guard only sees a genuinely attached or
+        // concurrently re-attached session. `close_unattached_volume_sessions`
+        // leaves non-empty-vm_id rows untouched; stord then refuses the
+        // destroy with VOLUME_IN_USE if any such row (or a concurrent attach)
+        // remains.
+        let _closed = client
+            .close_unattached_volume_sessions(volume_id, operation_id)
+            .await?;
+        // E07.3 + contract section 4 rule 10: authority must be released and
+        // confirmed absent before the backing artifact is unlinked. Release
+        // failures stay retryable and never proceed to destroy.
+        if let Some(manager) = &self.volume_leases {
+            manager.release(volume_id, REASON_VOLUME_DELETE).await?;
+            if manager.has_live_open(volume_id) {
+                return Err(ChvError::VolumeInUse {
+                    volume_id: volume_id.to_string(),
+                    reason: "a local live open remains after lease release; refusing to destroy"
+                        .to_string(),
+                });
+            }
+            if let Some(epoch) = manager.cached_epoch(volume_id).await {
+                return Err(ChvError::VolumeInUse {
+                    volume_id: volume_id.to_string(),
+                    reason: format!(
+                        "cached lease authority for epoch {epoch} remains after release; refusing to destroy"
+                    ),
+                });
+            }
+        }
+        client
+            .destroy_volume(volume_id, backend_class, locator, options, operation_id)
+            .await
     }
 
     async fn prepare_volume_snapshot(
@@ -537,6 +582,204 @@ impl VolumeInUseOracle for NodeCacheVolumeInUse {
         }
         None
     }
+
+    async fn any_attachment(&self, volume_id: &str) -> Option<String> {
+        let cache = self.cache.lock().await;
+        // Observed attachment axis first: any VM referencing the volume —
+        // regardless of power state — blocks deletion.
+        for (vm_id, state) in &cache.vm_attachments {
+            if state.volume_ids.iter().any(|id| id == volume_id) {
+                return Some(vm_id.clone());
+            }
+        }
+        // Projected disk specs: an attachment may be recorded only in the
+        // VM fragment (a lagging observation). Any desired power state blocks.
+        for (vm_id, fragment) in &cache.vm_fragments {
+            let Some(spec) = std::str::from_utf8(&fragment.spec_json)
+                .ok()
+                .and_then(|raw| crate::spec::VmSpec::from_json(raw).ok())
+            else {
+                // Unparseable fragment: we cannot prove this volume is not a
+                // disk in it. Fail closed for deletion.
+                return Some(format!("{vm_id}:unparseable-fragment"));
+            };
+            if spec.disks.iter().any(|disk| disk.volume_id == volume_id) {
+                return Some(vm_id.clone());
+            }
+        }
+        // A cached live handle is also evidence of an open session.
+        if cache.volume_handles.contains_key(volume_id) {
+            return Some("<cached-volume-handle>".to_string());
+        }
+        None
+    }
+}
+
+/// #1080 F1: production [`VolumeGenerationOracle`] over the NodeCache's
+/// node-bound authoritative volume observation.
+///
+/// The cache entry is written only by observed-volume mutation/backfill paths
+/// and removed when a volume is forgotten. Entries bound to another node
+/// identity or carrying a non-numeric/zero value are treated as unobserved so
+/// the Core delete gate fails closed before any destroy side effect.
+pub struct NodeCacheVolumeGeneration {
+    cache: Arc<tokio::sync::Mutex<NodeCache>>,
+}
+
+impl NodeCacheVolumeGeneration {
+    pub fn new(cache: Arc<tokio::sync::Mutex<NodeCache>>) -> Self {
+        Self { cache }
+    }
+}
+
+#[async_trait]
+impl VolumeGenerationOracle for NodeCacheVolumeGeneration {
+    async fn observed_generation(&self, volume_id: &str) -> Option<u64> {
+        let cache = self.cache.lock().await;
+        cache
+            .observed_volume_generation(volume_id)
+            .and_then(|generation| generation.parse::<u64>().ok())
+            .filter(|generation| *generation > 0)
+    }
+}
+
+/// Re-validate the class/locator/options contract for a destroy at the
+/// production controller boundary (defense in depth; the Core runtime
+/// already validated the journaled request). Never allow a locator outside
+/// the class's approved shape.
+fn validate_destroy_volume_request(
+    volume_id: &str,
+    backend_class: &str,
+    locator: &str,
+    options: &HashMap<String, String>,
+) -> Result<(), ChvError> {
+    use chv_hypervisor_api::resources::{
+        is_known_backend_class, nfs_locator_options, nfs_volume_locator,
+        normalize_declared_image_type, NFS_FSID_OPTION, NFS_IMAGE_TYPE_OPTION,
+        NFS_MIGRATABLE_OPTION, NFS_MOUNT_PATH_OPTION,
+    };
+    if !chv_common::is_safe_id(volume_id) {
+        return Err(ChvError::InvalidArgument {
+            field: "volume_id".to_string(),
+            reason: format!(
+                "'{volume_id}' is not a safe volume id (must be a single path component)"
+            ),
+        });
+    }
+    if !is_known_backend_class(backend_class) {
+        return Err(ChvError::InvalidArgument {
+            field: "backend_class".to_string(),
+            reason: format!("unknown backend class '{backend_class}'"),
+        });
+    }
+    if backend_class == "nfs" {
+        let required = [
+            NFS_MOUNT_PATH_OPTION,
+            NFS_FSID_OPTION,
+            NFS_IMAGE_TYPE_OPTION,
+            NFS_MIGRATABLE_OPTION,
+        ];
+        if options.len() != required.len() || !required.iter().all(|k| options.contains_key(*k)) {
+            return Err(ChvError::InvalidArgument {
+                field: "options".to_string(),
+                reason: "class nfs destroy requires exactly nfs_mount_path, nfs_fsid, image_type, and migratable"
+                    .to_string(),
+            });
+        }
+        let mount = options
+            .get(NFS_MOUNT_PATH_OPTION)
+            .map(String::as_str)
+            .unwrap_or_default();
+        let fsid = options
+            .get(NFS_FSID_OPTION)
+            .map(String::as_str)
+            .unwrap_or_default();
+        let image = options
+            .get(NFS_IMAGE_TYPE_OPTION)
+            .map(String::as_str)
+            .unwrap_or_default();
+        let migratable = match options.get(NFS_MIGRATABLE_OPTION).map(String::as_str) {
+            Some("true") => true,
+            Some("false") => false,
+            other => {
+                return Err(ChvError::InvalidArgument {
+                    field: "migratable".to_string(),
+                    reason: format!("must be 'true' or 'false', got {other:?}"),
+                })
+            }
+        };
+        let expected = nfs_locator_options(mount, fsid, image, migratable).map_err(|reason| {
+            ChvError::InvalidArgument {
+                field: "options".to_string(),
+                reason,
+            }
+        })?;
+        if &expected != options {
+            return Err(ChvError::InvalidArgument {
+                field: "options".to_string(),
+                reason: "nfs locator options do not match the validated export identity"
+                    .to_string(),
+            });
+        }
+        let expected_locator =
+            nfs_volume_locator(mount, volume_id).map_err(|reason| ChvError::InvalidArgument {
+                field: "locator".to_string(),
+                reason,
+            })?;
+        if locator != expected_locator.to_string_lossy() {
+            return Err(ChvError::InvalidArgument {
+                field: "locator".to_string(),
+                reason: format!(
+                    "class nfs locator '{locator}' does not match the validated export locator"
+                ),
+            });
+        }
+    } else {
+        for key in options.keys() {
+            if key == NFS_IMAGE_TYPE_OPTION {
+                let image = options.get(key).map(String::as_str).unwrap_or_default();
+                normalize_declared_image_type(image).map_err(|reason| {
+                    ChvError::InvalidArgument {
+                        field: "image_type".to_string(),
+                        reason,
+                    }
+                })?;
+            } else {
+                return Err(ChvError::InvalidArgument {
+                    field: "options".to_string(),
+                    reason: format!(
+                        "non-nfs class '{backend_class}' must not carry locator option '{key}'"
+                    ),
+                });
+            }
+        }
+        if backend_class == "lvm" {
+            let suffix = format!("-{volume_id}");
+            if !locator.starts_with("/dev/mapper/")
+                || locator.contains("..")
+                || !locator.ends_with(&suffix)
+                || locator.len() <= "/dev/mapper/".len() + suffix.len()
+            {
+                return Err(ChvError::InvalidArgument {
+                    field: "locator".to_string(),
+                    reason: format!(
+                        "class lvm destroy locator '{locator}' must be a /dev/mapper/ dm-path for volume '{volume_id}'"
+                    ),
+                });
+            }
+        } else {
+            let expected = format!("{volume_id}.img");
+            if locator != expected {
+                return Err(ChvError::InvalidArgument {
+                    field: "locator".to_string(),
+                    reason: format!(
+                        "class {backend_class} destroy locator must be '{expected}', got '{locator}'"
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -768,6 +1011,10 @@ mod tests {
     #[derive(Clone, Default)]
     struct RecordingStord {
         leases: Arc<StdMutex<Vec<Option<stord_proto::VolumeLeaseGrant>>>>,
+        sessions: Arc<StdMutex<Vec<stord_proto::VolumeSession>>>,
+        events: Arc<StdMutex<Vec<String>>>,
+        destroy_calls: Arc<StdMutex<Vec<stord_proto::DestroyVolumeRequest>>>,
+        destroy_response: Arc<StdMutex<Option<stord_proto::Result>>>,
     }
 
     #[tonic::async_trait]
@@ -795,18 +1042,34 @@ mod tests {
             &self,
             _req: Request<stord_proto::ListVolumeSessionsRequest>,
         ) -> Result<Response<stord_proto::ListVolumeSessionsResponse>, Status> {
-            Err(Status::unimplemented(""))
+            Ok(Response::new(stord_proto::ListVolumeSessionsResponse {
+                sessions: self.sessions.lock().unwrap().clone(),
+            }))
         }
         async fn close_volume(
             &self,
-            _req: Request<stord_proto::CloseVolumeRequest>,
+            req: Request<stord_proto::CloseVolumeRequest>,
         ) -> Result<Response<stord_proto::Result>, Status> {
-            Err(Status::unimplemented(""))
+            let inner = req.into_inner();
+            self.events.lock().unwrap().push(format!(
+                "close:{}:{}",
+                inner.volume_id, inner.attachment_handle
+            ));
+            self.sessions.lock().unwrap().retain(|session| {
+                !(session.volume_id == inner.volume_id
+                    && session.attachment_handle == inner.attachment_handle)
+            });
+            Ok(Response::new(stord_proto::Result {
+                status: "ok".to_string(),
+                error_code: String::new(),
+                human_summary: String::new(),
+            }))
         }
         async fn release_volume_lease(
             &self,
-            _req: Request<stord_proto::ReleaseVolumeLeaseRequest>,
+            req: Request<stord_proto::ReleaseVolumeLeaseRequest>,
         ) -> Result<Response<stord_proto::Result>, Status> {
+            let _ = req.into_inner();
             Ok(Response::new(stord_proto::Result {
                 status: "ok".to_string(),
                 error_code: String::new(),
@@ -815,9 +1078,22 @@ mod tests {
         }
         async fn destroy_volume(
             &self,
-            _req: Request<stord_proto::DestroyVolumeRequest>,
+            req: Request<stord_proto::DestroyVolumeRequest>,
         ) -> Result<Response<stord_proto::Result>, Status> {
-            Err(Status::unimplemented(""))
+            let inner = req.into_inner();
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("destroy:{}", inner.volume_id));
+            self.destroy_calls.lock().unwrap().push(inner);
+            if let Some(response) = self.destroy_response.lock().unwrap().clone() {
+                return Ok(Response::new(response));
+            }
+            Ok(Response::new(stord_proto::Result {
+                status: "ok".to_string(),
+                error_code: String::new(),
+                human_summary: String::new(),
+            }))
         }
         async fn stat_volume(
             &self,
@@ -1314,5 +1590,657 @@ mod tests {
             cache.lock().await.volume_leases.is_empty(),
             "no lease hint may be persisted for a refused read-only open"
         );
+    }
+
+    #[derive(Clone, Default)]
+    struct RecordingReleaseAuthority {
+        releases: Arc<StdMutex<Vec<(String, u64, String)>>>,
+        fail_release: bool,
+    }
+
+    #[tonic::async_trait]
+    impl crate::volume_lease_client::VolumeLeaseAuthority for RecordingReleaseAuthority {
+        async fn acquire(
+            &self,
+            _node_id: &str,
+            _volume_id: &str,
+            _operation_id: &str,
+            _purpose: control_plane_node_api::control_plane_node_api::VolumeLeasePurpose,
+        ) -> Result<control_plane_node_api::control_plane_node_api::VolumeLease, ChvError> {
+            Err(ChvError::Internal {
+                reason: "unexpected acquire in delete test".to_string(),
+            })
+        }
+
+        async fn renew(
+            &self,
+            _node_id: &str,
+            _volume_id: &str,
+            _epoch: u64,
+        ) -> Result<control_plane_node_api::control_plane_node_api::VolumeLease, ChvError> {
+            Err(ChvError::Internal {
+                reason: "unexpected renew in delete test".to_string(),
+            })
+        }
+
+        async fn release(
+            &self,
+            _node_id: &str,
+            volume_id: &str,
+            epoch: u64,
+            reason: &str,
+        ) -> Result<(), ChvError> {
+            if self.fail_release {
+                return Err(ChvError::ControlPlaneUnavailable {
+                    reason: "hermetic test: release unavailable".to_string(),
+                });
+            }
+            self.releases
+                .lock()
+                .unwrap()
+                .push((volume_id.to_string(), epoch, reason.to_string()));
+            Ok(())
+        }
+
+        async fn get(
+            &self,
+            _volume_id: &str,
+        ) -> Result<Option<control_plane_node_api::control_plane_node_api::VolumeLease>, ChvError>
+        {
+            Ok(None)
+        }
+
+        async fn report_volume_lease_violation(
+            &self,
+            _node_id: &str,
+            _volume_id: &str,
+            _epoch: u64,
+            _kind: &str,
+            _reason: &str,
+        ) -> Result<bool, ChvError> {
+            Ok(true)
+        }
+    }
+
+    async fn seed_lease_hint(
+        cache: &Arc<tokio::sync::Mutex<NodeCache>>,
+        volume_id: &str,
+        owner_node_id: &str,
+        backend_class: &str,
+        locator: &str,
+        options: HashMap<String, String>,
+    ) {
+        let mut cache = cache.lock().await;
+        cache.volume_leases.insert(
+            volume_id.to_string(),
+            crate::cache::LeaseRecordHint {
+                node_id: owner_node_id.to_string(),
+                epoch: 7,
+                operation_id: "op-seed".to_string(),
+                expires_unix_ms: 1_700_000_030_000,
+                backend_class: backend_class.to_string(),
+                locator: locator.to_string(),
+                options,
+                purpose: String::new(),
+                handed_off: false,
+            },
+        );
+    }
+
+    async fn spawn_recording_stord(dir: &tempfile::TempDir, sink: RecordingStord) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let socket = dir.path().join(format!(
+            "stord-{}.sock",
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
+        let uds = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(stord_proto::storage_service_server::StorageServiceServer::new(sink))
+                .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
+                .await
+                .unwrap();
+        });
+        socket
+    }
+
+    #[tokio::test]
+    async fn destroy_volume_closes_unattached_sessions_then_forwards_validated_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = RecordingStord::default();
+        *sink.sessions.lock().unwrap() = vec![
+            stord_proto::VolumeSession {
+                volume_id: "vol-del".to_string(),
+                vm_id: String::new(),
+                attachment_handle: "h-open".to_string(),
+                export_kind: "local".to_string(),
+                export_path: String::new(),
+                runtime_status: "open".to_string(),
+            },
+            stord_proto::VolumeSession {
+                volume_id: "vol-del".to_string(),
+                vm_id: "vm-1".to_string(),
+                attachment_handle: "h-attached".to_string(),
+                export_kind: "local".to_string(),
+                export_path: String::new(),
+                runtime_status: "attached".to_string(),
+            },
+            stord_proto::VolumeSession {
+                volume_id: "vol-other".to_string(),
+                vm_id: String::new(),
+                attachment_handle: "h-other".to_string(),
+                export_kind: "local".to_string(),
+                export_path: String::new(),
+                runtime_status: "open".to_string(),
+            },
+        ];
+        let events = sink.events.clone();
+        let destroy_calls = sink.destroy_calls.clone();
+        let socket = spawn_recording_stord(&dir, sink).await;
+        let controller = AgentResourceController::new(socket, dir.path().join("nwd.sock"));
+
+        controller
+            .destroy_volume(
+                "vol-del",
+                "local",
+                "vol-del.img",
+                HashMap::new(),
+                Some("op-del"),
+            )
+            .await
+            .expect("valid detached destroy succeeds");
+
+        assert_eq!(
+            events.lock().unwrap().as_slice(),
+            ["close:vol-del:h-open", "destroy:vol-del"],
+            "only unattached matching sessions close, and close precedes destroy"
+        );
+        let calls = destroy_calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        let backend = calls[0].backend.as_ref().expect("backend locator");
+        assert_eq!(calls[0].volume_id, "vol-del");
+        assert_eq!(backend.backend_class, "local");
+        assert_eq!(backend.locator, "vol-del.img");
+        assert!(backend.options.is_empty());
+    }
+
+    #[tokio::test]
+    async fn destroy_volume_surfaces_stord_in_band_refusal_as_typed_volume_in_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = RecordingStord::default();
+        *sink.destroy_response.lock().unwrap() = Some(stord_proto::Result {
+            status: "error".to_string(),
+            error_code: "VOLUME_IN_USE".to_string(),
+            human_summary: "live session still holds volume".to_string(),
+        });
+        let socket = spawn_recording_stord(&dir, sink).await;
+        let controller = AgentResourceController::new(socket, dir.path().join("nwd.sock"));
+        let error = controller
+            .destroy_volume(
+                "vol-busy",
+                "local",
+                "vol-busy.img",
+                HashMap::new(),
+                Some("op-busy"),
+            )
+            .await
+            .expect_err("stord refusal must surface");
+        assert!(
+            matches!(error, ChvError::VolumeInUse { ref volume_id, .. } if volume_id == "vol-busy"),
+            "expected VolumeInUse, got {error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn destroy_volume_releases_nfs_lease_with_volume_delete_reason_before_destroy() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = RecordingStord::default();
+        let destroy_calls = sink.destroy_calls.clone();
+        let events = sink.events.clone();
+        let socket = spawn_recording_stord(&dir, sink).await;
+
+        let options = chv_hypervisor_api::resources::nfs_locator_options(
+            "/mnt/chv-shared",
+            "0x5f3a1c2b0000000a",
+            "raw",
+            false,
+        )
+        .unwrap();
+        let cache = Arc::new(tokio::sync::Mutex::new(NodeCache::new("node-1")));
+        {
+            let mut guard = cache.lock().await;
+            guard.volume_leases.insert(
+                "vol-nfs".to_string(),
+                crate::cache::LeaseRecordHint {
+                    node_id: "node-1".to_string(),
+                    epoch: 7,
+                    operation_id: "op-seed".to_string(),
+                    expires_unix_ms: 1_700_000_030_000,
+                    backend_class: "nfs".to_string(),
+                    locator: "/mnt/chv-shared/vol-nfs.img".to_string(),
+                    options: options.clone(),
+                    purpose: String::new(),
+                    handed_off: false,
+                },
+            );
+        }
+        let authority = RecordingReleaseAuthority::default();
+        let releases = authority.releases.clone();
+        let manager = VolumeLeaseManager::new(
+            Arc::new(authority),
+            Arc::new(NoopWitness),
+            "node-1",
+            cache.clone(),
+            None,
+        );
+        let controller = AgentResourceController::new(socket, dir.path().join("nwd.sock"))
+            .with_volume_leases(manager);
+
+        controller
+            .destroy_volume(
+                "vol-nfs",
+                "nfs",
+                "/mnt/chv-shared/vol-nfs.img",
+                options.clone(),
+                Some("op-del-nfs"),
+            )
+            .await
+            .expect("leased nfs destroy succeeds after release");
+
+        assert_eq!(
+            releases.lock().unwrap().as_slice(),
+            [(
+                "vol-nfs".to_string(),
+                7,
+                crate::volume_lease_client::REASON_VOLUME_DELETE.to_string()
+            )]
+        );
+        assert!(
+            !cache.lock().await.volume_leases.contains_key("vol-nfs"),
+            "the released lease hint must be cleared"
+        );
+        assert_eq!(
+            events.lock().unwrap().as_slice(),
+            ["destroy:vol-nfs"],
+            "destroy follows the lease release"
+        );
+        let calls = destroy_calls.lock().unwrap();
+        let backend = calls[0].backend.as_ref().expect("backend");
+        assert_eq!(backend.backend_class, "nfs");
+        assert_eq!(backend.locator, "/mnt/chv-shared/vol-nfs.img");
+        assert_eq!(backend.options, options);
+    }
+
+    #[tokio::test]
+    async fn destroy_volume_refuses_when_lease_release_fails_or_live_authority_remains() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = RecordingStord::default();
+        let destroy_calls = sink.destroy_calls.clone();
+        let socket = spawn_recording_stord(&dir, sink).await;
+
+        let nfs_opts = chv_hypervisor_api::resources::nfs_locator_options(
+            "/mnt/chv-shared",
+            "0x5f3a1c2b0000000a",
+            "raw",
+            false,
+        )
+        .unwrap();
+        // Release failure stops before destroy.
+        let cache = Arc::new(tokio::sync::Mutex::new(NodeCache::new("node-1")));
+        seed_lease_hint(
+            &cache,
+            "vol-fail",
+            "node-1",
+            "nfs",
+            "/mnt/chv-shared/vol-fail.img",
+            nfs_opts.clone(),
+        )
+        .await;
+        let authority = RecordingReleaseAuthority {
+            fail_release: true,
+            ..Default::default()
+        };
+        let manager = VolumeLeaseManager::new(
+            Arc::new(authority),
+            Arc::new(NoopWitness),
+            "node-1",
+            cache.clone(),
+            None,
+        );
+        let controller = AgentResourceController::new(socket.clone(), dir.path().join("nwd.sock"))
+            .with_volume_leases(manager);
+        let error = controller
+            .destroy_volume(
+                "vol-fail",
+                "nfs",
+                "/mnt/chv-shared/vol-fail.img",
+                nfs_opts.clone(),
+                Some("op-fail"),
+            )
+            .await
+            .expect_err("failed release must block destroy");
+        assert!(
+            matches!(error, ChvError::ControlPlaneUnavailable { .. }),
+            "expected release failure, got {error:?}"
+        );
+        assert!(destroy_calls.lock().unwrap().is_empty());
+
+        // A cached hint that release refuses to clear (foreign owner) leaves
+        // authority behind and blocks destroy.
+        let cache = Arc::new(tokio::sync::Mutex::new(NodeCache::new("node-1")));
+        seed_lease_hint(
+            &cache,
+            "vol-foreign",
+            "node-2",
+            "nfs",
+            "/mnt/chv-shared/vol-foreign.img",
+            nfs_opts.clone(),
+        )
+        .await;
+        let manager = VolumeLeaseManager::new(
+            Arc::new(RecordingReleaseAuthority::default()),
+            Arc::new(NoopWitness),
+            "node-1",
+            cache.clone(),
+            None,
+        );
+        let controller = AgentResourceController::new(socket.clone(), dir.path().join("nwd.sock"))
+            .with_volume_leases(manager);
+        let error = controller
+            .destroy_volume(
+                "vol-foreign",
+                "nfs",
+                "/mnt/chv-shared/vol-foreign.img",
+                nfs_opts.clone(),
+                Some("op-foreign"),
+            )
+            .await
+            .expect_err("remaining cached epoch must block destroy");
+        assert!(
+            matches!(error, ChvError::VolumeInUse { ref volume_id, .. } if volume_id == "vol-foreign"),
+            "expected VolumeInUse, got {error:?}"
+        );
+        assert!(destroy_calls.lock().unwrap().is_empty());
+
+        // A second same-epoch live open remains after one release and blocks
+        // destroy before stord sees the request.
+        let sink = RecordingStord::default();
+        let destroy_calls = sink.destroy_calls.clone();
+        let socket2 = spawn_recording_stord(&dir, sink).await;
+        let cache = Arc::new(tokio::sync::Mutex::new(NodeCache::new("node-1")));
+        let manager = VolumeLeaseManager::new(
+            Arc::new(GrantingAuthority),
+            Arc::new(NoopWitness),
+            "node-1",
+            cache.clone(),
+            None,
+        );
+        let controller = AgentResourceController::new(socket2, dir.path().join("nwd.sock"))
+            .with_volume_leases(manager);
+        for op in ["op-open-1", "op-open-2"] {
+            controller
+                .open_volume(
+                    "vol-live",
+                    "nfs",
+                    "/mnt/chv-shared/vol-live.img",
+                    false,
+                    nfs_opts.clone(),
+                    Some(op),
+                )
+                .await
+                .expect("same-epoch re-open succeeds");
+        }
+        let error = controller
+            .destroy_volume(
+                "vol-live",
+                "nfs",
+                "/mnt/chv-shared/vol-live.img",
+                nfs_opts,
+                Some("op-live-del"),
+            )
+            .await
+            .expect_err("remaining live open must block destroy");
+        assert!(
+            matches!(error, ChvError::VolumeInUse { ref volume_id, .. } if volume_id == "vol-live"),
+            "expected VolumeInUse, got {error:?}"
+        );
+        assert!(destroy_calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn destroy_volume_validation_accepts_known_classes_and_rejects_unsafe_shapes() {
+        use chv_hypervisor_api::resources::{nfs_locator_options, nfs_volume_locator};
+
+        // Valid shapes pass.
+        validate_destroy_volume_request("vol-1", "local", "vol-1.img", &HashMap::new())
+            .expect("local");
+        validate_destroy_volume_request(
+            "vol-1",
+            "lvm",
+            "/dev/mapper/chv-vg-vol-1",
+            &HashMap::new(),
+        )
+        .expect("lvm");
+        let mut normalized = HashMap::new();
+        normalized.insert("image_type".to_string(), "raw".to_string());
+        validate_destroy_volume_request("vol-1", "iscsi", "vol-1.img", &normalized)
+            .expect("non-nfs with normalized image_type");
+        let nfs_options =
+            nfs_locator_options("/mnt/chv-shared", "0x5f3a1c2b0000000a", "raw", true).unwrap();
+        let nfs_locator = nfs_volume_locator("/mnt/chv-shared", "vol-1")
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        validate_destroy_volume_request("vol-1", "nfs", &nfs_locator, &nfs_options).expect("nfs");
+
+        // Unsafe/incoherent shapes fail closed.
+        type DestroyCase<'a> = (&'a str, String, &'a str, String, HashMap<String, String>);
+        let mut cases: Vec<DestroyCase<'_>> = vec![
+            (
+                "unsafe volume id",
+                "../vol-1".to_string(),
+                "local",
+                "vol-1.img".to_string(),
+                HashMap::new(),
+            ),
+            (
+                "unknown class",
+                "vol-1".to_string(),
+                "bogus",
+                "vol-1.img".to_string(),
+                HashMap::new(),
+            ),
+            (
+                "local traversal locator",
+                "vol-1".to_string(),
+                "local",
+                "/etc/passwd".to_string(),
+                HashMap::new(),
+            ),
+            (
+                "local wrong suffix",
+                "vol-1".to_string(),
+                "local",
+                "vol-2.img".to_string(),
+                HashMap::new(),
+            ),
+            (
+                "lvm wrong prefix",
+                "vol-1".to_string(),
+                "lvm",
+                "/dev/vol-1".to_string(),
+                HashMap::new(),
+            ),
+            (
+                "lvm traversal",
+                "vol-1".to_string(),
+                "lvm",
+                "/dev/mapper/../vol-1".to_string(),
+                HashMap::new(),
+            ),
+            (
+                "local carrying nfs options",
+                "vol-1".to_string(),
+                "local",
+                "vol-1.img".to_string(),
+                nfs_options.clone(),
+            ),
+            (
+                "non-nfs invalid image type",
+                "vol-1".to_string(),
+                "lvm",
+                "/dev/mapper/chv-vg-vol-1".to_string(),
+                HashMap::from([("image_type".to_string(), "vmdk".to_string())]),
+            ),
+            (
+                "nfs missing options",
+                "vol-1".to_string(),
+                "nfs",
+                nfs_locator.clone(),
+                HashMap::new(),
+            ),
+            (
+                "nfs locator mismatch",
+                "vol-1".to_string(),
+                "nfs",
+                "/mnt/chv-shared/other.img".to_string(),
+                nfs_options.clone(),
+            ),
+            (
+                "nfs relative mount option",
+                "vol-1".to_string(),
+                "nfs",
+                nfs_locator.clone(),
+                HashMap::from([
+                    ("nfs_mount_path".to_string(), "relative".to_string()),
+                    ("nfs_fsid".to_string(), "0x1".to_string()),
+                    ("image_type".to_string(), "raw".to_string()),
+                    ("migratable".to_string(), "false".to_string()),
+                ]),
+            ),
+            (
+                "nfs bad migratable",
+                "vol-1".to_string(),
+                "nfs",
+                nfs_locator.clone(),
+                {
+                    let mut options = nfs_options.clone();
+                    options.insert("migratable".to_string(), "yes".to_string());
+                    options
+                },
+            ),
+        ];
+        // Move cases out via drain to keep clippy happy about needless
+        // collect; each row is consumed once.
+        for (label, volume_id, class, locator, options) in cases.drain(..) {
+            let error = validate_destroy_volume_request(&volume_id, class, &locator, &options)
+                .expect_err(label);
+            assert!(
+                matches!(error, ChvError::InvalidArgument { .. }),
+                "{label} must be InvalidArgument, got {error:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn volume_in_use_any_attachment_blocks_stopped_vm_projected_disk_and_handle() {
+        let mut cache = NodeCache::new("node-1");
+        cache.observe_vm_attachment("vm-stopped", &["vol-stopped".to_string()], &[]);
+        cache.store_fragment(
+            "vm",
+            "vm-stopped",
+            fragment(
+                "vm-stopped",
+                r#"{"name":"vm-stopped","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null",
+                    "disks":[],"nics":[],"desired_state":"Stopped"}"#,
+            ),
+        );
+        cache.store_fragment(
+            "vm",
+            "vm-projected",
+            fragment(
+                "vm-projected",
+                r#"{"name":"vm-projected","cpus":1,"memory_bytes":1024,"kernel_path":"/dev/null",
+                    "disks":[{"volume_id":"vol-projected"}],"nics":[],"desired_state":"Stopped"}"#,
+            ),
+        );
+        cache
+            .volume_handles
+            .insert("vol-handle".to_string(), "handle-1".to_string());
+        let oracle = NodeCacheVolumeInUse::new(Arc::new(tokio::sync::Mutex::new(cache)));
+
+        assert_eq!(
+            oracle.any_attachment("vol-stopped").await.as_deref(),
+            Some("vm-stopped"),
+            "a stopped VM attachment still blocks delete"
+        );
+        assert_eq!(
+            oracle.any_attachment("vol-projected").await.as_deref(),
+            Some("vm-projected"),
+            "a projected disk spec blocks delete even at Stopped"
+        );
+        assert_eq!(
+            oracle.any_attachment("vol-handle").await.as_deref(),
+            Some("<cached-volume-handle>")
+        );
+        assert_eq!(
+            oracle.any_attachment("vol-free").await,
+            None,
+            "a clean volume has no attachment evidence"
+        );
+
+        let mut unparseable = NodeCache::new("node-1");
+        unparseable.observe_vm_attachment("vm-unparseable", &[], &[]);
+        unparseable.store_fragment(
+            "vm",
+            "vm-unparseable",
+            fragment("vm-unparseable", "{not json"),
+        );
+        let oracle = NodeCacheVolumeInUse::new(Arc::new(tokio::sync::Mutex::new(unparseable)));
+        assert_eq!(
+            oracle.any_attachment("vol-free").await.as_deref(),
+            Some("vm-unparseable:unparseable-fragment"),
+            "an unparseable fragment must fail closed for deletion"
+        );
+    }
+
+    #[tokio::test]
+    async fn node_cache_volume_generation_oracle_is_node_bound_and_fail_closed() {
+        let mut cache = NodeCache::new("node-1");
+        cache.record_observed_volume_generation("vol-gen", "7");
+        let shared = Arc::new(tokio::sync::Mutex::new(cache));
+        let oracle = NodeCacheVolumeGeneration::new(shared.clone());
+        assert_eq!(oracle.observed_generation("vol-gen").await, Some(7));
+        assert_eq!(oracle.observed_generation("vol-missing").await, None);
+
+        {
+            let mut guard = shared.lock().await;
+            guard.set_node_id("node-2");
+        }
+        assert_eq!(
+            oracle.observed_generation("vol-gen").await,
+            None,
+            "a node identity change must invalidate old observations"
+        );
+
+        {
+            let mut guard = shared.lock().await;
+            guard.observed_volume_generations.insert(
+                "vol-zero".to_string(),
+                crate::cache::ObservedVolumeGeneration {
+                    node_id: "node-2".to_string(),
+                    generation: "0".to_string(),
+                },
+            );
+            guard.observed_volume_generations.insert(
+                "vol-bad".to_string(),
+                crate::cache::ObservedVolumeGeneration {
+                    node_id: "node-2".to_string(),
+                    generation: "not-a-number".to_string(),
+                },
+            );
+        }
+        assert_eq!(oracle.observed_generation("vol-zero").await, None);
+        assert_eq!(oracle.observed_generation("vol-bad").await, None);
     }
 }

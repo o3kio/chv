@@ -29,8 +29,10 @@
 //! - **DP7 reference guards** — an in-flight operation → 409 (a
 //!   terminal one does NOT block), an enabled backup schedule → 400
 //!   naming the schedule (a disabled one does not block);
-//! - **DP10 core-managed** — 400 at accept, failing open on
-//!   unreported/legacy nodes;
+//! - **#1080 core-managed delete** — a standalone `data` volume on a
+//!   core-managed node is accepted and journaled exactly like a legacy
+//!   node (Core executes the destroy); the gate fails open on
+//!   unreported/legacy nodes and the standalone create guard stays;
 //! - **ownership** — `require_volume_owner` inside the transaction
 //!   (non-owner → 403, ownerless → admin-only);
 //! - **#406 idempotent retry** — a direct API request repeating the same
@@ -1406,11 +1408,11 @@ async fn rejects_enabled_backup_schedules_naming_the_schedule() {
 }
 
 // ─────────────────────────────────────────────────────────────────────
-// DP10 — core-managed posture (the #378 mirror)
+// #1080 — core-managed standalone data-volume delete is Core-executed
 // ─────────────────────────────────────────────────────────────────────
 
 #[tokio::test]
-async fn rejects_core_managed_node_with_400_and_zero_journaling() {
+async fn accepts_core_managed_node_and_journals_delete_volume() {
     let state = build_state().await;
     seed_node_inventory(&state, "n-core", Some("core-managed")).await;
     sqlx::query(
@@ -1431,22 +1433,35 @@ async fn rejects_core_managed_node_with_400_and_zero_journaling() {
     let (status, body) = delete_as(&state, "u-operator", "vol-core").await;
     assert_eq!(
         status,
-        StatusCode::BAD_REQUEST,
-        "a delete targeting a core-managed node must reject at accept: {body}"
+        StatusCode::OK,
+        "#1080: a standalone data-volume delete on a core-managed node must be accepted: {body}"
     );
-    let body = body.to_string();
-    assert!(
-        body.contains("core-managed"),
-        "the rejection must name the core-managed posture: {body}"
+    assert_eq!(
+        body.get("accepted").and_then(Value::as_bool),
+        Some(true),
+        "the delete must return the accepted response: {body}"
     );
-    assert_delete_journaled_nothing(&state, "vol-core").await;
+    let vds: (i64, Option<String>) = sqlx::query_as(
+        "SELECT desired_generation, desired_status FROM volume_desired_state WHERE volume_id = 'vol-core'",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .expect("volume desired state row");
+    assert_eq!(vds.1.as_deref(), Some("Deleting"));
+    assert!(vds.0 > 1, "the tombstone must advance the generation");
+    let operation_type: String = sqlx::query_scalar(
+        "SELECT operation_type FROM operations WHERE resource_kind = 'volume' AND resource_id = 'vol-core'",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .expect("DeleteVolume operation");
+    assert_eq!(operation_type, "DeleteVolume");
 }
 
 #[tokio::test]
 async fn core_managed_check_fails_open_on_unreported_and_legacy_modes() {
-    // get_authority_mode's None (no inventory row) and 'legacy' both
-    // fail OPEN — the agent-side fail-closed dispatch (PR 1's handler)
-    // remains the enforcement for unreported nodes.
+    // get_authority_mode's None (no inventory row) and 'legacy' both keep
+    // accepting: the delete route has no core-managed rejection at all.
     let state = build_state().await;
     seed_node(&state, "n-noreport").await;
     seed_node_inventory(&state, "n-legacy", Some("legacy")).await;

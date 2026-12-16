@@ -530,6 +530,14 @@ struct NodeCacheV1 {
     #[serde(default)]
     #[allow(dead_code)]
     pre_existing_volume_generations: BTreeMap<String, BTreeMap<String, String>>,
+    /// #1080: node-bound authoritative last-observed volume generations used
+    /// by the Core-managed delete equality gate. They describe node-local
+    /// observation evidence, not Core desired state and have no migrated
+    /// representation. Declared so a post-#1080 cache still imports
+    /// (`deny_unknown_fields`); accepted and ignored.
+    #[serde(default)]
+    #[allow(dead_code)]
+    observed_volume_generations: BTreeMap<String, serde_json::Value>,
     /// #1005: node-local VM tombstones proving this agent accepted/refused
     /// the VM. They describe an agent-side idempotency aid, not Core desired
     /// state, so the field is accepted and ignored instead of rejected by

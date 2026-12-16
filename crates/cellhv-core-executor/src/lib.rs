@@ -26,6 +26,13 @@ pub enum RuntimeFailure {
     /// E04 snapshot refusal: the source volume is attached to a running VM,
     /// so a crash-consistent copy is not safe without pausing it.
     SnapshotInUse,
+    /// #1080 volume delete refusal: the volume still has a live attachment,
+    /// open session, pending detach, or unconfirmed NFS lease authority.
+    /// Never unlink a backing store a writer can still reach.
+    VolumeInUse,
+    /// #1080 F1: the caller's `expected_generation` did not match this node's
+    /// authoritative last-observed volume generation (or none was observed).
+    VolumeGenerationMismatch,
     /// E04/#939 snapshot or clone copy capacity exhaustion: the destination
     /// lacks space for the copy (pre-check or a copy-time `ENOSPC`/`EDQUOT`).
     ResourceExhausted,
@@ -75,6 +82,8 @@ impl RuntimeFailure {
             Self::NotFound => "NOT_FOUND",
             Self::Conflict => "CONFLICT",
             Self::SnapshotInUse => "SNAPSHOT_IN_USE",
+            Self::VolumeInUse => "VOLUME_IN_USE",
+            Self::VolumeGenerationMismatch => "VOLUME_GENERATION_MISMATCH",
             Self::ResourceExhausted => "RESOURCE_EXHAUSTED",
             Self::AttachDiskBufferedIo => "ATTACH_DISK_BUFFERED_IO",
             Self::AttachDiskLiveSpecUnresolved => "ATTACH_DISK_LIVE_SPEC_UNRESOLVED",
@@ -227,6 +236,10 @@ fn lock_subjects_for_entry(entry: &OperationJournalEntry) -> Vec<OperationSubjec
     if !locks.contains(&entry.operation.subject) {
         locks.push(entry.operation.subject.clone());
     }
+    // Canonical acquisition order for every multi-subject operation (attach/
+    // detach, clone, snapshot/delete) so overlapping locks cannot deadlock.
+    locks.sort();
+    locks.dedup();
     locks
 }
 

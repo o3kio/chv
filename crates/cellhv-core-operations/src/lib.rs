@@ -107,6 +107,28 @@ pub enum MutationCommand {
         snapshot_name: String,
         source_generation: ResourceVersion,
     },
+    DeleteVolume {
+        volume_id: VolumeId,
+        /// Dispatch/journal target generation (`meta.desired_state_version`
+        /// derived by the legacy adapter; the operation's desired generation).
+        source_generation: ResourceVersion,
+        /// #1080 F1: the caller's explicit pre-delete generation. Carried
+        /// separately from `source_generation` so the runtime can require
+        /// equality with the node's authoritative last-observed generation
+        /// before any close/lease/destroy side effect.
+        expected_generation: ResourceVersion,
+        backend_class: String,
+        nfs_mount_path: Option<String>,
+        nfs_fsid: Option<String>,
+        image_type: Option<String>,
+        migratable: Option<bool>,
+        /// Durable `volumes.owner_id` provenance (#1080). Core-managed delete
+        /// fails closed unless this is a non-empty safe identifier.
+        owner_id: String,
+        /// Durable `volumes.volume_kind` provenance (#1080). Core-managed
+        /// deletion is delete-only for standalone `data` volumes.
+        volume_kind: String,
+    },
     SnapshotVm {
         vm_id: VmId,
         snapshot_name: String,
@@ -133,7 +155,9 @@ impl MutationCommand {
             | Self::AttachNetwork { vm_id, .. }
             | Self::DetachNetwork { vm_id, .. }
             | Self::SnapshotVm { vm_id, .. } => OperationSubject::Vm(vm_id.clone()),
-            Self::SnapshotVolume { volume_id, .. } => OperationSubject::Volume(volume_id.clone()),
+            Self::SnapshotVolume { volume_id, .. } | Self::DeleteVolume { volume_id, .. } => {
+                OperationSubject::Volume(volume_id.clone())
+            }
             Self::CloneVolume {
                 target_volume_id, ..
             } => OperationSubject::Volume(target_volume_id.clone()),
@@ -154,7 +178,9 @@ impl MutationCommand {
             | Self::AttachNetwork { vm_id, .. }
             | Self::DetachNetwork { vm_id, .. }
             | Self::SnapshotVm { vm_id, .. } => Some(vm_id),
-            Self::SnapshotVolume { .. } | Self::CloneVolume { .. } => None,
+            Self::SnapshotVolume { .. } | Self::CloneVolume { .. } | Self::DeleteVolume { .. } => {
+                None
+            }
         }
     }
 
@@ -166,6 +192,9 @@ impl MutationCommand {
             }
             | Self::CloneVolume {
                 source_generation, ..
+            }
+            | Self::DeleteVolume {
+                source_generation, ..
             } => Some(*source_generation),
             _ => None,
         }
@@ -176,10 +205,17 @@ impl MutationCommand {
     /// [`Self::subject`] is the idempotency/journal key (the clone target).
     /// Execution additionally needs the **source** volume lock for a clone
     /// (it reads the source read-only while another operation could mutate
-    /// it) and the volume lock for a snapshot. The executor serializes and
-    /// quarantine-keys on this set, never on the journal subject alone.
+    /// it), the volume lock for a snapshot/delete, and for attach/detach both
+    /// the VM and the backing volume (so an attach/detach serializes with a
+    /// same-volume delete). The executor serializes and quarantine-keys on
+    /// this set, never on the journal subject alone.
+    ///
+    /// The returned set is canonicalized (sorted by `OperationSubject` and
+    /// deduplicated) so every caller acquires multi-subject locks in the same
+    /// global order and cannot deadlock against another operation holding an
+    /// overlapping set.
     pub fn lock_subjects(&self) -> Vec<OperationSubject> {
-        match self {
+        let mut subjects = match self {
             Self::CloneVolume {
                 source_volume_id,
                 target_volume_id,
@@ -188,11 +224,30 @@ impl MutationCommand {
                 OperationSubject::Volume(target_volume_id.clone()),
                 OperationSubject::Volume(source_volume_id.clone()),
             ],
-            Self::SnapshotVolume { volume_id, .. } => {
+            Self::SnapshotVolume { volume_id, .. } | Self::DeleteVolume { volume_id, .. } => {
                 vec![OperationSubject::Volume(volume_id.clone())]
             }
+            Self::AttachVolume { vm_id, attachment } => {
+                let mut subjects = vec![OperationSubject::Vm(vm_id.clone())];
+                if let Ok(volume_id) = VolumeId::new(attachment.storage_ref.clone()) {
+                    subjects.push(OperationSubject::Volume(volume_id));
+                }
+                subjects
+            }
+            Self::DetachVolume {
+                vm_id, storage_ref, ..
+            } => {
+                let mut subjects = vec![OperationSubject::Vm(vm_id.clone())];
+                if let Ok(volume_id) = VolumeId::new(storage_ref.clone()) {
+                    subjects.push(OperationSubject::Volume(volume_id));
+                }
+                subjects
+            }
             _ => vec![self.subject()],
-        }
+        };
+        subjects.sort();
+        subjects.dedup();
+        subjects
     }
 
     pub fn kind(&self) -> OperationKind {
@@ -209,6 +264,7 @@ impl MutationCommand {
             Self::DetachNetwork { .. } => OperationKind::DetachNetwork,
             Self::SnapshotVolume { .. } => OperationKind::SnapshotVolume,
             Self::CloneVolume { .. } => OperationKind::CloneVolume,
+            Self::DeleteVolume { .. } => OperationKind::DeleteVolume,
             Self::SnapshotVm { .. } => OperationKind::SnapshotVm,
         }
     }
@@ -1008,7 +1064,9 @@ impl OperationService {
                 }
                 Ok(None)
             }
-            MutationCommand::SnapshotVolume { .. } | MutationCommand::CloneVolume { .. } => {
+            MutationCommand::SnapshotVolume { .. }
+            | MutationCommand::CloneVolume { .. }
+            | MutationCommand::DeleteVolume { .. } => {
                 // Volume commands are validated and accepted without any
                 // desired VM (see the early subject branch above).
                 Ok(None)
@@ -1065,9 +1123,90 @@ fn validate_volume_command(command: &MutationCommand) -> Result<()> {
             }
             Ok(())
         }
+        MutationCommand::DeleteVolume {
+            volume_id,
+            source_generation,
+            expected_generation,
+            backend_class,
+            nfs_mount_path,
+            nfs_fsid,
+            image_type,
+            migratable,
+            owner_id,
+            volume_kind,
+        } => {
+            cellhv_core_types::require_safe_id(volume_id.as_str(), "volume_id")
+                .map_err(|error| OperationServiceError::Invalid(error.to_string()))?;
+            cellhv_core_types::require_safe_id(owner_id, "owner_id")
+                .map_err(|error| OperationServiceError::Invalid(error.to_string()))?;
+            if volume_kind != "data" {
+                return Err(OperationServiceError::Invalid(format!(
+                    "volume_kind must be 'data' for core-managed delete_volume, got '{volume_kind}'"
+                )));
+            }
+            if source_generation.get() == 0 {
+                return Err(OperationServiceError::Invalid(
+                    "source_generation must be greater than zero".to_owned(),
+                ));
+            }
+            if expected_generation.get() == 0 {
+                return Err(OperationServiceError::Invalid(
+                    "expected_generation must be greater than zero".to_owned(),
+                ));
+            }
+            if !DELETE_VOLUME_BACKEND_CLASSES.contains(&backend_class.as_str()) {
+                return Err(OperationServiceError::Invalid(format!(
+                    "backend_class must be one of {}, got '{backend_class}'",
+                    DELETE_VOLUME_BACKEND_CLASSES.join(", ")
+                )));
+            }
+            let nfs = backend_class == "nfs";
+            let block_present = [
+                nfs_mount_path.is_some(),
+                nfs_fsid.is_some(),
+                image_type.is_some(),
+                migratable.is_some(),
+            ];
+            if nfs {
+                if block_present.iter().any(|present| !present) {
+                    return Err(OperationServiceError::Invalid(
+                        "nfs volume delete requires nfs_mount_path, nfs_fsid, image_type, and migratable"
+                            .to_owned(),
+                    ));
+                }
+            } else if nfs_mount_path.is_some() || nfs_fsid.is_some() || migratable.is_some() {
+                return Err(OperationServiceError::Invalid(
+                    "non-nfs volume delete must not carry nfs export identity fields".to_owned(),
+                ));
+            }
+            if let Some(mount_path) = nfs_mount_path {
+                if mount_path.trim().is_empty() || !std::path::Path::new(mount_path).is_absolute() {
+                    return Err(OperationServiceError::Invalid(
+                        "nfs_mount_path must be a non-empty absolute path".to_owned(),
+                    ));
+                }
+            }
+            if let Some(fsid) = nfs_fsid {
+                if fsid.trim().is_empty() {
+                    return Err(OperationServiceError::Invalid(
+                        "nfs_fsid must not be empty".to_owned(),
+                    ));
+                }
+            }
+            if let Some(image_type) = image_type {
+                if !matches!(image_type.as_str(), "raw" | "qcow2") {
+                    return Err(OperationServiceError::Invalid(format!(
+                        "image_type must be raw or qcow2, got '{image_type}'"
+                    )));
+                }
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
+
+const DELETE_VOLUME_BACKEND_CLASSES: &[&str] = &["local", "iscsi", "ceph", "lvm", "nfs"];
 
 fn validate_submission_subject(submission: &SubmitMutation) -> Result<()> {
     match submission.command.subject() {
@@ -2886,5 +3025,335 @@ mod tests {
             OperationSubject::Vm(VmId::new("vm-a").unwrap())
         );
         assert_eq!(snapshot_vm.vm_id(), Some(&VmId::new("vm-a").unwrap()));
+    }
+
+    fn delete_volume_command(
+        volume_id: &str,
+        owner_id: &str,
+        volume_kind: &str,
+        backend_class: &str,
+        source_generation: u64,
+        expected_generation: u64,
+    ) -> MutationCommand {
+        MutationCommand::DeleteVolume {
+            volume_id: VolumeId::new(volume_id).unwrap(),
+            source_generation: version(source_generation),
+            expected_generation: version(expected_generation),
+            backend_class: backend_class.to_owned(),
+            nfs_mount_path: None,
+            nfs_fsid: None,
+            image_type: None,
+            migratable: None,
+            owner_id: owner_id.to_owned(),
+            volume_kind: volume_kind.to_owned(),
+        }
+    }
+
+    #[test]
+    fn lock_subjects_canonicalize_attach_detach_and_volume_operations() {
+        let volume_a = VolumeId::new("vol-a").unwrap();
+        let volume_z = VolumeId::new("vol-z").unwrap();
+        let vm_b = VmId::new("vm-b").unwrap();
+
+        let snapshot = MutationCommand::SnapshotVolume {
+            volume_id: volume_a.clone(),
+            snapshot_name: "snap-1".to_owned(),
+            source_generation: version(2),
+        };
+        assert_eq!(
+            snapshot.lock_subjects(),
+            vec![OperationSubject::Volume(volume_a.clone())]
+        );
+
+        let delete = delete_volume_command("vol-a", "u-operator", "data", "local", 5, 4);
+        assert_eq!(
+            delete.lock_subjects(),
+            vec![OperationSubject::Volume(volume_a.clone())]
+        );
+
+        // Clone source/target come out in canonical VolumeId order even when
+        // the source sorts after the target. Equal ids collapse to one lock
+        // (validation rejects a same-volume clone; this is defense in depth).
+        let clone = MutationCommand::CloneVolume {
+            source_volume_id: volume_z.clone(),
+            target_volume_id: volume_a.clone(),
+            snapshot_name: "snap-1".to_owned(),
+            source_generation: version(2),
+        };
+        assert_eq!(
+            clone.lock_subjects(),
+            vec![
+                OperationSubject::Volume(volume_a.clone()),
+                OperationSubject::Volume(volume_z.clone()),
+            ]
+        );
+        let degenerate_clone = MutationCommand::CloneVolume {
+            source_volume_id: volume_a.clone(),
+            target_volume_id: volume_a.clone(),
+            snapshot_name: "snap-1".to_owned(),
+            source_generation: version(2),
+        };
+        assert_eq!(
+            degenerate_clone.lock_subjects(),
+            vec![OperationSubject::Volume(volume_a.clone())]
+        );
+
+        let attachment: cellhv_core_types::StorageAttachmentRef =
+            serde_json::from_value(serde_json::json!({
+                "attachment_id": "disk-a",
+                "storage_ref": "vol-a",
+                "read_only": false,
+            }))
+            .unwrap();
+        let attach = MutationCommand::AttachVolume {
+            vm_id: vm_b.clone(),
+            attachment,
+        };
+        assert_eq!(
+            attach.lock_subjects(),
+            vec![
+                OperationSubject::Vm(vm_b.clone()),
+                OperationSubject::Volume(volume_a.clone()),
+            ]
+        );
+        let detach = MutationCommand::DetachVolume {
+            vm_id: vm_b.clone(),
+            attachment_id: "disk-a".to_owned(),
+            storage_ref: "vol-a".to_owned(),
+        };
+        assert_eq!(detach.lock_subjects(), attach.lock_subjects());
+
+        // A malformed/empty storage_ref never panics and still locks the VM.
+        let malformed_attach = MutationCommand::AttachVolume {
+            vm_id: vm_b.clone(),
+            attachment: cellhv_core_types::StorageAttachmentRef {
+                storage_ref: String::new(),
+                ..serde_json::from_value(serde_json::json!({
+                    "attachment_id": "disk-a",
+                    "storage_ref": "vol-a",
+                    "read_only": false,
+                }))
+                .unwrap()
+            },
+        };
+        assert_eq!(
+            malformed_attach.lock_subjects(),
+            vec![OperationSubject::Vm(vm_b)]
+        );
+    }
+
+    #[test]
+    fn delete_volume_command_carries_distinct_generations_and_validates_provenance() {
+        let (_dir, _path, mut service) = service();
+        let command = delete_volume_command("vol-del", "u-operator", "data", "local", 5, 4);
+        let accepted = service
+            .submit(volume_submission(command.clone(), "del-1", "del-key"))
+            .unwrap();
+        assert_eq!(accepted.disposition, Acceptance::Accepted);
+        assert_eq!(
+            accepted.operation.subject,
+            OperationSubject::Volume(VolumeId::new("vol-del").unwrap())
+        );
+        let entry = service
+            .operation(&OperationId::new("del-1").unwrap())
+            .unwrap();
+        let envelope = CanonicalRequest::try_from_value(&entry.request)
+            .unwrap()
+            .expect("canonical delete envelope");
+        assert_eq!(
+            envelope.command,
+            delete_volume_command("vol-del", "u-operator", "data", "local", 5, 4),
+            "dispatch target (source_generation) and caller expected_generation stay distinct"
+        );
+        assert_eq!(envelope.expected_vm_version, serde_json::json!(null));
+
+        let replay = service
+            .submit(volume_submission(command, "del-2", "del-key"))
+            .unwrap();
+        assert_eq!(replay.disposition, Acceptance::Replay);
+        assert_eq!(replay.operation.id.as_str(), "del-1");
+
+        // A changed caller expected generation is a different request and
+        // must conflict with the recorded idempotency key rather than replay.
+        let changed_expected =
+            delete_volume_command("vol-del", "u-operator", "data", "local", 5, 3);
+        let error = service
+            .submit(volume_submission(changed_expected, "del-3", "del-key"))
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                OperationServiceError::Store(StoreError::IdempotencyConflict { .. })
+            ),
+            "expected idempotency conflict from expected_generation change, got {error:?}"
+        );
+
+        // Zero generations are rejected at the domain boundary (ResourceVersion
+        // deserialization), including a hand-written zero expected_generation.
+        for field in ["source_generation", "expected_generation"] {
+            let mut value = serde_json::to_value(delete_volume_command(
+                "vol-del",
+                "u-operator",
+                "data",
+                "local",
+                5,
+                4,
+            ))
+            .unwrap();
+            value[field] = serde_json::json!(0);
+            assert!(
+                serde_json::from_value::<MutationCommand>(value).is_err(),
+                "zero {field} must be rejected"
+            );
+        }
+
+        let nfs_spec = serde_json::json!({
+            "image_type": "raw",
+            "nfs": {
+                "mount_path": "/mnt/chv-shared",
+                "fsid": "0x1",
+                "image_type": "raw",
+                "migratable": true
+            }
+        });
+        let nfs_intent = adapt_nfs_delete_command(&nfs_spec);
+        service
+            .submit(volume_submission(nfs_intent, "del-nfs", "del-nfs-key"))
+            .expect("valid nfs delete must be accepted");
+        let nfs_entry = service
+            .operation(&OperationId::new("del-nfs").unwrap())
+            .unwrap();
+        let nfs_envelope = CanonicalRequest::try_from_value(&nfs_entry.request)
+            .unwrap()
+            .expect("nfs envelope");
+        assert!(matches!(
+            nfs_envelope.command,
+            MutationCommand::DeleteVolume {
+                nfs_mount_path: Some(ref mount),
+                nfs_fsid: Some(ref fsid),
+                image_type: Some(ref image),
+                migratable: Some(true),
+                ..
+            } if mount == "/mnt/chv-shared" && fsid == "0x1" && image == "raw"
+        ));
+
+        let invalid = [
+            (
+                "unsafe owner",
+                delete_volume_command("vol-bad", "../u", "data", "local", 5, 4),
+            ),
+            (
+                "empty owner",
+                delete_volume_command("vol-bad", "", "data", "local", 5, 4),
+            ),
+            (
+                "non-data kind",
+                delete_volume_command("vol-bad", "u", "root", "local", 5, 4),
+            ),
+            (
+                "unknown class",
+                delete_volume_command("vol-bad", "u", "data", "bogus", 5, 4),
+            ),
+            (
+                "unsafe volume id",
+                delete_volume_command("../vol", "u", "data", "local", 5, 4),
+            ),
+            (
+                "local with nfs identity",
+                MutationCommand::DeleteVolume {
+                    volume_id: VolumeId::new("vol-bad").unwrap(),
+                    source_generation: version(5),
+                    expected_generation: version(4),
+                    backend_class: "local".to_owned(),
+                    nfs_mount_path: Some("/mnt/chv-shared".to_owned()),
+                    nfs_fsid: Some("0x1".to_owned()),
+                    image_type: Some("raw".to_owned()),
+                    migratable: Some(true),
+                    owner_id: "u".to_owned(),
+                    volume_kind: "data".to_owned(),
+                },
+            ),
+            (
+                "nfs missing identity",
+                delete_volume_command("vol-bad", "u", "data", "nfs", 5, 4),
+            ),
+            (
+                "nfs relative mount",
+                MutationCommand::DeleteVolume {
+                    volume_id: VolumeId::new("vol-bad").unwrap(),
+                    source_generation: version(5),
+                    expected_generation: version(4),
+                    backend_class: "nfs".to_owned(),
+                    nfs_mount_path: Some("relative".to_owned()),
+                    nfs_fsid: Some("0x1".to_owned()),
+                    image_type: Some("raw".to_owned()),
+                    migratable: Some(true),
+                    owner_id: "u".to_owned(),
+                    volume_kind: "data".to_owned(),
+                },
+            ),
+            (
+                "nfs empty fsid",
+                MutationCommand::DeleteVolume {
+                    volume_id: VolumeId::new("vol-bad").unwrap(),
+                    source_generation: version(5),
+                    expected_generation: version(4),
+                    backend_class: "nfs".to_owned(),
+                    nfs_mount_path: Some("/mnt/chv-shared".to_owned()),
+                    nfs_fsid: Some("  ".to_owned()),
+                    image_type: Some("raw".to_owned()),
+                    migratable: Some(true),
+                    owner_id: "u".to_owned(),
+                    volume_kind: "data".to_owned(),
+                },
+            ),
+            (
+                "nfs unsupported image type",
+                MutationCommand::DeleteVolume {
+                    volume_id: VolumeId::new("vol-bad").unwrap(),
+                    source_generation: version(5),
+                    expected_generation: version(4),
+                    backend_class: "nfs".to_owned(),
+                    nfs_mount_path: Some("/mnt/chv-shared".to_owned()),
+                    nfs_fsid: Some("0x1".to_owned()),
+                    image_type: Some("vmdk".to_owned()),
+                    migratable: Some(true),
+                    owner_id: "u".to_owned(),
+                    volume_kind: "data".to_owned(),
+                },
+            ),
+        ];
+        for (index, (label, command)) in invalid.into_iter().enumerate() {
+            let key = format!("del-invalid-{index}");
+            let error = service
+                .submit(volume_submission(command, &format!("op-{key}"), &key))
+                .expect_err(label);
+            assert!(
+                matches!(error, OperationServiceError::Invalid(_)),
+                "{label} must fail validation, got {error:?}"
+            );
+        }
+    }
+
+    fn adapt_nfs_delete_command(spec: &serde_json::Value) -> MutationCommand {
+        let nfs = spec.get("nfs").unwrap();
+        MutationCommand::DeleteVolume {
+            volume_id: VolumeId::new("vol-nfs-del").unwrap(),
+            source_generation: version(5),
+            expected_generation: version(4),
+            backend_class: "nfs".to_owned(),
+            nfs_mount_path: nfs
+                .get("mount_path")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned),
+            nfs_fsid: nfs.get("fsid").and_then(|v| v.as_str()).map(str::to_owned),
+            image_type: nfs
+                .get("image_type")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned),
+            migratable: nfs.get("migratable").and_then(|v| v.as_bool()),
+            owner_id: "u-operator".to_owned(),
+            volume_kind: "data".to_owned(),
+        }
     }
 }

@@ -2,7 +2,7 @@ use super::*;
 use cellhv_core_operations::{AuthorityActor, MutationCommand, OperationService, SubmitMutation};
 use cellhv_core_store::CoreStore;
 use cellhv_core_types::{
-    BootSpec, ComputeSpec, IdempotencyKey, ObservedPowerState, OperationRequestMetadata,
+    BootSpec, ComputeSpec, IdempotencyKey, ObservedPowerState, Operation, OperationRequestMetadata,
     RequestedPowerState, ResourceVersion, VmDefinition, VolumeId,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2124,5 +2124,272 @@ async fn different_volumes_do_not_share_vm_quarantine() {
     );
     assert!(!report.scheduled.contains(&OperationId::new("v2").unwrap()));
     executor.shutdown().await.unwrap();
+    stop(f).await;
+}
+
+fn submit_attach_volume(vm: &str, disk: &str, volume: &str, op: &str) -> SubmitMutation {
+    SubmitMutation {
+        operation_id: OperationId::new(op).unwrap(),
+        idempotency_scope: "test".into(),
+        idempotency_key: IdempotencyKey::new(op).unwrap(),
+        expected_vm_version: Some(ResourceVersion::ONE),
+        metadata: OperationRequestMetadata {
+            requested_by: "test-requester".to_owned(),
+            external_operation_id: "external-test".to_owned(),
+            request_unix_ms: 1_700_000_000_000,
+            legacy_generation: None,
+        },
+        command: MutationCommand::AttachVolume {
+            vm_id: VmId::new(vm).unwrap(),
+            attachment: cellhv_core_types::StorageAttachmentRef {
+                attachment_id: disk.to_owned(),
+                storage_ref: volume.to_owned(),
+                read_only: false,
+                size_bytes: None,
+                seed_from: None,
+                backend_class: None,
+                nfs_mount_path: None,
+                nfs_fsid: None,
+                image_type: None,
+                migratable: None,
+                direct: None,
+                locator: None,
+            },
+        },
+    }
+}
+
+fn submit_detach_volume(
+    vm: &str,
+    disk: &str,
+    volume: &str,
+    op: &str,
+    expected_vm_version: u64,
+) -> SubmitMutation {
+    SubmitMutation {
+        operation_id: OperationId::new(op).unwrap(),
+        idempotency_scope: "test".into(),
+        idempotency_key: IdempotencyKey::new(op).unwrap(),
+        expected_vm_version: Some(ResourceVersion::new(expected_vm_version).unwrap()),
+        metadata: OperationRequestMetadata {
+            requested_by: "test-requester".to_owned(),
+            external_operation_id: "external-test".to_owned(),
+            request_unix_ms: 1_700_000_000_000,
+            legacy_generation: None,
+        },
+        command: MutationCommand::DetachVolume {
+            vm_id: VmId::new(vm).unwrap(),
+            attachment_id: disk.to_owned(),
+            storage_ref: volume.to_owned(),
+        },
+    }
+}
+
+fn submit_delete_volume(volume: &str, op: &str) -> SubmitMutation {
+    SubmitMutation {
+        operation_id: OperationId::new(op).unwrap(),
+        idempotency_scope: "test".into(),
+        idempotency_key: IdempotencyKey::new(op).unwrap(),
+        expected_vm_version: None,
+        metadata: OperationRequestMetadata {
+            requested_by: "test-requester".to_owned(),
+            external_operation_id: "external-test".to_owned(),
+            request_unix_ms: 1_700_000_000_000,
+            legacy_generation: None,
+        },
+        command: MutationCommand::DeleteVolume {
+            volume_id: VolumeId::new(volume).unwrap(),
+            source_generation: ResourceVersion::new(5).unwrap(),
+            expected_generation: ResourceVersion::new(4).unwrap(),
+            backend_class: "local".to_owned(),
+            nfs_mount_path: None,
+            nfs_fsid: None,
+            image_type: None,
+            migratable: None,
+            owner_id: "u-operator".to_owned(),
+            volume_kind: "data".to_owned(),
+        },
+    }
+}
+
+#[test]
+fn lock_subjects_for_entry_is_canonical_for_multi_subject_commands() {
+    let source = VolumeId::new("vol-z").unwrap();
+    let target = VolumeId::new("vol-a").unwrap();
+    let command = MutationCommand::CloneVolume {
+        source_volume_id: source.clone(),
+        target_volume_id: target.clone(),
+        snapshot_name: "snap-1".to_owned(),
+        source_generation: ResourceVersion::new(3).unwrap(),
+    };
+    let request = serde_json::json!({
+        "command": serde_json::to_value(command).unwrap(),
+        "expected_vm_version": null,
+    });
+    let entry = OperationJournalEntry {
+        operation: Operation {
+            id: OperationId::new("clone-locks").unwrap(),
+            kind: cellhv_core_types::OperationKind::CloneVolume,
+            subject: OperationSubject::Volume(target.clone()),
+            status: cellhv_core_types::OperationStatus::Accepted,
+            request_fingerprint: "fingerprint".to_owned(),
+            attempt_count: 0,
+            max_attempts: 3,
+        },
+        request,
+        result: None,
+        error: None,
+        request_metadata: None,
+        recovery_assessment: None,
+    };
+    assert_eq!(
+        lock_subjects_for_entry(&entry),
+        vec![
+            OperationSubject::Volume(target),
+            OperationSubject::Volume(source),
+        ],
+        "the executor must acquire the same canonical sorted lock order"
+    );
+
+    let malformed = OperationJournalEntry {
+        operation: Operation {
+            id: OperationId::new("malformed-locks").unwrap(),
+            subject: OperationSubject::Vm(VmId::new("vm-a").unwrap()),
+            ..entry.operation.clone()
+        },
+        request: serde_json::json!({"not": "an envelope"}),
+        ..entry
+    };
+    assert_eq!(
+        lock_subjects_for_entry(&malformed),
+        vec![OperationSubject::Vm(VmId::new("vm-a").unwrap())],
+        "unparseable entries fall back to their journal subject"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn attach_detach_and_delete_serialize_on_shared_volume_lock() {
+    struct LockOverlapRuntime {
+        active: Mutex<std::collections::HashMap<OperationId, Vec<OperationSubject>>>,
+        overlaps: Mutex<Vec<String>>,
+        seen_locks: Mutex<std::collections::HashMap<String, Vec<OperationSubject>>>,
+        active_total: AtomicUsize,
+        max_total: AtomicUsize,
+    }
+    #[async_trait]
+    impl CoreVmRuntime for LockOverlapRuntime {
+        async fn execute(
+            &self,
+            op: OperationJournalEntry,
+        ) -> std::result::Result<Option<serde_json::Value>, RuntimeFailure> {
+            let request = CanonicalRequest::try_from_value(&op.request)
+                .expect("canonical request")
+                .expect("canonical envelope");
+            let locks = request.command.lock_subjects();
+            {
+                let mut active = self.active.lock().unwrap();
+                for (other_id, other_locks) in active.iter() {
+                    for lock in &locks {
+                        if other_locks.contains(lock) {
+                            self.overlaps.lock().unwrap().push(format!(
+                                "{} overlapped {} on {lock:?}",
+                                op.operation.id, other_id
+                            ));
+                        }
+                    }
+                }
+                active.insert(op.operation.id.clone(), locks.clone());
+            }
+            self.seen_locks
+                .lock()
+                .unwrap()
+                .insert(op.operation.id.to_string(), locks);
+            let total = self.active_total.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_total.fetch_max(total, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            self.active_total.fetch_sub(1, Ordering::SeqCst);
+            self.active.lock().unwrap().remove(&op.operation.id);
+            Ok(None)
+        }
+    }
+
+    let f = fixture();
+    f.authority
+        .submit(submit("vm-a", "create-vm"))
+        .await
+        .unwrap();
+    f.authority
+        .submit(submit_attach_volume(
+            "vm-a",
+            "disk-a",
+            "vol-a",
+            "attach-vol",
+        ))
+        .await
+        .unwrap();
+    f.authority
+        .submit(submit_detach_volume(
+            "vm-a",
+            "disk-a",
+            "vol-a",
+            "detach-vol",
+            2,
+        ))
+        .await
+        .unwrap();
+    f.authority
+        .submit(submit_delete_volume("vol-a", "delete-vol"))
+        .await
+        .unwrap();
+    let runtime = Arc::new(LockOverlapRuntime {
+        active: Mutex::new(std::collections::HashMap::new()),
+        overlaps: Mutex::new(Vec::new()),
+        seen_locks: Mutex::new(std::collections::HashMap::new()),
+        active_total: AtomicUsize::new(0),
+        max_total: AtomicUsize::new(0),
+    });
+    let executor = JournalExecutor::start(f.execution.clone(), runtime.clone(), 4, 8).unwrap();
+    executor.scan_ready().await.unwrap();
+    let report = executor.shutdown().await.unwrap();
+    assert_eq!(
+        report.completed, 4,
+        "all four operations complete: {report:?}"
+    );
+    assert!(report.failures.is_empty(), "{report:?}");
+    assert!(
+        runtime.overlaps.lock().unwrap().is_empty(),
+        "overlapping lock subjects must never execute concurrently: {:?}",
+        runtime.overlaps.lock().unwrap()
+    );
+    assert_eq!(
+        runtime.max_total.load(Ordering::SeqCst),
+        2,
+        "create (VM lock) and delete (volume lock) are disjoint and may run together"
+    );
+    let (attach_locks, detach_locks, delete_locks) = {
+        let seen = runtime.seen_locks.lock().unwrap();
+        (
+            seen.get("attach-vol").cloned(),
+            seen.get("detach-vol").cloned(),
+            seen.get("delete-vol").cloned(),
+        )
+    };
+    let vm = OperationSubject::Vm(VmId::new("vm-a").unwrap());
+    let volume = OperationSubject::Volume(VolumeId::new("vol-a").unwrap());
+    assert_eq!(
+        attach_locks,
+        Some(vec![vm.clone(), volume.clone()]),
+        "attach must lock both its VM and backing volume"
+    );
+    assert_eq!(
+        detach_locks,
+        Some(vec![vm, volume.clone()]),
+        "detach must lock both its VM and backing volume"
+    );
+    assert_eq!(
+        delete_locks,
+        Some(vec![volume]),
+        "delete locks the volume and serializes against attach/detach"
+    );
     stop(f).await;
 }

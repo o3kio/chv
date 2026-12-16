@@ -930,6 +930,75 @@ grep -n '<mac>' /var/lib/chv/nwd/dhcp/dnsmasq-<network>.hosts
 kill -HUP "$(cat /run/chv/nwd/dnsmasq-<network>.pid)"
 ```
 
+### Standalone Volume Delete on Core-Managed Nodes (#1080)
+
+`chvctl volume delete <volume_id>` (or `POST /v1/volumes/delete`) targets
+standalone `volume_kind = 'data'` volumes. On a core-managed node the
+accepted `DeleteVolume` operation is now executed by Core rather than
+refused at the agent: the operation travels as a volume-subject Core command
+(operation kind `delete_volume`, added by additive migration 0008) after the
+control plane re-validates durable `owner_id`/`volume_kind` provenance, the
+live NFS lease gate, fresh NFS export facts, and the expected generation.
+Before any agent RPC the dispatcher also rechecks the durable
+`volume_desired_state` tombstone (`desired_status='Deleting'`, tombstone
+generation matching the operation and strictly newer than the caller's
+`expected_generation`); a missing/mismatched tombstone refuses pre-send.
+The agent/runtime re-checks the same provenance and fails closed on **any**
+durable attachment (including a stopped VM's attachment), cached volume
+handle, in-memory VM side-effect ownership, pending/unreleased NFS lease
+authority, or live local open. It also requires the caller's positive
+`expected_generation` to equal this node's authoritative last-observed volume
+generation before any close/lease/destroy side effect; an absent observation
+fails closed, the creation/attach backfill (`ObserveVolumeGeneration`) is
+targeted, node-bound, monotonic, and cleared on a node identity switch, and
+legacy-mode backfill seeds both cache views. Core attach/detach operations
+lock both their VM and backing-volume subjects in canonical sorted order, so
+a same-volume delete serializes with them without deadlock. The NFS lease is
+released with `reason=volume_delete` and must be confirmed absent (no live
+open or cached epoch) before stord unlinks/destroys; stord itself refuses open
+sessions and held lease witnesses with typed `VOLUME_IN_USE`, rejects paths
+outside the configured allowlist (including symlink escapes), treats an
+already-missing local/LVM artifact as idempotent success, and keeps
+iscsi/ceph destroy a loud refusal.
+
+Scope limits: this is **delete-only** for core-managed nodes. `chvctl volume
+create` remains refused on core-managed nodes
+(`volume create is not supported on core-managed nodes`), and VM-created
+embedded disks have NULL `volume_kind` so the DP6 guard still refuses them.
+VM delete still detaches and **retains** disks by default — it never deletes
+volumes implicitly. Legacy rows with NULL `owner_id` or non-`data` kind fail
+closed at dispatch.
+
+Operational checks:
+
+```bash
+# Inspect the tombstone/operation state (rows are retained by design)
+sqlite3 "file:/var/lib/chv/controlplane.db?mode=ro" \
+  "SELECT operation_id, operation_type, status, error_code, error_message \
+   FROM operations WHERE operation_type='DeleteVolume' AND resource_id='<volume_id>';"
+sqlite3 "file:/var/lib/chv/controlplane.db?mode=ro" \
+  "SELECT desired_status, desired_generation FROM volume_desired_state \
+   WHERE volume_id='<volume_id>';"
+sqlite3 "file:/var/lib/chv/controlplane.db?mode=ro" \
+  "SELECT observed_generation, runtime_status, attached_vm_id \
+   FROM volume_observed_state WHERE volume_id='<volume_id>';"
+# Node side: stord destroy/refusal evidence
+journalctl -u chv-stord -n 200 | grep -iE "destroy|VOLUME_IN_USE|nfs|lease"
+```
+
+A terminal `Succeeded` delete leaves the volume rows as tombstones for task
+history/idempotent replay while `chvctl volume list` hides it; a terminal
+`Failed` delete leaves the volume visible for inspection. Refusals such as an
+open/attached session or unreleased NFS lease are safe: the backing artifact
+survives.
+
+**High-risk data-deletion and rollback:** once stord destroys the backing file
+or LV, the data is irreversibly gone. Migration 0008 is roll-forward only;
+older control-plane binaries cannot read the v8 schema, so a binary rollback
+requires restoring a pre-0008 control-plane DB backup. Restoring rows does not
+restore already-reclaimed artifacts. Re-verify node storage state before
+retrying or cleaning up manually.
+
 ### Stale Agent VM Fragment Retired at Startup (#1070)
 
 A core-managed agent no longer keeps re-reporting a VM fragment that exists only
@@ -1636,8 +1705,9 @@ was observed and how it was verified — it is recorded in the journal.
 
 ### Lost Terminal Ack (automatic Core journal reconciliation, #947)
 
-`SnapshotVolume`, `CloneVolume`, and `SnapshotVm` execute asynchronously in the
-node's Core executor, so the dispatch ack only reports `in_progress`. If the
+`SnapshotVolume`, `CloneVolume`, `DeleteVolume` (#1080), and `SnapshotVm`
+execute asynchronously in the node's Core executor, so the dispatch ack only
+reports `in_progress`. If the
 terminal ack is lost (agent crash, dropped connection, control-plane restart),
 the operation used to stay `RetryPending` with its `snapshot_op` marker set
 forever. The execution poll now reads the node's journal through the read-only
@@ -1646,8 +1716,8 @@ forever. The execution poll now reads the node's journal through the read-only
 - **Positively identified terminal row** (`succeeded`/`failed`/`unsupported`):
   the control-plane operation is terminalised with the same status, error code,
   and side effects as a terminal ack (volume topology, clone target
-  discard/retention, `snapshot_op` cleared only at the matching ownership,
-  resized capacity). Both the ack and the status read use the guarded
+  discard/retention, `DeleteVolume` tombstone/observed-state convergence,
+  `snapshot_op` cleared only at the matching ownership, resized capacity). Both the ack and the status read use the guarded
   (`ActiveOnly`) transition, so a late ack cannot overwrite an already
   terminal row (`NODE_REMOVED`, `Stale`, or a status the observation applied)
   and only the writer that wins the transition applies the destructive side

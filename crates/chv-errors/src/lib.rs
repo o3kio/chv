@@ -154,6 +154,14 @@ pub enum ChvError {
     #[error("snapshot source volume {volume_id} is in use: {reason}")]
     SnapshotInUse { volume_id: String, reason: String },
 
+    /// #1080 volume delete refusal: the volume still has a live attachment,
+    /// pending session, or unconfirmed lease authority, so its backing store
+    /// must not be destroyed. Maps to `VOLUME_IN_USE` (gRPC `ABORTED`),
+    /// distinct from `SNAPSHOT_IN_USE` so callers can tell copy refusal from
+    /// destructive-action refusal.
+    #[error("volume {volume_id} is in use: {reason}")]
+    VolumeInUse { volume_id: String, reason: String },
+
     /// E04 snapshot refusal: the backend cannot produce a snapshot (for
     /// example a remote class). Maps to `SNAPSHOT_UNSUPPORTED_BACKEND` (HTTP
     /// 501, gRPC `UNIMPLEMENTED`).
@@ -314,6 +322,7 @@ impl ErrorCode {
     pub const CORE_OPERATION_PENDING: &str = "CORE_OPERATION_PENDING";
     pub const BOOT_DID_NOT_EXECUTE: &str = "BOOT_DID_NOT_EXECUTE";
     pub const SNAPSHOT_IN_USE: &str = "SNAPSHOT_IN_USE";
+    pub const VOLUME_IN_USE: &str = "VOLUME_IN_USE";
     pub const SNAPSHOT_UNSUPPORTED_BACKEND: &str = "SNAPSHOT_UNSUPPORTED_BACKEND";
     pub const CLONE_CAPACITY: &str = "CLONE_CAPACITY";
     pub const OPERATION_IN_DOUBT: &str = "OPERATION_IN_DOUBT";
@@ -362,6 +371,7 @@ impl ChvError {
             ChvError::CoreOperationPending { .. } => ErrorCode::CORE_OPERATION_PENDING,
             ChvError::BootDidNotExecute { .. } => ErrorCode::BOOT_DID_NOT_EXECUTE,
             ChvError::SnapshotInUse { .. } => ErrorCode::SNAPSHOT_IN_USE,
+            ChvError::VolumeInUse { .. } => ErrorCode::VOLUME_IN_USE,
             ChvError::SnapshotUnsupportedBackend { .. } => ErrorCode::SNAPSHOT_UNSUPPORTED_BACKEND,
             ChvError::CloneCapacity { .. } => ErrorCode::CLONE_CAPACITY,
             ChvError::OperationInDoubt { .. } => ErrorCode::OPERATION_IN_DOUBT,
@@ -500,6 +510,9 @@ impl From<ChvError> for tonic::Status {
                 status
             }
             ChvError::SnapshotInUse { volume_id, reason } => {
+                tonic::Status::aborted(format!("{volume_id}: {reason}"))
+            }
+            ChvError::VolumeInUse { volume_id, reason } => {
                 tonic::Status::aborted(format!("{volume_id}: {reason}"))
             }
             ChvError::BootDidNotExecute { vm_id, detail } => {
@@ -735,6 +748,19 @@ mod tests {
         };
         assert_eq!(in_use.error_code(), ErrorCode::SNAPSHOT_IN_USE);
         assert_eq!(tonic::Status::from(in_use).code(), tonic::Code::Aborted);
+
+        // #1080: volume-delete refusal keeps a distinct code from the
+        // snapshot copy refusal while mapping to the same gRPC class.
+        let volume_in_use = ChvError::VolumeInUse {
+            volume_id: "vol-a".to_string(),
+            reason: "attached to a VM".to_string(),
+        };
+        assert_eq!(volume_in_use.error_code(), ErrorCode::VOLUME_IN_USE);
+        assert_eq!(volume_in_use.error_code(), "VOLUME_IN_USE");
+        assert_eq!(
+            tonic::Status::from(volume_in_use).code(),
+            tonic::Code::Aborted
+        );
 
         let unsupported = ChvError::SnapshotUnsupportedBackend {
             volume_id: "vol-a".to_string(),

@@ -335,10 +335,10 @@ message CreateVolumeRequest {
 // `backend_class` = local = the NULL-class discipline (never
 // materialized as the string "local"). The agent handler closes any
 // cached stord handle, destroys the backing store, and evicts its
-// cache entry; it fails closed with `unimplemented` in core-managed
-// mode (DP10, the #378/#495 single-writer posture). Dead-but-live
-// with this PR: no producer journals a `DeleteVolume` operation until
-// the BFF route lands (PR 2).
+// cache entry. On core-managed nodes the agent translates this request
+// into a durable Core `DeleteVolume` operation (#1080) and reports the
+// executor outcome through the normal ack/replay lifecycle; standalone
+// volume create remains refused in core-managed mode (DP10).
 message DeleteVolumeRequest {
   RequestMeta meta = 1;
   string node_id = 2;
@@ -359,6 +359,14 @@ message DeleteVolumeRequest {
   // agent requires equality with the generation it last observed before
   // unlinking the backing store. Zero is refused (no expected value).
   uint64 expected_generation = 6;
+  // #1080: durable ownership provenance from `volumes.owner_id`. Core-managed
+  // standalone volume deletion fails closed unless this is a non-empty safe
+  // identifier; the legacy non-core handler ignores it.
+  string owner_id = 7;
+  // #1080: durable kind provenance from `volumes.volume_kind`. Core-managed
+  // deletion is delete-only for standalone data volumes and fails closed unless
+  // this is exactly "data"; the legacy non-core handler ignores it.
+  string volume_kind = 8;
 }
 
 // #355 (design docs/design/issue-355-network-policy-dispatch.md, §3
@@ -1113,8 +1121,9 @@ message ResolveInspectRequiredOperationRequest {
 //
 // The control plane cannot read an agent's Core journal over the normal ack
 // path, so a lost terminal ack leaves a `SnapshotVolume`/`CloneVolume`/
-// `SnapshotVm` operation non-terminal indefinitely. `GetOperationStatus` closes
-// that observation gap for exactly these three operation kinds.
+// `DeleteVolume`/`SnapshotVm` operation non-terminal indefinitely.
+// `GetOperationStatus` closes that observation gap for exactly these four
+// operation kinds.
 //
 // The caller supplies the same persisted identity the dispatch used — the
 // control-plane operation id (`meta.operation_id`), the target node
@@ -1129,6 +1138,7 @@ enum CoreOperationKind {
   CORE_OPERATION_KIND_SNAPSHOT_VOLUME = 1;
   CORE_OPERATION_KIND_CLONE_VOLUME = 2;
   CORE_OPERATION_KIND_SNAPSHOT_VM = 3;
+  CORE_OPERATION_KIND_DELETE_VOLUME = 4;
 }
 
 // Journal-derived state of one Core operation.
@@ -1170,7 +1180,8 @@ message GetOperationStatusRequest {
   CoreOperationKind kind = 2;
   // Journal subject, matching the dispatch's journaling subject exactly: the
   // SOURCE volume for `SNAPSHOT_VOLUME`, the TARGET volume for
-  // `CLONE_VOLUME` (never the clone source), and the VM for `SNAPSHOT_VM`.
+  // `CLONE_VOLUME` (never the clone source), the deleted volume for
+  // `DELETE_VOLUME`, and the VM for `SNAPSHOT_VM`.
   // The Core operation id is derived from it in the agent; it is never
   // accepted from the caller.
   string subject_id = 3;
