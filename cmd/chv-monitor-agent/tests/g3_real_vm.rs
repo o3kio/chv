@@ -1,3 +1,10 @@
+#![allow(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unwrap_used,
+    reason = "integration test code"
+)]
+
 //! G3 gate evidence: the optional guest monitoring agent on a REAL VM.
 //!
 //! Env-gated (CI has no KVM; the real-host record lives in

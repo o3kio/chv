@@ -2,7 +2,7 @@
 
 **Date:** 2026-10-09  
 **Status:** Proposed  
-**Authority:** ADR-009, ADR-016, ADR-017, ADR-002-WebUI
+**Authority:** ADR-009, ADR-016, ADR-017, ADR-044
 
 ## Context
 

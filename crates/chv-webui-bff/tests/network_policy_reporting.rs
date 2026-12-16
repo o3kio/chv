@@ -1,3 +1,9 @@
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "integration test code"
+)]
+
 //! Integration tests for `POST /v1/networks/update` policy reporting
 //! (issue kubedoio/chv#355).
 //!

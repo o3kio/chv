@@ -13,7 +13,7 @@ fn service(dir: &tempfile::TempDir) -> OperationService {
         &dir.path().join("core.db"),
         &HostIdentity {
             id: HostId::new("host-1").unwrap(),
-            resource_version: ResourceVersion::new(1).unwrap(),
+            resource_version: ResourceVersion::ONE,
         },
     )
     .unwrap()

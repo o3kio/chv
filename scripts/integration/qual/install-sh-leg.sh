@@ -11,9 +11,10 @@
 #
 # What it proves, on a clean debootstrap+nspawn container:
 #   1. install.sh completes end-to-end (rc=0) from a release tarball.
-#   2. The units it writes to /etc/systemd/system/ are byte-identical to the
-#      canonical units shipped in the tarball's systemd/ (packaging/systemd/
-#      is the source of truth) — no stale embedded copies.
+#   2. The units it installs into /usr/lib/systemd/system/ are byte-identical
+#      to the canonical units shipped in the tarball's systemd/
+#      (packaging/systemd/ is the source of truth) — no stale embedded copies
+#      and no /etc/systemd/system shadow that would outlive package upgrades.
 #   3. The tmpfiles entry is installed and applied (/run/netns root:chv 0770).
 #   4. Storage/agent directory ownership matches the deb postinst contract
 #      (#323): /var/lib/chv/storage* chv:chv-stord 0770, agent/vms.
@@ -125,10 +126,15 @@ echo "INSTALL_RC=\$?" >> "\$out"
 sleep 15
 echo "=== units ===" >> "\$out"
 for u in chv-controlplane chv-agent chv-stord chv-nwd; do
-  if diff -q "/etc/systemd/system/\${u}.service" "/root/${TARBALL_NAME}/systemd/\${u}.service" >/dev/null 2>&1; then
+  if diff -q "/usr/lib/systemd/system/\${u}.service" "/root/${TARBALL_NAME}/systemd/\${u}.service" >/dev/null 2>&1; then
     echo "UNIT-IDENTICAL \${u}" >> "\$out"
   else
     echo "UNIT-DIFFERS \${u}" >> "\$out"
+  fi
+  if [ -e "/etc/systemd/system/\${u}.service" ]; then
+    echo "UNIT-ETC-SHADOW \${u}" >> "\$out"
+  else
+    echo "UNIT-NO-ETC-SHADOW \${u}" >> "\$out"
   fi
   systemctl show "\$u" -p ActiveState -p SubState -p Result -p NRestarts --no-pager | sed "s/^/\${u} /" >> "\$out"
 done
@@ -247,6 +253,8 @@ assert_contains "install.sh completed with rc=0" "$RESULTS_TEXT" "INSTALL_RC=0"
 for u in chv-controlplane chv-agent chv-stord chv-nwd; do
     assert_contains "unit ${u} byte-identical to the tarball's canonical unit" \
         "$RESULTS_TEXT" "UNIT-IDENTICAL ${u}"
+    assert_contains "unit ${u} has no /etc shadow" \
+        "$RESULTS_TEXT" "UNIT-NO-ETC-SHADOW ${u}"
     assert_contains "unit ${u} active" "$RESULTS_TEXT" "${u} ActiveState=active"
     assert_contains "unit ${u} running (not crash-looping)" "$RESULTS_TEXT" "${u} SubState=running"
     assert_contains "unit ${u} zero restarts" "$RESULTS_TEXT" "${u} NRestarts=0"
@@ -287,6 +295,8 @@ assert_not_contains "no plaintext credential storage (#335)" \
 
 assert_not_contains "no unit diverged from the canonical copies" \
     "$RESULTS_TEXT" "UNIT-DIFFERS"
+assert_not_contains "no tarball unit shadows a future package unit from /etc" \
+    "$RESULTS_TEXT" "UNIT-ETC-SHADOW"
 
 qual_info "full results transcript: ${RESULTS}"
 qual_summary "install-sh-leg"

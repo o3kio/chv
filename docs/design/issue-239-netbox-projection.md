@@ -43,8 +43,8 @@ every reference was verified once.
 
 The Architecture Designer is a WebUI feature shipped in Phases 0–7
 (`docs/specs/architecture-designer/README.md`). It is intentionally narrower
-than a TOSCA engine (ADR-006) and keeps a **hard separation between desired
-topology and live fleet state** (ADR-005). The pipeline today:
+than a TOSCA engine (ADR-042) and keeps a **hard separation between desired
+topology and live fleet state** (ADR-041). The pipeline today:
 
 ```text
 CHVArchitecture YAML (desired)

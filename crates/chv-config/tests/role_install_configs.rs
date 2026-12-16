@@ -1,3 +1,5 @@
+#![allow(clippy::expect_used, reason = "integration test code")]
+
 //! Contract test for the multi-host TOMLs emitted by `scripts/install.sh`.
 //!
 //! The shell renderer calls the exact functions the role installer uses, then

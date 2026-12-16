@@ -22,6 +22,10 @@ use tracing::info;
 /// restrict access at the network layer (issue #657).
 const DEFAULT_METRICS_BIND: &str = "127.0.0.1:9101";
 
+#[allow(
+    clippy::print_stdout,
+    reason = "CLI --version output is part of the daemon operator interface"
+)]
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Capture the true process start before any work so the metrics listener
@@ -46,9 +50,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Rustls 0.23.48 deprecates the ring provider only to prefer a
     // post-quantum-capable one; ring remains the workspace-wide choice.
     #[allow(deprecated)]
-    rustls::crypto::ring::default_provider()
+    if rustls::crypto::ring::default_provider()
         .install_default()
-        .expect("Failed to install rustls ring crypto provider");
+        .is_err()
+    {
+        return Err("failed to install rustls ring crypto provider".into());
+    }
 
     let config_path = std::env::args().nth(1).map(PathBuf::from);
     let config = load_stord_config(config_path.as_deref())?;

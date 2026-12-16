@@ -290,6 +290,21 @@ if [ -x /usr/bin/chv-agent ]; then
     done
 fi
 
+# #1078: older CHV tarballs installed units into /etc/systemd/system, which
+# outranks the package-owned /usr/lib/systemd/system copies. Remove only
+# byte-identical installer-managed legacy units; operator-modified units are
+# preserved and reported. The helper ships inside each package so this does
+# not depend on the other CHV package being installed.
+for _chv_unit_cleanup in \
+    /usr/lib/chv/chv-controlplane/chv-clean-legacy-units.sh \
+    /usr/lib/chv/chv-node/chv-clean-legacy-units.sh
+do
+    if [ -x "$_chv_unit_cleanup" ]; then
+        "$_chv_unit_cleanup" || true
+        break
+    fi
+done
+
 # Reload systemd so new service files are recognized
 if command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload 2>/dev/null || true

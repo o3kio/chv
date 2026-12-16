@@ -679,6 +679,153 @@ install_artifacts() {
 # systemd units are installed verbatim from the tarball — the single source
 # of truth install.sh also uses (packaging/systemd/, mirrored into the
 # release tarball's systemd/).
+# -----------------------------------------------------------------------------
+# systemd unit layout (#1078)
+# -----------------------------------------------------------------------------
+# The tarball leg must not write /etc/systemd/system: those copies outrank the
+# package-owned vendor units forever. Install to the vendor dir and remove
+# only pristine legacy /etc copies; operator-modified units are preserved.
+QUICK_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
+CHV_TMPFILES_DIR="${CHV_TMPFILES_DIR:-/usr/lib/tmpfiles.d}"
+CHV_SYSTEMD_ETC_DIR="${CHV_SYSTEMD_ETC_DIR:-${CHV_HOST_ETC}/systemd/system}"
+export CHV_SYSTEMD_ETC_DIR CHV_TMPFILES_DIR
+CHV_SYSTEMD_UNIT_LAYOUT_LIB=""
+
+chv_load_systemd_unit_layout() {
+    local search_dir="${1:-}" candidate
+    [ -n "$CHV_SYSTEMD_UNIT_LAYOUT_LIB" ] && return 0
+    for candidate in \
+        "${search_dir:+${search_dir}/lib/systemd-unit-layout.sh}" \
+        "${QUICK_SCRIPT_DIR}/lib/systemd-unit-layout.sh" \
+        "${QUICK_SCRIPT_DIR}/../packaging/scripts/lib/systemd-unit-layout.sh" \
+        "${CHV_SYSTEMD_STATE_DIR:-/usr/local/share/chv/systemd}/systemd-unit-layout.sh"
+    do
+        [ -n "$candidate" ] || continue
+        if [ -f "$candidate" ]; then
+            CHV_SYSTEMD_UNIT_LAYOUT_LIB="$candidate"
+            # shellcheck source=/dev/null
+            . "$candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Fallback for release tarballs that predate the helper: keep the fixed
+# vendor layout and remove only /etc copies byte-identical to the canonical
+# units being installed.
+# Fallback package-ownership check for an old tarball with no helper. Mirrors
+# the helper's usrmerge handling so package-managed vendor units are not
+# overwritten just because the release predates the shared library.
+chv_path_owned_by_package_fallback() {
+    local path="$1" candidate alt="" real=""
+    case "$path" in
+        /usr/lib/*) alt="/lib/${path#/usr/lib/}" ;;
+        /lib/*) alt="/usr/lib/${path#/lib/}" ;;
+        /usr/lib64/*) alt="/lib64/${path#/usr/lib64/}" ;;
+        /lib64/*) alt="/usr/lib64/${path#/lib64/}" ;;
+    esac
+    if command -v readlink >/dev/null 2>&1; then
+        real="$(readlink -f "$path" 2>/dev/null || true)"
+    fi
+    for candidate in "$path" "$alt" "$real"; do
+        [ -n "$candidate" ] || continue
+        if command -v dpkg-query >/dev/null 2>&1 \
+            && dpkg-query -S "$candidate" >/dev/null 2>&1; then
+            return 0
+        fi
+        if command -v rpm >/dev/null 2>&1 \
+            && rpm -qf "$candidate" >/dev/null 2>&1; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+chv_install_units_vendor_fallback() {
+    local src="$1" unit vendor state vendor_path
+    vendor="${CHV_SYSTEMD_VENDOR_DIR:-/usr/lib/systemd/system}"
+    state="${CHV_SYSTEMD_STATE_DIR:-/usr/local/share/chv/systemd}"
+    case "$state" in
+        ""|/)
+            warn "refusing to use unsafe state directory '${state}'"
+            return 1
+            ;;
+    esac
+    mkdir -p "$vendor" "$state" || return 1
+    for unit in chv-controlplane chv-agent chv-stord chv-nwd; do
+        [ -f "${src}/${unit}.service" ] || return 1
+        install -m 0644 "${src}/${unit}.service" "${state}/${unit}.service" || return 1
+        vendor_path="${vendor}/${unit}.service"
+        if [ -L "$vendor_path" ]; then
+            warn "${vendor_path} is a symlink; leaving it in place"
+            continue
+        fi
+        if [ -e "$vendor_path" ] \
+            && chv_path_owned_by_package_fallback "$vendor_path"; then
+            info "leaving package-owned ${vendor_path} in place"
+            continue
+        fi
+        install -m 0644 "${src}/${unit}.service" "$vendor_path" || return 1
+    done
+    return 0
+}
+
+chv_remove_legacy_etc_units_fallback() {
+    local src="$1" unit etc path
+    etc="${CHV_SYSTEMD_ETC_DIR:-/etc/systemd/system}"
+    for unit in chv-controlplane chv-agent chv-stord chv-nwd; do
+        path="${etc}/${unit}.service"
+        [ -f "$path" ] || continue
+        [ ! -L "$path" ] || continue
+        if chv_path_owned_by_package_fallback "$path"; then
+            warn "${path} is package-owned; leaving it in place"
+            continue
+        fi
+        if [ -f "${src}/${unit}.service" ] && cmp -s "$path" "${src}/${unit}.service"; then
+            rm -f "$path"
+        else
+            warn "${path} is not a pristine CHV unit; preserving the local unit (it overrides the packaged unit)"
+        fi
+    done
+    return 0
+}
+
+chv_remove_state_dir_fallback() {
+    local state="${1:-}"
+    case "$state" in
+        ""|/)
+            warn "refusing to remove unsafe state directory '${state}'"
+            return 0
+            ;;
+    esac
+    rm -rf -- "$state" 2>/dev/null \
+        || warn "could not remove ${state}"
+}
+
+install_tarball_systemd_units() {
+    local extract_dir="$1"
+    info "Installing systemd units (packaged units, verbatim)..."
+    if chv_load_systemd_unit_layout "$extract_dir"; then
+        chv_install_tarball_units "${extract_dir}/systemd" "$CHV_SYSTEMD_UNIT_LAYOUT_LIB" \
+            || fatal "failed to install canonical systemd units into ${CHV_SYSTEMD_VENDOR_DIR:-/usr/lib/systemd/system}"
+        chv_remove_legacy_etc_units || true
+    else
+        warn "systemd unit layout helper not found in the release; using the non-shadowing vendor layout"
+        chv_install_units_vendor_fallback "${extract_dir}/systemd" \
+            || fatal "failed to install canonical systemd units into ${CHV_SYSTEMD_VENDOR_DIR:-/usr/lib/systemd/system}"
+        chv_remove_legacy_etc_units_fallback "${extract_dir}/systemd"
+    fi
+    mkdir -p "$CHV_TMPFILES_DIR"
+    install -m 0644 "${extract_dir}/tmpfiles/chv-node.conf" "${CHV_TMPFILES_DIR}/chv-node.conf"
+    if ! systemd-tmpfiles --create "${CHV_TMPFILES_DIR}/chv-node.conf" >/dev/null 2>&1; then
+        fatal "systemd-tmpfiles --create failed for chv-node.conf; the chv-nwd unit cannot start without /run/netns."
+    fi
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload
+    fi
+}
+
 install_artifacts_tarball() {
     info "Installing from release tarball..."
     local extract_dir="${WORK_DIR}/chv-${VERSION}-linux-${CHV_ARCH}"
@@ -763,16 +910,7 @@ install_artifacts_tarball() {
         warn "Release tarball carries no monitoring-migrations/; monitoring store stays degraded."
     fi
 
-    info "Installing systemd units (packaged units, verbatim)..."
-    local unit
-    for unit in chv-controlplane chv-agent chv-stord chv-nwd; do
-        install -m 0644 "${extract_dir}/systemd/${unit}.service" /etc/systemd/system/
-    done
-    install -m 0644 "${extract_dir}/tmpfiles/chv-node.conf" /usr/lib/tmpfiles.d/chv-node.conf
-    if ! systemd-tmpfiles --create /usr/lib/tmpfiles.d/chv-node.conf >/dev/null 2>&1; then
-        fatal "systemd-tmpfiles --create failed for chv-node.conf; the chv-nwd unit cannot start without /run/netns."
-    fi
-    systemctl daemon-reload
+    install_tarball_systemd_units "$extract_dir"
 }
 
 # -----------------------------------------------------------------------------
@@ -2402,11 +2540,28 @@ uninstall() {
     info "Removing binaries, units, and shared trees..."
     rm -f /usr/bin/chv-controlplane /usr/bin/chv-agent \
           /usr/bin/chv-stord /usr/bin/chv-nwd /usr/bin/chvctl
-    rm -f /etc/systemd/system/chv-controlplane.service \
-          /etc/systemd/system/chv-agent.service \
-          /etc/systemd/system/chv-stord.service \
-          /etc/systemd/system/chv-nwd.service
-    rm -f /usr/lib/tmpfiles.d/chv-node.conf
+    # Remove tarball-owned vendor units and pristine legacy /etc copies.
+    # Operator-modified /etc units are local configuration and survive.
+    if chv_load_systemd_unit_layout; then
+        chv_remove_tarball_units || true
+        chv_remove_legacy_etc_units || true
+    else
+        local unit unit_path
+        for unit in chv-controlplane chv-agent chv-stord chv-nwd; do
+            unit_path="${CHV_SYSTEMD_VENDOR_DIR:-/usr/lib/systemd/system}/${unit}.service"
+            [ -f "$unit_path" ] || continue
+            [ ! -L "$unit_path" ] || continue
+            if chv_path_owned_by_package_fallback "$unit_path"; then
+                warn "${unit_path} is package-owned; leaving it in place"
+                continue
+            fi
+            rm -f "$unit_path"
+        done
+        chv_remove_state_dir_fallback \
+            "${CHV_SYSTEMD_STATE_DIR:-/usr/local/share/chv/systemd}"
+        warn "systemd unit layout helper unavailable; leaving legacy /etc/systemd/system/chv-*.service units untouched"
+    fi
+    rm -f "${CHV_TMPFILES_DIR}/chv-node.conf"
     rm -rf /usr/share/chv
     # scripts/install.sh (the qualified layout) additionally owns the UI
     # tree, the migrations directory, and an nginx site. Removing only the
@@ -2417,7 +2572,9 @@ uninstall() {
     if cmd_exists systemctl && systemctl is-active --quiet nginx 2>/dev/null; then
         systemctl reload nginx 2>/dev/null || true
     fi
-    systemctl daemon-reload
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload
+    fi
     # A stopped agent that had to be SIGKILLed (or crashed) stays in systemd's
     # in-memory "failed" set after its unit file is removed; clear it so a
     # documented complete removal leaves no CHV unit state behind.

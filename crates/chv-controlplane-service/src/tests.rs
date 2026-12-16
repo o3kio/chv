@@ -1778,6 +1778,104 @@ async fn test_report_node_state_auto_creates_missing_node_row() {
 }
 
 #[tokio::test]
+async fn test_report_volume_state_persists_and_validates_attachment_identity() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let service = TelemetryServiceImplementation::new(
+        NodeRepository::new(pool.clone()),
+        ObservedStateRepository::new(pool.clone()),
+        EventRepository::new(pool.clone()),
+        AlertRepository::new(pool.clone()),
+    );
+    sqlx::query(
+        "INSERT INTO nodes (node_id, hostname, display_name) \
+         VALUES ('node-vol-telemetry', 'host', 'host')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO vms (vm_id, node_id, display_name) \
+         VALUES ('vm-vol-telemetry', 'node-vol-telemetry', 'vm')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO volumes (volume_id, node_id, display_name, capacity_bytes) \
+         VALUES ('vol-telemetry', 'node-vol-telemetry', 'vol', 1024)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let report = |runtime_status: &str, observed_generation: &str, attached_vm_id: &str| {
+        proto::VolumeStateReport {
+            node_id: "node-vol-telemetry".into(),
+            volume_id: "vol-telemetry".into(),
+            runtime_status: runtime_status.into(),
+            observed_generation: observed_generation.into(),
+            health_status: "healthy".into(),
+            last_error: String::new(),
+            reported_unix_ms: 1_710_000_000_000,
+            attached_vm_id: attached_vm_id.into(),
+        }
+    };
+
+    // Empty is the additive old-agent/unknown value.
+    service
+        .report_volume_state(report("Available", "7", ""))
+        .await
+        .expect("empty attachment identity must remain accepted");
+    let attached: Option<String> = sqlx::query_scalar(
+        "SELECT attached_vm_id FROM volume_observed_state WHERE volume_id = 'vol-telemetry'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(attached, None);
+
+    // A valid non-empty identity is persisted, not hardcoded to NULL.
+    service
+        .report_volume_state(report("Attached", "8", "vm-vol-telemetry"))
+        .await
+        .expect("valid attachment identity must persist");
+    let observed: (i64, String, Option<String>) = sqlx::query_as(
+        "SELECT observed_generation, runtime_status, attached_vm_id \
+         FROM volume_observed_state WHERE volume_id = 'vol-telemetry'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(observed.0, 8);
+    assert_eq!(observed.1, "Attached");
+    assert_eq!(observed.2.as_deref(), Some("vm-vol-telemetry"));
+
+    // A malformed non-empty identity is a caller error and must not mutate
+    // the last valid observation. Cover both whitespace-only and an id over
+    // ResourceId's 32-byte limit.
+    for invalid in ["   ", "vm-12345678901234567890123456789012345"] {
+        let err = service
+            .report_volume_state(report("Attached", "9", invalid))
+            .await
+            .expect_err("a non-empty invalid VM id must be rejected");
+        assert!(
+            matches!(err, ControlPlaneServiceError::InvalidArgument(ref message) if message.contains("attached_vm_id")),
+            "unexpected error: {err:?}"
+        );
+    }
+    let observed_after: (i64, Option<String>) = sqlx::query_as(
+        "SELECT observed_generation, attached_vm_id \
+         FROM volume_observed_state WHERE volume_id = 'vol-telemetry'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(observed_after.0, 8);
+    assert_eq!(observed_after.1.as_deref(), Some("vm-vol-telemetry"));
+}
+
+#[tokio::test]
 async fn test_report_network_state_for_unknown_network_is_ok_and_writes_nothing() {
     let test_db = chv_controlplane_store::test_util::TestDb::new().await;
     let pool = test_db.pool.clone();
@@ -4092,6 +4190,7 @@ async fn removed_node_rejects_its_old_identity_and_volume_network_reports() {
             health_status: "healthy".into(),
             last_error: String::new(),
             reported_unix_ms: 3_000,
+            attached_vm_id: String::new(),
         })
         .await;
     assert!(
@@ -6704,10 +6803,12 @@ async fn test_detach_volume_clears_attached_vm_id() {
     let pool = test_db.pool.clone();
     sqlx::query("INSERT INTO nodes (node_id, hostname, display_name) VALUES ('node-detach', 'host', 'host')")
         .execute(&pool).await.unwrap();
-    sqlx::query("INSERT INTO vms (vm_id, display_name) VALUES ('vm-detach', 'vm-detach')")
-        .execute(&pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "INSERT INTO vms (vm_id, display_name, node_id) VALUES ('vm-detach', 'vm-detach', 'node-detach')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     sqlx::query(
         "INSERT INTO volumes (volume_id, node_id, display_name, capacity_bytes) VALUES ('vol-detach', 'node-detach', 'vol-detach', 1024)",
     )
@@ -11351,6 +11452,592 @@ fn dp4_attach_request(node: &str, volume_id: &str, vm_id: &str) -> proto::Attach
     }
 }
 
+fn dp4_detach_request(node: &str, volume_id: &str, vm_id: &str) -> proto::DetachVolumeRequest {
+    proto::DetachVolumeRequest {
+        meta: Some(dp4_meta(node)),
+        node_id: node.into(),
+        vm_id: vm_id.into(),
+        volume_id: volume_id.into(),
+        force: false,
+    }
+}
+
+/// #1081: seed the VM's authoritative placement through the same
+/// `COALESCE(vm_desired_state.target_node_id, vms.node_id)` sources the
+/// accept/dispatch guards resolve. `target_node_id = None` exercises the
+/// legacy `vms.node_id` fallback (or an unknown node when both are None).
+async fn seed_vm_authoritative_node(
+    pool: &StorePool,
+    vm_id: &str,
+    vm_node_id: Option<&str>,
+    target_node_id: Option<&str>,
+) {
+    sqlx::query("INSERT INTO vms (vm_id, display_name, node_id) VALUES (?, ?, ?)")
+        .bind(vm_id)
+        .bind(vm_id)
+        .bind(vm_node_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    if let Some(target_node_id) = target_node_id {
+        sqlx::query(
+            "INSERT INTO vm_desired_state (vm_id, desired_generation, target_node_id)
+             VALUES (?, 1, ?)",
+        )
+        .bind(vm_id)
+        .bind(target_node_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+}
+
+/// A typed cross-node attach refusal must leave no operation and no
+/// optimistic attachment behind.
+async fn assert_attach_left_no_writes(pool: &StorePool, volume_id: &str) {
+    let ops: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(ops, 0, "a refused attach must not journal an operation");
+    let attached: Option<String> =
+        sqlx::query_scalar("SELECT attached_vm_id FROM volume_desired_state WHERE volume_id = ?")
+            .bind(volume_id)
+            .fetch_optional(pool)
+            .await
+            .unwrap()
+            .flatten();
+    assert_eq!(
+        attached, None,
+        "a refused attach must not write an attachment intent"
+    );
+}
+
+fn assert_volume_node_mismatch(
+    result: Result<proto::AckResponse, ControlPlaneServiceError>,
+    volume_node: &str,
+    vm_node: &str,
+) {
+    match result {
+        Err(ControlPlaneServiceError::ClusterApi {
+            status,
+            code,
+            message,
+        }) => {
+            assert_eq!(status, 409);
+            assert_eq!(code, chv_errors::ErrorCode::VOLUME_NODE_MISMATCH);
+            assert!(
+                message.contains(volume_node) && message.contains(vm_node),
+                "the refusal must name both nodes: {message}"
+            );
+        }
+        other => panic!("expected typed VOLUME_NODE_MISMATCH, got {other:?}"),
+    }
+}
+
+/// #1081: every non-shareable class is refused synchronously across nodes.
+/// This is the direct lifecycle boundary (the BFF has its own precheck), so
+/// the test also proves the authoritative accept guard writes nothing.
+#[tokio::test]
+async fn attach_volume_refuses_non_shareable_cross_node_classes_without_writes() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_without_inventory(&pool, "node-1081-vol").await;
+    seed_node_without_inventory(&pool, "node-1081-vm").await;
+
+    for (idx, class) in [
+        None,
+        Some(""),
+        Some("local"),
+        Some("lvm"),
+        Some("iscsi"),
+        Some("ceph"),
+        Some("future-shared-fs"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let volume_id = format!("vol-1081-{idx}");
+        let vm_id = format!("vm-1081-{idx}");
+        seed_volume_with_class(&pool, &volume_id, Some("node-1081-vol"), class).await;
+        seed_vm_authoritative_node(&pool, &vm_id, None, Some("node-1081-vm")).await;
+
+        let result = service
+            .attach_volume(
+                dp4_attach_request("node-1081-vol", &volume_id, &vm_id),
+                None,
+            )
+            .await;
+        assert_volume_node_mismatch(result, "node-1081-vol", "node-1081-vm");
+        assert_attach_left_no_writes(&pool, &volume_id).await;
+    }
+}
+
+/// #1081: `migratable` is a data-format/live-migration hint, not evidence
+/// that a volume's storage is reachable from another host.
+#[tokio::test]
+async fn attach_volume_migratable_flag_does_not_make_local_storage_shareable() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_without_inventory(&pool, "node-1081-vol").await;
+    seed_node_without_inventory(&pool, "node-1081-vm").await;
+    seed_volume_with_class(
+        &pool,
+        "vol-1081-migratable",
+        Some("node-1081-vol"),
+        Some("local"),
+    )
+    .await;
+    sqlx::query("UPDATE volumes SET migratable = 1 WHERE volume_id = 'vol-1081-migratable'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    seed_vm_authoritative_node(&pool, "vm-1081-migratable", Some("node-1081-vm"), None).await;
+
+    let result = service
+        .attach_volume(
+            dp4_attach_request("node-1081-vol", "vol-1081-migratable", "vm-1081-migratable"),
+            None,
+        )
+        .await;
+    assert_volume_node_mismatch(result, "node-1081-vol", "node-1081-vm");
+    assert_attach_left_no_writes(&pool, "vol-1081-migratable").await;
+}
+
+/// #1081: a same-node attach stays on the legacy path and succeeds.
+#[tokio::test]
+async fn attach_volume_same_node_is_not_refused_by_placement_guard() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_with_storage_classes(&pool, "node-1081-same", &["local"]).await;
+    seed_volume_with_class(
+        &pool,
+        "vol-1081-same",
+        Some("node-1081-same"),
+        Some("local"),
+    )
+    .await;
+    seed_vm_authoritative_node(&pool, "vm-1081-same", None, Some("node-1081-same")).await;
+
+    let ack = service
+        .attach_volume(
+            dp4_attach_request("node-1081-same", "vol-1081-same", "vm-1081-same"),
+            None,
+        )
+        .await
+        .expect("same-node local attach must remain valid");
+    assert_eq!(ack.result.expect("ack result").status, "OK");
+
+    let (dispatch_node, attached): (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT o.dispatch_node_id, v.attached_vm_id
+         FROM operations o, volume_desired_state v
+         WHERE o.operation_type = 'AttachVolume' AND v.volume_id = 'vol-1081-same'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        dispatch_node, None,
+        "same-node attach keeps claim-time resolution"
+    );
+    assert_eq!(attached.as_deref(), Some("vm-1081-same"));
+}
+
+/// #1081: unknown VM placement fails open (the pre-existing #379
+/// discipline), rather than inventing a cross-node refusal.
+#[tokio::test]
+async fn attach_volume_unknown_vm_node_fails_open() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_without_inventory(&pool, "node-1081-vol").await;
+    seed_volume_with_class(
+        &pool,
+        "vol-1081-unknown-vm",
+        Some("node-1081-vol"),
+        Some("ceph"),
+    )
+    .await;
+    seed_vm_authoritative_node(&pool, "vm-1081-unknown", None, None).await;
+
+    let ack = service
+        .attach_volume(
+            dp4_attach_request("node-1081-vol", "vol-1081-unknown-vm", "vm-1081-unknown"),
+            None,
+        )
+        .await
+        .expect("unknown VM placement must preserve fail-open acceptance");
+    assert_eq!(ack.result.expect("ack result").status, "OK");
+}
+
+/// #1081: an nfs volume may follow its VM to another node, but the durable
+/// dispatch target and storage-capability check belong to the VM node.
+/// The volume's home node deliberately reports only `local`, proving the
+/// old volume-node capability check is no longer applied to a cross-node
+/// shareable attach.
+#[tokio::test]
+async fn attach_volume_nfs_cross_node_persists_vm_dispatch_node() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_with_storage_classes(&pool, "node-1081-nfs-vol", &["local"]).await;
+    seed_node_with_storage_classes(&pool, "node-1081-nfs-vm", &["nfs"]).await;
+    seed_volume_with_class(
+        &pool,
+        "vol-1081-nfs",
+        Some("node-1081-nfs-vol"),
+        Some("nfs"),
+    )
+    .await;
+    seed_vm_authoritative_node(&pool, "vm-1081-nfs", None, Some("node-1081-nfs-vm")).await;
+
+    let ack = service
+        .attach_volume(
+            dp4_attach_request("node-1081-nfs-vol", "vol-1081-nfs", "vm-1081-nfs"),
+            None,
+        )
+        .await
+        .expect("a shareable volume must follow the VM across nodes");
+    assert_eq!(ack.result.expect("ack result").status, "OK");
+
+    let dispatch_node: Option<String> = sqlx::query_scalar(
+        "SELECT dispatch_node_id FROM operations WHERE operation_type = 'AttachVolume'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        dispatch_node.as_deref(),
+        Some("node-1081-nfs-vm"),
+        "the VM node is the durable dispatch target"
+    );
+    let attached: Option<String> = sqlx::query_scalar(
+        "SELECT attached_vm_id FROM volume_desired_state WHERE volume_id = 'vol-1081-nfs'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(attached.as_deref(), Some("vm-1081-nfs"));
+}
+
+/// #1081: a cross-node nfs attach is followed by a detach that must use
+/// the same VM-node dispatch target. The BFF continues to supply the
+/// volume's home node on the request; the lifecycle's durable target is
+/// what makes the detach reach the host that holds the attachment.
+#[tokio::test]
+async fn detach_volume_nfs_cross_node_uses_vm_dispatch_node_after_attach() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_with_storage_classes(&pool, "node-1081-detach-home", &["local"]).await;
+    seed_node_with_storage_classes(&pool, "node-1081-detach-vm", &["nfs"]).await;
+    seed_volume_with_class(
+        &pool,
+        "vol-1081-detach-nfs",
+        Some("node-1081-detach-home"),
+        Some("nfs"),
+    )
+    .await;
+    seed_vm_authoritative_node(
+        &pool,
+        "vm-1081-detach-nfs",
+        Some("node-1081-detach-vm"),
+        Some("node-1081-detach-vm"),
+    )
+    .await;
+
+    let attach = service
+        .attach_volume(
+            dp4_attach_request(
+                "node-1081-detach-home",
+                "vol-1081-detach-nfs",
+                "vm-1081-detach-nfs",
+            ),
+            None,
+        )
+        .await
+        .expect("cross-node nfs attach must be accepted");
+    assert_eq!(attach.result.expect("ack result").status, "OK");
+
+    // The BFF's request node remains the volume home. A distinct explicit
+    // generation mirrors the caller-visible sequence (attach=1, detach=2).
+    let mut request = dp4_detach_request(
+        "node-1081-detach-home",
+        "vol-1081-detach-nfs",
+        "vm-1081-detach-nfs",
+    );
+    request.meta.as_mut().expect("meta").desired_state_version = "2".into();
+    let detach = service
+        .detach_volume(request, None)
+        .await
+        .expect("cross-node nfs detach must follow the attachment to the VM node");
+    assert_eq!(detach.result.expect("ack result").status, "OK");
+
+    let attach_dispatch: Option<String> = sqlx::query_scalar(
+        "SELECT dispatch_node_id FROM operations WHERE operation_type = 'AttachVolume'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(attach_dispatch.as_deref(), Some("node-1081-detach-vm"));
+    let detach_dispatch: Option<String> = sqlx::query_scalar(
+        "SELECT dispatch_node_id FROM operations WHERE operation_type = 'DetachVolume'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        detach_dispatch.as_deref(),
+        Some("node-1081-detach-vm"),
+        "detach must not fall back to the volume's home node"
+    );
+    let attached: Option<String> = sqlx::query_scalar(
+        "SELECT attached_vm_id FROM volume_desired_state WHERE volume_id = 'vol-1081-detach-nfs'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(attached, None, "the detach intent must be persisted");
+}
+
+/// #1081: same-node detach remains on the legacy claim-time resolution.
+#[tokio::test]
+async fn detach_volume_same_node_keeps_legacy_dispatch_resolution() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_with_storage_classes(&pool, "node-1081-detach-same", &["local"]).await;
+    seed_volume_with_class(
+        &pool,
+        "vol-1081-detach-same",
+        Some("node-1081-detach-same"),
+        Some("local"),
+    )
+    .await;
+    seed_vm_authoritative_node(
+        &pool,
+        "vm-1081-detach-same",
+        Some("node-1081-detach-same"),
+        None,
+    )
+    .await;
+
+    let ack = service
+        .detach_volume(
+            dp4_detach_request(
+                "node-1081-detach-same",
+                "vol-1081-detach-same",
+                "vm-1081-detach-same",
+            ),
+            None,
+        )
+        .await
+        .expect("same-node detach must stay valid");
+    assert_eq!(ack.result.expect("ack result").status, "OK");
+    let dispatch: Option<String> = sqlx::query_scalar(
+        "SELECT dispatch_node_id FROM operations WHERE operation_type = 'DetachVolume'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        dispatch, None,
+        "same-node detach must keep claim-time resolution"
+    );
+}
+
+/// #1081: detach resolves placement through the physical `vms` row, not
+/// `live_vms`. A successful VM-delete tombstone hides the VM from attach, but
+/// its retained volume must still be released on the node that held it.
+#[tokio::test]
+async fn detach_volume_after_vm_delete_tombstone_uses_recorded_node() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_without_inventory(&pool, "node-1081-tomb-home").await;
+    seed_node_without_inventory(&pool, "node-1081-tomb-vm").await;
+    seed_volume_with_class(
+        &pool,
+        "vol-1081-tomb",
+        Some("node-1081-tomb-home"),
+        Some("nfs"),
+    )
+    .await;
+    seed_vm_authoritative_node(
+        &pool,
+        "vm-1081-tomb",
+        Some("node-1081-tomb-vm"),
+        Some("node-1081-tomb-vm"),
+    )
+    .await;
+    sqlx::query(
+        "UPDATE volume_desired_state SET attached_vm_id = 'vm-1081-tomb' \
+         WHERE volume_id = 'vol-1081-tomb'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status, \
+          requested_by, desired_generation, requested_at, created_at, updated_at) \
+         VALUES ('op-1081-delete-tomb', 'op-1081-delete-tomb', 'vm', 'vm-1081-tomb', \
+                 'DeleteVm', 'Succeeded', 'test', 1, \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now'), \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now'), \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let visible: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM live_vms WHERE vm_id = 'vm-1081-tomb'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(visible, 0, "the successful delete must tombstone the VM");
+
+    let ack = service
+        .detach_volume(
+            dp4_detach_request("node-1081-tomb-home", "vol-1081-tomb", "vm-1081-tomb"),
+            None,
+        )
+        .await
+        .expect("a tombstoned VM's retained volume must remain detachable");
+    assert_eq!(ack.result.expect("ack result").status, "OK");
+    let dispatch: Option<String> = sqlx::query_scalar(
+        "SELECT dispatch_node_id FROM operations WHERE operation_type = 'DetachVolume'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        dispatch.as_deref(),
+        Some("node-1081-tomb-vm"),
+        "the delete tombstone must not erase the attachment owner's node"
+    );
+    let attached: Option<String> = sqlx::query_scalar(
+        "SELECT attached_vm_id FROM volume_desired_state WHERE volume_id = 'vol-1081-tomb'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(attached, None, "the retained volume must be released");
+}
+
+/// #1081: a detach cannot safely fall back to the volume home when the VM's
+/// node is unknown. Refuse synchronously and leave the attachment intact.
+#[tokio::test]
+async fn detach_volume_unknown_vm_node_fails_closed_without_writes() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_without_inventory(&pool, "node-1081-detach-unknown").await;
+    seed_volume_with_class(
+        &pool,
+        "vol-1081-detach-unknown",
+        Some("node-1081-detach-unknown"),
+        Some("nfs"),
+    )
+    .await;
+    seed_vm_authoritative_node(&pool, "vm-1081-detach-unknown", None, None).await;
+    sqlx::query(
+        "UPDATE volume_desired_state SET attached_vm_id = 'vm-1081-detach-unknown' \
+         WHERE volume_id = 'vol-1081-detach-unknown'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let err = service
+        .detach_volume(
+            dp4_detach_request(
+                "node-1081-detach-unknown",
+                "vol-1081-detach-unknown",
+                "vm-1081-detach-unknown",
+            ),
+            None,
+        )
+        .await
+        .expect_err("unknown VM placement must not route detach to the volume home");
+    match err {
+        ControlPlaneServiceError::ClusterApi { status, code, .. } => {
+            assert_eq!(status, 409);
+            assert_eq!(code, chv_errors::ErrorCode::VOLUME_NODE_MISMATCH);
+        }
+        other => panic!("expected typed VOLUME_NODE_MISMATCH, got {other:?}"),
+    }
+    let ops: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(ops, 0, "a refused detach must not journal an operation");
+    let attached: Option<String> = sqlx::query_scalar(
+        "SELECT attached_vm_id FROM volume_desired_state \
+         WHERE volume_id = 'vol-1081-detach-unknown'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        attached.as_deref(),
+        Some("vm-1081-detach-unknown"),
+        "a refused detach must not clear the attachment"
+    );
+}
+
+/// #1081: only nfs may cross nodes. A cross-node detach for local, ceph,
+/// empty, or unknown classes is refused rather than sent to the volume home.
+#[tokio::test]
+async fn detach_volume_refuses_non_shareable_cross_node_classes_without_writes() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_without_inventory(&pool, "node-1081-detach-class-vol").await;
+    seed_node_without_inventory(&pool, "node-1081-detach-class-vm").await;
+
+    for (idx, class) in [
+        None,
+        Some(""),
+        Some("local"),
+        Some("lvm"),
+        Some("ceph"),
+        Some("future-shared-fs"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let volume_id = format!("vol-1081-detach-class-{idx}");
+        let vm_id = format!("vm-1081-detach-class-{idx}");
+        seed_volume_with_class(&pool, &volume_id, Some("node-1081-detach-class-vol"), class).await;
+        seed_vm_authoritative_node(
+            &pool,
+            &vm_id,
+            Some("node-1081-detach-class-vm"),
+            Some("node-1081-detach-class-vm"),
+        )
+        .await;
+        sqlx::query("UPDATE volume_desired_state SET attached_vm_id = ? WHERE volume_id = ?")
+            .bind(&vm_id)
+            .bind(&volume_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let result = service
+            .detach_volume(
+                dp4_detach_request("node-1081-detach-class-vol", &volume_id, &vm_id),
+                None,
+            )
+            .await;
+        assert_volume_node_mismatch(
+            result,
+            "node-1081-detach-class-vol",
+            "node-1081-detach-class-vm",
+        );
+        let attached: Option<String> = sqlx::query_scalar(
+            "SELECT attached_vm_id FROM volume_desired_state WHERE volume_id = ?",
+        )
+        .bind(&volume_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            attached.as_deref(),
+            Some(vm_id.as_str()),
+            "a refused cross-node detach must leave the attachment intact"
+        );
+    }
+    let ops: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(ops, 0, "refused detaches must not journal operations");
+}
+
 /// Assert a rejected create/attach journaled NOTHING: no operation row
 /// of any type, no VM desired-state row, and no attachment intent on
 /// the volume.
@@ -13084,6 +13771,25 @@ fn e02_meta(operation_id: &str, node_id: &str) -> proto::RequestMeta {
     }
 }
 
+async fn wait_for_vm_operation_id(pool: &StorePool, vm_id: &str, operation_type: &str) -> String {
+    loop {
+        let found: Option<String> = sqlx::query_scalar(
+            "SELECT operation_id FROM operations \
+             WHERE resource_kind = 'vm' AND resource_id = ? AND operation_type = ? \
+             ORDER BY rowid DESC LIMIT 1",
+        )
+        .bind(vm_id)
+        .bind(operation_type)
+        .fetch_optional(pool)
+        .await
+        .unwrap();
+        if let Some(operation_id) = found {
+            return operation_id;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
 #[tokio::test]
 async fn test_drain_blocks_running_workloads_without_opt_in_and_stops_with_it() {
     let test_db = chv_controlplane_store::test_util::TestDb::new().await;
@@ -14205,6 +14911,1584 @@ async fn test_remove_node_escalates_to_force_stop_then_times_out_unsafe() {
     .await
     .unwrap();
     assert_eq!(failed_status, "Failed");
+}
+
+async fn seed_core_removal_vm_operation(
+    pool: &StorePool,
+    operation_id: &str,
+    vm_id: &str,
+    operation_type: &str,
+    status: &str,
+) {
+    sqlx::query(
+        "INSERT INTO operations (
+            operation_id, idempotency_key, resource_kind, resource_id,
+            operation_type, status, requested_at
+        ) VALUES (?, ?, 'vm', ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+    )
+    .bind(operation_id)
+    .bind(format!("test:{operation_id}"))
+    .bind(vm_id)
+    .bind(operation_type)
+    .bind(status)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn seed_core_removal_vm_operation_at_generation(
+    pool: &StorePool,
+    operation_id: &str,
+    vm_id: &str,
+    operation_type: &str,
+    status: &str,
+    desired_generation: i64,
+) {
+    sqlx::query(
+        "INSERT INTO operations (
+            operation_id, idempotency_key, resource_kind, resource_id,
+            operation_type, status, desired_generation, requested_at
+        ) VALUES (?, ?, 'vm', ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+    )
+    .bind(operation_id)
+    .bind(format!("test:{operation_id}"))
+    .bind(vm_id)
+    .bind(operation_type)
+    .bind(status)
+    .bind(desired_generation)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn mark_core_managed(pool: &StorePool, node_id: &str) {
+    sqlx::query("UPDATE node_inventory SET authority_mode = 'core-managed' WHERE node_id = ?")
+        .bind(node_id)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn test_remove_core_managed_node_waits_for_slow_stop_terminal_success() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_e02_node(
+        &pool,
+        "node-rem-core-slow",
+        "TenantReady",
+        Some(1),
+        Some(1),
+        None,
+    )
+    .await;
+    seed_e02_vm(
+        &pool,
+        "vm-rem-core-slow",
+        "node-rem-core-slow",
+        "Running",
+        Some("Running"),
+    )
+    .await;
+    sqlx::query(
+        "UPDATE node_inventory SET authority_mode = 'core-managed' \
+         WHERE node_id = 'node-rem-core-slow'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Legacy removal would time out at 1 s and escalate to ForceStopVm.
+    // The explicit Stop gets 3x that budget in core-managed mode.
+    let service = e02_service(&pool).with_removal_wait(
+        std::time::Duration::from_secs(1),
+        std::time::Duration::from_millis(20),
+    );
+
+    let stop_pool = pool.clone();
+    tokio::spawn(async move {
+        let stop_operation =
+            wait_for_vm_operation_id(&stop_pool, "vm-rem-core-slow", "StopVm").await;
+        // Guest-initiated shutdown under `--no-shutdown` reports Stopped
+        // while the VMM still holds memory/vCPU. Make that observation
+        // available immediately: removal must still wait for the explicit
+        // Stop executor's terminal journal outcome.
+        sqlx::query(
+            "UPDATE vm_observed_state SET runtime_status = 'Stopped' \
+             WHERE vm_id = 'vm-rem-core-slow'",
+        )
+        .execute(&stop_pool)
+        .await
+        .unwrap();
+        // Deliberately later than the legacy 1 s removal deadline.
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        sqlx::query(
+            "UPDATE operations SET status = 'Succeeded', completed_at = '2026-01-01T00:00:00Z' \
+             WHERE operation_id = ?",
+        )
+        .bind(&stop_operation)
+        .execute(&stop_pool)
+        .await
+        .unwrap();
+    });
+
+    let started = tokio::time::Instant::now();
+    let response = service
+        .remove_node(
+            proto::RemoveNodeRequest {
+                meta: Some(e02_meta("op-rem-core-slow", "node-rem-core-slow")),
+                node_id: "node-rem-core-slow".into(),
+                allow_workload_stop: true,
+                reason: "retire core-managed node".into(),
+            },
+            None,
+        )
+        .await
+        .expect("core-managed removal waits for the explicit stop to finish");
+    let elapsed = started.elapsed();
+    assert_eq!(response.result.unwrap().status, "OK");
+    assert!(
+        elapsed >= std::time::Duration::from_millis(1500),
+        "removal must not accept observed Stopped before the StopVm terminal \
+         outcome (elapsed {elapsed:?})"
+    );
+
+    let forced: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM operations \
+         WHERE operation_type = 'ForceStopVm' AND resource_id = 'vm-rem-core-slow'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        forced, 0,
+        "core-managed removal must never journal ForceStopVm"
+    );
+    let stop_status: String = sqlx::query_scalar(
+        "SELECT status FROM operations \
+         WHERE operation_type = 'StopVm' AND resource_id = 'vm-rem-core-slow'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stop_status, "Succeeded");
+    let removed_at: Option<String> =
+        sqlx::query_scalar("SELECT removed_at FROM nodes WHERE node_id = 'node-rem-core-slow'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(removed_at.is_some());
+}
+
+#[tokio::test]
+async fn test_remove_core_managed_node_refuses_terminal_stop_failure_without_force() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_e02_node(
+        &pool,
+        "node-rem-core-fail",
+        "TenantReady",
+        Some(1),
+        Some(1),
+        None,
+    )
+    .await;
+    seed_e02_vm(
+        &pool,
+        "vm-rem-core-fail",
+        "node-rem-core-fail",
+        "Running",
+        Some("Running"),
+    )
+    .await;
+    sqlx::query(
+        "UPDATE node_inventory SET authority_mode = 'core-managed' \
+         WHERE node_id = 'node-rem-core-fail'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let service = e02_service(&pool).with_removal_wait(
+        std::time::Duration::from_secs(1),
+        std::time::Duration::from_millis(20),
+    );
+
+    let stop_pool = pool.clone();
+    tokio::spawn(async move {
+        let stop_operation =
+            wait_for_vm_operation_id(&stop_pool, "vm-rem-core-fail", "StopVm").await;
+        sqlx::query(
+            "UPDATE vm_observed_state SET runtime_status = 'Stopped' \
+             WHERE vm_id = 'vm-rem-core-fail'",
+        )
+        .execute(&stop_pool)
+        .await
+        .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        sqlx::query(
+            "UPDATE operations \
+             SET status = 'Failed', error_code = 'VMM_TEARDOWN_FAILED', \
+                 completed_at = '2026-01-01T00:00:00Z' \
+             WHERE operation_id = ?",
+        )
+        .bind(&stop_operation)
+        .execute(&stop_pool)
+        .await
+        .unwrap();
+    });
+
+    let result = service
+        .remove_node(
+            proto::RemoveNodeRequest {
+                meta: Some(e02_meta("op-rem-core-fail", "node-rem-core-fail")),
+                node_id: "node-rem-core-fail".into(),
+                allow_workload_stop: true,
+                reason: "retire core-managed node".into(),
+            },
+            None,
+        )
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(ControlPlaneServiceError::ClusterApi { status: 409, ref code, ref message, .. })
+                if code == "NODE_REMOVAL_UNSAFE"
+                    && message.contains("StopVm")
+                    && message.contains("Failed")
+                    && message.contains("VMM_TEARDOWN_FAILED")
+        ),
+        "terminal Stop failure must refuse removal truthfully: {result:?}"
+    );
+
+    let forced: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM operations \
+         WHERE operation_type = 'ForceStopVm' AND resource_id = 'vm-rem-core-fail'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        forced, 0,
+        "core-managed failure must not escalate to ForceStopVm"
+    );
+    let removed_at: Option<String> =
+        sqlx::query_scalar("SELECT removed_at FROM nodes WHERE node_id = 'node-rem-core-fail'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(
+        removed_at.is_none(),
+        "failed Stop must not tombstone the node"
+    );
+    let removal_status: String = sqlx::query_scalar(
+        "SELECT status FROM operations WHERE correlation_id = 'op-rem-core-fail'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(removal_status, "Failed");
+}
+
+#[tokio::test]
+async fn test_remove_core_managed_stopped_vm_requires_vmm_teardown_proof() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_e02_node(
+        &pool,
+        "node-rem-core-unproven",
+        "TenantReady",
+        Some(1),
+        Some(1),
+        None,
+    )
+    .await;
+    seed_e02_vm(
+        &pool,
+        "vm-rem-core-unproven",
+        "node-rem-core-unproven",
+        "Stopped",
+        Some("Stopped"),
+    )
+    .await;
+    mark_core_managed(&pool, "node-rem-core-unproven").await;
+    let service = e02_service(&pool).with_removal_wait(
+        std::time::Duration::from_millis(500),
+        std::time::Duration::from_millis(10),
+    );
+
+    let result = service
+        .remove_node(
+            proto::RemoveNodeRequest {
+                meta: Some(e02_meta("op-rem-core-unproven", "node-rem-core-unproven")),
+                node_id: "node-rem-core-unproven".into(),
+                allow_workload_stop: false,
+                reason: "retire".into(),
+            },
+            None,
+        )
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(ControlPlaneServiceError::ClusterApi { status: 409, ref code, ref message, .. })
+                if code == "NODE_REMOVAL_UNSAFE" && message.contains("VMM-teardown proof")
+        ),
+        "observed Stopped without StopVm evidence must fail closed: {result:?}"
+    );
+
+    let stop_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM operations \
+         WHERE operation_type IN ('StopVm', 'ForceStopVm') \
+           AND resource_id = 'vm-rem-core-unproven'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        stop_count, 0,
+        "allow_workload_stop=false must not synthesize a new StopVm"
+    );
+    let removed_at: Option<String> =
+        sqlx::query_scalar("SELECT removed_at FROM nodes WHERE node_id = 'node-rem-core-unproven'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(removed_at.is_none());
+}
+
+#[tokio::test]
+async fn test_remove_core_managed_stopped_vm_accepts_terminal_stop_after_latest_start() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_e02_node(
+        &pool,
+        "node-rem-core-proven",
+        "TenantReady",
+        Some(1),
+        Some(1),
+        None,
+    )
+    .await;
+    seed_e02_vm(
+        &pool,
+        "vm-rem-core-proven",
+        "node-rem-core-proven",
+        "Stopped",
+        Some("Stopped"),
+    )
+    .await;
+    mark_core_managed(&pool, "node-rem-core-proven").await;
+    seed_core_removal_vm_operation_at_generation(
+        &pool,
+        "op-rem-core-proven-start",
+        "vm-rem-core-proven",
+        "StartVm",
+        "Succeeded",
+        1,
+    )
+    .await;
+    seed_core_removal_vm_operation_at_generation(
+        &pool,
+        "op-rem-core-proven-stop",
+        "vm-rem-core-proven",
+        "StopVm",
+        "Succeeded",
+        2,
+    )
+    .await;
+    let service = e02_service(&pool).with_removal_wait(
+        std::time::Duration::from_millis(500),
+        std::time::Duration::from_millis(10),
+    );
+
+    let response = service
+        .remove_node(
+            proto::RemoveNodeRequest {
+                meta: Some(e02_meta("op-rem-core-proven", "node-rem-core-proven")),
+                node_id: "node-rem-core-proven".into(),
+                allow_workload_stop: false,
+                reason: "retire".into(),
+            },
+            None,
+        )
+        .await
+        .expect("a terminal StopVm after the latest start is VMM-teardown proof");
+    assert_eq!(response.result.unwrap().status, "OK");
+
+    let stop_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM operations \
+         WHERE operation_type = 'StopVm' AND resource_id = 'vm-rem-core-proven'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        stop_count, 1,
+        "verified teardown must not journal an unnecessary new StopVm"
+    );
+    let removed_at: Option<String> =
+        sqlx::query_scalar("SELECT removed_at FROM nodes WHERE node_id = 'node-rem-core-proven'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(removed_at.is_some());
+}
+
+#[tokio::test]
+async fn test_remove_core_managed_equal_generation_direct_stop_does_not_fence_delayed_start() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_e02_node(
+        &pool,
+        "node-rem-core-direct-equal",
+        "TenantReady",
+        Some(1),
+        Some(1),
+        None,
+    )
+    .await;
+    seed_e02_vm(
+        &pool,
+        "vm-rem-core-direct-equal",
+        "node-rem-core-direct-equal",
+        "Running",
+        Some("Running"),
+    )
+    .await;
+    mark_core_managed(&pool, "node-rem-core-direct-equal").await;
+    let service = e02_service(&pool).with_removal_wait(
+        std::time::Duration::from_millis(500),
+        std::time::Duration::from_millis(10),
+    );
+
+    // The StartVm is journaled first but its agent dispatch is delayed. A
+    // direct API caller then journals a normal StopVm with the same explicit
+    // generation; Core accepts equal generations, so the delayed StartVm can
+    // still create a VMM after this stop.
+    let mut start_meta = e02_meta(
+        "op-rem-core-direct-equal-start",
+        "node-rem-core-direct-equal",
+    );
+    start_meta.desired_state_version = "2".into();
+    service
+        .start_vm(
+            proto::StartVmRequest {
+                meta: Some(start_meta),
+                node_id: "node-rem-core-direct-equal".into(),
+                vm_id: "vm-rem-core-direct-equal".into(),
+            },
+            None,
+        )
+        .await
+        .expect("the delayed StartVm is journaled first");
+
+    let mut stop_meta = e02_meta(
+        "op-rem-core-direct-equal-stop",
+        "node-rem-core-direct-equal",
+    );
+    stop_meta.desired_state_version = "2".into();
+    service
+        .stop_vm(
+            proto::StopVmRequest {
+                meta: Some(stop_meta),
+                node_id: "node-rem-core-direct-equal".into(),
+                vm_id: "vm-rem-core-direct-equal".into(),
+                force: false,
+            },
+            None,
+        )
+        .await
+        .expect("the direct-API StopVm is journaled");
+    let stop_operation: String = sqlx::query_scalar(
+        "SELECT operation_id FROM operations \
+         WHERE idempotency_key = 'request:op-rem-core-direct-equal-stop'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE operations SET status = 'Succeeded' WHERE operation_id = ?")
+        .bind(&stop_operation)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE vm_observed_state SET runtime_status = 'Stopped' \
+         WHERE vm_id = 'vm-rem-core-direct-equal'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let result = service
+        .remove_node(
+            proto::RemoveNodeRequest {
+                meta: Some(e02_meta(
+                    "op-rem-core-direct-equal-remove",
+                    "node-rem-core-direct-equal",
+                )),
+                node_id: "node-rem-core-direct-equal".into(),
+                allow_workload_stop: false,
+                reason: "retire".into(),
+            },
+            None,
+        )
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(ControlPlaneServiceError::ClusterApi { status: 409, ref code, ref message, .. })
+                if code == "NODE_REMOVAL_UNSAFE" && message.contains("VMM-teardown proof")
+        ),
+        "an equal-generation direct StopVm must not prove teardown for the delayed StartVm: {result:?}"
+    );
+
+    let stop_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM operations \
+         WHERE operation_type = 'StopVm' AND resource_id = 'vm-rem-core-direct-equal'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        stop_count, 1,
+        "allow_workload_stop=false must not synthesize a removal-scoped StopVm"
+    );
+    let removed_at: Option<String> = sqlx::query_scalar(
+        "SELECT removed_at FROM nodes WHERE node_id = 'node-rem-core-direct-equal'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        removed_at.is_none(),
+        "the unfenced delayed StartVm must prevent the tombstone"
+    );
+}
+
+#[tokio::test]
+async fn test_remove_core_managed_strictly_newer_direct_stop_is_vmm_teardown_proof() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_e02_node(
+        &pool,
+        "node-rem-core-direct-newer",
+        "TenantReady",
+        Some(1),
+        Some(1),
+        None,
+    )
+    .await;
+    seed_e02_vm(
+        &pool,
+        "vm-rem-core-direct-newer",
+        "node-rem-core-direct-newer",
+        "Running",
+        Some("Running"),
+    )
+    .await;
+    mark_core_managed(&pool, "node-rem-core-direct-newer").await;
+    let service = e02_service(&pool).with_removal_wait(
+        std::time::Duration::from_millis(500),
+        std::time::Duration::from_millis(10),
+    );
+
+    let mut start_meta = e02_meta(
+        "op-rem-core-direct-newer-start",
+        "node-rem-core-direct-newer",
+    );
+    start_meta.desired_state_version = "2".into();
+    service
+        .start_vm(
+            proto::StartVmRequest {
+                meta: Some(start_meta),
+                node_id: "node-rem-core-direct-newer".into(),
+                vm_id: "vm-rem-core-direct-newer".into(),
+            },
+            None,
+        )
+        .await
+        .expect("the StartVm is journaled first");
+
+    // A direct (non-removal-scoped) StopVm with a strictly newer generation
+    // remains valid historical proof.
+    let mut stop_meta = e02_meta(
+        "op-rem-core-direct-newer-stop",
+        "node-rem-core-direct-newer",
+    );
+    stop_meta.desired_state_version = "3".into();
+    service
+        .stop_vm(
+            proto::StopVmRequest {
+                meta: Some(stop_meta),
+                node_id: "node-rem-core-direct-newer".into(),
+                vm_id: "vm-rem-core-direct-newer".into(),
+                force: false,
+            },
+            None,
+        )
+        .await
+        .expect("the direct-API StopVm is journaled");
+    let stop_operation: String = sqlx::query_scalar(
+        "SELECT operation_id FROM operations \
+         WHERE idempotency_key = 'request:op-rem-core-direct-newer-stop'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE operations SET status = 'Succeeded' WHERE operation_id = ?")
+        .bind(&stop_operation)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE vm_observed_state SET runtime_status = 'Stopped' \
+         WHERE vm_id = 'vm-rem-core-direct-newer'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let response = service
+        .remove_node(
+            proto::RemoveNodeRequest {
+                meta: Some(e02_meta(
+                    "op-rem-core-direct-newer-remove",
+                    "node-rem-core-direct-newer",
+                )),
+                node_id: "node-rem-core-direct-newer".into(),
+                allow_workload_stop: false,
+                reason: "retire".into(),
+            },
+            None,
+        )
+        .await
+        .expect("a strictly newer direct StopVm must prove VMM teardown");
+    assert_eq!(response.result.unwrap().status, "OK");
+
+    let stop_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM operations \
+         WHERE operation_type = 'StopVm' AND resource_id = 'vm-rem-core-direct-newer'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        stop_count, 1,
+        "verified teardown must not journal an unnecessary new StopVm"
+    );
+    let removed_at: Option<String> = sqlx::query_scalar(
+        "SELECT removed_at FROM nodes WHERE node_id = 'node-rem-core-direct-newer'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(removed_at.is_some());
+}
+
+#[tokio::test]
+async fn test_remove_core_managed_rejects_stop_success_before_a_later_start() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_e02_node(
+        &pool,
+        "node-rem-core-ancient-stop",
+        "TenantReady",
+        Some(1),
+        Some(1),
+        None,
+    )
+    .await;
+    seed_e02_vm(
+        &pool,
+        "vm-rem-core-ancient-stop",
+        "node-rem-core-ancient-stop",
+        "Stopped",
+        Some("Stopped"),
+    )
+    .await;
+    mark_core_managed(&pool, "node-rem-core-ancient-stop").await;
+    seed_core_removal_vm_operation(
+        &pool,
+        "op-rem-core-ancient-stop-old",
+        "vm-rem-core-ancient-stop",
+        "StopVm",
+        "Succeeded",
+    )
+    .await;
+    seed_core_removal_vm_operation(
+        &pool,
+        "op-rem-core-ancient-stop-start",
+        "vm-rem-core-ancient-stop",
+        "StartVm",
+        "Succeeded",
+    )
+    .await;
+    let service = e02_service(&pool).with_removal_wait(
+        std::time::Duration::from_millis(500),
+        std::time::Duration::from_millis(10),
+    );
+
+    let result = service
+        .remove_node(
+            proto::RemoveNodeRequest {
+                meta: Some(e02_meta(
+                    "op-rem-core-ancient-stop",
+                    "node-rem-core-ancient-stop",
+                )),
+                node_id: "node-rem-core-ancient-stop".into(),
+                allow_workload_stop: false,
+                reason: "retire".into(),
+            },
+            None,
+        )
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(ControlPlaneServiceError::ClusterApi { status: 409, ref code, .. })
+                if code == "NODE_REMOVAL_UNSAFE"
+        ),
+        "a StopVm older than the latest start must not prove VMM teardown: {result:?}"
+    );
+    let stop_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM operations \
+         WHERE operation_type = 'StopVm' AND resource_id = 'vm-rem-core-ancient-stop'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stop_count, 1, "no new stop may be journaled without opt-in");
+    let removed_at: Option<String> = sqlx::query_scalar(
+        "SELECT removed_at FROM nodes WHERE node_id = 'node-rem-core-ancient-stop'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(removed_at.is_none());
+}
+
+#[tokio::test]
+async fn test_remove_core_managed_follows_existing_in_flight_stop_without_new_stop() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_e02_node(
+        &pool,
+        "node-rem-core-existing-stop",
+        "TenantReady",
+        Some(1),
+        Some(1),
+        None,
+    )
+    .await;
+    seed_e02_vm(
+        &pool,
+        "vm-rem-core-existing-stop",
+        "node-rem-core-existing-stop",
+        "Stopped",
+        Some("Stopped"),
+    )
+    .await;
+    mark_core_managed(&pool, "node-rem-core-existing-stop").await;
+    seed_core_removal_vm_operation(
+        &pool,
+        "op-rem-core-existing-stop-running",
+        "vm-rem-core-existing-stop",
+        "StopVm",
+        "Running",
+    )
+    .await;
+
+    let stop_pool = pool.clone();
+    tokio::spawn(async move {
+        let stop_operation =
+            wait_for_vm_operation_id(&stop_pool, "vm-rem-core-existing-stop", "StopVm").await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        sqlx::query("UPDATE operations SET status = 'Succeeded' WHERE operation_id = ?")
+            .bind(&stop_operation)
+            .execute(&stop_pool)
+            .await
+            .unwrap();
+    });
+
+    let service = e02_service(&pool).with_removal_wait(
+        std::time::Duration::from_secs(1),
+        std::time::Duration::from_millis(10),
+    );
+    let response = service
+        .remove_node(
+            proto::RemoveNodeRequest {
+                meta: Some(e02_meta(
+                    "op-rem-core-existing-stop",
+                    "node-rem-core-existing-stop",
+                )),
+                node_id: "node-rem-core-existing-stop".into(),
+                allow_workload_stop: false,
+                reason: "retire".into(),
+            },
+            None,
+        )
+        .await
+        .expect("an existing in-flight StopVm is safe teardown evidence to follow");
+    assert_eq!(response.result.unwrap().status, "OK");
+
+    let stop_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM operations \
+         WHERE operation_type = 'StopVm' AND resource_id = 'vm-rem-core-existing-stop'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stop_count, 1, "the existing StopVm must be reused");
+    let removed_at: Option<String> = sqlx::query_scalar(
+        "SELECT removed_at FROM nodes WHERE node_id = 'node-rem-core-existing-stop'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(removed_at.is_some());
+}
+
+#[tokio::test]
+async fn test_remove_core_managed_stopped_vm_does_not_hide_behind_another_vms_stop() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_e02_node(
+        &pool,
+        "node-rem-core-mixed",
+        "TenantReady",
+        Some(1),
+        Some(1),
+        None,
+    )
+    .await;
+    seed_e02_vm(
+        &pool,
+        "vm-rem-core-mixed-a",
+        "node-rem-core-mixed",
+        "Stopped",
+        Some("Stopped"),
+    )
+    .await;
+    seed_e02_vm(
+        &pool,
+        "vm-rem-core-mixed-b",
+        "node-rem-core-mixed",
+        "Stopped",
+        Some("Stopped"),
+    )
+    .await;
+    mark_core_managed(&pool, "node-rem-core-mixed").await;
+    seed_core_removal_vm_operation(
+        &pool,
+        "op-rem-core-mixed-a-stop",
+        "vm-rem-core-mixed-a",
+        "StopVm",
+        "Running",
+    )
+    .await;
+
+    let stop_pool = pool.clone();
+    tokio::spawn(async move {
+        let stop_a = wait_for_vm_operation_id(&stop_pool, "vm-rem-core-mixed-a", "StopVm").await;
+        let stop_b = wait_for_vm_operation_id(&stop_pool, "vm-rem-core-mixed-b", "StopVm").await;
+        sqlx::query("UPDATE operations SET status = 'Succeeded' WHERE operation_id IN (?, ?)")
+            .bind(&stop_a)
+            .bind(&stop_b)
+            .execute(&stop_pool)
+            .await
+            .unwrap();
+    });
+
+    let service = e02_service(&pool).with_removal_wait(
+        std::time::Duration::from_secs(1),
+        std::time::Duration::from_millis(10),
+    );
+    let response = service
+        .remove_node(
+            proto::RemoveNodeRequest {
+                meta: Some(e02_meta("op-rem-core-mixed", "node-rem-core-mixed")),
+                node_id: "node-rem-core-mixed".into(),
+                allow_workload_stop: true,
+                reason: "retire".into(),
+            },
+            None,
+        )
+        .await
+        .expect("the unproven Stopped/Stopped VM must get its own teardown");
+    assert_eq!(response.result.unwrap().status, "OK");
+
+    let stop_b: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM operations \
+         WHERE operation_type = 'StopVm' AND resource_id = 'vm-rem-core-mixed-b'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        stop_b, 1,
+        "the untracked Stopped/Stopped VM must not ride on another VM's StopVm"
+    );
+    let removed_at: Option<String> =
+        sqlx::query_scalar("SELECT removed_at FROM nodes WHERE node_id = 'node-rem-core-mixed'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(removed_at.is_some());
+}
+
+#[tokio::test]
+async fn test_remove_core_managed_unproven_stopped_vm_fails_without_opt_in_even_during_another_stop(
+) {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_e02_node(
+        &pool,
+        "node-rem-core-mixed-refused",
+        "TenantReady",
+        Some(1),
+        Some(1),
+        None,
+    )
+    .await;
+    seed_e02_vm(
+        &pool,
+        "vm-rem-core-mixed-refused-a",
+        "node-rem-core-mixed-refused",
+        "Stopped",
+        Some("Stopped"),
+    )
+    .await;
+    seed_e02_vm(
+        &pool,
+        "vm-rem-core-mixed-refused-b",
+        "node-rem-core-mixed-refused",
+        "Stopped",
+        Some("Stopped"),
+    )
+    .await;
+    mark_core_managed(&pool, "node-rem-core-mixed-refused").await;
+    seed_core_removal_vm_operation(
+        &pool,
+        "op-rem-core-mixed-refused-a-stop",
+        "vm-rem-core-mixed-refused-a",
+        "StopVm",
+        "Running",
+    )
+    .await;
+    let service = e02_service(&pool).with_removal_wait(
+        std::time::Duration::from_millis(500),
+        std::time::Duration::from_millis(10),
+    );
+
+    let result = service
+        .remove_node(
+            proto::RemoveNodeRequest {
+                meta: Some(e02_meta(
+                    "op-rem-core-mixed-refused",
+                    "node-rem-core-mixed-refused",
+                )),
+                node_id: "node-rem-core-mixed-refused".into(),
+                allow_workload_stop: false,
+                reason: "retire".into(),
+            },
+            None,
+        )
+        .await;
+    assert!(
+        matches!(
+            result,
+            Err(ControlPlaneServiceError::ClusterApi { status: 409, ref code, .. })
+                if code == "NODE_REMOVAL_UNSAFE"
+        ),
+        "the unproven VM must block removal while another VM's StopVm is in flight: {result:?}"
+    );
+
+    let stop_b: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM operations \
+         WHERE operation_type = 'StopVm' AND resource_id = 'vm-rem-core-mixed-refused-b'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stop_b, 0, "allow_workload_stop=false must not stop the VM");
+    let removed_at: Option<String> = sqlx::query_scalar(
+        "SELECT removed_at FROM nodes WHERE node_id = 'node-rem-core-mixed-refused'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(removed_at.is_none());
+}
+
+#[tokio::test]
+async fn test_remove_core_managed_terminal_stop_failure_can_be_retried_by_a_new_removal() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_e02_node(
+        &pool,
+        "node-rem-core-retry",
+        "TenantReady",
+        Some(1),
+        Some(1),
+        None,
+    )
+    .await;
+    seed_e02_vm(
+        &pool,
+        "vm-rem-core-retry",
+        "node-rem-core-retry",
+        "Stopped",
+        Some("Stopped"),
+    )
+    .await;
+    mark_core_managed(&pool, "node-rem-core-retry").await;
+    let service = e02_service(&pool).with_removal_wait(
+        std::time::Duration::from_secs(1),
+        std::time::Duration::from_millis(10),
+    );
+
+    let first_stop_pool = pool.clone();
+    tokio::spawn(async move {
+        let stop_operation =
+            wait_for_vm_operation_id(&first_stop_pool, "vm-rem-core-retry", "StopVm").await;
+        // Let StopVm finish its acceptance write before injecting the
+        // executor's terminal outcome.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        sqlx::query(
+            "UPDATE operations \
+             SET status = 'Failed', error_code = 'VMM_TEARDOWN_FAILED' \
+             WHERE operation_id = ?",
+        )
+        .bind(&stop_operation)
+        .execute(&first_stop_pool)
+        .await
+        .unwrap();
+    });
+
+    let first = service
+        .remove_node(
+            proto::RemoveNodeRequest {
+                meta: Some(e02_meta("op-rem-core-retry-1", "node-rem-core-retry")),
+                node_id: "node-rem-core-retry".into(),
+                allow_workload_stop: true,
+                reason: "retire".into(),
+            },
+            None,
+        )
+        .await;
+    assert!(
+        matches!(
+            first,
+            Err(ControlPlaneServiceError::ClusterApi { status: 409, ref code, .. })
+                if code == "NODE_REMOVAL_UNSAFE"
+        ),
+        "the removal that observed the terminal failure must refuse: {first:?}"
+    );
+    let first_stop: String = sqlx::query_scalar(
+        "SELECT operation_id FROM operations \
+         WHERE operation_type = 'StopVm' AND resource_id = 'vm-rem-core-retry' \
+         ORDER BY rowid LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    let second_stop_pool = pool.clone();
+    let first_stop_for_wait = first_stop.clone();
+    tokio::spawn(async move {
+        let stop_operation = loop {
+            let found: Option<String> = sqlx::query_scalar(
+                "SELECT operation_id FROM operations \
+                 WHERE operation_type = 'StopVm' AND resource_id = 'vm-rem-core-retry' \
+                   AND operation_id != ? \
+                 ORDER BY rowid DESC LIMIT 1",
+            )
+            .bind(&first_stop_for_wait)
+            .fetch_optional(&second_stop_pool)
+            .await
+            .unwrap();
+            if let Some(operation_id) = found {
+                break operation_id;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        };
+        // The row is visible before StopVm acceptance completes; do not let
+        // the executor outcome be overwritten by that final acceptance write.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        sqlx::query("UPDATE operations SET status = 'Succeeded' WHERE operation_id = ?")
+            .bind(&stop_operation)
+            .execute(&second_stop_pool)
+            .await
+            .unwrap();
+    });
+
+    let response = service
+        .remove_node(
+            proto::RemoveNodeRequest {
+                meta: Some(e02_meta("op-rem-core-retry-2", "node-rem-core-retry")),
+                node_id: "node-rem-core-retry".into(),
+                allow_workload_stop: true,
+                reason: "retire".into(),
+            },
+            None,
+        )
+        .await
+        .expect("a new removal must make a fresh authorized StopVm attempt");
+    assert_eq!(response.result.unwrap().status, "OK");
+
+    let stop_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM operations \
+         WHERE operation_type = 'StopVm' AND resource_id = 'vm-rem-core-retry'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        stop_count, 2,
+        "a new removal must not re-accept the prior failed StopVm"
+    );
+}
+
+#[tokio::test]
+async fn test_remove_core_managed_same_removal_retry_after_later_start_uses_fresh_stop() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_e02_node(
+        &pool,
+        "node-rem-core-replayed-stop",
+        "TenantReady",
+        Some(1),
+        Some(1),
+        None,
+    )
+    .await;
+    seed_e02_vm(
+        &pool,
+        "vm-rem-core-replayed-stop",
+        "node-rem-core-replayed-stop",
+        "Stopped",
+        Some("Stopped"),
+    )
+    .await;
+    mark_core_managed(&pool, "node-rem-core-replayed-stop").await;
+    seed_core_removal_vm_operation_at_generation(
+        &pool,
+        "op-rem-core-replayed-stop-start-1",
+        "vm-rem-core-replayed-stop",
+        "StartVm",
+        "Succeeded",
+        1,
+    )
+    .await;
+
+    let service = e02_service(&pool).with_removal_wait(
+        std::time::Duration::from_secs(1),
+        std::time::Duration::from_millis(10),
+    );
+
+    // Let the removal journal its first StopVm, then admit a new StartVm
+    // before that StopVm reaches terminal success. The first removal must
+    // refuse because the old StopVm cannot prove the new incarnation gone.
+    let first_stop_pool = pool.clone();
+    tokio::spawn(async move {
+        let stop_operation =
+            wait_for_vm_operation_id(&first_stop_pool, "vm-rem-core-replayed-stop", "StopVm").await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        seed_core_removal_vm_operation_at_generation(
+            &first_stop_pool,
+            "op-rem-core-replayed-stop-start-2",
+            "vm-rem-core-replayed-stop",
+            "StartVm",
+            "Succeeded",
+            2,
+        )
+        .await;
+        sqlx::query("UPDATE operations SET status = 'Succeeded' WHERE operation_id = ?")
+            .bind(&stop_operation)
+            .execute(&first_stop_pool)
+            .await
+            .unwrap();
+    });
+
+    let first = service
+        .remove_node(
+            proto::RemoveNodeRequest {
+                meta: Some(e02_meta(
+                    "op-rem-core-replayed-stop-request",
+                    "node-rem-core-replayed-stop",
+                )),
+                node_id: "node-rem-core-replayed-stop".into(),
+                allow_workload_stop: true,
+                reason: "retire".into(),
+            },
+            None,
+        )
+        .await;
+    assert!(
+        matches!(
+            first,
+            Err(ControlPlaneServiceError::ClusterApi { status: 409, ref code, .. })
+                if code == "NODE_REMOVAL_UNSAFE"
+        ),
+        "the StopVm that predates the later StartVm must not prove teardown: {first:?}"
+    );
+    let first_stop: String = sqlx::query_scalar(
+        "SELECT operation_id FROM operations \
+         WHERE operation_type = 'StopVm' AND resource_id = 'vm-rem-core-replayed-stop' \
+         ORDER BY rowid LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    // Retry the *same* RemoveNode request. The old StopVm row is still
+    // terminal-successful, but it was journaled before start-2. Replaying it
+    // must not satisfy this retry; a new StopVm must execute after start-2.
+    let second_stop_pool = pool.clone();
+    let first_stop_for_wait = first_stop.clone();
+    tokio::spawn(async move {
+        let stop_operation = loop {
+            let found: Option<String> = sqlx::query_scalar(
+                "SELECT operation_id FROM operations \
+                 WHERE operation_type = 'StopVm' \
+                   AND resource_id = 'vm-rem-core-replayed-stop' \
+                   AND operation_id != ? \
+                 ORDER BY rowid DESC LIMIT 1",
+            )
+            .bind(&first_stop_for_wait)
+            .fetch_optional(&second_stop_pool)
+            .await
+            .unwrap();
+            if let Some(operation_id) = found {
+                break operation_id;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        sqlx::query("UPDATE operations SET status = 'Succeeded' WHERE operation_id = ?")
+            .bind(&stop_operation)
+            .execute(&second_stop_pool)
+            .await
+            .unwrap();
+    });
+
+    let response = service
+        .remove_node(
+            proto::RemoveNodeRequest {
+                meta: Some(e02_meta(
+                    "op-rem-core-replayed-stop-request",
+                    "node-rem-core-replayed-stop",
+                )),
+                node_id: "node-rem-core-replayed-stop".into(),
+                allow_workload_stop: true,
+                reason: "retire".into(),
+            },
+            None,
+        )
+        .await
+        .expect("the same removal request must issue a fresh StopVm after a later StartVm");
+    assert_eq!(response.result.unwrap().status, "OK");
+
+    let stop_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM operations \
+         WHERE operation_type = 'StopVm' AND resource_id = 'vm-rem-core-replayed-stop'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        stop_count, 2,
+        "the retry must not replay the ancient successful StopVm as new proof"
+    );
+    let second_stop: String = sqlx::query_scalar(
+        "SELECT operation_id FROM operations \
+         WHERE operation_type = 'StopVm' AND resource_id = 'vm-rem-core-replayed-stop' \
+         ORDER BY rowid DESC LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_ne!(first_stop, second_stop);
+
+    let start_2_sequence: i64 = sqlx::query_scalar(
+        "SELECT rowid FROM operations WHERE operation_id = 'op-rem-core-replayed-stop-start-2'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let second_stop_sequence: i64 =
+        sqlx::query_scalar("SELECT rowid FROM operations WHERE operation_id = ?")
+            .bind(&second_stop)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(
+        second_stop_sequence > start_2_sequence,
+        "the replacement StopVm must be journaled after the later StartVm"
+    );
+
+    let forced: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM operations \
+         WHERE operation_type = 'ForceStopVm' AND resource_id = 'vm-rem-core-replayed-stop'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(forced, 0, "Core-managed removal must never force-stop");
+    let removed_at: Option<String> = sqlx::query_scalar(
+        "SELECT removed_at FROM nodes WHERE node_id = 'node-rem-core-replayed-stop'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(removed_at.is_some());
+}
+
+#[tokio::test]
+async fn test_remove_core_managed_equal_generation_delayed_start_gets_strictly_newer_stop() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_e02_node(
+        &pool,
+        "node-rem-core-delayed-start",
+        "TenantReady",
+        Some(1),
+        Some(1),
+        None,
+    )
+    .await;
+    seed_e02_vm(
+        &pool,
+        "vm-rem-core-delayed-start",
+        "node-rem-core-delayed-start",
+        "Running",
+        Some("Running"),
+    )
+    .await;
+    mark_core_managed(&pool, "node-rem-core-delayed-start").await;
+
+    // The StartVm is journaled (and submit-acked) first, but its agent
+    // dispatch is delayed until after removal's StopVm reaches Core. Both it
+    // and the RemoveNode request carry generation 2, so rowid ordering alone
+    // cannot protect the executor: Core accepts equal generations.
+    let delayed_start_generation = 2_i64;
+    seed_core_removal_vm_operation_at_generation(
+        &pool,
+        "op-rem-core-delayed-start-start",
+        "vm-rem-core-delayed-start",
+        "StartVm",
+        "Succeeded",
+        delayed_start_generation,
+    )
+    .await;
+
+    let service = e02_service(&pool).with_removal_wait(
+        std::time::Duration::from_secs(1),
+        std::time::Duration::from_millis(10),
+    );
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let stop_pool = pool.clone();
+    tokio::spawn(async move {
+        let stop_operation =
+            wait_for_vm_operation_id(&stop_pool, "vm-rem-core-delayed-start", "StopVm").await;
+        // Let the StopVm acceptance write finish before recording the
+        // executor's terminal outcome.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let generation: Option<i64> =
+            sqlx::query_scalar("SELECT desired_generation FROM operations WHERE operation_id = ?")
+                .bind(&stop_operation)
+                .fetch_one(&stop_pool)
+                .await
+                .unwrap();
+        let _ = stop_tx.send((stop_operation.clone(), generation));
+        sqlx::query("UPDATE operations SET status = 'Succeeded' WHERE operation_id = ?")
+            .bind(&stop_operation)
+            .execute(&stop_pool)
+            .await
+            .unwrap();
+    });
+
+    let response = service
+        .remove_node(
+            proto::RemoveNodeRequest {
+                meta: Some(e02_meta(
+                    "op-rem-core-delayed-start-request",
+                    "node-rem-core-delayed-start",
+                )),
+                node_id: "node-rem-core-delayed-start".into(),
+                allow_workload_stop: true,
+                reason: "retire".into(),
+            },
+            None,
+        )
+        .await
+        .expect("the removal StopVm must prove teardown for the equal-generation StartVm");
+    assert_eq!(response.result.unwrap().status, "OK");
+
+    let (stop_operation, stop_generation) = stop_rx
+        .await
+        .expect("the removal-scoped StopVm generation must be observed");
+    let stop_generation = stop_generation.expect("the removal StopVm must reserve a generation");
+    let removal_generation: i64 = sqlx::query_scalar(
+        "SELECT desired_generation FROM operations \
+         WHERE idempotency_key = 'request:op-rem-core-delayed-start-request'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let start_generation: i64 = sqlx::query_scalar(
+        "SELECT desired_generation FROM operations \
+         WHERE operation_id = 'op-rem-core-delayed-start-start'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(start_generation, delayed_start_generation);
+    assert_eq!(
+        removal_generation, delayed_start_generation,
+        "the fixture must model the equal-generation delayed-Start interleaving"
+    );
+    assert!(
+        stop_generation > start_generation,
+        "removal StopVm generation {stop_generation} must be strictly newer than \
+         the delayed StartVm generation {start_generation} so Core rejects the Start"
+    );
+    assert!(
+        stop_generation > removal_generation,
+        "the auto-reserved StopVm generation must also exceed the removal request"
+    );
+
+    let start_sequence: i64 = sqlx::query_scalar(
+        "SELECT rowid FROM operations \
+         WHERE operation_id = 'op-rem-core-delayed-start-start'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let stop_sequence: i64 =
+        sqlx::query_scalar("SELECT rowid FROM operations WHERE operation_id = ?")
+            .bind(&stop_operation)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(
+        stop_sequence > start_sequence,
+        "the proving StopVm must also be later in the CP journal"
+    );
+    let removed_at: Option<String> = sqlx::query_scalar(
+        "SELECT removed_at FROM nodes WHERE node_id = 'node-rem-core-delayed-start'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(removed_at.is_some());
+}
+
+#[tokio::test]
+async fn test_remove_core_managed_same_removal_replay_keeps_reserved_stop_generation() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_e02_node(
+        &pool,
+        "node-rem-core-replay-generation",
+        "TenantReady",
+        Some(1),
+        Some(1),
+        None,
+    )
+    .await;
+    seed_e02_vm(
+        &pool,
+        "vm-rem-core-replay-generation",
+        "node-rem-core-replay-generation",
+        "Running",
+        Some("Running"),
+    )
+    .await;
+    mark_core_managed(&pool, "node-rem-core-replay-generation").await;
+    seed_core_removal_vm_operation_at_generation(
+        &pool,
+        "op-rem-core-replay-generation-start",
+        "vm-rem-core-replay-generation",
+        "StartVm",
+        "Succeeded",
+        2,
+    )
+    .await;
+
+    let service = e02_service(&pool).with_removal_wait(
+        std::time::Duration::from_millis(500),
+        std::time::Duration::from_millis(10),
+    );
+    let request = || proto::RemoveNodeRequest {
+        meta: Some(e02_meta(
+            "op-rem-core-replay-generation-request",
+            "node-rem-core-replay-generation",
+        )),
+        node_id: "node-rem-core-replay-generation".into(),
+        allow_workload_stop: true,
+        reason: "retire".into(),
+    };
+
+    // Let the first attempt reserve the removal-scoped StopVm but time out
+    // before its executor outcome arrives. The retry uses the exact same
+    // RemoveNode request and unchanged start/power intent, so the fixed
+    // auto-generation key must replay the original StopVm and generation.
+    let first = service.remove_node(request(), None).await;
+    assert!(
+        matches!(
+            first,
+            Err(ControlPlaneServiceError::ClusterApi { status: 409, ref code, .. })
+                if code == "NODE_REMOVAL_UNSAFE"
+        ),
+        "the first attempt must time out while its StopVm is non-terminal: {first:?}"
+    );
+    let (first_stop, first_generation): (String, i64) = sqlx::query_as(
+        "SELECT operation_id, desired_generation FROM operations \
+         WHERE operation_type = 'StopVm' \
+           AND resource_id = 'vm-rem-core-replay-generation'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        first_generation > 2,
+        "the first removal StopVm must reserve above the generation-2 StartVm"
+    );
+    sqlx::query("UPDATE operations SET status = 'Succeeded' WHERE operation_id = ?")
+        .bind(&first_stop)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let response = service
+        .remove_node(request(), None)
+        .await
+        .expect("the same removal request must replay its recorded StopVm");
+    assert_eq!(response.result.unwrap().status, "OK");
+
+    let stop_rows: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT operation_id, desired_generation FROM operations \
+         WHERE operation_type = 'StopVm' \
+           AND resource_id = 'vm-rem-core-replay-generation' \
+         ORDER BY rowid",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        stop_rows,
+        vec![(first_stop.clone(), first_generation)],
+        "same-removal replay must reuse the original StopVm and its reserved generation"
+    );
+    let removed_at: Option<String> = sqlx::query_scalar(
+        "SELECT removed_at FROM nodes WHERE node_id = 'node-rem-core-replay-generation'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(removed_at.is_some());
 }
 
 #[tokio::test]

@@ -298,7 +298,7 @@ mod tests {
             networks: vec![],
             requested_power_state: RequestedPowerState::Stopped,
             observed_power_state: ObservedPowerState::Unknown,
-            resource_version: ResourceVersion::new(1).unwrap(),
+            resource_version: ResourceVersion::ONE,
             cloud_init_userdata: None,
             hypervisor_tuning: None,
             vsock: None,
@@ -618,7 +618,7 @@ mod tests {
             operation_id: OperationId::new("end-to-end").unwrap(),
             idempotency_scope: "test".to_string(),
             idempotency_key: IdempotencyKey::new("end-to-end").unwrap(),
-            expected_vm_version: Some(ResourceVersion::new(1).unwrap()),
+            expected_vm_version: Some(ResourceVersion::ONE),
             metadata: OperationRequestMetadata {
                 requested_by: "integration-requester".to_string(),
                 external_operation_id: "integration-external".to_string(),
@@ -658,7 +658,7 @@ mod tests {
             &dir.path().join("core.db"),
             &HostIdentity {
                 id: cellhv_core_types::HostId::new("node-1").unwrap(),
-                resource_version: ResourceVersion::new(1).unwrap(),
+                resource_version: ResourceVersion::ONE,
             },
         )
         .unwrap();
@@ -803,7 +803,7 @@ mod tests {
             operation_id: OperationId::new("fault-p4").unwrap(),
             idempotency_scope: "test".to_string(),
             idempotency_key: IdempotencyKey::new("fault-p4").unwrap(),
-            expected_vm_version: Some(ResourceVersion::new(1).unwrap()),
+            expected_vm_version: Some(ResourceVersion::ONE),
             metadata: OperationRequestMetadata {
                 requested_by: "integration-requester".to_string(),
                 external_operation_id: "integration-external".to_string(),
@@ -819,7 +819,7 @@ mod tests {
             &db_path,
             &HostIdentity {
                 id: cellhv_core_types::HostId::new("node-1").unwrap(),
-                resource_version: ResourceVersion::new(1).unwrap(),
+                resource_version: ResourceVersion::ONE,
             },
         )
         .unwrap();

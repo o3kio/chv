@@ -1,9 +1,10 @@
 # Install CHV
 
-CHV is a single-host virtualization platform built from four CHV systemd
-daemons (control plane, agent, stord, nwd), Cloud Hypervisor virtual machines,
-and a Web UI. This directory covers every supported way to install CHV or
-extend it into guests.
+CHV's supported deployment envelope is one host with four CHV systemd daemons
+(control plane, agent, stord, nwd), Cloud Hypervisor virtual machines, and a
+Web UI. Multi-host TCP transport is code-supported and lab-exercised, but it
+is not qualified or supported. This directory covers every supported way to
+install CHV or extend it into guests.
 
 > **Start here:** just want a working host?
 > **[Quickstart](quickstart.md)** takes a fresh Ubuntu 24.04 amd64 host to a
@@ -49,9 +50,12 @@ been exercised end-to-end on a real host. The canonical envelope is
 
 ## What CHV does not do
 
-- **Single host only.** Control-plane → agent dispatch is a local Unix socket;
-  there is no multi-host fabric.
-- **No HA, clustering, or failover.** One control plane, one node.
+- **No supported multi-host deployment or fabric.** The mTLS TCP transport is
+  code-supported and lab-exercised on nested KVM, but multi-host operation is
+  not qualified or supported. Stretched-L2 fabric behavior remains
+  design-only.
+- **No HA, clustering, or failover.** The supported profile remains one control
+  plane and one node.
 - **No backup/restore engine.** The API returns `501 NOT_IMPLEMENTED`; tenant
   data and database backups are the operator's responsibility.
 - **No live migration across hosts.** Pause-first migration on one host is the

@@ -1,3 +1,9 @@
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "integration test code"
+)]
+
 //! Integration tests for the vm-delete → network-delete chain
 //! (`POST /v1/vms/delete`, `POST /v1/networks/delete`).
 //!

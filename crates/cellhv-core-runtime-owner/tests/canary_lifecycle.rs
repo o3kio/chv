@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, reason = "integration test code")]
+
 //! Executor↔effector canary lifecycle test (M2.2a).
 //!
 //! Composition-level: drives the REAL `JournalExecutor` (through the

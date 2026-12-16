@@ -33,3 +33,6 @@ tempfile = { workspace = true }
 tower = { workspace = true }
 hyper-util = { workspace = true }
 fabric-conformance = { workspace = true }
+
+[lints]
+workspace = true

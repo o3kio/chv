@@ -193,7 +193,7 @@ pub(crate) fn aggregate_nodes(samples: &[NodeHealthSample]) -> ClusterSummary {
             .find(|key| **key == sample.health)
             .copied()
             .unwrap_or("unknown");
-        *counts.get_mut(key).expect("key initialized above") += 1;
+        *counts.entry(key).or_insert(0) += 1;
         if sample.stale {
             stale_nodes += 1;
         }

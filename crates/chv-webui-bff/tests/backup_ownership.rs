@@ -1,3 +1,10 @@
+#![allow(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unwrap_used,
+    reason = "integration test code"
+)]
+
 //! Backup/restore ownership regression tests (#655).
 //!
 //! The backup surface has no owner column of its own: a job/schedule encodes

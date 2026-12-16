@@ -1,4 +1,4 @@
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let proto_dir =
         std::path::PathBuf::from(std::env!("CARGO_MANIFEST_DIR")).join("../../../proto");
     let protos = [
@@ -18,5 +18,6 @@ fn main() {
         .build_server(true)
         .build_client(true)
         .compile_protos(&protos, std::slice::from_ref(&proto_dir))
-        .expect("Failed to compile protos");
+        .map_err(|error| format!("failed to compile protos: {error}"))?;
+    Ok(())
 }

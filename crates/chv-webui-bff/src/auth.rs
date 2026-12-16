@@ -175,9 +175,9 @@ pub async fn validate_session_token_with_policy(
         };
     }
 
-    let expected = claims
-        .token_version
-        .expect("non-legacy session token always carries token_version");
+    let Some(expected) = claims.token_version else {
+        return Err(SessionAuthError::Revoked);
+    };
 
     match repo.token_version(&claims.sub).await {
         Ok(Some(current)) if current == expected => Ok(claims),

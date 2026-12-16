@@ -237,7 +237,7 @@ async fn create_vm(
         &authority,
         body.request_id,
         idempotency_key(&headers)?,
-        ResourceVersion::new(1).expect("valid"),
+        ResourceVersion::ONE,
         MutationCommand::CreateVm {
             definition: body.definition,
         },

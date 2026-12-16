@@ -189,7 +189,7 @@ a review defect in itself.
 
 ## Adding a new architecture resource kind
 
-The Architecture Designer ships a closed set of CHV-native resource kinds — by design, not as a TOSCA-style open type system. See [`docs/specs/architecture-designer/`](docs/specs/architecture-designer/) and [ADR-001-Designer](docs/specs/adr/001-designer-first-class-surface.md) through [ADR-006-Designer](docs/specs/adr/006-designer-no-tosca-engine.md). Adding a new kind is an end-to-end change that touches the YAML model, schema, validation, diff, UI, and reviewer ladder.
+The Architecture Designer ships a closed set of CHV-native resource kinds — by design, not as a TOSCA-style open type system. See [`docs/specs/architecture-designer/`](docs/specs/architecture-designer/) and [ADR-037](docs/specs/adr/037-designer-first-class-surface.md) through [ADR-042](docs/specs/adr/042-designer-no-tosca-engine.md). Adding a new kind is an end-to-end change that touches the YAML model, schema, validation, diff, UI, and reviewer ladder.
 
 Use this 8-step recipe. The `server` kind is a good reference: search `crates/chv-architecture-validate/src/model.rs` for `Server` to see every touchpoint.
 

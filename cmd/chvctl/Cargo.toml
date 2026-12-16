@@ -56,3 +56,6 @@ chv-controlplane-service = { path = "../../crates/chv-controlplane-service" }
 chv-webui-bff = { path = "../../crates/chv-webui-bff" }
 chv-webui-bff-api = { path = "../../gen/rust/chv-webui-bff-api" }
 
+
+[lints]
+workspace = true

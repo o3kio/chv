@@ -140,10 +140,10 @@ chown root:"$CHV_USER" "$CHV_CONFIG_DIR/agent.toml" "$CHV_CONFIG_DIR/stord.toml"
 # -----------------------------------------------------------------------------
 echo "[6/8] Installing systemd services..."
 
-cp "$REPO_DIR/docs/examples/systemd/chv-controlplane.service" /etc/systemd/system/
-cp "$REPO_DIR/docs/examples/systemd/chv-agent.service"        /etc/systemd/system/
-cp "$REPO_DIR/docs/examples/systemd/chv-stord.service"        /etc/systemd/system/
-cp "$REPO_DIR/docs/examples/systemd/chv-nwd.service"          /etc/systemd/system/
+cp "$REPO_DIR/docs/examples/systemd/chv-controlplane.service" /usr/lib/systemd/system/
+cp "$REPO_DIR/docs/examples/systemd/chv-agent.service"        /usr/lib/systemd/system/
+cp "$REPO_DIR/docs/examples/systemd/chv-stord.service"        /usr/lib/systemd/system/
+cp "$REPO_DIR/docs/examples/systemd/chv-nwd.service"          /usr/lib/systemd/system/
 systemctl daemon-reload
 
 # -----------------------------------------------------------------------------

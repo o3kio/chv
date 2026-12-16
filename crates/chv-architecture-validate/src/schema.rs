@@ -18,6 +18,10 @@ use crate::codes::SCHEMA_INVALID;
 const SCHEMA_JSON: &str =
     include_str!("../../../docs/schemas/chvarchitecture-v1alpha1.schema.json");
 
+#[allow(
+    clippy::expect_used,
+    reason = "the embedded schema is a compile-time artifact validated by the build and test suite"
+)]
 fn compiled_schema() -> &'static Validator {
     static SCHEMA: OnceLock<Validator> = OnceLock::new();
     SCHEMA.get_or_init(|| {

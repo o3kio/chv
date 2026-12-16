@@ -41,16 +41,16 @@ declared model and the live fleet.
 | TTL boundary tests (T0+15m−1ms, exact, +1ms) | `chv-webui-bff/tests/architectures_apply.rs` | 7 |
 | Large-graph perf gate (release-only, 2s budget vs 269µs actual) | `chv-architecture-validate/tests/perf_large_graph.rs` | 7 |
 | YAML round-trip (3 fixtures, 16 axes) | `chv-architecture-validate/tests/yaml_roundtrip.rs` | 7 |
-| OPERATIONS, CONTRIBUTING, ADR status flips (001–006 to Accepted) | `docs/` | 7 |
+| OPERATIONS, CONTRIBUTING, ADR status flips (037–042 to Accepted) | `docs/` | 7 |
 
 **Architecture Decision Records (Accepted, 2026-06-16):**
 
-- [`docs/specs/adr/001-designer-first-class-surface.md`](../specs/adr/001-designer-first-class-surface.md)
-- [`docs/specs/adr/002-designer-svelte-flow.md`](../specs/adr/002-designer-svelte-flow.md)
-- [`docs/specs/adr/003-designer-yaml-source-of-truth.md`](../specs/adr/003-designer-yaml-source-of-truth.md)
-- [`docs/specs/adr/004-designer-validation-plan-apply.md`](../specs/adr/004-designer-validation-plan-apply.md)
-- [`docs/specs/adr/005-designer-separate-desired-vs-live.md`](../specs/adr/005-designer-separate-desired-vs-live.md)
-- [`docs/specs/adr/006-designer-no-tosca-engine.md`](../specs/adr/006-designer-no-tosca-engine.md)
+- [`docs/specs/adr/037-designer-first-class-surface.md`](../specs/adr/037-designer-first-class-surface.md)
+- [`docs/specs/adr/038-designer-svelte-flow.md`](../specs/adr/038-designer-svelte-flow.md)
+- [`docs/specs/adr/039-designer-yaml-source-of-truth.md`](../specs/adr/039-designer-yaml-source-of-truth.md)
+- [`docs/specs/adr/040-designer-validation-plan-apply.md`](../specs/adr/040-designer-validation-plan-apply.md)
+- [`docs/specs/adr/041-designer-separate-desired-vs-live.md`](../specs/adr/041-designer-separate-desired-vs-live.md)
+- [`docs/specs/adr/042-designer-no-tosca-engine.md`](../specs/adr/042-designer-no-tosca-engine.md)
 
 ---
 
@@ -138,7 +138,7 @@ The pre-migration backup hook (shipped earlier as I5) covers the new migrations.
 Out of scope for the Designer phases; tracked separately:
 
 - Snapshot pruner / retention enforcer (above)
-- TOSCA / OASIS topology import (rejected in [ADR-006-Designer](../specs/adr/006-designer-no-tosca-engine.md))
+- TOSCA / OASIS topology import (rejected in [ADR-042](../specs/adr/042-designer-no-tosca-engine.md))
 - Multi-cluster / federation (out of CHV-the-product scope today)
 - Cost estimation per architecture (no cost model yet)
 

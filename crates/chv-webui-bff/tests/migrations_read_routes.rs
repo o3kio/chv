@@ -1,3 +1,9 @@
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "integration test code"
+)]
+
 //! Integration tests for the migration read routes `GET /v1/migrations`
 //! and `GET /v1/migrations/{id}` (#372 DP4b — the routes `chvctl
 //! migrate status`/`list` read).

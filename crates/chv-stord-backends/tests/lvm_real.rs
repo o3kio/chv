@@ -1,3 +1,5 @@
+#![allow(clippy::expect_used, clippy::panic, reason = "integration test code")]
+
 //! Root-gated REAL-LVM integration tests for `LVMBackend` (M4.5 storage
 //! qualification).
 //!

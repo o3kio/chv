@@ -65,10 +65,24 @@ fn validate_listen(addr: SocketAddr) -> Result<(), String> {
     }
 }
 
+#[allow(
+    clippy::print_stdout,
+    reason = "--help is an intentional CLI stdout contract"
+)]
+fn print_help() {
+    print!("{USAGE}");
+}
+
+#[allow(
+    clippy::print_stdout,
+    reason = "the machine-readable base URL is netbox-sim's documented stdout contract"
+)]
+fn print_base_url(base_url: &str) {
+    println!("{base_url}");
+}
+
 fn parse_args() -> Result<Args, String> {
-    let mut listen: SocketAddr = "127.0.0.1:8080"
-        .parse()
-        .expect("static bind address parses");
+    let mut listen = SocketAddr::from(([127, 0, 0, 1], 8080));
     let mut tokens = Vec::new();
     let mut seed_file = None;
     let mut arguments = std::env::args().skip(1);
@@ -89,7 +103,7 @@ fn parse_args() -> Result<Args, String> {
                 seed_file = Some(PathBuf::from(value));
             }
             "-h" | "--help" => {
-                print!("{USAGE}");
+                print_help();
                 std::process::exit(0);
             }
             other => return Err(format!("unknown argument: {other}")),
@@ -155,7 +169,7 @@ async fn main() -> ExitCode {
     }
 
     // The one stdout line: the base URL, for scripts to consume.
-    println!("{}", sim.base_url());
+    print_base_url(sim.base_url());
 
     if let Err(error) = tokio::signal::ctrl_c().await {
         eprintln!("netbox-sim: failed to wait for ctrl-c: {error}");

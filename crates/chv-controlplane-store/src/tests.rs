@@ -1640,6 +1640,7 @@ async fn test_telemetry_missing_attached_vm() {
         export_path: None,
         last_transition_unix_ms: None,
         observed_unix_ms: 1000,
+        reporting_node_id: None,
     };
 
     let result = repo.upsert_volume(&input).await;
@@ -1682,6 +1683,7 @@ async fn test_upsert_volume_rejects_stale_lower_generation() {
         export_path: None,
         last_transition_unix_ms: None,
         observed_unix_ms: 1_000,
+        reporting_node_id: None,
     })
     .await
     .unwrap();
@@ -1699,6 +1701,7 @@ async fn test_upsert_volume_rejects_stale_lower_generation() {
         export_path: None,
         last_transition_unix_ms: None,
         observed_unix_ms: 2_000,
+        reporting_node_id: None,
     })
     .await
     .unwrap();
@@ -1778,6 +1781,7 @@ async fn test_upsert_volume_does_not_resurrect_a_succeeded_delete_tombstone() {
         export_path: None,
         last_transition_unix_ms: None,
         observed_unix_ms: 2_000,
+        reporting_node_id: None,
     })
     .await
     .unwrap();
@@ -1812,6 +1816,7 @@ async fn test_upsert_volume_does_not_create_a_row_for_a_succeeded_delete_tombsto
         export_path: None,
         last_transition_unix_ms: None,
         observed_unix_ms: 2_000,
+        reporting_node_id: None,
     })
     .await
     .unwrap();
@@ -1857,6 +1862,7 @@ async fn test_upsert_volume_equal_generation_refreshes_status() {
             export_path: None,
             last_transition_unix_ms: None,
             observed_unix_ms: 1_000,
+            reporting_node_id: None,
         })
         .await
         .unwrap();
@@ -2864,6 +2870,7 @@ async fn test_set_volume_attachment_audit_is_atomic_with_the_intent() {
         requested_by: Some("test".into()),
         updated_by: None,
         attached_vm_id: Some(ResourceId::new("vm-attach-atomic").unwrap()),
+        attachment_operation_id: None,
         requested_unix_ms: 2_000,
     };
     let insert = test_audit_insert(
@@ -5626,6 +5633,7 @@ async fn volume_attachment_patch_refuses_to_journal_over_a_deleting_tombstone() 
                     requested_by: Some("test".into()),
                     updated_by: None,
                     attached_vm_id: attached_vm_id.map(|id| ResourceId::new(id).unwrap()),
+                    attachment_operation_id: None,
                     requested_unix_ms: CP_WALL_CLOCK_GENERATION,
                 },
                 None,
@@ -6278,6 +6286,88 @@ async fn volume_fragment_upsert_never_writes_snapshot_markers() {
     );
 }
 
+/// #1081: metadata/fragment upserts must preserve the operation-specific
+/// attachment evidence while they leave the attachment unchanged, and clear
+/// it when they change the attachment.
+#[tokio::test]
+async fn volume_fragment_upsert_preserves_attachment_evidence_only_while_pointer_unchanged() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let repo = DesiredStateRepository::new(pool.clone());
+    seed_vds_volume(&pool, "vol-attach-marker", 1, Some("Attached")).await;
+    for vm in ["vm-marker-a", "vm-marker-b"] {
+        sqlx::query("INSERT INTO vms (vm_id, display_name) VALUES (?, 'vm')")
+            .bind(vm)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query(
+        "UPDATE volume_desired_state \
+         SET attached_vm_id = 'vm-marker-a', attachment_operation_id = 'op-marker-a' \
+         WHERE volume_id = 'vol-attach-marker'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let input = |generation: u64, vm: &str| VolumeDesiredStateInput {
+        volume_id: ResourceId::new("vol-attach-marker").unwrap(),
+        node_id: None,
+        display_name: "vol-attach-marker".into(),
+        capacity_bytes: 1024,
+        volume_kind: Some("data".into()),
+        storage_class: Some("nfs".into()),
+        owner_id: None,
+        image_type: None,
+        migratable: None,
+        desired_generation: Generation::new(generation),
+        desired_status: Some("Attached".into()),
+        requested_by: Some("agent".into()),
+        updated_by: None,
+        attached_vm_id: Some(ResourceId::new(vm).unwrap()),
+        attachment_mode: None,
+        device_name: None,
+        read_only: false,
+        resize_to_bytes: None,
+        snapshot_op: None,
+        snapshot_name: None,
+        clone_source_volume_id: None,
+        requested_unix_ms: 2_000,
+    };
+
+    repo.upsert_volume(&input(2, "vm-marker-a"), None)
+        .await
+        .unwrap();
+    let marker: Option<String> = sqlx::query_scalar(
+        "SELECT attachment_operation_id FROM volume_desired_state \
+         WHERE volume_id = 'vol-attach-marker'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        marker.as_deref(),
+        Some("op-marker-a"),
+        "a metadata upsert preserving the pointer must preserve the evidence"
+    );
+
+    repo.upsert_volume(&input(3, "vm-marker-b"), None)
+        .await
+        .unwrap();
+    let marker: Option<String> = sqlx::query_scalar(
+        "SELECT attachment_operation_id FROM volume_desired_state \
+         WHERE volume_id = 'vol-attach-marker'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        marker, None,
+        "changing the attachment must clear the previous operation's evidence"
+    );
+}
+
 /// #792 review: the service's accept-time `live_vms` check is not
 /// transactional with the write. The SQL guard re-checks liveness inside
 /// the same statement, so a write that races a delete (the VM is live at
@@ -6318,6 +6408,7 @@ async fn volume_attachment_patch_refuses_to_attach_to_a_succeeded_delete_tombsto
                 requested_by: Some("test".into()),
                 updated_by: None,
                 attached_vm_id: Some(ResourceId::new("vm-792-tomb").unwrap()),
+                attachment_operation_id: None,
                 requested_unix_ms: 2_000,
             },
             None,
@@ -6377,6 +6468,7 @@ async fn volume_attachment_patch_still_detaches_from_a_succeeded_delete_tombston
             requested_by: Some("test".into()),
             updated_by: None,
             attached_vm_id: None,
+            attachment_operation_id: None,
             requested_unix_ms: 2_000,
         },
         None,
@@ -6410,6 +6502,7 @@ async fn volume_patches_still_apply_to_a_live_volume() {
             requested_by: Some("test".into()),
             updated_by: None,
             attached_vm_id: Some(ResourceId::new("vm-live").unwrap()),
+            attachment_operation_id: None,
             requested_unix_ms: 2_000,
         },
         None,
@@ -6443,6 +6536,7 @@ async fn volume_patch_stale_generation_is_still_the_stale_generation_error() {
                 requested_by: Some("test".into()),
                 updated_by: None,
                 attached_vm_id: None,
+                attachment_operation_id: None,
                 requested_unix_ms: 50_000,
             },
             None,
@@ -7142,6 +7236,338 @@ async fn tombstone_node_refuses_while_a_non_stop_operation_is_in_flight() {
     assert!(!outcome.already_removed);
     assert!(outcome.in_flight_operations.is_empty());
     assert!(!outcome.removed_at.is_empty());
+}
+
+#[tokio::test]
+async fn tombstone_core_managed_node_refuses_while_a_stop_operation_is_in_flight() {
+    use chv_controlplane_types::domain::{OperationId, OperationStatus, ResourceKind};
+
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    sqlx::query(
+        "INSERT INTO nodes (node_id, hostname, display_name) \
+         VALUES ('node-core-stop', 'host', 'host')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO node_inventory \
+         (node_id, architecture, cpu_count, memory_bytes, authority_mode) \
+         VALUES ('node-core-stop', 'x86_64', 1, 1024, 'core-managed')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO vms (vm_id, node_id, display_name) \
+         VALUES ('vm-core-stop', 'node-core-stop', 'vm')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let op_repo = OperationRepository::new(pool.clone());
+    op_repo
+        .create_or_get(&OperationCreateInput {
+            operation_id: OperationId::new("op-stop-core").unwrap(),
+            idempotency_key: "StopVm:vm-core-stop".into(),
+            resource_kind: ResourceKind::Vm,
+            resource_id: Some(ResourceId::new("vm-core-stop").unwrap()),
+            operation_type: "StopVm".into(),
+            status: OperationStatus::Running,
+            requested_by: None,
+            updated_by: None,
+            desired_generation: None,
+            observed_generation: None,
+            correlation_id: None,
+            requested_unix_ms: 1000,
+        })
+        .await
+        .unwrap();
+
+    let repo = NodeRepository::new(pool.clone());
+    let node_id = NodeId::new("node-core-stop").unwrap();
+    let outcome = repo
+        .tombstone_node(
+            &NodeRemovalInput {
+                node_id: node_id.clone(),
+                operation_id: "op-remove-core".into(),
+                reason: "retire".into(),
+                removed_by: None,
+                removed_unix_ms: 2000,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    assert!(!outcome.already_removed);
+    assert!(outcome.removed_at.is_empty());
+    assert_eq!(
+        outcome.in_flight_operations,
+        vec!["op-stop-core".to_string()],
+        "Core authority must not tombstone while a StopVm can still reach the host"
+    );
+    let removed_at: Option<String> =
+        sqlx::query_scalar("SELECT removed_at FROM nodes WHERE node_id = 'node-core-stop'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(removed_at.is_none());
+
+    sqlx::query("UPDATE operations SET status = 'Succeeded' WHERE operation_id = 'op-stop-core'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let outcome = repo
+        .tombstone_node(
+            &NodeRemovalInput {
+                node_id,
+                operation_id: "op-remove-core".into(),
+                reason: "retire".into(),
+                removed_by: None,
+                removed_unix_ms: 3000,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(outcome.in_flight_operations.is_empty());
+    assert!(
+        !outcome.removed_at.is_empty(),
+        "a terminal StopVm satisfies the Core teardown barrier"
+    );
+}
+
+#[tokio::test]
+async fn tombstone_core_managed_node_fences_start_power_intent_after_last_stop() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    sqlx::query(
+        "INSERT INTO nodes (node_id, hostname, display_name) \
+         VALUES ('node-core-start-fence', 'host', 'host')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO node_inventory \
+         (node_id, architecture, cpu_count, memory_bytes, authority_mode) \
+         VALUES ('node-core-start-fence', 'x86_64', 1, 1024, 'core-managed')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO vms (vm_id, node_id, display_name) \
+         VALUES ('vm-core-start-fence', 'node-core-start-fence', 'vm')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Start -> Stop is valid teardown proof when the stop is strictly
+    // newer in generation. The later StartVm models the submit-level
+    // Accepted/Running ack that reaches CP terminal Succeeded before the
+    // Core executor has created the VMM.
+    for (operation_id, operation_type, generation) in [
+        ("op-core-fence-start-1", "StartVm", 1_i64),
+        ("op-core-fence-stop-1", "StopVm", 2_i64),
+        ("op-core-fence-start-2", "StartVm", 3_i64),
+    ] {
+        sqlx::query(
+            "INSERT INTO operations (\
+                operation_id, idempotency_key, resource_kind, resource_id, \
+                operation_type, status, desired_generation, requested_at\
+             ) VALUES (?, ?, 'vm', 'vm-core-start-fence', ?, 'Succeeded', ?, \
+                       strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+        )
+        .bind(operation_id)
+        .bind(format!("test:{operation_id}"))
+        .bind(operation_type)
+        .bind(generation)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let repo = NodeRepository::new(pool.clone());
+    let node_id = NodeId::new("node-core-start-fence").unwrap();
+    let outcome = repo
+        .tombstone_node(
+            &NodeRemovalInput {
+                node_id: node_id.clone(),
+                operation_id: "op-remove-core-start-fence".into(),
+                reason: "retire".into(),
+                removed_by: None,
+                removed_unix_ms: 2000,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    assert!(!outcome.already_removed);
+    assert!(outcome.removed_at.is_empty());
+    assert_eq!(
+        outcome.in_flight_operations,
+        vec!["op-core-fence-start-2".to_string()],
+        "a terminal submit-acked StartVm after the last successful StopVm \
+         must fence the tombstone even though the service already saw proof"
+    );
+    let removed_at: Option<String> =
+        sqlx::query_scalar("SELECT removed_at FROM nodes WHERE node_id = 'node-core-start-fence'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(removed_at.is_none());
+
+    // A fresh explicit StopVm after that StartVm is the proof required to
+    // make the same tombstone safe.
+    sqlx::query(
+        "INSERT INTO operations (\
+            operation_id, idempotency_key, resource_kind, resource_id, \
+            operation_type, status, desired_generation, requested_at\
+         ) VALUES ('op-core-fence-stop-2', 'test:op-core-fence-stop-2', 'vm', \
+                   'vm-core-start-fence', 'StopVm', 'Succeeded', 4, \
+                   strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let outcome = repo
+        .tombstone_node(
+            &NodeRemovalInput {
+                node_id,
+                operation_id: "op-remove-core-start-fence".into(),
+                reason: "retire".into(),
+                removed_by: None,
+                removed_unix_ms: 3000,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(outcome.in_flight_operations.is_empty());
+    assert!(
+        !outcome.removed_at.is_empty(),
+        "a StopVm after the newest StartVm must release the fence"
+    );
+}
+
+#[tokio::test]
+async fn tombstone_core_managed_equal_generation_stop_does_not_fence_delayed_start() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    sqlx::query(
+        "INSERT INTO nodes (node_id, hostname, display_name) \
+         VALUES ('node-core-equal-gen', 'host', 'host')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO node_inventory \
+         (node_id, architecture, cpu_count, memory_bytes, authority_mode) \
+         VALUES ('node-core-equal-gen', 'x86_64', 1, 1024, 'core-managed')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO vms (vm_id, node_id, display_name) \
+         VALUES ('vm-core-equal-gen', 'node-core-equal-gen', 'vm')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // A direct-API caller journals a normal StopVm with the same explicit
+    // generation as the delayed StartVm. Core accepts equal generations, so
+    // the StartVm can still reach the executor after this stop.
+    for (operation_id, operation_type) in [
+        ("op-core-equal-start", "StartVm"),
+        ("op-core-equal-stop", "StopVm"),
+    ] {
+        sqlx::query(
+            "INSERT INTO operations (\
+                operation_id, idempotency_key, resource_kind, resource_id, \
+                operation_type, status, desired_generation, requested_at\
+             ) VALUES (?, ?, 'vm', 'vm-core-equal-gen', ?, 'Succeeded', 2, \
+                       strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+        )
+        .bind(operation_id)
+        .bind(format!("test:{operation_id}"))
+        .bind(operation_type)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let repo = NodeRepository::new(pool.clone());
+    let node_id = NodeId::new("node-core-equal-gen").unwrap();
+    let outcome = repo
+        .tombstone_node(
+            &NodeRemovalInput {
+                node_id: node_id.clone(),
+                operation_id: "op-remove-core-equal-gen".into(),
+                reason: "retire".into(),
+                removed_by: None,
+                removed_unix_ms: 2000,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    assert!(!outcome.already_removed);
+    assert!(outcome.removed_at.is_empty());
+    assert_eq!(
+        outcome.in_flight_operations,
+        vec!["op-core-equal-start".to_string()],
+        "an equal-generation StopVm must not fence the delayed StartVm"
+    );
+    let removed_at: Option<String> =
+        sqlx::query_scalar("SELECT removed_at FROM nodes WHERE node_id = 'node-core-equal-gen'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(removed_at.is_none());
+
+    // A strictly newer successful StopVm is valid proof and releases the
+    // fence for both start/power rows.
+    sqlx::query(
+        "INSERT INTO operations (\
+            operation_id, idempotency_key, resource_kind, resource_id, \
+            operation_type, status, desired_generation, requested_at\
+         ) VALUES ('op-core-equal-stop-newer', 'test:op-core-equal-stop-newer', 'vm', \
+                   'vm-core-equal-gen', 'StopVm', 'Succeeded', 3, \
+                   strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let outcome = repo
+        .tombstone_node(
+            &NodeRemovalInput {
+                node_id,
+                operation_id: "op-remove-core-equal-gen".into(),
+                reason: "retire".into(),
+                removed_by: None,
+                removed_unix_ms: 3000,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(outcome.in_flight_operations.is_empty());
+    assert!(
+        !outcome.removed_at.is_empty(),
+        "a strictly newer successful StopVm must release the fence"
+    );
 }
 
 #[tokio::test]
@@ -7883,6 +8309,7 @@ async fn sibling_volume_verbs_do_not_strand_or_clear_a_live_snapshot_marker() {
                 requested_by: Some("test".into()),
                 updated_by: None,
                 attached_vm_id: Some(ResourceId::new("vm-sibling").unwrap()),
+                attachment_operation_id: None,
                 requested_unix_ms: 2000,
             },
             None,
@@ -8985,6 +9412,14 @@ async fn complete_terminal_and_clear_snapshot_intent_applies_the_topology_revert
     .execute(&pool)
     .await
     .unwrap();
+    sqlx::query(
+        "INSERT INTO volume_observed_state \
+         (volume_id, observed_generation, runtime_status, health_status, attached_vm_id) \
+         VALUES ('vol-topology-guard', 1, 'Attached', 'healthy', 'vm-prev')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
 
     let revert_to = |attached_vm_id: Option<&'static str>| VolumeTopologyRevert {
         volume_id: "vol-topology-guard",
@@ -9195,6 +9630,14 @@ async fn tombstone_node_reverts_a_queued_attach_topology() {
         "INSERT INTO volume_desired_state \
          (volume_id, desired_generation, desired_status, attached_vm_id) \
          VALUES ('vol-m4-rm', 5, 'Attached', 'vm-b')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO volume_observed_state \
+         (volume_id, observed_generation, runtime_status, health_status, attached_vm_id) \
+         VALUES ('vol-m4-rm', 4, 'Attached', 'healthy', 'vm-a')",
     )
     .execute(&pool)
     .await
@@ -10530,3 +10973,8826 @@ async fn test_generation_sequence_migration_seeds_from_an_upgraded_database() {
         generation.get()
     );
 }
+
+/// #1081: a shareable cross-node attach persists its resolved dispatch node
+/// in the operation journal. An idempotency replay returns the recorded
+/// operation and must not rewrite that durable target.
+#[tokio::test]
+async fn operation_dispatch_node_is_persisted_and_preserved_on_replay() {
+    use chv_controlplane_types::domain::{OperationStatus, ResourceKind};
+
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    for node in ["node-dispatch-a", "node-dispatch-b"] {
+        sqlx::query(
+            "INSERT INTO nodes (node_id, hostname, display_name) VALUES (?, 'host', 'host')",
+        )
+        .bind(node)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let repo = OperationRepository::new(pool.clone());
+    let input = OperationCreateInput {
+        operation_id: OperationId::new("op-dispatch-node").unwrap(),
+        idempotency_key: "AttachVolume:vol-dispatch-node".into(),
+        resource_kind: ResourceKind::Volume,
+        resource_id: Some(ResourceId::new("vol-dispatch-node").unwrap()),
+        operation_type: "AttachVolume".into(),
+        status: OperationStatus::Pending,
+        requested_by: None,
+        updated_by: None,
+        desired_generation: Some(Generation::new(1)),
+        observed_generation: None,
+        correlation_id: Some("vm=vm-dispatch-node:prev=".into()),
+        requested_unix_ms: 1000,
+    };
+
+    let created = repo
+        .create_or_get_for_node_and_dispatch(&input, "node-dispatch-a", "node-dispatch-b")
+        .await
+        .unwrap();
+    assert!(created.created);
+    let stored: Option<String> = sqlx::query_scalar(
+        "SELECT dispatch_node_id FROM operations WHERE operation_id = 'op-dispatch-node'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stored.as_deref(), Some("node-dispatch-b"));
+
+    // Replay with a different request-side target must return the original
+    // operation and leave its durable dispatch target untouched.
+    let mut replay_input = input;
+    replay_input.operation_id = OperationId::new("op-dispatch-node-replay").unwrap();
+    let replayed = repo
+        .create_or_get_for_node_and_dispatch(&replay_input, "node-dispatch-a", "node-dispatch-a")
+        .await
+        .unwrap();
+    assert!(!replayed.created);
+    assert_eq!(replayed.operation_id.as_str(), "op-dispatch-node");
+    let stored_after: Option<String> = sqlx::query_scalar(
+        "SELECT dispatch_node_id FROM operations WHERE operation_id = 'op-dispatch-node'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        stored_after.as_deref(),
+        Some("node-dispatch-b"),
+        "an idempotent replay must not rewrite the dispatch target"
+    );
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 1);
+}
+
+/// #1081: the accept-time placement guard is evaluated under the same
+/// `BEGIN IMMEDIATE` transaction as the operation INSERT. A VM move after
+/// the lifecycle snapshot therefore cannot leave an accepted stale attach.
+/// Both generation modes (explicit and durable allocator) are covered.
+#[tokio::test]
+async fn attach_placement_guard_aborts_operation_insert_on_stale_snapshot() {
+    use chv_controlplane_types::domain::{OperationStatus, ResourceKind};
+
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    for node in ["node-guard-a", "node-guard-b"] {
+        sqlx::query(
+            "INSERT INTO nodes (node_id, hostname, display_name) VALUES (?, 'host', 'host')",
+        )
+        .bind(node)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO volumes (volume_id, node_id, display_name, capacity_bytes, storage_class) \
+         VALUES ('vol-guard', 'node-guard-a', 'vol-guard', 1024, 'local')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO vms (vm_id, display_name, node_id) VALUES ('vm-guard', 'vm', 'node-guard-a')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO vm_desired_state (vm_id, desired_generation, target_node_id) \
+         VALUES ('vm-guard', 1, 'node-guard-a')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let guard = AttachPlacementGuard {
+        volume_id: "vol-guard".into(),
+        vm_id: "vm-guard".into(),
+        volume_node_id: Some("node-guard-a".into()),
+        vm_node_id: Some("node-guard-a".into()),
+        storage_class: Some("local".into()),
+    };
+    // The acceptance race: placement moves after the lifecycle read but
+    // before the operation INSERT.
+    sqlx::query(
+        "UPDATE vm_desired_state SET target_node_id = 'node-guard-b' WHERE vm_id = 'vm-guard'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let repo = OperationRepository::new(pool.clone());
+    let explicit = OperationCreateInput {
+        operation_id: OperationId::new("op-guard-explicit").unwrap(),
+        idempotency_key: "AttachVolume:vol-guard:explicit".into(),
+        resource_kind: ResourceKind::Volume,
+        resource_id: Some(ResourceId::new("vol-guard").unwrap()),
+        operation_type: "AttachVolume".into(),
+        status: OperationStatus::Pending,
+        requested_by: None,
+        updated_by: None,
+        desired_generation: Some(Generation::new(2)),
+        observed_generation: None,
+        correlation_id: Some("vm=vm-guard:prev=".into()),
+        requested_unix_ms: 1000,
+    };
+    let err = repo
+        .create_or_get_for_attach(&explicit, "node-guard-a", None, &guard)
+        .await
+        .err()
+        .expect("a stale placement snapshot must abort the journal write");
+    match err {
+        StoreError::Conflict { entity, reason, .. } => {
+            assert_eq!(entity, "volume_attach");
+            assert!(
+                reason.contains("node-guard-a") && reason.contains("node-guard-b"),
+                "the conflict must name both nodes: {reason}"
+            );
+        }
+        other => panic!("expected placement conflict, got {other:?}"),
+    }
+
+    let auto = AutoOperationCreateInput {
+        operation_id: OperationId::new("op-guard-auto").unwrap(),
+        resource_kind: ResourceKind::Volume,
+        resource_id: Some(ResourceId::new("vol-guard").unwrap()),
+        operation_type: "AttachVolume".into(),
+        status: OperationStatus::Pending,
+        requested_by: None,
+        updated_by: None,
+        observed_generation: None,
+        correlation_id: Some("vm=vm-guard:prev=".into()),
+        requested_unix_ms: 1000,
+    };
+    let err = repo
+        .create_or_get_auto_generation_for_attach(
+            &auto,
+            AutoOperationKey::PerGeneration(Box::new(|generation| {
+                format!("AttachVolume:vol-guard:{generation}")
+            })),
+            "node-guard-a",
+            None,
+            &guard,
+        )
+        .await
+        .err()
+        .expect("the auto-generation path must enforce the same guard");
+    assert!(matches!(err, StoreError::Conflict { .. }), "{err:?}");
+
+    let ops: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(ops, 0, "the aborted admission must write no operation");
+    let attached: Option<String> = sqlx::query_scalar(
+        "SELECT attached_vm_id FROM volume_desired_state WHERE volume_id = 'vol-guard'",
+    )
+    .fetch_optional(&pool)
+    .await
+    .unwrap()
+    .flatten();
+    assert_eq!(attached, None, "the aborted admission must write no intent");
+}
+
+/// #1081: node removal terminalizes an attach against its durable dispatch
+/// node, not the volume's home node, and restores the optimistic topology in
+/// the same transaction. Removing the volume's home node must not touch an
+/// attach that will run on the VM's node.
+#[tokio::test]
+async fn tombstone_node_uses_attach_dispatch_node_and_reverts_topology() {
+    use chv_controlplane_types::domain::{OperationStatus, ResourceKind};
+
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    for node in ["node-rm-home", "node-rm-vm"] {
+        sqlx::query(
+            "INSERT INTO nodes (node_id, hostname, display_name) VALUES (?, 'host', 'host')",
+        )
+        .bind(node)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO vms (vm_id, node_id, display_name) VALUES \
+         ('vm-rm-prior', 'node-rm-vm', 'vm'), ('vm-rm-target', 'node-rm-vm', 'vm')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO volumes (volume_id, node_id, display_name, capacity_bytes, storage_class) \
+         VALUES ('vol-rm-nfs', 'node-rm-home', 'vol', 1024, 'nfs')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO volume_desired_state \
+         (volume_id, desired_generation, desired_status, attached_vm_id) \
+         VALUES ('vol-rm-nfs', 12, 'Attached', 'vm-rm-target')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO volume_observed_state \
+         (volume_id, observed_generation, runtime_status, health_status, attached_vm_id) \
+         VALUES ('vol-rm-nfs', 11, 'Attached', 'healthy', 'vm-rm-prior')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let op_repo = OperationRepository::new(pool.clone());
+    let attach = OperationCreateInput {
+        operation_id: OperationId::new("op-rm-attach").unwrap(),
+        idempotency_key: "AttachVolume:vol-rm-nfs:12:vm=vm-rm-target".into(),
+        resource_kind: ResourceKind::Volume,
+        resource_id: Some(ResourceId::new("vol-rm-nfs").unwrap()),
+        operation_type: "AttachVolume".into(),
+        status: OperationStatus::Accepted,
+        requested_by: None,
+        updated_by: None,
+        desired_generation: Some(Generation::new(12)),
+        observed_generation: None,
+        correlation_id: Some("vm=vm-rm-target:prev=vm-rm-prior".into()),
+        requested_unix_ms: 1000,
+    };
+    op_repo
+        .create_or_get_for_node_and_dispatch(&attach, "node-rm-vm", "node-rm-vm")
+        .await
+        .unwrap();
+    async fn seed_removal(pool: &StorePool, node: &str, op: &str, ms: i64) -> NodeRemovalInput {
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status) \
+             VALUES (?, ?, 'Node', ?, 'RemoveNode', 'Pending')",
+        )
+        .bind(op)
+        .bind(format!("RemoveNode:{node}:{op}"))
+        .bind(node)
+        .execute(pool)
+        .await
+        .unwrap();
+        NodeRemovalInput {
+            node_id: NodeId::new(node).unwrap(),
+            operation_id: op.into(),
+            reason: "retire".into(),
+            removed_by: None,
+            removed_unix_ms: ms,
+        }
+    }
+
+    // Removing the volume's home node is irrelevant to this cross-node NFS
+    // attach: its accepted operation belongs to the dispatch node.
+    let home_removal = seed_removal(&pool, "node-rm-home", "op-rm-home", 2000).await;
+    let home = NodeRepository::new(pool.clone())
+        .tombstone_node(&home_removal, None)
+        .await
+        .unwrap();
+    assert!(!home.already_removed);
+    assert!(home.in_flight_operations.is_empty());
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM operations WHERE operation_id = 'op-rm-attach'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "Accepted");
+    let attached: Option<String> = sqlx::query_scalar(
+        "SELECT attached_vm_id FROM volume_desired_state WHERE volume_id = 'vol-rm-nfs'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(attached.as_deref(), Some("vm-rm-target"));
+
+    // Removing the VM/dispatch node terminalizes the queued attach and
+    // restores the attachment it displaced at accept.
+    let vm_removal = seed_removal(&pool, "node-rm-vm", "op-rm-vm", 3000).await;
+    let vm = NodeRepository::new(pool.clone())
+        .tombstone_node(&vm_removal, None)
+        .await
+        .unwrap();
+    assert!(!vm.already_removed);
+    let (status, code): (String, Option<String>) = sqlx::query_as(
+        "SELECT status, error_code FROM operations WHERE operation_id = 'op-rm-attach'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(status, "Failed");
+    assert_eq!(code.as_deref(), Some("NODE_REMOVED"));
+    let attached: Option<String> = sqlx::query_scalar(
+        "SELECT attached_vm_id FROM volume_desired_state WHERE volume_id = 'vol-rm-nfs'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        attached.as_deref(),
+        Some("vm-rm-prior"),
+        "removal must restore the pre-attach topology"
+    );
+}
+
+/// #1081: the detach placement guard reads the physical `vms` row, so a
+/// retained volume can be released after a successful VM-delete tombstone.
+/// A placement move after the accept snapshot still aborts the journal write.
+#[tokio::test]
+async fn detach_placement_guard_uses_physical_vm_and_aborts_stale_snapshot() {
+    use chv_controlplane_types::domain::{OperationStatus, ResourceKind};
+
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    for node in [
+        "node-detach-guard-home",
+        "node-detach-guard-vm",
+        "node-detach-guard-new",
+    ] {
+        sqlx::query(
+            "INSERT INTO nodes (node_id, hostname, display_name) VALUES (?, 'host', 'host')",
+        )
+        .bind(node)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO volumes (volume_id, node_id, display_name, capacity_bytes, storage_class) \
+         VALUES ('vol-detach-guard', 'node-detach-guard-home', 'vol', 1024, 'nfs')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO vms (vm_id, node_id, display_name) \
+         VALUES ('vm-detach-guard', 'node-detach-guard-vm', 'vm')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO vm_desired_state (vm_id, desired_generation, target_node_id) \
+         VALUES ('vm-detach-guard', 1, 'node-detach-guard-vm')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // Hide the VM from live_vms, exactly as a successful DeleteVm does.
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status) \
+         VALUES ('op-detach-guard-delete', 'op-detach-guard-delete', 'vm', \
+                 'vm-detach-guard', 'DeleteVm', 'Succeeded')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let guard = VolumePlacementGuard {
+        volume_id: "vol-detach-guard".into(),
+        vm_id: "vm-detach-guard".into(),
+        volume_node_id: Some("node-detach-guard-home".into()),
+        vm_node_id: Some("node-detach-guard-vm".into()),
+        storage_class: Some("nfs".into()),
+    };
+    let repo = OperationRepository::new(pool.clone());
+    let detach = OperationCreateInput {
+        operation_id: OperationId::new("op-detach-guard").unwrap(),
+        idempotency_key: "DetachVolume:vol-detach-guard:2".into(),
+        resource_kind: ResourceKind::Volume,
+        resource_id: Some(ResourceId::new("vol-detach-guard").unwrap()),
+        operation_type: "DetachVolume".into(),
+        status: OperationStatus::Accepted,
+        requested_by: None,
+        updated_by: None,
+        desired_generation: Some(Generation::new(2)),
+        observed_generation: None,
+        correlation_id: Some("vm=vm-detach-guard:force=false".into()),
+        requested_unix_ms: 1000,
+    };
+    let created = repo
+        .create_or_get_for_volume_attachment(
+            &detach,
+            "node-detach-guard-vm",
+            Some("node-detach-guard-vm"),
+            &guard,
+        )
+        .await
+        .expect("a succeeded-delete tombstone must not block detach admission");
+    assert!(created.created);
+
+    sqlx::query(
+        "UPDATE vm_desired_state SET target_node_id = 'node-detach-guard-new' \
+         WHERE vm_id = 'vm-detach-guard'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut stale = detach;
+    stale.operation_id = OperationId::new("op-detach-guard-stale").unwrap();
+    stale.idempotency_key = "DetachVolume:vol-detach-guard:3".into();
+    let err = repo
+        .create_or_get_for_volume_attachment(
+            &stale,
+            "node-detach-guard-vm",
+            Some("node-detach-guard-vm"),
+            &guard,
+        )
+        .await
+        .err()
+        .expect("a stale VM node must abort the detach journal write");
+    match err {
+        StoreError::Conflict { entity, reason, .. } => {
+            assert_eq!(entity, "volume_detach");
+            assert!(
+                reason.contains("node-detach-guard-home")
+                    && reason.contains("node-detach-guard-new"),
+                "the conflict must name the volume and current VM nodes: {reason}"
+            );
+        }
+        other => panic!("expected placement conflict, got {other:?}"),
+    }
+    let stale_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM operations WHERE operation_id = 'op-detach-guard-stale'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stale_rows, 0, "a refused detach must journal nothing");
+}
+
+/// #1081: node removal terminalizes a queued cross-node detach against its
+/// durable VM-node dispatch target, not the volume's home node. Removing the
+/// home node neither terminalizes nor blocks the detach; removing the
+/// dispatch node terminalizes it and restores the attachment the runtime
+/// still holds.
+#[tokio::test]
+async fn tombstone_node_uses_detach_dispatch_node_and_reverts_topology() {
+    use chv_controlplane_types::domain::{OperationStatus, ResourceKind};
+
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    for node in ["node-rm-detach-home", "node-rm-detach-vm"] {
+        sqlx::query(
+            "INSERT INTO nodes (node_id, hostname, display_name) VALUES (?, 'host', 'host')",
+        )
+        .bind(node)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO vms (vm_id, node_id, display_name) \
+         VALUES ('vm-rm-detach', 'node-rm-detach-vm', 'vm')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO volumes (volume_id, node_id, display_name, capacity_bytes, storage_class) \
+         VALUES ('vol-rm-detach', 'node-rm-detach-home', 'vol', 1024, 'nfs')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO volume_desired_state \
+         (volume_id, desired_generation, desired_status, attached_vm_id) \
+         VALUES ('vol-rm-detach', 12, 'Detached', NULL)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let op_repo = OperationRepository::new(pool.clone());
+    let detach = OperationCreateInput {
+        operation_id: OperationId::new("op-rm-detach").unwrap(),
+        idempotency_key: "DetachVolume:vol-rm-detach:12:vm=vm-rm-detach".into(),
+        resource_kind: ResourceKind::Volume,
+        resource_id: Some(ResourceId::new("vol-rm-detach").unwrap()),
+        operation_type: "DetachVolume".into(),
+        status: OperationStatus::Running,
+        requested_by: None,
+        updated_by: None,
+        desired_generation: Some(Generation::new(12)),
+        observed_generation: None,
+        correlation_id: Some("vm=vm-rm-detach:force=false".into()),
+        requested_unix_ms: 1000,
+    };
+    op_repo
+        .create_or_get_for_node_and_dispatch(&detach, "node-rm-detach-vm", "node-rm-detach-vm")
+        .await
+        .unwrap();
+    // #1081: the attachment being detached was established by a successful
+    // attach, so terminalizing the detach must restore it. A never-dispatched
+    // attach is covered by the negative regression below.
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+          status, desired_generation, correlation_id, dispatch_node_id, \
+          requested_at, updated_at) \
+         VALUES ('op-rm-detach-attach', 'idem-op-rm-detach-attach', 'Volume', \
+                 'vol-rm-detach', 'AttachVolume', 'Succeeded', 11, \
+                 'vm=vm-rm-detach:prev=', 'node-rm-detach-vm', \
+                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    async fn seed_removal(pool: &StorePool, node: &str, op: &str, ms: i64) -> NodeRemovalInput {
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status) \
+             VALUES (?, ?, 'Node', ?, 'RemoveNode', 'Pending')",
+        )
+        .bind(op)
+        .bind(format!("RemoveNode:{node}:{op}"))
+        .bind(node)
+        .execute(pool)
+        .await
+        .unwrap();
+        NodeRemovalInput {
+            node_id: NodeId::new(node).unwrap(),
+            operation_id: op.into(),
+            reason: "retire".into(),
+            removed_by: None,
+            removed_unix_ms: ms,
+        }
+    }
+
+    // A running detach is on the wire to the VM's node, so removing the
+    // volume's home node must neither block nor terminalize it.
+    let home_removal = seed_removal(&pool, "node-rm-detach-home", "op-rm-detach-home", 2000).await;
+    let home = NodeRepository::new(pool.clone())
+        .tombstone_node(&home_removal, None)
+        .await
+        .unwrap();
+    assert!(!home.already_removed);
+    assert!(
+        home.in_flight_operations.is_empty(),
+        "the volume home must not block a detach owned by the VM node: {:?}",
+        home.in_flight_operations
+    );
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM operations WHERE operation_id = 'op-rm-detach'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "Running", "home removal must not terminalize it");
+
+    // Model the queued state the orchestrator would claim. Removal of the
+    // dispatch node now owns the terminal outcome and topology revert.
+    sqlx::query("UPDATE operations SET status = 'Accepted' WHERE operation_id = 'op-rm-detach'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let vm_removal = seed_removal(&pool, "node-rm-detach-vm", "op-rm-detach-vm", 3000).await;
+    let vm = NodeRepository::new(pool.clone())
+        .tombstone_node(&vm_removal, None)
+        .await
+        .unwrap();
+    assert!(!vm.already_removed);
+    assert!(vm.in_flight_operations.is_empty());
+    let (status, code): (String, Option<String>) = sqlx::query_as(
+        "SELECT status, error_code FROM operations WHERE operation_id = 'op-rm-detach'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(status, "Failed");
+    assert_eq!(code.as_deref(), Some("NODE_REMOVED"));
+    let attached: Option<String> = sqlx::query_scalar(
+        "SELECT attached_vm_id FROM volume_desired_state WHERE volume_id = 'vol-rm-detach'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        attached.as_deref(),
+        Some("vm-rm-detach"),
+        "a failed detach must restore the runtime's live attachment"
+    );
+}
+
+/// #1081 (HIGH): ambiguous non-successful attach/detach attempts are
+/// resolved only by a generation-fresh observation. A stale observation
+/// must leave the successful-operation baseline intact, for both an
+/// attempted detach (baseline attached) and an attempted attach (baseline
+/// detached).
+#[tokio::test]
+async fn ambiguous_attachment_attempts_require_a_fresh_observation() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+
+    async fn seed_op(
+        pool: &StorePool,
+        volume_id: &str,
+        operation_id: &str,
+        operation_type: &str,
+        status: &str,
+        generation: i64,
+        correlation_id: &str,
+    ) {
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+              status, desired_generation, correlation_id, dispatch_attempts, \
+              requested_at, updated_at) \
+             VALUES (?, ?, 'Volume', ?, ?, ?, ?, ?, ?, \
+                     '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .bind(operation_id)
+        .bind(format!("idem-{operation_id}"))
+        .bind(volume_id)
+        .bind(operation_type)
+        .bind(status)
+        .bind(generation)
+        .bind(correlation_id)
+        // Every non-successful row here was dispatched (ambiguous);
+        // successful rows are the baseline regardless of this counter.
+        .bind(i64::from(status != "Succeeded"))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn seed_volume_and_vm(pool: &StorePool, volume_id: &str, vm_id: &str) {
+        sqlx::query("INSERT INTO vms (vm_id, display_name) VALUES (?, 'vm')")
+            .bind(vm_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO volumes (volume_id, display_name, capacity_bytes) \
+             VALUES (?, 'vol', 1024)",
+        )
+        .bind(volume_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn seed_observed(
+        pool: &StorePool,
+        volume_id: &str,
+        generation: i64,
+        attached_vm_id: Option<&str>,
+    ) {
+        // Keep the fixture's runtime status consistent with the identity it
+        // models: an attached volume names its VM, while a detached volume
+        // is authoritatively Available. `Attached` + NULL is now deliberately
+        // reserved for the old-agent unknown-identity case (exercised
+        // separately through production telemetry).
+        sqlx::query(
+            "INSERT INTO volume_observed_state \
+             (volume_id, observed_generation, runtime_status, health_status, attached_vm_id) \
+             VALUES (?, ?, CASE WHEN ?3 IS NULL THEN 'Available' ELSE 'Attached' END, \
+                     'healthy', ?3)",
+        )
+        .bind(volume_id)
+        .bind(generation)
+        .bind(attached_vm_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    // Case 1: successful attach is the baseline; an attempted detach at
+    // gen11 is ambiguous. The gen10 observation is stale relative to it
+    // and (wrongly) says detached, so the baseline must win.
+    seed_volume_and_vm(&pool, "vol-amb-sym-1", "vm-amb-sym-1").await;
+    seed_op(
+        &pool,
+        "vol-amb-sym-1",
+        "op-sym-1-attach",
+        "AttachVolume",
+        "Succeeded",
+        10,
+        "vm=vm-amb-sym-1:prev=",
+    )
+    .await;
+    seed_op(
+        &pool,
+        "vol-amb-sym-1",
+        "op-sym-1-detach",
+        "DetachVolume",
+        "Failed",
+        11,
+        "vm=vm-amb-sym-1:force=false",
+    )
+    .await;
+    seed_observed(&pool, "vol-amb-sym-1", 10, None).await;
+
+    // Case 2: same history, but the observation is fresh for the ambiguous
+    // detach and proves it took effect.
+    seed_volume_and_vm(&pool, "vol-amb-sym-2", "vm-amb-sym-2").await;
+    seed_op(
+        &pool,
+        "vol-amb-sym-2",
+        "op-sym-2-attach",
+        "AttachVolume",
+        "Succeeded",
+        10,
+        "vm=vm-amb-sym-2:prev=",
+    )
+    .await;
+    seed_op(
+        &pool,
+        "vol-amb-sym-2",
+        "op-sym-2-detach",
+        "DetachVolume",
+        "Failed",
+        11,
+        "vm=vm-amb-sym-2:force=false",
+    )
+    .await;
+    seed_observed(&pool, "vol-amb-sym-2", 11, None).await;
+
+    // Case 3: successful detach is the baseline; an attempted attach at
+    // gen11 is ambiguous. The stale gen10 observation says attached, so
+    // the detached baseline must win.
+    seed_volume_and_vm(&pool, "vol-amb-sym-3", "vm-amb-sym-3").await;
+    seed_op(
+        &pool,
+        "vol-amb-sym-3",
+        "op-sym-3-attach",
+        "AttachVolume",
+        "Succeeded",
+        9,
+        "vm=vm-amb-sym-3:prev=",
+    )
+    .await;
+    seed_op(
+        &pool,
+        "vol-amb-sym-3",
+        "op-sym-3-detach",
+        "DetachVolume",
+        "Succeeded",
+        10,
+        "vm=vm-amb-sym-3:force=false",
+    )
+    .await;
+    seed_op(
+        &pool,
+        "vol-amb-sym-3",
+        "op-sym-3-reattach",
+        "AttachVolume",
+        "Stale",
+        11,
+        "vm=vm-amb-sym-3:prev=",
+    )
+    .await;
+    seed_observed(&pool, "vol-amb-sym-3", 10, Some("vm-amb-sym-3")).await;
+
+    // Case 4: same history, but the fresh observation proves the ambiguous
+    // attach took effect.
+    seed_volume_and_vm(&pool, "vol-amb-sym-4", "vm-amb-sym-4").await;
+    seed_op(
+        &pool,
+        "vol-amb-sym-4",
+        "op-sym-4-attach",
+        "AttachVolume",
+        "Succeeded",
+        9,
+        "vm=vm-amb-sym-4:prev=",
+    )
+    .await;
+    seed_op(
+        &pool,
+        "vol-amb-sym-4",
+        "op-sym-4-detach",
+        "DetachVolume",
+        "Succeeded",
+        10,
+        "vm=vm-amb-sym-4:force=false",
+    )
+    .await;
+    seed_op(
+        &pool,
+        "vol-amb-sym-4",
+        "op-sym-4-reattach",
+        "AttachVolume",
+        "Stale",
+        11,
+        "vm=vm-amb-sym-4:prev=",
+    )
+    .await;
+    seed_observed(&pool, "vol-amb-sym-4", 11, Some("vm-amb-sym-4")).await;
+
+    // Case 5: two attempted detaches form one same-effect run for the
+    // queried VM. The gen11 observation proves the runtime is detached; the
+    // later gen12 detach cannot reattach it.
+    seed_volume_and_vm(&pool, "vol-amb-sym-5", "vm-amb-sym-5").await;
+    seed_op(
+        &pool,
+        "vol-amb-sym-5",
+        "op-sym-5-attach",
+        "AttachVolume",
+        "Succeeded",
+        10,
+        "vm=vm-amb-sym-5:prev=",
+    )
+    .await;
+    for (op, generation) in [("op-sym-5-detach-1", 11), ("op-sym-5-detach-2", 12)] {
+        seed_op(
+            &pool,
+            "vol-amb-sym-5",
+            op,
+            "DetachVolume",
+            "Stale",
+            generation,
+            "vm=vm-amb-sym-5:force=false",
+        )
+        .await;
+    }
+    seed_observed(&pool, "vol-amb-sym-5", 11, None).await;
+
+    // Case 6: symmetric same-effect attach run. The gen11 observation proves
+    // the runtime is attached; a later same-VM attach cannot detach it.
+    seed_volume_and_vm(&pool, "vol-amb-sym-6", "vm-amb-sym-6").await;
+    seed_op(
+        &pool,
+        "vol-amb-sym-6",
+        "op-sym-6-detach",
+        "DetachVolume",
+        "Succeeded",
+        10,
+        "vm=vm-amb-sym-6:force=false",
+    )
+    .await;
+    for (op, generation) in [("op-sym-6-attach-1", 11), ("op-sym-6-attach-2", 12)] {
+        seed_op(
+            &pool,
+            "vol-amb-sym-6",
+            op,
+            "AttachVolume",
+            "Stale",
+            generation,
+            "vm=vm-amb-sym-6:prev=",
+        )
+        .await;
+    }
+    seed_observed(&pool, "vol-amb-sym-6", 11, Some("vm-amb-sym-6")).await;
+
+    // Case 7: on a shareable volume an attach to another VM is irrelevant to
+    // the queried VM. It is skipped; the gen11 detach of the queried VM is
+    // the ambiguous run, and the fresh gen11 observation proves detachment.
+    seed_volume_and_vm(&pool, "vol-amb-sym-7", "vm-amb-sym-7").await;
+    seed_op(
+        &pool,
+        "vol-amb-sym-7",
+        "op-sym-7-attach",
+        "AttachVolume",
+        "Succeeded",
+        10,
+        "vm=vm-amb-sym-7:prev=",
+    )
+    .await;
+    seed_op(
+        &pool,
+        "vol-amb-sym-7",
+        "op-sym-7-detach",
+        "DetachVolume",
+        "Stale",
+        11,
+        "vm=vm-amb-sym-7:force=false",
+    )
+    .await;
+    seed_op(
+        &pool,
+        "vol-amb-sym-7",
+        "op-sym-7-attach-other",
+        "AttachVolume",
+        "Stale",
+        12,
+        "vm=vm-other:prev=",
+    )
+    .await;
+    seed_observed(&pool, "vol-amb-sym-7", 11, None).await;
+
+    // Case 8: an observation older than the same-effect run must not
+    // override the successful baseline, even if its state matches the run.
+    seed_volume_and_vm(&pool, "vol-amb-sym-8", "vm-amb-sym-8").await;
+    seed_op(
+        &pool,
+        "vol-amb-sym-8",
+        "op-sym-8-attach",
+        "AttachVolume",
+        "Succeeded",
+        10,
+        "vm=vm-amb-sym-8:prev=",
+    )
+    .await;
+    for (op, generation) in [("op-sym-8-detach-1", 11), ("op-sym-8-detach-2", 12)] {
+        seed_op(
+            &pool,
+            "vol-amb-sym-8",
+            op,
+            "DetachVolume",
+            "Stale",
+            generation,
+            "vm=vm-amb-sym-8:force=false",
+        )
+        .await;
+    }
+    seed_observed(&pool, "vol-amb-sym-8", 10, Some("vm-amb-sym-8")).await;
+
+    // Case 9: the newest run has the opposite effect from the older
+    // ambiguous attempt. Only the newest same-effect run is covered by the
+    // observation; a gen11 observation cannot resolve the gen12 detach, so
+    // the successful attached baseline wins.
+    seed_volume_and_vm(&pool, "vol-amb-sym-9", "vm-amb-sym-9").await;
+    seed_op(
+        &pool,
+        "vol-amb-sym-9",
+        "op-sym-9-attach",
+        "AttachVolume",
+        "Succeeded",
+        10,
+        "vm=vm-amb-sym-9:prev=",
+    )
+    .await;
+    seed_op(
+        &pool,
+        "vol-amb-sym-9",
+        "op-sym-9-attach-ambiguous",
+        "AttachVolume",
+        "Stale",
+        11,
+        "vm=vm-amb-sym-9:prev=",
+    )
+    .await;
+    seed_op(
+        &pool,
+        "vol-amb-sym-9",
+        "op-sym-9-detach",
+        "DetachVolume",
+        "Stale",
+        12,
+        "vm=vm-amb-sym-9:force=false",
+    )
+    .await;
+    seed_observed(&pool, "vol-amb-sym-9", 11, None).await;
+
+    // Case 10: an attach without a parseable vm= correlation has unknown
+    // effect. It must not be treated as an attach to another VM (which would
+    // join the detach run); fail closed to the successful attached baseline.
+    seed_volume_and_vm(&pool, "vol-amb-sym-10", "vm-amb-sym-10").await;
+    seed_op(
+        &pool,
+        "vol-amb-sym-10",
+        "op-sym-10-attach",
+        "AttachVolume",
+        "Succeeded",
+        10,
+        "vm=vm-amb-sym-10:prev=",
+    )
+    .await;
+    seed_op(
+        &pool,
+        "vol-amb-sym-10",
+        "op-sym-10-detach",
+        "DetachVolume",
+        "Stale",
+        11,
+        "vm=vm-amb-sym-10:force=false",
+    )
+    .await;
+    seed_op(
+        &pool,
+        "vol-amb-sym-10",
+        "op-sym-10-unknown-attach",
+        "AttachVolume",
+        "Stale",
+        12,
+        "prev=",
+    )
+    .await;
+    seed_observed(&pool, "vol-amb-sym-10", 11, None).await;
+
+    // Case 11: the unknown correlation is older than a known same-effect
+    // run. It breaks that run instead of extending it; the gen11 observation
+    // does not cover the known gen12 detach, so the baseline wins.
+    seed_volume_and_vm(&pool, "vol-amb-sym-11", "vm-amb-sym-11").await;
+    seed_op(
+        &pool,
+        "vol-amb-sym-11",
+        "op-sym-11-attach",
+        "AttachVolume",
+        "Succeeded",
+        10,
+        "vm=vm-amb-sym-11:prev=",
+    )
+    .await;
+    seed_op(
+        &pool,
+        "vol-amb-sym-11",
+        "op-sym-11-unknown-attach",
+        "AttachVolume",
+        "Stale",
+        11,
+        "prev=",
+    )
+    .await;
+    seed_op(
+        &pool,
+        "vol-amb-sym-11",
+        "op-sym-11-detach",
+        "DetachVolume",
+        "Stale",
+        12,
+        "vm=vm-amb-sym-11:force=false",
+    )
+    .await;
+    seed_observed(&pool, "vol-amb-sym-11", 11, None).await;
+
+    // Case 12: a fresh scalar observation naming a different VM is
+    // inconclusive for the queried VM, not proof of detachment. The
+    // successful attach baseline must stand.
+    seed_volume_and_vm(&pool, "vol-amb-sym-12", "vm-amb-sym-12").await;
+    sqlx::query("INSERT INTO vms (vm_id, display_name) VALUES ('vm-amb-sym-12-other', 'vm')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    seed_op(
+        &pool,
+        "vol-amb-sym-12",
+        "op-sym-12-attach",
+        "AttachVolume",
+        "Succeeded",
+        10,
+        "vm=vm-amb-sym-12:prev=",
+    )
+    .await;
+    seed_op(
+        &pool,
+        "vol-amb-sym-12",
+        "op-sym-12-ambiguous",
+        "AttachVolume",
+        "Failed",
+        11,
+        "vm=vm-amb-sym-12:prev=",
+    )
+    .await;
+    seed_observed(&pool, "vol-amb-sym-12", 11, Some("vm-amb-sym-12-other")).await;
+
+    // Case 13: an older attach to another VM must not extend the newer
+    // same-VM detach run. The observation at gen10 is stale for the gen11
+    // detach, so the successful attach baseline stands.
+    seed_volume_and_vm(&pool, "vol-amb-sym-13", "vm-amb-sym-13").await;
+    seed_op(
+        &pool,
+        "vol-amb-sym-13",
+        "op-sym-13-attach",
+        "AttachVolume",
+        "Succeeded",
+        9,
+        "vm=vm-amb-sym-13:prev=",
+    )
+    .await;
+    seed_op(
+        &pool,
+        "vol-amb-sym-13",
+        "op-sym-13-attach-other",
+        "AttachVolume",
+        "Failed",
+        10,
+        "vm=vm-other:prev=",
+    )
+    .await;
+    seed_op(
+        &pool,
+        "vol-amb-sym-13",
+        "op-sym-13-detach",
+        "DetachVolume",
+        "Failed",
+        11,
+        "vm=vm-amb-sym-13:force=false",
+    )
+    .await;
+    seed_observed(&pool, "vol-amb-sym-13", 10, None).await;
+
+    // Case 14: a detach of another VM is likewise irrelevant. It must not
+    // extend the same-VM detach run and make the gen10 observation fresh.
+    seed_volume_and_vm(&pool, "vol-amb-sym-14", "vm-amb-sym-14").await;
+    seed_op(
+        &pool,
+        "vol-amb-sym-14",
+        "op-sym-14-attach",
+        "AttachVolume",
+        "Succeeded",
+        9,
+        "vm=vm-amb-sym-14:prev=",
+    )
+    .await;
+    seed_op(
+        &pool,
+        "vol-amb-sym-14",
+        "op-sym-14-detach-other",
+        "DetachVolume",
+        "Failed",
+        10,
+        "vm=vm-other:force=false",
+    )
+    .await;
+    seed_op(
+        &pool,
+        "vol-amb-sym-14",
+        "op-sym-14-detach",
+        "DetachVolume",
+        "Failed",
+        11,
+        "vm=vm-amb-sym-14:force=false",
+    )
+    .await;
+    seed_observed(&pool, "vol-amb-sym-14", 10, None).await;
+
+    // Case 15: the observation covers the older member of a same-effect
+    // detach run but not the newest one. It shows the attachment the older
+    // detach left behind; the newer detach may have removed it afterwards,
+    // so the successful detached baseline wins.
+    seed_volume_and_vm(&pool, "vol-amb-sym-15", "vm-amb-sym-15").await;
+    seed_op(
+        &pool,
+        "vol-amb-sym-15",
+        "op-sym-15-attach",
+        "AttachVolume",
+        "Succeeded",
+        8,
+        "vm=vm-amb-sym-15:prev=",
+    )
+    .await;
+    seed_op(
+        &pool,
+        "vol-amb-sym-15",
+        "op-sym-15-detach",
+        "DetachVolume",
+        "Succeeded",
+        9,
+        "vm=vm-amb-sym-15:force=false",
+    )
+    .await;
+    seed_op(
+        &pool,
+        "vol-amb-sym-15",
+        "op-sym-15-reattach-ambiguous",
+        "AttachVolume",
+        "Failed",
+        10,
+        "vm=vm-amb-sym-15:prev=",
+    )
+    .await;
+    for (op, generation) in [
+        ("op-sym-15-detach-ambiguous-1", 11),
+        ("op-sym-15-detach-ambiguous-2", 12),
+    ] {
+        seed_op(
+            &pool,
+            "vol-amb-sym-15",
+            op,
+            "DetachVolume",
+            "Failed",
+            generation,
+            "vm=vm-amb-sym-15:force=false",
+        )
+        .await;
+    }
+    seed_observed(&pool, "vol-amb-sym-15", 11, Some("vm-amb-sym-15")).await;
+
+    // Case 16: symmetric attach-run case. The gen11 observation predates the
+    // newest same-VM attach and does not show its effect, so it cannot prove
+    // the queried VM remained detached; the successful attach baseline wins.
+    seed_volume_and_vm(&pool, "vol-amb-sym-16", "vm-amb-sym-16").await;
+    seed_op(
+        &pool,
+        "vol-amb-sym-16",
+        "op-sym-16-attach",
+        "AttachVolume",
+        "Succeeded",
+        9,
+        "vm=vm-amb-sym-16:prev=",
+    )
+    .await;
+    seed_op(
+        &pool,
+        "vol-amb-sym-16",
+        "op-sym-16-detach-ambiguous",
+        "DetachVolume",
+        "Failed",
+        10,
+        "vm=vm-amb-sym-16:force=false",
+    )
+    .await;
+    for (op, generation) in [
+        ("op-sym-16-attach-ambiguous-1", 11),
+        ("op-sym-16-attach-ambiguous-2", 12),
+    ] {
+        seed_op(
+            &pool,
+            "vol-amb-sym-16",
+            op,
+            "AttachVolume",
+            "Failed",
+            generation,
+            "vm=vm-amb-sym-16:prev=",
+        )
+        .await;
+    }
+    seed_observed(&pool, "vol-amb-sym-16", 11, None).await;
+
+    let mut conn = pool.acquire().await.unwrap();
+    for (volume_id, vm_id, expected, label) in [
+        ("vol-amb-sym-1", "vm-amb-sym-1", true, "stale detach"),
+        ("vol-amb-sym-2", "vm-amb-sym-2", false, "fresh detach"),
+        ("vol-amb-sym-3", "vm-amb-sym-3", false, "stale attach"),
+        ("vol-amb-sym-4", "vm-amb-sym-4", true, "fresh attach"),
+        (
+            "vol-amb-sym-5",
+            "vm-amb-sym-5",
+            false,
+            "same-effect detach run",
+        ),
+        (
+            "vol-amb-sym-6",
+            "vm-amb-sym-6",
+            true,
+            "same-effect attach run",
+        ),
+        (
+            "vol-amb-sym-7",
+            "vm-amb-sym-7",
+            false,
+            "attach-other joins detach effect run",
+        ),
+        (
+            "vol-amb-sym-8",
+            "vm-amb-sym-8",
+            true,
+            "run older than observation falls back to baseline",
+        ),
+        (
+            "vol-amb-sym-9",
+            "vm-amb-sym-9",
+            true,
+            "opposite-effect attempt breaks the run",
+        ),
+        (
+            "vol-amb-sym-10",
+            "vm-amb-sym-10",
+            true,
+            "unknown newest attach correlation fails closed",
+        ),
+        (
+            "vol-amb-sym-11",
+            "vm-amb-sym-11",
+            true,
+            "unknown older correlation breaks the run",
+        ),
+        (
+            "vol-amb-sym-12",
+            "vm-amb-sym-12",
+            true,
+            "scalar observation of another VM is inconclusive",
+        ),
+        (
+            "vol-amb-sym-13",
+            "vm-amb-sym-13",
+            true,
+            "older attach-other does not extend the detach run",
+        ),
+        (
+            "vol-amb-sym-14",
+            "vm-amb-sym-14",
+            true,
+            "older detach-other does not extend the detach run",
+        ),
+        (
+            "vol-amb-sym-15",
+            "vm-amb-sym-15",
+            false,
+            "partial-run observation of the opposite effect falls back to baseline",
+        ),
+        (
+            "vol-amb-sym-16",
+            "vm-amb-sym-16",
+            true,
+            "partial-run observation of the opposite attach effect falls back to baseline",
+        ),
+    ] {
+        let established = volume_attachment_established_in(
+            &mut conn,
+            volume_id,
+            vm_id,
+            "op-sym-current-detach",
+            13,
+        )
+        .await
+        .unwrap();
+        assert_eq!(established, expected, "{label} case");
+    }
+}
+
+/// #1081: on a shareable volume, successful attach/detach operations for
+/// another VM must not disestablish the queried VM. Two successful attaches
+/// are both live, and a later successful detach of vm-b leaves vm-a alone, so
+/// a failed detach of vm-a must restore vm-a.
+#[tokio::test]
+async fn failed_detach_restores_vm_a_when_volume_is_also_attached_to_vm_b() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    for vm in ["vm-multi-base-a", "vm-multi-base-b"] {
+        sqlx::query("INSERT INTO vms (vm_id, display_name) VALUES (?, 'vm')")
+            .bind(vm)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO volumes (volume_id, display_name, capacity_bytes, storage_class) \
+         VALUES ('vol-multi-base', 'vol', 1024, 'nfs')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO volume_desired_state \
+         (volume_id, desired_generation, desired_status, attached_vm_id) \
+         VALUES ('vol-multi-base', 4, 'Detached', NULL)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    for (operation_id, generation, vm) in [
+        ("op-multi-base-a", 1, "vm-multi-base-a"),
+        ("op-multi-base-b", 2, "vm-multi-base-b"),
+    ] {
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+              status, desired_generation, correlation_id, dispatch_attempts, \
+              requested_at, updated_at) \
+             VALUES (?, ?, 'Volume', 'vol-multi-base', 'AttachVolume', 'Succeeded', \
+                     ?, ?, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .bind(operation_id)
+        .bind(format!("idem-{operation_id}"))
+        .bind(generation)
+        .bind(format!("vm={vm}:prev="))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    // Detaching B is irrelevant to A's still-live attachment.
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+          status, desired_generation, correlation_id, dispatch_attempts, \
+          requested_at, updated_at) \
+         VALUES ('op-multi-base-detach-b', 'idem-op-multi-base-detach-b', 'Volume', \
+                 'vol-multi-base', 'DetachVolume', 'Succeeded', 3, \
+                 'vm=vm-multi-base-b:force=false', 1, \
+                 '2026-01-01T00:00:01Z', '2026-01-01T00:00:01Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+          status, desired_generation, correlation_id, requested_at, updated_at) \
+         VALUES ('op-multi-base-detach-a', 'idem-op-multi-base-detach-a', 'Volume', \
+                 'vol-multi-base', 'DetachVolume', 'Accepted', 4, \
+                 'vm=vm-multi-base-a:force=false', \
+                 '2026-01-01T00:00:01Z', '2026-01-01T00:00:01Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let target =
+        volume_topology_revert_target("DetachVolume", Some("vm=vm-multi-base-a:force=false"))
+            .unwrap();
+    let revert = VolumeTopologyRevert {
+        volume_id: "vol-multi-base",
+        desired_generation: 4,
+        attached_vm_id: target,
+    };
+    let done = OperationRepository::new(pool.clone())
+        .complete_terminal_and_clear_snapshot_intent(
+            &OperationStatusUpdateInput {
+                operation_id: OperationId::new("op-multi-base-detach-a").unwrap(),
+                status: OperationStatus::Failed,
+                error_code: Some("REVIEW_FAILURE".into()),
+                error_message: Some("failed before RPC".into()),
+                observed_generation: None,
+                updated_by: Some("test".into()),
+                updated_unix_ms: 5_000,
+            },
+            "DetachVolume",
+            "vol-multi-base",
+            None,
+            TerminalStatusGuard::ActiveOnly,
+            Some(&revert),
+        )
+        .await
+        .unwrap();
+    assert!(done.status_applied);
+    let attached: Option<String> = sqlx::query_scalar(
+        "SELECT attached_vm_id FROM volume_desired_state WHERE volume_id = 'vol-multi-base'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        attached.as_deref(),
+        Some("vm-multi-base-a"),
+        "successful attach/detach for vm-b must not disestablish the still-live vm-a"
+    );
+}
+
+/// #1081: the same multi-VM baseline rule must hold on the node-removal
+/// terminalization path.
+#[tokio::test]
+async fn tombstone_node_restores_vm_a_when_volume_is_also_attached_to_vm_b() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    sqlx::query(
+        "INSERT INTO nodes (node_id, hostname, display_name) \
+         VALUES ('node-multi-base', 'host', 'host')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    for vm in ["vm-rm-multi-base-a", "vm-rm-multi-base-b"] {
+        sqlx::query(
+            "INSERT INTO vms (vm_id, node_id, display_name) \
+             VALUES (?, 'node-multi-base', 'vm')",
+        )
+        .bind(vm)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO volumes (volume_id, node_id, display_name, capacity_bytes, storage_class) \
+         VALUES ('vol-rm-multi-base', 'node-multi-base', 'vol', 1024, 'nfs')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO volume_desired_state \
+         (volume_id, desired_generation, desired_status, attached_vm_id) \
+         VALUES ('vol-rm-multi-base', 3, 'Detached', NULL)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    for (operation_id, generation, vm) in [
+        ("op-rm-multi-base-a", 1, "vm-rm-multi-base-a"),
+        ("op-rm-multi-base-b", 2, "vm-rm-multi-base-b"),
+    ] {
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+              status, desired_generation, correlation_id, dispatch_attempts, \
+              requested_at, updated_at) \
+             VALUES (?, ?, 'Volume', 'vol-rm-multi-base', 'AttachVolume', 'Succeeded', \
+                     ?, ?, 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .bind(operation_id)
+        .bind(format!("idem-{operation_id}"))
+        .bind(generation)
+        .bind(format!("vm={vm}:prev="))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+          status, desired_generation, correlation_id, dispatch_node_id, \
+          requested_at, updated_at) \
+         VALUES ('op-rm-multi-base-detach-a', 'idem-op-rm-multi-base-detach-a', 'Volume', \
+                 'vol-rm-multi-base', 'DetachVolume', 'Accepted', 3, \
+                 'vm=vm-rm-multi-base-a:force=false', 'node-multi-base', \
+                 '2026-01-01T00:00:01Z', '2026-01-01T00:00:01Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status) \
+         VALUES ('op-rm-multi-base-remove', 'RemoveNode:node-multi-base:op-rm-multi-base-remove', \
+                 'Node', 'node-multi-base', 'RemoveNode', 'Pending')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let outcome = NodeRepository::new(pool.clone())
+        .tombstone_node(
+            &NodeRemovalInput {
+                node_id: NodeId::new("node-multi-base").unwrap(),
+                operation_id: "op-rm-multi-base-remove".into(),
+                reason: "retire".into(),
+                removed_by: None,
+                removed_unix_ms: 2_000,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!outcome.already_removed);
+    assert!(outcome.in_flight_operations.is_empty());
+
+    let (status, code): (String, Option<String>) = sqlx::query_as(
+        "SELECT status, error_code FROM operations \
+         WHERE operation_id = 'op-rm-multi-base-detach-a'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(status, "Failed");
+    assert_eq!(code.as_deref(), Some("NODE_REMOVED"));
+    let attached: Option<String> = sqlx::query_scalar(
+        "SELECT attached_vm_id FROM volume_desired_state \
+         WHERE volume_id = 'vol-rm-multi-base'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        attached.as_deref(),
+        Some("vm-rm-multi-base-a"),
+        "node removal must not disestablish vm-a because vm-b is also attached"
+    );
+}
+
+/// #1081 (HIGH): node removal must not let an ambiguous attempted detach
+/// suppress restoration of the attachment established by a successful
+/// attach. The stale observation (generation older than the ambiguous
+/// attempt, and claiming the volume is detached) must not override the
+/// successful baseline either.
+#[tokio::test]
+async fn tombstone_node_ignores_ambiguous_detach_and_stale_observation() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    for node in ["node-rm-amb-home", "node-rm-amb-vm"] {
+        sqlx::query(
+            "INSERT INTO nodes (node_id, hostname, display_name) VALUES (?, 'host', 'host')",
+        )
+        .bind(node)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO vms (vm_id, node_id, display_name) \
+         VALUES ('vm-rm-amb', 'node-rm-amb-vm', 'vm')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO volumes (volume_id, node_id, display_name, capacity_bytes, storage_class) \
+         VALUES ('vol-rm-amb', 'node-rm-amb-home', 'vol', 1024, 'nfs')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO volume_desired_state \
+         (volume_id, desired_generation, desired_status, attached_vm_id) \
+         VALUES ('vol-rm-amb', 12, 'Detached', NULL)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // The successful attach establishes vm-rm-amb at generation 10.
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+          status, desired_generation, correlation_id, dispatch_node_id, \
+          requested_at, updated_at) \
+         VALUES ('op-rm-amb-attach', 'idem-op-rm-amb-attach', 'Volume', \
+                 'vol-rm-amb', 'AttachVolume', 'Succeeded', 10, \
+                 'vm=vm-rm-amb:prev=', 'node-rm-amb-vm', \
+                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // A later detach was attempted (dispatch_attempts = 1) but ended Stale.
+    // It may or may not have reached the runtime; it is not a successful
+    // detach and cannot disestablish the successful attach.
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+          status, desired_generation, correlation_id, dispatch_node_id, \
+          dispatch_attempts, requested_at, updated_at) \
+         VALUES ('op-rm-amb-stale-detach', 'idem-op-rm-amb-stale-detach', 'Volume', \
+                 'vol-rm-amb', 'DetachVolume', 'Stale', 11, \
+                 'vm=vm-rm-amb:force=false', 'node-rm-amb-vm', 1, \
+                 '2026-01-01T00:00:01Z', '2026-01-01T00:00:01Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // The observation predates the ambiguous attempt and says detached.
+    // It is stale relative to generation 11 and must not override the
+    // successful gen10 attach baseline.
+    sqlx::query(
+        "INSERT INTO volume_observed_state \
+         (volume_id, observed_generation, runtime_status, health_status, attached_vm_id) \
+         VALUES ('vol-rm-amb', 10, 'Detached', 'healthy', NULL)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // The queued detach that node removal is about to terminalize.
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+          status, desired_generation, correlation_id, dispatch_node_id, \
+          requested_at, updated_at) \
+         VALUES ('op-rm-amb-detach', 'idem-op-rm-amb-detach', 'Volume', \
+                 'vol-rm-amb', 'DetachVolume', 'Accepted', 12, \
+                 'vm=vm-rm-amb:force=false', 'node-rm-amb-vm', \
+                 '2026-01-01T00:00:02Z', '2026-01-01T00:00:02Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status) \
+         VALUES ('op-rm-amb-remove', 'RemoveNode:node-rm-amb-vm:op-rm-amb-remove', \
+                 'Node', 'node-rm-amb-vm', 'RemoveNode', 'Pending')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let outcome = NodeRepository::new(pool.clone())
+        .tombstone_node(
+            &NodeRemovalInput {
+                node_id: NodeId::new("node-rm-amb-vm").unwrap(),
+                operation_id: "op-rm-amb-remove".into(),
+                reason: "retire".into(),
+                removed_by: None,
+                removed_unix_ms: 2000,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!outcome.already_removed);
+    assert!(outcome.in_flight_operations.is_empty());
+
+    let (status, code): (String, Option<String>) = sqlx::query_as(
+        "SELECT status, error_code FROM operations WHERE operation_id = 'op-rm-amb-detach'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(status, "Failed");
+    assert_eq!(code.as_deref(), Some("NODE_REMOVED"));
+    let attached: Option<String> = sqlx::query_scalar(
+        "SELECT attached_vm_id FROM volume_desired_state WHERE volume_id = 'vol-rm-amb'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        attached.as_deref(),
+        Some("vm-rm-amb"),
+        "an ambiguous attempted detach and a stale observation must not \
+         suppress restoration of the live attachment"
+    );
+}
+
+/// #1081 (HIGH): node removal terminalizes a queued detach whose attachment
+/// was never established. The attach was queued but never dispatched
+/// (`dispatch_attempts = 0`) when the detach superseded it; the removal must
+/// not recreate the phantom attachment.
+#[tokio::test]
+async fn tombstone_node_does_not_restore_an_unestablished_detach_attachment() {
+    use chv_controlplane_types::domain::{OperationStatus, ResourceKind};
+
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    for node in ["node-rm-unestablished-home", "node-rm-unestablished-vm"] {
+        sqlx::query(
+            "INSERT INTO nodes (node_id, hostname, display_name) VALUES (?, 'host', 'host')",
+        )
+        .bind(node)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO vms (vm_id, node_id, display_name) \
+         VALUES ('vm-rm-unestablished', 'node-rm-unestablished-vm', 'vm')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO volumes (volume_id, node_id, display_name, capacity_bytes, storage_class) \
+         VALUES ('vol-rm-unestablished', 'node-rm-unestablished-home', 'vol', 1024, 'nfs')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO volume_desired_state \
+         (volume_id, desired_generation, desired_status, attached_vm_id) \
+         VALUES ('vol-rm-unestablished', 12, 'Detached', NULL)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let op_repo = OperationRepository::new(pool.clone());
+    let attach = OperationCreateInput {
+        operation_id: OperationId::new("op-rm-unestablished-attach").unwrap(),
+        idempotency_key: "AttachVolume:vol-rm-unestablished:11:vm=vm-rm-unestablished".into(),
+        resource_kind: ResourceKind::Volume,
+        resource_id: Some(ResourceId::new("vol-rm-unestablished").unwrap()),
+        operation_type: "AttachVolume".into(),
+        status: OperationStatus::Accepted,
+        requested_by: None,
+        updated_by: None,
+        desired_generation: Some(Generation::new(11)),
+        observed_generation: None,
+        correlation_id: Some("vm=vm-rm-unestablished:prev=".into()),
+        requested_unix_ms: 1000,
+    };
+    op_repo
+        .create_or_get_for_node_and_dispatch(
+            &attach,
+            "node-rm-unestablished-vm",
+            "node-rm-unestablished-vm",
+        )
+        .await
+        .unwrap();
+    let detach = OperationCreateInput {
+        operation_id: OperationId::new("op-rm-unestablished-detach").unwrap(),
+        idempotency_key: "DetachVolume:vol-rm-unestablished:12:vm=vm-rm-unestablished".into(),
+        resource_kind: ResourceKind::Volume,
+        resource_id: Some(ResourceId::new("vol-rm-unestablished").unwrap()),
+        operation_type: "DetachVolume".into(),
+        status: OperationStatus::Accepted,
+        requested_by: None,
+        updated_by: None,
+        desired_generation: Some(Generation::new(12)),
+        observed_generation: None,
+        correlation_id: Some("vm=vm-rm-unestablished:force=false".into()),
+        requested_unix_ms: 1000,
+    };
+    op_repo
+        .create_or_get_for_node_and_dispatch(
+            &detach,
+            "node-rm-unestablished-vm",
+            "node-rm-unestablished-vm",
+        )
+        .await
+        .unwrap();
+
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status) \
+         VALUES ('op-rm-unestablished', 'RemoveNode:node-rm-unestablished-vm:op-rm-unestablished', \
+                 'Node', 'node-rm-unestablished-vm', 'RemoveNode', 'Pending')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let outcome = NodeRepository::new(pool.clone())
+        .tombstone_node(
+            &NodeRemovalInput {
+                node_id: NodeId::new("node-rm-unestablished-vm").unwrap(),
+                operation_id: "op-rm-unestablished".into(),
+                reason: "retire".into(),
+                removed_by: None,
+                removed_unix_ms: 2000,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!outcome.already_removed);
+    assert!(outcome.in_flight_operations.is_empty());
+
+    for op in ["op-rm-unestablished-attach", "op-rm-unestablished-detach"] {
+        let (status, code): (String, Option<String>) =
+            sqlx::query_as("SELECT status, error_code FROM operations WHERE operation_id = ?")
+                .bind(op)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(status, "Failed");
+        assert_eq!(code.as_deref(), Some("NODE_REMOVED"));
+    }
+    let attached: Option<String> = sqlx::query_scalar(
+        "SELECT attached_vm_id FROM volume_desired_state \
+         WHERE volume_id = 'vol-rm-unestablished'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        attached, None,
+        "node removal must not recreate the never-established attachment"
+    );
+}
+
+/// #1081: 0096 is additive. A database populated through 0095 keeps its
+/// operation rows and gains a nullable `dispatch_node_id` whose legacy value
+/// is NULL (legacy claim-time node resolution).
+#[tokio::test]
+async fn migration_0096_adds_nullable_dispatch_node_to_existing_operations() {
+    use crate::ControlPlaneStoreConfig;
+    use std::str::FromStr;
+
+    const PRE_0096_CEILING: u64 = 95;
+
+    fn migration_version(entry: &std::fs::DirEntry) -> Option<u64> {
+        entry
+            .file_name()
+            .to_string_lossy()
+            .split('_')
+            .next()
+            .and_then(|prefix| prefix.parse().ok())
+    }
+
+    let source_dir = crate::migrations_path(None).into_owned();
+    let staging = tempfile::tempdir().expect("staging dir");
+    for entry in std::fs::read_dir(&source_dir).expect("read migrations") {
+        let entry = entry.expect("migration entry");
+        let Some(version) = migration_version(&entry) else {
+            continue;
+        };
+        if version > PRE_0096_CEILING {
+            continue;
+        }
+        std::fs::copy(entry.path(), staging.path().join(entry.file_name()))
+            .expect("copy migration");
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let url = format!("sqlite://{}", dir.path().join("dispatch-node.db").display());
+    let options = sqlx::sqlite::SqliteConnectOptions::from_str(&url)
+        .expect("sqlite options")
+        .create_if_missing(true)
+        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+        .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
+        .busy_timeout(std::time::Duration::from_secs(5));
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(8)
+        .acquire_timeout(std::time::Duration::from_secs(5))
+        .connect_with(options)
+        .await
+        .expect("pool");
+    let old_config = ControlPlaneStoreConfig {
+        database_url: url,
+        migrations_dir: staging.path().to_path_buf(),
+        max_connections: 8,
+        acquire_timeout_secs: 5,
+    };
+    crate::migrator(Some(&old_config))
+        .await
+        .expect("pre-0096 migrator")
+        .run(&pool)
+        .await
+        .expect("apply migrations through 0095");
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status) \
+         VALUES ('op-pre-0096', 'idem-pre-0096', 'Volume', 'vol-pre-0096', \
+                 'AttachVolume', 'Accepted')",
+    )
+    .execute(&pool)
+    .await
+    .expect("seed pre-0096 operation");
+
+    crate::migrator(None)
+        .await
+        .expect("full migrator")
+        .run(&pool)
+        .await
+        .expect("apply 0096 to a populated database");
+
+    let dispatch: Option<String> = sqlx::query_scalar(
+        "SELECT dispatch_node_id FROM operations WHERE operation_id = 'op-pre-0096'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("0096 must add dispatch_node_id");
+    assert_eq!(dispatch, None, "legacy rows keep NULL dispatch targets");
+
+    sqlx::query(
+        "UPDATE operations SET dispatch_node_id = 'node-new' \
+         WHERE operation_id = 'op-pre-0096'",
+    )
+    .execute(&pool)
+    .await
+    .expect("the new column must be writable and nullable");
+    let dispatch: Option<String> = sqlx::query_scalar(
+        "SELECT dispatch_node_id FROM operations WHERE operation_id = 'op-pre-0096'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(dispatch.as_deref(), Some("node-new"));
+}
+
+/// #1081: 0097 is additive. A database populated through 0096 keeps its
+/// desired-state rows and gains a nullable `attachment_operation_id` whose
+/// legacy value is NULL (no operation-specific evidence).
+#[tokio::test]
+async fn migration_0097_adds_nullable_attachment_operation_to_existing_desired_state() {
+    use crate::ControlPlaneStoreConfig;
+    use std::str::FromStr;
+
+    const PRE_0097_CEILING: u64 = 96;
+
+    fn migration_version(entry: &std::fs::DirEntry) -> Option<u64> {
+        entry
+            .file_name()
+            .to_string_lossy()
+            .split('_')
+            .next()
+            .and_then(|prefix| prefix.parse().ok())
+    }
+
+    let source_dir = crate::migrations_path(None).into_owned();
+    let staging = tempfile::tempdir().expect("staging dir");
+    for entry in std::fs::read_dir(&source_dir).expect("read migrations") {
+        let entry = entry.expect("migration entry");
+        let Some(version) = migration_version(&entry) else {
+            continue;
+        };
+        if version > PRE_0097_CEILING {
+            continue;
+        }
+        std::fs::copy(entry.path(), staging.path().join(entry.file_name()))
+            .expect("copy migration");
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let url = format!(
+        "sqlite://{}",
+        dir.path().join("attachment-operation.db").display()
+    );
+    let options = sqlx::sqlite::SqliteConnectOptions::from_str(&url)
+        .expect("sqlite options")
+        .create_if_missing(true)
+        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+        .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
+        .busy_timeout(std::time::Duration::from_secs(5));
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(8)
+        .acquire_timeout(std::time::Duration::from_secs(5))
+        .connect_with(options)
+        .await
+        .expect("pool");
+    let old_config = ControlPlaneStoreConfig {
+        database_url: url,
+        migrations_dir: staging.path().to_path_buf(),
+        max_connections: 8,
+        acquire_timeout_secs: 5,
+    };
+    crate::migrator(Some(&old_config))
+        .await
+        .expect("pre-0097 migrator")
+        .run(&pool)
+        .await
+        .expect("apply migrations through 0096");
+    sqlx::query("INSERT INTO vms (vm_id, display_name) VALUES ('vm-a', 'vm')")
+        .execute(&pool)
+        .await
+        .expect("seed vm");
+    sqlx::query(
+        "INSERT INTO volumes (volume_id, display_name, capacity_bytes) \
+         VALUES ('vol-pre-0097', 'vol', 1024)",
+    )
+    .execute(&pool)
+    .await
+    .expect("seed volume");
+    sqlx::query(
+        "INSERT INTO volume_desired_state \
+         (volume_id, desired_generation, desired_status, attached_vm_id) \
+         VALUES ('vol-pre-0097', 7, 'Attached', 'vm-a')",
+    )
+    .execute(&pool)
+    .await
+    .expect("seed pre-0097 desired state");
+
+    crate::migrator(None)
+        .await
+        .expect("full migrator")
+        .run(&pool)
+        .await
+        .expect("apply 0097 to a populated database");
+
+    let marker: Option<String> = sqlx::query_scalar(
+        "SELECT attachment_operation_id FROM volume_desired_state \
+         WHERE volume_id = 'vol-pre-0097'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("0097 must add attachment_operation_id");
+    assert_eq!(marker, None, "legacy rows carry no operation evidence");
+
+    sqlx::query(
+        "UPDATE volume_desired_state SET attachment_operation_id = 'op-attach' \
+         WHERE volume_id = 'vol-pre-0097'",
+    )
+    .execute(&pool)
+    .await
+    .expect("the new column must be writable and nullable");
+    let marker: Option<String> = sqlx::query_scalar(
+        "SELECT attachment_operation_id FROM volume_desired_state \
+         WHERE volume_id = 'vol-pre-0097'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(marker.as_deref(), Some("op-attach"));
+}
+
+// ── #1081 independent-review regressions: operation-owned topology revert ──
+
+async fn review1081_seed_volume(pool: &StorePool, volume_id: &str, node_id: &str, vm_id: &str) {
+    sqlx::query("INSERT INTO nodes (node_id, hostname, display_name) VALUES (?, 'host', 'host')")
+        .bind(node_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO vms (vm_id, node_id, display_name) VALUES (?, ?, 'vm')")
+        .bind(vm_id)
+        .bind(node_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO volumes (volume_id, node_id, display_name, capacity_bytes, storage_class) \
+         VALUES (?, ?, 'vol', 1024, 'nfs')",
+    )
+    .bind(volume_id)
+    .bind(node_id)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn review1081_seed_attachment_op(
+    pool: &StorePool,
+    operation_id: &str,
+    operation_type: &str,
+    volume_id: &str,
+    status: &str,
+    generation: i64,
+    dispatch_node_id: Option<&str>,
+    correlation_id: &str,
+    dispatch_attempts: i64,
+) {
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+          status, desired_generation, correlation_id, dispatch_node_id, dispatch_attempts, \
+          requested_at, updated_at) \
+         VALUES (?, ?, 'Volume', ?, ?, ?, ?, ?, ?, ?, \
+                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    )
+    .bind(operation_id)
+    .bind(format!("idem-{operation_id}"))
+    .bind(volume_id)
+    .bind(operation_type)
+    .bind(status)
+    .bind(generation)
+    .bind(correlation_id)
+    .bind(dispatch_node_id)
+    .bind(dispatch_attempts)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn review1081_terminal(
+    pool: &StorePool,
+    operation_id: &str,
+    operation_type: &str,
+    volume_id: &str,
+    desired_generation: i64,
+) {
+    let correlation: String =
+        sqlx::query_scalar("SELECT correlation_id FROM operations WHERE operation_id = ?")
+            .bind(operation_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let target = volume_topology_revert_target(operation_type, Some(&correlation)).unwrap();
+    let revert = VolumeTopologyRevert {
+        volume_id,
+        desired_generation,
+        attached_vm_id: target,
+    };
+    let done = OperationRepository::new(pool.clone())
+        .complete_terminal_and_clear_snapshot_intent(
+            &OperationStatusUpdateInput {
+                operation_id: OperationId::new(operation_id).unwrap(),
+                status: chv_controlplane_types::domain::OperationStatus::Failed,
+                error_code: Some("TEST_FAILURE".into()),
+                error_message: Some("terminal failure".into()),
+                observed_generation: None,
+                updated_by: Some("test".into()),
+                updated_unix_ms: 2_000,
+            },
+            operation_type,
+            volume_id,
+            None,
+            TerminalStatusGuard::ActiveOnly,
+            Some(&revert),
+        )
+        .await
+        .unwrap();
+    assert!(done.status_applied);
+}
+
+async fn review1081_desired(
+    pool: &StorePool,
+    volume_id: &str,
+) -> (i64, Option<String>, Option<String>) {
+    sqlx::query_as(
+        "SELECT desired_generation, attached_vm_id, attachment_operation_id \
+         FROM volume_desired_state WHERE volume_id = ?",
+    )
+    .bind(volume_id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// A sibling resize advances the shared desired generation while preserving
+/// the attachment operation marker. The failed attach must still revert its
+/// optimistic pointer through that marker.
+#[tokio::test]
+async fn failed_attach_revert_uses_operation_marker_after_sibling_resize() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    review1081_seed_volume(
+        &pool,
+        "vol-marker-attach",
+        "node-marker-attach",
+        "vm-marker-a",
+    )
+    .await;
+    let desired = DesiredStateRepository::new(pool.clone());
+    let volume = ResourceId::new("vol-marker-attach").unwrap();
+    let vm = ResourceId::new("vm-marker-a").unwrap();
+
+    desired
+        .set_volume_attachment(
+            &VolumeAttachmentPatchInput {
+                volume_id: volume.clone(),
+                desired_generation: Generation::new(2),
+                desired_status: None,
+                requested_by: None,
+                updated_by: None,
+                attached_vm_id: Some(vm),
+                attachment_operation_id: Some("op-marker-attach".into()),
+                requested_unix_ms: 1,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    desired
+        .set_volume_resize(
+            &VolumeResizePatchInput {
+                volume_id: volume,
+                desired_generation: Generation::new(3),
+                desired_status: None,
+                requested_by: None,
+                updated_by: None,
+                resize_to_bytes: Some(2_048),
+                requested_unix_ms: 2,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        review1081_desired(&pool, "vol-marker-attach").await,
+        (
+            3,
+            Some("vm-marker-a".into()),
+            Some("op-marker-attach".into())
+        )
+    );
+    review1081_seed_attachment_op(
+        &pool,
+        "op-marker-attach",
+        "AttachVolume",
+        "vol-marker-attach",
+        "RetryPending",
+        2,
+        Some("node-marker-attach"),
+        "vm=vm-marker-a:prev=",
+        0,
+    )
+    .await;
+
+    review1081_terminal(
+        &pool,
+        "op-marker-attach",
+        "AttachVolume",
+        "vol-marker-attach",
+        2,
+    )
+    .await;
+
+    assert_eq!(
+        review1081_desired(&pool, "vol-marker-attach").await,
+        (3, None, Some("op-marker-attach".into())),
+        "the marker must let the failed attach revert through the resize generation"
+    );
+}
+
+/// A failed detach must restore its established attachment through a sibling
+/// resize using the detach operation's marker.
+#[tokio::test]
+async fn failed_detach_revert_uses_operation_marker_after_sibling_resize() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    review1081_seed_volume(
+        &pool,
+        "vol-marker-detach",
+        "node-marker-detach",
+        "vm-marker-d",
+    )
+    .await;
+    review1081_seed_attachment_op(
+        &pool,
+        "op-marker-detach-baseline",
+        "AttachVolume",
+        "vol-marker-detach",
+        "Succeeded",
+        1,
+        Some("node-marker-detach"),
+        "vm=vm-marker-d:prev=",
+        1,
+    )
+    .await;
+    let desired = DesiredStateRepository::new(pool.clone());
+    let volume = ResourceId::new("vol-marker-detach").unwrap();
+
+    desired
+        .set_volume_attachment(
+            &VolumeAttachmentPatchInput {
+                volume_id: volume.clone(),
+                desired_generation: Generation::new(2),
+                desired_status: None,
+                requested_by: None,
+                updated_by: None,
+                attached_vm_id: None,
+                attachment_operation_id: Some("op-marker-detach".into()),
+                requested_unix_ms: 1,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    desired
+        .set_volume_resize(
+            &VolumeResizePatchInput {
+                volume_id: volume,
+                desired_generation: Generation::new(3),
+                desired_status: None,
+                requested_by: None,
+                updated_by: None,
+                resize_to_bytes: Some(2_048),
+                requested_unix_ms: 2,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    review1081_seed_attachment_op(
+        &pool,
+        "op-marker-detach",
+        "DetachVolume",
+        "vol-marker-detach",
+        "RetryPending",
+        2,
+        Some("node-marker-detach"),
+        "vm=vm-marker-d:force=false",
+        0,
+    )
+    .await;
+
+    review1081_terminal(
+        &pool,
+        "op-marker-detach",
+        "DetachVolume",
+        "vol-marker-detach",
+        2,
+    )
+    .await;
+
+    assert_eq!(
+        review1081_desired(&pool, "vol-marker-detach").await,
+        (
+            3,
+            Some("vm-marker-d".into()),
+            Some("op-marker-detach".into())
+        ),
+        "the marker must let the failed detach restore through the resize generation"
+    );
+}
+
+/// The marker is also the ownership fence: an older terminal failure must not
+/// overwrite a later attachment accept, even at the same generation.
+#[tokio::test]
+async fn failed_attach_revert_does_not_clobber_later_attachment_marker() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    review1081_seed_volume(
+        &pool,
+        "vol-marker-later",
+        "node-marker-later",
+        "vm-marker-old",
+    )
+    .await;
+    sqlx::query("INSERT INTO vms (vm_id, node_id, display_name) VALUES ('vm-marker-new', 'node-marker-later', 'vm')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let desired = DesiredStateRepository::new(pool.clone());
+    let volume = ResourceId::new("vol-marker-later").unwrap();
+    for (vm, marker) in [
+        ("vm-marker-old", "op-marker-old"),
+        ("vm-marker-new", "op-marker-new"),
+    ] {
+        desired
+            .set_volume_attachment(
+                &VolumeAttachmentPatchInput {
+                    volume_id: volume.clone(),
+                    desired_generation: Generation::new(2),
+                    desired_status: None,
+                    requested_by: None,
+                    updated_by: None,
+                    attached_vm_id: Some(ResourceId::new(vm).unwrap()),
+                    attachment_operation_id: Some(marker.into()),
+                    requested_unix_ms: 1,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    review1081_seed_attachment_op(
+        &pool,
+        "op-marker-old",
+        "AttachVolume",
+        "vol-marker-later",
+        "RetryPending",
+        2,
+        Some("node-marker-later"),
+        "vm=vm-marker-old:prev=",
+        0,
+    )
+    .await;
+
+    review1081_terminal(
+        &pool,
+        "op-marker-old",
+        "AttachVolume",
+        "vol-marker-later",
+        2,
+    )
+    .await;
+
+    assert_eq!(
+        review1081_desired(&pool, "vol-marker-later").await,
+        (
+            2,
+            Some("vm-marker-new".into()),
+            Some("op-marker-new".into())
+        ),
+        "the old operation must not steal the later attachment's pointer or marker"
+    );
+}
+
+/// Node removal uses the same operation-owned CAS for a failed attach after a
+/// sibling resize.
+#[tokio::test]
+async fn tombstone_node_failed_attach_uses_operation_marker_after_sibling_resize() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    review1081_seed_volume(
+        &pool,
+        "vol-rm-marker-a",
+        "node-rm-marker-a",
+        "vm-rm-marker-a",
+    )
+    .await;
+    let desired = DesiredStateRepository::new(pool.clone());
+    let volume = ResourceId::new("vol-rm-marker-a").unwrap();
+    desired
+        .set_volume_attachment(
+            &VolumeAttachmentPatchInput {
+                volume_id: volume.clone(),
+                desired_generation: Generation::new(2),
+                desired_status: None,
+                requested_by: None,
+                updated_by: None,
+                attached_vm_id: Some(ResourceId::new("vm-rm-marker-a").unwrap()),
+                attachment_operation_id: Some("op-rm-marker-a".into()),
+                requested_unix_ms: 1,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    desired
+        .set_volume_resize(
+            &VolumeResizePatchInput {
+                volume_id: volume,
+                desired_generation: Generation::new(3),
+                desired_status: None,
+                requested_by: None,
+                updated_by: None,
+                resize_to_bytes: Some(2_048),
+                requested_unix_ms: 2,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    review1081_seed_attachment_op(
+        &pool,
+        "op-rm-marker-a",
+        "AttachVolume",
+        "vol-rm-marker-a",
+        "Accepted",
+        2,
+        Some("node-rm-marker-a"),
+        "vm=vm-rm-marker-a:prev=",
+        0,
+    )
+    .await;
+    review1081_seed_attachment_op(
+        &pool,
+        "op-rm-marker-a-remove",
+        "RemoveNode",
+        "node-rm-marker-a",
+        "Pending",
+        0,
+        None,
+        "",
+        0,
+    )
+    .await;
+    sqlx::query(
+        "UPDATE operations SET resource_kind = 'Node' WHERE operation_id = 'op-rm-marker-a-remove'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let outcome = NodeRepository::new(pool.clone())
+        .tombstone_node(
+            &NodeRemovalInput {
+                node_id: NodeId::new("node-rm-marker-a").unwrap(),
+                operation_id: "op-rm-marker-a-remove".into(),
+                reason: "retire".into(),
+                removed_by: None,
+                removed_unix_ms: 2_000,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!outcome.already_removed);
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM operations WHERE operation_id = 'op-rm-marker-a'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "Failed");
+    assert_eq!(
+        review1081_desired(&pool, "vol-rm-marker-a").await,
+        (3, None, Some("op-rm-marker-a".into())),
+        "node removal must apply the same marker-owned revert as terminal completion"
+    );
+}
+
+/// Node removal uses the same operation-owned CAS for a failed detach after a
+/// sibling resize.
+#[tokio::test]
+async fn tombstone_node_failed_detach_uses_operation_marker_after_sibling_resize() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    review1081_seed_volume(
+        &pool,
+        "vol-rm-marker-d",
+        "node-rm-marker-d",
+        "vm-rm-marker-d",
+    )
+    .await;
+    review1081_seed_attachment_op(
+        &pool,
+        "op-rm-marker-d-baseline",
+        "AttachVolume",
+        "vol-rm-marker-d",
+        "Succeeded",
+        1,
+        Some("node-rm-marker-d"),
+        "vm=vm-rm-marker-d:prev=",
+        1,
+    )
+    .await;
+    let desired = DesiredStateRepository::new(pool.clone());
+    let volume = ResourceId::new("vol-rm-marker-d").unwrap();
+    desired
+        .set_volume_attachment(
+            &VolumeAttachmentPatchInput {
+                volume_id: volume.clone(),
+                desired_generation: Generation::new(2),
+                desired_status: None,
+                requested_by: None,
+                updated_by: None,
+                attached_vm_id: None,
+                attachment_operation_id: Some("op-rm-marker-d".into()),
+                requested_unix_ms: 1,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    desired
+        .set_volume_resize(
+            &VolumeResizePatchInput {
+                volume_id: volume,
+                desired_generation: Generation::new(3),
+                desired_status: None,
+                requested_by: None,
+                updated_by: None,
+                resize_to_bytes: Some(2_048),
+                requested_unix_ms: 2,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    review1081_seed_attachment_op(
+        &pool,
+        "op-rm-marker-d",
+        "DetachVolume",
+        "vol-rm-marker-d",
+        "Accepted",
+        2,
+        Some("node-rm-marker-d"),
+        "vm=vm-rm-marker-d:force=false",
+        0,
+    )
+    .await;
+    review1081_seed_attachment_op(
+        &pool,
+        "op-rm-marker-d-remove",
+        "RemoveNode",
+        "node-rm-marker-d",
+        "Pending",
+        0,
+        None,
+        "",
+        0,
+    )
+    .await;
+    sqlx::query(
+        "UPDATE operations SET resource_kind = 'Node' WHERE operation_id = 'op-rm-marker-d-remove'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let outcome = NodeRepository::new(pool.clone())
+        .tombstone_node(
+            &NodeRemovalInput {
+                node_id: NodeId::new("node-rm-marker-d").unwrap(),
+                operation_id: "op-rm-marker-d-remove".into(),
+                reason: "retire".into(),
+                removed_by: None,
+                removed_unix_ms: 2_000,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!outcome.already_removed);
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM operations WHERE operation_id = 'op-rm-marker-d'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "Failed");
+    assert_eq!(
+        review1081_desired(&pool, "vol-rm-marker-d").await,
+        (
+            3,
+            Some("vm-rm-marker-d".into()),
+            Some("op-rm-marker-d".into())
+        ),
+        "node removal must restore the detach target through the resize generation"
+    );
+}
+
+// ── #1081 independent review: legacy scalar/source-row fallback ─────────────
+
+async fn review1081_seed_upgrade_fixture(
+    pool: &StorePool,
+    volume_id: &str,
+    home_node_id: &str,
+    vm_node_id: &str,
+    vm_ids: &[&str],
+) {
+    for node_id in [home_node_id, vm_node_id] {
+        sqlx::query(
+            "INSERT INTO nodes (node_id, hostname, display_name) VALUES (?1, 'host', 'host')",
+        )
+        .bind(node_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    for vm_id in vm_ids {
+        sqlx::query("INSERT INTO vms (vm_id, node_id, display_name) VALUES (?1, ?2, 'vm')")
+            .bind(vm_id)
+            .bind(vm_node_id)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO volumes \
+         (volume_id, node_id, display_name, capacity_bytes, storage_class) \
+         VALUES (?1, ?2, 'vol', 1024, 'nfs')",
+    )
+    .bind(volume_id)
+    .bind(home_node_id)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn review1081_seed_legacy_scalar(
+    pool: &StorePool,
+    volume_id: &str,
+    generation: i64,
+    runtime_status: &str,
+    attached_vm_id: Option<&str>,
+) {
+    sqlx::query(
+        "INSERT INTO volume_observed_state \
+         (volume_id, observed_generation, runtime_status, attached_vm_id, \
+          observed_at, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    )
+    .bind(volume_id)
+    .bind(generation)
+    .bind(runtime_status)
+    .bind(attached_vm_id)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn review1081_scalar(pool: &StorePool, volume_id: &str) -> (i64, String, Option<String>) {
+    sqlx::query_as(
+        "SELECT observed_generation, runtime_status, attached_vm_id \
+         FROM volume_observed_state WHERE volume_id = ?1",
+    )
+    .bind(volume_id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+async fn review1081_report_volume(
+    pool: &StorePool,
+    volume_id: &str,
+    node_id: &str,
+    generation: u64,
+    runtime_status: &str,
+    attached_vm_id: Option<&str>,
+) {
+    ObservedStateRepository::new(pool.clone())
+        .upsert_volume(&VolumeObservedStateInput {
+            volume_id: ResourceId::new(volume_id).unwrap(),
+            observed_generation: Generation::new(generation),
+            runtime_status: runtime_status.into(),
+            health_status: Some("healthy".into()),
+            attached_vm_id: attached_vm_id.map(|vm_id| ResourceId::new(vm_id).unwrap()),
+            device_path: None,
+            export_path: None,
+            last_transition_unix_ms: None,
+            observed_unix_ms: generation as i64 * 1_000,
+            reporting_node_id: Some(NodeId::new(node_id).unwrap()),
+        })
+        .await
+        .unwrap();
+}
+
+async fn review1081_report_volume_high_generation(
+    pool: &StorePool,
+    volume_id: &str,
+    node_id: &str,
+    generation: i64,
+    runtime_status: &str,
+    attached_vm_id: Option<&str>,
+) {
+    assert!(generation >= 0);
+    ObservedStateRepository::new(pool.clone())
+        .upsert_volume(&VolumeObservedStateInput {
+            volume_id: ResourceId::new(volume_id).unwrap(),
+            observed_generation: Generation::new(generation as u64),
+            runtime_status: runtime_status.into(),
+            health_status: Some("healthy".into()),
+            attached_vm_id: attached_vm_id.map(|vm_id| ResourceId::new(vm_id).unwrap()),
+            device_path: None,
+            export_path: None,
+            last_transition_unix_ms: None,
+            // Keep the SQLite timestamp representable even when the test
+            // simulates a report above a wall-clock-derived retirement fence.
+            observed_unix_ms: 1_000_000,
+            reporting_node_id: Some(NodeId::new(node_id).unwrap()),
+        })
+        .await
+        .unwrap();
+}
+
+async fn review1081_retirements(pool: &StorePool, volume_id: &str) -> Vec<(String, i64)> {
+    sqlx::query_as(
+        "SELECT vm_id, retired_through_generation \
+         FROM volume_attachment_retirement WHERE volume_id = ?1 ORDER BY vm_id",
+    )
+    .bind(volume_id)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+async fn review1081_retirement_fence(pool: &StorePool, volume_id: &str, vm_id: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT retired_through_generation FROM volume_attachment_retirement
+         WHERE volume_id = ?1 AND vm_id = ?2",
+    )
+    .bind(volume_id)
+    .bind(vm_id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+async fn review1081_complete_detach(
+    pool: &StorePool,
+    operation_id: &str,
+    volume_id: &str,
+    generation: u64,
+) {
+    let applied = OperationRepository::new(pool.clone())
+        .complete_volume_mutation_succeeded(
+            &OperationStatusUpdateInput {
+                operation_id: OperationId::new(operation_id).unwrap(),
+                status: OperationStatus::Succeeded,
+                error_code: None,
+                error_message: None,
+                observed_generation: Some(Generation::new(generation)),
+                updated_by: Some("test".into()),
+                updated_unix_ms: generation as i64 * 1_000,
+            },
+            "DetachVolume",
+            volume_id,
+            Some(Generation::new(generation)),
+            "Available",
+        )
+        .await
+        .unwrap();
+    assert!(applied);
+}
+
+/// #1081 review blocker: a home-node source row must not disable the
+/// pre-0098 scalar fallback for a VM whose own node has not reported yet.
+/// The legacy evidence survives until an authoritative VM-node report
+/// supersedes it, and a failed detach must restore it.
+#[tokio::test]
+async fn legacy_scalar_attachment_survives_unrelated_source_until_vm_node_reports() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    review1081_seed_upgrade_fixture(
+        &pool,
+        "vol-legacy-upgrade",
+        "node-legacy-home",
+        "node-legacy-vm",
+        &["vm-legacy-upgrade"],
+    )
+    .await;
+    review1081_seed_legacy_scalar(
+        &pool,
+        "vol-legacy-upgrade",
+        5,
+        "Attached",
+        Some("vm-legacy-upgrade"),
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO volume_desired_state \
+         (volume_id, desired_generation, desired_status, attached_vm_id, \
+          attachment_operation_id) \
+         VALUES ('vol-legacy-upgrade', 6, 'Detached', NULL, 'op-legacy-upgrade-detach')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    review1081_seed_attachment_op(
+        &pool,
+        "op-legacy-upgrade-detach",
+        "DetachVolume",
+        "vol-legacy-upgrade",
+        "Accepted",
+        6,
+        Some("node-legacy-vm"),
+        "vm=vm-legacy-upgrade:force=false",
+        0,
+    )
+    .await;
+
+    let mut conn = pool.acquire().await.unwrap();
+    assert!(
+        volume_attachment_established_in(
+            &mut conn,
+            "vol-legacy-upgrade",
+            "vm-legacy-upgrade",
+            "op-legacy-upgrade-detach",
+            6,
+        )
+        .await
+        .unwrap(),
+        "the pre-source scalar attachment is the legacy baseline"
+    );
+    drop(conn);
+
+    // The home node's first post-0098 report is a local Available view.
+    ObservedStateRepository::new(pool.clone())
+        .upsert_volume(&VolumeObservedStateInput {
+            volume_id: ResourceId::new("vol-legacy-upgrade").unwrap(),
+            observed_generation: Generation::new(6),
+            runtime_status: "Available".into(),
+            health_status: Some("unknown".into()),
+            attached_vm_id: None,
+            device_path: None,
+            export_path: None,
+            last_transition_unix_ms: None,
+            observed_unix_ms: 6_000,
+            reporting_node_id: Some(NodeId::new("node-legacy-home").unwrap()),
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(
+        review1081_scalar(&pool, "vol-legacy-upgrade").await,
+        (6, "Attached".into(), Some("vm-legacy-upgrade".into())),
+        "an unrelated home negative must not erase the legacy attachment"
+    );
+    let mut conn = pool.acquire().await.unwrap();
+    assert!(
+        volume_attachment_established_in(
+            &mut conn,
+            "vol-legacy-upgrade",
+            "vm-legacy-upgrade",
+            "op-legacy-upgrade-detach",
+            6,
+        )
+        .await
+        .unwrap(),
+        "the legacy scalar remains authoritative until the VM node reports"
+    );
+    drop(conn);
+
+    review1081_terminal(
+        &pool,
+        "op-legacy-upgrade-detach",
+        "DetachVolume",
+        "vol-legacy-upgrade",
+        6,
+    )
+    .await;
+    assert_eq!(
+        review1081_desired(&pool, "vol-legacy-upgrade").await,
+        (
+            6,
+            Some("vm-legacy-upgrade".into()),
+            Some("op-legacy-upgrade-detach".into())
+        ),
+        "the failed detach must restore the live legacy attachment"
+    );
+
+    // The VM's own node is authoritative and supersedes the legacy baseline.
+    ObservedStateRepository::new(pool.clone())
+        .upsert_volume(&VolumeObservedStateInput {
+            volume_id: ResourceId::new("vol-legacy-upgrade").unwrap(),
+            observed_generation: Generation::new(7),
+            runtime_status: "Available".into(),
+            health_status: Some("healthy".into()),
+            attached_vm_id: None,
+            device_path: None,
+            export_path: None,
+            last_transition_unix_ms: None,
+            observed_unix_ms: 7_000,
+            reporting_node_id: Some(NodeId::new("node-legacy-vm").unwrap()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        review1081_scalar(&pool, "vol-legacy-upgrade").await,
+        (7, "Available".into(), None),
+        "the authoritative VM-node clear must supersede the legacy scalar"
+    );
+    let mut conn = pool.acquire().await.unwrap();
+    assert!(
+        !volume_attachment_established_in(
+            &mut conn,
+            "vol-legacy-upgrade",
+            "vm-legacy-upgrade",
+            "op-legacy-upgrade-detach",
+            6,
+        )
+        .await
+        .unwrap(),
+        "the VM-node clear is authoritative for the legacy VM"
+    );
+    drop(conn);
+
+    // If the authoritative source row is later cleaned up (for example with
+    // its node), the retired legacy baseline must not resurrect the old
+    // attachment.
+    sqlx::query(
+        "DELETE FROM volume_attachment_observed_state \
+         WHERE volume_id = 'vol-legacy-upgrade' AND source_node_id = 'node-legacy-vm'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    ObservedStateRepository::new(pool.clone())
+        .upsert_volume(&VolumeObservedStateInput {
+            volume_id: ResourceId::new("vol-legacy-upgrade").unwrap(),
+            observed_generation: Generation::new(8),
+            runtime_status: "Available".into(),
+            health_status: None,
+            attached_vm_id: None,
+            device_path: None,
+            export_path: None,
+            last_transition_unix_ms: None,
+            observed_unix_ms: 8_000,
+            reporting_node_id: Some(NodeId::new("node-legacy-home").unwrap()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        review1081_scalar(&pool, "vol-legacy-upgrade").await,
+        (8, "Available".into(), None),
+        "source cleanup must not resurrect the superseded legacy identity"
+    );
+    let mut conn = pool.acquire().await.unwrap();
+    assert!(
+        !volume_attachment_established_in(
+            &mut conn,
+            "vol-legacy-upgrade",
+            "vm-legacy-upgrade",
+            "op-legacy-upgrade-detach",
+            6,
+        )
+        .await
+        .unwrap(),
+        "the retired legacy baseline stays retired"
+    );
+}
+
+/// A VM-node report naming a different VM is authoritative for the legacy
+/// scalar's VM: the old identity must not be resurrected from the baseline.
+#[tokio::test]
+async fn vm_node_attached_report_supersedes_legacy_other_identity() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    review1081_seed_upgrade_fixture(
+        &pool,
+        "vol-legacy-other",
+        "node-legacy-other-home",
+        "node-legacy-other-vm",
+        &["vm-legacy-old", "vm-legacy-new"],
+    )
+    .await;
+    review1081_seed_legacy_scalar(
+        &pool,
+        "vol-legacy-other",
+        5,
+        "Attached",
+        Some("vm-legacy-old"),
+    )
+    .await;
+
+    // A home-only negative first preserves the legacy identity.
+    ObservedStateRepository::new(pool.clone())
+        .upsert_volume(&VolumeObservedStateInput {
+            volume_id: ResourceId::new("vol-legacy-other").unwrap(),
+            observed_generation: Generation::new(6),
+            runtime_status: "Available".into(),
+            health_status: None,
+            attached_vm_id: None,
+            device_path: None,
+            export_path: None,
+            last_transition_unix_ms: None,
+            observed_unix_ms: 6_000,
+            reporting_node_id: Some(NodeId::new("node-legacy-other-home").unwrap()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        review1081_scalar(&pool, "vol-legacy-other").await,
+        (6, "Attached".into(), Some("vm-legacy-old".into()))
+    );
+
+    // The VM node reports a newer attachment naming vm-legacy-new. That
+    // report is authoritative for both VMs placed on the node.
+    ObservedStateRepository::new(pool.clone())
+        .upsert_volume(&VolumeObservedStateInput {
+            volume_id: ResourceId::new("vol-legacy-other").unwrap(),
+            observed_generation: Generation::new(7),
+            runtime_status: "Attached".into(),
+            health_status: None,
+            attached_vm_id: Some(ResourceId::new("vm-legacy-new").unwrap()),
+            device_path: None,
+            export_path: None,
+            last_transition_unix_ms: None,
+            observed_unix_ms: 7_000,
+            reporting_node_id: Some(NodeId::new("node-legacy-other-vm").unwrap()),
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(
+        review1081_scalar(&pool, "vol-legacy-other").await,
+        (7, "Attached".into(), Some("vm-legacy-new".into())),
+        "the VM-node identity must replace the legacy scalar identity"
+    );
+    let mut conn = pool.acquire().await.unwrap();
+    assert!(
+        !volume_attachment_established_in(
+            &mut conn,
+            "vol-legacy-other",
+            "vm-legacy-old",
+            "op-legacy-other",
+            8,
+        )
+        .await
+        .unwrap(),
+        "the superseded legacy identity must not be resurrected"
+    );
+    assert!(
+        volume_attachment_established_in(
+            &mut conn,
+            "vol-legacy-other",
+            "vm-legacy-new",
+            "op-legacy-other",
+            8,
+        )
+        .await
+        .unwrap(),
+        "the authoritative VM-node identity establishes the new VM"
+    );
+}
+
+/// #1081 review blocker: 0098 must preserve the scalar row that existed
+/// before source-aware telemetry as the legacy fallback baseline.
+#[tokio::test]
+async fn migration_0098_backfills_legacy_scalar_attachment_baseline() {
+    use crate::ControlPlaneStoreConfig;
+    use std::str::FromStr;
+
+    const PRE_0098_CEILING: u64 = 97;
+
+    fn migration_version(entry: &std::fs::DirEntry) -> Option<u64> {
+        entry
+            .file_name()
+            .to_string_lossy()
+            .split('_')
+            .next()
+            .and_then(|prefix| prefix.parse().ok())
+    }
+
+    let source_dir = crate::migrations_path(None).into_owned();
+    let staging = tempfile::tempdir().expect("staging dir");
+    for entry in std::fs::read_dir(&source_dir).expect("read migrations") {
+        let entry = entry.expect("migration entry");
+        let Some(version) = migration_version(&entry) else {
+            continue;
+        };
+        if version > PRE_0098_CEILING {
+            continue;
+        }
+        std::fs::copy(entry.path(), staging.path().join(entry.file_name()))
+            .expect("copy migration");
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let url = format!(
+        "sqlite://{}",
+        dir.path().join("attachment-source.db").display()
+    );
+    let options = sqlx::sqlite::SqliteConnectOptions::from_str(&url)
+        .expect("sqlite options")
+        .create_if_missing(true)
+        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+        .synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
+        .busy_timeout(std::time::Duration::from_secs(5));
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(8)
+        .acquire_timeout(std::time::Duration::from_secs(5))
+        .connect_with(options)
+        .await
+        .expect("pool");
+    let old_config = ControlPlaneStoreConfig {
+        database_url: url,
+        migrations_dir: staging.path().to_path_buf(),
+        max_connections: 8,
+        acquire_timeout_secs: 5,
+    };
+    crate::migrator(Some(&old_config))
+        .await
+        .expect("pre-0098 migrator")
+        .run(&pool)
+        .await
+        .expect("apply migrations through 0097");
+
+    sqlx::query(
+        "INSERT INTO nodes (node_id, hostname, display_name) \
+         VALUES ('node-home', 'home', 'home'), ('node-vm', 'vm', 'vm')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO vms (vm_id, node_id, display_name) VALUES ('vm-legacy', 'node-vm', 'vm')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO volumes (volume_id, node_id, display_name, capacity_bytes) \
+         VALUES ('vol-legacy', 'node-home', 'vol', 1024)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    review1081_seed_legacy_scalar(&pool, "vol-legacy", 5, "Attached", Some("vm-legacy")).await;
+
+    crate::migrator(None)
+        .await
+        .expect("full migrator")
+        .run(&pool)
+        .await
+        .expect("apply 0098 to a populated database");
+
+    let legacy: (Option<i64>, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT legacy_observed_generation, legacy_runtime_status, legacy_attached_vm_id \
+         FROM volume_observed_state WHERE volume_id = 'vol-legacy'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        legacy,
+        (Some(5), Some("Attached".into()), Some("vm-legacy".into())),
+        "0098 must backfill the pre-source scalar attachment"
+    );
+    let source_rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM volume_attachment_observed_state")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(source_rows, 0, "the source table starts empty");
+
+    // The retirement fence is keyed independently of the VM row so it
+    // survives tombstones and hard cleanup.
+    let retirement_fks: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT \"table\", \"from\", on_delete \
+         FROM pragma_foreign_key_list('volume_attachment_retirement')",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        retirement_fks,
+        vec![("volumes".into(), "volume_id".into(), "CASCADE".into())],
+        "only the volume FK may cascade; vm_id must not reference vms"
+    );
+    let retirement_indexes: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM pragma_index_list('volume_attachment_retirement') \
+         WHERE name = 'volume_attachment_retirement_vm_idx'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        retirement_indexes,
+        vec!["volume_attachment_retirement_vm_idx"]
+    );
+    let retirement_index_columns: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM pragma_index_info('volume_attachment_retirement_vm_idx') \
+         ORDER BY seqno",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(retirement_index_columns, vec!["vm_id", "volume_id"]);
+
+    let legacy_fk: (String, String, String) = sqlx::query_as(
+        "SELECT \"table\", \"from\", on_delete \
+         FROM pragma_foreign_key_list('volume_observed_state') \
+         WHERE \"from\" = 'legacy_attached_vm_id'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        legacy_fk,
+        (
+            "vms".into(),
+            "legacy_attached_vm_id".into(),
+            "SET NULL".into()
+        )
+    );
+
+    let (foreign_keys,): (i64,) = sqlx::query_as("PRAGMA foreign_keys")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(foreign_keys, 1);
+
+    sqlx::query(
+        "INSERT INTO volume_attachment_retirement \
+         (volume_id, vm_id, retired_through_generation, operation_id) \
+         VALUES ('vol-legacy', 'vm-legacy', 6, 'op-legacy-retire')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM vms WHERE vm_id = 'vm-legacy'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let legacy_identity: Option<String> = sqlx::query_scalar(
+        "SELECT legacy_attached_vm_id FROM volume_observed_state \
+         WHERE volume_id = 'vol-legacy'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        legacy_identity, None,
+        "hard VM cleanup must only clear the optional legacy identity"
+    );
+    let retirement: (String, i64) = sqlx::query_as(
+        "SELECT vm_id, retired_through_generation \
+         FROM volume_attachment_retirement WHERE volume_id = 'vol-legacy'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        retirement,
+        ("vm-legacy".into(), 6),
+        "the per-VM retirement must outlive the VM row"
+    );
+}
+
+// ── #1081 final review: durable per-VM attachment retirement ───────────────
+
+/// Probe regression: a successful source-aware detach must retire the
+/// target VM's source evidence, not just converge the scalar row.
+#[tokio::test]
+async fn successful_detach_retires_source_evidence() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    review1081_seed_upgrade_fixture(
+        &pool,
+        "vol-retire-detach",
+        "node-retire-detach-home",
+        "node-retire-detach-vm",
+        &["vm-retire-detach"],
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO volume_desired_state \
+         (volume_id, desired_generation, desired_status, attached_vm_id) \
+         VALUES ('vol-retire-detach', 6, 'Detached', NULL)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    review1081_seed_attachment_op(
+        &pool,
+        "op-retire-detach",
+        "DetachVolume",
+        "vol-retire-detach",
+        "Running",
+        6,
+        Some("node-retire-detach-vm"),
+        "vm=vm-retire-detach:force=false",
+        1,
+    )
+    .await;
+    review1081_report_volume(
+        &pool,
+        "vol-retire-detach",
+        "node-retire-detach-vm",
+        5,
+        "Attached",
+        Some("vm-retire-detach"),
+    )
+    .await;
+    assert_eq!(
+        review1081_scalar(&pool, "vol-retire-detach").await,
+        (5, "Attached".into(), Some("vm-retire-detach".into()))
+    );
+
+    review1081_complete_detach(&pool, "op-retire-detach", "vol-retire-detach", 6).await;
+
+    assert_eq!(
+        review1081_scalar(&pool, "vol-retire-detach").await,
+        (6, "Available".into(), None),
+        "the successful detach must converge immediately"
+    );
+    assert_eq!(
+        review1081_retirements(&pool, "vol-retire-detach").await,
+        vec![("vm-retire-detach".into(), 6)],
+        "the per-VM fence must be durable and generation-bound"
+    );
+    let source_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM volume_attachment_observed_state \
+         WHERE volume_id = 'vol-retire-detach'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(source_rows, 1, "source evidence is retained for audit");
+
+    // A stale home report rebuilds the projection from the old source row.
+    review1081_report_volume(
+        &pool,
+        "vol-retire-detach",
+        "node-retire-detach-home",
+        4,
+        "Available",
+        None,
+    )
+    .await;
+    assert_eq!(
+        review1081_scalar(&pool, "vol-retire-detach").await,
+        (6, "Available".into(), None),
+        "the retained source row must stay retired"
+    );
+    let mut conn = pool.acquire().await.unwrap();
+    assert!(
+        !volume_attachment_established_in(
+            &mut conn,
+            "vol-retire-detach",
+            "vm-retire-detach",
+            "op-retire-check",
+            7,
+        )
+        .await
+        .unwrap(),
+        "retired source evidence must not re-establish the detached VM"
+    );
+}
+
+/// Probe regression: successful DeleteVm must retire the deleted VM's source
+/// evidence even though the volume itself is retained.
+#[tokio::test]
+async fn successful_delete_vm_retires_source_evidence() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    review1081_seed_upgrade_fixture(
+        &pool,
+        "vol-retire-delete",
+        "node-retire-delete-home",
+        "node-retire-delete-vm",
+        &["vm-retire-delete"],
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO volume_desired_state \
+         (volume_id, desired_generation, desired_status, attached_vm_id) \
+         VALUES ('vol-retire-delete', 5, 'Attached', 'vm-retire-delete')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO vm_observed_state (vm_id, observed_generation, runtime_status) \
+         VALUES ('vm-retire-delete', 1, 'Running')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+          status, requested_by, desired_generation, requested_at, created_at, updated_at) \
+         VALUES ('op-retire-delete-vm', 'idem-retire-delete-vm', 'vm', \
+                 'vm-retire-delete', 'DeleteVm', 'Running', 'test', 1, \
+                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', \
+                 '2026-01-01T00:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    review1081_report_volume(
+        &pool,
+        "vol-retire-delete",
+        "node-retire-delete-vm",
+        5,
+        "Attached",
+        Some("vm-retire-delete"),
+    )
+    .await;
+
+    let cleared = OperationRepository::new(pool.clone())
+        .complete_delete_vm_succeeded(
+            &OperationStatusUpdateInput {
+                operation_id: OperationId::new("op-retire-delete-vm").unwrap(),
+                status: OperationStatus::Succeeded,
+                error_code: None,
+                error_message: None,
+                observed_generation: None,
+                updated_by: Some("test".into()),
+                updated_unix_ms: 6_000,
+            },
+            "vm-retire-delete",
+        )
+        .await
+        .unwrap();
+    assert_eq!(cleared, 1);
+
+    let scalar = review1081_scalar(&pool, "vol-retire-delete").await;
+    assert_eq!(
+        (scalar.1.as_str(), scalar.2.as_deref()),
+        ("Available", None),
+        "the deleted VM must not remain attached"
+    );
+    let retirements = review1081_retirements(&pool, "vol-retire-delete").await;
+    assert_eq!(retirements.len(), 1);
+    assert_eq!(retirements[0].0, "vm-retire-delete");
+    assert_eq!(
+        retirements[0].1, scalar.0,
+        "DeleteVm retires at the generation allocated for the detach"
+    );
+    let source_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM volume_attachment_observed_state \
+         WHERE volume_id = 'vol-retire-delete'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(source_rows, 1, "the old source row is retained but fenced");
+
+    review1081_report_volume(
+        &pool,
+        "vol-retire-delete",
+        "node-retire-delete-home",
+        7,
+        "Available",
+        None,
+    )
+    .await;
+    let after = review1081_scalar(&pool, "vol-retire-delete").await;
+    assert_eq!(
+        (after.1.as_str(), after.2.as_deref()),
+        ("Available", None),
+        "a later report must not resurrect the deleted VM"
+    );
+}
+
+/// Probe regression: a successful legacy detach must retire the pre-source
+/// scalar baseline, including operation rows that predate correlation ids.
+#[tokio::test]
+async fn successful_legacy_detach_retires_legacy_baseline() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    review1081_seed_upgrade_fixture(
+        &pool,
+        "vol-retire-legacy",
+        "node-retire-legacy-home",
+        "node-retire-legacy-vm",
+        &["vm-retire-legacy"],
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO volume_observed_state \
+         (volume_id, observed_generation, runtime_status, attached_vm_id, \
+          legacy_observed_generation, legacy_runtime_status, legacy_attached_vm_id, \
+          observed_at, updated_at) \
+         VALUES ('vol-retire-legacy', 5, 'Attached', 'vm-retire-legacy', \
+                 5, 'Attached', 'vm-retire-legacy', \
+                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO volume_desired_state \
+         (volume_id, desired_generation, desired_status, attached_vm_id) \
+         VALUES ('vol-retire-legacy', 6, 'Detached', NULL)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // Deliberately no correlation_id: legacy terminal rows must still infer
+    // the target when the source/legacy evidence names exactly one VM.
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+          status, desired_generation, requested_at, updated_at) \
+         VALUES ('op-retire-legacy', 'idem-retire-legacy', 'Volume', \
+                 'vol-retire-legacy', 'DetachVolume', 'Running', 6, \
+                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    review1081_complete_detach(&pool, "op-retire-legacy", "vol-retire-legacy", 6).await;
+
+    let legacy: (Option<i64>, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT legacy_observed_generation, legacy_runtime_status, legacy_attached_vm_id \
+         FROM volume_observed_state WHERE volume_id = 'vol-retire-legacy'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(legacy, (Some(6), Some("Available".into()), None));
+
+    review1081_report_volume(
+        &pool,
+        "vol-retire-legacy",
+        "node-retire-legacy-home",
+        7,
+        "Available",
+        None,
+    )
+    .await;
+    let scalar: (
+        i64,
+        String,
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT observed_generation, runtime_status, attached_vm_id, \
+                    legacy_observed_generation, legacy_runtime_status, legacy_attached_vm_id \
+             FROM volume_observed_state WHERE volume_id = 'vol-retire-legacy'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (scalar.1.as_str(), scalar.2.as_deref()),
+        ("Available", None),
+        "the retired legacy identity must not be resurrected"
+    );
+    assert_eq!(scalar.4.as_deref(), Some("Available"));
+    assert_eq!(scalar.5, None);
+}
+
+/// Probe regression: identity-less legacy evidence remains fail-closed when
+/// the only live VM has no placement authority.
+#[tokio::test]
+async fn identity_less_legacy_with_unplaced_vm_is_not_retired() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    sqlx::query(
+        "INSERT INTO nodes (node_id, hostname, display_name) \
+         VALUES ('node-unplaced-home', 'host', 'host')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO vms (vm_id, node_id, display_name) \
+         VALUES ('vm-unplaced', NULL, 'vm')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO volumes \
+         (volume_id, node_id, display_name, capacity_bytes, storage_class) \
+         VALUES ('vol-unplaced', 'node-unplaced-home', 'vol', 1024, 'nfs')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO volume_observed_state \
+         (volume_id, observed_generation, runtime_status, attached_vm_id, \
+          legacy_observed_generation, legacy_runtime_status, legacy_attached_vm_id, \
+          observed_at, updated_at) \
+         VALUES ('vol-unplaced', 5, 'Attached', NULL, \
+                 5, 'Attached', NULL, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    review1081_report_volume(
+        &pool,
+        "vol-unplaced",
+        "node-unplaced-home",
+        6,
+        "Available",
+        None,
+    )
+    .await;
+
+    let scalar: (
+        i64,
+        String,
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT observed_generation, runtime_status, attached_vm_id, \
+                    legacy_observed_generation, legacy_runtime_status, legacy_attached_vm_id \
+             FROM volume_observed_state WHERE volume_id = 'vol-unplaced'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (scalar.1.as_str(), scalar.2.as_deref()),
+        ("Attached", None),
+        "an unplaced VM cannot prove the identity-less attachment was cleared"
+    );
+    assert_eq!(scalar.3, Some(5));
+    assert_eq!(scalar.4.as_deref(), Some("Attached"));
+
+    let mut conn = pool.acquire().await.unwrap();
+    assert!(
+        volume_attachment_established_in(
+            &mut conn,
+            "vol-unplaced",
+            "vm-unplaced",
+            "op-unplaced-new",
+            7,
+        )
+        .await
+        .unwrap(),
+        "unknown placement must keep the legacy attachment inconclusive"
+    );
+}
+
+/// #1081 P1: old agents report `Attached` without a VM identity. A successful
+/// detach must retire that identity-less source row for the target's node,
+/// otherwise the compatibility projection stays falsely attached after the
+/// terminal operation has converged the volume.
+#[tokio::test]
+async fn successful_detach_retires_identity_less_source_evidence() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    review1081_seed_upgrade_fixture(
+        &pool,
+        "vol-unknown-detach",
+        "node-unknown-detach-home",
+        "node-unknown-detach-vm",
+        &["vm-unknown-detach"],
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO volume_desired_state \
+         (volume_id, desired_generation, desired_status, attached_vm_id) \
+         VALUES ('vol-unknown-detach', 6, 'Detached', NULL)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    review1081_seed_attachment_op(
+        &pool,
+        "op-unknown-detach",
+        "DetachVolume",
+        "vol-unknown-detach",
+        "Running",
+        6,
+        Some("node-unknown-detach-vm"),
+        "vm=vm-unknown-detach:force=false",
+        1,
+    )
+    .await;
+    review1081_report_volume(
+        &pool,
+        "vol-unknown-detach",
+        "node-unknown-detach-vm",
+        5,
+        "Attached",
+        None,
+    )
+    .await;
+    assert_eq!(
+        review1081_scalar(&pool, "vol-unknown-detach").await,
+        (5, "Attached".into(), None)
+    );
+
+    review1081_complete_detach(&pool, "op-unknown-detach", "vol-unknown-detach", 6).await;
+
+    assert_eq!(
+        review1081_scalar(&pool, "vol-unknown-detach").await,
+        (6, "Available".into(), None),
+        "identity-less source evidence must not survive its VM's detach"
+    );
+    let retirement: (String, i64, Option<String>) = sqlx::query_as(
+        "SELECT vm_id, retired_through_generation, source_node_id \
+         FROM volume_attachment_retirement WHERE volume_id = 'vol-unknown-detach'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        retirement,
+        (
+            "vm-unknown-detach".into(),
+            6,
+            Some("node-unknown-detach-vm".into())
+        ),
+        "the retirement must retain the node attribution for old-agent reports"
+    );
+    let mut conn = pool.acquire().await.unwrap();
+    assert!(
+        !volume_attachment_established_in(
+            &mut conn,
+            "vol-unknown-detach",
+            "vm-unknown-detach",
+            "op-unknown-detach-check",
+            7,
+        )
+        .await
+        .unwrap(),
+        "establishment and scalar projection must apply the same retirement"
+    );
+    drop(conn);
+
+    // A later report from another node and a repeat of the stale old-agent
+    // report must both leave the volume Available.
+    review1081_report_volume(
+        &pool,
+        "vol-unknown-detach",
+        "node-unknown-detach-home",
+        7,
+        "Available",
+        None,
+    )
+    .await;
+    review1081_report_volume(
+        &pool,
+        "vol-unknown-detach",
+        "node-unknown-detach-vm",
+        5,
+        "Attached",
+        None,
+    )
+    .await;
+    assert_eq!(
+        review1081_scalar(&pool, "vol-unknown-detach").await,
+        (7, "Available".into(), None),
+        "the retired identity-less source row must stay fenced"
+    );
+}
+
+/// #1081 P1: DeleteVm must converge an old-agent identity-less source row even
+/// after the VM row is hard-deleted. The retirement's node attribution is what
+/// keeps that evidence owned by the deleted VM.
+#[tokio::test]
+async fn successful_delete_vm_retires_identity_less_source_after_hard_cleanup() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    review1081_seed_upgrade_fixture(
+        &pool,
+        "vol-unknown-delete",
+        "node-unknown-delete-home",
+        "node-unknown-delete-vm",
+        &["vm-unknown-delete"],
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO vm_desired_state (vm_id, desired_generation, target_node_id) \
+         VALUES ('vm-unknown-delete', 1, 'node-unknown-delete-vm')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO vm_observed_state (vm_id, observed_generation, runtime_status) \
+         VALUES ('vm-unknown-delete', 1, 'Running')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO volume_desired_state \
+         (volume_id, desired_generation, desired_status, attached_vm_id) \
+         VALUES ('vol-unknown-delete', 5, 'Attached', 'vm-unknown-delete')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+          status, requested_by, desired_generation, requested_at, created_at, updated_at) \
+         VALUES ('op-unknown-delete-vm', 'idem-unknown-delete-vm', 'vm', \
+                 'vm-unknown-delete', 'DeleteVm', 'Running', 'test', 1, \
+                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', \
+                 '2026-01-01T00:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    review1081_report_volume(
+        &pool,
+        "vol-unknown-delete",
+        "node-unknown-delete-vm",
+        5,
+        "Attached",
+        None,
+    )
+    .await;
+
+    let cleared = OperationRepository::new(pool.clone())
+        .complete_delete_vm_succeeded(
+            &OperationStatusUpdateInput {
+                operation_id: OperationId::new("op-unknown-delete-vm").unwrap(),
+                status: OperationStatus::Succeeded,
+                error_code: None,
+                error_message: None,
+                observed_generation: None,
+                updated_by: Some("test".into()),
+                updated_unix_ms: 6_000,
+            },
+            "vm-unknown-delete",
+        )
+        .await
+        .unwrap();
+    assert_eq!(cleared, 1);
+    let scalar = review1081_scalar(&pool, "vol-unknown-delete").await;
+    assert_eq!(
+        (scalar.1.as_str(), scalar.2.as_deref()),
+        ("Available", None),
+        "DeleteVm must converge the identity-less source row"
+    );
+    let source_node: Option<String> = sqlx::query_scalar(
+        "SELECT source_node_id FROM volume_attachment_retirement \
+         WHERE volume_id = 'vol-unknown-delete' AND vm_id = 'vm-unknown-delete'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(source_node.as_deref(), Some("node-unknown-delete-vm"));
+
+    // Simulate later hard cleanup. The source row has no VM FK value to
+    // cascade, and the retirement row deliberately has no VM FK.
+    sqlx::query("DELETE FROM vms WHERE vm_id = 'vm-unknown-delete'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    review1081_report_volume(
+        &pool,
+        "vol-unknown-delete",
+        "node-unknown-delete-home",
+        7,
+        "Available",
+        None,
+    )
+    .await;
+    let after = review1081_scalar(&pool, "vol-unknown-delete").await;
+    assert_eq!(
+        (after.1.as_str(), after.2.as_deref()),
+        ("Available", None),
+        "hard VM cleanup must not orphan the old-agent attachment back into the scalar"
+    );
+    let source_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM volume_attachment_observed_state \
+         WHERE volume_id = 'vol-unknown-delete' \
+           AND source_node_id = 'node-unknown-delete-vm'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        source_rows, 1,
+        "the deleted VM's old source row remains as fenced evidence"
+    );
+}
+
+/// #1081 P1 shareable isolation: identity-less rows are node-scoped. Detaching
+/// VM A on node A must not retire VM B's identity-less row on node B, and a
+/// newer identity-less report from A is a valid re-attach.
+#[tokio::test]
+async fn identity_less_detach_preserves_other_node_and_allows_newer_report() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    for (node_id, vm_id) in [
+        ("node-unknown-shared-home", None),
+        ("node-unknown-shared-a", Some("vm-unknown-shared-a")),
+        ("node-unknown-shared-b", Some("vm-unknown-shared-b")),
+    ] {
+        sqlx::query(
+            "INSERT INTO nodes (node_id, hostname, display_name) VALUES (?1, 'host', 'host')",
+        )
+        .bind(node_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        if let Some(vm_id) = vm_id {
+            sqlx::query("INSERT INTO vms (vm_id, node_id, display_name) VALUES (?1, ?2, 'vm')")
+                .bind(vm_id)
+                .bind(node_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    }
+    sqlx::query(
+        "INSERT INTO volumes \
+         (volume_id, node_id, display_name, capacity_bytes, storage_class) \
+         VALUES ('vol-unknown-shared-detach', 'node-unknown-shared-home', 'vol', 1024, 'nfs')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO volume_desired_state \
+         (volume_id, desired_generation, desired_status, attached_vm_id) \
+         VALUES ('vol-unknown-shared-detach', 6, 'Detached', NULL)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    for (vm_id, node_id) in [
+        ("vm-unknown-shared-a", "node-unknown-shared-a"),
+        ("vm-unknown-shared-b", "node-unknown-shared-b"),
+    ] {
+        review1081_seed_attachment_op(
+            &pool,
+            &format!("op-unknown-shared-attach-{vm_id}"),
+            "AttachVolume",
+            "vol-unknown-shared-detach",
+            "Succeeded",
+            5,
+            Some(node_id),
+            &format!("vm={vm_id}:prev="),
+            1,
+        )
+        .await;
+    }
+    review1081_seed_attachment_op(
+        &pool,
+        "op-unknown-shared-detach-a",
+        "DetachVolume",
+        "vol-unknown-shared-detach",
+        "Running",
+        6,
+        Some("node-unknown-shared-a"),
+        "vm=vm-unknown-shared-a:force=false",
+        1,
+    )
+    .await;
+    for node_id in ["node-unknown-shared-a", "node-unknown-shared-b"] {
+        review1081_report_volume(
+            &pool,
+            "vol-unknown-shared-detach",
+            node_id,
+            5,
+            "Attached",
+            None,
+        )
+        .await;
+    }
+
+    review1081_complete_detach(
+        &pool,
+        "op-unknown-shared-detach-a",
+        "vol-unknown-shared-detach",
+        6,
+    )
+    .await;
+
+    assert_eq!(
+        review1081_scalar(&pool, "vol-unknown-shared-detach").await,
+        (6, "Attached".into(), None),
+        "VM B's identity-less node evidence must keep the volume attached"
+    );
+    let retirement: (String, i64, Option<String>) = sqlx::query_as(
+        "SELECT vm_id, retired_through_generation, source_node_id \
+         FROM volume_attachment_retirement \
+         WHERE volume_id = 'vol-unknown-shared-detach'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        retirement,
+        (
+            "vm-unknown-shared-a".into(),
+            6,
+            Some("node-unknown-shared-a".into())
+        )
+    );
+    let source_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM volume_attachment_observed_state \
+         WHERE volume_id = 'vol-unknown-shared-detach'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(source_rows, 2, "VM B's source evidence must be preserved");
+
+    // A stale identity-less report can carry a volume-wide generation above
+    // the retirement fence. Without a post-retirement AttachVolume for VM A,
+    // it must not resurrect VM A even though VM B keeps the volume attached.
+    review1081_report_volume(
+        &pool,
+        "vol-unknown-shared-detach",
+        "node-unknown-shared-a",
+        9,
+        "Attached",
+        None,
+    )
+    .await;
+    assert_eq!(
+        review1081_scalar(&pool, "vol-unknown-shared-detach").await,
+        (9, "Attached".into(), None),
+        "the stale row stays fenced while VM B's evidence keeps the volume attached"
+    );
+    let mut conn = pool.acquire().await.unwrap();
+    assert!(
+        !volume_attachment_established_in(
+            &mut conn,
+            "vol-unknown-shared-detach",
+            "vm-unknown-shared-a",
+            "op-unknown-shared-check-stale-a",
+            10,
+        )
+        .await
+        .unwrap(),
+        "a bare higher-generation identity-less report must not re-establish VM A"
+    );
+    assert!(
+        volume_attachment_established_in(
+            &mut conn,
+            "vol-unknown-shared-detach",
+            "vm-unknown-shared-b",
+            "op-unknown-shared-check-b",
+            10,
+        )
+        .await
+        .unwrap(),
+        "VM B's evidence must remain independently establishable"
+    );
+    drop(conn);
+
+    // A post-retirement attach is the ownership evidence that reactivates an
+    // identity-less claimant. Only after it exists may a newer old-agent
+    // report re-establish VM A.
+    review1081_seed_attachment_op(
+        &pool,
+        "op-unknown-shared-reattach-a",
+        "AttachVolume",
+        "vol-unknown-shared-detach",
+        "Succeeded",
+        10,
+        Some("node-unknown-shared-a"),
+        "vm=vm-unknown-shared-a:prev=",
+        1,
+    )
+    .await;
+    review1081_report_volume(
+        &pool,
+        "vol-unknown-shared-detach",
+        "node-unknown-shared-a",
+        10,
+        "Attached",
+        None,
+    )
+    .await;
+    assert_eq!(
+        review1081_scalar(&pool, "vol-unknown-shared-detach").await,
+        (10, "Attached".into(), None),
+        "post-retirement attach evidence must make the newer report valid"
+    );
+    let mut conn = pool.acquire().await.unwrap();
+    assert!(
+        volume_attachment_established_in(
+            &mut conn,
+            "vol-unknown-shared-detach",
+            "vm-unknown-shared-a",
+            "op-unknown-shared-check-a",
+            11,
+        )
+        .await
+        .unwrap(),
+        "the post-retirement attach evidence must re-establish VM A"
+    );
+}
+
+/// #1081 P1 shareable isolation for DeleteVm: deleting VM A must retire only
+/// A's node-scoped identity-less evidence and leave VM B's node evidence.
+#[tokio::test]
+async fn identity_less_delete_preserves_other_node_source() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    for (node_id, vm_id) in [
+        ("node-unknown-del-home", None),
+        ("node-unknown-del-a", Some("vm-unknown-del-a")),
+        ("node-unknown-del-b", Some("vm-unknown-del-b")),
+    ] {
+        sqlx::query(
+            "INSERT INTO nodes (node_id, hostname, display_name) VALUES (?1, 'host', 'host')",
+        )
+        .bind(node_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        if let Some(vm_id) = vm_id {
+            sqlx::query("INSERT INTO vms (vm_id, node_id, display_name) VALUES (?1, ?2, 'vm')")
+                .bind(vm_id)
+                .bind(node_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    }
+    sqlx::query(
+        "INSERT INTO volumes \
+         (volume_id, node_id, display_name, capacity_bytes, storage_class) \
+         VALUES ('vol-unknown-del', 'node-unknown-del-home', 'vol', 1024, 'nfs')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO volume_desired_state \
+         (volume_id, desired_generation, desired_status, attached_vm_id) \
+         VALUES ('vol-unknown-del', 5, 'Attached', 'vm-unknown-del-a')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // VM B's old-agent row is genuine identity-less attachment evidence only
+    // because B has its own active journal claim. Co-location alone is not
+    // ownership under the claimant model.
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+          status, desired_generation, correlation_id, dispatch_node_id, \
+          dispatch_attempts, requested_at, created_at, updated_at) \
+         VALUES ('op-unknown-del-attach-b', 'idem-unknown-del-attach-b', 'Volume', \
+                 'vol-unknown-del', 'AttachVolume', 'Succeeded', 5, \
+                 'vm=vm-unknown-del-b:prev=', 'node-unknown-del-b', 1, \
+                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', \
+                 '2026-01-01T00:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+          status, desired_generation, requested_at, updated_at) \
+         VALUES ('op-unknown-del-a', 'idem-unknown-del-a', 'vm', \
+                 'vm-unknown-del-a', 'DeleteVm', 'Running', 1, \
+                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    for node_id in ["node-unknown-del-a", "node-unknown-del-b"] {
+        review1081_report_volume(&pool, "vol-unknown-del", node_id, 5, "Attached", None).await;
+    }
+
+    let cleared = OperationRepository::new(pool.clone())
+        .complete_delete_vm_succeeded(
+            &OperationStatusUpdateInput {
+                operation_id: OperationId::new("op-unknown-del-a").unwrap(),
+                status: OperationStatus::Succeeded,
+                error_code: None,
+                error_message: None,
+                observed_generation: None,
+                updated_by: Some("test".into()),
+                updated_unix_ms: 6_000,
+            },
+            "vm-unknown-del-a",
+        )
+        .await
+        .unwrap();
+    assert_eq!(cleared, 1);
+
+    let scalar = review1081_scalar(&pool, "vol-unknown-del").await;
+    assert_eq!(
+        (scalar.1.as_str(), scalar.2.as_deref()),
+        ("Attached", None),
+        "VM B's identity-less node evidence must survive VM A's delete"
+    );
+    let retirements = review1081_retirements(&pool, "vol-unknown-del").await;
+    assert_eq!(retirements, vec![("vm-unknown-del-a".into(), scalar.0)]);
+    let source_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM volume_attachment_observed_state \
+         WHERE volume_id = 'vol-unknown-del'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(source_rows, 2, "VM B's source row must not be wiped");
+}
+
+/// #1081 P1 legacy baseline: identity-less pre-source evidence can be retired
+/// once every live VM has a covering per-VM retirement. A single unretired live
+/// VM keeps it fail-closed, including one that was never placed.
+#[tokio::test]
+async fn identity_less_legacy_baseline_requires_every_live_vm_retired() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    review1081_seed_upgrade_fixture(
+        &pool,
+        "vol-unknown-legacy",
+        "node-unknown-legacy-home",
+        "node-unknown-legacy-vm",
+        &["vm-unknown-legacy-a", "vm-unknown-legacy-b"],
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO volume_observed_state \
+         (volume_id, observed_generation, runtime_status, attached_vm_id, \
+          legacy_observed_generation, legacy_runtime_status, legacy_attached_vm_id, \
+          observed_at, updated_at) \
+         VALUES ('vol-unknown-legacy', 5, 'Attached', NULL, \
+                 5, 'Attached', NULL, \
+                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO volume_desired_state \
+         (volume_id, desired_generation, desired_status, attached_vm_id) \
+         VALUES ('vol-unknown-legacy', 6, 'Detached', NULL)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    review1081_seed_attachment_op(
+        &pool,
+        "op-unknown-legacy-detach-a",
+        "DetachVolume",
+        "vol-unknown-legacy",
+        "Running",
+        6,
+        Some("node-unknown-legacy-vm"),
+        "vm=vm-unknown-legacy-a:force=false",
+        1,
+    )
+    .await;
+    // VM B is a live placed VM, but placement alone is not an attachment
+    // claim under the active-claimant model. Give it the successful attach
+    // evidence that keeps the frozen identity-less baseline fail-closed.
+    review1081_seed_attachment_op(
+        &pool,
+        "op-unknown-legacy-attach-b",
+        "AttachVolume",
+        "vol-unknown-legacy",
+        "Succeeded",
+        5,
+        Some("node-unknown-legacy-vm"),
+        "vm=vm-unknown-legacy-b:prev=",
+        1,
+    )
+    .await;
+
+    review1081_complete_detach(&pool, "op-unknown-legacy-detach-a", "vol-unknown-legacy", 6).await;
+
+    let scalar = review1081_scalar(&pool, "vol-unknown-legacy").await;
+    assert_eq!(
+        (scalar.1.as_str(), scalar.2.as_deref()),
+        ("Attached", None),
+        "VM B is live and unretired, so the identity-less legacy baseline stays"
+    );
+
+    // Retire the other live VM too. The next projection can now consume the
+    // frozen legacy baseline and persist that supersession.
+    sqlx::query(
+        "INSERT INTO volume_attachment_retirement \
+         (volume_id, vm_id, retired_through_generation, source_node_id) \
+         VALUES ('vol-unknown-legacy', 'vm-unknown-legacy-b', 5, \
+                 'node-unknown-legacy-vm')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    review1081_report_volume(
+        &pool,
+        "vol-unknown-legacy",
+        "node-unknown-legacy-home",
+        7,
+        "Available",
+        None,
+    )
+    .await;
+    let after: (String, Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT runtime_status, attached_vm_id, legacy_runtime_status, legacy_attached_vm_id \
+         FROM volume_observed_state WHERE volume_id = 'vol-unknown-legacy'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        after,
+        ("Available".into(), None, Some("Available".into()), None),
+        "the retired identity-less baseline must be persisted as superseded"
+    );
+}
+
+/// With no live VMs left, one covering retirement is enough to retire the
+/// identity-less legacy baseline, even after hard VM cleanup.
+#[tokio::test]
+async fn identity_less_legacy_baseline_retires_with_no_live_vms() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    review1081_seed_upgrade_fixture(
+        &pool,
+        "vol-unknown-legacy-empty",
+        "node-unknown-legacy-empty-home",
+        "node-unknown-legacy-empty-vm",
+        &["vm-unknown-legacy-empty"],
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO volume_observed_state \
+         (volume_id, observed_generation, runtime_status, attached_vm_id, \
+          legacy_observed_generation, legacy_runtime_status, legacy_attached_vm_id, \
+          observed_at, updated_at) \
+         VALUES ('vol-unknown-legacy-empty', 5, 'Attached', NULL, \
+                 5, 'Attached', NULL, \
+                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO volume_attachment_retirement \
+         (volume_id, vm_id, retired_through_generation, source_node_id) \
+         VALUES ('vol-unknown-legacy-empty', 'vm-unknown-legacy-empty', 5, \
+                 'node-unknown-legacy-empty-vm')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM vms WHERE vm_id = 'vm-unknown-legacy-empty'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    review1081_report_volume(
+        &pool,
+        "vol-unknown-legacy-empty",
+        "node-unknown-legacy-empty-home",
+        6,
+        "Available",
+        None,
+    )
+    .await;
+
+    let scalar = review1081_scalar(&pool, "vol-unknown-legacy-empty").await;
+    assert_eq!(
+        (scalar.1.as_str(), scalar.2.as_deref()),
+        ("Available", None),
+        "a covering retirement must retire the baseline after the last VM is gone"
+    );
+}
+
+/// Additional requirement: on a shareable volume, detaching vm-a must
+/// immediately project vm-b, fence vm-a's stale reports, and still permit a
+/// later higher-generation re-attach.
+#[tokio::test]
+async fn successful_detach_preserves_other_vm_and_fences_reattach_generation() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    for (node_id, vm_id) in [
+        ("node-shared-home", None),
+        ("node-shared-a", Some("vm-shared-a")),
+        ("node-shared-b", Some("vm-shared-b")),
+    ] {
+        sqlx::query(
+            "INSERT INTO nodes (node_id, hostname, display_name) VALUES (?1, 'host', 'host')",
+        )
+        .bind(node_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        if let Some(vm_id) = vm_id {
+            sqlx::query("INSERT INTO vms (vm_id, node_id, display_name) VALUES (?1, ?2, 'vm')")
+                .bind(vm_id)
+                .bind(node_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    }
+    sqlx::query(
+        "INSERT INTO volumes \
+         (volume_id, node_id, display_name, capacity_bytes, storage_class) \
+         VALUES ('vol-shared-detach', 'node-shared-home', 'vol', 1024, 'nfs')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO volume_desired_state \
+         (volume_id, desired_generation, desired_status, attached_vm_id) \
+         VALUES ('vol-shared-detach', 6, 'Detached', NULL)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    review1081_seed_attachment_op(
+        &pool,
+        "op-shared-detach-a",
+        "DetachVolume",
+        "vol-shared-detach",
+        "Running",
+        6,
+        Some("node-shared-a"),
+        "vm=vm-shared-a:force=false",
+        1,
+    )
+    .await;
+    review1081_report_volume(
+        &pool,
+        "vol-shared-detach",
+        "node-shared-a",
+        5,
+        "Attached",
+        Some("vm-shared-a"),
+    )
+    .await;
+    review1081_report_volume(
+        &pool,
+        "vol-shared-detach",
+        "node-shared-b",
+        5,
+        "Attached",
+        Some("vm-shared-b"),
+    )
+    .await;
+
+    review1081_complete_detach(&pool, "op-shared-detach-a", "vol-shared-detach", 6).await;
+
+    assert_eq!(
+        review1081_scalar(&pool, "vol-shared-detach").await,
+        (6, "Attached".into(), Some("vm-shared-b".into())),
+        "terminal completion must preserve the other VM in the same transaction"
+    );
+    assert_eq!(
+        review1081_retirements(&pool, "vol-shared-detach").await,
+        vec![("vm-shared-a".into(), 6)],
+        "only the detached VM is retired"
+    );
+    let source_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM volume_attachment_observed_state \
+         WHERE volume_id = 'vol-shared-detach'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        source_rows, 2,
+        "vm-b evidence must not be volume-wide wiped"
+    );
+
+    // A stale vm-a report at the retirement fence stays fenced.
+    review1081_report_volume(
+        &pool,
+        "vol-shared-detach",
+        "node-shared-a",
+        6,
+        "Attached",
+        Some("vm-shared-a"),
+    )
+    .await;
+    assert_eq!(
+        review1081_scalar(&pool, "vol-shared-detach").await,
+        (6, "Attached".into(), Some("vm-shared-b".into()))
+    );
+    let mut conn = pool.acquire().await.unwrap();
+    assert!(!volume_attachment_established_in(
+        &mut conn,
+        "vol-shared-detach",
+        "vm-shared-a",
+        "op-shared-check-a",
+        7,
+    )
+    .await
+    .unwrap());
+    assert!(volume_attachment_established_in(
+        &mut conn,
+        "vol-shared-detach",
+        "vm-shared-b",
+        "op-shared-check-b",
+        7,
+    )
+    .await
+    .unwrap());
+    drop(conn);
+
+    // A genuinely newer report is a re-attach and remains visible.
+    review1081_report_volume(
+        &pool,
+        "vol-shared-detach",
+        "node-shared-a",
+        7,
+        "Attached",
+        Some("vm-shared-a"),
+    )
+    .await;
+    let scalar = review1081_scalar(&pool, "vol-shared-detach").await;
+    assert_eq!(scalar.1, "Attached");
+    assert_eq!(scalar.2.as_deref(), Some("vm-shared-a"));
+    let mut conn = pool.acquire().await.unwrap();
+    assert!(
+        volume_attachment_established_in(
+            &mut conn,
+            "vol-shared-detach",
+            "vm-shared-a",
+            "op-shared-check-a2",
+            8,
+        )
+        .await
+        .unwrap(),
+        "a report above the retirement fence must re-establish the VM"
+    );
+}
+
+/// Additional requirement: deleting vm-a from a shareable volume must leave
+/// vm-b attached in the scalar projection immediately, not after telemetry.
+#[tokio::test]
+async fn successful_delete_vm_preserves_other_vm_projection() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    for (node_id, vm_id) in [
+        ("node-shared-del-home", None),
+        ("node-shared-del-a", Some("vm-shared-del-a")),
+        ("node-shared-del-b", Some("vm-shared-del-b")),
+    ] {
+        sqlx::query(
+            "INSERT INTO nodes (node_id, hostname, display_name) VALUES (?1, 'host', 'host')",
+        )
+        .bind(node_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        if let Some(vm_id) = vm_id {
+            sqlx::query("INSERT INTO vms (vm_id, node_id, display_name) VALUES (?1, ?2, 'vm')")
+                .bind(vm_id)
+                .bind(node_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    }
+    sqlx::query(
+        "INSERT INTO volumes \
+         (volume_id, node_id, display_name, capacity_bytes, storage_class) \
+         VALUES ('vol-shared-delete', 'node-shared-del-home', 'vol', 1024, 'nfs')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO volume_desired_state \
+         (volume_id, desired_generation, desired_status, attached_vm_id) \
+         VALUES ('vol-shared-delete', 5, 'Attached', 'vm-shared-del-a')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+          status, desired_generation, requested_at, updated_at) \
+         VALUES ('op-shared-delete-a', 'idem-shared-delete-a', 'vm', \
+                 'vm-shared-del-a', 'DeleteVm', 'Running', 1, \
+                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    review1081_report_volume(
+        &pool,
+        "vol-shared-delete",
+        "node-shared-del-a",
+        5,
+        "Attached",
+        Some("vm-shared-del-a"),
+    )
+    .await;
+    review1081_report_volume(
+        &pool,
+        "vol-shared-delete",
+        "node-shared-del-b",
+        5,
+        "Attached",
+        Some("vm-shared-del-b"),
+    )
+    .await;
+
+    let cleared = OperationRepository::new(pool.clone())
+        .complete_delete_vm_succeeded(
+            &OperationStatusUpdateInput {
+                operation_id: OperationId::new("op-shared-delete-a").unwrap(),
+                status: OperationStatus::Succeeded,
+                error_code: None,
+                error_message: None,
+                observed_generation: None,
+                updated_by: Some("test".into()),
+                updated_unix_ms: 6_000,
+            },
+            "vm-shared-del-a",
+        )
+        .await
+        .unwrap();
+    assert_eq!(cleared, 1);
+
+    let scalar = review1081_scalar(&pool, "vol-shared-delete").await;
+    assert_eq!(
+        (scalar.1.as_str(), scalar.2.as_deref()),
+        ("Attached", Some("vm-shared-del-b")),
+        "DeleteVm must rebuild the scalar around the surviving VM immediately"
+    );
+    let source_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM volume_attachment_observed_state \
+         WHERE volume_id = 'vol-shared-delete'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(source_rows, 2, "the surviving VM's source row is preserved");
+    let retirements = review1081_retirements(&pool, "vol-shared-delete").await;
+    assert_eq!(retirements.len(), 1);
+    assert_eq!(retirements[0].0, "vm-shared-del-a");
+
+    review1081_report_volume(
+        &pool,
+        "vol-shared-delete",
+        "node-shared-del-home",
+        7,
+        "Available",
+        None,
+    )
+    .await;
+    let after = review1081_scalar(&pool, "vol-shared-delete").await;
+    assert_eq!(
+        (after.1.as_str(), after.2.as_deref()),
+        ("Attached", Some("vm-shared-del-b")),
+        "stale reports must not displace the surviving VM"
+    );
+}
+
+/// A frozen legacy baseline can carry a generation above the detach
+/// operation (for example a pre-0098 high-water mark). It still cannot
+/// represent a post-migration re-attach, so the successful detach must
+/// retire it; only a newer source-row report may re-establish the VM.
+#[tokio::test]
+async fn successful_detach_retires_higher_generation_legacy_baseline() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    review1081_seed_upgrade_fixture(
+        &pool,
+        "vol-retire-legacy-newer",
+        "node-retire-legacy-newer-home",
+        "node-retire-legacy-newer-vm",
+        &["vm-retire-legacy-newer"],
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO volume_observed_state \
+         (volume_id, observed_generation, runtime_status, attached_vm_id, \
+          legacy_observed_generation, legacy_runtime_status, legacy_attached_vm_id, \
+          observed_at, updated_at) \
+         VALUES ('vol-retire-legacy-newer', 9, 'Attached', 'vm-retire-legacy-newer', \
+                 9, 'Attached', 'vm-retire-legacy-newer', \
+                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO volume_desired_state \
+         (volume_id, desired_generation, desired_status, attached_vm_id) \
+         VALUES ('vol-retire-legacy-newer', 6, 'Detached', NULL)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    review1081_seed_attachment_op(
+        &pool,
+        "op-retire-legacy-newer",
+        "DetachVolume",
+        "vol-retire-legacy-newer",
+        "Running",
+        6,
+        Some("node-retire-legacy-newer-vm"),
+        "vm=vm-retire-legacy-newer:force=false",
+        1,
+    )
+    .await;
+
+    review1081_complete_detach(
+        &pool,
+        "op-retire-legacy-newer",
+        "vol-retire-legacy-newer",
+        6,
+    )
+    .await;
+
+    let scalar: (
+        i64,
+        String,
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT observed_generation, runtime_status, attached_vm_id, \
+                    legacy_observed_generation, legacy_runtime_status, legacy_attached_vm_id \
+             FROM volume_observed_state WHERE volume_id = 'vol-retire-legacy-newer'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (scalar.1.as_str(), scalar.2.as_deref()),
+        ("Available", None),
+        "a higher legacy generation must not block terminal detach convergence"
+    );
+    assert_eq!(
+        scalar.3,
+        Some(9),
+        "the baseline generation must not move backwards"
+    );
+    assert_eq!(scalar.4.as_deref(), Some("Available"));
+    assert_eq!(scalar.5, None);
+
+    // The next home-node report must not resurrect the retired baseline.
+    review1081_report_volume(
+        &pool,
+        "vol-retire-legacy-newer",
+        "node-retire-legacy-newer-home",
+        10,
+        "Available",
+        None,
+    )
+    .await;
+    assert_eq!(
+        review1081_scalar(&pool, "vol-retire-legacy-newer").await.1,
+        "Available"
+    );
+    let mut conn = pool.acquire().await.unwrap();
+    assert!(
+        !volume_attachment_established_in(
+            &mut conn,
+            "vol-retire-legacy-newer",
+            "vm-retire-legacy-newer",
+            "op-retire-legacy-newer-check",
+            11,
+        )
+        .await
+        .unwrap(),
+        "the retired legacy identity must stay retired"
+    );
+    drop(conn);
+
+    // A genuinely newer source report is a re-attach and remains valid.
+    review1081_report_volume(
+        &pool,
+        "vol-retire-legacy-newer",
+        "node-retire-legacy-newer-vm",
+        11,
+        "Attached",
+        Some("vm-retire-legacy-newer"),
+    )
+    .await;
+    assert_eq!(
+        review1081_scalar(&pool, "vol-retire-legacy-newer").await,
+        (11, "Attached".into(), Some("vm-retire-legacy-newer".into())),
+        "source evidence above the retirement fence must allow re-attach"
+    );
+    let mut conn = pool.acquire().await.unwrap();
+    assert!(volume_attachment_established_in(
+        &mut conn,
+        "vol-retire-legacy-newer",
+        "vm-retire-legacy-newer",
+        "op-retire-legacy-newer-check2",
+        12,
+    )
+    .await
+    .unwrap());
+}
+
+/// DeleteVm must discover a shareable volume from the deleted VM's source
+/// evidence even when VDS names another VM. It must not clear that surviving
+/// VM's desired attachment or volume-wide detach the volume.
+#[tokio::test]
+async fn delete_vm_retires_source_only_evidence_without_touching_other_desired() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    for (node_id, vm_id) in [
+        ("node-source-only-home", None),
+        ("node-source-only-a", Some("vm-source-only-a")),
+        ("node-source-only-b", Some("vm-source-only-b")),
+    ] {
+        sqlx::query(
+            "INSERT INTO nodes (node_id, hostname, display_name) VALUES (?1, 'host', 'host')",
+        )
+        .bind(node_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        if let Some(vm_id) = vm_id {
+            sqlx::query("INSERT INTO vms (vm_id, node_id, display_name) VALUES (?1, ?2, 'vm')")
+                .bind(vm_id)
+                .bind(node_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+    }
+    sqlx::query(
+        "INSERT INTO volumes \
+         (volume_id, node_id, display_name, capacity_bytes, storage_class) \
+         VALUES ('vol-source-only-delete', 'node-source-only-home', 'vol', 1024, 'nfs')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO volume_desired_state \
+         (volume_id, desired_generation, desired_status, attached_vm_id) \
+         VALUES ('vol-source-only-delete', 8, 'Attached', 'vm-source-only-b')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+          status, desired_generation, requested_at, updated_at) \
+         VALUES ('op-source-only-delete-a', 'idem-source-only-delete-a', 'vm', \
+                 'vm-source-only-a', 'DeleteVm', 'Running', 1, \
+                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    review1081_report_volume(
+        &pool,
+        "vol-source-only-delete",
+        "node-source-only-a",
+        8,
+        "Attached",
+        Some("vm-source-only-a"),
+    )
+    .await;
+    review1081_report_volume(
+        &pool,
+        "vol-source-only-delete",
+        "node-source-only-b",
+        8,
+        "Attached",
+        Some("vm-source-only-b"),
+    )
+    .await;
+    assert_eq!(
+        review1081_scalar(&pool, "vol-source-only-delete").await,
+        (8, "Attached".into(), Some("vm-source-only-a".into()))
+    );
+
+    let cleared = OperationRepository::new(pool.clone())
+        .complete_delete_vm_succeeded(
+            &OperationStatusUpdateInput {
+                operation_id: OperationId::new("op-source-only-delete-a").unwrap(),
+                status: OperationStatus::Succeeded,
+                error_code: None,
+                error_message: None,
+                observed_generation: None,
+                updated_by: Some("test".into()),
+                updated_unix_ms: 9_000,
+            },
+            "vm-source-only-a",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        cleared, 0,
+        "the surviving VM's VDS attachment is not a volume detach"
+    );
+
+    assert_eq!(
+        review1081_scalar(&pool, "vol-source-only-delete").await,
+        (8, "Attached".into(), Some("vm-source-only-b".into())),
+        "DeleteVm must immediately preserve vm-b"
+    );
+    let desired: (i64, String, Option<String>) = sqlx::query_as(
+        "SELECT desired_generation, desired_status, attached_vm_id \
+         FROM volume_desired_state WHERE volume_id = 'vol-source-only-delete'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        desired,
+        (8, "Attached".into(), Some("vm-source-only-b".into())),
+        "vm-b's desired attachment and generation must be untouched"
+    );
+    assert_eq!(
+        review1081_retirements(&pool, "vol-source-only-delete").await,
+        vec![("vm-source-only-a".into(), 8)],
+        "source-only retirement uses the durable floor without minting a generation"
+    );
+    let source_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM volume_attachment_observed_state \
+         WHERE volume_id = 'vol-source-only-delete'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        source_rows, 2,
+        "vm-b evidence must not be volume-wide wiped"
+    );
+
+    review1081_report_volume(
+        &pool,
+        "vol-source-only-delete",
+        "node-source-only-a",
+        8,
+        "Attached",
+        Some("vm-source-only-a"),
+    )
+    .await;
+    assert_eq!(
+        review1081_scalar(&pool, "vol-source-only-delete").await,
+        (8, "Attached".into(), Some("vm-source-only-b".into())),
+        "a stale vm-a report at the retirement floor must stay fenced"
+    );
+    let mut conn = pool.acquire().await.unwrap();
+    assert!(!volume_attachment_established_in(
+        &mut conn,
+        "vol-source-only-delete",
+        "vm-source-only-a",
+        "op-source-only-check-a",
+        9,
+    )
+    .await
+    .unwrap());
+    assert!(volume_attachment_established_in(
+        &mut conn,
+        "vol-source-only-delete",
+        "vm-source-only-b",
+        "op-source-only-check-b",
+        9,
+    )
+    .await
+    .unwrap());
+}
+
+// ── #1081 P1 follow-up: identity-less attachment claimants ─────────────────
+
+async fn review1081_seed_node(pool: &StorePool, node_id: &str) {
+    sqlx::query(
+        "INSERT OR IGNORE INTO nodes (node_id, hostname, display_name) \
+         VALUES (?1, 'host', 'host')",
+    )
+    .bind(node_id)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn review1081_seed_vm(pool: &StorePool, vm_id: &str, node_id: Option<&str>) {
+    sqlx::query("INSERT INTO vms (vm_id, node_id, display_name) VALUES (?1, ?2, 'vm')")
+        .bind(vm_id)
+        .bind(node_id)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn review1081_seed_volume_row(pool: &StorePool, volume_id: &str, home_node_id: &str) {
+    sqlx::query(
+        "INSERT INTO volumes \
+         (volume_id, node_id, display_name, capacity_bytes, storage_class) \
+         VALUES (?1, ?2, 'vol', 1024, 'nfs')",
+    )
+    .bind(volume_id)
+    .bind(home_node_id)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn review1081_seed_vds(
+    pool: &StorePool,
+    volume_id: &str,
+    generation: i64,
+    status: &str,
+    attached_vm_id: Option<&str>,
+    attachment_operation_id: Option<&str>,
+) {
+    sqlx::query(
+        "INSERT INTO volume_desired_state \
+         (volume_id, desired_generation, desired_status, attached_vm_id, \
+          attachment_operation_id) \
+         VALUES (?1, ?2, ?3, ?4, ?5) \
+         ON CONFLICT (volume_id) DO UPDATE SET \
+             desired_generation = excluded.desired_generation, \
+             desired_status = excluded.desired_status, \
+             attached_vm_id = excluded.attached_vm_id, \
+             attachment_operation_id = excluded.attachment_operation_id",
+    )
+    .bind(volume_id)
+    .bind(generation)
+    .bind(status)
+    .bind(attached_vm_id)
+    .bind(attachment_operation_id)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn review1081_seed_delete_vm(pool: &StorePool, operation_id: &str, vm_id: &str) {
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+          status, desired_generation, requested_at, updated_at) \
+         VALUES (?1, ?2, 'vm', ?3, 'DeleteVm', 'Running', 1, \
+                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    )
+    .bind(operation_id)
+    .bind(format!("idem-{operation_id}"))
+    .bind(vm_id)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn review1081_complete_delete_vm(pool: &StorePool, operation_id: &str, vm_id: &str) -> u64 {
+    OperationRepository::new(pool.clone())
+        .complete_delete_vm_succeeded(
+            &OperationStatusUpdateInput {
+                operation_id: OperationId::new(operation_id).unwrap(),
+                status: OperationStatus::Succeeded,
+                error_code: None,
+                error_message: None,
+                observed_generation: None,
+                updated_by: Some("test".into()),
+                updated_unix_ms: 20_000,
+            },
+            vm_id,
+        )
+        .await
+        .unwrap()
+}
+
+async fn review1081_established(
+    pool: &StorePool,
+    volume_id: &str,
+    vm_id: &str,
+    operation_id: &str,
+    generation: i64,
+) -> bool {
+    let mut conn = pool.acquire().await.unwrap();
+    volume_attachment_established_in(&mut conn, volume_id, vm_id, operation_id, generation)
+        .await
+        .unwrap()
+}
+
+/// Same-node old-agent reports have one identity-less row for two VMs. The
+/// row must survive while either VM has an active attachment claim, and a
+/// source-only DeleteVm must retire exactly the deleted VM.
+#[tokio::test]
+async fn identity_less_same_node_survivor_tracks_each_claimant() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    for node in ["node-same-home", "node-same-a"] {
+        review1081_seed_node(&pool, node).await;
+    }
+    for vm in ["vm-same-a", "vm-same-b"] {
+        review1081_seed_vm(&pool, vm, Some("node-same-a")).await;
+    }
+    review1081_seed_volume_row(&pool, "vol-same-identity", "node-same-home").await;
+    review1081_seed_vds(
+        &pool,
+        "vol-same-identity",
+        5,
+        "Attached",
+        Some("vm-same-a"),
+        None,
+    )
+    .await;
+    for vm in ["vm-same-a", "vm-same-b"] {
+        review1081_seed_attachment_op(
+            &pool,
+            &format!("op-same-attach-{vm}"),
+            "AttachVolume",
+            "vol-same-identity",
+            "Succeeded",
+            5,
+            Some("node-same-a"),
+            &format!("vm={vm}:prev="),
+            1,
+        )
+        .await;
+    }
+    review1081_report_volume(
+        &pool,
+        "vol-same-identity",
+        "node-same-a",
+        5,
+        "Attached",
+        None,
+    )
+    .await;
+
+    review1081_seed_attachment_op(
+        &pool,
+        "op-same-detach-a",
+        "DetachVolume",
+        "vol-same-identity",
+        "Running",
+        6,
+        Some("node-same-a"),
+        "vm=vm-same-a:force=false",
+        1,
+    )
+    .await;
+    review1081_complete_detach(&pool, "op-same-detach-a", "vol-same-identity", 6).await;
+
+    assert_eq!(
+        review1081_scalar(&pool, "vol-same-identity").await,
+        (6, "Attached".into(), None),
+        "VM B's active claim must keep the shared identity-less row alive"
+    );
+    assert_eq!(
+        review1081_retirements(&pool, "vol-same-identity").await,
+        vec![("vm-same-a".into(), 6)],
+        "only the detach target is retired"
+    );
+    assert!(
+        !review1081_established(&pool, "vol-same-identity", "vm-same-a", "op-check-a", 7).await,
+        "the retired VM must not borrow VM B's identity-less evidence"
+    );
+    assert!(
+        review1081_established(&pool, "vol-same-identity", "vm-same-b", "op-check-b", 7).await,
+        "the surviving VM remains independently established"
+    );
+
+    // The source row has no VM identity, so discovery must use VM B's
+    // attachment journal plus dispatch-node attribution. VDS names VM A, so
+    // this is an evidence-only delete and must not touch VM A's pointer.
+    review1081_seed_delete_vm(&pool, "op-same-delete-b", "vm-same-b").await;
+    assert_eq!(
+        review1081_complete_delete_vm(&pool, "op-same-delete-b", "vm-same-b").await,
+        0
+    );
+    assert_eq!(
+        review1081_scalar(&pool, "vol-same-identity").await.1,
+        "Available",
+        "retiring the last active claimant must converge the scalar"
+    );
+    assert_eq!(
+        review1081_desired(&pool, "vol-same-identity").await,
+        (5, Some("vm-same-a".into()), None),
+        "source-only DeleteVm must not rewrite the surviving VDS pointer"
+    );
+    assert!(
+        !review1081_established(&pool, "vol-same-identity", "vm-same-b", "op-check-b2", 8).await,
+        "DeleteVm retirement must override the old successful attach baseline"
+    );
+    let source_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM volume_attachment_observed_state \
+         WHERE volume_id = 'vol-same-identity'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        source_rows, 1,
+        "the fenced source row is retained as evidence"
+    );
+}
+
+/// An unplaced VM cannot prove that an identity-less report belongs to a
+/// different node, so it fails closed until its own retirement covers the
+/// report generation. This must hold for both detach and DeleteVm survivors.
+#[tokio::test]
+async fn identity_less_unplaced_survivor_fails_closed_for_detach_and_delete() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    for node in ["node-unplaced-p1-home", "node-unplaced-p1-a"] {
+        review1081_seed_node(&pool, node).await;
+    }
+    review1081_seed_vm(&pool, "vm-unplaced-p1-a", Some("node-unplaced-p1-a")).await;
+    review1081_seed_vm(&pool, "vm-unplaced-p1-b", None).await;
+
+    // Detach leg: VM A is placed, VM B is the unplaced survivor.
+    review1081_seed_volume_row(&pool, "vol-unplaced-detach", "node-unplaced-p1-home").await;
+    review1081_seed_vds(&pool, "vol-unplaced-detach", 6, "Detached", None, None).await;
+    for vm in ["vm-unplaced-p1-a", "vm-unplaced-p1-b"] {
+        review1081_seed_attachment_op(
+            &pool,
+            &format!("op-unplaced-detach-attach-{vm}"),
+            "AttachVolume",
+            "vol-unplaced-detach",
+            "Succeeded",
+            5,
+            Some("node-unplaced-p1-a"),
+            &format!("vm={vm}:prev="),
+            1,
+        )
+        .await;
+    }
+    review1081_report_volume(
+        &pool,
+        "vol-unplaced-detach",
+        "node-unplaced-p1-a",
+        5,
+        "Attached",
+        None,
+    )
+    .await;
+    review1081_seed_attachment_op(
+        &pool,
+        "op-unplaced-detach-a",
+        "DetachVolume",
+        "vol-unplaced-detach",
+        "Running",
+        6,
+        Some("node-unplaced-p1-a"),
+        "vm=vm-unplaced-p1-a:force=false",
+        1,
+    )
+    .await;
+    review1081_complete_detach(&pool, "op-unplaced-detach-a", "vol-unplaced-detach", 6).await;
+    assert_eq!(
+        review1081_scalar(&pool, "vol-unplaced-detach").await,
+        (6, "Attached".into(), None),
+        "an unplaced live VM must keep identity-less evidence fail-closed"
+    );
+    assert!(
+        !review1081_established(
+            &pool,
+            "vol-unplaced-detach",
+            "vm-unplaced-p1-a",
+            "op-unplaced-check-a",
+            7
+        )
+        .await
+    );
+    assert!(
+        review1081_established(
+            &pool,
+            "vol-unplaced-detach",
+            "vm-unplaced-p1-b",
+            "op-unplaced-check-b",
+            7
+        )
+        .await,
+        "the unplaced survivor remains established"
+    );
+
+    // DeleteVm leg: deleting the placed VM must leave the unplaced VM's
+    // identity-less attachment in place.
+    review1081_seed_volume_row(&pool, "vol-unplaced-delete", "node-unplaced-p1-home").await;
+    review1081_seed_vds(
+        &pool,
+        "vol-unplaced-delete",
+        5,
+        "Attached",
+        Some("vm-unplaced-p1-a"),
+        None,
+    )
+    .await;
+    for vm in ["vm-unplaced-p1-a", "vm-unplaced-p1-b"] {
+        review1081_seed_attachment_op(
+            &pool,
+            &format!("op-unplaced-delete-attach-{vm}"),
+            "AttachVolume",
+            "vol-unplaced-delete",
+            "Succeeded",
+            5,
+            Some("node-unplaced-p1-a"),
+            &format!("vm={vm}:prev="),
+            1,
+        )
+        .await;
+    }
+    review1081_report_volume(
+        &pool,
+        "vol-unplaced-delete",
+        "node-unplaced-p1-a",
+        5,
+        "Attached",
+        None,
+    )
+    .await;
+    review1081_seed_delete_vm(&pool, "op-unplaced-delete-a", "vm-unplaced-p1-a").await;
+    assert_eq!(
+        review1081_complete_delete_vm(&pool, "op-unplaced-delete-a", "vm-unplaced-p1-a").await,
+        1
+    );
+    assert_eq!(
+        review1081_scalar(&pool, "vol-unplaced-delete").await.1,
+        "Attached",
+        "DeleteVm of the placed VM must not retire the unplaced survivor"
+    );
+    let retirement_b: Option<i64> = sqlx::query_scalar(
+        "SELECT retired_through_generation FROM volume_attachment_retirement \
+         WHERE volume_id = 'vol-unplaced-delete' AND vm_id = 'vm-unplaced-p1-b'",
+    )
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+    assert_eq!(retirement_b, None);
+    assert!(
+        review1081_established(
+            &pool,
+            "vol-unplaced-delete",
+            "vm-unplaced-p1-b",
+            "op-unplaced-check-delete-b",
+            9
+        )
+        .await
+    );
+}
+
+/// A co-located VM with no attachment evidence is not a claimant. It must not
+/// block another VM's detach, and its own DeleteVm must not pull an unrelated
+/// co-located volume into the delete.
+#[tokio::test]
+async fn identity_less_unrelated_colocated_vm_neither_blocks_nor_discovers_volume() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    for node in ["node-colocated-home", "node-colocated-a"] {
+        review1081_seed_node(&pool, node).await;
+    }
+    review1081_seed_vm(&pool, "vm-colocated-a", Some("node-colocated-a")).await;
+    review1081_seed_vm(&pool, "vm-colocated-other", Some("node-colocated-a")).await;
+
+    // Detach leg: the unrelated co-located VM has no evidence for this
+    // volume, so it cannot keep the identity-less row alive.
+    review1081_seed_volume_row(&pool, "vol-colocated-detach", "node-colocated-home").await;
+    review1081_seed_vds(&pool, "vol-colocated-detach", 6, "Detached", None, None).await;
+    review1081_seed_attachment_op(
+        &pool,
+        "op-colocated-attach-a",
+        "AttachVolume",
+        "vol-colocated-detach",
+        "Succeeded",
+        5,
+        Some("node-colocated-a"),
+        "vm=vm-colocated-a:prev=",
+        1,
+    )
+    .await;
+    review1081_report_volume(
+        &pool,
+        "vol-colocated-detach",
+        "node-colocated-a",
+        5,
+        "Attached",
+        None,
+    )
+    .await;
+    review1081_seed_attachment_op(
+        &pool,
+        "op-colocated-detach-a",
+        "DetachVolume",
+        "vol-colocated-detach",
+        "Running",
+        6,
+        Some("node-colocated-a"),
+        "vm=vm-colocated-a:force=false",
+        1,
+    )
+    .await;
+    review1081_complete_detach(&pool, "op-colocated-detach-a", "vol-colocated-detach", 6).await;
+    assert_eq!(
+        review1081_scalar(&pool, "vol-colocated-detach").await,
+        (6, "Available".into(), None),
+        "an unrelated co-located VM must not block the real claimant's detach"
+    );
+
+    // DeleteVm leg: the unrelated VM's delete must not discover VM A's
+    // identity-less source row merely because both VMs share a node.
+    review1081_seed_volume_row(&pool, "vol-colocated-delete", "node-colocated-home").await;
+    review1081_seed_vds(
+        &pool,
+        "vol-colocated-delete",
+        5,
+        "Attached",
+        Some("vm-colocated-a"),
+        None,
+    )
+    .await;
+    review1081_seed_attachment_op(
+        &pool,
+        "op-colocated-delete-attach-a",
+        "AttachVolume",
+        "vol-colocated-delete",
+        "Succeeded",
+        5,
+        Some("node-colocated-a"),
+        "vm=vm-colocated-a:prev=",
+        1,
+    )
+    .await;
+    review1081_report_volume(
+        &pool,
+        "vol-colocated-delete",
+        "node-colocated-a",
+        5,
+        "Attached",
+        None,
+    )
+    .await;
+    review1081_seed_delete_vm(&pool, "op-colocated-delete-other", "vm-colocated-other").await;
+    assert_eq!(
+        review1081_complete_delete_vm(&pool, "op-colocated-delete-other", "vm-colocated-other")
+            .await,
+        0,
+        "an unrelated co-located VM must not pull the volume into DeleteVm"
+    );
+    assert_eq!(
+        review1081_scalar(&pool, "vol-colocated-delete").await,
+        (5, "Attached".into(), None)
+    );
+    let retirements: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM volume_attachment_retirement \
+         WHERE volume_id = 'vol-colocated-delete'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(retirements, 0);
+
+    // The actual claimant's delete is still discovered and converges it.
+    review1081_seed_delete_vm(&pool, "op-colocated-delete-a", "vm-colocated-a").await;
+    assert_eq!(
+        review1081_complete_delete_vm(&pool, "op-colocated-delete-a", "vm-colocated-a").await,
+        1
+    );
+    assert_eq!(
+        review1081_scalar(&pool, "vol-colocated-delete").await.1,
+        "Available"
+    );
+    assert!(
+        !review1081_established(
+            &pool,
+            "vol-colocated-delete",
+            "vm-colocated-a",
+            "op-colocated-check-a",
+            9
+        )
+        .await,
+        "DeleteVm retirement must be visible to establishment"
+    );
+}
+
+/// A VM retired on the same node must not block a later identity-less report
+/// when it has no post-retirement attach evidence. A newer report alone is
+/// not a re-attach; a new AttachVolume is.
+#[tokio::test]
+async fn identity_less_previously_retired_colocated_vm_does_not_block_newer_report() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    for node in ["node-prior-home", "node-prior-a"] {
+        review1081_seed_node(&pool, node).await;
+    }
+    for vm in ["vm-prior-a", "vm-prior-b"] {
+        review1081_seed_vm(&pool, vm, Some("node-prior-a")).await;
+    }
+    review1081_seed_volume_row(&pool, "vol-prior", "node-prior-home").await;
+    review1081_seed_vds(&pool, "vol-prior", 5, "Attached", Some("vm-prior-a"), None).await;
+    for vm in ["vm-prior-a", "vm-prior-b"] {
+        review1081_seed_attachment_op(
+            &pool,
+            &format!("op-prior-attach-{vm}"),
+            "AttachVolume",
+            "vol-prior",
+            "Succeeded",
+            5,
+            Some("node-prior-a"),
+            &format!("vm={vm}:prev="),
+            1,
+        )
+        .await;
+    }
+    review1081_report_volume(&pool, "vol-prior", "node-prior-a", 5, "Attached", None).await;
+
+    // Retire VM B first, then let the stale old-agent row advance above B's
+    // fence while VM A is still active.
+    review1081_seed_attachment_op(
+        &pool,
+        "op-prior-detach-b",
+        "DetachVolume",
+        "vol-prior",
+        "Running",
+        6,
+        Some("node-prior-a"),
+        "vm=vm-prior-b:force=false",
+        1,
+    )
+    .await;
+    review1081_complete_detach(&pool, "op-prior-detach-b", "vol-prior", 6).await;
+    review1081_report_volume(&pool, "vol-prior", "node-prior-a", 9, "Attached", None).await;
+    assert_eq!(
+        review1081_scalar(&pool, "vol-prior").await,
+        (9, "Attached".into(), None),
+        "VM A remains an active claimant"
+    );
+
+    review1081_seed_attachment_op(
+        &pool,
+        "op-prior-detach-a",
+        "DetachVolume",
+        "vol-prior",
+        "Running",
+        10,
+        Some("node-prior-a"),
+        "vm=vm-prior-a:force=false",
+        1,
+    )
+    .await;
+    review1081_complete_detach(&pool, "op-prior-detach-a", "vol-prior", 10).await;
+    assert_eq!(
+        review1081_retirements(&pool, "vol-prior").await,
+        vec![("vm-prior-a".into(), 10), ("vm-prior-b".into(), 6)]
+    );
+    assert_eq!(
+        review1081_scalar(&pool, "vol-prior").await.1,
+        "Available",
+        "VM B's retirement below the report generation must not block retirement"
+    );
+    assert!(
+        !review1081_established(&pool, "vol-prior", "vm-prior-a", "op-prior-check-a", 11).await
+    );
+    assert!(
+        !review1081_established(&pool, "vol-prior", "vm-prior-b", "op-prior-check-b", 11).await
+    );
+
+    // A bare higher-generation report still does not reactivate VM B.
+    review1081_report_volume(&pool, "vol-prior", "node-prior-a", 11, "Attached", None).await;
+    assert_eq!(review1081_scalar(&pool, "vol-prior").await.1, "Available");
+
+    // A post-retirement AttachVolume is the ownership evidence that makes a
+    // newer identity-less report valid again.
+    review1081_seed_attachment_op(
+        &pool,
+        "op-prior-reattach-b",
+        "AttachVolume",
+        "vol-prior",
+        "Succeeded",
+        12,
+        Some("node-prior-a"),
+        "vm=vm-prior-b:prev=",
+        1,
+    )
+    .await;
+    review1081_report_volume(&pool, "vol-prior", "node-prior-a", 12, "Attached", None).await;
+    assert_eq!(
+        review1081_scalar(&pool, "vol-prior").await,
+        (12, "Attached".into(), None)
+    );
+    assert!(
+        review1081_established(&pool, "vol-prior", "vm-prior-b", "op-prior-check-b2", 13).await
+    );
+    assert!(
+        !review1081_established(&pool, "vol-prior", "vm-prior-a", "op-prior-check-a2", 13).await
+    );
+}
+
+/// Durable retirement must survive hard VM cleanup. A higher identity-less
+/// report from the old source is still fenced, and repeated projection must
+/// not orphan the row back into the scalar attachment.
+#[tokio::test]
+async fn identity_less_hard_delete_re_report_re_project_stays_retired() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    for node in ["node-hard-home", "node-hard-a"] {
+        review1081_seed_node(&pool, node).await;
+    }
+    review1081_seed_vm(&pool, "vm-hard-a", Some("node-hard-a")).await;
+    review1081_seed_volume_row(&pool, "vol-hard", "node-hard-home").await;
+    review1081_seed_vds(&pool, "vol-hard", 5, "Attached", Some("vm-hard-a"), None).await;
+    review1081_seed_attachment_op(
+        &pool,
+        "op-hard-attach-a",
+        "AttachVolume",
+        "vol-hard",
+        "Succeeded",
+        5,
+        Some("node-hard-a"),
+        "vm=vm-hard-a:prev=",
+        1,
+    )
+    .await;
+    review1081_report_volume(&pool, "vol-hard", "node-hard-a", 5, "Attached", None).await;
+    review1081_seed_delete_vm(&pool, "op-hard-delete-a", "vm-hard-a").await;
+    assert_eq!(
+        review1081_complete_delete_vm(&pool, "op-hard-delete-a", "vm-hard-a").await,
+        1
+    );
+    assert_eq!(review1081_scalar(&pool, "vol-hard").await.1, "Available");
+    let retired: (i64, Option<String>) = sqlx::query_as(
+        "SELECT retired_through_generation, source_node_id \
+         FROM volume_attachment_retirement \
+         WHERE volume_id = 'vol-hard' AND vm_id = 'vm-hard-a'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(retired.1.as_deref(), Some("node-hard-a"));
+
+    sqlx::query("DELETE FROM vms WHERE vm_id = 'vm-hard-a'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    review1081_report_volume(&pool, "vol-hard", "node-hard-a", 9, "Attached", None).await;
+    review1081_report_volume(&pool, "vol-hard", "node-hard-home", 10, "Available", None).await;
+
+    assert_eq!(
+        review1081_scalar(&pool, "vol-hard").await.1,
+        "Available",
+        "hard cleanup must not make the old source row claimable again"
+    );
+    let source: (i64, String, Option<String>) = sqlx::query_as(
+        "SELECT observed_generation, runtime_status, attached_vm_id \
+         FROM volume_attachment_observed_state \
+         WHERE volume_id = 'vol-hard' AND source_node_id = 'node-hard-a'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        source,
+        (9, "Attached".into(), None),
+        "the stale source row remains durable, fenced evidence"
+    );
+    let durable: (i64, Option<String>) = sqlx::query_as(
+        "SELECT retired_through_generation, source_node_id \
+         FROM volume_attachment_retirement \
+         WHERE volume_id = 'vol-hard' AND vm_id = 'vm-hard-a'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        durable, retired,
+        "hard cleanup must not alter the retirement"
+    );
+}
+
+/// The identity-less frozen legacy baseline is retired by any durable
+/// retirement once no live claimant remains, even when its generation is
+/// above the retirement generation.
+#[tokio::test]
+async fn identity_less_legacy_generation_9_retires_with_retirement_6_and_no_live_vms() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    review1081_seed_node(&pool, "node-legacy9-home").await;
+    review1081_seed_node(&pool, "node-legacy9-vm").await;
+    review1081_seed_vm(&pool, "vm-legacy9", Some("node-legacy9-vm")).await;
+    review1081_seed_volume_row(&pool, "vol-legacy9", "node-legacy9-home").await;
+    sqlx::query(
+        "INSERT INTO volume_observed_state \
+         (volume_id, observed_generation, runtime_status, attached_vm_id, \
+          legacy_observed_generation, legacy_runtime_status, legacy_attached_vm_id, \
+          observed_at, updated_at) \
+         VALUES ('vol-legacy9', 9, 'Attached', NULL, \
+                 9, 'Attached', NULL, \
+                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO volume_attachment_retirement \
+         (volume_id, vm_id, retired_through_generation, source_node_id) \
+         VALUES ('vol-legacy9', 'vm-legacy9', 6, 'node-legacy9-vm')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM vms WHERE vm_id = 'vm-legacy9'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    review1081_report_volume(
+        &pool,
+        "vol-legacy9",
+        "node-legacy9-home",
+        10,
+        "Available",
+        None,
+    )
+    .await;
+
+    let scalar: (
+        i64,
+        String,
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT observed_generation, runtime_status, attached_vm_id, \
+                legacy_observed_generation, legacy_runtime_status, legacy_attached_vm_id \
+         FROM volume_observed_state WHERE volume_id = 'vol-legacy9'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        (scalar.1.as_str(), scalar.2.as_deref()),
+        ("Available", None)
+    );
+    assert!(
+        scalar.3.is_some_and(|generation| generation >= 9),
+        "superseding the frozen baseline must not move its generation back"
+    );
+    assert_eq!(scalar.4.as_deref(), Some("Available"));
+    assert_eq!(scalar.5, None);
+    assert!(
+        !review1081_established(&pool, "vol-legacy9", "vm-legacy9", "op-legacy9-check", 11).await,
+        "establishment must apply the same legacy retirement decision"
+    );
+}
+
+/// Establishment and failed-operation reverts must use the queried VM's
+/// claim on a shared identity-less source row, not whichever VM keeps the
+/// scalar projection alive.
+#[tokio::test]
+async fn identity_less_establishment_and_revert_follow_active_claimants() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    for node in ["node-revert-home", "node-revert-a"] {
+        review1081_seed_node(&pool, node).await;
+    }
+    for vm in ["vm-revert-a", "vm-revert-b"] {
+        review1081_seed_vm(&pool, vm, Some("node-revert-a")).await;
+    }
+    review1081_seed_volume_row(&pool, "vol-revert", "node-revert-home").await;
+    review1081_seed_vds(
+        &pool,
+        "vol-revert",
+        5,
+        "Attached",
+        Some("vm-revert-a"),
+        None,
+    )
+    .await;
+    for vm in ["vm-revert-a", "vm-revert-b"] {
+        review1081_seed_attachment_op(
+            &pool,
+            &format!("op-revert-attach-{vm}"),
+            "AttachVolume",
+            "vol-revert",
+            "Succeeded",
+            5,
+            Some("node-revert-a"),
+            &format!("vm={vm}:prev="),
+            1,
+        )
+        .await;
+    }
+    review1081_report_volume(&pool, "vol-revert", "node-revert-a", 5, "Attached", None).await;
+    review1081_seed_attachment_op(
+        &pool,
+        "op-revert-detach-a",
+        "DetachVolume",
+        "vol-revert",
+        "Running",
+        6,
+        Some("node-revert-a"),
+        "vm=vm-revert-a:force=false",
+        1,
+    )
+    .await;
+    review1081_complete_detach(&pool, "op-revert-detach-a", "vol-revert", 6).await;
+    assert_eq!(
+        review1081_scalar(&pool, "vol-revert").await,
+        (6, "Attached".into(), None)
+    );
+
+    // Failed detach of retired VM A: the identity-less row is alive for VM B,
+    // but it must not resurrect A through the revert path.
+    review1081_seed_vds(
+        &pool,
+        "vol-revert",
+        7,
+        "Detached",
+        None,
+        Some("op-revert-failed-detach-a"),
+    )
+    .await;
+    review1081_seed_attachment_op(
+        &pool,
+        "op-revert-failed-detach-a",
+        "DetachVolume",
+        "vol-revert",
+        "Accepted",
+        7,
+        Some("node-revert-a"),
+        "vm=vm-revert-a:force=false",
+        0,
+    )
+    .await;
+    review1081_terminal(
+        &pool,
+        "op-revert-failed-detach-a",
+        "DetachVolume",
+        "vol-revert",
+        7,
+    )
+    .await;
+    assert_eq!(
+        review1081_desired(&pool, "vol-revert").await,
+        (7, None, Some("op-revert-failed-detach-a".into())),
+        "a failed detach must not restore a VM retired before the attempt"
+    );
+
+    // Failed detach of surviving VM B: the same identity-less row is valid
+    // evidence for B, so the revert must restore B.
+    review1081_seed_vds(
+        &pool,
+        "vol-revert",
+        8,
+        "Detached",
+        None,
+        Some("op-revert-failed-detach-b"),
+    )
+    .await;
+    review1081_seed_attachment_op(
+        &pool,
+        "op-revert-failed-detach-b",
+        "DetachVolume",
+        "vol-revert",
+        "Accepted",
+        8,
+        Some("node-revert-a"),
+        "vm=vm-revert-b:force=false",
+        0,
+    )
+    .await;
+    review1081_terminal(
+        &pool,
+        "op-revert-failed-detach-b",
+        "DetachVolume",
+        "vol-revert",
+        8,
+    )
+    .await;
+    assert_eq!(
+        review1081_desired(&pool, "vol-revert").await,
+        (
+            8,
+            Some("vm-revert-b".into()),
+            Some("op-revert-failed-detach-b".into())
+        ),
+        "the surviving VM's failed detach must restore its live attachment"
+    );
+
+    // Attach prev= uses the same authority. A failed attach of A whose
+    // optimistic prev= names B restores B, while a later failed attach of B
+    // whose prev= names retired A restores detached instead.
+    review1081_seed_vds(
+        &pool,
+        "vol-revert",
+        9,
+        "Attached",
+        Some("vm-revert-a"),
+        Some("op-revert-failed-attach-a"),
+    )
+    .await;
+    review1081_seed_attachment_op(
+        &pool,
+        "op-revert-failed-attach-a",
+        "AttachVolume",
+        "vol-revert",
+        "Accepted",
+        9,
+        Some("node-revert-a"),
+        "vm=vm-revert-a:prev=vm-revert-b",
+        0,
+    )
+    .await;
+    review1081_terminal(
+        &pool,
+        "op-revert-failed-attach-a",
+        "AttachVolume",
+        "vol-revert",
+        9,
+    )
+    .await;
+    assert_eq!(
+        review1081_desired(&pool, "vol-revert").await,
+        (
+            9,
+            Some("vm-revert-b".into()),
+            Some("op-revert-failed-attach-a".into())
+        ),
+        "attach prev= must restore a surviving VM"
+    );
+
+    review1081_seed_vds(
+        &pool,
+        "vol-revert",
+        10,
+        "Attached",
+        Some("vm-revert-b"),
+        Some("op-revert-failed-attach-b"),
+    )
+    .await;
+    review1081_seed_attachment_op(
+        &pool,
+        "op-revert-failed-attach-b",
+        "AttachVolume",
+        "vol-revert",
+        "Accepted",
+        10,
+        Some("node-revert-a"),
+        "vm=vm-revert-b:prev=vm-revert-a",
+        0,
+    )
+    .await;
+    review1081_terminal(
+        &pool,
+        "op-revert-failed-attach-b",
+        "AttachVolume",
+        "vol-revert",
+        10,
+    )
+    .await;
+    assert_eq!(
+        review1081_desired(&pool, "vol-revert").await,
+        (10, None, Some("op-revert-failed-attach-b".into())),
+        "attach prev= must not restore a retired VM"
+    );
+}
+
+/// A placed VM with no active attachment evidence must not own an
+/// identity-less source row merely because it runs on the reporting node.
+/// Projection and establishment use the same claimant model, and a
+/// source-attributable retirement must not make the row positive again.
+#[tokio::test]
+async fn identity_less_source_requires_active_claimant_for_placed_vm() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    for node in ["node-preretire-home", "node-preretire-vm"] {
+        review1081_seed_node(&pool, node).await;
+    }
+    review1081_seed_vm(&pool, "vm-preretire", Some("node-preretire-vm")).await;
+    review1081_seed_volume_row(&pool, "vol-preretire", "node-preretire-home").await;
+    // No attachment claim in VDS and no successful attach journal entry.
+    review1081_seed_vds(&pool, "vol-preretire", 4, "Detached", None, None).await;
+    review1081_report_volume(
+        &pool,
+        "vol-preretire",
+        "node-preretire-vm",
+        5,
+        "Attached",
+        None,
+    )
+    .await;
+
+    assert_eq!(
+        review1081_scalar(&pool, "vol-preretire").await,
+        (5, "Available".into(), None),
+        "placement without active attachment evidence is not identity-less authority"
+    );
+    assert!(
+        !review1081_established(&pool, "vol-preretire", "vm-preretire", "op-preretire-a", 6).await,
+        "establishment must use the same claimant model as the scalar projection"
+    );
+
+    // A different VM's durable retirement is attributable to the same source
+    // but is not this VM's retirement. It still cannot make the row positive
+    // for a placed VM with no attachment evidence.
+    review1081_seed_vm(&pool, "vm-preretire-other", Some("node-preretire-vm")).await;
+    sqlx::query(
+        "INSERT INTO volume_attachment_retirement \
+         (volume_id, vm_id, retired_through_generation, source_node_id) \
+         VALUES ('vol-preretire', 'vm-preretire-other', 5, 'node-preretire-vm')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    review1081_report_volume(
+        &pool,
+        "vol-preretire",
+        "node-preretire-home",
+        7,
+        "Available",
+        None,
+    )
+    .await;
+    assert_eq!(
+        review1081_scalar(&pool, "vol-preretire").await.1,
+        "Available",
+        "a source-attributable retirement cannot create a claimant"
+    );
+    assert!(
+        !review1081_established(&pool, "vol-preretire", "vm-preretire", "op-preretire-b", 8).await,
+        "after source retirement, placement without attachment evidence is not a claim"
+    );
+
+    // Authoritative source telemetry still clears it even before retirement.
+    review1081_report_volume(
+        &pool,
+        "vol-preretire",
+        "node-preretire-vm",
+        9,
+        "Available",
+        None,
+    )
+    .await;
+    assert!(
+        !review1081_established(&pool, "vol-preretire", "vm-preretire", "op-preretire-c", 10).await,
+        "authoritative Available must remain proof of detachment"
+    );
+}
+
+// ── #1081 final cross-issue review regressions ──────────────────────────────
+
+/// HIGH 1: a home-node report is not authoritative for a VM placed on another
+/// node, whether it names that VM or omits the identity. The authoritative
+/// VM-node clear must survive the stale positive row.
+#[tokio::test]
+async fn cross_review_non_authoritative_home_rows_cannot_override_vm_clear() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    for node in ["node-cr-home", "node-cr-vm"] {
+        review1081_seed_node(&pool, node).await;
+    }
+    review1081_seed_vm(&pool, "vm-cr-home", Some("node-cr-vm")).await;
+
+    for (volume_id, attached_vm_id) in [
+        ("vol-cr-home-named", Some("vm-cr-home")),
+        ("vol-cr-home-unknown", None),
+    ] {
+        review1081_seed_volume_row(&pool, volume_id, "node-cr-home").await;
+        review1081_report_volume(&pool, volume_id, "node-cr-vm", 5, "Available", None).await;
+        review1081_report_volume(
+            &pool,
+            volume_id,
+            "node-cr-home",
+            10,
+            "Attached",
+            attached_vm_id,
+        )
+        .await;
+        let scalar = review1081_scalar(&pool, volume_id).await;
+        assert_eq!(
+            (scalar.1.as_str(), scalar.2.as_deref()),
+            ("Available", None),
+            "non-authoritative home report {attached_vm_id:?} must not override the VM-node clear"
+        );
+    }
+}
+
+/// HIGH 1: an old-agent home report without VM identity must not mask the
+/// successful detach of the only VM on its authoritative node.
+#[tokio::test]
+async fn cross_review_identity_less_home_report_does_not_mask_detach() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    for node in ["node-cr-detach-home", "node-cr-detach-vm"] {
+        review1081_seed_node(&pool, node).await;
+    }
+    review1081_seed_vm(&pool, "vm-cr-detach", Some("node-cr-detach-vm")).await;
+    review1081_seed_volume_row(&pool, "vol-cr-detach-home", "node-cr-detach-home").await;
+    review1081_seed_attachment_op(
+        &pool,
+        "op-cr-home-attach",
+        "AttachVolume",
+        "vol-cr-detach-home",
+        "Succeeded",
+        5,
+        Some("node-cr-detach-vm"),
+        "vm=vm-cr-detach:prev=",
+        1,
+    )
+    .await;
+    review1081_seed_vds(&pool, "vol-cr-detach-home", 6, "Detached", None, None).await;
+    review1081_seed_attachment_op(
+        &pool,
+        "op-cr-home-detach",
+        "DetachVolume",
+        "vol-cr-detach-home",
+        "Running",
+        6,
+        Some("node-cr-detach-vm"),
+        "vm=vm-cr-detach:force=false",
+        1,
+    )
+    .await;
+    review1081_report_volume(
+        &pool,
+        "vol-cr-detach-home",
+        "node-cr-detach-vm",
+        5,
+        "Attached",
+        Some("vm-cr-detach"),
+    )
+    .await;
+    review1081_report_volume(
+        &pool,
+        "vol-cr-detach-home",
+        "node-cr-detach-home",
+        5,
+        "Attached",
+        None,
+    )
+    .await;
+
+    review1081_complete_detach(&pool, "op-cr-home-detach", "vol-cr-detach-home", 6).await;
+
+    let scalar = review1081_scalar(&pool, "vol-cr-detach-home").await;
+    assert_eq!(
+        (scalar.0, scalar.1.as_str(), scalar.2.as_deref()),
+        (6, "Available", None),
+        "home-node identity-less telemetry must not resurrect the detached VM"
+    );
+}
+
+/// HIGH 2: the source row can name only one same-node VM. After that VM is
+/// retired by DeleteVm, the survivor's folded successful attach must keep the
+/// scalar projection attached.
+#[tokio::test]
+async fn cross_review_same_node_delete_projects_journal_survivor() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    for node in ["node-cr-del-home", "node-cr-del-vm"] {
+        review1081_seed_node(&pool, node).await;
+    }
+    for vm in ["vm-cr-del-a", "vm-cr-del-b"] {
+        review1081_seed_vm(&pool, vm, Some("node-cr-del-vm")).await;
+    }
+    review1081_seed_volume_row(&pool, "vol-cr-del", "node-cr-del-home").await;
+    for (op, generation, vm) in [
+        ("op-cr-del-attach-a", 5, "vm-cr-del-a"),
+        ("op-cr-del-attach-b", 6, "vm-cr-del-b"),
+    ] {
+        review1081_seed_attachment_op(
+            &pool,
+            op,
+            "AttachVolume",
+            "vol-cr-del",
+            "Succeeded",
+            generation,
+            Some("node-cr-del-vm"),
+            &format!("vm={vm}:prev="),
+            1,
+        )
+        .await;
+    }
+    review1081_seed_vds(
+        &pool,
+        "vol-cr-del",
+        6,
+        "Attached",
+        Some("vm-cr-del-b"),
+        None,
+    )
+    .await;
+    review1081_report_volume(
+        &pool,
+        "vol-cr-del",
+        "node-cr-del-vm",
+        5,
+        "Attached",
+        Some("vm-cr-del-a"),
+    )
+    .await;
+    review1081_seed_delete_vm(&pool, "op-cr-del-a", "vm-cr-del-a").await;
+
+    review1081_complete_delete_vm(&pool, "op-cr-del-a", "vm-cr-del-a").await;
+
+    let scalar = review1081_scalar(&pool, "vol-cr-del").await;
+    assert_eq!(
+        (scalar.1.as_str(), scalar.2.as_deref()),
+        ("Attached", Some("vm-cr-del-b")),
+        "deleting the lexicographically first VM must not detach its same-node survivor"
+    );
+    assert!(
+        review1081_established(&pool, "vol-cr-del", "vm-cr-del-b", "op-cr-del-check-b", 8).await
+    );
+}
+
+/// HIGH 2: the same survivor rule applies to a successful DetachVolume, not
+/// only DeleteVm.
+#[tokio::test]
+async fn cross_review_same_node_detach_projects_journal_survivor() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    for node in ["node-cr-share-home", "node-cr-share-vm"] {
+        review1081_seed_node(&pool, node).await;
+    }
+    for vm in ["vm-cr-share-a", "vm-cr-share-b"] {
+        review1081_seed_vm(&pool, vm, Some("node-cr-share-vm")).await;
+    }
+    review1081_seed_volume_row(&pool, "vol-cr-share", "node-cr-share-home").await;
+    for (op, generation, vm) in [
+        ("op-cr-share-attach-a", 5, "vm-cr-share-a"),
+        ("op-cr-share-attach-b", 6, "vm-cr-share-b"),
+    ] {
+        review1081_seed_attachment_op(
+            &pool,
+            op,
+            "AttachVolume",
+            "vol-cr-share",
+            "Succeeded",
+            generation,
+            Some("node-cr-share-vm"),
+            &format!("vm={vm}:prev="),
+            1,
+        )
+        .await;
+    }
+    review1081_seed_vds(&pool, "vol-cr-share", 7, "Detached", None, None).await;
+    review1081_seed_attachment_op(
+        &pool,
+        "op-cr-share-detach-a",
+        "DetachVolume",
+        "vol-cr-share",
+        "Running",
+        7,
+        Some("node-cr-share-vm"),
+        "vm=vm-cr-share-a:force=false",
+        1,
+    )
+    .await;
+    review1081_report_volume(
+        &pool,
+        "vol-cr-share",
+        "node-cr-share-vm",
+        5,
+        "Attached",
+        Some("vm-cr-share-a"),
+    )
+    .await;
+
+    review1081_complete_detach(&pool, "op-cr-share-detach-a", "vol-cr-share", 7).await;
+
+    let scalar = review1081_scalar(&pool, "vol-cr-share").await;
+    assert_eq!(
+        (scalar.1.as_str(), scalar.2.as_deref()),
+        ("Attached", Some("vm-cr-share-b")),
+        "detaching one same-node VM must leave the other's attachment projected"
+    );
+    assert!(
+        review1081_established(
+            &pool,
+            "vol-cr-share",
+            "vm-cr-share-b",
+            "op-cr-share-check-b",
+            8
+        )
+        .await
+    );
+}
+
+/// HIGH 3: pre-0098 journals have no retirement rows. A later successful
+/// detach must cancel the earlier attach so a co-located VM that has already
+/// detached cannot keep an identity-less row alive.
+#[tokio::test]
+async fn cross_review_legacy_successful_detach_cancels_attach_claim() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    for node in ["node-cr-fold-home", "node-cr-fold-vm"] {
+        review1081_seed_node(&pool, node).await;
+    }
+    for vm in ["vm-cr-fold-a", "vm-cr-fold-b"] {
+        review1081_seed_vm(&pool, vm, Some("node-cr-fold-vm")).await;
+    }
+    review1081_seed_volume_row(&pool, "vol-cr-fold", "node-cr-fold-home").await;
+
+    // Historical pre-0098 attach+detach of B. These rows have no dispatch
+    // node and no retirement can exist for them.
+    for (op, operation_type, generation, vm) in [
+        ("op-cr-fold-b-old-attach", "AttachVolume", 3, "vm-cr-fold-b"),
+        ("op-cr-fold-b-old-detach", "DetachVolume", 4, "vm-cr-fold-b"),
+    ] {
+        review1081_seed_attachment_op(
+            &pool,
+            op,
+            operation_type,
+            "vol-cr-fold",
+            "Succeeded",
+            generation,
+            None,
+            &format!(
+                "vm={vm}:{}",
+                if operation_type == "AttachVolume" {
+                    "prev="
+                } else {
+                    "force=false"
+                }
+            ),
+            1,
+        )
+        .await;
+    }
+    review1081_seed_attachment_op(
+        &pool,
+        "op-cr-fold-a-attach",
+        "AttachVolume",
+        "vol-cr-fold",
+        "Succeeded",
+        5,
+        Some("node-cr-fold-vm"),
+        "vm=vm-cr-fold-a:prev=",
+        1,
+    )
+    .await;
+    review1081_seed_vds(&pool, "vol-cr-fold", 6, "Detached", None, None).await;
+    review1081_seed_attachment_op(
+        &pool,
+        "op-cr-fold-a-detach",
+        "DetachVolume",
+        "vol-cr-fold",
+        "Running",
+        6,
+        Some("node-cr-fold-vm"),
+        "vm=vm-cr-fold-a:force=false",
+        1,
+    )
+    .await;
+    review1081_report_volume(&pool, "vol-cr-fold", "node-cr-fold-vm", 5, "Attached", None).await;
+
+    review1081_complete_detach(&pool, "op-cr-fold-a-detach", "vol-cr-fold", 6).await;
+
+    let scalar = review1081_scalar(&pool, "vol-cr-fold").await;
+    assert_eq!(
+        (scalar.1.as_str(), scalar.2.as_deref()),
+        ("Available", None),
+        "B's historical successful detach must leave no claimant behind"
+    );
+    assert!(
+        !review1081_established(
+            &pool,
+            "vol-cr-fold",
+            "vm-cr-fold-b",
+            "op-cr-fold-check-b",
+            7
+        )
+        .await
+    );
+}
+
+/// HIGH 3: the same folded journal must drive DeleteVm discovery. A VM whose
+/// only attachment was consumed by a successful detach must not be selected as
+/// an affected current attachment.
+#[tokio::test]
+async fn cross_review_delete_vm_ignores_historically_detached_vm() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    for node in ["node-cr-stale-home", "node-cr-stale-vm"] {
+        review1081_seed_node(&pool, node).await;
+    }
+    for vm in ["vm-cr-stale-a", "vm-cr-stale-b"] {
+        review1081_seed_vm(&pool, vm, Some("node-cr-stale-vm")).await;
+    }
+    review1081_seed_volume_row(&pool, "vol-cr-stale", "node-cr-stale-home").await;
+    for (op, operation_type, generation, vm) in [
+        ("op-cr-stale-b-attach", "AttachVolume", 3, "vm-cr-stale-b"),
+        ("op-cr-stale-b-detach", "DetachVolume", 4, "vm-cr-stale-b"),
+        ("op-cr-stale-a-attach", "AttachVolume", 5, "vm-cr-stale-a"),
+    ] {
+        review1081_seed_attachment_op(
+            &pool,
+            op,
+            operation_type,
+            "vol-cr-stale",
+            "Succeeded",
+            generation,
+            None,
+            &format!(
+                "vm={vm}:{}",
+                if operation_type == "AttachVolume" {
+                    "prev="
+                } else {
+                    "force=false"
+                }
+            ),
+            1,
+        )
+        .await;
+    }
+    review1081_seed_vds(
+        &pool,
+        "vol-cr-stale",
+        5,
+        "Attached",
+        Some("vm-cr-stale-a"),
+        None,
+    )
+    .await;
+    review1081_report_volume(
+        &pool,
+        "vol-cr-stale",
+        "node-cr-stale-vm",
+        5,
+        "Attached",
+        None,
+    )
+    .await;
+    review1081_seed_delete_vm(&pool, "op-cr-stale-delete-b", "vm-cr-stale-b").await;
+
+    review1081_complete_delete_vm(&pool, "op-cr-stale-delete-b", "vm-cr-stale-b").await;
+
+    assert!(
+        review1081_retirements(&pool, "vol-cr-stale")
+            .await
+            .iter()
+            .all(|(vm_id, _)| vm_id != "vm-cr-stale-b"),
+        "deleting an already-detached VM must not create retirement evidence"
+    );
+}
+
+/// HIGH 4: a source-only DeleteVm must discover an identity-less frozen
+/// legacy baseline when the attachment journal attributes it to the VM.
+#[tokio::test]
+async fn cross_review_delete_vm_discovers_identity_less_legacy_baseline() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    for node in ["node-cr-base-home", "node-cr-base-vm"] {
+        review1081_seed_node(&pool, node).await;
+    }
+    for vm in ["vm-cr-base-a", "vm-cr-base-b"] {
+        review1081_seed_vm(&pool, vm, Some("node-cr-base-vm")).await;
+    }
+    review1081_seed_volume_row(&pool, "vol-cr-base", "node-cr-base-home").await;
+    sqlx::query(
+        "INSERT INTO volume_observed_state \
+         (volume_id, observed_generation, runtime_status, attached_vm_id, \
+          legacy_observed_generation, legacy_runtime_status, legacy_attached_vm_id, \
+          observed_at, updated_at) \
+         VALUES ('vol-cr-base', 4, 'Attached', NULL, 4, 'Attached', NULL, \
+                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    for (op, generation, vm) in [
+        ("op-cr-base-attach-b", 3, "vm-cr-base-b"),
+        ("op-cr-base-attach-a", 4, "vm-cr-base-a"),
+    ] {
+        review1081_seed_attachment_op(
+            &pool,
+            op,
+            "AttachVolume",
+            "vol-cr-base",
+            "Succeeded",
+            generation,
+            None,
+            &format!("vm={vm}:prev="),
+            1,
+        )
+        .await;
+    }
+    review1081_seed_vds(
+        &pool,
+        "vol-cr-base",
+        4,
+        "Attached",
+        Some("vm-cr-base-a"),
+        None,
+    )
+    .await;
+    review1081_seed_delete_vm(&pool, "op-cr-base-delete-b", "vm-cr-base-b").await;
+
+    review1081_complete_delete_vm(&pool, "op-cr-base-delete-b", "vm-cr-base-b").await;
+
+    assert!(
+        review1081_retirements(&pool, "vol-cr-base")
+            .await
+            .iter()
+            .any(|(vm_id, _)| vm_id == "vm-cr-base-b"),
+        "DeleteVm must retire the journal-attributed identity-less baseline"
+    );
+    assert!(
+        !review1081_established(
+            &pool,
+            "vol-cr-base",
+            "vm-cr-base-b",
+            "op-cr-base-check-b",
+            8
+        )
+        .await
+    );
+    assert!(
+        review1081_established(
+            &pool,
+            "vol-cr-base",
+            "vm-cr-base-a",
+            "op-cr-base-check-a",
+            8
+        )
+        .await
+    );
+}
+
+/// HIGH 5: DeleteVm must attribute retirement to the old source/journal node
+/// that selected the identity-less row, not the VM's current placement.
+#[tokio::test]
+async fn cross_review_delete_vm_retires_journal_source_node() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    for node in ["node-cr-move-home", "node-cr-move-a", "node-cr-move-b"] {
+        review1081_seed_node(&pool, node).await;
+    }
+    review1081_seed_vm(&pool, "vm-cr-moved", Some("node-cr-move-b")).await;
+    sqlx::query(
+        "INSERT INTO vm_desired_state (vm_id, desired_generation, target_node_id) \
+         VALUES ('vm-cr-moved', 1, 'node-cr-move-b')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    review1081_seed_volume_row(&pool, "vol-cr-moved", "node-cr-move-home").await;
+    review1081_seed_vds(
+        &pool,
+        "vol-cr-moved",
+        5,
+        "Attached",
+        Some("vm-cr-moved"),
+        None,
+    )
+    .await;
+    review1081_seed_attachment_op(
+        &pool,
+        "op-cr-moved-attach",
+        "AttachVolume",
+        "vol-cr-moved",
+        "Succeeded",
+        5,
+        Some("node-cr-move-a"),
+        "vm=vm-cr-moved:prev=",
+        1,
+    )
+    .await;
+    review1081_report_volume(&pool, "vol-cr-moved", "node-cr-move-a", 5, "Attached", None).await;
+    review1081_seed_delete_vm(&pool, "op-cr-moved-delete", "vm-cr-moved").await;
+
+    review1081_complete_delete_vm(&pool, "op-cr-moved-delete", "vm-cr-moved").await;
+
+    let source_node: Option<String> = sqlx::query_scalar(
+        "SELECT source_node_id FROM volume_attachment_retirement \
+         WHERE volume_id = 'vol-cr-moved' AND vm_id = 'vm-cr-moved'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        source_node.as_deref(),
+        Some("node-cr-move-a"),
+        "retirement must cover the old source row selected through the journal"
+    );
+    let scalar = review1081_scalar(&pool, "vol-cr-moved").await;
+    assert_eq!(
+        (scalar.1.as_str(), scalar.2.as_deref()),
+        ("Available", None),
+        "the old-node identity-less source row must be retired"
+    );
+}
+
+/// MEDIUM 6: a retired unplaced VM must not be resurrected by a later
+/// volume-wide identity-less report generation without new attachment
+/// evidence.
+#[tokio::test]
+async fn cross_review_retired_unplaced_vm_ignores_stale_higher_generation() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    for node in ["node-cr-unplaced-home", "node-cr-unplaced-a"] {
+        review1081_seed_node(&pool, node).await;
+    }
+    review1081_seed_vm(&pool, "vm-cr-unplaced", None).await;
+    review1081_seed_volume_row(&pool, "vol-cr-unplaced", "node-cr-unplaced-home").await;
+    review1081_seed_vds(&pool, "vol-cr-unplaced", 6, "Detached", None, None).await;
+    review1081_seed_attachment_op(
+        &pool,
+        "op-cr-unplaced-detach",
+        "DetachVolume",
+        "vol-cr-unplaced",
+        "Running",
+        6,
+        Some("node-cr-unplaced-a"),
+        "vm=vm-cr-unplaced:force=false",
+        1,
+    )
+    .await;
+    review1081_report_volume(
+        &pool,
+        "vol-cr-unplaced",
+        "node-cr-unplaced-a",
+        5,
+        "Attached",
+        None,
+    )
+    .await;
+
+    review1081_complete_detach(&pool, "op-cr-unplaced-detach", "vol-cr-unplaced", 6).await;
+
+    let retirement: (i64, Option<String>) = sqlx::query_as(
+        "SELECT retired_through_generation, source_node_id \
+         FROM volume_attachment_retirement \
+         WHERE volume_id = 'vol-cr-unplaced' AND vm_id = 'vm-cr-unplaced'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(retirement, (6, Some("node-cr-unplaced-a".into())));
+    assert_eq!(
+        review1081_scalar(&pool, "vol-cr-unplaced").await.1,
+        "Available"
+    );
+
+    review1081_report_volume(
+        &pool,
+        "vol-cr-unplaced",
+        "node-cr-unplaced-a",
+        9,
+        "Attached",
+        None,
+    )
+    .await;
+
+    let scalar = review1081_scalar(&pool, "vol-cr-unplaced").await;
+    assert_eq!(
+        (scalar.1.as_str(), scalar.2.as_deref()),
+        ("Available", None),
+        "a newer volume-wide report generation is not re-attach evidence"
+    );
+    assert!(
+        !review1081_established(
+            &pool,
+            "vol-cr-unplaced",
+            "vm-cr-unplaced",
+            "op-cr-unplaced-check",
+            10
+        )
+        .await
+    );
+}
+
+// ── #1081 final independent-review regressions ───────────────────────────────
+
+async fn review1081_retirement_source_nodes(
+    pool: &StorePool,
+    volume_id: &str,
+    vm_id: &str,
+) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT source_node_id FROM volume_attachment_retirement_source
+         WHERE volume_id = ?1 AND vm_id = ?2 ORDER BY source_node_id",
+    )
+    .bind(volume_id)
+    .bind(vm_id)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+async fn review1081_assert_survivor(
+    pool: &StorePool,
+    volume_id: &str,
+    survivor_vm_id: &str,
+    retired_vm_id: &str,
+    label: &str,
+) {
+    let scalar = review1081_scalar(pool, volume_id).await;
+    assert_eq!(
+        (scalar.1.as_str(), scalar.2.as_deref()),
+        ("Attached", Some(survivor_vm_id)),
+        "{label}: globally active journal survivor was lost: {scalar:?}"
+    );
+    assert!(
+        review1081_established(pool, volume_id, survivor_vm_id, "op-survivor-check", 20).await,
+        "{label}: survivor must remain established"
+    );
+    assert!(
+        !review1081_established(pool, volume_id, retired_vm_id, "op-retired-check", 20).await,
+        "{label}: retired VM must not remain established"
+    );
+}
+
+/// A source row names at most one VM. Retirement of that VM must not erase a
+/// different VM whose successful attachment is journal-proven on another node
+/// or while unplaced.
+#[tokio::test]
+async fn review1081_global_journal_survivors_survive_source_retirement() {
+    // Named source row on node A, survivor attached on node B.
+    {
+        let test_db = TestDb::new().await;
+        let pool = test_db.pool.clone();
+        for node in ["node-global-home", "node-global-a", "node-global-b"] {
+            review1081_seed_node(&pool, node).await;
+        }
+        review1081_seed_vm(&pool, "vm-global-a", Some("node-global-a")).await;
+        review1081_seed_vm(&pool, "vm-global-b", Some("node-global-b")).await;
+        review1081_seed_volume_row(&pool, "vol-global-named", "node-global-home").await;
+        review1081_seed_vds(
+            &pool,
+            "vol-global-named",
+            6,
+            "Attached",
+            Some("vm-global-b"),
+            None,
+        )
+        .await;
+        for (op, vm, node, generation) in [
+            ("op-global-named-a", "vm-global-a", "node-global-a", 5),
+            ("op-global-named-b", "vm-global-b", "node-global-b", 6),
+        ] {
+            review1081_seed_attachment_op(
+                &pool,
+                op,
+                "AttachVolume",
+                "vol-global-named",
+                "Succeeded",
+                generation,
+                Some(node),
+                &format!("vm={vm}:prev="),
+                1,
+            )
+            .await;
+        }
+        review1081_report_volume(
+            &pool,
+            "vol-global-named",
+            "node-global-a",
+            5,
+            "Attached",
+            Some("vm-global-a"),
+        )
+        .await;
+        review1081_seed_delete_vm(&pool, "op-global-named-delete-a", "vm-global-a").await;
+        review1081_complete_delete_vm(&pool, "op-global-named-delete-a", "vm-global-a").await;
+
+        review1081_assert_survivor(
+            &pool,
+            "vol-global-named",
+            "vm-global-b",
+            "vm-global-a",
+            "cross-node named source",
+        )
+        .await;
+    }
+
+    // Identity-less source row on node A must not erase a journal-proven
+    // survivor on node B when A's VM detaches.
+    {
+        let test_db = TestDb::new().await;
+        let pool = test_db.pool.clone();
+        for node in ["node-global-home", "node-global-a", "node-global-b"] {
+            review1081_seed_node(&pool, node).await;
+        }
+        review1081_seed_vm(&pool, "vm-global-a", Some("node-global-a")).await;
+        review1081_seed_vm(&pool, "vm-global-b", Some("node-global-b")).await;
+        review1081_seed_volume_row(&pool, "vol-global-unknown", "node-global-home").await;
+        review1081_seed_vds(
+            &pool,
+            "vol-global-unknown",
+            6,
+            "Attached",
+            Some("vm-global-b"),
+            None,
+        )
+        .await;
+        for (op, vm, node, generation) in [
+            ("op-global-unknown-a", "vm-global-a", "node-global-a", 5),
+            ("op-global-unknown-b", "vm-global-b", "node-global-b", 6),
+        ] {
+            review1081_seed_attachment_op(
+                &pool,
+                op,
+                "AttachVolume",
+                "vol-global-unknown",
+                "Succeeded",
+                generation,
+                Some(node),
+                &format!("vm={vm}:prev="),
+                1,
+            )
+            .await;
+        }
+        review1081_report_volume(
+            &pool,
+            "vol-global-unknown",
+            "node-global-a",
+            5,
+            "Attached",
+            None,
+        )
+        .await;
+        review1081_seed_vds(&pool, "vol-global-unknown", 7, "Detached", None, None).await;
+        review1081_seed_attachment_op(
+            &pool,
+            "op-global-unknown-detach-a",
+            "DetachVolume",
+            "vol-global-unknown",
+            "Running",
+            7,
+            Some("node-global-a"),
+            "vm=vm-global-a:force=false",
+            1,
+        )
+        .await;
+        review1081_complete_detach(&pool, "op-global-unknown-detach-a", "vol-global-unknown", 7)
+            .await;
+
+        review1081_assert_survivor(
+            &pool,
+            "vol-global-unknown",
+            "vm-global-b",
+            "vm-global-a",
+            "cross-node identity-less source",
+        )
+        .await;
+    }
+
+    // A named source row must not erase an unplaced survivor with explicit
+    // attach evidence.
+    {
+        let test_db = TestDb::new().await;
+        let pool = test_db.pool.clone();
+        for node in ["node-global-home", "node-global-a"] {
+            review1081_seed_node(&pool, node).await;
+        }
+        review1081_seed_vm(&pool, "vm-global-a", Some("node-global-a")).await;
+        review1081_seed_vm(&pool, "vm-global-unplaced", None).await;
+        review1081_seed_volume_row(&pool, "vol-global-unplaced", "node-global-home").await;
+        review1081_seed_vds(
+            &pool,
+            "vol-global-unplaced",
+            6,
+            "Attached",
+            Some("vm-global-unplaced"),
+            None,
+        )
+        .await;
+        for (op, vm, generation) in [
+            ("op-global-unplaced-a", "vm-global-a", 5),
+            ("op-global-unplaced-b", "vm-global-unplaced", 6),
+        ] {
+            review1081_seed_attachment_op(
+                &pool,
+                op,
+                "AttachVolume",
+                "vol-global-unplaced",
+                "Succeeded",
+                generation,
+                Some("node-global-a"),
+                &format!("vm={vm}:prev="),
+                1,
+            )
+            .await;
+        }
+        review1081_report_volume(
+            &pool,
+            "vol-global-unplaced",
+            "node-global-a",
+            5,
+            "Attached",
+            Some("vm-global-a"),
+        )
+        .await;
+        review1081_seed_delete_vm(&pool, "op-global-unplaced-delete-a", "vm-global-a").await;
+        review1081_complete_delete_vm(&pool, "op-global-unplaced-delete-a", "vm-global-a").await;
+
+        review1081_assert_survivor(
+            &pool,
+            "vol-global-unplaced",
+            "vm-global-unplaced",
+            "vm-global-a",
+            "unplaced journal survivor",
+        )
+        .await;
+    }
+}
+
+/// Fresh review HIGH: global survivor reconstruction must not depend on a
+/// source row that names the retired VM. The surviving VM's own journal and
+/// desired evidence is sufficient with zero rows, a home Available row, or a
+/// late identity-less home report.
+#[tokio::test]
+async fn review1081_survivors_without_retired_source_rows_remain_projected() {
+    for scenario in ["zero-source", "home-available", "late-home-identity-less"] {
+        let test_db = TestDb::new().await;
+        let pool = test_db.pool.clone();
+        for node in [
+            "node-no-retired-home",
+            "node-no-retired-a",
+            "node-no-retired-b",
+        ] {
+            review1081_seed_node(&pool, node).await;
+        }
+        review1081_seed_vm(&pool, "vm-no-retired-a", Some("node-no-retired-a")).await;
+        review1081_seed_vm(&pool, "vm-no-retired-b", Some("node-no-retired-b")).await;
+        review1081_seed_volume_row(&pool, "vol-no-retired", "node-no-retired-home").await;
+
+        let generation = if scenario == "late-home-identity-less" {
+            6
+        } else {
+            7
+        };
+        review1081_seed_vds(
+            &pool,
+            "vol-no-retired",
+            generation,
+            "Attached",
+            Some("vm-no-retired-b"),
+            None,
+        )
+        .await;
+        for (operation_id, vm, node, attach_generation) in [
+            (
+                "op-no-retired-attach-a",
+                "vm-no-retired-a",
+                "node-no-retired-a",
+                5,
+            ),
+            (
+                "op-no-retired-attach-b",
+                "vm-no-retired-b",
+                "node-no-retired-b",
+                6,
+            ),
+        ] {
+            review1081_seed_attachment_op(
+                &pool,
+                operation_id,
+                "AttachVolume",
+                "vol-no-retired",
+                "Succeeded",
+                attach_generation,
+                Some(node),
+                &format!("vm={vm}:prev="),
+                1,
+            )
+            .await;
+        }
+        review1081_seed_attachment_op(
+            &pool,
+            "op-no-retired-detach-a",
+            "DetachVolume",
+            "vol-no-retired",
+            "Running",
+            generation,
+            Some("node-no-retired-a"),
+            "vm=vm-no-retired-a:force=false",
+            1,
+        )
+        .await;
+
+        if scenario == "home-available" {
+            review1081_report_volume(
+                &pool,
+                "vol-no-retired",
+                "node-no-retired-home",
+                8,
+                "Available",
+                None,
+            )
+            .await;
+        }
+        if scenario == "late-home-identity-less" {
+            review1081_seed_vm(&pool, "vm-no-retired-home", Some("node-no-retired-home")).await;
+        }
+
+        review1081_complete_detach(
+            &pool,
+            "op-no-retired-detach-a",
+            "vol-no-retired",
+            generation as u64,
+        )
+        .await;
+
+        if scenario == "late-home-identity-less" {
+            review1081_report_volume(
+                &pool,
+                "vol-no-retired",
+                "node-no-retired-home",
+                7,
+                "Attached",
+                None,
+            )
+            .await;
+        }
+
+        review1081_assert_survivor(
+            &pool,
+            "vol-no-retired",
+            "vm-no-retired-b",
+            "vm-no-retired-a",
+            scenario,
+        )
+        .await;
+    }
+}
+
+/// Fresh review HIGH: a same-node source row names only one VM. After that VM
+/// is retired, the row must not remain an OtherIdentity blocker for a survivor
+/// whose only independent evidence is desired state.
+#[tokio::test]
+async fn review1081_desired_only_same_node_survivor_remains_established() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    for node in ["node-desired-survivor-home", "node-desired-survivor-vm"] {
+        review1081_seed_node(&pool, node).await;
+    }
+    for vm in ["vm-desired-survivor-a", "vm-desired-survivor-b"] {
+        review1081_seed_vm(&pool, vm, Some("node-desired-survivor-vm")).await;
+    }
+    review1081_seed_volume_row(&pool, "vol-desired-survivor", "node-desired-survivor-home").await;
+    review1081_seed_vds(
+        &pool,
+        "vol-desired-survivor",
+        7,
+        "Attached",
+        Some("vm-desired-survivor-b"),
+        None,
+    )
+    .await;
+    review1081_seed_attachment_op(
+        &pool,
+        "op-desired-survivor-attach-a",
+        "AttachVolume",
+        "vol-desired-survivor",
+        "Succeeded",
+        5,
+        Some("node-desired-survivor-vm"),
+        "vm=vm-desired-survivor-a:prev=",
+        1,
+    )
+    .await;
+    review1081_seed_attachment_op(
+        &pool,
+        "op-desired-survivor-detach-a",
+        "DetachVolume",
+        "vol-desired-survivor",
+        "Running",
+        7,
+        Some("node-desired-survivor-vm"),
+        "vm=vm-desired-survivor-a:force=false",
+        1,
+    )
+    .await;
+    review1081_report_volume(
+        &pool,
+        "vol-desired-survivor",
+        "node-desired-survivor-vm",
+        5,
+        "Attached",
+        Some("vm-desired-survivor-a"),
+    )
+    .await;
+    review1081_complete_detach(
+        &pool,
+        "op-desired-survivor-detach-a",
+        "vol-desired-survivor",
+        7,
+    )
+    .await;
+
+    review1081_assert_survivor(
+        &pool,
+        "vol-desired-survivor",
+        "vm-desired-survivor-b",
+        "vm-desired-survivor-a",
+        "same-node desired-only survivor",
+    )
+    .await;
+}
+
+/// Fresh review HIGH: desired-only survivor evidence is global too. A's
+/// detach can leave no source rows at all; B must still be projected and
+/// established from its independent desired attachment.
+#[tokio::test]
+async fn review1081_desired_only_survivor_without_source_rows() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    for node in [
+        "node-desired-empty-home",
+        "node-desired-empty-a",
+        "node-desired-empty-b",
+    ] {
+        review1081_seed_node(&pool, node).await;
+    }
+    review1081_seed_vm(&pool, "vm-desired-empty-a", Some("node-desired-empty-a")).await;
+    review1081_seed_vm(&pool, "vm-desired-empty-b", Some("node-desired-empty-b")).await;
+    review1081_seed_volume_row(&pool, "vol-desired-empty", "node-desired-empty-home").await;
+    review1081_seed_vds(
+        &pool,
+        "vol-desired-empty",
+        7,
+        "Attached",
+        Some("vm-desired-empty-b"),
+        None,
+    )
+    .await;
+    review1081_seed_attachment_op(
+        &pool,
+        "op-desired-empty-attach-a",
+        "AttachVolume",
+        "vol-desired-empty",
+        "Succeeded",
+        5,
+        Some("node-desired-empty-a"),
+        "vm=vm-desired-empty-a:prev=",
+        1,
+    )
+    .await;
+    review1081_seed_attachment_op(
+        &pool,
+        "op-desired-empty-detach-a",
+        "DetachVolume",
+        "vol-desired-empty",
+        "Running",
+        7,
+        Some("node-desired-empty-a"),
+        "vm=vm-desired-empty-a:force=false",
+        1,
+    )
+    .await;
+    review1081_complete_detach(&pool, "op-desired-empty-detach-a", "vol-desired-empty", 7).await;
+
+    review1081_assert_survivor(
+        &pool,
+        "vol-desired-empty",
+        "vm-desired-empty-b",
+        "vm-desired-empty-a",
+        "desired-only survivor with zero source rows",
+    )
+    .await;
+}
+
+/// Fresh review HIGH: a journal-proven survivor must not override its own
+/// placement node's authoritative Available report. Scalar projection only:
+/// the successful-journal establishment baseline intentionally remains
+/// governed by its existing ambiguous-run/retirement rules.
+#[tokio::test]
+async fn review1081_journal_survivor_own_authoritative_clear_restores_available() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    for node in [
+        "node-journal-clear-home",
+        "node-journal-clear-a",
+        "node-journal-clear-b",
+    ] {
+        review1081_seed_node(&pool, node).await;
+    }
+    review1081_seed_vm(&pool, "vm-journal-clear-a", Some("node-journal-clear-a")).await;
+    review1081_seed_vm(&pool, "vm-journal-clear-b", Some("node-journal-clear-b")).await;
+    review1081_seed_volume_row(&pool, "vol-journal-clear", "node-journal-clear-home").await;
+    review1081_seed_vds(
+        &pool,
+        "vol-journal-clear",
+        7,
+        "Attached",
+        Some("vm-journal-clear-b"),
+        None,
+    )
+    .await;
+    for (operation_id, vm, node, generation) in [
+        (
+            "op-journal-clear-attach-a",
+            "vm-journal-clear-a",
+            "node-journal-clear-a",
+            5,
+        ),
+        (
+            "op-journal-clear-attach-b",
+            "vm-journal-clear-b",
+            "node-journal-clear-b",
+            6,
+        ),
+    ] {
+        review1081_seed_attachment_op(
+            &pool,
+            operation_id,
+            "AttachVolume",
+            "vol-journal-clear",
+            "Succeeded",
+            generation,
+            Some(node),
+            &format!("vm={vm}:prev="),
+            1,
+        )
+        .await;
+    }
+    review1081_seed_attachment_op(
+        &pool,
+        "op-journal-clear-detach-a",
+        "DetachVolume",
+        "vol-journal-clear",
+        "Running",
+        7,
+        Some("node-journal-clear-a"),
+        "vm=vm-journal-clear-a:force=false",
+        1,
+    )
+    .await;
+    review1081_report_volume(
+        &pool,
+        "vol-journal-clear",
+        "node-journal-clear-a",
+        5,
+        "Attached",
+        Some("vm-journal-clear-a"),
+    )
+    .await;
+    review1081_report_volume(
+        &pool,
+        "vol-journal-clear",
+        "node-journal-clear-b",
+        8,
+        "Available",
+        None,
+    )
+    .await;
+    assert!(
+        !review1081_established(
+            &pool,
+            "vol-journal-clear",
+            "vm-journal-clear-b",
+            "op-journal-clear-pre-complete-check-b",
+            10,
+        )
+        .await,
+        "the survivor's own clear must fence establishment before A's detach completes"
+    );
+    review1081_complete_detach(&pool, "op-journal-clear-detach-a", "vol-journal-clear", 7).await;
+
+    let scalar = review1081_scalar(&pool, "vol-journal-clear").await;
+    assert_eq!(
+        (scalar.1.as_str(), scalar.2.as_deref()),
+        ("Available", None),
+        "the survivor's own authoritative clear must beat stale journal evidence"
+    );
+    assert!(
+        !review1081_established(
+            &pool,
+            "vol-journal-clear",
+            "vm-journal-clear-b",
+            "op-journal-clear-check-b",
+            10,
+        )
+        .await,
+        "the survivor's own clear must keep establishment fenced after A's detach"
+    );
+}
+
+/// Fresh review HIGH: desired-only evidence must also yield to the survivor's
+/// own authoritative Available report, including establishment.
+#[tokio::test]
+async fn review1081_desired_survivor_own_authoritative_clear_disestablishes() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    for node in ["node-desired-clear-home", "node-desired-clear-vm"] {
+        review1081_seed_node(&pool, node).await;
+    }
+    for vm in ["vm-desired-clear-a", "vm-desired-clear-b"] {
+        review1081_seed_vm(&pool, vm, Some("node-desired-clear-vm")).await;
+    }
+    review1081_seed_volume_row(&pool, "vol-desired-clear", "node-desired-clear-home").await;
+    review1081_seed_vds(
+        &pool,
+        "vol-desired-clear",
+        7,
+        "Attached",
+        Some("vm-desired-clear-b"),
+        None,
+    )
+    .await;
+    review1081_seed_attachment_op(
+        &pool,
+        "op-desired-clear-attach-a",
+        "AttachVolume",
+        "vol-desired-clear",
+        "Succeeded",
+        5,
+        Some("node-desired-clear-vm"),
+        "vm=vm-desired-clear-a:prev=",
+        1,
+    )
+    .await;
+    review1081_seed_attachment_op(
+        &pool,
+        "op-desired-clear-detach-a",
+        "DetachVolume",
+        "vol-desired-clear",
+        "Running",
+        7,
+        Some("node-desired-clear-vm"),
+        "vm=vm-desired-clear-a:force=false",
+        1,
+    )
+    .await;
+    review1081_report_volume(
+        &pool,
+        "vol-desired-clear",
+        "node-desired-clear-vm",
+        5,
+        "Attached",
+        Some("vm-desired-clear-a"),
+    )
+    .await;
+    review1081_report_volume(
+        &pool,
+        "vol-desired-clear",
+        "node-desired-clear-vm",
+        8,
+        "Available",
+        None,
+    )
+    .await;
+    review1081_complete_detach(&pool, "op-desired-clear-detach-a", "vol-desired-clear", 7).await;
+
+    let scalar = review1081_scalar(&pool, "vol-desired-clear").await;
+    assert_eq!(
+        (scalar.1.as_str(), scalar.2.as_deref()),
+        ("Available", None),
+        "the desired-only survivor's own authoritative clear must win"
+    );
+    assert!(
+        !review1081_established(
+            &pool,
+            "vol-desired-clear",
+            "vm-desired-clear-b",
+            "op-desired-clear-check-b",
+            10,
+        )
+        .await,
+        "desired-only evidence must not remain established after its authoritative clear"
+    );
+}
+
+/// Fresh review HIGH: the current failed operation's optimistic desired
+/// pointer is not independent evidence for its own revert target. Projection
+/// remains fail-closed, but establishment/revert exclude the operation marker.
+#[tokio::test]
+async fn review1081_current_operation_optimistic_desired_does_not_establish_revert() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    for node in ["node-optimistic-home", "node-optimistic-vm"] {
+        review1081_seed_node(&pool, node).await;
+    }
+    for vm in ["vm-optimistic-a", "vm-optimistic-b"] {
+        review1081_seed_vm(&pool, vm, Some("node-optimistic-vm")).await;
+    }
+    review1081_seed_volume_row(&pool, "vol-optimistic", "node-optimistic-home").await;
+    review1081_seed_vds(
+        &pool,
+        "vol-optimistic",
+        2,
+        "Attached",
+        Some("vm-optimistic-b"),
+        Some("op-optimistic-current"),
+    )
+    .await;
+    review1081_seed_attachment_op(
+        &pool,
+        "op-optimistic-current",
+        "AttachVolume",
+        "vol-optimistic",
+        "Failed",
+        2,
+        Some("node-optimistic-vm"),
+        "vm=vm-optimistic-b:prev=",
+        0,
+    )
+    .await;
+    review1081_report_volume(
+        &pool,
+        "vol-optimistic",
+        "node-optimistic-home",
+        3,
+        "Available",
+        None,
+    )
+    .await;
+
+    let scalar = review1081_scalar(&pool, "vol-optimistic").await;
+    assert_eq!(
+        (scalar.1.as_str(), scalar.2.as_deref()),
+        ("Attached", Some("vm-optimistic-b")),
+        "the compatibility projection must remain fail-closed on desired evidence"
+    );
+    assert!(
+        !review1081_established(
+            &pool,
+            "vol-optimistic",
+            "vm-optimistic-b",
+            "op-optimistic-current",
+            2,
+        )
+        .await,
+        "the current operation's own optimistic desired write must not establish its target"
+    );
+    let mut conn = pool.acquire().await.unwrap();
+    assert_eq!(
+        crate::operations::volume_topology_revert_attachment_in(
+            &mut conn,
+            "AttachVolume",
+            "vol-optimistic",
+            Some("vm-optimistic-b"),
+            "op-optimistic-current",
+            2,
+        )
+        .await
+        .unwrap(),
+        Some(None),
+        "the failed attach must restore detached instead of its own unestablished pointer"
+    );
+    drop(conn);
+
+    // The exclusion is ownership-specific, not a blanket rejection of desired
+    // evidence written by a different operation.
+    sqlx::query(
+        "UPDATE volume_desired_state SET attachment_operation_id = 'op-other'
+         WHERE volume_id = 'vol-optimistic'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(
+        review1081_established(
+            &pool,
+            "vol-optimistic",
+            "vm-optimistic-b",
+            "op-optimistic-current",
+            2,
+        )
+        .await,
+        "another operation's desired evidence must remain valid"
+    );
+
+    // Source rows are not permanent storage. Once the home row is cleaned up,
+    // the fail-closed scalar can still name the optimistic VM, but the
+    // operation-scoped establishment read must not mistake that projection
+    // for independent evidence of its own write.
+    sqlx::query(
+        "UPDATE volume_desired_state SET attachment_operation_id = 'op-optimistic-current'
+         WHERE volume_id = 'vol-optimistic'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "DELETE FROM volume_attachment_observed_state
+         WHERE volume_id = 'vol-optimistic'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let scalar = review1081_scalar(&pool, "vol-optimistic").await;
+    assert_eq!(
+        (scalar.1.as_str(), scalar.2.as_deref()),
+        ("Attached", Some("vm-optimistic-b")),
+        "scalar projection remains fail-closed after source cleanup"
+    );
+    assert!(
+        !review1081_established(
+            &pool,
+            "vol-optimistic",
+            "vm-optimistic-b",
+            "op-optimistic-current",
+            2,
+        )
+        .await,
+        "the current operation's own desired projection must not establish a no-source revert"
+    );
+    sqlx::query(
+        "UPDATE volume_desired_state SET attachment_operation_id = 'op-other'
+         WHERE volume_id = 'vol-optimistic'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(
+        review1081_established(
+            &pool,
+            "vol-optimistic",
+            "vm-optimistic-b",
+            "op-optimistic-current",
+            2,
+        )
+        .await,
+        "another operation's desired evidence survives even without source rows"
+    );
+}
+
+/// A VM can retire on node A, re-attach on node B, and retire there again.
+/// The second retirement must retain both source attributions; an unrelated
+/// co-located VM must not keep A's old identity-less row alive.
+#[tokio::test]
+async fn review1081_retirement_source_history_survives_movement() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    for node in ["node-history-home", "node-history-a", "node-history-b"] {
+        review1081_seed_node(&pool, node).await;
+    }
+    review1081_seed_vm(&pool, "vm-history-a", Some("node-history-b")).await;
+    review1081_seed_vm(&pool, "vm-history-colocated", Some("node-history-a")).await;
+    review1081_seed_volume_row(&pool, "vol-history", "node-history-home").await;
+    review1081_seed_vds(&pool, "vol-history", 8, "Detached", None, None).await;
+
+    for (op, operation_type, status, generation, node) in [
+        (
+            "op-history-attach-a",
+            "AttachVolume",
+            "Succeeded",
+            5,
+            "node-history-a",
+        ),
+        (
+            "op-history-detach-a",
+            "DetachVolume",
+            "Succeeded",
+            6,
+            "node-history-a",
+        ),
+        (
+            "op-history-attach-b",
+            "AttachVolume",
+            "Succeeded",
+            7,
+            "node-history-b",
+        ),
+    ] {
+        review1081_seed_attachment_op(
+            &pool,
+            op,
+            operation_type,
+            "vol-history",
+            status,
+            generation,
+            Some(node),
+            &format!(
+                "vm=vm-history-a:{}",
+                if operation_type == "AttachVolume" {
+                    "prev="
+                } else {
+                    "force=false"
+                }
+            ),
+            1,
+        )
+        .await;
+    }
+    review1081_report_volume(&pool, "vol-history", "node-history-a", 5, "Attached", None).await;
+    review1081_report_volume(&pool, "vol-history", "node-history-b", 7, "Attached", None).await;
+    review1081_seed_attachment_op(
+        &pool,
+        "op-history-detach-b",
+        "DetachVolume",
+        "vol-history",
+        "Running",
+        8,
+        Some("node-history-b"),
+        "vm=vm-history-a:force=false",
+        1,
+    )
+    .await;
+    review1081_complete_detach(&pool, "op-history-detach-b", "vol-history", 8).await;
+
+    let retirement: (i64, Option<String>) = sqlx::query_as(
+        "SELECT retired_through_generation, source_node_id
+         FROM volume_attachment_retirement
+         WHERE volume_id = 'vol-history' AND vm_id = 'vm-history-a'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        retirement,
+        (8, Some("node-history-b".into())),
+        "parent retirement keeps the newest source and newest generation"
+    );
+    assert_eq!(
+        review1081_retirement_source_nodes(&pool, "vol-history", "vm-history-a").await,
+        vec!["node-history-a".to_string(), "node-history-b".to_string()],
+        "both source attributions must be durable"
+    );
+    let scalar = review1081_scalar(&pool, "vol-history").await;
+    assert_eq!(
+        (scalar.1.as_str(), scalar.2.as_deref()),
+        ("Available", None),
+        "an unrelated co-located VM must not keep the old row alive"
+    );
+    assert!(
+        !review1081_established(&pool, "vol-history", "vm-history-a", "op-history-check", 10).await
+    );
+
+    sqlx::query("DELETE FROM vms WHERE vm_id = 'vm-history-a'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    // Hard cleanup must not turn a late identity-less home report into
+    // establishment evidence: the VM's own retirement still consumes it even
+    // though no physical VM row (or home-node attribution) remains. Use a
+    // report above the real fence, not merely a newer volume generation.
+    let hard_cleanup_generation =
+        review1081_retirement_fence(&pool, "vol-history", "vm-history-a").await + 1;
+    review1081_report_volume_high_generation(
+        &pool,
+        "vol-history",
+        "node-history-home",
+        hard_cleanup_generation,
+        "Attached",
+        None,
+    )
+    .await;
+    assert!(
+        !review1081_established(
+            &pool,
+            "vol-history",
+            "vm-history-a",
+            "op-history-check-hard-cleanup",
+            10,
+        )
+        .await,
+        "hard cleanup must not resurrect an identity-less report above the fence"
+    );
+    review1081_report_volume_high_generation(
+        &pool,
+        "vol-history",
+        "node-history-home",
+        hard_cleanup_generation,
+        "Available",
+        None,
+    )
+    .await;
+    let scalar = review1081_scalar(&pool, "vol-history").await;
+    assert_eq!(
+        (scalar.1.as_str(), scalar.2.as_deref()),
+        ("Available", None),
+        "hard cleanup must not resurrect the old source row"
+    );
+    assert_eq!(
+        review1081_retirement_source_nodes(&pool, "vol-history", "vm-history-a").await,
+        vec!["node-history-a".to_string(), "node-history-b".to_string()],
+        "hard cleanup must preserve source history"
+    );
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Review1081HomeReplay {
+    At(u64),
+    AboveRetirementFence,
+}
+
+async fn review1081_late_home_replay_case(
+    replay: Review1081HomeReplay,
+    home_identity: Option<&str>,
+    delete_vm: bool,
+) {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    for node in ["node-replay-home", "node-replay-vm"] {
+        review1081_seed_node(&pool, node).await;
+    }
+    review1081_seed_vm(&pool, "vm-replay-a", Some("node-replay-vm")).await;
+    review1081_seed_volume_row(&pool, "vol-replay", "node-replay-home").await;
+
+    if delete_vm {
+        sqlx::query(
+            "INSERT INTO vm_desired_state (vm_id, desired_generation) VALUES ('vm-replay-a', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO vm_observed_state (vm_id, observed_generation, runtime_status)
+             VALUES ('vm-replay-a', 1, 'Running')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        review1081_seed_vds(
+            &pool,
+            "vol-replay",
+            5,
+            "Attached",
+            Some("vm-replay-a"),
+            None,
+        )
+        .await;
+        review1081_seed_delete_vm(&pool, "op-replay-delete-a", "vm-replay-a").await;
+    } else {
+        review1081_seed_vds(&pool, "vol-replay", 6, "Detached", None, None).await;
+        review1081_seed_attachment_op(
+            &pool,
+            "op-replay-detach-a",
+            "DetachVolume",
+            "vol-replay",
+            "Running",
+            6,
+            Some("node-replay-vm"),
+            "vm=vm-replay-a:force=false",
+            1,
+        )
+        .await;
+    }
+    review1081_seed_attachment_op(
+        &pool,
+        "op-replay-attach-a",
+        "AttachVolume",
+        "vol-replay",
+        "Succeeded",
+        5,
+        Some("node-replay-vm"),
+        "vm=vm-replay-a:prev=",
+        1,
+    )
+    .await;
+    review1081_report_volume(
+        &pool,
+        "vol-replay",
+        "node-replay-vm",
+        5,
+        "Attached",
+        Some("vm-replay-a"),
+    )
+    .await;
+
+    if delete_vm {
+        review1081_complete_delete_vm(&pool, "op-replay-delete-a", "vm-replay-a").await;
+    } else {
+        review1081_complete_detach(&pool, "op-replay-detach-a", "vol-replay", 6).await;
+    }
+    let converged = review1081_scalar(&pool, "vol-replay").await;
+    assert_eq!(
+        (converged.1.as_str(), converged.2.as_deref()),
+        ("Available", None),
+        "terminal operation must converge before replay"
+    );
+
+    let home_generation = match replay {
+        Review1081HomeReplay::At(generation) => {
+            review1081_report_volume(
+                &pool,
+                "vol-replay",
+                "node-replay-home",
+                generation,
+                "Attached",
+                home_identity,
+            )
+            .await;
+            generation as i64
+        }
+        Review1081HomeReplay::AboveRetirementFence => {
+            let generation = review1081_retirement_fence(&pool, "vol-replay", "vm-replay-a")
+                .await
+                .saturating_add(1);
+            review1081_report_volume_high_generation(
+                &pool,
+                "vol-replay",
+                "node-replay-home",
+                generation,
+                "Attached",
+                home_identity,
+            )
+            .await;
+            generation
+        }
+    };
+    let replayed = review1081_scalar(&pool, "vol-replay").await;
+    assert_eq!(
+        (replayed.1.as_str(), replayed.2.as_deref()),
+        ("Available", None),
+        "late non-authoritative home report must not resurrect attachment \
+         (delete_vm={delete_vm}, replay={replay:?}, generation={home_generation}, identity={home_identity:?})"
+    );
+    assert!(
+        !review1081_established(&pool, "vol-replay", "vm-replay-a", "op-replay-check-a", 10,).await,
+        "late home evidence must not re-establish the terminal VM \
+         (delete_vm={delete_vm}, replay={replay:?}, generation={home_generation}, identity={home_identity:?})"
+    );
+}
+
+/// At-least-once home-node telemetry can repeat a pre-detach generation or
+/// arrive above the retirement fence. Neither identity-less nor named reports
+/// from the non-authoritative home may resurrect a detached/deleted VM.
+#[tokio::test]
+async fn review1081_late_home_replay_cannot_resurrect_terminal_attachment() {
+    use Review1081HomeReplay::{AboveRetirementFence, At};
+
+    for delete_vm in [false, true] {
+        for (replay, identity) in [
+            (At(5), None),
+            (At(7), None),
+            (AboveRetirementFence, None),
+            (At(5), Some("vm-replay-a")),
+            (At(7), Some("vm-replay-a")),
+            (AboveRetirementFence, Some("vm-replay-a")),
+        ] {
+            review1081_late_home_replay_case(replay, identity, delete_vm).await;
+        }
+    }
+}
+
+/// The non-authoritative-replay fix must not disable legitimate authority for
+/// unplaced VMs or a live authoritative attachment on another node.
+#[tokio::test]
+async fn review1081_home_report_authority_controls_remain_intact() {
+    // Unplaced VM: the volume home is the only available authority.
+    for identity in [None, Some("vm-control-unplaced")] {
+        let test_db = TestDb::new().await;
+        let pool = test_db.pool.clone();
+        review1081_seed_node(&pool, "node-control-home").await;
+        review1081_seed_vm(&pool, "vm-control-unplaced", None).await;
+        review1081_seed_volume_row(&pool, "vol-control-unplaced", "node-control-home").await;
+        review1081_report_volume(
+            &pool,
+            "vol-control-unplaced",
+            "node-control-home",
+            5,
+            "Attached",
+            identity,
+        )
+        .await;
+        let scalar = review1081_scalar(&pool, "vol-control-unplaced").await;
+        assert_eq!(
+            (scalar.1.as_str(), scalar.2.as_deref()),
+            ("Attached", identity),
+            "unplaced VM home evidence must remain authoritative"
+        );
+        assert!(
+            review1081_established(
+                &pool,
+                "vol-control-unplaced",
+                "vm-control-unplaced",
+                "op-control-unplaced-check",
+                6,
+            )
+            .await,
+            "unplaced VM home evidence must remain establishable"
+        );
+    }
+
+    // A live authoritative attachment on the VM node must survive a later
+    // non-authoritative home report.
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    for node in ["node-control-home", "node-control-vm"] {
+        review1081_seed_node(&pool, node).await;
+    }
+    review1081_seed_vm(&pool, "vm-control-a", Some("node-control-vm")).await;
+    review1081_seed_volume_row(&pool, "vol-control-live", "node-control-home").await;
+    review1081_seed_attachment_op(
+        &pool,
+        "op-control-attach-a",
+        "AttachVolume",
+        "vol-control-live",
+        "Succeeded",
+        5,
+        Some("node-control-vm"),
+        "vm=vm-control-a:prev=",
+        1,
+    )
+    .await;
+    review1081_report_volume(
+        &pool,
+        "vol-control-live",
+        "node-control-vm",
+        5,
+        "Attached",
+        Some("vm-control-a"),
+    )
+    .await;
+    review1081_report_volume(
+        &pool,
+        "vol-control-live",
+        "node-control-home",
+        6,
+        "Attached",
+        None,
+    )
+    .await;
+    let scalar = review1081_scalar(&pool, "vol-control-live").await;
+    assert_eq!(
+        (scalar.1.as_str(), scalar.2.as_deref()),
+        ("Attached", Some("vm-control-a")),
+        "non-authoritative home replay must not clobber a live authoritative attachment"
+    );
+    assert!(
+        review1081_established(
+            &pool,
+            "vol-control-live",
+            "vm-control-a",
+            "op-control-live-check",
+            7,
+        )
+        .await,
+        "a live authoritative attachment must remain establishable"
+    );
+}
+
+async fn review1081_pre0096_movement_case(desired_names_vm: bool) {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    for node in [
+        "node-pre0096-home",
+        "node-pre0096-a",
+        "node-pre0096-b",
+        "node-pre0096-old2",
+    ] {
+        review1081_seed_node(&pool, node).await;
+    }
+    review1081_seed_vm(&pool, "vm-pre0096-a", Some("node-pre0096-b")).await;
+    review1081_seed_vm(&pool, "vm-pre0096-colocated", Some("node-pre0096-a")).await;
+    review1081_seed_vm(&pool, "vm-pre0096-old2", Some("node-pre0096-old2")).await;
+    review1081_seed_volume_row(&pool, "vol-pre0096", "node-pre0096-home").await;
+    if desired_names_vm {
+        review1081_seed_vds(
+            &pool,
+            "vol-pre0096",
+            5,
+            "Attached",
+            Some("vm-pre0096-a"),
+            None,
+        )
+        .await;
+    } else {
+        review1081_seed_vds(&pool, "vol-pre0096", 5, "Detached", None, None).await;
+    }
+
+    // Pre-0096 successful attach: dispatch_node_id is NULL.
+    review1081_seed_attachment_op(
+        &pool,
+        "op-pre0096-attach-a",
+        "AttachVolume",
+        "vol-pre0096",
+        "Succeeded",
+        5,
+        None,
+        "vm=vm-pre0096-a:prev=",
+        1,
+    )
+    .await;
+    review1081_report_volume(&pool, "vol-pre0096", "node-pre0096-a", 5, "Attached", None).await;
+    review1081_report_volume(
+        &pool,
+        "vol-pre0096",
+        "node-pre0096-old2",
+        4,
+        "Attached",
+        None,
+    )
+    .await;
+    review1081_seed_delete_vm(&pool, "op-pre0096-delete-a", "vm-pre0096-a").await;
+    review1081_complete_delete_vm(&pool, "op-pre0096-delete-a", "vm-pre0096-a").await;
+
+    let retirement_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM volume_attachment_retirement
+         WHERE volume_id = 'vol-pre0096' AND vm_id = 'vm-pre0096-a'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        retirement_count, 1,
+        "DeleteVm must discover the pre-0096 source-only volume"
+    );
+    assert_eq!(
+        review1081_retirement_source_nodes(&pool, "vol-pre0096", "vm-pre0096-a").await,
+        vec![
+            "node-pre0096-a".to_string(),
+            "node-pre0096-old2".to_string()
+        ],
+        "all former identity-less sources must be retired"
+    );
+    assert!(
+        !review1081_established(&pool, "vol-pre0096", "vm-pre0096-a", "op-pre0096-check", 10).await,
+        "the deleted VM must not remain established"
+    );
+
+    review1081_report_volume(
+        &pool,
+        "vol-pre0096",
+        "node-pre0096-home",
+        7,
+        "Available",
+        None,
+    )
+    .await;
+    let scalar = review1081_scalar(&pool, "vol-pre0096").await;
+    assert_eq!(
+        (scalar.1.as_str(), scalar.2.as_deref()),
+        ("Available", None),
+        "stale pre-0096 identity-less evidence must stay retired"
+    );
+
+    // The wildcard is scoped to the VM with live journal evidence. An
+    // unrelated co-located VM's DeleteVm must not discover this volume.
+    review1081_seed_delete_vm(&pool, "op-pre0096-delete-colocated", "vm-pre0096-colocated").await;
+    assert_eq!(
+        review1081_complete_delete_vm(&pool, "op-pre0096-delete-colocated", "vm-pre0096-colocated")
+            .await,
+        0,
+        "unrelated co-located VM must not inherit the pre-0096 wildcard"
+    );
+}
+
+/// Pre-0096 successful attaches have no dispatch node. DeleteVm must still
+/// discover the volume (including source-only discovery) and retire every
+/// former identity-less source, not just the VM's current placement.
+#[tokio::test]
+async fn review1081_pre0096_null_dispatch_retires_all_old_sources() {
+    review1081_pre0096_movement_case(true).await;
+    review1081_pre0096_movement_case(false).await;
+}
+
+// ── #1081 independent review findings A/B/C ─────────────────────────────────
+
+/// Insert a historical successful DeleteVm directly. The operation row is the
+/// durable lifecycle evidence; this deliberately bypasses the current
+/// completion path so the test also covers databases written before the
+/// retirement-row logic existed.
+async fn review1081_seed_succeeded_delete_history(
+    pool: &StorePool,
+    operation_id: &str,
+    vm_id: &str,
+) {
+    sqlx::query(
+        "INSERT INTO operations
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type,
+          status, requested_by, desired_generation, requested_at, created_at, updated_at)
+         VALUES (?1, ?2, 'vm', ?3, 'DeleteVm', 'Succeeded', 'tester', 1,
+                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    )
+    .bind(operation_id)
+    .bind(format!("idem-{operation_id}"))
+    .bind(vm_id)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// Finding A: a successful DeleteVm must stay authoritative without a
+/// `volume_attachment_retirement` row, including for the frozen pre-0098
+/// legacy baseline. Both a named late report and an identity-less one must
+/// leave the scalar projection and establishment cleared.
+#[tokio::test]
+async fn review1081_durable_delete_without_retirement_clears_legacy_baseline() {
+    for identity in [None, Some("vm-durable-legacy")] {
+        let test_db = TestDb::new().await;
+        let pool = test_db.pool.clone();
+        for node in ["node-durable-home", "node-durable-vm"] {
+            review1081_seed_node(&pool, node).await;
+        }
+        review1081_seed_vm(&pool, "vm-durable-legacy", Some("node-durable-vm")).await;
+        review1081_seed_volume_row(&pool, "vol-durable-legacy", "node-durable-home").await;
+        sqlx::query(
+            "INSERT INTO volume_observed_state
+             (volume_id, observed_generation, runtime_status, attached_vm_id,
+              legacy_observed_generation, legacy_runtime_status, legacy_attached_vm_id)
+             VALUES ('vol-durable-legacy', 5, 'Attached', 'vm-durable-legacy',
+                     5, 'Attached', 'vm-durable-legacy')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        review1081_seed_succeeded_delete_history(
+            &pool,
+            "op-durable-legacy-delete",
+            "vm-durable-legacy",
+        )
+        .await;
+        let retirements: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM volume_attachment_retirement
+             WHERE volume_id = 'vol-durable-legacy'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(retirements, 0, "fixture must not create a retirement row");
+
+        review1081_report_volume(
+            &pool,
+            "vol-durable-legacy",
+            "node-durable-home",
+            7,
+            "Attached",
+            identity,
+        )
+        .await;
+
+        let scalar = review1081_scalar(&pool, "vol-durable-legacy").await;
+        assert_eq!(
+            (scalar.1.as_str(), scalar.2.as_deref()),
+            ("Available", None),
+            "identity={identity:?}: durable DeleteVm must clear the legacy baseline"
+        );
+        assert!(
+            !review1081_established(
+                &pool,
+                "vol-durable-legacy",
+                "vm-durable-legacy",
+                "op-durable-legacy-check",
+                10,
+            )
+            .await,
+            "identity={identity:?}: durable DeleteVm must fence establishment"
+        );
+        let legacy: (Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT legacy_runtime_status, legacy_attached_vm_id
+             FROM volume_observed_state WHERE volume_id = 'vol-durable-legacy'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            legacy,
+            (Some("Available".into()), None),
+            "identity={identity:?}: the consumed baseline must be persisted as superseded"
+        );
+    }
+}
+
+/// Finding A/S5: the durable DeleteVm survives hard cleanup of the physical
+/// VM row. Late home reports at and above the old generation must not
+/// resurrect the attachment, and the named report must not fail the `vms`
+/// foreign key after the row is gone.
+#[tokio::test]
+async fn review1081_durable_delete_without_retirement_survives_hard_cleanup() {
+    for generation in [5, 7] {
+        for identity in [None, Some("vm-durable-hard")] {
+            let test_db = TestDb::new().await;
+            let pool = test_db.pool.clone();
+            for node in ["node-durable-hard-home", "node-durable-hard-vm"] {
+                review1081_seed_node(&pool, node).await;
+            }
+            review1081_seed_vm(&pool, "vm-durable-hard", Some("node-durable-hard-vm")).await;
+            review1081_seed_volume_row(&pool, "vol-durable-hard", "node-durable-hard-home").await;
+            sqlx::query(
+                "INSERT INTO volume_observed_state
+                 (volume_id, observed_generation, runtime_status)
+                 VALUES ('vol-durable-hard', 1, 'Available')",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            review1081_seed_succeeded_delete_history(
+                &pool,
+                "op-durable-hard-delete",
+                "vm-durable-hard",
+            )
+            .await;
+            sqlx::query("DELETE FROM vms WHERE vm_id = 'vm-durable-hard'")
+                .execute(&pool)
+                .await
+                .unwrap();
+            let retirements: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM volume_attachment_retirement
+                 WHERE volume_id = 'vol-durable-hard'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(retirements, 0, "fixture must not create a retirement row");
+
+            review1081_report_volume(
+                &pool,
+                "vol-durable-hard",
+                "node-durable-hard-home",
+                generation,
+                "Attached",
+                identity,
+            )
+            .await;
+
+            let scalar = review1081_scalar(&pool, "vol-durable-hard").await;
+            assert_eq!(
+                (scalar.1.as_str(), scalar.2.as_deref()),
+                ("Available", None),
+                "generation={generation} identity={identity:?}: hard-cleaned tombstone resurrected"
+            );
+            assert!(
+                !review1081_established(
+                    &pool,
+                    "vol-durable-hard",
+                    "vm-durable-hard",
+                    "op-durable-hard-check",
+                    10,
+                )
+                .await,
+                "generation={generation} identity={identity:?}: hard-cleaned tombstone re-established"
+            );
+        }
+    }
+}
+
+/// Finding A + pre-0096 compatibility: a successful DeleteVm with no
+/// retirement row must still retire an identity-less source row after hard
+/// cleanup. A pre-0096 attach has no dispatch node, so its source attribution
+/// is the same fail-closed wildcard used by terminal retirement. A co-located
+/// VM keeps the row only when its own journal proves an attachment.
+#[tokio::test]
+async fn review1081_pre0096_identityless_tombstone_survives_hard_cleanup() {
+    for survivor_has_journal in [false, true] {
+        let test_db = TestDb::new().await;
+        let pool = test_db.pool.clone();
+        for node in ["node-pre0096-hard-home", "node-pre0096-hard-a"] {
+            review1081_seed_node(&pool, node).await;
+        }
+        review1081_seed_vm(&pool, "vm-pre0096-hard-a", Some("node-pre0096-hard-a")).await;
+        review1081_seed_vm(&pool, "vm-pre0096-hard-b", Some("node-pre0096-hard-a")).await;
+        review1081_seed_volume_row(&pool, "vol-pre0096-hard", "node-pre0096-hard-home").await;
+        review1081_seed_attachment_op(
+            &pool,
+            "op-pre0096-hard-attach-a",
+            "AttachVolume",
+            "vol-pre0096-hard",
+            "Succeeded",
+            5,
+            None,
+            "vm=vm-pre0096-hard-a:prev=",
+            1,
+        )
+        .await;
+        if survivor_has_journal {
+            review1081_seed_attachment_op(
+                &pool,
+                "op-pre0096-hard-attach-b",
+                "AttachVolume",
+                "vol-pre0096-hard",
+                "Succeeded",
+                6,
+                Some("node-pre0096-hard-a"),
+                "vm=vm-pre0096-hard-b:prev=",
+                1,
+            )
+            .await;
+        }
+        review1081_report_volume(
+            &pool,
+            "vol-pre0096-hard",
+            "node-pre0096-hard-a",
+            5,
+            "Attached",
+            None,
+        )
+        .await;
+        review1081_seed_succeeded_delete_history(
+            &pool,
+            "op-pre0096-hard-delete-a",
+            "vm-pre0096-hard-a",
+        )
+        .await;
+        sqlx::query("DELETE FROM vms WHERE vm_id = 'vm-pre0096-hard-a'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let retirements: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM volume_attachment_retirement \
+             WHERE volume_id = 'vol-pre0096-hard'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(retirements, 0, "fixture must not create a retirement row");
+
+        review1081_report_volume(
+            &pool,
+            "vol-pre0096-hard",
+            "node-pre0096-hard-a",
+            7,
+            "Attached",
+            None,
+        )
+        .await;
+
+        let scalar = review1081_scalar(&pool, "vol-pre0096-hard").await;
+        if survivor_has_journal {
+            assert_eq!(
+                (scalar.1.as_str(), scalar.2.as_deref()),
+                ("Attached", None),
+                "a journal-proven co-located survivor must keep identity-less evidence"
+            );
+        } else {
+            assert_eq!(
+                (scalar.1.as_str(), scalar.2.as_deref()),
+                ("Available", None),
+                "hard cleanup must not let a co-located VM inherit the deleted VM's evidence"
+            );
+        }
+        assert!(
+            !review1081_established(
+                &pool,
+                "vol-pre0096-hard",
+                "vm-pre0096-hard-a",
+                "op-pre0096-hard-check-a",
+                10,
+            )
+            .await,
+            "the pre-0096 durable tombstone must fence establishment"
+        );
+        assert_eq!(
+            review1081_established(
+                &pool,
+                "vol-pre0096-hard",
+                "vm-pre0096-hard-b",
+                "op-pre0096-hard-check-b",
+                10,
+            )
+            .await,
+            survivor_has_journal,
+            "survivor establishment must follow its own journal evidence"
+        );
+    }
+}
+
+/// Finding B: a named home-node row is not claimant evidence for a VM placed
+/// on another node. At and above the retirement fence it must not keep the
+/// VM-node identity-less row alive or re-establish the retired attachment.
+#[tokio::test]
+async fn review1081_non_authoritative_named_home_row_cannot_poison_claimants() {
+    for source_generation in [5, 9] {
+        for home_generation in [6, 7] {
+            let test_db = TestDb::new().await;
+            let pool = test_db.pool.clone();
+            for node in ["node-poison-home", "node-poison-vm"] {
+                review1081_seed_node(&pool, node).await;
+            }
+            review1081_seed_vm(&pool, "vm-poison-a", Some("node-poison-vm")).await;
+            review1081_seed_volume_row(&pool, "vol-poison", "node-poison-home").await;
+            review1081_seed_vds(&pool, "vol-poison", 6, "Detached", None, None).await;
+            review1081_seed_attachment_op(
+                &pool,
+                "op-poison-attach",
+                "AttachVolume",
+                "vol-poison",
+                "Succeeded",
+                5,
+                Some("node-poison-vm"),
+                "vm=vm-poison-a:prev=",
+                1,
+            )
+            .await;
+            review1081_seed_attachment_op(
+                &pool,
+                "op-poison-detach",
+                "DetachVolume",
+                "vol-poison",
+                "Running",
+                6,
+                Some("node-poison-vm"),
+                "vm=vm-poison-a:force=false",
+                1,
+            )
+            .await;
+            review1081_report_volume(
+                &pool,
+                "vol-poison",
+                "node-poison-vm",
+                source_generation,
+                "Attached",
+                None,
+            )
+            .await;
+            review1081_complete_detach(&pool, "op-poison-detach", "vol-poison", 6).await;
+            let converged = review1081_scalar(&pool, "vol-poison").await;
+            assert_eq!(
+                (converged.1.as_str(), converged.2.as_deref()),
+                ("Available", None),
+                "source_generation={source_generation}: fixture did not converge"
+            );
+            assert!(
+                !review1081_established(
+                    &pool,
+                    "vol-poison",
+                    "vm-poison-a",
+                    "op-poison-check-before",
+                    10,
+                )
+                .await,
+                "source_generation={source_generation}: fixture established after detach"
+            );
+
+            review1081_report_volume(
+                &pool,
+                "vol-poison",
+                "node-poison-home",
+                home_generation,
+                "Attached",
+                Some("vm-poison-a"),
+            )
+            .await;
+
+            let replayed = review1081_scalar(&pool, "vol-poison").await;
+            assert_eq!(
+                (replayed.1.as_str(), replayed.2.as_deref()),
+                ("Available", None),
+                "source_generation={source_generation} home_generation={home_generation}: \
+                 named home report poisoned claimant evidence"
+            );
+            assert!(
+                !review1081_established(
+                    &pool,
+                    "vol-poison",
+                    "vm-poison-a",
+                    "op-poison-check-after",
+                    10,
+                )
+                .await,
+                "source_generation={source_generation} home_generation={home_generation}: \
+                 named home report re-established the retired attachment"
+            );
+        }
+    }
+}
+
+/// Fresh review HIGH: a late home report must not become positive merely
+/// because an unrelated VM lives on the volume home. Identity-less authority
+/// is claimant-based, so the co-located VM needs active attachment evidence;
+/// the detached/deleted VM's own evidence is retired. Named late reports are
+/// covered too because hard-delete sanitization turns them identity-less.
+#[tokio::test]
+async fn review1081_unrelated_colocated_home_vm_cannot_revive_late_report() {
+    for delete_vm in [false, true] {
+        for identity in [None, Some("vm-home-colocated-a")] {
+            let test_db = TestDb::new().await;
+            let pool = test_db.pool.clone();
+            for node in ["node-home-colocated-home", "node-home-colocated-vm"] {
+                review1081_seed_node(&pool, node).await;
+            }
+            review1081_seed_vm(&pool, "vm-home-colocated-a", Some("node-home-colocated-vm")).await;
+            review1081_seed_vm(
+                &pool,
+                "vm-home-colocated-other",
+                Some("node-home-colocated-home"),
+            )
+            .await;
+            review1081_seed_volume_row(&pool, "vol-home-colocated", "node-home-colocated-home")
+                .await;
+            review1081_seed_attachment_op(
+                &pool,
+                "op-home-colocated-attach-a",
+                "AttachVolume",
+                "vol-home-colocated",
+                "Succeeded",
+                5,
+                Some("node-home-colocated-vm"),
+                "vm=vm-home-colocated-a:prev=",
+                1,
+            )
+            .await;
+            if delete_vm {
+                review1081_seed_vds(
+                    &pool,
+                    "vol-home-colocated",
+                    5,
+                    "Attached",
+                    Some("vm-home-colocated-a"),
+                    None,
+                )
+                .await;
+            } else {
+                review1081_seed_vds(&pool, "vol-home-colocated", 6, "Detached", None, None).await;
+                review1081_seed_attachment_op(
+                    &pool,
+                    "op-home-colocated-detach-a",
+                    "DetachVolume",
+                    "vol-home-colocated",
+                    "Running",
+                    6,
+                    Some("node-home-colocated-vm"),
+                    "vm=vm-home-colocated-a:force=false",
+                    1,
+                )
+                .await;
+            }
+            review1081_report_volume(
+                &pool,
+                "vol-home-colocated",
+                "node-home-colocated-vm",
+                5,
+                "Attached",
+                Some("vm-home-colocated-a"),
+            )
+            .await;
+            if delete_vm {
+                review1081_seed_delete_vm(
+                    &pool,
+                    "op-home-colocated-delete-a",
+                    "vm-home-colocated-a",
+                )
+                .await;
+                review1081_complete_delete_vm(
+                    &pool,
+                    "op-home-colocated-delete-a",
+                    "vm-home-colocated-a",
+                )
+                .await;
+            } else {
+                review1081_complete_detach(
+                    &pool,
+                    "op-home-colocated-detach-a",
+                    "vol-home-colocated",
+                    6,
+                )
+                .await;
+            }
+
+            let converged = review1081_scalar(&pool, "vol-home-colocated").await;
+            assert_eq!(
+                (converged.1.as_str(), converged.2.as_deref()),
+                ("Available", None),
+                "delete_vm={delete_vm}: fixture did not converge"
+            );
+            assert!(
+                !review1081_established(
+                    &pool,
+                    "vol-home-colocated",
+                    "vm-home-colocated-a",
+                    "op-home-colocated-check-before",
+                    10,
+                )
+                .await,
+                "delete_vm={delete_vm}: fixture established after terminal operation"
+            );
+
+            review1081_report_volume(
+                &pool,
+                "vol-home-colocated",
+                "node-home-colocated-home",
+                7,
+                "Attached",
+                identity,
+            )
+            .await;
+
+            let replayed = review1081_scalar(&pool, "vol-home-colocated").await;
+            assert_eq!(
+                (replayed.1.as_str(), replayed.2.as_deref()),
+                ("Available", None),
+                "delete_vm={delete_vm} identity={identity:?}: unrelated co-located \
+                 home VM revived the late report"
+            );
+            assert!(
+                !review1081_established(
+                    &pool,
+                    "vol-home-colocated",
+                    "vm-home-colocated-a",
+                    "op-home-colocated-check-after",
+                    10,
+                )
+                .await,
+                "delete_vm={delete_vm} identity={identity:?}: unrelated co-located \
+                 home VM re-established the terminal attachment"
+            );
+        }
+    }
+}
+
+/// Finding C: a NULL volume home must not authorize an identity-less report
+/// from an arbitrary node. The live VM placement and the durable detach
+/// retirement still decide whether the report is evidence.
+#[tokio::test]
+async fn review1081_null_volume_home_does_not_authorize_identity_less_reports() {
+    for home_generation in [5, 7] {
+        let test_db = TestDb::new().await;
+        let pool = test_db.pool.clone();
+        for node in ["node-null-home", "node-null-vm"] {
+            review1081_seed_node(&pool, node).await;
+        }
+        review1081_seed_vm(&pool, "vm-null-a", Some("node-null-vm")).await;
+        sqlx::query(
+            "INSERT INTO volumes
+             (volume_id, node_id, display_name, capacity_bytes, storage_class)
+             VALUES ('vol-null-home', NULL, 'vol', 1024, 'nfs')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        review1081_seed_vds(&pool, "vol-null-home", 6, "Detached", None, None).await;
+        review1081_seed_attachment_op(
+            &pool,
+            "op-null-attach",
+            "AttachVolume",
+            "vol-null-home",
+            "Succeeded",
+            5,
+            Some("node-null-vm"),
+            "vm=vm-null-a:prev=",
+            1,
+        )
+        .await;
+        review1081_seed_attachment_op(
+            &pool,
+            "op-null-detach",
+            "DetachVolume",
+            "vol-null-home",
+            "Running",
+            6,
+            Some("node-null-vm"),
+            "vm=vm-null-a:force=false",
+            1,
+        )
+        .await;
+        review1081_report_volume(
+            &pool,
+            "vol-null-home",
+            "node-null-vm",
+            5,
+            "Attached",
+            Some("vm-null-a"),
+        )
+        .await;
+        review1081_complete_detach(&pool, "op-null-detach", "vol-null-home", 6).await;
+        let converged = review1081_scalar(&pool, "vol-null-home").await;
+        assert_eq!(
+            (converged.1.as_str(), converged.2.as_deref()),
+            ("Available", None),
+            "fixture did not converge after detach"
+        );
+
+        review1081_report_volume(
+            &pool,
+            "vol-null-home",
+            "node-null-home",
+            home_generation,
+            "Attached",
+            None,
+        )
+        .await;
+
+        let replayed = review1081_scalar(&pool, "vol-null-home").await;
+        assert_eq!(
+            (replayed.1.as_str(), replayed.2.as_deref()),
+            ("Available", None),
+            "home_generation={home_generation}: NULL volume home authorized an \
+             identity-less report from a non-owner node"
+        );
+        assert!(
+            !review1081_established(&pool, "vol-null-home", "vm-null-a", "op-null-check", 10,)
+                .await,
+            "home_generation={home_generation}: NULL volume home re-established the attachment"
+        );
+    }
+}
+
+/// Finding A control: only a successful DeleteVm with no live `live_vms`
+/// incarnation is a tombstone. A failed delete leaves the VM live, and a
+/// legitimately reused id becomes live again once the old operation history
+/// is gone (the same condition `live_vms` uses).
+#[tokio::test]
+async fn review1081_delete_tombstone_requires_successful_delete_and_no_live_incarnation() {
+    // A failed DeleteVm is not terminal lifecycle evidence.
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    for node in ["node-reuse-home", "node-reuse-vm"] {
+        review1081_seed_node(&pool, node).await;
+    }
+    review1081_seed_vm(&pool, "vm-reuse-a", Some("node-reuse-vm")).await;
+    review1081_seed_volume_row(&pool, "vol-reuse", "node-reuse-home").await;
+    sqlx::query(
+        "INSERT INTO operations
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type,
+          status, desired_generation, requested_at, updated_at)
+         VALUES ('op-reuse-failed-delete', 'idem-reuse-failed-delete', 'vm',
+                 'vm-reuse-a', 'DeleteVm', 'Failed', 1,
+                 '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    review1081_report_volume(
+        &pool,
+        "vol-reuse",
+        "node-reuse-vm",
+        5,
+        "Attached",
+        Some("vm-reuse-a"),
+    )
+    .await;
+    let scalar = review1081_scalar(&pool, "vol-reuse").await;
+    assert_eq!(
+        (scalar.1.as_str(), scalar.2.as_deref()),
+        ("Attached", Some("vm-reuse-a")),
+        "a failed DeleteVm must not tombstone a live VM"
+    );
+    assert!(
+        review1081_established(&pool, "vol-reuse", "vm-reuse-a", "op-reuse-check", 10).await,
+        "a failed DeleteVm must not fence establishment"
+    );
+
+    // Once the old successful delete and its history are gone, the id can be
+    // legitimately reused. The durable check must defer to `live_vms` rather
+    // than treating the id as permanently cursed.
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    for node in ["node-reuse2-home", "node-reuse2-vm"] {
+        review1081_seed_node(&pool, node).await;
+    }
+    review1081_seed_vm(&pool, "vm-reuse2-a", Some("node-reuse2-vm")).await;
+    review1081_seed_volume_row(&pool, "vol-reuse2", "node-reuse2-home").await;
+    review1081_seed_succeeded_delete_history(&pool, "op-reuse2-delete", "vm-reuse2-a").await;
+    sqlx::query("DELETE FROM vms WHERE vm_id = 'vm-reuse2-a'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM operations WHERE operation_id = 'op-reuse2-delete'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    review1081_seed_vm(&pool, "vm-reuse2-a", Some("node-reuse2-vm")).await;
+    review1081_report_volume(
+        &pool,
+        "vol-reuse2",
+        "node-reuse2-vm",
+        8,
+        "Attached",
+        Some("vm-reuse2-a"),
+    )
+    .await;
+    let scalar = review1081_scalar(&pool, "vol-reuse2").await;
+    assert_eq!(
+        (scalar.1.as_str(), scalar.2.as_deref()),
+        ("Attached", Some("vm-reuse2-a")),
+        "a reused id with no surviving delete history must be live"
+    );
+    assert!(
+        review1081_established(&pool, "vol-reuse2", "vm-reuse2-a", "op-reuse2-check", 10).await,
+        "a reused id with no surviving delete history must be establishable"
+    );
+}
+
+include!("tests_1081_authoritative_clear.rs");

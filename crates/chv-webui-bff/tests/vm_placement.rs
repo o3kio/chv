@@ -1,3 +1,9 @@
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "integration test code"
+)]
+
 //! cluster-1.0 E05: placement on the production create surface.
 //!
 //! Pins the contract (docs/specs/contracts/chv-cluster-api-v1.md §3.6):

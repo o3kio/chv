@@ -1,3 +1,9 @@
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "integration test code"
+)]
+
 //! Integration tests for the #522 PR 2 BFF route: `POST
 //! /v1/volumes/delete` — the first producer of the PR 1 `DeleteVolume`
 //! dispatch carrier (#534), and the platform's first data-destroying
@@ -1694,6 +1700,7 @@ async fn a_delete_accepted_between_attach_reservation_and_persist_wins() {
                 requested_by: Some("u-operator".into()),
                 updated_by: None,
                 attached_vm_id: None,
+                attachment_operation_id: None,
                 requested_unix_ms: 2000,
             },
             None,

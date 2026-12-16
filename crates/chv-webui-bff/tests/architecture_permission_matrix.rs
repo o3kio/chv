@@ -1,3 +1,9 @@
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "integration test code"
+)]
+
 //! Phase-7 D1 — Architecture Designer permission matrix.
 //!
 //! Asserts every architecture endpoint enforces its declared role tier at the

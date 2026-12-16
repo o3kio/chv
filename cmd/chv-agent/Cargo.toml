@@ -41,7 +41,11 @@ serde_json = { workspace = true }
 [dev-dependencies]
 tempfile = { workspace = true }
 cellhv-core-types = { path = "../../crates/cellhv-core-types" }
+cellhv-core-operations = { path = "../../crates/cellhv-core-operations" }
 chv-monitoring-store = { path = "../../crates/chv-monitoring-store" }
 rcgen = { version = "0.14", features = ["pem"] }
 tonic = { workspace = true }
 tokio-stream = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,3 +1,9 @@
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "integration test code"
+)]
+
 //! Router-level role-gate tests.
 //!
 //! These tests boot the real `bff_router` (not just the handler functions)

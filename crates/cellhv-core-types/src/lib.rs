@@ -130,6 +130,10 @@ identifier!(IdempotencyKey, "idempotency_key");
 pub struct ResourceVersion(u64);
 
 impl ResourceVersion {
+    /// Convenience constant for the first valid resource version, for use
+    /// instead of `ResourceVersion::new(1).expect(...)`.
+    pub const ONE: Self = Self(1);
+
     pub fn new(value: u64) -> Result<Self, ChvError> {
         if value == 0 {
             return Err(ChvError::InvalidArgument {
@@ -1541,7 +1545,7 @@ mod tests {
     fn resource_versions_start_at_one_and_increment_safely() {
         assert!(ResourceVersion::new(0).is_err());
         assert!(serde_json::from_str::<ResourceVersion>("0").is_err());
-        let version = ResourceVersion::new(1).unwrap();
+        let version = ResourceVersion::ONE;
         assert_eq!(version.next().unwrap().get(), 2);
         assert!(ResourceVersion::new(u64::MAX).unwrap().next().is_err());
     }
@@ -1606,7 +1610,7 @@ mod tests {
             networks: vec![],
             requested_power_state: RequestedPowerState::Stopped,
             observed_power_state: ObservedPowerState::Unknown,
-            resource_version: ResourceVersion::new(1).unwrap(),
+            resource_version: ResourceVersion::ONE,
             cloud_init_userdata: None,
             hypervisor_tuning: None,
             vsock: None,
@@ -1856,7 +1860,7 @@ mod tests {
             }],
             requested_power_state: RequestedPowerState::Stopped,
             observed_power_state: ObservedPowerState::Unknown,
-            resource_version: ResourceVersion::new(1).unwrap(),
+            resource_version: ResourceVersion::ONE,
             cloud_init_userdata: Some("#cloud-config".to_string()),
             hypervisor_tuning: Some(HypervisorTuning {
                 cpu_nested: Some(true),
@@ -2086,7 +2090,7 @@ mod tests {
             networks: vec![],
             requested_power_state: RequestedPowerState::Stopped,
             observed_power_state: ObservedPowerState::Unknown,
-            resource_version: ResourceVersion::new(1).unwrap(),
+            resource_version: ResourceVersion::ONE,
             cloud_init_userdata: None,
             hypervisor_tuning: None,
             vsock: None,

@@ -55,6 +55,7 @@ struct SlackText {
 pub fn sign_payload(secret: &[u8], body: &[u8]) -> String {
     // `new_from_slice` is infallible for HMAC (any key length is
     // valid), so the error branch is unreachable by construction.
+    #[allow(clippy::expect_used, reason = "HMAC-SHA256 accepts keys of any length")]
     let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC accepts any key length");
     mac.update(body);
     let digest = mac.finalize().into_bytes();
@@ -129,7 +130,13 @@ pub use chv_monitoring_core::notifications::render_envelope;
 /// `/vms/<id>`). No other Slack blocks or fields are emitted.
 pub fn render_slack(event_type: &str, severity: &str, summary: &str, resource_url: &str) -> String {
     let text = format!("[{event_type}] {summary} ({severity}) — {resource_url}");
-    serde_json::to_string(&SlackText { text }).expect("slack payload serialization is infallible")
+    #[allow(
+        clippy::expect_used,
+        reason = "SlackText contains one String, which serde_json always serializes"
+    )]
+    let rendered = serde_json::to_string(&SlackText { text })
+        .expect("slack payload serialization is infallible");
+    rendered
 }
 
 // ---------------------------------------------------------------------------

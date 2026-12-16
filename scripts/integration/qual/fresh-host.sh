@@ -604,6 +604,33 @@ unit_field() {
     systemctl show "$1" -p "$2" --value 2>/dev/null | head -1
 }
 
+# Assert the literal `systemctl cat` view, not just FragmentPath: a legacy
+# full-unit copy in /etc/systemd/system shadows the vendor unit even when the
+# vendor file itself is byte-correct. Drop-ins are expected and remain visible
+# in the same output, but a second full-unit header for /etc is a failure.
+check_unit_fragment_source() {
+    local u="$1" fragment="${2:-}" cat_output
+    cat_output="$(systemctl cat "$u" 2>/dev/null || true)"
+    if printf '%s\n' "$cat_output" \
+        | grep -Fqx -- "# /usr/lib/systemd/system/${u}.service"; then
+        ok "systemctl cat ${u} includes the vendor unit"
+    else
+        bad "systemctl cat ${u} does not include /usr/lib/systemd/system/${u}.service"
+    fi
+    if printf '%s\n' "$cat_output" \
+        | grep -Fqx -- "# /etc/systemd/system/${u}.service"; then
+        bad "systemctl cat ${u} still includes a legacy /etc full-unit override"
+    else
+        ok "systemctl cat ${u} has no legacy /etc full-unit override"
+    fi
+    if [ -n "$fragment" ] \
+        && printf '%s\n' "$cat_output" | grep -Fqx -- "# ${fragment}"; then
+        ok "systemctl cat ${u} includes FragmentPath ${fragment}"
+    else
+        bad "systemctl cat ${u} does not include FragmentPath ${fragment}"
+    fi
+}
+
 # A failing unit's journal is the only place the reason exists. Record a
 # bounded tail (and the resolved unit file) in the transcript so a failed
 # lane is diagnosable from the uploaded evidence instead of a crash-loop
@@ -1204,7 +1231,8 @@ for u in chv-controlplane chv-agent chv-stord chv-nwd; do
         inactive|failed|unknown|"") ok "${u} stopped" ;;
         *) bad "${u} still ${state} after uninstall" ;;
     esac
-    if [ -e "/etc/systemd/system/${u}.service" ]; then
+    if [ -e "/etc/systemd/system/${u}.service" ] \
+        || [ -e "/usr/lib/systemd/system/${u}.service" ]; then
         bad "${u}.service still present after uninstall"
     else
         ok "${u}.service removed"
@@ -1521,12 +1549,18 @@ elif grep -q 'Persistent CHV data exists' /var/fresh-host-candidate-rerun.log; t
         else
             bad "services failed to restart after package upgrade"
         fi
-        # Record which unit file is actually active: install.sh writes units
-        # to /etc/systemd/system, which shadow the packaged /lib copies on the
-        # documented tarball-install → package-upgrade path. This is expected,
-        # but the evidence must not imply the packaged units were exercised.
+        # Record which unit file is actually active. Since #1078 install.sh
+        # installs into the vendor directory too, so the package upgrade
+        # replaces the same path and no /etc copy may shadow it.
         for u in chv-controlplane chv-agent chv-stord chv-nwd; do
-            record "UNIT_FRAGMENT ${u}=$(systemctl show -p FragmentPath --value "$u" 2>/dev/null || true)"
+            fragment="$(systemctl show -p FragmentPath --value "$u" 2>/dev/null || true)"
+            record "UNIT_FRAGMENT ${u}=${fragment}"
+            check_unit_fragment_source "$u" "$fragment"
+            if [ -e "/etc/systemd/system/${u}.service" ]; then
+                bad "${u}.service has a legacy /etc shadow after package upgrade"
+            else
+                ok "${u}.service has no /etc shadow after package upgrade"
+            fi
         done
         UPGRADED=1
         check_state_preserved "after-package-upgrade"

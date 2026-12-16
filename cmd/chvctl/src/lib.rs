@@ -8,6 +8,11 @@
 //! its CLI surface and behavior are byte-identical to the pre-split
 //! bin-only crate (kubedoio/chv#372 design §4 Option B).
 
+#![allow(
+    clippy::print_stdout,
+    reason = "chvctl is a CLI; stdout is its user-facing output (ADR-009)"
+)]
+
 pub mod client;
 pub mod commands;
 pub mod compat;

@@ -1,3 +1,10 @@
+#![allow(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unwrap_used,
+    reason = "integration test code"
+)]
+
 //! #372 contract-test harness — chvctl's real request path against the
 //! real BFF router (design §4 Option B, adopted 2026-10-06 §5.1 DP1;
 //! PR 1 of the #372 decomposition).

@@ -306,6 +306,10 @@ impl ErrorCode {
     pub const ATTACH_DISK_LIVE_SPEC_UNRESOLVED: &str = "ATTACH_DISK_LIVE_SPEC_UNRESOLVED";
     pub const ATTACH_DISK_LIVE_STATE_UNKNOWN: &str = "ATTACH_DISK_LIVE_STATE_UNKNOWN";
     pub const ATTACH_DISK_NOT_APPLIED: &str = "ATTACH_DISK_NOT_APPLIED";
+    /// #1081: a node-local volume was offered to a VM on another node.
+    /// The BFF/control-plane accept boundary refuses synchronously with
+    /// HTTP 409 and journals no operation.
+    pub const VOLUME_NODE_MISMATCH: &str = "VOLUME_NODE_MISMATCH";
     pub const STALE_GENERATION: &str = "STALE_GENERATION";
     pub const CORE_OPERATION_PENDING: &str = "CORE_OPERATION_PENDING";
     pub const BOOT_DID_NOT_EXECUTE: &str = "BOOT_DID_NOT_EXECUTE";
@@ -466,7 +470,7 @@ impl From<ChvError> for tonic::Status {
                 let mut status = tonic::Status::failed_precondition(reason.clone());
                 status.metadata_mut().insert(
                     REFUSAL_REASON_METADATA_KEY,
-                    STALE_GENERATION_REFUSAL.parse().expect("static ASCII"),
+                    tonic::metadata::MetadataValue::from_static(STALE_GENERATION_REFUSAL),
                 );
                 status
             }
@@ -486,7 +490,7 @@ impl From<ChvError> for tonic::Status {
                 ));
                 status.metadata_mut().insert(
                     REFUSAL_REASON_METADATA_KEY,
-                    CORE_OPERATION_PENDING_MARKER.parse().expect("static ASCII"),
+                    tonic::metadata::MetadataValue::from_static(CORE_OPERATION_PENDING_MARKER),
                 );
                 if let Ok(value) = operation_id.parse() {
                     status

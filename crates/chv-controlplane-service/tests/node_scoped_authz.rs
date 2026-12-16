@@ -1,3 +1,5 @@
+#![allow(clippy::expect_used, reason = "integration test code")]
+
 //! Regression tests for #651: every node-scoped RPC must bind its wire
 //! `node_id` to the mTLS peer identity.
 //!

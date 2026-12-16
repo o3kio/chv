@@ -1,3 +1,10 @@
+#![allow(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unwrap_used,
+    reason = "integration test code"
+)]
+
 //! Loopback proof that the storage-migration receiver's TLS TCP listener
 //! actually enforces mTLS (issue #390), plus the observability contract for
 //! rejected handshakes in both directions (issue #402).

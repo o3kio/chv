@@ -1,0 +1,31 @@
+[Unit]
+Description=CHV Control Plane
+After=network.target
+
+[Service]
+Type=simple
+User=chv
+Group=chv
+ExecStart=/usr/bin/chv-controlplane /etc/chv/controlplane.toml
+# Loads CHV_ENCRYPTION_KEY_FILE=/etc/chv/encryption.key (the dedicated 0600
+# credential key file) from the env compatibility shim. Leading '-' tolerates
+# absence (e.g., before install.sh has run). Legacy hosts whose file still
+# contains CHV_ENCRYPTION_KEY=... keep working until the installer migrates it.
+EnvironmentFile=-/etc/chv/encryption.env
+Restart=on-failure
+RestartSec=5
+KillMode=mixed
+TimeoutStopSec=5
+RuntimeDirectory=chv/controlplane
+StateDirectory=chv
+LogsDirectory=chv
+
+# Security hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/run/chv/controlplane /var/lib/chv
+ReadOnlyPaths=/etc/chv /usr/share/chv
+
+[Install]
+WantedBy=multi-user.target

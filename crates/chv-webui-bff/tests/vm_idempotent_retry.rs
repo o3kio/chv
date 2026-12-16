@@ -1,3 +1,9 @@
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "integration test code"
+)]
+
 //! Integration tests for per-VM idempotency-key retries in the BFF
 //! (`POST /v1/vms/delete`, `POST /v1/vms/resize`).
 //!

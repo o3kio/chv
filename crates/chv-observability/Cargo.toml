@@ -34,3 +34,6 @@ http-body-util = "0.1"
 bytes = "1"
 futures-util = "0.3"
 tower = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,3 +1,9 @@
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "integration test code"
+)]
+
 //! Integration tests for the native alerting API (query/alerts
 //! contract v1, #602 PR-6): `POST /v1/monitoring/{alerts,
 //! alerts/detail, alert-rules, alert-rules/create, alert-rules/update,

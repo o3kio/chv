@@ -212,8 +212,19 @@ count_boots() {
 }
 
 save_console_evidence() {
-    cp "$(vm_console_log "$1")" "${EVIDENCE_DIR}/console-$1-$2.log" 2>/dev/null \
-        || qual_warn "no console.log to save for $1/$2"
+    local vm="$1" label="$2" live rotated
+    live="$(vm_console_log "$vm")"
+    rotated="${live}.last"
+    if [ -f "$live" ]; then
+        cp "$live" "${EVIDENCE_DIR}/console-${vm}-${label}.log" 2>/dev/null \
+            || qual_warn "no console.log to save for ${vm}/${label}"
+    elif [ -f "$rotated" ]; then
+        # Explicit stop rotates the completed session's evidence aside.
+        cp "$rotated" "${EVIDENCE_DIR}/console-${vm}-${label}.log" 2>/dev/null \
+            || qual_warn "no console.log.last to save for ${vm}/${label}"
+    else
+        qual_warn "no console.log or console.log.last to save for ${vm}/${label}"
+    fi
 }
 
 # wait_boot VM_ID — kernel banner then logind lines in the console log.
@@ -726,18 +737,18 @@ qual_info "--- Leg D: stop → tap quiesced, bridge/dnsmasq persist → start �
 
 VM1_TAP_BEFORE_D="$VM1_TAP"
 qual_chvctl vm stop "$VM1_ID" >/dev/null || qual_die "vm stop failed for ${VM1_ID}"
-# --no-shutdown contract: the guest reaches a terminal state and the VMM
-# is RETAINED; DeleteVm is what stops it. Waiting for CH exit here is the
-# stale pre-contract expectation that made this leg time out for 240 s.
-wait_vm_guest_stopped "$VM1_ID" || qual_error "vm ${VM1_ID} did not reach a terminal guest state"
-pgrep -f "(^|/)cloud-hypervisor( |$).*vms/${VM1_ID}" >/dev/null 2>&1 \
-    && qual_pass "VMM retained after graceful stop (${VM1_ID}; delete is what stops it)" \
-    || qual_error "FORBIDDEN: VMM exited on graceful stop (contract: retained until delete)"
-[ "$(count_cloud_hypervisor_processes)" -eq 2 ] \
-    && qual_pass "2 CH processes remain after stop (qual-net-1 retained + qual-net-2 running)" \
-    || qual_error "FORBIDDEN: expected 2 CH processes after stop, found $(count_cloud_hypervisor_processes)"
+# Explicit StopVm: the guest powers off first, then the agent terminates the
+# `--no-shutdown` VMM and removes its runtime entry (#1079). `--no-shutdown`
+# only preserves a VMM after a GUEST-initiated poweroff.
+wait_vm_guest_stopped "$VM1_ID" || qual_error "vm ${VM1_ID} did not converge to VMM absence"
+vm_ch_gone "$VM1_ID" \
+    && qual_pass "VMM gone after explicit stop (${VM1_ID})" \
+    || qual_error "FORBIDDEN: VMM survived explicit stop (${VM1_ID})"
+[ "$(count_cloud_hypervisor_processes)" -eq 1 ] \
+    && qual_pass "only qual-net-2's CH remains after qual-net-1 stop" \
+    || qual_error "FORBIDDEN: expected 1 CH process after stop, found $(count_cloud_hypervisor_processes)"
 if [ -n "$VM1_TAP_BEFORE_D" ] && ip link show "$VM1_TAP_BEFORE_D" >/dev/null 2>&1; then
-    qual_info "tap ${VM1_TAP_BEFORE_D} persists after stop (kernel link; carrier drops with the CH side)"
+    qual_info "tap ${VM1_TAP_BEFORE_D} persists after stop (kernel link; carrier drops with the VMM)"
     ip link show "$VM1_TAP_BEFORE_D" | grep -q "NO-CARRIER" \
         && qual_pass "tap carrier down after stop (detached from the guest)" \
         || qual_warn "tap ${VM1_TAP_BEFORE_D} still has carrier after stop"
@@ -859,12 +870,13 @@ qual_info "--- Leg E: stop+delete VMs → network delete (orphan-row block N4, n
 
 for vm in "$VM1_ID" "$VM2_ID" "$VM3_ID"; do
     qual_chvctl vm stop "$vm" >/dev/null 2>&1 || true
-    wait_vm_guest_stopped "$vm" || qual_error "vm ${vm} did not reach a terminal guest state"
+    wait_vm_guest_stopped "$vm" || qual_error "vm ${vm} did not converge to VMM absence"
     qual_chvctl vm delete "$vm" >/dev/null 2>&1 \
         && qual_pass "vm ${vm} deleted" \
         || qual_error "vm delete failed for ${vm}"
-    # Delete (not stop) is what reaps the retained VMM.
-    wait_for "vm ${vm}: CH process exited after delete" 90 vm_ch_gone "$vm" \
+    # Explicit stop already reaped the VMM; delete cleans the residual
+    # runtime artifacts and must not leave a process behind.
+    wait_for "vm ${vm}: CH process absent after delete" 90 vm_ch_gone "$vm" \
         || qual_error "FORBIDDEN: CH process still alive after delete for ${vm}"
 done
 [ "$(count_cloud_hypervisor_processes)" -eq 0 ] \

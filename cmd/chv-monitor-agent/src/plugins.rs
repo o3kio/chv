@@ -657,7 +657,9 @@ async fn execute(manifest: &PluginManifest, executable: &Path) -> ExecOutcome {
         Ok(child) => child,
         Err(e) => return ExecOutcome::Failed(format!("plugin failed to start: {e}")),
     };
-    let mut stdout = child.stdout.take().expect("stdout is piped");
+    let Some(mut stdout) = child.stdout.take() else {
+        return ExecOutcome::Failed("plugin stdout pipe is unavailable".to_string());
+    };
     let cap = manifest.max_output_bytes;
     let result = tokio::time::timeout(Duration::from_secs(manifest.timeout_seconds), async {
         let mut out = Vec::new();
@@ -730,6 +732,9 @@ async fn execute(manifest: &PluginManifest, executable: &Path) -> ExecOutcome {
 /// guarantee). The child is reaped by the caller afterwards.
 fn kill_process_group(child: &mut Child) {
     let Some(pid) = child.id() else { return };
+    // SAFETY: `kill` has no pointer arguments or memory-safety preconditions.
+    // The child was spawned as a process-group leader, so its ID addresses
+    // the plugin's process group for this intentional cleanup signal.
     let rc = unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
     if rc != 0 {
         tracing::warn!(pid, "failed to SIGKILL the plugin process group");
@@ -868,6 +873,7 @@ mod tests {
     /// not root-owned, which is itself the rejection path. This euid
     /// gate replaces any bypass flag in production code.
     fn running_as_root() -> bool {
+        // SAFETY: `geteuid` takes no arguments and only reads process state.
         let euid = unsafe { libc::geteuid() };
         euid == 0
     }

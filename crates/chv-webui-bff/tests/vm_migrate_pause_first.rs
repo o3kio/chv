@@ -1,3 +1,9 @@
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "integration test code"
+)]
+
 //! BFF route tests for the vm-mutate migrate action's `pause_first`
 //! field (issue #394, Option C; fail-closed gate per issue #656) — the
 //! API-boundary discipline of stop-the-world migration.

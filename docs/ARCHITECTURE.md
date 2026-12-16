@@ -6,23 +6,27 @@ This document describes the high-level architecture of CHV, the boundaries betwe
 
 CHV is a Linux-first, cloud-image-first virtualization platform. It targets sovereign private cloud and edge environments. Operators get full control over the hypervisor stack without the operational complexity of OpenStack or the licensing cost of VMware vSphere. VMs run on Cloud Hypervisor (the VMM); the binary is `cloud-hypervisor`.
 
-The currently shipped CHV runtime is built around four binaries. Volvisor is
-the selected storage target; its node service has not yet been integrated into
-CHV releases.
+The host runtime has four daemons: `chv-controlplane`, `chv-agent`, `chv-stord`,
+and `chv-nwd`. The release tarball also carries the `chvctl` management CLI.
+A separate optional guest package ships `chv-monitor-agent`. Volvisor is the
+selected storage target; its `volvisord` node service has not been integrated
+into CHV releases.
 
 | Binary | Responsibility | Runtime | Status |
 |--------|---------------|---------|--------|
-| `chv-controlplane` | Orchestration, desired-state management, node enrollment, Web UI BFF | Control-plane host | Shipped |
-| `chv-agent` | VM lifecycle, Cloud Hypervisor runtime, serial console, local telemetry | Hypervisor host | Shipped |
-| `volvisord` | Provider records, capabilities, capacity/health and storage lifecycle | Hypervisor host, called through `chv-agent` | Selected target; integration pending |
-| `chv-stord` | Current storage path; retained for existing volumes during the Volvisor transition | Hypervisor host (sidecar to agent) | Shipped; current implementation |
-| `chv-nwd` | Network topology, bridges, firewall/NAT, DHCP, DNS | Hypervisor host (sidecar to agent) | Shipped |
+| `chv-controlplane` | Orchestration, desired-state management, node enrollment, Web UI BFF | Control-plane host | Shipped host daemon |
+| `chv-agent` | VM lifecycle, Cloud Hypervisor runtime, serial console, local telemetry | Hypervisor host | Shipped host daemon |
+| `chv-stord` | Current storage path; retained for existing volumes during the Volvisor transition | Hypervisor host (sidecar to agent) | Shipped host daemon; current implementation |
+| `chv-nwd` | Network topology, bridges, firewall/NAT, DHCP, DNS | Hypervisor host (sidecar to agent) | Shipped host daemon |
+| `chvctl` | CLI client for the BFF/API | Operator or management host | Shipped in the release tarball and standalone package |
+| `chv-monitor-agent` | Optional read-only guest metrics and identity enrollment | Inside a Linux guest VM; never on the host | Shipped as a separate optional guest package |
+| `volvisord` | Provider records, capabilities, capacity/health and storage lifecycle | Hypervisor host, called through `chv-agent` | Selected target; **not shipped or integrated** |
 
 ## Architectural Boundaries
 
 ### Control Plane ↔ Agent
 
-- **Only `chv-agent` is reachable from the control plane.** In the shipped single-host topology the control-plane → agent hop is gRPC over a local Unix-domain socket (`0600`), authenticated per request with the control plane's agent bearer token (`x-chv-agent-token`) checked before any handler runs and gated by Unix peer-UID verification (`SO_PEERCRED`). The control plane has one token and sends it to every agent it serves, so those agents share it; per-node tokens are future ADR-029 work. Remote control-plane → agent gRPC over mTLS is design-only (ADR-029) and is not implemented. The separately exposed control-plane management API remains mTLS-protected.
+- **Only `chv-agent` is reachable from the control plane.** The single-host path is gRPC over a local Unix-domain socket (`0600`), authenticated per request with the control plane's agent bearer token (`x-chv-agent-token`) checked before any handler runs and gated by Unix peer-UID verification (`SO_PEERCRED`). The control plane has one token and sends it to every agent it serves, so those agents share it. The multi-host path uses a learned `NodeEndpoint::Tcp` and `NodeClient::connect_tcp`: mTLS with the node identity pinned to the node id, a dedicated control-plane client CA, and revocation checks. The agent loads its managed node-server identity and serves the TCP listener through `AgentServer::serve_tcp`. This transport is code-supported and lab-exercised, not qualified or supported. The separately exposed control-plane management API remains mTLS-protected.
 - **Per-purpose secrets.** User session JWTs, console JWTs, the agent bearer token, and credential encryption use distinct keys under `[secrets]`; they are never the single shared `jwt_secret` (which remains only the legacy migration master). See [ADR-002](./specs/adr/002-control-plane-boundary.md#secret-separation-662).
 - The control plane owns **desired state**; the agent owns **observed state** and converges toward desired state.
 See ADR-002: [Control Plane to Node Boundary](./specs/adr/002-control-plane-boundary.md)
@@ -49,7 +53,7 @@ See ADR-001: [Node Runtime Split](./specs/adr/001-node-runtime-split.md)
 - The browser talks **only** to the control-plane backend-for-frontend (BFF) HTTP service (`chv-webui-bff`).
 - Direct browser access to `chv-agent`, Volvisor, `chv-stord`, `chv-nwd`, or Cloud Hypervisor APIs is forbidden.
 
-See ADR-002-WebUI: [WebUI Architecture Boundary](./specs/adr/002-webui-architecture-boundary.md)
+See ADR-044: [WebUI Architecture Boundary](./specs/adr/044-webui-architecture-boundary.md)
 
 ## Data Flow
 
@@ -165,6 +169,13 @@ explicitly marked as legacy-owned. Volvisor-backed volumes use advertised
 capabilities and fail closed when a requested class or policy is unavailable.
 The Web UI and `chvctl` continue to call CHV APIs; Volvisor is not a second
 tenant-facing control plane.
+
+Per-class support lifetimes and owners, the interim `nfs` sunset (including
+its proposed 2027-12-31 calendar backstop), the stord iSCSI/Ceph disposition,
+and the gate for starting Volvisor integration relative to cluster-1.0 are
+consolidated in
+[ADR-049](./specs/adr/049-storage-class-roadmap.md). That record is roadmap
+policy, not qualification evidence.
 
 The former storage-VM / NBD model remains rejected for the native-local
 foreground path.
@@ -286,7 +297,7 @@ Status values: `healthy` (all pass), `degraded` (DB pass but agent issues), `unh
 | Backend | Backup/DR: **not implemented — API/UI hard-fenced (`501 NOT_IMPLEMENTED`)**; tenant-data protection is the operator's responsibility | P2 |
 | Backend | Concurrent-write disk migration unproven (issue #394); control-plane-orchestrated migration path unqualified | P1 |
 | Backend | iSCSI and Ceph RBD storage backend adapters planned, not production-complete | P2 |
-| UI | Some components still exceed 300 lines (`vms/[id]/+page.svelte` at 325, `SidebarNav.svelte` at 346) | P2 |
+| UI | 23 legacy `.svelte` components remain above 300 lines (largest: `login/+page.svelte` at 385, `FilterBar.svelte` at 373). The issue #1053 targets are all below the limit; `npm run check` runs `scripts/check-svelte-size.mjs`, which rejects new violations and growth of allow-listed legacy files | P2 |
 
 ## Technology Choices
 

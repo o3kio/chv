@@ -563,6 +563,12 @@ fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
     }
 }
 
+fn effective_uid() -> u32 {
+    // SAFETY: `geteuid` takes no arguments, has no preconditions, and only
+    // reads the calling process's effective user ID.
+    unsafe { libc::geteuid() }
+}
+
 fn validate_paths(paths: &StartupPaths) -> Result<()> {
     let parents = [
         safe_parent(&paths.node_cache)?,
@@ -572,7 +578,7 @@ fn validate_paths(paths: &StartupPaths) -> Result<()> {
     for parent in parents {
         let metadata = fs::symlink_metadata(&parent).map_err(|source| io_error(&parent, source))?;
         if !metadata.file_type().is_dir()
-            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.uid() != effective_uid()
             || (metadata.permissions().mode() & 0o777 != 0o700
                 && metadata.permissions().mode() & 0o777 != 0o750)
         {
@@ -659,7 +665,7 @@ fn normalize(path: &Path) -> Result<PathBuf> {
 }
 
 fn validate_owner_file(path: &Path, metadata: &fs::Metadata) -> Result<()> {
-    if metadata.uid() != unsafe { libc::geteuid() }
+    if metadata.uid() != effective_uid()
         || metadata.permissions().mode() & 0o077 != 0
         || metadata.nlink() != 1
     {
@@ -1461,7 +1467,7 @@ mod tests {
         let mut service = OperationService::create_migration_target(&paths.core_database).unwrap();
         let host = cellhv_core_types::HostIdentity {
             id: cellhv_core_types::HostId::new("node-a").unwrap(),
-            resource_version: cellhv_core_types::ResourceVersion::new(1).unwrap(),
+            resource_version: cellhv_core_types::ResourceVersion::ONE,
         };
         service
             .import_legacy_snapshot(SOURCE_NAME, &checksum, &host, &[])

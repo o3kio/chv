@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, reason = "integration test code")]
+
 //! Handler-level integration tests for the ADR-021 stretched-L2 fabric path.
 //!
 //! These tests drive the real tonic UDS server (`NetworkServer`) with a

@@ -1,0 +1,85 @@
+[Unit]
+Description=CHV Node Agent
+After=network.target chv-controlplane.service chv-stord.service chv-nwd.service
+Wants=chv-stord.service chv-nwd.service
+
+[Service]
+Type=simple
+User=chv
+Group=chv
+UMask=002
+ExecStartPre=+/usr/bin/install -d -m 0700 -o chv -g chv /run/chv/core /var/lib/chv/agent /var/lib/chv/cache
+# The supervised sidecars create their sockets under /run/chv, but the
+# agent is unprivileged and /run/chv itself is root-owned: without these
+# explicit dirs every boot after the first fails with EACCES and the node
+# stays Failed.
+ExecStartPre=+/usr/bin/install -d -m 0775 -o chv -g chv /run/chv/stord /run/chv/nwd
+# /run/netns is chv-nwd's mount-namespace anchor and must keep the ownership
+# the shipped tmpfiles entry pins (root:chv 0770; the install.sh qual leg
+# asserts "CHECK /run/netns 770 root:chv"). Recreating it as chv:chv 0775
+# here would hand the service user ownership of a root-owned anchor and break
+# that contract on every boot, so it keeps its own root-owned line.
+ExecStartPre=+/usr/bin/install -d -m 0770 -o root -g chv /run/netns
+ExecStart=/usr/bin/chv-agent /etc/chv/agent.toml
+# UMask protects Core state. chv-agent explicitly sets its legacy API socket
+# mode after bind; no timing-dependent unit chmod is required.
+Restart=on-failure
+RestartSec=5
+# VMs outlive the agent by design: cloud-hypervisor is a child of this unit,
+# and the restarted agent adopts the living VMM through its API socket.
+# `KillMode=process` kills only the agent on stop/restart; `mixed` (the
+# previous setting) sends SIGKILL to the whole cgroup as soon as the main
+# process exits, which killed every running VM on `systemctl restart
+# chv-agent`. Stopping this unit therefore leaves running VMs running — stop
+# the VMs through the API if that is the intent.
+KillMode=process
+# The agent's core executor drains in-flight journal operations for up to
+# CORE_EXECUTOR_DRAIN_BUDGET (60s) on SIGTERM before it marks anything
+# restart-interrupted. SIGKILL before that budget elapses strands in-flight
+# operations in the journal (the primary operator-triggerable
+# InspectRequired path on `systemctl restart`) — so the stop timeout must
+# exceed the drain budget with margin.
+TimeoutStopSec=75
+# Nested, not the parent: `RuntimeDirectory=chv` made systemd remove
+# /run/chv recursively on every stop/restart, unlinking the separately
+# managed chv-stord/chv-nwd sockets while those daemons kept running. The
+# supervisor then could not adopt them, double-spawned duplicates that died
+# on the already-bound metrics ports, and the node stayed Failed. Only the
+# agent's own directory may be removed by the agent's lifecycle.
+RuntimeDirectory=chv/agent
+RuntimeDirectoryMode=0775
+StateDirectory=chv/agent
+StateDirectoryMode=0700
+LogsDirectory=chv
+
+# Device access for KVM and the VM NIC. Any DeviceAllow entry switches the
+# unit to a closed device cgroup, so every device Cloud Hypervisor opens as a
+# child must be listed: /dev/kvm for the guest CPU and /dev/net/tun for each
+# virtio-net device. Without the tun entry every vm.boot fails with
+# "Couldn't open /dev/net/tun: Operation not permitted" and the VM runs with no
+# NIC (rc.6 blocker B1).
+DeviceAllow=/dev/kvm rw
+DeviceAllow=/dev/net/tun rw
+SupplementaryGroups=kvm
+
+# Security hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/run/chv /var/lib/chv
+ReadOnlyPaths=/etc/chv /usr/bin
+# Sharing an NFS export (cluster-1.0 `nfs` class) needs the mount point
+# writable inside this sandbox. There is no default mount path, so the
+# operator adds a drop-in instead of editing this unit:
+#   /etc/systemd/system/chv-agent.service.d/nfs-mount.conf
+#   [Service]
+#   ReadWritePaths=/mnt/chv-shared
+# The same path must be added for chv-stord. See
+# docs/specs/cluster/nfs-shared-storage-spec.md §5.4.1.
+
+# Legacy cleanup retains its established behavior. Only the native Core
+# listener uses inode-safe cleanup. The persistent Core lease is never removed.
+ExecStopPost=-/bin/rm -f /run/chv/agent/api.sock
+
+[Install]
+WantedBy=multi-user.target

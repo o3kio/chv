@@ -27,8 +27,9 @@ use crate::cache::NodeCache;
 use cellhv_core_types::VmDefinition;
 use chv_agent_runtime_ch::process::VmRuntimeLiveness;
 use chv_errors::ChvError;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
-use tracing::warn;
+use tracing::{debug, warn};
 
 /// Stable [`crate::cache::RetiredVmFragment::reason`] for the startup path.
 pub const RETIREMENT_REASON_AUTHORITY_UNKNOWN: &str = "authority_unknown";
@@ -95,6 +96,166 @@ pub struct RetiredVmSummary {
     pub generation: String,
     pub reason: String,
 }
+
+/// Why a projection-less runtime directory was left in the live `vms/`
+/// namespace. Every variant is a fail-closed skip: the directory is never
+/// removed or modified.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectionlessSkip {
+    /// The entry name is not a safe single-component VM id.
+    InvalidName { name: String },
+    /// The entry is a symlink. It is never followed.
+    Symlink { name: String },
+    /// The entry is neither a directory nor a symlink (for example a file).
+    NotADirectory { name: String },
+    /// The entry could not be inspected (fail closed).
+    UnreadableEntry { name: String, reason: String },
+    /// The id is still in the cache projection; the fragment-retirement path
+    /// owns it, not this reconciliation.
+    AlreadyProjected { vm_id: String },
+    /// Startup adoption already tracks the id. It is not projection-less.
+    Adopted { vm_id: String },
+    /// The Core authority knows the id.
+    AuthorityKnown { vm_id: String },
+    /// The Core authority retains a delete tombstone for the id. Normal
+    /// Core-managed deletion leaves the runtime directory and volume backing
+    /// in place (#792/#974); it is not an orphan.
+    RetainedAfterDelete { vm_id: String },
+    /// A dead adopted entry could not be released from the adapter map, so
+    /// the directory was left in place rather than leaving stale state
+    /// pointing at a renamed directory.
+    StaleAdoptedEntry { vm_id: String, pid: u32 },
+    /// A non-terminal journal operation still targets the id.
+    NonTerminalOperation { vm_id: String },
+    /// The non-terminal-operation query failed; absence could not be proven.
+    AuthorityReadFailed { vm_id: String, error: String },
+    /// A live VMM owns the runtime directory's api socket.
+    LiveVmm { vm_id: String, pid: u32 },
+    /// The `/proc` liveness scan could not complete.
+    LivenessUnreadable { vm_id: String, reason: String },
+    /// The quarantine helper refused to move the directory.
+    QuarantineSkipped {
+        vm_id: String,
+        outcome: QuarantineOutcome,
+    },
+    /// The quarantine rename failed.
+    QuarantineFailed { vm_id: String, error: String },
+}
+
+/// Startup-owned ids that must not be treated as projection-less orphans.
+///
+/// The four classes are deliberately distinct: a cache projection or live
+/// adoption owns its directory, a dead adopted entry may be reclaimed only
+/// after the guards pass and its stale map entry is released, and a deleted
+/// VM's tombstone means the #792/#974 retention contract still owns the
+/// runtime directory and volume backing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProjectionlessProtection {
+    /// Pre-rebuild cache projection keys (fragment retirement owns them).
+    pub projected_vm_ids: BTreeSet<String>,
+    /// Live or liveness-unknown startup-adoption entries.
+    pub adopted_vm_ids: BTreeSet<String>,
+    /// Dead `Adopted(pid)` entries eligible for guarded reclamation.
+    pub dead_adopted_vm_pids: BTreeMap<String, u32>,
+    /// VM ids whose authority row is a delete tombstone (#792/#974).
+    pub retained_deleted_vm_ids: BTreeSet<String>,
+}
+
+/// Result of one projection-less runtime directory reconciliation pass.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProjectionlessReconcileOutcome {
+    /// Directories moved into `orphaned-vms/` (same-filesystem rename).
+    pub quarantined: Vec<QuarantineOutcome>,
+    /// Entries deliberately left in place, with the fail-closed reason.
+    pub skipped: Vec<ProjectionlessSkip>,
+}
+
+/// What `read_dir` observed for one direct child of the runtime `vms/` root.
+/// Kept separate from the guard logic so the warning contract for anomalous
+/// entries is testable without depending on a filesystem race.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ObservedEntry {
+    Directory,
+    InvalidName,
+    Symlink,
+    NotADirectory,
+    Unreadable(String),
+}
+
+/// Charge one warning against the pass budget. The suppression summary is
+/// emitted separately after all entries are processed.
+fn bounded_projectionless_warn(
+    warning_budget: &mut usize,
+    suppressed_warnings: &mut usize,
+    emit: impl FnOnce(),
+) {
+    if *warning_budget > 0 {
+        *warning_budget -= 1;
+        emit();
+    } else {
+        *suppressed_warnings += 1;
+    }
+}
+
+/// Record the fail-closed skip for an anomalous (non-directory) entry and
+/// emit its warning even when no directory is quarantined in this pass.
+fn record_projectionless_anomaly(
+    name: String,
+    entry: ObservedEntry,
+    warning_budget: &mut usize,
+    suppressed_warnings: &mut usize,
+) -> ProjectionlessSkip {
+    let skip = match entry {
+        ObservedEntry::Directory => unreachable!("directories are candidates, not anomalies"),
+        ObservedEntry::InvalidName => ProjectionlessSkip::InvalidName { name },
+        ObservedEntry::Symlink => ProjectionlessSkip::Symlink { name },
+        ObservedEntry::NotADirectory => ProjectionlessSkip::NotADirectory { name },
+        ObservedEntry::Unreadable(reason) => ProjectionlessSkip::UnreadableEntry { name, reason },
+    };
+    bounded_projectionless_warn(warning_budget, suppressed_warnings, || match &skip {
+        ProjectionlessSkip::InvalidName { name } => {
+            warn!(
+                name = %name,
+                "ignoring projection-less runtime entry with an unsafe VM-id name"
+            );
+        }
+        ProjectionlessSkip::Symlink { name } => {
+            warn!(
+                name = %name,
+                "ignoring projection-less runtime entry because it is a symlink"
+            );
+        }
+        ProjectionlessSkip::NotADirectory { name } => {
+            warn!(
+                name = %name,
+                "ignoring projection-less runtime entry because it is not a directory"
+            );
+        }
+        ProjectionlessSkip::UnreadableEntry { name, reason } => {
+            warn!(
+                name = %name,
+                %reason,
+                "ignoring projection-less runtime entry because it could not be inspected"
+            );
+        }
+        _ => unreachable!("only anomalous entries are recorded here"),
+    });
+    skip
+}
+
+fn warn_projectionless_suppressed(suppressed_warnings: usize) {
+    if suppressed_warnings > 0 {
+        warn!(
+            suppressed = suppressed_warnings,
+            "additional projection-less runtime directory warnings were suppressed"
+        );
+    }
+}
+
+/// Bound on per-directory warnings from one reconciliation pass. A runtime
+/// root with many anomalous entries must not be able to flood the journal on
+/// every restart; the remainder is reported as one summary.
+const MAX_PROJECTIONLESS_WARNINGS: usize = 32;
 
 /// Result of one startup projection rebuild.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -359,6 +520,359 @@ async fn persist(cache: &NodeCache, cache_path: &Path) {
     }
 }
 
+/// Reconcile runtime directories that never made it into the NodeCache
+/// projection (#1070 residual).
+///
+/// A directory can exist under `vms/` while the cache has no entry for it:
+/// the create crashed before the projection was persisted, or the directory
+/// is empty / has no parseable `ch.pid`, so [`chv_agent_runtime_ch`] adoption
+/// skips it. Fragment retirement cannot see such an id because it starts from
+/// cache keys. This pass starts from the runtime directory instead.
+///
+/// It is startup-only and fail-closed:
+/// - only direct children of `vms_root` whose names are safe VM-id components
+///   are considered; the `vms/` root itself must be a real directory (a
+///   symlink is not followed), and symlinked/non-directory entries are
+///   skipped;
+/// - the Core authority must have listed its VMs successfully (the caller
+///   passes that snapshot) and must not contain the id;
+/// - the id must be absent from the pre-rebuild projection, from the set of
+///   live/liveness-unknown startup-adoption entries, and from the authority's
+///   retained delete tombstones (#792/#974), so this never races adoption or
+///   normal delete retention;
+/// - a dead `Adopted(pid)` entry is eligible only after those guards plus the
+///   non-terminal-operation and real `/proc` liveness guards, and its stale
+///   adapter-map entry must be released before the rename;
+/// - the non-terminal-operation query must succeed and answer `false`;
+/// - the real `/proc` VMM probe must answer [`VmRuntimeLiveness::None`];
+/// - the existing [`quarantine_orphan_vm_dir`] performs the same-filesystem
+///   rename, including its mtime guard against creates that raced agent
+///   startup. There is no unlink/delete path.
+///
+/// Each directory is decided independently: a refusal leaves that directory
+/// untouched and does not block reclamation of unrelated orphans. A
+/// successful pass is idempotent — the moved directory is no longer under
+/// `vms/`, so the next start has nothing to do.
+pub fn reconcile_projectionless_runtime_dirs_at_startup<A, L, R>(
+    authority_vms: &[VmDefinition],
+    protection: &ProjectionlessProtection,
+    has_non_terminal_operation: A,
+    probe_liveness: L,
+    release_stale_adopted: R,
+    vms_root: &Path,
+    agent_started_unix_ms: i64,
+) -> ProjectionlessReconcileOutcome
+where
+    A: Fn(&str) -> Result<bool, ChvError>,
+    L: Fn(&Path) -> VmRuntimeLiveness,
+    R: Fn(&str, u32) -> bool,
+{
+    reconcile_projectionless_runtime_dirs_at_startup_with(
+        authority_vms,
+        protection,
+        has_non_terminal_operation,
+        probe_liveness,
+        release_stale_adopted,
+        quarantine_orphan_vm_dir,
+        vms_root,
+        agent_started_unix_ms,
+        chv_common::now_unix_ms(),
+    )
+}
+
+/// Implementation with injectable quarantine and stale-adoption release steps
+/// so rename failures, the too-new skip, and stale-map handling are
+/// deterministic in tests.
+#[allow(clippy::too_many_arguments)]
+fn reconcile_projectionless_runtime_dirs_at_startup_with<A, L, R, Q>(
+    authority_vms: &[VmDefinition],
+    protection: &ProjectionlessProtection,
+    has_non_terminal_operation: A,
+    probe_liveness: L,
+    release_stale_adopted: R,
+    quarantine: Q,
+    vms_root: &Path,
+    agent_started_unix_ms: i64,
+    now_unix_ms: i64,
+) -> ProjectionlessReconcileOutcome
+where
+    A: Fn(&str) -> Result<bool, ChvError>,
+    L: Fn(&Path) -> VmRuntimeLiveness,
+    R: Fn(&str, u32) -> bool,
+    Q: Fn(&Path, &str, i64, i64) -> Result<Option<QuarantineOutcome>, ChvError>,
+{
+    let mut outcome = ProjectionlessReconcileOutcome::default();
+
+    // Never follow a symlinked `vms/` root: the runtime layout is
+    // agent-owned, and a symlink here would let a local writer redirect the
+    // enumeration (and the rename) outside the runtime root.
+    match std::fs::symlink_metadata(vms_root) {
+        Ok(metadata) if metadata.file_type().is_dir() => {}
+        Ok(_) => {
+            warn!(
+                path = %vms_root.display(),
+                "skipping projection-less runtime reconciliation: vms root is not a real directory"
+            );
+            return outcome;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return outcome,
+        Err(error) => {
+            warn!(
+                path = %vms_root.display(),
+                %error,
+                "skipping projection-less runtime reconciliation: cannot stat the vms root"
+            );
+            return outcome;
+        }
+    }
+    let entries = match std::fs::read_dir(vms_root) {
+        Ok(entries) => entries,
+        Err(error) => {
+            warn!(
+                path = %vms_root.display(),
+                %error,
+                "skipping projection-less runtime reconciliation: cannot read the vms root"
+            );
+            return outcome;
+        }
+    };
+
+    let mut observed = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                observed.push((
+                    "<unknown>".to_string(),
+                    ObservedEntry::Unreadable(error.to_string()),
+                ));
+                continue;
+            }
+        };
+        let raw_name = entry.file_name();
+        let Some(name) = raw_name.to_str() else {
+            observed.push((
+                raw_name.to_string_lossy().to_string(),
+                ObservedEntry::InvalidName,
+            ));
+            continue;
+        };
+        if !safe_vm_component(name) {
+            observed.push((name.to_string(), ObservedEntry::InvalidName));
+            continue;
+        }
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(error) => {
+                observed.push((
+                    name.to_string(),
+                    ObservedEntry::Unreadable(error.to_string()),
+                ));
+                continue;
+            }
+        };
+        // `DirEntry::file_type` does not traverse symlinks, so a symlink to a
+        // directory is not a directory here and is never followed.
+        let observed_entry = if file_type.is_symlink() {
+            ObservedEntry::Symlink
+        } else if file_type.is_dir() {
+            ObservedEntry::Directory
+        } else {
+            ObservedEntry::NotADirectory
+        };
+        observed.push((name.to_string(), observed_entry));
+    }
+    // `read_dir` order is filesystem-dependent; sort so guard evaluation,
+    // logging, and tests are deterministic.
+    observed.sort_by(|left, right| left.0.cmp(&right.0));
+
+    let mut warning_budget = MAX_PROJECTIONLESS_WARNINGS;
+    let mut suppressed_warnings = 0_usize;
+    macro_rules! bounded_warn {
+        ($($arg:tt)*) => {
+            if warning_budget > 0 {
+                warning_budget -= 1;
+                warn!($($arg)*);
+            } else {
+                suppressed_warnings += 1;
+            }
+        };
+    }
+
+    let mut candidates = Vec::new();
+    for (name, observed_entry) in observed {
+        match observed_entry {
+            ObservedEntry::Directory => candidates.push(name),
+            anomaly => outcome.skipped.push(record_projectionless_anomaly(
+                name,
+                anomaly,
+                &mut warning_budget,
+                &mut suppressed_warnings,
+            )),
+        }
+    }
+
+    let authority_ids: HashSet<&str> = authority_vms
+        .iter()
+        .map(|definition| definition.id.as_str())
+        .collect();
+
+    for vm_id in candidates {
+        if authority_ids.contains(vm_id.as_str()) {
+            debug!(
+                vm_id = %vm_id,
+                "projection-less runtime directory is authority-known; leaving it in place"
+            );
+            outcome
+                .skipped
+                .push(ProjectionlessSkip::AuthorityKnown { vm_id });
+            continue;
+        }
+        if protection.retained_deleted_vm_ids.contains(&vm_id) {
+            debug!(
+                vm_id = %vm_id,
+                "runtime directory belongs to a normally deleted VM retained by the #792/#974 contract; leaving it in place"
+            );
+            outcome
+                .skipped
+                .push(ProjectionlessSkip::RetainedAfterDelete { vm_id });
+            continue;
+        }
+        if protection.projected_vm_ids.contains(&vm_id) {
+            debug!(
+                vm_id = %vm_id,
+                "runtime directory belongs to the cache projection; leaving it to fragment retirement"
+            );
+            outcome
+                .skipped
+                .push(ProjectionlessSkip::AlreadyProjected { vm_id });
+            continue;
+        }
+        if protection.adopted_vm_ids.contains(&vm_id) {
+            debug!(
+                vm_id = %vm_id,
+                "runtime directory was adopted by a live or liveness-unknown VMM; leaving it in place"
+            );
+            outcome.skipped.push(ProjectionlessSkip::Adopted { vm_id });
+            continue;
+        }
+        let dead_adopted_pid = protection.dead_adopted_vm_pids.get(&vm_id).copied();
+        match has_non_terminal_operation(&vm_id) {
+            Ok(false) => {}
+            Ok(true) => {
+                bounded_warn!(
+                    vm_id = %vm_id,
+                    "leaving a projection-less runtime directory in place: a non-terminal operation targets it"
+                );
+                outcome
+                    .skipped
+                    .push(ProjectionlessSkip::NonTerminalOperation { vm_id });
+                continue;
+            }
+            Err(error) => {
+                bounded_warn!(
+                    vm_id = %vm_id,
+                    %error,
+                    "leaving a projection-less runtime directory in place: cannot read non-terminal operations"
+                );
+                outcome
+                    .skipped
+                    .push(ProjectionlessSkip::AuthorityReadFailed {
+                        vm_id,
+                        error: error.to_string(),
+                    });
+                continue;
+            }
+        }
+
+        let vm_dir = vms_root.join(&vm_id);
+        match probe_liveness(&vm_dir) {
+            VmRuntimeLiveness::None => {}
+            VmRuntimeLiveness::Found(pid) => {
+                bounded_warn!(
+                    vm_id = %vm_id,
+                    pid,
+                    "leaving a projection-less runtime directory in place: a live VMM owns it"
+                );
+                outcome
+                    .skipped
+                    .push(ProjectionlessSkip::LiveVmm { vm_id, pid });
+                continue;
+            }
+            VmRuntimeLiveness::Unreadable(reason) => {
+                bounded_warn!(
+                    vm_id = %vm_id,
+                    %reason,
+                    "leaving a projection-less runtime directory in place: VMM liveness is unknown"
+                );
+                outcome
+                    .skipped
+                    .push(ProjectionlessSkip::LivenessUnreadable { vm_id, reason });
+                continue;
+            }
+        }
+
+        // A dead adopted entry must not be allowed to point at a directory
+        // that is about to be renamed. Release it only after the authority,
+        // journal, and liveness guards above; a failed release is fail-closed.
+        if let Some(pid) = dead_adopted_pid {
+            if !release_stale_adopted(&vm_id, pid) {
+                bounded_warn!(
+                    vm_id = %vm_id,
+                    pid,
+                    "leaving a projection-less runtime directory in place: the stale adopted VMM entry could not be released"
+                );
+                outcome
+                    .skipped
+                    .push(ProjectionlessSkip::StaleAdoptedEntry { vm_id, pid });
+                continue;
+            }
+        }
+
+        match quarantine(vms_root, &vm_id, agent_started_unix_ms, now_unix_ms) {
+            Ok(Some(QuarantineOutcome::Moved { from, to })) => {
+                bounded_warn!(
+                    vm_id = %vm_id,
+                    from = %from.display(),
+                    to = %to.display(),
+                    "quarantined projection-less VM runtime directory"
+                );
+                outcome
+                    .quarantined
+                    .push(QuarantineOutcome::Moved { from, to });
+            }
+            Ok(None) => {
+                // The directory disappeared between enumeration and rename:
+                // it is absent, which is the desired end state.
+            }
+            Ok(Some(skip_outcome)) => {
+                bounded_warn!(
+                    vm_id = %vm_id,
+                    outcome = ?skip_outcome,
+                    "leaving a projection-less runtime directory in place: quarantine was skipped"
+                );
+                outcome.skipped.push(ProjectionlessSkip::QuarantineSkipped {
+                    vm_id,
+                    outcome: skip_outcome,
+                });
+            }
+            Err(error) => {
+                bounded_warn!(
+                    vm_id = %vm_id,
+                    %error,
+                    "leaving a projection-less runtime directory in place: quarantine failed"
+                );
+                outcome.skipped.push(ProjectionlessSkip::QuarantineFailed {
+                    vm_id,
+                    error: error.to_string(),
+                });
+            }
+        }
+    }
+    warn_projectionless_suppressed(suppressed_warnings);
+    outcome
+}
+
 /// Moves `<vms_root>/<vm_id>` to
 /// `<agent state dir>/orphaned-vms/<vm_id>-<unix_ms>`, a same-filesystem
 /// sibling of `vms/` so no VM id can collide with the quarantine root.
@@ -423,10 +937,58 @@ fn quarantine_orphan_vm_dir(
         ),
     })?;
     let orphaned = agent_state_dir.join(ORPHANED_VMS_DIR);
-    std::fs::create_dir_all(&orphaned).map_err(|error| ChvError::Io {
-        path: orphaned.to_string_lossy().to_string(),
-        source: error,
-    })?;
+    // The quarantine root is agent-owned state, so a symlink here is never
+    // legitimate. Inspect before creating: `create_dir_all` would follow a
+    // dangling link and create its target outside the runtime root. The
+    // `vms/` root itself is already a directory, so the sibling can be
+    // created with a single `create_dir` (no recursive symlink traversal).
+    let ensure_real_quarantine_dir = || -> Result<(), ChvError> {
+        match std::fs::symlink_metadata(&orphaned) {
+            Ok(metadata) if metadata.file_type().is_dir() => Ok(()),
+            Ok(_) => Err(ChvError::InvalidArgument {
+                field: "orphaned_vms_dir".to_string(),
+                reason: format!(
+                    "quarantine root {} is not a real directory",
+                    orphaned.display()
+                ),
+            }),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::create_dir(&orphaned) {
+                    Ok(()) => Ok(()),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+                    Err(error) => Err(ChvError::Io {
+                        path: orphaned.to_string_lossy().to_string(),
+                        source: error,
+                    }),
+                }
+            }
+            Err(error) => Err(ChvError::Io {
+                path: orphaned.to_string_lossy().to_string(),
+                source: error,
+            }),
+        }
+    };
+    ensure_real_quarantine_dir()?;
+    // Re-check after creation/racing so a link swapped in at the final
+    // component is still refused, never followed.
+    match std::fs::symlink_metadata(&orphaned) {
+        Ok(metadata) if metadata.file_type().is_dir() => {}
+        Ok(_) => {
+            return Err(ChvError::InvalidArgument {
+                field: "orphaned_vms_dir".to_string(),
+                reason: format!(
+                    "quarantine root {} is not a real directory",
+                    orphaned.display()
+                ),
+            })
+        }
+        Err(error) => {
+            return Err(ChvError::Io {
+                path: orphaned.to_string_lossy().to_string(),
+                source: error,
+            })
+        }
+    }
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(
         &orphaned,
@@ -501,7 +1063,7 @@ mod tests {
             networks: Vec::new(),
             requested_power_state: RequestedPowerState::Stopped,
             observed_power_state: ObservedPowerState::Unknown,
-            resource_version: ResourceVersion::new(1).unwrap(),
+            resource_version: ResourceVersion::ONE,
             cloud_init_userdata: None,
             hypervisor_tuning: None,
             vsock: None,
@@ -858,6 +1420,44 @@ mod tests {
             0o775,
             "the moved directory keeps the runtime directory's mode"
         );
+    }
+
+    /// A symlinked `orphaned-vms` root must not redirect the rename outside
+    /// the agent state directory. The dangling-target case also proves the
+    /// helper does not create the symlink target before refusing it.
+    #[test]
+    fn quarantine_refuses_a_symlinked_orphaned_root() {
+        for target_exists in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = vms_root(&dir);
+            let from = root.join("vm-orphan");
+            std::fs::create_dir_all(&from).unwrap();
+            let outside = dir.path().join("outside-quarantine");
+            if target_exists {
+                std::fs::create_dir_all(&outside).unwrap();
+            }
+            std::os::unix::fs::symlink(&outside, orphaned_root(&root)).unwrap();
+
+            let result = quarantine_orphan_vm_dir(&root, "vm-orphan", i64::MAX, 1);
+
+            assert!(result.is_err(), "a symlinked quarantine root is refused");
+            assert!(from.is_dir(), "the runtime directory is untouched");
+            if target_exists {
+                assert!(
+                    std::fs::read_dir(&outside).unwrap().next().is_none(),
+                    "nothing was moved into the symlink target"
+                );
+            } else {
+                assert!(
+                    !outside.exists(),
+                    "the dangling symlink target was not created"
+                );
+            }
+            assert!(std::fs::symlink_metadata(orphaned_root(&root))
+                .unwrap()
+                .file_type()
+                .is_symlink());
+        }
     }
 
     #[test]
@@ -1299,5 +1899,824 @@ mod tests {
             entries[0].starts_with(".orphaned-"),
             "the quarantined entry keeps the VM id: {entries:?}"
         );
+    }
+
+    fn id_set(ids: &[&str]) -> BTreeSet<String> {
+        ids.iter().map(|id| (*id).to_string()).collect()
+    }
+
+    /// Minimal WARN collector for the projection-less warning contract.
+    /// Installed with `with_default` so the synchronous reconciliation runs
+    /// under it on this thread only.
+    mod warn_capture {
+        use std::sync::{Arc, Mutex};
+        use tracing::field::Visit;
+        use tracing::span::{Attributes, Id};
+        use tracing::{Event, Metadata};
+
+        #[derive(Clone, Debug)]
+        pub struct CapturedWarn {
+            pub fields: Vec<(String, String)>,
+        }
+
+        impl CapturedWarn {
+            pub fn field(&self, name: &str) -> Option<&str> {
+                self.fields
+                    .iter()
+                    .find(|(field, _)| field == name)
+                    .map(|(_, value)| value.as_str())
+            }
+
+            pub fn message(&self) -> &str {
+                self.field("message").unwrap_or("")
+            }
+        }
+
+        #[derive(Clone, Default)]
+        pub struct WarnCollector {
+            warnings: Arc<Mutex<Vec<CapturedWarn>>>,
+        }
+
+        impl WarnCollector {
+            pub fn warnings(&self) -> Vec<CapturedWarn> {
+                self.warnings.lock().unwrap().clone()
+            }
+
+            pub fn warnings_containing(&self, needle: &str) -> Vec<CapturedWarn> {
+                self.warnings()
+                    .into_iter()
+                    .filter(|warning| warning.message().contains(needle))
+                    .collect()
+            }
+        }
+
+        struct FieldVisitor(Vec<(String, String)>);
+
+        impl Visit for FieldVisitor {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0
+                    .push((field.name().to_string(), format!("{value:?}")));
+            }
+
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                self.0.push((field.name().to_string(), value.to_string()));
+            }
+
+            fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                self.0.push((field.name().to_string(), value.to_string()));
+            }
+
+            fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+                self.0.push((field.name().to_string(), value.to_string()));
+            }
+        }
+
+        impl tracing::Subscriber for WarnCollector {
+            fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+                *metadata.level() == tracing::Level::WARN
+            }
+
+            fn new_span(&self, _span: &Attributes<'_>) -> Id {
+                Id::from_u64(1)
+            }
+
+            fn record(&self, _span: &Id, _values: &tracing::span::Record<'_>) {}
+
+            fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+
+            fn event(&self, event: &Event<'_>) {
+                let mut visitor = FieldVisitor(Vec::new());
+                event.record(&mut visitor);
+                self.warnings
+                    .lock()
+                    .unwrap()
+                    .push(CapturedWarn { fields: visitor.0 });
+            }
+
+            fn enter(&self, _span: &Id) {}
+
+            fn exit(&self, _span: &Id) {}
+        }
+    }
+
+    /// All four anomalous entry classes warn even when there is nothing to
+    /// quarantine. `Unreadable` is the file_type race (entry vanished between
+    /// readdir and stat); the recorder is the same production seam.
+    #[test]
+    fn projectionless_anomalies_warn_even_without_a_quarantine() {
+        use warn_capture::WarnCollector;
+
+        let logs = WarnCollector::default();
+        let (skips, suppressed) = tracing::subscriber::with_default(logs.clone(), || {
+            let mut budget = MAX_PROJECTIONLESS_WARNINGS;
+            let mut suppressed = 0;
+            let skips = vec![
+                record_projectionless_anomaly(
+                    "bad\\name".to_string(),
+                    ObservedEntry::InvalidName,
+                    &mut budget,
+                    &mut suppressed,
+                ),
+                record_projectionless_anomaly(
+                    "vm-link".to_string(),
+                    ObservedEntry::Symlink,
+                    &mut budget,
+                    &mut suppressed,
+                ),
+                record_projectionless_anomaly(
+                    "vm-file".to_string(),
+                    ObservedEntry::NotADirectory,
+                    &mut budget,
+                    &mut suppressed,
+                ),
+                record_projectionless_anomaly(
+                    "vm-raced".to_string(),
+                    ObservedEntry::Unreadable("vanished".to_string()),
+                    &mut budget,
+                    &mut suppressed,
+                ),
+            ];
+            (skips, suppressed)
+        });
+
+        assert_eq!(suppressed, 0);
+        assert!(matches!(
+            skips.as_slice(),
+            [
+                ProjectionlessSkip::InvalidName { .. },
+                ProjectionlessSkip::Symlink { .. },
+                ProjectionlessSkip::NotADirectory { .. },
+                ProjectionlessSkip::UnreadableEntry { .. },
+            ]
+        ));
+        let warnings = logs.warnings();
+        assert_eq!(warnings.len(), 4, "{warnings:?}");
+        for expected in [
+            "unsafe VM-id name",
+            "because it is a symlink",
+            "because it is not a directory",
+            "because it could not be inspected",
+        ] {
+            assert!(
+                warnings
+                    .iter()
+                    .any(|warning| warning.message().contains(expected)),
+                "missing {expected:?} in {warnings:?}"
+            );
+        }
+        assert!(
+            logs.warnings_containing("quarantined").is_empty(),
+            "an anomaly-only pass has no quarantine warning"
+        );
+    }
+
+    /// A runtime root with many anomalous entries must not be able to flood
+    /// the journal on every restart: the pass emits at most the warning
+    /// budget, then one suppression summary.
+    #[test]
+    fn projectionless_warning_volume_is_bounded_with_a_summary() {
+        use warn_capture::WarnCollector;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = vms_root(&dir);
+        std::fs::create_dir_all(&root).unwrap();
+        for index in 0..(MAX_PROJECTIONLESS_WARNINGS + 8) {
+            std::fs::create_dir_all(root.join(format!("bad\\name-{index}"))).unwrap();
+        }
+        let logs = WarnCollector::default();
+
+        let outcome = tracing::subscriber::with_default(logs.clone(), || {
+            run_projectionless_reconcile(
+                &[],
+                &[],
+                &[],
+                |_| Ok(false),
+                |_| VmRuntimeLiveness::None,
+                &root,
+            )
+        });
+
+        assert!(outcome.quarantined.is_empty(), "{outcome:?}");
+        assert_eq!(outcome.skipped.len(), MAX_PROJECTIONLESS_WARNINGS + 8);
+        let warnings = logs.warnings();
+        assert_eq!(
+            warnings.len(),
+            MAX_PROJECTIONLESS_WARNINGS + 1,
+            "32 bounded warnings plus one suppression summary: {warnings:?}"
+        );
+        let summary = logs.warnings_containing("warnings were suppressed");
+        assert_eq!(summary.len(), 1, "{warnings:?}");
+        assert_eq!(summary[0].field("suppressed"), Some("8"));
+    }
+
+    fn run_projectionless_reconcile(
+        authority: &[VmDefinition],
+        projected: &[&str],
+        adopted: &[&str],
+        has_non_terminal_operation: impl Fn(&str) -> Result<bool, ChvError>,
+        probe_liveness: impl Fn(&Path) -> VmRuntimeLiveness,
+        vms_root: &Path,
+    ) -> ProjectionlessReconcileOutcome {
+        let protection = ProjectionlessProtection {
+            projected_vm_ids: id_set(projected),
+            adopted_vm_ids: id_set(adopted),
+            ..ProjectionlessProtection::default()
+        };
+        reconcile_projectionless_runtime_dirs_at_startup(
+            authority,
+            &protection,
+            has_non_terminal_operation,
+            probe_liveness,
+            |_, _| true,
+            vms_root,
+            i64::MAX,
+        )
+    }
+
+    fn run_projectionless_reconcile_with_protection(
+        authority: &[VmDefinition],
+        protection: &ProjectionlessProtection,
+        has_non_terminal_operation: impl Fn(&str) -> Result<bool, ChvError>,
+        probe_liveness: impl Fn(&Path) -> VmRuntimeLiveness,
+        release_stale_adopted: impl Fn(&str, u32) -> bool,
+        vms_root: &Path,
+    ) -> ProjectionlessReconcileOutcome {
+        reconcile_projectionless_runtime_dirs_at_startup(
+            authority,
+            protection,
+            has_non_terminal_operation,
+            probe_liveness,
+            release_stale_adopted,
+            vms_root,
+            i64::MAX,
+        )
+    }
+
+    /// #1070 residual: dead `ch.pid` entries are reclaimable, but only after
+    /// every authority/journal/liveness guard has passed. Their stale map
+    /// entry is released immediately before the rename, and the release is
+    /// pid-fenced so it cannot remove a replacement live entry.
+    #[test]
+    fn projectionless_dead_adopted_release_precedes_quarantine_after_guards() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = vms_root(&dir);
+        std::fs::create_dir_all(root.join("vm-dead")).unwrap();
+        let protection = ProjectionlessProtection {
+            dead_adopted_vm_pids: BTreeMap::from([("vm-dead".to_string(), 4242)]),
+            ..ProjectionlessProtection::default()
+        };
+        let events = std::cell::RefCell::new(Vec::new());
+
+        let outcome = reconcile_projectionless_runtime_dirs_at_startup_with(
+            &[],
+            &protection,
+            |vm_id| {
+                assert_eq!(vm_id, "vm-dead");
+                events.borrow_mut().push("journal");
+                Ok(false)
+            },
+            |_| {
+                events.borrow_mut().push("liveness");
+                VmRuntimeLiveness::None
+            },
+            |vm_id, pid| {
+                assert_eq!(vm_id, "vm-dead");
+                assert_eq!(pid, 4242);
+                events.borrow_mut().push("release");
+                true
+            },
+            |vms_root, vm_id, agent_started, now| {
+                events.borrow_mut().push("quarantine");
+                quarantine_orphan_vm_dir(vms_root, vm_id, agent_started, now)
+            },
+            &root,
+            i64::MAX,
+            7,
+        );
+
+        assert_eq!(
+            events.into_inner(),
+            vec!["journal", "liveness", "release", "quarantine"],
+            "the stale map entry must be released only after the guards and immediately before the rename"
+        );
+        assert!(matches!(
+            outcome.quarantined.as_slice(),
+            [QuarantineOutcome::Moved { from, to }]
+                if from == &root.join("vm-dead")
+                    && to == &orphaned_root(&root).join("vm-dead-7")
+        ));
+        assert!(!root.join("vm-dead").exists());
+    }
+
+    /// Every protection class outranks dead-adopted reclamation. The release
+    /// callback must not run for authority-known, retained-deleted,
+    /// projected, live-adopted, journal-guarded, or liveness-unknown
+    /// directories; a refused release leaves the directory in place.
+    #[test]
+    fn projectionless_dead_adopted_never_bypasses_a_protection_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = vms_root(&dir);
+        let ids = [
+            "vm-authority",
+            "vm-retained",
+            "vm-projected",
+            "vm-adopted",
+            "vm-journal",
+            "vm-journal-error",
+            "vm-live",
+            "vm-liveness-unknown",
+            "vm-release-refused",
+            "vm-orphan",
+        ];
+        for id in ids {
+            std::fs::create_dir_all(root.join(id)).unwrap();
+        }
+        let dead_adopted_vm_pids: BTreeMap<String, u32> = ids
+            .iter()
+            .filter(|id| **id != "vm-orphan")
+            .enumerate()
+            .map(|(index, id)| ((*id).to_string(), 5000 + index as u32))
+            .collect();
+        let protection = ProjectionlessProtection {
+            projected_vm_ids: id_set(&["vm-projected"]),
+            adopted_vm_ids: id_set(&["vm-adopted"]),
+            dead_adopted_vm_pids,
+            retained_deleted_vm_ids: id_set(&["vm-retained"]),
+        };
+        let released = std::cell::RefCell::new(Vec::new());
+
+        let outcome = run_projectionless_reconcile_with_protection(
+            &[vm("vm-authority")],
+            &protection,
+            |vm_id| match vm_id {
+                "vm-journal" => Ok(true),
+                "vm-journal-error" => Err(ChvError::Internal {
+                    reason: "journal unavailable".to_string(),
+                }),
+                _ => Ok(false),
+            },
+            |path| match path.file_name().and_then(|name| name.to_str()) {
+                Some("vm-live") => VmRuntimeLiveness::Found(4242),
+                Some("vm-liveness-unknown") => {
+                    VmRuntimeLiveness::Unreadable("proc hidden".to_string())
+                }
+                _ => VmRuntimeLiveness::None,
+            },
+            |vm_id, _pid| {
+                released.borrow_mut().push(vm_id.to_string());
+                vm_id != "vm-release-refused"
+            },
+            &root,
+        );
+
+        assert_eq!(
+            released.into_inner(),
+            vec!["vm-release-refused".to_string()],
+            "no protected directory may reach the stale-map release"
+        );
+        for expected in [
+            ProjectionlessSkip::AuthorityKnown {
+                vm_id: "vm-authority".to_string(),
+            },
+            ProjectionlessSkip::RetainedAfterDelete {
+                vm_id: "vm-retained".to_string(),
+            },
+            ProjectionlessSkip::AlreadyProjected {
+                vm_id: "vm-projected".to_string(),
+            },
+            ProjectionlessSkip::Adopted {
+                vm_id: "vm-adopted".to_string(),
+            },
+            ProjectionlessSkip::NonTerminalOperation {
+                vm_id: "vm-journal".to_string(),
+            },
+            ProjectionlessSkip::AuthorityReadFailed {
+                vm_id: "vm-journal-error".to_string(),
+                error: ChvError::Internal {
+                    reason: "journal unavailable".to_string(),
+                }
+                .to_string(),
+            },
+            ProjectionlessSkip::LiveVmm {
+                vm_id: "vm-live".to_string(),
+                pid: 4242,
+            },
+            ProjectionlessSkip::LivenessUnreadable {
+                vm_id: "vm-liveness-unknown".to_string(),
+                reason: "proc hidden".to_string(),
+            },
+            ProjectionlessSkip::StaleAdoptedEntry {
+                vm_id: "vm-release-refused".to_string(),
+                pid: *protection
+                    .dead_adopted_vm_pids
+                    .get("vm-release-refused")
+                    .unwrap(),
+            },
+        ] {
+            assert!(
+                outcome.skipped.contains(&expected),
+                "missing {expected:?} in {outcome:?}"
+            );
+        }
+        assert!(matches!(
+            outcome.quarantined.as_slice(),
+            [QuarantineOutcome::Moved { from, .. }] if from == &root.join("vm-orphan")
+        ));
+        for id in ids {
+            if id == "vm-orphan" {
+                assert!(!root.join(id).exists());
+            } else {
+                assert!(root.join(id).is_dir(), "{id} must be left in place");
+            }
+        }
+    }
+
+    /// #1070 residual: the orphan shape the lab still had after #1077 — an
+    /// empty runtime directory that was never projected and has no parseable
+    /// `ch.pid`, so adoption skips it and fragment retirement cannot see it.
+    #[test]
+    fn projectionless_empty_runtime_dir_is_quarantined() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = vms_root(&dir);
+        std::fs::create_dir_all(root.join("vm-empty")).unwrap();
+
+        let outcome = run_projectionless_reconcile(
+            &[],
+            &[],
+            &[],
+            |_| Ok(false),
+            |_| VmRuntimeLiveness::None,
+            &root,
+        );
+
+        assert_eq!(outcome.quarantined.len(), 1, "{outcome:?}");
+        assert!(matches!(
+            &outcome.quarantined[0],
+            QuarantineOutcome::Moved { from, to }
+                if from == &root.join("vm-empty")
+                    && to.starts_with(orphaned_root(&root))
+        ));
+        assert!(!root.join("vm-empty").exists(), "the live path is gone");
+        let entries: Vec<String> = std::fs::read_dir(orphaned_root(&root))
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].starts_with("vm-empty-"), "{entries:?}");
+    }
+
+    /// The production wiring passes the real `/proc` scan, not a bare
+    /// `Path::exists()`: an unowned directory is provably VMM-free.
+    #[test]
+    fn projectionless_real_proc_liveness_probe_allows_an_unowned_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = vms_root(&dir);
+        std::fs::create_dir_all(root.join("vm-empty")).unwrap();
+
+        let outcome = run_projectionless_reconcile(
+            &[],
+            &[],
+            &[],
+            |_| Ok(false),
+            chv_agent_runtime_ch::probe_vm_runtime_liveness,
+            &root,
+        );
+
+        assert_eq!(outcome.quarantined.len(), 1, "{outcome:?}");
+        assert!(!root.join("vm-empty").exists());
+    }
+
+    /// A live VMM (or an unreadable `/proc` scan) is a fail-closed refusal:
+    /// the directory is left exactly where it was.
+    #[test]
+    fn projectionless_live_or_unreadable_vmm_is_left_alone() {
+        for (probe, expected) in [
+            (
+                VmRuntimeLiveness::Found(4242),
+                ProjectionlessSkip::LiveVmm {
+                    vm_id: "vm-live".to_string(),
+                    pid: 4242,
+                },
+            ),
+            (
+                VmRuntimeLiveness::Unreadable("hidepid".to_string()),
+                ProjectionlessSkip::LivenessUnreadable {
+                    vm_id: "vm-live".to_string(),
+                    reason: "hidepid".to_string(),
+                },
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = vms_root(&dir);
+            std::fs::create_dir_all(root.join("vm-live")).unwrap();
+
+            let outcome = run_projectionless_reconcile(
+                &[],
+                &[],
+                &[],
+                |_| Ok(false),
+                |_| probe.clone(),
+                &root,
+            );
+
+            assert!(outcome.quarantined.is_empty(), "{outcome:?}");
+            assert_eq!(outcome.skipped, vec![expected]);
+            assert!(root.join("vm-live").is_dir());
+            assert!(!orphaned_root(&root).exists());
+        }
+    }
+
+    /// Authority-known ids and ids whose non-terminal-operation query fails
+    /// are both left alone. The latter is the "authority unreadable" half of
+    /// the fail-closed contract.
+    #[test]
+    fn projectionless_authority_known_or_unreadable_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = vms_root(&dir);
+        std::fs::create_dir_all(root.join("vm-known")).unwrap();
+        let outcome = run_projectionless_reconcile(
+            &[vm("vm-known")],
+            &[],
+            &[],
+            |_| Ok(false),
+            |_| VmRuntimeLiveness::None,
+            &root,
+        );
+        assert!(outcome.quarantined.is_empty(), "{outcome:?}");
+        assert_eq!(
+            outcome.skipped,
+            vec![ProjectionlessSkip::AuthorityKnown {
+                vm_id: "vm-known".to_string()
+            }]
+        );
+        assert!(root.join("vm-known").is_dir());
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = vms_root(&dir);
+        std::fs::create_dir_all(root.join("vm-unreadable")).unwrap();
+        let outcome = run_projectionless_reconcile(
+            &[],
+            &[],
+            &[],
+            |_| {
+                Err(ChvError::Internal {
+                    reason: "core journal unavailable".to_string(),
+                })
+            },
+            |_| VmRuntimeLiveness::None,
+            &root,
+        );
+        assert!(outcome.quarantined.is_empty(), "{outcome:?}");
+        assert!(matches!(
+            outcome.skipped.as_slice(),
+            [ProjectionlessSkip::AuthorityReadFailed { vm_id, .. }] if vm_id == "vm-unreadable"
+        ));
+        assert!(root.join("vm-unreadable").is_dir());
+        assert!(!orphaned_root(&root).exists());
+    }
+
+    #[test]
+    fn projectionless_non_terminal_operation_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = vms_root(&dir);
+        std::fs::create_dir_all(root.join("vm-pending")).unwrap();
+
+        let outcome = run_projectionless_reconcile(
+            &[],
+            &[],
+            &[],
+            |vm_id| Ok(vm_id == "vm-pending"),
+            |_| VmRuntimeLiveness::None,
+            &root,
+        );
+
+        assert!(outcome.quarantined.is_empty(), "{outcome:?}");
+        assert_eq!(
+            outcome.skipped,
+            vec![ProjectionlessSkip::NonTerminalOperation {
+                vm_id: "vm-pending".to_string()
+            }]
+        );
+        assert!(root.join("vm-pending").is_dir());
+        assert!(!orphaned_root(&root).exists());
+    }
+
+    /// Adoption and the pre-rebuild projection own their directories; the
+    /// projection-less pass must not race either of them.
+    #[test]
+    fn projectionless_adopted_and_projected_dirs_are_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = vms_root(&dir);
+        std::fs::create_dir_all(root.join("vm-adopted")).unwrap();
+        std::fs::create_dir_all(root.join("vm-projected")).unwrap();
+
+        let outcome = run_projectionless_reconcile(
+            &[],
+            &["vm-projected"],
+            &["vm-adopted"],
+            |_| Ok(false),
+            |_| VmRuntimeLiveness::None,
+            &root,
+        );
+
+        assert!(outcome.quarantined.is_empty(), "{outcome:?}");
+        assert_eq!(
+            outcome.skipped,
+            vec![
+                ProjectionlessSkip::Adopted {
+                    vm_id: "vm-adopted".to_string()
+                },
+                ProjectionlessSkip::AlreadyProjected {
+                    vm_id: "vm-projected".to_string()
+                },
+            ]
+        );
+        assert!(root.join("vm-adopted").is_dir());
+        assert!(root.join("vm-projected").is_dir());
+        assert!(!orphaned_root(&root).exists());
+    }
+
+    /// Invalid names, symlinks (including a symlinked `vms/` root), and
+    /// non-directory entries are skipped without being followed.
+    #[test]
+    fn projectionless_invalid_symlink_and_non_directory_entries_are_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = vms_root(&dir);
+        std::fs::create_dir_all(&root).unwrap();
+        let invalid = root.join("bad\\name");
+        std::fs::create_dir_all(&invalid).unwrap();
+        let outside = dir.path().join("outside-target");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("ch.pid"), b"1").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("vm-link")).unwrap();
+        std::fs::write(root.join("vm-file"), b"not a directory").unwrap();
+
+        let outcome = run_projectionless_reconcile(
+            &[],
+            &[],
+            &[],
+            |_| Ok(false),
+            |_| VmRuntimeLiveness::None,
+            &root,
+        );
+
+        assert!(outcome.quarantined.is_empty(), "{outcome:?}");
+        assert_eq!(
+            outcome.skipped,
+            vec![
+                ProjectionlessSkip::InvalidName {
+                    name: "bad\\name".to_string()
+                },
+                ProjectionlessSkip::NotADirectory {
+                    name: "vm-file".to_string()
+                },
+                ProjectionlessSkip::Symlink {
+                    name: "vm-link".to_string()
+                },
+            ]
+        );
+        assert!(invalid.is_dir(), "the invalid name is not touched");
+        assert!(outside.is_dir(), "the symlink target is not touched");
+        assert_eq!(
+            std::fs::read(outside.join("ch.pid")).unwrap(),
+            b"1",
+            "the symlink was not followed"
+        );
+        assert!(std::fs::symlink_metadata(root.join("vm-link"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(root.join("vm-file").is_file());
+        assert!(!orphaned_root(&root).exists());
+    }
+
+    /// A symlinked `vms/` root would redirect enumeration outside the
+    /// runtime root; it is refused, not followed.
+    #[test]
+    fn projectionless_symlinked_vms_root_is_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_root = dir.path().join("real-vms");
+        std::fs::create_dir_all(real_root.join("vm-empty")).unwrap();
+        let root = vms_root(&dir);
+        std::os::unix::fs::symlink(&real_root, &root).unwrap();
+
+        let outcome = run_projectionless_reconcile(
+            &[],
+            &[],
+            &[],
+            |_| Ok(false),
+            |_| VmRuntimeLiveness::None,
+            &root,
+        );
+
+        assert!(outcome.quarantined.is_empty(), "{outcome:?}");
+        assert!(outcome.skipped.is_empty(), "{outcome:?}");
+        assert!(real_root.join("vm-empty").is_dir());
+        assert!(!orphaned_root(&root).exists());
+    }
+
+    #[test]
+    fn projectionless_quarantine_failure_leaves_the_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = vms_root(&dir);
+        std::fs::create_dir_all(root.join("vm-fail")).unwrap();
+        let injected = || ChvError::Internal {
+            reason: "injected projection-less quarantine failure".to_string(),
+        };
+
+        let outcome = reconcile_projectionless_runtime_dirs_at_startup_with(
+            &[],
+            &ProjectionlessProtection::default(),
+            |_| Ok(false),
+            |_| VmRuntimeLiveness::None,
+            |_, _| true,
+            |_vms_root: &Path, vm_id: &str, _agent_started: i64, _now: i64| {
+                assert_eq!(vm_id, "vm-fail");
+                Err(injected())
+            },
+            &root,
+            i64::MAX,
+            1,
+        );
+
+        assert!(outcome.quarantined.is_empty(), "{outcome:?}");
+        assert_eq!(
+            outcome.skipped,
+            vec![ProjectionlessSkip::QuarantineFailed {
+                vm_id: "vm-fail".to_string(),
+                error: injected().to_string(),
+            }]
+        );
+        assert!(root.join("vm-fail").is_dir());
+        assert!(!orphaned_root(&root).exists());
+    }
+
+    /// The mtime guard is the pending-create race protection: a directory
+    /// created after the agent started is left for the next boot.
+    #[test]
+    fn projectionless_too_new_directory_is_left_for_the_next_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = vms_root(&dir);
+        std::fs::create_dir_all(root.join("vm-fresh")).unwrap();
+
+        let outcome = reconcile_projectionless_runtime_dirs_at_startup_with(
+            &[],
+            &ProjectionlessProtection::default(),
+            |_| Ok(false),
+            |_| VmRuntimeLiveness::None,
+            |_, _| true,
+            quarantine_orphan_vm_dir,
+            &root,
+            0,
+            1,
+        );
+
+        assert!(outcome.quarantined.is_empty(), "{outcome:?}");
+        assert!(matches!(
+            outcome.skipped.as_slice(),
+            [ProjectionlessSkip::QuarantineSkipped {
+                vm_id,
+                outcome: QuarantineOutcome::SkippedTooNew { .. },
+            }] if vm_id == "vm-fresh"
+        ));
+        assert!(root.join("vm-fresh").is_dir());
+        assert!(!orphaned_root(&root).exists());
+    }
+
+    /// A second start sees no source directory and does nothing: no second
+    /// quarantine entry, no warnings, no mutation.
+    #[test]
+    fn projectionless_reconciliation_is_idempotent_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = vms_root(&dir);
+        std::fs::create_dir_all(root.join("vm-empty")).unwrap();
+
+        let first = run_projectionless_reconcile(
+            &[],
+            &[],
+            &[],
+            |_| Ok(false),
+            |_| VmRuntimeLiveness::None,
+            &root,
+        );
+        assert_eq!(first.quarantined.len(), 1, "{first:?}");
+        assert!(!root.join("vm-empty").exists());
+
+        let second = run_projectionless_reconcile(
+            &[],
+            &[],
+            &[],
+            |_| Ok(false),
+            |_| VmRuntimeLiveness::None,
+            &root,
+        );
+        assert!(second.quarantined.is_empty(), "{second:?}");
+        assert!(second.skipped.is_empty(), "{second:?}");
+        let entries: Vec<_> = std::fs::read_dir(orphaned_root(&root))
+            .unwrap()
+            .flatten()
+            .collect();
+        assert_eq!(entries.len(), 1, "a restart must not re-quarantine");
     }
 }

@@ -13,7 +13,7 @@ Ship Phase 6 of the Architecture Designer per `docs/plans/2026-06-13-architectur
 - `get_architecture_drift` BFF handler: ❌ **STUB** returning `BffError::NotImplemented("phase 0")`
 - `list_architecture_runs` BFF handler: ❌ **STILL STUB** (Phase 5's B1 was not actually wired despite reviewer fix-up; folding into this PR)
 - `chv_architecture_validate::fleet::InventorySnapshot` + `FleetInventoryProvider` (live snapshot capture): ✅ exist
-- Plan baseline: Phase 5's `apply_plan` writes `architecture_apply_runs` rows but does **not** snapshot a baseline on success. **Phase 6 carve-out**: define "baseline" as the `architecture_versions.snapshot_json` row written when an apply succeeds — but since orchestrator-side Run completion is out-of-scope (Phase 5 stops at `Queued → Running`), Phase 6's baseline source is the **architecture model itself** (the YAML / topology canvas state) compared against the live `InventorySnapshot`. This matches ADR-005-Designer's "reconciler is read-only MVP" guidance.
+- Plan baseline: Phase 5's `apply_plan` writes `architecture_apply_runs` rows but does **not** snapshot a baseline on success. **Phase 6 carve-out**: define "baseline" as the `architecture_versions.snapshot_json` row written when an apply succeeds — but since orchestrator-side Run completion is out-of-scope (Phase 5 stops at `Queued → Running`), Phase 6's baseline source is the **architecture model itself** (the YAML / topology canvas state) compared against the live `InventorySnapshot`. This matches ADR-041's "reconciler is read-only MVP" guidance.
 - No `DriftFinding` type yet — Phase 6 introduces it.
 
 ## Scope (locked)
@@ -27,7 +27,7 @@ Ship Phase 6 of the Architecture Designer per `docs/plans/2026-06-13-architectur
    - 1 idempotency test: same inputs twice → identical findings.
    - 1 no-drift fixture: baseline matches snapshot exactly → empty findings, status NoDrift.
 
-2. Detection rules per finding type (industrial — match ADR-005-Designer reconciler MVP):
+2. Detection rules per finding type (industrial — match ADR-041 reconciler MVP):
    - `MissingResource` (`DRIFT_MISSING_RESOURCE`): a resource declared in the baseline that is absent from the live snapshot.
    - `UnexpectedResource` (`DRIFT_UNEXPECTED_RESOURCE`): a live resource whose name does NOT appear in the baseline (informational; the architecture is the source of truth, but the live fleet has extras).
    - `FieldChanged` (`DRIFT_FIELD_CHANGED`): the resource exists in both but a non-capacity/non-network field differs (e.g. server.cpu_cores baseline=8, live=4 → wait, that's capacity. Use a non-numeric: e.g. datastore.kind baseline="nfs", live="iscsi"). Capacity is its own bucket.

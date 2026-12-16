@@ -1,3 +1,9 @@
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "integration test code"
+)]
+
 //! Integration tests for the #513 PR 2 BFF route: `POST /v1/volumes/create`
 //! — the first production producer of the PR 1 `CreateVolume` dispatch
 //! carrier (#523).

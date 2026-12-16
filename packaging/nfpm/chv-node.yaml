@@ -75,6 +75,10 @@ contents:
   - src: packaging/config/chv.yaml
     dst: /etc/chv/chv.yaml
     type: config|noreplace
+  - src: packaging/scripts/lib/systemd-unit-layout.sh
+    dst: /usr/lib/chv/chv-node/systemd-unit-layout.sh
+  - src: packaging/scripts/lib/chv-clean-legacy-units.sh
+    dst: /usr/lib/chv/chv-node/chv-clean-legacy-units.sh
 scripts:
   postinstall: packaging/scripts/postinstall.sh
   preremove: packaging/scripts/preremove.sh

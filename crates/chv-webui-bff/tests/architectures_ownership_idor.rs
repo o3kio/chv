@@ -1,3 +1,5 @@
+#![allow(clippy::expect_used, clippy::panic, reason = "integration test code")]
+
 //! Integration tests for object-level ownership on architecture endpoints
 //! (Security H6 — cross-tenant IDOR).
 //!

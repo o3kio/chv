@@ -1,3 +1,5 @@
+#![allow(clippy::expect_used, reason = "integration test code")]
+
 //! Integration tests for the Phase 0 Architecture Designer BFF surface.
 //!
 //! These tests exercise the handlers directly (no HTTP layer) against an

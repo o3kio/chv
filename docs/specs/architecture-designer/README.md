@@ -9,7 +9,7 @@ Project: CHV
 
 The Architecture Designer is a WebUI feature. It adds a **design-time** topology editor above the Fleet Overview. Users compose topologies from the YAML resource kinds (`servers`, `networks`, `datastores`, `images`, `templates`, `instances`, `ssh_keys`, `instance_users`, `roles`, `users`, `backup_targets`, `backup_policies`, `projects`). They save a topology, export it as YAML, and validate it against the current fleet. They then generate a plan and deploy the topology through the existing CHV task system.
 
-The feature is intentionally narrower than a generic TOSCA/Cloudify engine — see [ADR-006-Designer](../adr/006-designer-no-tosca-engine.md).
+The feature is intentionally narrower than a generic TOSCA/Cloudify engine — see [ADR-042](../adr/042-designer-no-tosca-engine.md).
 
 ## Document map
 
@@ -17,7 +17,7 @@ The feature is intentionally narrower than a generic TOSCA/Cloudify engine — s
 docs/
 ├── decisions/README.md           # ADR index (Architecture Designer ADRs section)
 ├── specs/
-│   ├── adr/                      # 6 Architecture Designer ADRs (001-Designer..006-Designer)
+│   ├── adr/                      # 6 Architecture Designer ADRs (037..042)
 │   ├── architecture-designer/    # ← THIS DIRECTORY: contracts, prompts, research, this README
 │   │   ├── README.md             # ← you are here
 │   │   ├── contracts/            # YAML, graph, API, validation/plan-result contracts
@@ -35,12 +35,12 @@ docs/
 
 ## ADRs (Accepted)
 
-- [ADR-001-Designer](../adr/001-designer-first-class-surface.md) — Architecture Designer as a first-class CHV surface
-- [ADR-002-Designer](../adr/002-designer-svelte-flow.md) — Svelte Flow for the editable canvas
-- [ADR-003-Designer](../adr/003-designer-yaml-source-of-truth.md) — `CHVArchitecture` YAML as the source of truth
-- [ADR-004-Designer](../adr/004-designer-validation-plan-apply.md) — Validation-, plan-, and task-gated deployment
-- [ADR-005-Designer](../adr/005-designer-separate-desired-vs-live.md) — Separate desired-topology designer from live-fleet topology
-- [ADR-006-Designer](../adr/006-designer-no-tosca-engine.md) — No generic Cloudify/TOSCA engine in MVP
+- [ADR-037](../adr/037-designer-first-class-surface.md) — Architecture Designer as a first-class CHV surface
+- [ADR-038](../adr/038-designer-svelte-flow.md) — Svelte Flow for the editable canvas
+- [ADR-039](../adr/039-designer-yaml-source-of-truth.md) — `CHVArchitecture` YAML as the source of truth
+- [ADR-040](../adr/040-designer-validation-plan-apply.md) — Validation-, plan-, and task-gated deployment
+- [ADR-041](../adr/041-designer-separate-desired-vs-live.md) — Separate desired-topology designer from live-fleet topology
+- [ADR-042](../adr/042-designer-no-tosca-engine.md) — No generic Cloudify/TOSCA engine in MVP
 
 ## Component specs
 
@@ -95,12 +95,12 @@ A user can create a topology in the WebUI, save it, export the generated YAML, r
 
 ## Terminology
 
-The Designer uses the same operator-facing terminology as the rest of the WebUI: **Default Cloud → Hosts → Instances** (per [ADR-006-WebUI](../adr/006-webui-navigation-revised.md)). This section maps the terms used across the Designer docs.
+The Designer uses the same operator-facing terminology as the rest of the WebUI: **Default Cloud → Hosts → Instances** (per [ADR-048](../adr/048-webui-navigation-revised.md)). This section maps the terms used across the Designer docs.
 
 | Context | Term | Notes |
 |---|---|---|
 | Prose in these docs | node, VM | Approved documentation terms. |
-| WebUI labels | Hosts, Instances | Deliberate operator-facing synonyms per ADR-006-WebUI. |
+| WebUI labels | Hosts, Instances | Deliberate operator-facing synonyms per ADR-048. |
 | YAML contract fields | `servers`, `instances` | The `servers` section lists nodes; the `instances` section lists VMs. |
 | Code identifiers | `instance.placement.server`, `HOST_NOT_FOUND` | Contract-anchored; keep them byte-for-byte. |
 

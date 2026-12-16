@@ -45,7 +45,9 @@ pub mod linux {
                 return Err(StoreError::UnsafeRoot);
             }
             let absolute = path.is_absolute();
-            let base = CString::new(if absolute { "/" } else { "." }).unwrap();
+            let base = if absolute { c"/" } else { c"." };
+            // SAFETY: `base` is a NUL-terminated C string literal; `open`
+            // only reads it for the duration of the call.
             let fd = unsafe {
                 libc::open(
                     base.as_ptr(),
@@ -55,6 +57,8 @@ pub mod linux {
             if fd < 0 {
                 return Err(std::io::Error::last_os_error().into());
             }
+            // SAFETY: `open` returned a new owned descriptor and ownership
+            // is transferred exactly once to `File`, which closes it.
             let mut root = unsafe { File::from_raw_fd(fd) };
             for component in path.components() {
                 let Component::Normal(component) = component else {
@@ -65,6 +69,8 @@ pub mod linux {
                 };
                 let component = CString::new(component.as_encoded_bytes())
                     .map_err(|_| StoreError::UnsafeRoot)?;
+                // SAFETY: `root` is a live directory descriptor and
+                // `component` is a NUL-terminated C string valid for the call.
                 let next = unsafe {
                     libc::openat(
                         root.as_raw_fd(),
@@ -75,9 +81,13 @@ pub mod linux {
                 if next < 0 {
                     return Err(StoreError::UnsafeRoot);
                 }
+                // SAFETY: `openat` returned a new owned descriptor and
+                // ownership is transferred exactly once to `File`.
                 root = unsafe { File::from_raw_fd(next) };
             }
             let metadata = root.metadata()?;
+            // SAFETY: `geteuid` takes no arguments, has no preconditions,
+            // and only reads the process credentials.
             let uid = unsafe { libc::geteuid() };
             if !metadata.is_dir() || metadata.uid() != uid || metadata.mode() & 0o077 != 0 {
                 return Err(StoreError::UnsafeRoot);
@@ -86,6 +96,9 @@ pub mod linux {
         }
         fn open_marker(&self, flags: i32, mode: u32, name: &str) -> Result<File, StoreError> {
             let name = CString::new(name).map_err(|_| StoreError::UnsafeMarker)?;
+            // SAFETY: `self.root` is a live directory descriptor and `name`
+            // is a NUL-terminated C string valid for the call; `openat`
+            // reads no memory beyond those arguments.
             let fd = unsafe {
                 libc::openat(
                     self.root.as_raw_fd(),
@@ -97,6 +110,8 @@ pub mod linux {
             if fd < 0 {
                 return Err(std::io::Error::last_os_error().into());
             }
+            // SAFETY: `openat` returned a new owned descriptor and
+            // ownership is transferred exactly once to `File`.
             Ok(unsafe { File::from_raw_fd(fd) })
         }
         pub fn publish(&self, marker: &OwnerMarkerV1) -> Result<(), StoreError> {
@@ -116,12 +131,17 @@ pub mod linux {
                     Err(error) => return Err(error),
                 };
             if let Err(error) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
-                let name = CString::new(temp).expect("validated nonce produces a C string");
+                let name = CString::new(temp).map_err(|_| StoreError::UnsafeMarker)?;
+                // SAFETY: `self.root` and `name` are valid for the call;
+                // this best-effort cleanup targets the temporary just created.
                 unsafe { libc::unlinkat(self.root.as_raw_fd(), name.as_ptr(), 0) };
                 return Err(error.into());
             }
-            let from = CString::new(temp.clone()).unwrap();
-            let to = CString::new("owner-v1.json").unwrap();
+            let from = CString::new(temp.clone()).map_err(|_| StoreError::UnsafeMarker)?;
+            let to = c"owner-v1.json";
+            // SAFETY: both descriptors refer to live directories and both
+            // path pointers are NUL-terminated C strings valid for the call;
+            // the variadic `renameat2` arguments match `SYS_renameat2`.
             let rc = unsafe {
                 libc::syscall(
                     libc::SYS_renameat2,
@@ -134,6 +154,8 @@ pub mod linux {
             };
             if rc < 0 {
                 let error = std::io::Error::last_os_error();
+                // SAFETY: `self.root` is a live directory descriptor and
+                // `from` is a NUL-terminated C string valid for the call.
                 unsafe { libc::unlinkat(self.root.as_raw_fd(), from.as_ptr(), 0) };
                 return if error.raw_os_error() == Some(libc::EEXIST) {
                     Err(StoreError::Exists)
@@ -191,6 +213,9 @@ pub mod linux {
             }
             let name = CString::new(name).map_err(|_| StoreError::UnsafeMarker)?;
             let mut path_stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+            // SAFETY: `self.root` is a live directory descriptor, `name` is
+            // NUL-terminated, and `path_stat` points to writable storage for
+            // one `libc::stat`; the kernel initializes it on success.
             if unsafe {
                 libc::fstatat(
                     self.root.as_raw_fd(),
@@ -202,6 +227,8 @@ pub mod linux {
             {
                 return Err(StoreError::IdentityChanged);
             }
+            // SAFETY: `fstatat` returned success, so it initialized the
+            // complete `libc::stat` value.
             let path_stat = unsafe { path_stat.assume_init() };
             if path_stat.st_dev != after.dev()
                 || path_stat.st_ino != after.ino()
@@ -238,10 +265,12 @@ pub mod linux {
                 return Err(StoreError::IdentityChanged);
             }
             before_quarantine();
-            let source = CString::new("owner-v1.json").unwrap();
+            let source = c"owner-v1.json";
             let tomb_name = format!(".owner-v1.remove.{}.tmp", expected.publication_nonce);
-            let tomb =
-                CString::new(tomb_name.clone()).expect("validated nonce produces a C string");
+            let tomb = CString::new(tomb_name.clone()).map_err(|_| StoreError::UnsafeMarker)?;
+            // SAFETY: both descriptors refer to live directories and both
+            // path pointers are NUL-terminated C strings valid for the call;
+            // the variadic `renameat2` arguments match `SYS_renameat2`.
             let moved = unsafe {
                 libc::syscall(
                     libc::SYS_renameat2,
@@ -265,6 +294,9 @@ pub mod linux {
                 .map(|(marker, moved_identity)| marker == *expected && moved_identity == identity)
                 .unwrap_or(false);
             if !moved_matches {
+                // SAFETY: both descriptors refer to live directories and
+                // path pointers are NUL-terminated C strings valid for the
+                // call; the variadic arguments match `SYS_renameat2`.
                 let restored = unsafe {
                     libc::syscall(
                         libc::SYS_renameat2,
@@ -280,6 +312,8 @@ pub mod linux {
                 }
                 return Err(StoreError::IdentityChanged);
             }
+            // SAFETY: `self.root` is a live directory descriptor and
+            // `tomb` is a NUL-terminated C string valid for the call.
             if unsafe { libc::unlinkat(self.root.as_raw_fd(), tomb.as_ptr(), 0) } < 0 {
                 return Err(std::io::Error::last_os_error().into());
             }
@@ -330,14 +364,19 @@ pub mod linux {
                 };
 
             if let Err(error) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
-                let name = CString::new(temp).expect("validated nonce produces a C string");
+                let name = CString::new(temp).map_err(|_| StoreError::UnsafeMarker)?;
+                // SAFETY: `self.root` and `name` are valid for the call;
+                // this best-effort cleanup targets the temporary just created.
                 unsafe { libc::unlinkat(self.root.as_raw_fd(), name.as_ptr(), 0) };
                 return Err(error.into());
             }
 
-            let from = CString::new(temp.clone()).unwrap();
-            let to = CString::new("owner-v1.json").unwrap();
+            let from = CString::new(temp.clone()).map_err(|_| StoreError::UnsafeMarker)?;
+            let to = c"owner-v1.json";
 
+            // SAFETY: both descriptors refer to live directories and both
+            // path pointers are NUL-terminated C strings valid for the call;
+            // the variadic `renameat2` arguments match `SYS_renameat2`.
             let rc = unsafe {
                 libc::syscall(
                     libc::SYS_renameat2,
@@ -351,6 +390,8 @@ pub mod linux {
 
             if rc < 0 {
                 let error = std::io::Error::last_os_error();
+                // SAFETY: `self.root` is a live directory descriptor and
+                // `from` is a NUL-terminated C string valid for the call.
                 unsafe { libc::unlinkat(self.root.as_raw_fd(), from.as_ptr(), 0) };
                 return Err(error.into());
             }
@@ -361,6 +402,9 @@ pub mod linux {
                 .unwrap_or(false);
 
             if !moved_matches {
+                // SAFETY: both descriptors refer to live directories and
+                // path pointers are NUL-terminated C strings valid for the
+                // call; the variadic arguments match `SYS_renameat2`.
                 let restored = unsafe {
                     libc::syscall(
                         libc::SYS_renameat2,
@@ -374,11 +418,18 @@ pub mod linux {
                 if restored < 0 {
                     return Err(std::io::Error::last_os_error().into());
                 }
+                // SAFETY: `self.root` is a live directory descriptor and
+                // `from` is a NUL-terminated C string valid for the call.
                 unsafe { libc::unlinkat(self.root.as_raw_fd(), from.as_ptr(), 0) };
                 return Err(StoreError::IdentityChanged);
             }
 
+            // SAFETY: `self.root` is a live directory descriptor and
+            // `from` is a NUL-terminated C string valid for the call.
             unsafe { libc::unlinkat(self.root.as_raw_fd(), from.as_ptr(), 0) };
+            // The rename exchange committed the supersede; one directory
+            // sync is enough to persist it. A second fallible sync could
+            // report failure after the new owner is already visible.
             self.root.sync_all()?;
             Ok(())
         }

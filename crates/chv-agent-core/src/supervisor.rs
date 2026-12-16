@@ -355,13 +355,10 @@ async fn start_daemon(
     // permanently-broken binary never yields ETXTBSY (that is
     // ENOENT/EACCES/ENOEXEC territory), so the retry cannot mask a
     // real failure.
-    let mut c = None;
-    for attempt in 0..5 {
+    let mut attempt = 0;
+    let spawned = loop {
         match cmd.spawn() {
-            Ok(child) => {
-                c = Some(child);
-                break;
-            }
+            Ok(child) => break child,
             Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 4 => {
                 warn!(
                     bin = %bin.display(),
@@ -369,6 +366,7 @@ async fn start_daemon(
                     "executable busy (mid-replace?); retrying daemon spawn"
                 );
                 tokio::time::sleep(Duration::from_millis(50)).await;
+                attempt += 1;
             }
             Err(e) => {
                 if e.kind() == std::io::ErrorKind::ExecutableFileBusy {
@@ -389,9 +387,8 @@ async fn start_daemon(
                 });
             }
         }
-    }
-    let c = c.expect("spawn succeeded or returned Err above");
-    *child = Some(c);
+    };
+    *child = Some(spawned);
     *last_restart = Some(Instant::now());
     Ok(())
 }

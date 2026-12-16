@@ -607,6 +607,38 @@ mod tests {
         assert_eq!(response.status(), axum::http::StatusCode::CONFLICT);
     }
 
+    /// #1081: the cross-node attach refusal is a typed HTTP 409. The
+    /// stable code and the node-naming message both survive into the
+    /// response body so the UI can render an actionable error.
+    #[tokio::test]
+    async fn volume_node_mismatch_renders_http_409_with_typed_body() {
+        let response = BffError::ClusterApi {
+            status: 409,
+            code: "VOLUME_NODE_MISMATCH".to_string(),
+            message: "volume 'vol-1' is on node 'node-a' but VM 'vm-1' is on node 'node-b';
+                      storage class 'local' is not shareable across nodes"
+                .to_string(),
+        }
+        .into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("response body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("json body");
+        assert_eq!(body["code"], "VOLUME_NODE_MISMATCH");
+        assert!(
+            body["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("node-a")
+                && body["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("node-b"),
+            "the typed body must name both nodes: {body}"
+        );
+    }
+
     #[test]
     fn conflict_renders_http_409() {
         let response = BffError::Conflict(

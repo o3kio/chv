@@ -1,7 +1,7 @@
 # Architecture Designer — Implementation Plan
 
 **Date:** 2026-06-13
-**Status:** Proposed (depends on acceptance of ADR-001-Designer through ADR-006-Designer)
+**Status:** Proposed (depends on acceptance of ADR-037 through ADR-042)
 **Owner:** TBD
 **Supersedes / Refines:** [`2026-06-13-architecture-designer-roadmap.md`](2026-06-13-architecture-designer-roadmap.md) — that document is the high-level roadmap; **this** document is the executable plan with code surfaces, subagent assignments, and acceptance gates.
 
@@ -18,16 +18,16 @@
 
 ### In scope (MVP)
 A SvelteKit-based design-time topology editor (Architecture Designer) with:
-- A new `DESIGN` left-nav group above Fleet Overview (per ADR-001-Designer).
-- Editable Svelte Flow canvas with custom node types for the 8 CHV-native resource kinds (per ADR-002-Designer).
-- `CHVArchitecture` (`chv.kubedo.io/v1alpha1`) YAML as the source of truth, with bidirectional graph↔YAML conversion (per ADR-003-Designer).
-- Three-layer validation: schema/static → fleet consistency → deployment safety (per ADR-004-Designer).
-- Plan/Apply pipeline gated by typed confirmation, executed via the existing CHV Operations system (per ADR-004-Designer).
-- Read-only drift detection (per component spec `architecture-designer-reconciler.md` and ADR-005-Designer).
+- A new `DESIGN` left-nav group above Fleet Overview (per ADR-037).
+- Editable Svelte Flow canvas with custom node types for the 8 CHV-native resource kinds (per ADR-038).
+- `CHVArchitecture` (`chv.kubedo.io/v1alpha1`) YAML as the source of truth, with bidirectional graph↔YAML conversion (per ADR-039).
+- Three-layer validation: schema/static → fleet consistency → deployment safety (per ADR-040).
+- Plan/Apply pipeline gated by typed confirmation, executed via the existing CHV Operations system (per ADR-040).
+- Read-only drift detection (per component spec `architecture-designer-reconciler.md` and ADR-041).
 - Per-architecture RBAC against existing role infrastructure (per `architecture-designer-security.md`).
 
 ### Explicit non-goals
-- Generic TOSCA/Cloudify DSL or plugin framework (ADR-006-Designer).
+- Generic TOSCA/Cloudify DSL or plugin framework (ADR-042).
 - Automatic drift remediation (deferred — see §11 *Open questions* and `architecture-designer-reconciler.md`).
 - Multi-user concurrent canvas editing with conflict resolution (last-write-wins via `version_number` only).
 - Reverse-engineering existing infrastructure into a topology (deferred).
@@ -55,7 +55,7 @@ This feature ships at **industrial grade**: every phase produces a verifiable ar
 | UI stores | `ui/src/lib/stores/*.svelte.ts` | `architecture-store.svelte.ts`, `architecture-canvas-store.svelte.ts`, `plan-store.svelte.ts` (must use `mutateWithRefresh` per the existing reactive-state ADR — see [memory: vitest-compliance-glob-import-meta]) |
 | UI deps | `ui/package.json` | Add `@xyflow/svelte` (Svelte Flow) and `js-yaml` (YAML stringify/parse for editor) |
 
-> **Proto note.** No `.proto` changes are required. The designer is HTTP/JSON-only on the BFF (per ADR-002-WebUI: browser → BFF only). This avoids breaking the `buf breaking` gate (ADR-014) and keeps the change surface bounded.
+> **Proto note.** No `.proto` changes are required. The designer is HTTP/JSON-only on the BFF (per ADR-044: browser → BFF only). This avoids breaking the `buf breaking` gate (ADR-014) and keeps the change surface bounded.
 
 ---
 
@@ -71,7 +71,7 @@ Each phase has:
 
 ### Phase 0 — Skeleton, persistence, BFF stubs, nav
 
-**Inputs:** Accepted ADRs 001-Designer through 006-Designer.
+**Inputs:** Accepted ADRs 037 through 042.
 
 **Deliverables:**
 1. SQLite migrations `0046_architecture_topologies.sql` through `0050_architecture_drift_reports.sql` matching the schemas in `architecture-designer-data-model.md`.
@@ -236,7 +236,7 @@ Each phase has:
    - `compute_drift(baseline: &Baseline, snapshot: &Snapshot) -> Vec<DriftFinding>` (pure function).
    - Drift finding types: `missing_resource`, `unexpected_resource`, `field_changed`, `capacity_changed`, `network_changed`, `permission_changed`, `attachment_changed`. Each has a stable code and a unit test.
 2. BFF endpoint `POST /v1/architectures/drift` returning the latest drift report or computing on demand if `force_refresh=true`.
-3. UI: Drift tab on `[id]/+page.svelte` showing findings grouped by type. **Read-only** — no remediation buttons (per ADR-005-Designer / `architecture-designer-reconciler.md` MVP guidance).
+3. UI: Drift tab on `[id]/+page.svelte` showing findings grouped by type. **Read-only** — no remediation buttons (per ADR-041 / `architecture-designer-reconciler.md` MVP guidance).
 4. Sidebar drift badge on the topology card in the dashboard list (`+page.svelte`).
 5. (Stretch — keep behind a feature flag) Periodic background drift sweep, configurable interval, default off. Out of MVP if the implementer is short on time.
 
@@ -263,7 +263,7 @@ Each phase has:
    - Update `docs/OPERATIONS.md` with day-2 operations for designer (backup of architecture tables, retention of plans/runs/snapshots).
    - Update `CONTRIBUTING.md` with how to add a new resource kind end-to-end.
    - Update `docs/specs/architecture-designer/README.md` "Status" header from Proposed → Implemented (this is a docs-only change, gated on every previous phase landing).
-7. Move ADRs 001-Designer through 006-Designer to **Accepted** in their `## Status` sections **and** update `docs/decisions/README.md` accordingly. This is a single PR at the end of Phase 7.
+7. Move ADRs 037 through 042 to **Accepted** in their `## Status` sections **and** update `docs/decisions/README.md` accordingly. This is a single PR at the end of Phase 7.
 
 **Acceptance gates:**
 - Full Playwright suite green.
@@ -411,14 +411,14 @@ Demo passes ⇒ all phases green ⇒ ADRs flip Proposed → Accepted.
 
 ## 9. References
 
-- ADRs: [`docs/specs/adr/001-designer-first-class-surface.md`](../specs/adr/001-designer-first-class-surface.md) … [`006-designer-no-tosca-engine.md`](../specs/adr/006-designer-no-tosca-engine.md)
+- ADRs: [`docs/specs/adr/037-designer-first-class-surface.md`](../specs/adr/037-designer-first-class-surface.md) … [`042-designer-no-tosca-engine.md`](../specs/adr/042-designer-no-tosca-engine.md)
 - Component specs: [`docs/specs/component/architecture-designer-*.md`](../specs/component/)
 - Contracts: [`docs/specs/architecture-designer/contracts/`](../specs/architecture-designer/contracts/)
 - Coding-agent prompts: [`docs/specs/architecture-designer/prompts/`](../specs/architecture-designer/prompts/)
 - Schema: [`docs/schemas/chvarchitecture-v1alpha1.schema.json`](../schemas/chvarchitecture-v1alpha1.schema.json)
 - Examples: [`docs/examples/chvarchitecture-example.yaml`](../examples/chvarchitecture-example.yaml), [`docs/examples/architecture-plan-result-example.yaml`](../examples/architecture-plan-result-example.yaml)
 - High-level roadmap: [`2026-06-13-architecture-designer-roadmap.md`](2026-06-13-architecture-designer-roadmap.md)
-- ADR cross-cuts: ADR-002-WebUI (browser→BFF only), ADR-008 (errors), ADR-009 (logging), ADR-014 (API evolution)
+- ADR cross-cuts: ADR-044 (browser→BFF only), ADR-008 (errors), ADR-009 (logging), ADR-014 (API evolution)
 
 ---
 

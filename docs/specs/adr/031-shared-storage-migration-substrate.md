@@ -29,9 +29,18 @@ Relationship to existing decisions:
   Neither may widen this class.
 - **Does not touch** [ADR-021](021-stretched-l2-vxlan-her-wireguard-fabric.md)
   (fabric) or [ADR-011](011-single-node-controlplane.md).
+- **Consolidated by** [ADR-049](049-storage-class-roadmap.md), which keeps this
+  ADR's class semantics and proposed §6 sunset condition, **extends that
+  condition with proposed migration-path and successor-evidence
+  requirements**, and adds the per-class lifetime table and a proposed
+  calendar backstop. The migration-off
+  path it defines is required/proposed, not shipped. This ADR remains the
+  authority for the interim class itself.
 
-Capability tier of this ADR: **design-only**. No NFS support exists today and
-none is claimed until the Qualification gates pass.
+Capability tier of this ADR: **design-only**. This record does not itself
+qualify NFS; implementation and lab evidence are tracked in
+[E07](../../evidence/cluster-1.0/E07-nfs-class.md) and the per-artifact support
+matrix.
 
 ## Context
 
@@ -292,7 +301,11 @@ exist in the tree.
   qualification, and transition-plan P7 flips the default ownership. At that
   point `nfs` volumes are migrated to the Volvisor-owned class through the
   documented offline copy procedure (§7), and the stord `nfs` class is retired
-  with the rest of stord (P7.4).
+  with the rest of stord (P7.4). This condition belongs to a proposed,
+  unratified ADR. ADR-049 retains it and proposes two additional
+  requirements: a qualified checksum-verified offline migration path and a
+  successor support-matrix tier that supports the claim. Those additions are
+  proposals, not evidence that the migration path exists.
 - Until then, no Volvisor code path may open an `nfs` volume, and no stord path
   may open a Volvisor-owned volume. The owner column and the router enforce
   this (contract §3.2, transition plan §5.6).

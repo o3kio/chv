@@ -1,3 +1,10 @@
+#![allow(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unwrap_used,
+    reason = "integration test code"
+)]
+
 //! G4 gate evidence (part 2): native alerting and signed webhook
 //! notifications on a REAL VM.
 //!

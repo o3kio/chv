@@ -410,6 +410,10 @@ impl CoreRuntimeOwner {
         })
     }
 
+    #[allow(
+        clippy::expect_used,
+        reason = "CoreRuntimeOwner cannot be observed after consuming shutdown"
+    )]
     pub fn authority(&self) -> cellhv_core_operations::AuthorityHandle {
         self.authority
             .as_ref()
@@ -417,6 +421,10 @@ impl CoreRuntimeOwner {
             .clone()
     }
 
+    #[allow(
+        clippy::expect_used,
+        reason = "CoreRuntimeOwner cannot be observed after consuming shutdown"
+    )]
     pub fn socket_path(&self) -> &Path {
         self.listener
             .as_ref()
@@ -470,14 +478,10 @@ impl CoreRuntimeOwner {
     /// only after the actor thread has joined.
     pub async fn shutdown(mut self) -> Result<()> {
         let mut failures = Vec::new();
-        if let Err(error) = self
-            .listener
-            .take()
-            .expect("listener is present before shutdown")
-            .shutdown()
-            .await
-        {
-            failures.push(RuntimeStageFailure::Listener(error));
+        if let Some(listener) = self.listener.take() {
+            if let Err(error) = listener.shutdown().await {
+                failures.push(RuntimeStageFailure::Listener(error));
+            }
         }
 
         // Stop the scan loop and join the poller, which drains the executor
@@ -486,10 +490,9 @@ impl CoreRuntimeOwner {
         if let Some(stop_tx) = self.stop_tx.take() {
             let _ = stop_tx.send(());
         }
-        let poller = self
-            .poller
-            .take()
-            .expect("poller is present before shutdown");
+        let Some(poller) = self.poller.take() else {
+            return Err(RuntimeOwnerError::Shutdown(failures));
+        };
         match poller.await {
             Ok(PollerExit::Drained(report)) => {
                 tracing::debug!(completed = report.completed, "core executor drained")
@@ -505,21 +508,17 @@ impl CoreRuntimeOwner {
             Err(join_error) => failures.push(RuntimeStageFailure::PollerJoin(join_error)),
         }
 
-        let authority = self
-            .authority
-            .take()
-            .expect("authority is present before shutdown");
+        let Some(authority) = self.authority.take() else {
+            return Err(RuntimeOwnerError::Shutdown(failures));
+        };
         if let Err(error) = authority.shutdown().await {
             failures.push(RuntimeStageFailure::ActorShutdown(error));
         }
         drop(authority);
-        if let Err(error) = self
-            .actor_join
-            .take()
-            .expect("actor join is present before shutdown")
-            .join()
-            .await
-        {
+        let Some(actor_join) = self.actor_join.take() else {
+            return Err(RuntimeOwnerError::Shutdown(failures));
+        };
+        if let Err(error) = actor_join.join().await {
             failures.push(RuntimeStageFailure::ActorJoin(error));
         }
         drop(self.runtime_guard.take());
@@ -856,7 +855,7 @@ mod tests {
             operation_id: OperationId::new(op).unwrap(),
             idempotency_scope: "test".into(),
             idempotency_key: IdempotencyKey::new(op).unwrap(),
-            expected_vm_version: Some(ResourceVersion::new(1).unwrap()),
+            expected_vm_version: Some(ResourceVersion::ONE),
             metadata: OperationRequestMetadata {
                 requested_by: "test-requester".to_owned(),
                 external_operation_id: "external-test".to_owned(),
@@ -873,7 +872,7 @@ mod tests {
                     networks: vec![],
                     requested_power_state: RequestedPowerState::Stopped,
                     observed_power_state: ObservedPowerState::Unknown,
-                    resource_version: ResourceVersion::new(1).unwrap(),
+                    resource_version: ResourceVersion::ONE,
                     cloud_init_userdata: None,
                     hypervisor_tuning: None,
                     vsock: None,
@@ -1114,7 +1113,7 @@ mod tests {
         let mut service = OperationService::create_migration_target(&paths.core_database).unwrap();
         let host = HostIdentity {
             id: HostId::new("foreign-import").unwrap(),
-            resource_version: ResourceVersion::new(1).unwrap(),
+            resource_version: ResourceVersion::ONE,
         };
         service
             .import_legacy_snapshot("another-importer", "checksum", &host, &[])
@@ -1163,7 +1162,7 @@ mod tests {
         let mut service = OperationService::create_migration_target(&paths.core_database).unwrap();
         let host = HostIdentity {
             id: HostId::new("foreign-import").unwrap(),
-            resource_version: ResourceVersion::new(1).unwrap(),
+            resource_version: ResourceVersion::ONE,
         };
         service
             .import_legacy_snapshot("another-importer", "checksum", &host, &[])
@@ -1276,7 +1275,7 @@ mod tests {
             operation_id: OperationId::new(op).unwrap(),
             idempotency_scope: "test".into(),
             idempotency_key: IdempotencyKey::new(op).unwrap(),
-            expected_vm_version: Some(ResourceVersion::new(1).unwrap()),
+            expected_vm_version: Some(ResourceVersion::ONE),
             metadata: OperationRequestMetadata {
                 requested_by: "test-requester".to_owned(),
                 external_operation_id: "external-test".to_owned(),
@@ -1293,7 +1292,7 @@ mod tests {
                     networks: vec![],
                     requested_power_state: RequestedPowerState::Stopped,
                     observed_power_state: ObservedPowerState::Unknown,
-                    resource_version: ResourceVersion::new(1).unwrap(),
+                    resource_version: ResourceVersion::ONE,
                     cloud_init_userdata: None,
                     hypervisor_tuning: None,
                     vsock: None,

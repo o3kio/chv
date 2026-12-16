@@ -4,14 +4,14 @@ use crate::node_endpoint::resolve_node_endpoint;
 use async_trait::async_trait;
 use chv_config::AgentTransportConfig;
 use chv_controlplane_store::{
-    snapshot_name_from_correlation, AutoOperationCreateInput, AutoOperationKey,
-    DesiredStateRepository, EventAppendInput, EventRepository, NetworkStatusPatchInput,
-    NodeDrainIntentInput, NodeLifecycleRow, NodeRemovalInput, NodeRepository,
-    NodeSchedulingPatchInput, NodeStatePatchInput, NodeWorkloadRow, OperationCreateInput,
-    OperationRepository, OperationStatusUpdateInput, ReclaimCloneTarget, ReclaimCloneTargetOutcome,
-    SnapshotIntentClear, TerminalStatusGuard, VmDesiredStateInput, VmPowerStatePatchInput,
-    VmResourcesPatchInput, VolumeAttachmentPatchInput, VolumeResizePatchInput,
-    DESIRED_GENERATION_AUTO,
+    snapshot_name_from_correlation, AttachPlacementGuard, AutoOperationCreateInput,
+    AutoOperationKey, DesiredStateRepository, EventAppendInput, EventRepository,
+    NetworkStatusPatchInput, NodeDrainIntentInput, NodeLifecycleRow, NodeRemovalInput,
+    NodeRepository, NodeSchedulingPatchInput, NodeStatePatchInput, NodeWorkloadRow,
+    OperationCreateInput, OperationRepository, OperationStatusUpdateInput, ReclaimCloneTarget,
+    ReclaimCloneTargetOutcome, SnapshotIntentClear, TerminalStatusGuard, VmDesiredStateInput,
+    VmPowerStatePatchInput, VmResourcesPatchInput, VmTeardownOperation, VolumeAttachmentPatchInput,
+    VolumePlacementGuard, VolumeResizePatchInput, DESIRED_GENERATION_AUTO,
 };
 use chv_controlplane_types::domain::{
     EventSeverity, EventType, Generation, NodeId, NodeState, OperationId, OperationStatus,
@@ -20,6 +20,7 @@ use chv_controlplane_types::domain::{
 use chv_controlplane_types::fragment::VmSpec;
 use chv_errors::ChvError;
 use control_plane_node_api::control_plane_node_api as proto;
+use std::collections::HashSet;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -176,9 +177,13 @@ pub trait LifecycleService: Send + Sync {
     /// Durably remove (tombstone) a node.
     ///
     /// Synchronous stop-and-confirm: refuses unsafe removals, journals
-    /// graceful `StopVm`, escalates to `ForceStopVm` after the graceful
-    /// window, and only tombstones once every assigned workload is observed
-    /// `Stopped`. Idempotent for an already-removed node.
+    /// graceful `StopVm`, and only tombstones once every assigned workload
+    /// is confirmed stopped. Legacy authority escalates to `ForceStopVm`
+    /// after the graceful window; Core-managed authority has no
+    /// force-stop mutation, so it follows the original StopVm operation to
+    /// a terminal executor outcome instead (an observed `Stopped` alone is
+    /// insufficient while a `--no-shutdown` VMM may still be alive).
+    /// Idempotent for an already-removed node.
     ///
     /// `audit` follows [`Self::pause_node_scheduling`].
     async fn remove_node(
@@ -331,6 +336,46 @@ pub struct ArtifactProbeFacts {
     pub exists: bool,
     pub part_in_flight: bool,
     pub size_bytes: u64,
+}
+
+/// Core-managed VMM teardown evidence for one workload.
+///
+/// Observed guest state is deliberately not part of this type: a
+/// `--no-shutdown` VMM reports `Stopped` after guest poweroff while still
+/// owning memory/vCPU. Only the executor's terminal StopVm outcome (or an
+/// equivalent explicit teardown barrier) can prove the VMM is gone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CoreVmmTeardownEvidence {
+    /// The newest VMM power/lifecycle operation is a terminal-successful
+    /// StopVm whose generation is strictly newer than every start/power
+    /// intent, so no later or equal-generation intent can create a VMM.
+    Proven,
+    /// The newest VMM power/lifecycle operation is an in-flight StopVm.
+    StopInFlight(OperationId),
+    /// No usable proof: either no StopVm exists, it failed, or a later
+    /// start/power intent superseded it.
+    Missing,
+}
+
+/// A proof-capable StopVm followed by one Core-managed removal.
+///
+/// `journal_sequence` is the StopVm row's insertion sequence. A terminal
+/// successful StopVm only proves the current VMM incarnation while it is
+/// still the newest lifecycle operation; an old row replayed by an
+/// idempotency key never becomes fresh proof for a later StartVm.
+///
+/// The CP row order is only half of the fence. A StartVm journaled before
+/// this StopVm can still be in flight to the agent, and Core accepts equal
+/// generations. Removal-scoped stops therefore reserve their generation from
+/// the durable sequence at INSERT, making it strictly greater than every
+/// already-committed start/power operation. A delayed older StartVm is then
+/// rejected by Core's journaled-generation fence even if it reaches the
+/// executor after this StopVm has torn the VMM down.
+#[derive(Debug, Clone)]
+struct CoreStopOperation {
+    vm_id: String,
+    operation_id: OperationId,
+    journal_sequence: i64,
 }
 
 /// #990: injectable artifact probe. Production uses the node egress; unit
@@ -974,29 +1019,185 @@ impl LifecycleServiceImplementation {
                 .is_some_and(|state| state.eq_ignore_ascii_case("stopped"))
     }
 
+    /// Read the newest VMM power/lifecycle operation and classify it as
+    /// Core teardown evidence. Observed guest state is intentionally absent
+    /// from this decision: a guest-powered-off `--no-shutdown` VMM is still
+    /// alive.
+    ///
+    /// A terminal-successful StopVm is only `Proven` when its generation is
+    /// strictly newer than every start/power operation for the VM. Core
+    /// accepts equal generations, so an equal-generation StartVm journaled
+    /// before a direct-API StopVm can still reach the executor after
+    /// teardown; that stop is not proof.
+    async fn core_vmm_teardown_evidence(
+        &self,
+        vm_id: &str,
+    ) -> Result<(CoreVmmTeardownEvidence, Option<VmTeardownOperation>), ControlPlaneServiceError>
+    {
+        let latest = self
+            .operation_repo
+            .latest_vm_teardown_operation(vm_id)
+            .await?;
+        let evidence = match latest.as_ref() {
+            Some(operation) if operation.operation_type == "StopVm" => {
+                let status = Self::core_operation_status(operation)?;
+                if status == OperationStatus::Succeeded {
+                    if self
+                        .operation_repo
+                        .vm_start_power_fenced_by_stop_generation(
+                            vm_id,
+                            operation.desired_generation,
+                        )
+                        .await?
+                    {
+                        CoreVmmTeardownEvidence::Proven
+                    } else {
+                        CoreVmmTeardownEvidence::Missing
+                    }
+                } else if status.is_active() {
+                    let operation_id =
+                        OperationId::new(operation.operation_id.clone()).map_err(|e| {
+                            ControlPlaneServiceError::Internal(format!(
+                                "StopVm operation for {vm_id} has invalid id: {e}"
+                            ))
+                        })?;
+                    CoreVmmTeardownEvidence::StopInFlight(operation_id)
+                } else {
+                    CoreVmmTeardownEvidence::Missing
+                }
+            }
+            _ => CoreVmmTeardownEvidence::Missing,
+        };
+        Ok((evidence, latest))
+    }
+
+    fn core_operation_status(
+        operation: &VmTeardownOperation,
+    ) -> Result<OperationStatus, ControlPlaneServiceError> {
+        OperationStatus::from_str(&operation.status).map_err(|e| {
+            ControlPlaneServiceError::Internal(format!(
+                "{} operation {} has invalid status {:?}: {e}",
+                operation.operation_type, operation.operation_id, operation.status
+            ))
+        })
+    }
+
+    /// Whether a followed StopVm still describes the current VMM
+    /// incarnation.
+    ///
+    /// The StopVm must still be the newest lifecycle operation. This is
+    /// deliberately stricter than comparing against a baseline captured at
+    /// re-accept time: replaying an already-terminal StopVm row after a
+    /// later StartVm does not execute teardown again and therefore cannot
+    /// prove the new incarnation is gone.
+    ///
+    /// Its generation must also be strictly newer than every start/power
+    /// operation. A direct-API StopVm can carry the same generation as an
+    /// earlier StartVm; Core accepts equal generations, so that stop cannot
+    /// fence the delayed StartVm even though it is the newest row.
+    async fn core_stop_proves_current_incarnation(
+        &self,
+        stop: &CoreStopOperation,
+        latest: Option<&VmTeardownOperation>,
+    ) -> Result<bool, ControlPlaneServiceError> {
+        let Some(operation) = latest else {
+            return Ok(false);
+        };
+        if !(operation.operation_id == stop.operation_id.as_str()
+            && operation.journal_sequence == stop.journal_sequence
+            && operation.operation_type == "StopVm"
+            && operation.status == OperationStatus::Succeeded.as_str())
+        {
+            return Ok(false);
+        }
+        let fenced = self
+            .operation_repo
+            .vm_start_power_fenced_by_stop_generation(&stop.vm_id, operation.desired_generation)
+            .await?;
+        Ok(fenced)
+    }
+
+    /// Journal (or idempotently replay) one workload StopVm and return its
+    /// operation id plus insertion sequence.
+    ///
+    /// Core-managed removal scopes the key to the removal and VM, then adds
+    /// the newest start/power intent sequence. A retry of the same removal
+    /// while that intent is unchanged reuses the same StopVm (including an
+    /// in-flight one); a StartVm journaled after an earlier StopVm changes
+    /// the key so a fresh StopVm must execute after it.
+    ///
+    /// The removal-scoped stop also uses `DESIRED_GENERATION_AUTO` rather
+    /// than cloning the removal request's generation. Core accepts equal
+    /// generations, so a delayed StartVm carrying the removal's caller-
+    /// supplied generation would otherwise remain executable after teardown.
+    /// Reserving at INSERT makes the stop strictly newer than every operation
+    /// committed before it; a fixed-key replay returns that original reserved
+    /// generation instead of allocating another one.
     async fn journal_workload_stop(
         &self,
         node_id: &NodeId,
         vm_id: &str,
         force: bool,
         meta: &proto::RequestMeta,
-    ) -> Result<(), ControlPlaneServiceError> {
-        // Each VM gets its own idempotency key (`meta.operation_id` is empty
-        // and the key includes the VM resource + force discriminator), so a
-        // retried removal does not collide across VMs.
+        removal_scope: Option<&OperationId>,
+    ) -> Result<(OperationId, i64), ControlPlaneServiceError> {
         let mut stop_meta = meta.clone();
-        stop_meta.operation_id = String::new();
-        self.stop_vm(
-            proto::StopVmRequest {
-                meta: Some(stop_meta),
-                node_id: node_id.to_string(),
-                vm_id: vm_id.to_string(),
-                force,
-            },
-            None,
-        )
-        .await?;
-        Ok(())
+        if let Some(scope) = removal_scope {
+            stop_meta.desired_state_version = DESIRED_GENERATION_AUTO.to_string();
+            let mut scoped_operation_id = format!(
+                "{}:{}:{}",
+                scope,
+                vm_id,
+                if force { "force-stop" } else { "stop" }
+            );
+            if !force {
+                let power_sequence = self
+                    .operation_repo
+                    .latest_vm_start_power_operation(vm_id)
+                    .await?
+                    .map_or(0, |operation| operation.journal_sequence);
+                if power_sequence > 0 {
+                    scoped_operation_id.push_str(&format!(":power-{power_sequence}"));
+                }
+            }
+            stop_meta.operation_id = scoped_operation_id;
+        } else {
+            // Legacy callers keep the per-resource idempotency key: the
+            // request operation id is empty and the key includes the VM
+            // resource + force discriminator.
+            stop_meta.operation_id = String::new();
+        }
+        let ack = self
+            .stop_vm(
+                proto::StopVmRequest {
+                    meta: Some(stop_meta),
+                    node_id: node_id.to_string(),
+                    vm_id: vm_id.to_string(),
+                    force,
+                },
+                None,
+            )
+            .await?;
+        let result = ack.result.ok_or_else(|| {
+            ControlPlaneServiceError::Internal(format!(
+                "StopVm for {vm_id} was journaled without a result"
+            ))
+        })?;
+        let operation_id = OperationId::new(result.operation_id).map_err(|e| {
+            ControlPlaneServiceError::Internal(format!(
+                "StopVm for {vm_id} returned an invalid operation id: {e}"
+            ))
+        })?;
+        let journal_sequence = self
+            .operation_repo
+            .operation_journal_sequence(&operation_id)
+            .await?
+            .ok_or_else(|| {
+                ControlPlaneServiceError::Internal(format!(
+                    "StopVm operation {operation_id} for {vm_id} disappeared after journaling"
+                ))
+            })?;
+        Ok((operation_id, journal_sequence))
     }
 
     async fn fail_operation_with_code(
@@ -1082,7 +1283,56 @@ impl LifecycleServiceImplementation {
         idempotency_discriminator: Option<String>,
         correlation_id_override: Option<String>,
     ) -> Result<(OperationId, Generation, bool), ControlPlaneServiceError> {
-        self.require_node_admits_operation(operation_type, &node_id)
+        self.create_operation_and_emit_with_correlation_and_dispatch(
+            operation_type,
+            node_id,
+            resource_kind,
+            resource_id,
+            meta,
+            idempotency_discriminator,
+            correlation_id_override,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::create_operation_and_emit_with_correlation`] plus the durable
+    /// dispatch target and atomic placement guard (#1081). Only a cross-node
+    /// shareable `AttachVolume`/`DetachVolume` passes a dispatch target; only
+    /// an attachment operation whose volume row existed at the accept check
+    /// passes a placement snapshot. Every other operation keeps the legacy
+    /// claim-time resolution and the statement-only admission path.
+    #[allow(clippy::too_many_arguments)]
+    async fn create_operation_and_emit_with_correlation_and_dispatch(
+        &self,
+        operation_type: &str,
+        node_id: NodeId,
+        resource_kind: ResourceKind,
+        resource_id: Option<ResourceId>,
+        meta: &proto::RequestMeta,
+        idempotency_discriminator: Option<String>,
+        correlation_id_override: Option<String>,
+        dispatch_node_id: Option<&str>,
+        placement: Option<&VolumePlacementGuard>,
+    ) -> Result<(OperationId, Generation, bool), ControlPlaneServiceError> {
+        // #1081: a cross-node shareable attach/detach dispatches to the VM's
+        // node, so its admission and removed-node guard must be evaluated
+        // against that durable target, not the request/volume-home node. A
+        // removed or unknown dispatch node cannot accept new work even though
+        // the volume's home node is still live. The atomic store-side
+        // admission guard below uses the same node.
+        let dispatch_node = dispatch_node_id
+            .map(|id| {
+                NodeId::new(id).map_err(|_| {
+                    ControlPlaneServiceError::InvalidArgument(format!(
+                        "invalid {operation_type} dispatch node id: {id}"
+                    ))
+                })
+            })
+            .transpose()?;
+        let admission_node = dispatch_node.as_ref().unwrap_or(&node_id);
+        self.require_node_admits_operation(operation_type, admission_node)
             .await?;
         let now = Self::now_ms();
         let resource_id_str = resource_id
@@ -1149,14 +1399,33 @@ impl LifecycleServiceImplementation {
                 self.operation_repo
                     .create_or_get_auto_generation(&input, key)
                     .await
+            } else if let Some(placement) = placement {
+                self.operation_repo
+                    .create_or_get_auto_generation_for_volume_attachment(
+                        &input,
+                        key,
+                        admission_node.as_str(),
+                        dispatch_node_id,
+                        placement,
+                    )
+                    .await
+            } else if let Some(dispatch_node) = dispatch_node.as_ref() {
+                self.operation_repo
+                    .create_or_get_auto_generation_for_node_and_dispatch(
+                        &input,
+                        key,
+                        admission_node.as_str(),
+                        dispatch_node.as_str(),
+                    )
+                    .await
             } else {
                 self.operation_repo
-                    .create_or_get_auto_generation_for_node(&input, key, node_id.as_str())
+                    .create_or_get_auto_generation_for_node(&input, key, admission_node.as_str())
                     .await
             };
             result.map_err(|err| match err {
                 chv_controlplane_store::StoreError::NotFound { .. } => {
-                    Self::node_not_found(&node_id)
+                    Self::node_not_found(admission_node)
                 }
                 other => other.into(),
             })?
@@ -1193,14 +1462,31 @@ impl LifecycleServiceImplementation {
             };
             let receipt = if Self::operation_allows_removed_node(operation_type) {
                 self.operation_repo.create_or_get(&create_input).await
+            } else if let Some(placement) = placement {
+                self.operation_repo
+                    .create_or_get_for_volume_attachment(
+                        &create_input,
+                        admission_node.as_str(),
+                        dispatch_node_id,
+                        placement,
+                    )
+                    .await
+            } else if let Some(dispatch_node) = dispatch_node.as_ref() {
+                self.operation_repo
+                    .create_or_get_for_node_and_dispatch(
+                        &create_input,
+                        admission_node.as_str(),
+                        dispatch_node.as_str(),
+                    )
+                    .await
             } else {
                 self.operation_repo
-                    .create_or_get_for_node(&create_input, node_id.as_str())
+                    .create_or_get_for_node(&create_input, admission_node.as_str())
                     .await
             }
             .map_err(|err| match err {
                 chv_controlplane_store::StoreError::NotFound { .. } => {
-                    Self::node_not_found(&node_id)
+                    Self::node_not_found(admission_node)
                 }
                 other => other.into(),
             })?;
@@ -2386,33 +2672,91 @@ impl LifecycleService for LifecycleServiceImplementation {
         let volume_id = Self::parse_volume_id(volume.volume_id)?;
         let vm_id = Self::parse_vm_id(volume.vm_id)?;
 
-        // #379 DP4: accept-time capability check in the #495 shape. The
-        // node checked is the node the dispatch actually uses — the
-        // VOLUMES row's node, which the orchestrator's claim query
-        // resolves, never the request's advisory `node_id` — and the
-        // class checked is the VOLUMES row's `storage_class` (the A8
-        // dispatch producer's source), not the request's spec_json.
-        // Fails OPEN when the volume row or its node is unknown (no row
-        // yet, NULL `volumes.node_id`, unparseable id): a missing volume
-        // must not change the accept-then-fail-later shape, and the
-        // agent's open remains the enforcement boundary.
-        if let Some(summary) = self
+        // #379 DP4: the class checked is the VOLUMES row's storage_class
+        // (the A8 dispatch producer's source), not the request's spec_json.
+        // The node checked is resolved below, after the #1081 placement
+        // decision: a cross-node nfs attach must be offered by the VM's
+        // (dispatch) node, while a same-node/unknown-placement attach keeps
+        // the volume node check.
+        let volume_summary = self
             .desired_state_repo
             .get_volume_summary(&volume_id)
-            .await?
-        {
-            if let Some(node) = summary
-                .node_id
-                .as_deref()
-                .and_then(|node| NodeId::new(node).ok())
-            {
-                self.ensure_node_offers_storage_class(
-                    &node,
-                    summary.storage_class.as_deref(),
-                    "volume attach",
+            .await?;
+
+        // #1081: resolve the VM's authoritative node and the volume's
+        // node/class BEFORE any operation or desired-state write. A
+        // node-local volume offered across nodes is refused synchronously
+        // with the typed 409; a shareable (nfs) cross-node attach records
+        // the VM node as its durable dispatch target.
+        //
+        // Unknown node ids deliberately fail open (the pre-existing #379
+        // semantics): a VM with no recorded placement, or a volume whose
+        // node was cleared, cannot prove a mismatch. Unknown/missing
+        // classes are the opposite case: `is_shareable_storage_class`
+        // treats them as node-local, so a proven cross-node attach fails
+        // closed.
+        // A missing volume row keeps the pre-#1081 accept-then-fail-later
+        // shape: there is no node/class evidence to prove a mismatch, and
+        // the agent's open remains the enforcement boundary. The BFF
+        // already refuses a missing volume at its own lookup; a direct
+        // lifecycle caller must not gain a new synchronous NotFound here.
+        let (dispatch_node_id, capability_node, placement_guard) = match volume_summary.as_ref() {
+            Some(summary) => {
+                let vm_node_id = crate::attach_placement::resolve_vm_authoritative_node(
+                    self.operation_repo.pool(),
+                    vm_id.as_str(),
                 )
-                .await?;
+                .await
+                .map_err(|e| {
+                    ControlPlaneServiceError::Internal(format!(
+                        "failed to resolve the authoritative node for vm {}: {e}",
+                        vm_id.as_str()
+                    ))
+                })?;
+                let dispatch_node_id = crate::attach_placement::resolve_attach_dispatch_node(
+                    volume_id.as_str(),
+                    vm_id.as_str(),
+                    summary.node_id.as_deref(),
+                    vm_node_id.as_deref(),
+                    summary.storage_class.as_deref(),
+                )?;
+
+                // #379 DP4 / #1081: check the class against the node that
+                // will actually dispatch. For a cross-node nfs attach that
+                // is the VM's node; otherwise it is the volume's node.
+                // Fails OPEN for an unknown or unparseable node, exactly as
+                // before.
+                let capability_node = dispatch_node_id
+                    .as_deref()
+                    .and_then(|node| NodeId::new(node).ok())
+                    .or_else(|| {
+                        summary
+                            .node_id
+                            .as_deref()
+                            .and_then(|node| NodeId::new(node).ok())
+                    });
+                // The exact snapshot the accept decision used. The store
+                // re-checks it in the operation-INSERT transaction, so a
+                // VM/volume move cannot interleave between the pre-check
+                // and the journal write and leave an accepted stale
+                // cross-node attach behind.
+                let placement_guard = AttachPlacementGuard {
+                    volume_id: volume_id.as_str().to_string(),
+                    vm_id: vm_id.as_str().to_string(),
+                    volume_node_id: summary.node_id.clone(),
+                    vm_node_id: vm_node_id.clone(),
+                    storage_class: summary.storage_class.clone(),
+                };
+                (dispatch_node_id, capability_node, Some(placement_guard))
             }
+            None => (None, None, None),
+        };
+        if let Some(node) = capability_node {
+            let storage_class = volume_summary
+                .as_ref()
+                .and_then(|summary| summary.storage_class.as_deref());
+            self.ensure_node_offers_storage_class(&node, storage_class, "volume attach")
+                .await?;
         }
 
         // #792 review: never write an attachment onto a VM whose delete
@@ -2459,7 +2803,7 @@ impl LifecycleService for LifecycleServiceImplementation {
         );
 
         let (operation_id, desired_generation, _operation_created) = self
-            .create_operation_and_emit_with_correlation(
+            .create_operation_and_emit_with_correlation_and_dispatch(
                 "AttachVolume",
                 node_id.clone(),
                 ResourceKind::Volume,
@@ -2467,6 +2811,8 @@ impl LifecycleService for LifecycleServiceImplementation {
                 &meta,
                 Some(format!("vm={}", vm_id)),
                 Some(correlation_id),
+                dispatch_node_id.as_deref(),
+                placement_guard.as_ref(),
             )
             .await?;
 
@@ -2480,6 +2826,7 @@ impl LifecycleService for LifecycleServiceImplementation {
                         requested_by: Self::normalize_requested_by(&meta),
                         updated_by: None,
                         attached_vm_id: Some(vm_id),
+                        attachment_operation_id: Some(operation_id.as_str().to_string()),
                         requested_unix_ms: Self::now_ms(),
                     },
                     audit.map(AdoptedAudit::insert),
@@ -2501,8 +2848,56 @@ impl LifecycleService for LifecycleServiceImplementation {
         let attached_vm_id = Self::parse_vm_id(request.vm_id)?;
         let volume_id = Self::parse_volume_id(request.volume_id)?;
 
+        // #1081: detach must reach the node that actually holds the VM's
+        // attachment. The BFF supplies the volume's home node as the request
+        // node, which is wrong for a cross-node nfs attachment. Resolve the
+        // VM's recorded node (including a delete tombstone, whose volumes
+        // still need release) and persist it as the durable dispatch target.
+        // Same-node detach keeps the legacy claim-time path; unknown VM
+        // placement fails closed rather than risking a detach on the wrong
+        // host. The store re-checks this snapshot in the operation INSERT
+        // transaction, so placement cannot move between this decision and
+        // the journal write.
+        let volume_summary = self
+            .desired_state_repo
+            .get_volume_summary(&volume_id)
+            .await?;
+        let (dispatch_node_id, placement_guard) = match volume_summary.as_ref() {
+            Some(summary) => {
+                let vm_node_id = crate::attach_placement::resolve_vm_recorded_node(
+                    self.operation_repo.pool(),
+                    attached_vm_id.as_str(),
+                )
+                .await
+                .map_err(|e| {
+                    ControlPlaneServiceError::Internal(format!(
+                        "failed to resolve the recorded node for vm {}: {e}",
+                        attached_vm_id.as_str()
+                    ))
+                })?;
+                let dispatch_node_id = crate::attach_placement::resolve_detach_dispatch_node(
+                    volume_id.as_str(),
+                    attached_vm_id.as_str(),
+                    summary.node_id.as_deref(),
+                    vm_node_id.as_deref(),
+                    summary.storage_class.as_deref(),
+                )?;
+                let placement_guard = VolumePlacementGuard {
+                    volume_id: volume_id.as_str().to_string(),
+                    vm_id: attached_vm_id.as_str().to_string(),
+                    volume_node_id: summary.node_id.clone(),
+                    vm_node_id,
+                    storage_class: summary.storage_class.clone(),
+                };
+                (dispatch_node_id, Some(placement_guard))
+            }
+            // Preserve the pre-#1081 accept-then-fail-later shape for a
+            // missing volume row: there is no placement evidence to guard.
+            None => (None, None),
+        };
+
         let (operation_id, desired_generation, _operation_created) = self
-            .create_operation_and_emit_with_correlation(
+            .create_operation_and_emit_with_correlation_and_dispatch(
                 "DetachVolume",
                 node_id.clone(),
                 ResourceKind::Volume,
@@ -2510,6 +2905,8 @@ impl LifecycleService for LifecycleServiceImplementation {
                 &meta,
                 Some(format!("vm={}:force={}", attached_vm_id, request.force)),
                 Some(format!("vm={}:force={}", attached_vm_id, request.force)),
+                dispatch_node_id.as_deref(),
+                placement_guard.as_ref(),
             )
             .await?;
 
@@ -2523,6 +2920,7 @@ impl LifecycleService for LifecycleServiceImplementation {
                         requested_by: Self::normalize_requested_by(&meta),
                         updated_by: None,
                         attached_vm_id: None,
+                        attachment_operation_id: Some(operation_id.as_str().to_string()),
                         requested_unix_ms: Self::now_ms(),
                     },
                     audit.map(AdoptedAudit::insert),
@@ -3124,7 +3522,7 @@ impl LifecycleService for LifecycleServiceImplementation {
             if request.allow_workload_stop {
                 for workload in &may_run {
                     if let Err(err) = self
-                        .journal_workload_stop(&node_id, &workload.vm_id, false, &meta)
+                        .journal_workload_stop(&node_id, &workload.vm_id, false, &meta, None)
                         .await
                     {
                         return Err(Self::cluster_refusal(
@@ -3177,7 +3575,7 @@ impl LifecycleService for LifecycleServiceImplementation {
         if request.allow_workload_stop {
             for workload in &may_run {
                 if let Err(err) = self
-                    .journal_workload_stop(&node_id, &workload.vm_id, false, &meta)
+                    .journal_workload_stop(&node_id, &workload.vm_id, false, &meta, None)
                     .await
                 {
                     let message = format!(
@@ -3443,12 +3841,24 @@ impl LifecycleService for LifecycleServiceImplementation {
             return Err(Self::cluster_refusal(409, "NODE_REMOVAL_UNSAFE", message));
         }
 
-        // Reachable + allow_workload_stop: graceful stop first, then escalate
-        // to ForceStopVm for anything still not observed Stopped.
-        if request.allow_workload_stop && reachable && !may_run.is_empty() {
+        // Core-managed nodes have no force-stop mutation. Their stop path is
+        // executor-backed and may legitimately outlive the legacy removal
+        // window (graceful guest window + vmm.shutdown + kill confirmation),
+        // so removal follows the original StopVm operation instead of
+        // escalating to a known-unsupported ForceStopVm.
+        let core_managed = self
+            .node_repo
+            .get_authority_mode(&node_id)
+            .await?
+            .as_deref()
+            == Some(chv_controlplane_store::AUTHORITY_MODE_CORE_MANAGED);
+
+        // Legacy authority: graceful stop first, then escalate to
+        // ForceStopVm for anything still not observed Stopped.
+        if !core_managed && request.allow_workload_stop && reachable && !may_run.is_empty() {
             for workload in &may_run {
                 if let Err(err) = self
-                    .journal_workload_stop(&node_id, &workload.vm_id, false, &meta)
+                    .journal_workload_stop(&node_id, &workload.vm_id, false, &meta, None)
                     .await
                 {
                     let message = format!(
@@ -3465,15 +3875,265 @@ impl LifecycleService for LifecycleServiceImplementation {
         let started = tokio::time::Instant::now();
         let deadline = started + self.removal_timeout;
         let graceful_deadline = (started + self.removal_graceful_timeout).min(deadline);
+        // A Core-managed Stop owns a bounded teardown of its own. Give it
+        // headroom beyond the legacy removal deadline instead of declaring
+        // failure while the original operation is still truthfully in
+        // flight. Core mode never force-escalates.
+        let core_stop_deadline = started + self.removal_timeout.saturating_mul(3);
         let mut escalated = false;
+
+        // Proof-capable StopVm operations followed by this removal. Barrier
+        // -only stops (older than a start/power intent, or ForceStopVm) are
+        // read from the ledger separately and are never accepted as proof.
+        let mut core_stop_operations: Vec<CoreStopOperation> = Vec::new();
+        let mut core_stop_attempted: HashSet<String> = HashSet::new();
+        let mut confirmed_core_stops: HashSet<OperationId> = HashSet::new();
 
         loop {
             let current = self.node_repo.list_node_workloads(&node_id).await?;
+            let now = tokio::time::Instant::now();
+
+            if core_managed {
+                let active_stop_operations = self
+                    .operation_repo
+                    .active_vm_stop_operations_for_node(node_id.as_str())
+                    .await?;
+
+                // Follow every proof-capable StopVm this removal selected.
+                // A terminal failure refuses the removal; it must not be
+                // silently retried behind the operator's back and it must
+                // never fall through to an unsupported force-stop.
+                let mut tracked_stop_active = false;
+                for tracked in &core_stop_operations {
+                    if confirmed_core_stops.contains(&tracked.operation_id) {
+                        continue;
+                    }
+                    let outcome = self
+                        .operation_repo
+                        .operation_outcome(&tracked.operation_id)
+                        .await?;
+                    let Some((status_text, error_code)) = outcome else {
+                        return Err(ControlPlaneServiceError::Internal(format!(
+                            "StopVm operation {} for {} disappeared while removing node {}",
+                            tracked.operation_id, tracked.vm_id, node_id
+                        )));
+                    };
+                    let status = OperationStatus::from_str(&status_text).map_err(|e| {
+                        ControlPlaneServiceError::Internal(format!(
+                            "StopVm operation {} has invalid status {:?}: {e}",
+                            tracked.operation_id, status_text
+                        ))
+                    })?;
+                    if status.is_terminal() {
+                        if status == OperationStatus::Succeeded {
+                            confirmed_core_stops.insert(tracked.operation_id.clone());
+                            continue;
+                        }
+                        let code = error_code.as_deref().unwrap_or("UNKNOWN");
+                        let message = format!(
+                            "node {} removal refused: StopVm for {} reached terminal status {} ({}); core-managed nodes cannot escalate to ForceStopVm",
+                            node_id, tracked.vm_id, status, code
+                        );
+                        self.fail_operation_with_code(
+                            &operation_id,
+                            "NODE_REMOVAL_UNSAFE",
+                            &message,
+                        )
+                        .await?;
+                        return Err(Self::cluster_refusal(409, "NODE_REMOVAL_UNSAFE", message));
+                    }
+                    tracked_stop_active = true;
+                }
+
+                let is_confirmed = |operation_id: &str| {
+                    confirmed_core_stops
+                        .iter()
+                        .any(|confirmed| confirmed.as_str() == operation_id)
+                };
+                let barrier_pending = active_stop_operations
+                    .iter()
+                    .any(|operation| !is_confirmed(&operation.operation_id));
+
+                // Snapshot the latest lifecycle operation per workload.
+                // An in-flight StopVm that is itself the newest lifecycle
+                // operation is safe to follow even without
+                // allow_workload_stop: it is already the explicit teardown
+                // operation and does not need a new mutation.
+                let mut evidence_rows = Vec::with_capacity(current.len());
+                for workload in &current {
+                    let (evidence, latest) =
+                        self.core_vmm_teardown_evidence(&workload.vm_id).await?;
+                    if let CoreVmmTeardownEvidence::StopInFlight(stop_operation) = &evidence {
+                        if !core_stop_operations
+                            .iter()
+                            .any(|tracked| &tracked.operation_id == stop_operation)
+                        {
+                            core_stop_operations.push(CoreStopOperation {
+                                vm_id: workload.vm_id.clone(),
+                                operation_id: stop_operation.clone(),
+                                journal_sequence: latest
+                                    .as_ref()
+                                    .map_or(0, |operation| operation.journal_sequence),
+                            });
+                            core_stop_attempted.insert(workload.vm_id.clone());
+                            tracked_stop_active = true;
+                        }
+                    }
+                    evidence_rows.push((workload, evidence, latest));
+                }
+
+                let mut all_proven = !barrier_pending && !tracked_stop_active;
+                let mut pending_core_vms: Vec<String> = Vec::new();
+                let mut to_journal: Vec<String> = Vec::new();
+
+                for (workload, evidence, latest) in &evidence_rows {
+                    let may_run_now = Self::workload_may_run(workload);
+                    let mut proven_by_tracked_stop = false;
+                    let mut proof_stop_in_flight = false;
+                    for tracked in core_stop_operations
+                        .iter()
+                        .filter(|tracked| tracked.vm_id == workload.vm_id)
+                    {
+                        if confirmed_core_stops.contains(&tracked.operation_id) {
+                            if self
+                                .core_stop_proves_current_incarnation(tracked, latest.as_ref())
+                                .await?
+                            {
+                                proven_by_tracked_stop = true;
+                            }
+                        } else {
+                            proof_stop_in_flight = true;
+                        }
+                    }
+
+                    let historical_stop_proof = matches!(evidence, CoreVmmTeardownEvidence::Proven);
+                    // A historical StopVm is only enough for a workload
+                    // that is no longer may-run. If desired/observed state
+                    // says it may run, a fresh explicit stop must pin it
+                    // even when an older StopVm succeeded. `Proven` already
+                    // excludes a stop whose generation does not strictly
+                    // exceed every start/power operation (Core accepts equal
+                    // generations).
+                    let proven = proven_by_tracked_stop || (historical_stop_proof && !may_run_now);
+                    if proven {
+                        continue;
+                    }
+
+                    all_proven = false;
+                    pending_core_vms.push(workload.vm_id.clone());
+
+                    // An already-running proof-capable stop owns the
+                    // teardown. Follow it; never race it with another stop.
+                    if proof_stop_in_flight {
+                        continue;
+                    }
+
+                    if !request.allow_workload_stop {
+                        let message = format!(
+                            "node {} removal refused: workload {} has no VMM-teardown proof (observed Stopped alone is insufficient for a --no-shutdown VMM); retry with allow_workload_stop",
+                            node_id, workload.vm_id
+                        );
+                        self.fail_operation_with_code(
+                            &operation_id,
+                            "NODE_REMOVAL_UNSAFE",
+                            &message,
+                        )
+                        .await?;
+                        return Err(Self::cluster_refusal(409, "NODE_REMOVAL_UNSAFE", message));
+                    }
+
+                    // A barrier that cannot prove teardown (an older stop,
+                    // or a force stop) must finish before a fresh explicit
+                    // stop is issued. Never run two teardown operations
+                    // concurrently against one VM.
+                    let barrier_for_vm = active_stop_operations.iter().any(|operation| {
+                        operation.vm_id == workload.vm_id && !is_confirmed(&operation.operation_id)
+                    });
+                    if barrier_for_vm {
+                        continue;
+                    }
+
+                    if core_stop_attempted.contains(&workload.vm_id) {
+                        // The selected stop already reached a terminal
+                        // outcome but no longer describes the current
+                        // incarnation (for example a concurrent StartVm).
+                        // A retry must make a fresh authorization decision.
+                        let message = format!(
+                            "node {} removal refused: StopVm for {} did not leave current VMM-teardown proof; retry removal to issue a fresh stop",
+                            node_id, workload.vm_id
+                        );
+                        self.fail_operation_with_code(
+                            &operation_id,
+                            "NODE_REMOVAL_UNSAFE",
+                            &message,
+                        )
+                        .await?;
+                        return Err(Self::cluster_refusal(409, "NODE_REMOVAL_UNSAFE", message));
+                    }
+
+                    to_journal.push(workload.vm_id.clone());
+                }
+
+                if all_proven {
+                    break;
+                }
+
+                if now >= core_stop_deadline {
+                    for operation in &active_stop_operations {
+                        if !pending_core_vms
+                            .iter()
+                            .any(|vm_id| vm_id == &operation.vm_id)
+                        {
+                            pending_core_vms.push(operation.vm_id.clone());
+                        }
+                    }
+                    let message = format!(
+                        "node {} removal timed out waiting for core-managed StopVm VMM teardown; pending: {}",
+                        node_id,
+                        pending_core_vms.join(", ")
+                    );
+                    self.fail_operation_with_code(&operation_id, "NODE_REMOVAL_UNSAFE", &message)
+                        .await?;
+                    return Err(Self::cluster_refusal(409, "NODE_REMOVAL_UNSAFE", message));
+                }
+
+                for vm_id in to_journal {
+                    match self
+                        .journal_workload_stop(&node_id, &vm_id, false, &meta, Some(&operation_id))
+                        .await
+                    {
+                        Ok((stop_operation, journal_sequence)) => {
+                            core_stop_operations.push(CoreStopOperation {
+                                vm_id: vm_id.clone(),
+                                operation_id: stop_operation,
+                                journal_sequence,
+                            });
+                            core_stop_attempted.insert(vm_id);
+                        }
+                        Err(err) => {
+                            let message =
+                                format!("failed to journal graceful StopVm for {}: {}", vm_id, err);
+                            self.fail_operation_with_code(
+                                &operation_id,
+                                "NODE_REMOVAL_UNSAFE",
+                                &message,
+                            )
+                            .await?;
+                            return Err(Self::cluster_refusal(409, "NODE_REMOVAL_UNSAFE", message));
+                        }
+                    }
+                }
+
+                tokio::time::sleep(self.removal_poll_interval).await;
+                continue;
+            }
+
+            // Legacy authority: observed Stopped is the confirmation
+            // contract, with ForceStopVm escalation after the graceful
+            // window.
             if current.iter().all(Self::workload_observed_stopped) {
                 break;
             }
-
-            let now = tokio::time::Instant::now();
             if now >= deadline {
                 let pending: Vec<&str> = current
                     .iter()
@@ -3489,14 +4149,13 @@ impl LifecycleService for LifecycleServiceImplementation {
                     .await?;
                 return Err(Self::cluster_refusal(409, "NODE_REMOVAL_UNSAFE", message));
             }
-
             if !escalated && now >= graceful_deadline {
                 for workload in &current {
                     if Self::workload_observed_stopped(workload) {
                         continue;
                     }
                     if let Err(err) = self
-                        .journal_workload_stop(&node_id, &workload.vm_id, true, &meta)
+                        .journal_workload_stop(&node_id, &workload.vm_id, true, &meta, None)
                         .await
                     {
                         let message = format!(

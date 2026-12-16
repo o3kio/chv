@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use chv_errors::ChvError;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{Read as _, Seek, SeekFrom, Write as _};
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -539,6 +539,10 @@ impl ChildGuard {
 
     /// Hand the child to its long-lived owner. From here an ordinary drop must
     /// NOT kill the VMM, so disarm before moving the child out of the guard.
+    #[allow(
+        clippy::expect_used,
+        reason = "ChildGuard is constructed with a child and disarmed exactly once"
+    )]
     fn disarm(mut self) -> Child {
         debug_assert!(self.armed);
         self.armed = false;
@@ -558,12 +562,20 @@ impl Drop for ChildGuard {
 
 impl std::ops::Deref for ChildGuard {
     type Target = Child;
+    #[allow(
+        clippy::expect_used,
+        reason = "ChildGuard is constructed with a child and disarmed exactly once"
+    )]
     fn deref(&self) -> &Child {
         self.child.as_ref().expect("child is present until disarm")
     }
 }
 
 impl std::ops::DerefMut for ChildGuard {
+    #[allow(
+        clippy::expect_used,
+        reason = "ChildGuard is constructed with a child and disarmed exactly once"
+    )]
     fn deref_mut(&mut self) -> &mut Child {
         self.child.as_mut().expect("child is present until disarm")
     }
@@ -629,8 +641,10 @@ fn persisted_serial_transport(vm_dir: &Path) -> SerialTransport {
 /// A dead VMM is not an error state: crashes and older Cloud Hypervisor
 /// behavior can leave a stopped VM's entry pointing at an exited process —
 /// `start_vm` re-spawns it from the persisted creation payload. With
-/// `--no-shutdown`, a clean guest shutdown leaves the VMM alive and the next
-/// start boots that VM in place. `Dead`
+/// `--no-shutdown`, a guest-initiated clean shutdown leaves the VMM alive and
+/// the next start boots that VM in place. An explicit operator `StopVm` is
+/// different: it terminates the VMM and removes the entry, so the next start
+/// re-derives and re-spawns from the persisted payload. `Dead`
 /// marks a re-derived entry whose VMM is provably gone and whose pid was
 /// never known (no pidfile — e.g. a force-stop residual): there is
 /// nothing to signal, wait for, or prove.
@@ -638,6 +652,27 @@ enum VmmChild {
     Owned(Child),
     Adopted(u32),
     Dead,
+}
+
+/// Startup classification of the VMM process map for runtime-directory
+/// reclamation (#1070).
+///
+/// `adopt_running_vms` deliberately keeps an entry for a dead VMM: stop/delete
+/// must stay idempotent and the next start re-spawns from the persisted
+/// payload. That entry must not, however, permanently protect a runtime
+/// directory from the projection-less orphan pass. Live and liveness-unknown
+/// entries stay in `protected_vm_ids`; a dead `Adopted(pid)` is reported in
+/// `dead_adopted_vm_pids` so the caller can run the authority/journal/liveness
+/// guards and then release the stale map entry immediately before quarantine.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StartupVmAdoption {
+    /// Ids whose runtime directory must stay protected: live or
+    /// liveness-unknown entries, plus non-`Adopted` handles.
+    pub protected_vm_ids: BTreeSet<String>,
+    /// Dead `Adopted(pid)` entries whose directory may be reclaimed only after
+    /// the normal projection-less guards pass. The pid fences the stale-entry
+    /// release so a replacement/live entry can never be removed.
+    pub dead_adopted_vm_pids: BTreeMap<String, u32>,
 }
 
 impl VmmChild {
@@ -1221,6 +1256,277 @@ struct VmProcess {
     last_cpu_at: Option<std::time::Instant>,
 }
 
+/// Test-only pause point after an explicit stop has removed its runtime
+/// entry but before the teardown owns the VMM. Lets a regression abort
+/// the RPC future in the exact cancellation window.
+#[cfg(test)]
+#[derive(Default)]
+struct StopTeardownGate {
+    armed: AtomicBool,
+    reached: AtomicBool,
+    release: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+impl StopTeardownGate {
+    fn arm(&self) {
+        self.armed.store(true, Ordering::SeqCst);
+    }
+
+    async fn pause(&self) {
+        if !self.armed.load(Ordering::SeqCst) {
+            return;
+        }
+        self.reached.store(true, Ordering::SeqCst);
+        self.release.notified().await;
+    }
+}
+
+/// Cleanup an explicit stop still owes once its removed VMM is gone.
+/// Used only by [`RemovedVmmTeardown`]'s cancellation path; the normal
+/// stop path performs the same cleanup inline after a successful
+/// teardown.
+struct CancelledStopCleanup {
+    vm_dir: Option<std::path::PathBuf>,
+    vsock_relay: Option<Arc<crate::vsock_relay::VsockRelayManager>>,
+}
+
+/// Finish the console/relay half of a successful explicit stop when the
+/// RPC future was cancelled after its VMM died (or after the guard took
+/// ownership). Runs detached from the cancelled future.
+async fn finish_cancelled_stop_cleanup(vm_id: String, cleanup: CancelledStopCleanup) {
+    if let Some(vm_dir) = cleanup.vm_dir {
+        match rotate_console_log(&vm_dir).await {
+            Ok(()) => info!(
+                vm_id = %vm_id,
+                path = %vm_console_log(&vm_dir).display(),
+                "rotated console.log → console.log.last after cancelled stop teardown"
+            ),
+            Err(e) => warn!(
+                vm_id = %vm_id,
+                path = %vm_console_log(&vm_dir).display(),
+                error = %e,
+                "failed to rotate console.log after cancelled stop teardown (evidence may be lost)"
+            ),
+        }
+    }
+    if let Some(relay) = cleanup.vsock_relay {
+        relay.stop(&vm_id).await;
+    }
+}
+
+/// Owns a [`VmProcess`] that has been removed from the runtime map while
+/// stop/delete tears its VMM down.
+///
+/// The removal-to-teardown window is cancellation-sensitive: the RPC
+/// future may be dropped (client deadline/cancel) after the entry leaves
+/// `vms` but before the VMM is dead. Without an owner, dropping the
+/// future would drop the last `VmProcess` handle over a live VMM,
+/// closing the serial descriptor and orphaning the process. This guard
+/// keeps ownership until the VMM is proven dead; its `Drop` completes
+/// the kill/reap — or restores the entry when the kill is refused or
+/// ineffective — in the background.
+struct RemovedVmmTeardown {
+    vm_id: String,
+    proc: Option<VmProcess>,
+    vms: Arc<tokio::sync::RwLock<HashMap<String, VmProcess>>>,
+    expected_vmm_exe: Option<std::ffi::OsString>,
+    cancel_cleanup: Option<CancelledStopCleanup>,
+    /// The per-VM lifecycle lock, moved in when the runtime entry is
+    /// removed. Holding it inside the guard means cancellation cannot
+    /// release lifecycle serialization before the detached kill/restore
+    /// and console/relay cleanup have finished; a subsequent start/stop
+    /// therefore cannot race that cleanup.
+    lifecycle_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl RemovedVmmTeardown {
+    fn new(
+        adapter: &ProcessCloudHypervisorAdapter,
+        vm_id: &str,
+        proc: VmProcess,
+        cancel_cleanup: Option<CancelledStopCleanup>,
+        lifecycle_guard: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Self {
+        Self {
+            vm_id: vm_id.to_string(),
+            proc: Some(proc),
+            vms: Arc::clone(&adapter.vms),
+            expected_vmm_exe: adapter
+                .chv_binary
+                .file_name()
+                .map(std::ffi::OsStr::to_os_string),
+            cancel_cleanup,
+            lifecycle_guard: Some(lifecycle_guard),
+        }
+    }
+
+    fn proc_mut(&mut self) -> Result<&mut VmProcess, ChvError> {
+        let vm_id = self.vm_id.clone();
+        self.proc.as_mut().ok_or_else(|| ChvError::Internal {
+            reason: format!("removed VMM teardown guard for vm '{vm_id}' has no live VMM handle"),
+        })
+    }
+
+    /// The VMM is proven dead: drop its handle now (the serial descriptor
+    /// is safe to close). `cancel_cleanup` stays armed until the caller
+    /// completes the console/relay cleanup and calls [`Self::complete`], so
+    /// a cancellation between process death and cleanup still finishes it.
+    fn finish_dead(&mut self) {
+        self.proc.take();
+    }
+
+    /// The stop's durable side effects are complete; disarm cancellation
+    /// cleanup.
+    fn complete(&mut self) {
+        self.proc.take();
+        self.cancel_cleanup = None;
+    }
+
+    /// Restore a still-live VMM to the runtime map and disarm. Returns
+    /// whether the entry was restored.
+    ///
+    /// The handle stays in the guard across the map-lock await. Cancellation
+    /// can therefore only take one of two safe paths: before the lock is
+    /// acquired, `Drop` still owns the VMM and completes the kill/reap; or
+    /// after acquisition, the restore completes synchronously and the caller
+    /// observes the teardown error. Taking the handle out before the await
+    /// would let a cancelled restore drop the last live VMM handle without
+    /// either restoring the entry or killing the process.
+    async fn restore_live(&mut self) -> bool {
+        if self.proc.is_none() {
+            return false;
+        }
+        let mut map = self.vms.write().await;
+        if map.contains_key(&self.vm_id) {
+            // A failed stop must not rotate the live VMM's console or stop
+            // its relay behind the operator's back. Keep the removed VMM
+            // handle in this guard: dropping it here would close the serial
+            // descriptor over a live process and orphan it. Returning false
+            // drops the guard after the map lock is released, and its Drop
+            // performs the same identity-checked kill/reap path.
+            self.cancel_cleanup = None;
+            warn!(
+                vm_id = %self.vm_id,
+                "runtime-map entry was re-created while a failed teardown held the lifecycle op lock; keeping the newer entry and tearing down the removed VMM instead of dropping its last handle (operator attention required)"
+            );
+            return false;
+        }
+        let Some(proc) = self.proc.take() else {
+            return false;
+        };
+        // A failed stop must not rotate the live VMM's console or stop its
+        // relay behind the operator's back.
+        self.cancel_cleanup = None;
+        map.insert(self.vm_id.clone(), proc);
+        true
+    }
+}
+
+impl Drop for RemovedVmmTeardown {
+    fn drop(&mut self) {
+        let vm_id = std::mem::take(&mut self.vm_id);
+        let cleanup = self.cancel_cleanup.take();
+        let lifecycle_guard = self.lifecycle_guard.take();
+        let Some(mut proc) = self.proc.take() else {
+            // The VMM is already proven dead; only the post-stop
+            // console/relay cleanup was still owed. Complete it detached
+            // from the cancelled RPC future while still holding the
+            // lifecycle lock, so a new operation cannot race the cleanup.
+            if let Some(cleanup) = cleanup {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let vm_id = vm_id.clone();
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        handle.spawn(async move {
+                            let _lifecycle_guard = lifecycle_guard;
+                            finish_cancelled_stop_cleanup(vm_id, cleanup).await;
+                        });
+                    }));
+                }
+            }
+            return;
+        };
+        let vms = Arc::clone(&self.vms);
+        let expected_exe = self.expected_vmm_exe.clone();
+
+        // Issue the identity-checked kill synchronously so the VMM is
+        // signalled even if the runtime is already shutting down and the
+        // confirmation task below can no longer run.
+        let signaled = proc.child.kill(&proc.api_socket, expected_exe.as_deref());
+
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            // No async runtime: bounded synchronous confirmation for an
+            // owned child. If it is still alive the entry cannot be
+            // restored here; the kill has at least been issued.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let gone = match &mut proc.child {
+                    VmmChild::Owned(child) => child
+                        .try_wait()
+                        .map(|status| status.is_some())
+                        .unwrap_or(true),
+                    VmmChild::Adopted(pid) => !pid_exists(*pid),
+                    VmmChild::Dead => true,
+                };
+                if gone || !signaled || std::time::Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            return;
+        };
+
+        // The confirmation task owns the removed handle until the VMM is
+        // proven dead (then the descriptor is safe to close) or the entry
+        // is restored (kill refused/ineffective). It must not be tied to
+        // the cancelled RPC future. The lifecycle guard rides along so a
+        // new lifecycle operation cannot start while the detached teardown
+        // or its console/relay cleanup is still in flight.
+        let confirm = async move {
+            let _lifecycle_guard = lifecycle_guard;
+            let dead =
+                ProcessCloudHypervisorAdapter::confirm_vmm_death(&mut proc.child, signaled).await;
+            if !dead {
+                let outcome = if signaled {
+                    "kill ineffective"
+                } else {
+                    "kill refused: process identity unproven"
+                };
+                warn!(
+                    vm_id = %vm_id,
+                    outcome,
+                    "cancelled stop teardown could not confirm VMM death; restoring the runtime-map entry"
+                );
+                let mut map = vms.write().await;
+                if !map.contains_key(&vm_id) {
+                    map.insert(vm_id.clone(), proc);
+                } else {
+                    warn!(
+                        vm_id = %vm_id,
+                        "runtime-map entry was re-created while a cancelled stop teardown was confirming the kill; keeping the newer entry (the live VMM handle is dropped — operator attention required)"
+                    );
+                }
+                return;
+            }
+
+            // The VMM is dead and reaped; closing the descriptor is safe.
+            drop(proc);
+            if let Some(cleanup) = cleanup {
+                finish_cancelled_stop_cleanup(vm_id.clone(), cleanup).await;
+            }
+            info!(
+                vm_id = %vm_id,
+                "cancelled stop teardown completed: VMM terminated and runtime entry released"
+            );
+        };
+        // A runtime that is already shutting down may refuse the spawn;
+        // the synchronous kill above is the fail-safe for that edge.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            handle.spawn(confirm);
+        }));
+    }
+}
+
 pub struct ProcessCloudHypervisorAdapter {
     chv_binary: std::path::PathBuf,
     vms: Arc<tokio::sync::RwLock<HashMap<String, VmProcess>>>,
@@ -1259,7 +1565,7 @@ pub struct ProcessCloudHypervisorAdapter {
     /// it), recorded by `adopt_running_vms` at startup. Lets lifecycle
     /// paths re-derive a runtime entry from the shared on-disk layout
     /// (`<root>/vms/<vm_id>`) for a VM whose in-memory entry is gone —
-    /// the force-stop residual — instead of failing with NotFound
+    /// the stop/force-stop residual — instead of failing with NotFound
     /// against a VM this node demonstrably runs (see
     /// `readopt_stopped_vm`). `None` until adoption has run (tests and
     /// any non-standard construction): those callers keep today's
@@ -1296,6 +1602,10 @@ pub struct ProcessCloudHypervisorAdapter {
     /// through. `None` (tests, or an unparseable CP address at wiring
     /// time) disables relays entirely; VMs are unaffected.
     vsock_relay: Option<Arc<crate::vsock_relay::VsockRelayManager>>,
+    /// Test-only pause after an explicit stop removes its runtime-map
+    /// entry (see `stop_vm_cancellation_after_map_removal_does_not_orphan_vmm`).
+    #[cfg(test)]
+    stop_teardown_gate: Arc<StopTeardownGate>,
 }
 
 /// Node configuration for the guest-liveness (boot) watchdog. Mirrors
@@ -1329,10 +1639,10 @@ pub struct BootWatchdogConfig {
 /// banner in a delta, or a fresh state whose watermark says the current
 /// VMM generation has not printed one yet); it flips to `true` when the
 /// marker follows the last banner in a delta. A console that shrinks
-/// (the writer's 10 MiB wraparound, the graceful stop's in-place
-/// truncate, a rotation) is NOT a new boot: the evidence is preserved
-/// and the scan restarts from zero — a wrapped, healthy, quiet VM must
-/// never look frozen.
+/// (the writer's 10 MiB wraparound or a rotation, including the
+/// explicit stop's console-evidence rotation) is NOT a new boot: the
+/// evidence is preserved and the scan restarts from zero — a wrapped,
+/// healthy, quiet VM must never look frozen.
 #[derive(Debug, Clone)]
 struct VmWatchState {
     /// Generation anchor: the VMM pid this state was derived against.
@@ -1530,9 +1840,9 @@ enum BootWatchdogAction {
 
 /// Console.log write mode. `Fresh` (create) truncates — a new VM
 /// instance starts a clean log. `Append` (VMM re-spawn, adoption)
-/// preserves prior history: the stop path already truncates by design,
-/// so appending after a stop starts clean, while a crash leaves boot
-/// history worth keeping.
+/// preserves prior history: an explicit stop rotates the completed
+/// session's log to `console.log.last`, so the next writer starts a fresh
+/// live file, while a crash leaves boot history worth keeping.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ConsoleLogMode {
     Fresh,
@@ -1553,6 +1863,8 @@ impl ProcessCloudHypervisorAdapter {
             boot_liveness_pending: std::sync::Mutex::new(HashMap::new()),
             unobservable_liveness_warned: std::sync::Mutex::new(HashSet::new()),
             vsock_relay: None,
+            #[cfg(test)]
+            stop_teardown_gate: Arc::new(StopTeardownGate::default()),
         }
     }
 
@@ -2311,8 +2623,8 @@ impl ProcessCloudHypervisorAdapter {
                 };
                 // Generation anchor: a state derived against a different
                 // VMM pid (a re-spawn replaced the entry — possibly with
-                // watermark 0, when the re-spawn appended to a truncated
-                // log) or a different boot watermark (`reboot_vm` bumped
+                // watermark 0, when the new writer starts after the old
+                // log was rotated) or a different boot watermark (`reboot_vm` bumped
                 // it: a CH-level reboot starts a new boot in the same
                 // VMM) is stale. Its `boot_complete` evidence belongs to
                 // a dead generation and must not satisfy the current
@@ -2338,10 +2650,10 @@ impl ProcessCloudHypervisorAdapter {
                     Read::Init { rederive: true }
                 } else if let Some(state) = wd.vms.get_mut(&obs.vm_id) {
                     if size < state.scan_offset {
-                        // Shrink = the writer's 10 MiB wraparound, the
-                        // graceful stop's in-place truncate, or a
-                        // rotation — none of them is a new boot. Preserve
-                        // the evidence and rescan from zero: a new boot
+                        // Shrink = the writer's 10 MiB wraparound or a
+                        // rotation (including explicit stop) — neither is
+                        // a new boot. Preserve the evidence and rescan from
+                        // zero: a new boot
                         // after the wrap still announces itself with a
                         // fresh banner, and a wrapped healthy VM never
                         // looks frozen.
@@ -2710,9 +3022,157 @@ impl ProcessCloudHypervisorAdapter {
         Ok(proc.api_socket.clone())
     }
 
+    /// Idempotent tail of an explicit stop whose runtime entry is already
+    /// gone (a retry of a completed stop). The VM is known only through
+    /// the same on-disk evidence as `readopt_stopped_vm`; a completed
+    /// `/proc` scan must prove that no live VMM still owns its api socket.
+    ///
+    /// A successful already-stopped result still converges the host-side
+    /// residue (relay endpoint, rotated console generation). Unknown VMs
+    /// retain NotFound, and a live untracked VMM is a hard error rather
+    /// than a false `Stopped`.
+    async fn stop_already_removed_vm(
+        &self,
+        vm_id: &str,
+        force: bool,
+        operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
+        let not_found = || ChvError::NotFound {
+            resource: "vm".to_string(),
+            id: vm_id.to_string(),
+        };
+        let Some(vms_root) = self
+            .vms_root
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        else {
+            return Err(not_found());
+        };
+        if !is_safe_resource_id(vm_id) {
+            return Err(not_found());
+        }
+        let vm_dir = vms_root.join("vms").join(vm_id);
+        if !vm_config_file(&vm_dir).is_file() {
+            return Err(not_found());
+        }
+        let api_socket = vm_dir.join("vm.sock");
+        match scan_live_vmm_on_socket(&api_socket) {
+            UntrackedVmmScan::None => {}
+            UntrackedVmmScan::Found(pid) => {
+                warn!(
+                    vm_id = %vm_id,
+                    pid,
+                    op = operation_id.unwrap_or("-"),
+                    "repeated stop refused: an untracked live VMM still owns the runtime dir"
+                );
+                return Err(ChvError::Internal {
+                    reason: format!(
+                        "vm '{vm_id}' has no runtime entry but a live cloud-hypervisor process (pid {pid}) still owns {}; refusing to report it stopped — terminate the VMM and retry",
+                        api_socket.display()
+                    ),
+                });
+            }
+            UntrackedVmmScan::Unreadable(e) => {
+                return Err(ChvError::Internal {
+                    reason: format!(
+                        "cannot prove vm '{vm_id}' is stopped: scanning for a live VMM on {} failed ({e}); refusing to report success",
+                        api_socket.display()
+                    ),
+                });
+            }
+        }
+
+        // The VMM is already gone, so this is a successful stop: converge
+        // the same host-side residue as the tracked path. Rotation is
+        // deliberately after the liveness proof, never before it.
+        match rotate_console_log(&vm_dir).await {
+            Ok(()) => info!(
+                vm_id = %vm_id,
+                path = %vm_console_log(&vm_dir).display(),
+                force,
+                op = operation_id.unwrap_or("-"),
+                "already-stopped vm: rotated console.log → console.log.last"
+            ),
+            Err(e) => warn!(
+                vm_id = %vm_id,
+                path = %vm_console_log(&vm_dir).display(),
+                error = %e,
+                "failed to rotate console.log for an already-stopped vm (evidence may be lost)"
+            ),
+        }
+        self.stop_vsock_relay(vm_id).await;
+        self.clear_boot_liveness_pending(vm_id);
+        info!(
+            vm_id = %vm_id,
+            force,
+            op = operation_id.unwrap_or("-"),
+            "stop is idempotent: runtime entry already absent and no live VMM owns the vm"
+        );
+        Ok(())
+    }
+
     /// VM ids that currently have a tracked VMM process on this node.
+    ///
+    /// This intentionally keeps the historical "every map key" semantics:
+    /// `recover_adopted_vm_records` also consumes it, and changing it would
+    /// change runtime-record recovery. Startup reclamation uses
+    /// [`Self::startup_adoption_state`] instead.
     pub async fn tracked_vm_ids(&self) -> Vec<String> {
         self.vms.read().await.keys().cloned().collect()
+    }
+
+    /// Classify the process map for #1070 startup runtime-directory
+    /// reclamation. A dead `Adopted(pid)` is reclaimable only after the
+    /// caller's authority/journal/liveness guards pass; everything else is
+    /// protected. The map itself is unchanged.
+    pub async fn startup_adoption_state(&self) -> StartupVmAdoption {
+        let mut adoption = StartupVmAdoption::default();
+        let mut vms = self.vms.write().await;
+        for (vm_id, process) in vms.iter_mut() {
+            let liveness = process.child.prove_exited(&process.api_socket);
+            match (&process.child, liveness) {
+                (VmmChild::Adopted(pid), Liveness::Exited) => {
+                    adoption.dead_adopted_vm_pids.insert(vm_id.clone(), *pid);
+                }
+                _ => {
+                    adoption.protected_vm_ids.insert(vm_id.clone());
+                }
+            }
+        }
+        adoption
+    }
+
+    /// Release a dead `Adopted(pid)` entry immediately before a guarded
+    /// projection-less quarantine renames its runtime directory.
+    ///
+    /// Returns `true` when the matching stale entry was removed (or was
+    /// already absent). Returns `false` fail-closed when the map lock is
+    /// contended, the entry changed identity/state, or the process is no
+    /// longer provably exited; the caller must then leave the directory in
+    /// place. This uses `try_write` because startup reconciliation is
+    /// synchronous: a blocking `write().await` would either require making the
+    /// whole pass async or risk a blocking-lock panic inside the runtime.
+    pub fn release_stale_adopted_vm(&self, vm_id: &str, expected_pid: u32) -> bool {
+        if !is_safe_resource_id(vm_id) {
+            return false;
+        }
+        let mut vms = match self.vms.try_write() {
+            Ok(vms) => vms,
+            Err(_) => return false,
+        };
+        let Some(process) = vms.get_mut(vm_id) else {
+            return true;
+        };
+        if !matches!(&process.child, VmmChild::Adopted(pid) if *pid == expected_pid) {
+            return false;
+        }
+        let api_socket = process.api_socket.clone();
+        if !matches!(process.child.prove_exited(&api_socket), Liveness::Exited) {
+            return false;
+        }
+        vms.remove(vm_id);
+        true
     }
 
     /// Cloud Hypervisor's own view of a tracked VM's state.
@@ -2970,7 +3430,13 @@ impl ProcessCloudHypervisorAdapter {
 
         let (state, nics) = Self::vm_info_state_and_nics(api_socket).await?;
         if boot_failed && !matches!(state.as_str(), "Running" | "Paused") {
-            let (status, body) = boot.expect("boot_failed implies a boot response");
+            let Some((status, body)) = boot else {
+                return Err(ChvError::Internal {
+                    reason: format!(
+                        "vm.boot failed for {vm_id}: missing boot response; vm.info state={state}"
+                    ),
+                });
+            };
             return Err(ChvError::Internal {
                 reason: format!(
                     "vm.boot failed for {vm_id}: status={status} body={body}; vm.info state={state}"
@@ -4832,9 +5298,9 @@ impl ConsoleFanout {
 }
 
 impl ProcessCloudHypervisorAdapter {
-    /// How long a graceful stop waits, after pressing the ACPI power
+    /// How long an explicit stop waits, after pressing the ACPI power
     /// button (`vm.power-button`), for the guest OS to power itself off
-    /// before falling back to a force kill.
+    /// before proceeding to VMM shutdown and the verified-kill fallback.
     ///
     /// Measured on the pinned noble guest image (M2.5 qualification,
     /// isolation experiment 2026-09-28): a healthy, fully-booted guest
@@ -4906,8 +5372,8 @@ impl ProcessCloudHypervisorAdapter {
     }
 
     /// Force-kills the VMM of an entry that was just REMOVED from the
-    /// runtime map — `delete_vm`, and `stop_vm`'s force and
-    /// graceful-timeout branches — and confirms its death (#351,
+    /// runtime map — `delete_vm`, `stop_vm`'s force branch, and the
+    /// fallback of `shutdown_removed_vmm_or_kill` — and confirms its death (#351,
     /// mirroring #348's stop-path handling). The pre-#351 shape
     /// (`kill` + `wait`, return value ignored) reported success over
     /// a live VMM whenever the kill was refused or ineffective: the
@@ -4940,11 +5406,21 @@ impl ProcessCloudHypervisorAdapter {
     /// dead VMM only.
     async fn kill_removed_vmm_or_restore(
         &self,
-        vm_id: &str,
-        mut proc: VmProcess,
+        teardown: &mut RemovedVmmTeardown,
     ) -> Result<(), ChvError> {
-        let signaled = proc.child.kill(&proc.api_socket, self.expected_vmm_exe());
-        if Self::confirm_vmm_death(&mut proc.child, signaled).await {
+        let vm_id = teardown.vm_id.clone();
+        let (signaled, pid) = {
+            let proc = teardown.proc_mut()?;
+            let signaled = proc.child.kill(&proc.api_socket, self.expected_vmm_exe());
+            let pid = proc
+                .child
+                .vmm_pid()
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "<unknown>".to_string());
+            (signaled, pid)
+        };
+        if Self::confirm_vmm_death(&mut teardown.proc_mut()?.child, signaled).await {
+            teardown.finish_dead();
             return Ok(());
         }
         let outcome = if signaled {
@@ -4952,11 +5428,6 @@ impl ProcessCloudHypervisorAdapter {
         } else {
             "kill refused: process identity unproven"
         };
-        let pid = proc
-            .child
-            .vmm_pid()
-            .map(|p| p.to_string())
-            .unwrap_or_else(|| "<unknown>".to_string());
         warn!(
             vm_id = %vm_id,
             pid = ?pid,
@@ -4965,31 +5436,7 @@ impl ProcessCloudHypervisorAdapter {
              entry and failing the op (the process holds the vm's runtime \
              dir, sockets, and disk)"
         );
-        {
-            let mut map = self.vms.write().await;
-            // The slot is vacant — this entry was removed under the
-            // lifecycle op lock, which every insert path under
-            // lifecycle-op control for this vm_id also holds (the one
-            // lock-free insert, `adopt_running_vms`, is pre-service
-            // only; see the doc comment above). The vacancy check is
-            // defense in depth and MUST stay unreachable in
-            // production: were a newer entry somehow present, keeping
-            // it means DROPPING `proc` — a live handle whose
-            // console_io covers a provably-alive VMM (the exact
-            // close-over-live-VMM hazard this fn exists to prevent) —
-            // so it is logged loudly, never silent.
-            if !map.contains_key(vm_id) {
-                map.insert(vm_id.to_string(), proc);
-            } else {
-                warn!(
-                    vm_id = %vm_id,
-                    "runtime-map entry was re-created while a failed force \
-                     kill held the lifecycle op lock; keeping the newer \
-                     entry (the failed kill's live VMM handle is dropped — \
-                     operator attention required)"
-                );
-            }
-        }
+        teardown.restore_live().await;
         Err(ChvError::Internal {
             reason: format!(
                 "VMM for vm '{vm_id}' (pid {pid}) is still alive after the \
@@ -5001,32 +5448,35 @@ impl ProcessCloudHypervisorAdapter {
         })
     }
 
-    /// Prefer Cloud Hypervisor's orderly VMM shutdown for delete, then
-    /// retain the existing identity-checked SIGKILL fallback and
+    /// Prefer Cloud Hypervisor's orderly VMM shutdown for explicit stop and
+    /// delete, then retain the existing identity-checked SIGKILL fallback and
     /// fail-closed restoration if the VMM does not exit.
     async fn shutdown_removed_vmm_or_kill(
         &self,
-        vm_id: &str,
-        mut proc: VmProcess,
+        teardown: &mut RemovedVmmTeardown,
     ) -> Result<(), ChvError> {
-        let api_socket = proc.api_socket.clone();
+        let api_socket = teardown.proc_mut()?.api_socket.clone();
         if let Ok(status) =
             Self::ch_api_request(&api_socket, "PUT", "/api/v1/vmm.shutdown", None).await
         {
             if status == 200 || status == 204 {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
                 while std::time::Instant::now() < deadline {
-                    if matches!(proc.child.prove_exited(&api_socket), Liveness::Exited) {
+                    if matches!(
+                        teardown.proc_mut()?.child.prove_exited(&api_socket),
+                        Liveness::Exited
+                    ) {
                         // `try_wait` above reaps owned children. The
                         // descriptor is dropped only after that process
                         // death proof, preserving the serial-fd ordering.
+                        teardown.finish_dead();
                         return Ok(());
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 }
             }
         }
-        self.kill_removed_vmm_or_restore(vm_id, proc).await
+        self.kill_removed_vmm_or_restore(teardown).await
     }
 
     /// Builds the cloud-hypervisor serial-console config object for the
@@ -6284,12 +6734,14 @@ impl ProcessCloudHypervisorAdapter {
 
     /// Re-spawns the cloud-hypervisor process for a tracked VM whose VMM
     /// has exited, then re-creates and boots the VM from the payload
-    /// persisted at create time. This remains the recovery path for VMM
-    /// crashes and unexpected exits; clean guest stops keep the VMM alive
-    /// via `--no-shutdown` and boot it in place. Mirrors `create_vm`'s post-spawn tail:
-    /// fail-closed child guard, fresh console endpoint, fresh fan-out
-    /// channel; console.log is APPENDED (the stop path already truncated
-    /// it by design, and a crash leaves boot history worth keeping).
+    /// persisted at create time. This is the recovery path for VMM crashes,
+    /// unexpected exits, and an explicit operator `StopVm` (which terminates
+    /// the VMM and removes its entry); a guest-initiated clean shutdown
+    /// still boots the same VMM in place under `--no-shutdown`. Mirrors
+    /// `create_vm`'s post-spawn tail: fail-closed child guard, fresh console
+    /// endpoint, fresh fan-out channel; console.log is APPENDED (the explicit
+    /// stop path has already rotated the previous evidence, and a crash
+    /// leaves boot history worth keeping).
     async fn respawn_vmm(
         &self,
         vm_id: &str,
@@ -6305,7 +6757,12 @@ impl ProcessCloudHypervisorAdapter {
         };
         let vm_dir = api_socket
             .parent()
-            .expect("api socket path must have a parent directory")
+            .ok_or_else(|| ChvError::Internal {
+                reason: format!(
+                    "api socket path has no parent directory: {}",
+                    api_socket.display()
+                ),
+            })?
             .to_path_buf();
 
         // Stale sockets from an unclean VMM death would fail both binds
@@ -6477,7 +6934,7 @@ impl ProcessCloudHypervisorAdapter {
         // (the child is killed) exactly like the create path. `Off`/`Null`
         // get the honest no-console placeholder instead.
         let console_io: OwnedFd = if !capture_enabled {
-            Self::eof_placeholder_fd()
+            Self::eof_placeholder_fd()?
         } else {
             let connected = match &serial_transport {
                 SerialTransport::Socket(path) => {
@@ -7025,7 +7482,12 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         let vm_runtime_dir = config
             .api_socket_path
             .parent()
-            .expect("api_socket_path must have a parent directory");
+            .ok_or_else(|| ChvError::Internal {
+                reason: format!(
+                    "api socket path has no parent directory: {}",
+                    config.api_socket_path.display()
+                ),
+            })?;
 
         // Ensure the VM runtime directory exists so CHV can create its API socket
         // and we can capture stderr logs even when cloud-init seeding is skipped.
@@ -7203,7 +7665,7 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
             SerialTransport::Pty
         };
         let console_io: OwnedFd = if serial_off {
-            Self::eof_placeholder_fd()
+            Self::eof_placeholder_fd()?
         } else if serial_mode == chv_common::hypervisor::DEFAULT_SERIAL_MODE {
             Self::connect_serial_socket(
                 &serial_socket_path,
@@ -7329,7 +7791,7 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         // refuses re-spawn (two VMMs must never own one disk) with a
         // retryable error.
         //
-        // Force-stop residual: the force paths remove the in-memory
+        // Stop/force-stop residual: those paths remove the in-memory
         // entry while the persisted payload survives on disk. Re-derive
         // the entry from the shared layout first so the start completes
         // instead of failing terminally NotFound (the executor has no
@@ -7483,10 +7945,12 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
             StartVmAction::Boot => {}
         }
 
-        // A clean guest shutdown keeps this VMM alive, so a subsequent
-        // `/vm.boot` is a new guest boot in the same process. Scope the
-        // watchdog's console evidence to bytes written before this boot;
-        // the pid alone no longer identifies a boot generation.
+        // A guest-initiated shutdown keeps this VMM alive, so a subsequent
+        // `/vm.boot` is a new guest boot in the same process. (An explicit
+        // StopVm terminates the VMM instead and reaches this start through
+        // `respawn_vmm`.) Scope the watchdog's console evidence to bytes
+        // written before this boot; the pid alone no longer identifies a
+        // boot generation.
         let vm_dir = api_socket.parent().map(Path::to_path_buf);
         let capture_enabled = match &vm_dir {
             Some(vm_dir) => Self::console_capture_enabled(vm_dir).await,
@@ -7632,18 +8096,39 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
     ) -> Result<(), ChvError> {
         let mut __guard = VmOpGuard::new("stop");
         // Serialize with the other lifecycle ops for this VM (see
-        // `lifecycle_locks`).
-        let _lifecycle = self.vm_op_lock(vm_id).lock_owned().await;
-        let api_socket = self.get_vm_socket(vm_id).await?;
+        // `lifecycle_locks`). Once the runtime entry is removed this guard
+        // moves into `RemovedVmmTeardown`, so a cancelled RPC cannot release
+        // the lock before the detached kill/restore and cleanup complete.
+        // Hold it directly until that move: either branch constructs the
+        // teardown exactly once, and no Option/take path can strand the lock.
+        let lifecycle = self.vm_op_lock(vm_id).lock_owned().await;
+        let api_socket = match self.get_vm_socket(vm_id).await {
+            Ok(socket) => socket,
+            Err(ChvError::NotFound { .. }) => {
+                // A completed explicit stop removes the runtime entry, so a
+                // retry (or a second operator Stop) must not turn into a
+                // fresh NotFound/DISPATCH_FAILED chain. Reuse the shared
+                // on-disk evidence: a VM that ran here and has no live VMM
+                // owner is already stopped. A live untracked owner or an
+                // unreadable /proc scan still fails closed.
+                return self
+                    .stop_already_removed_vm(vm_id, force, operation_id)
+                    .await;
+            }
+            Err(e) => return Err(e),
+        };
 
         info!(vm_id = %vm_id, force = force, op = operation_id.unwrap_or("-"), "stopping vm");
 
+        // Kept until the relay teardown below so a cancellation after VMM
+        // death but before the durable cleanup finishes can complete it.
+        let mut removed_teardown: Option<RemovedVmmTeardown> = None;
         if force {
             let removed = {
                 let mut map = self.vms.write().await;
                 map.remove(vm_id)
             };
-            let log_path = if let Some(proc) = removed {
+            if let Some(proc) = removed {
                 // Clear in-memory scrollback before dropping the process.
                 proc.console_fanout.clear_scrollback();
                 let vm_dir = proc.api_socket.parent().map(|p| p.to_path_buf());
@@ -7654,43 +8139,51 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
                 // connection, which kills cloud-hypervisor v43's serial
                 // manager (and with a live manager in the blast radius, can
                 // freeze the guest — see `abandon_serial_connection`).
-                // With the VMM already dead there is no peer left to reset.
-                // Any future reordering of these steps must preserve this.
-                // #351: a refused or ineffective kill no longer drops the
-                // entry — `kill_removed_vmm_or_restore` restores it instead,
-                // so the descriptor never closes over a live VMM on that
-                // path either. Reap before dropping the entry: the agent is
-                // the parent of an Owned child, and an unreaped exit would
-                // linger as a zombie for the agent's lifetime.
-                self.kill_removed_vmm_or_restore(vm_id, proc).await?;
-                vm_dir
-            } else {
-                None
-            };
-            if let Some(vm_dir) = log_path {
-                // Rotate, never delete: the console log is the only
-                // record of what the guest was doing when it was killed
-                // (see `rotate_console_log`).
-                match rotate_console_log(&vm_dir).await {
-                    Ok(()) => info!(
-                        vm_id = %vm_id,
-                        path = %vm_console_log(&vm_dir).display(),
-                        "rotated console.log → console.log.last on force stop"
-                    ),
-                    Err(e) => warn!(
-                        vm_id = %vm_id,
-                        path = %vm_console_log(&vm_dir).display(),
-                        error = %e,
-                        "failed to rotate console.log on force stop (evidence may be lost)"
-                    ),
+                // The teardown guard owns the handle across every await, so
+                // cancellation cannot close it over a live VMM; a refused
+                // or ineffective kill restores the entry instead.
+                let mut teardown = RemovedVmmTeardown::new(
+                    self,
+                    vm_id,
+                    proc,
+                    Some(CancelledStopCleanup {
+                        vm_dir: vm_dir.clone(),
+                        vsock_relay: self.vsock_relay.clone(),
+                    }),
+                    lifecycle,
+                );
+                #[cfg(test)]
+                self.stop_teardown_gate.pause().await;
+                self.kill_removed_vmm_or_restore(&mut teardown).await?;
+                if let Some(vm_dir) = vm_dir {
+                    // Rotate, never delete: the console log is the only
+                    // record of what the guest was doing when it was killed
+                    // (see `rotate_console_log`).
+                    match rotate_console_log(&vm_dir).await {
+                        Ok(()) => info!(
+                            vm_id = %vm_id,
+                            path = %vm_console_log(&vm_dir).display(),
+                            "rotated console.log → console.log.last on force stop"
+                        ),
+                        Err(e) => warn!(
+                            vm_id = %vm_id,
+                            path = %vm_console_log(&vm_dir).display(),
+                            error = %e,
+                            "failed to rotate console.log on force stop (evidence may be lost)"
+                        ),
+                    }
                 }
+                removed_teardown = Some(teardown);
             }
         } else {
             // Ask the guest to shut down cleanly. With `--no-shutdown`, a
-            // confirmed terminal guest state leaves the VMM alive so start
-            // can boot the same VM and delete can explicitly stop the VMM.
-            // A lost API socket is not proof of a clean shutdown: retain
-            // strict process-death verification and the kill fallback.
+            // confirmed terminal guest state leaves the VMM alive, so an
+            // explicit stop must finish the job itself: after the bounded
+            // graceful window, remove the entry and run the same orderly
+            // `vmm.shutdown` + verified-kill sequence as delete (#1079).
+            // A lost API socket is not proof of a clean shutdown: the
+            // process-death verification below handles both the
+            // terminal-guest and wedged-VMM cases.
             let _ = Self::ch_api_request(&api_socket, "PUT", "/api/v1/vm.power-button", None).await;
             // Poll vm.info waiting for the VM to reach a non-running
             // terminal state (Shutdown or Created). If the API disappears
@@ -7699,7 +8192,6 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
             // shutdown, which leaves the VMM alive under `--no-shutdown`.
             let start = std::time::Instant::now();
             let mut graceful_shutdown = false;
-            let mut guest_terminal = false;
             while start.elapsed() < Self::GRACEFUL_STOP_WINDOW {
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 if let Ok((200, body)) =
@@ -7710,7 +8202,6 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
                         let state = v.get("state").and_then(|s| s.as_str()).unwrap_or("");
                         if state == "Shutdown" || state == "Created" {
                             graceful_shutdown = true;
-                            guest_terminal = true;
                             break;
                         }
                     }
@@ -7723,228 +8214,81 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
             }
 
             if !graceful_shutdown {
-                tracing::warn!(vm_id = %vm_id, "VM did not shut down gracefully within timeout, force-killing");
-                let removed = {
-                    let mut map = self.vms.write().await;
-                    map.remove(vm_id)
-                };
-                let log_path = if let Some(proc) = removed {
-                    proc.console_fanout.clear_scrollback();
-                    let vm_dir = proc.api_socket.parent().map(|p| p.to_path_buf());
-                    // #351: same contract as the force branch above —
-                    // the timeout's SIGKILL can be refused or
-                    // ineffective, and a stop that reports success
-                    // must not leave a live VMM behind (the #345 bug
-                    // class). Fail loudly and restore the entry.
-                    self.kill_removed_vmm_or_restore(vm_id, proc).await?;
-                    vm_dir
-                } else {
-                    None
-                };
-                if let Some(vm_dir) = log_path {
-                    // Rotate, never delete (see `rotate_console_log`).
+                tracing::warn!(
+                    vm_id = %vm_id,
+                    "VM did not shut down gracefully within timeout; shutting down the VMM"
+                );
+            }
+
+            // #1079: a successful explicit stop must release the VMM's
+            // memory/vCPU resources. Remove the entry first so the shared
+            // helper owns the process handle: it requests
+            // `/api/v1/vmm.shutdown`, verifies actual process death, and
+            // falls back to the identity-checked SIGKILL path. On a refused
+            // or ineffective kill the helper restores the entry (the
+            // truthful state: the VMM is provably alive) and returns an
+            // error, so the cleanup below only runs once the VMM is gone.
+            let removed = {
+                let mut map = self.vms.write().await;
+                map.remove(vm_id)
+            };
+            if let Some(proc) = removed {
+                // Clear in-memory scrollback before dropping the process.
+                proc.console_fanout.clear_scrollback();
+                let vm_dir = proc.api_socket.parent().map(|p| p.to_path_buf());
+                // INVARIANT — the helper kills and reaps the VMM BEFORE
+                // `proc` (and its console_io descriptor, plus any dup the
+                // broadcaster still holds) drops: an agent-side close of a
+                // serial connection whose receive queue holds unread data
+                // resets the connection, which kills cloud-hypervisor v43's
+                // serial manager (and with a live manager in the blast
+                // radius, can freeze the guest — see
+                // `abandon_serial_connection`). The teardown guard owns the
+                // handle across every await, so cancellation cannot close
+                // it over a live VMM; a refused/ineffective kill restores
+                // the entry instead.
+                let mut teardown = RemovedVmmTeardown::new(
+                    self,
+                    vm_id,
+                    proc,
+                    Some(CancelledStopCleanup {
+                        vm_dir: vm_dir.clone(),
+                        vsock_relay: self.vsock_relay.clone(),
+                    }),
+                    lifecycle,
+                );
+                #[cfg(test)]
+                self.stop_teardown_gate.pause().await;
+                self.shutdown_removed_vmm_or_kill(&mut teardown).await?;
+                if let Some(vm_dir) = vm_dir {
+                    // Rotate, never delete (see `rotate_console_log`): the
+                    // entry and its console writer are gone, so the live log
+                    // must move aside for the next start's fresh writer while
+                    // the stopped session's evidence survives one generation.
                     match rotate_console_log(&vm_dir).await {
                         Ok(()) => info!(
                             vm_id = %vm_id,
                             path = %vm_console_log(&vm_dir).display(),
-                            "rotated console.log → console.log.last on force stop after graceful timeout"
+                            "rotated console.log → console.log.last on stop"
                         ),
                         Err(e) => warn!(
                             vm_id = %vm_id,
                             path = %vm_console_log(&vm_dir).display(),
                             error = %e,
-                            "failed to rotate console.log on force stop after graceful timeout (evidence may be lost)"
+                            "failed to rotate console.log on stop (evidence may be lost)"
                         ),
                     }
                 }
-                // Force-kill fallback after graceful-stop timeout is still a
-                // successful stop from the caller's point of view: the VM is no
-                // longer in the runtime map. Mark the guard before the early
-                // return so RED metrics classify this as ok.
-                self.stop_vsock_relay(vm_id).await;
-                __guard.succeeded = true;
-                return Ok(());
-            }
-
-            // Clear console caches after graceful shutdown. The VmProcess stays
-            // in the map so a later vm.boot can restart it; we truncate the
-            // on-disk log so the existing writer task can continue appending.
-            //
-            // Truncate, NOT rotate (`rotate_console_log`): the entry —
-            // and with it the console.log writer task — SURVIVES a
-            // graceful stop. Truncating in place keeps `console.log`
-            // present (the live console view reads it) and the
-            // surviving writer's fd pointed at the live file; a rename
-            // would leave console.log absent from that view until the
-            // next start re-spawns the VM and its writer, and would
-            // point any late bytes at `.last`. The graceful session's
-            // evidence is traded for that continuity by design; only
-            // the force paths (which drop the entry and its writer)
-            // rotate.
-            let log_path = {
-                let vms = self.vms.read().await;
-                let proc = vms.get(vm_id);
-                if let Some(p) = proc {
-                    p.console_fanout.clear_scrollback();
-                }
-                proc.and_then(|p| p.api_socket.parent().map(vm_console_log))
-            };
-            if let Some(path) = log_path {
-                match tokio::fs::OpenOptions::new()
-                    .create(true)
-                    .truncate(true)
-                    .write(true)
-                    .open(&path)
-                    .await
-                {
-                    Ok(_) => {
-                        info!(vm_id = %vm_id, path = %path.display(), "truncated console.log on graceful stop")
-                    }
-                    Err(e) => {
-                        warn!(vm_id = %vm_id, path = %path.display(), error = %e, "failed to truncate console.log")
-                    }
-                }
-            }
-
-            // An API-confirmed terminal guest state is the supported
-            // `--no-shutdown` case. Keep the VMM, its process identity,
-            // console connection and vsock relay attached: `/vm.boot`
-            // starts a fresh guest in this same VMM. The start path records
-            // a new console watermark immediately before that boot.
-            if guest_terminal {
-                let vmm_alive = {
-                    let mut vms = self.vms.write().await;
-                    vms.get_mut(vm_id).is_some_and(|proc| {
-                        matches!(proc.child.prove_exited(&proc.api_socket), Liveness::Alive)
-                    })
-                };
-                if vmm_alive {
-                    __guard.succeeded = true;
-                    return Ok(());
-                }
-            }
-
-            // Complete the stop against the PROCESS, not just the guest
-            // (#341/#345). The loop above can end on either premise:
-            // vm.info reporting a terminal state, or its dead-socket
-            // branch treating an unreachable API as "CH process
-            // disappeared". Only the first guarantees the process left.
-            // A wedged VMM (guest powered down, control loop stuck — the
-            // API dies with it, and SIGTERM routes through the same
-            // loop, so it is ineffective) ends the loop on the second
-            // premise while the process lives on: it holds the vm dir,
-            // sockets, and disk, and blocks the next start
-            // (`prove_exited` → Alive → re-spawn refused) — found by the
-            // M4.3 qualification (run 5 / issue #345: a graceful stop
-            // of an ADOPTED VM left the VMM alive and SIGTERM-immune
-            // for minutes, and a follow-up `vm start` was accepted but
-            // silently did nothing). A stop that reports success must
-            // not leave a live VMM behind: verify liveness, SIGKILL a
-            // survivor, and wait it out. Either way the surviving
-            // entry's child becomes `Dead` — the truthful state for an
-            // exited VMM — and an `Owned` child is reaped (zombie
-            // prevention: nothing else reaps it until the next
-            // `vm.start` runs `prove_exited`, so a VM stopped and never
-            // restarted would otherwise leak a zombie for the agent's
-            // lifetime).
-            let taken = {
-                let mut vms = self.vms.write().await;
-                vms.get_mut(vm_id).map(|proc| {
-                    let api_socket = proc.api_socket.clone();
-                    let liveness = proc.child.prove_exited(&api_socket);
-                    (
-                        std::mem::replace(&mut proc.child, VmmChild::Dead),
-                        api_socket,
-                        liveness,
-                    )
-                })
-            };
-            if let Some((mut child, api_socket, liveness)) = taken {
-                match liveness {
-                    Liveness::Exited => {
-                        // Normal completion: reap the `Owned` child in a
-                        // detached task so a slow exit never blocks this
-                        // op or the vms lock (an adopted orphan is
-                        // parented to init and reaped there).
-                        if let VmmChild::Owned(mut owned) = child {
-                            tokio::spawn(async move {
-                                let _ = owned.wait().await;
-                            });
-                        }
-                    }
-                    Liveness::Alive | Liveness::Unknown(_) => {
-                        // The wedge (or an unreadable Owned child — we
-                        // own it either way, so killing is safe). Kill
-                        // and wait HERE, under the lifecycle op lock
-                        // held for the whole stop: a concurrent start
-                        // can otherwise re-spawn against a runtime dir
-                        // the wedged VMM still holds.
-                        warn!(
-                            vm_id = %vm_id,
-                            liveness = ?liveness,
-                            "VMM still alive after the graceful stop window — a \
-                             wedged control loop (dead API socket, SIGTERM \
-                             ineffective) must not outlive a successful stop; \
-                             SIGKilling and waiting"
-                        );
-                        let signaled = child.kill(&api_socket, self.expected_vmm_exe());
-                        // The kill can be REFUSED (an adopted pid whose
-                        // identity can no longer be proven — e.g. the
-                        // VMM binary was replaced on disk while the
-                        // process ran — must never be signalled) or
-                        // INEFFECTIVE (a D-state process survives even
-                        // SIGKILL). #345's contract — a live VMM must
-                        // not outlive a successful stop — extends to the
-                        // remediation itself: verify death, never
-                        // assume it (#348; the shared confirmation is
-                        // `confirm_vmm_death`, used by every
-                        // force-kill site since #351).
-                        let still_alive = !Self::confirm_vmm_death(&mut child, signaled).await;
-                        if still_alive {
-                            // Capture before the handle is restored
-                            // below: the operator acting on the error
-                            // alone gets the pid directly.
-                            let pid = child
-                                .vmm_pid()
-                                .map(|p| p.to_string())
-                                .unwrap_or_else(|| "<unknown>".to_string());
-                            // Restore the truthful handle: the process
-                            // is alive (just proven), so the entry must
-                            // keep it — a retry stop or a later start
-                            // re-validates (Alive → re-spawn refused)
-                            // instead of assuming the VMM is gone and
-                            // forking a second one onto the disk it
-                            // still holds.
-                            {
-                                let mut vms = self.vms.write().await;
-                                if let Some(proc) = vms.get_mut(vm_id) {
-                                    if matches!(proc.child, VmmChild::Dead) {
-                                        proc.child = child;
-                                    }
-                                }
-                            }
-                            return Err(ChvError::Internal {
-                                reason: format!(
-                                    "VMM for vm '{vm_id}' (pid {pid}) is still alive after the \
-                                     post-stop SIGKILL ({}): manual operator \
-                                     intervention required (SIGKILL pid {pid} \
-                                     directly — the documented escape)",
-                                    if signaled {
-                                        "kill ineffective"
-                                    } else {
-                                        "kill refused: process identity unproven"
-                                    }
-                                ),
-                            });
-                        }
-                    }
-                }
+                removed_teardown = Some(teardown);
             }
         }
-        // G5: the VMM is gone (force-killed or exited with the guest) —
-        // stop the vsock relay and remove its endpoint; a later start
-        // re-derives it from the persisted payload.
+        // G5: the VMM is gone (orderly vmm.shutdown, force-killed, or exited
+        // with the guest) — stop the vsock relay and remove its endpoint; a
+        // later start re-derives it from the persisted payload.
         self.stop_vsock_relay(vm_id).await;
+        if let Some(teardown) = &mut removed_teardown {
+            teardown.complete();
+        }
         __guard.succeeded = true;
         Ok(())
     }
@@ -7952,8 +8296,11 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
     async fn delete_vm(&self, vm_id: &str, operation_id: Option<&str>) -> Result<(), ChvError> {
         let mut __guard = VmOpGuard::new("delete");
         // Serialize with the other lifecycle ops for this VM (see
-        // `lifecycle_locks`).
-        let _lifecycle = self.vm_op_lock(vm_id).lock_owned().await;
+        // `lifecycle_locks`). The guard moves into `RemovedVmmTeardown` once
+        // the entry is removed so cancellation cannot release serialization
+        // before the detached kill/restore completes. Until then it is held
+        // directly, including the untracked-delete early-return path.
+        let lifecycle = self.vm_op_lock(vm_id).lock_owned().await;
         let removed = {
             let mut map = self.vms.write().await;
             map.remove(vm_id)
@@ -7993,7 +8340,11 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         // stays idempotent for the already-dead case.
         let api_socket = proc.api_socket.clone();
         let vm_dir = proc.api_socket.parent().map(|p| p.to_path_buf());
-        self.shutdown_removed_vmm_or_kill(vm_id, proc).await?;
+        // The guard owns the removed handle across every teardown await;
+        // cancellation cannot drop the serial descriptor over a live VMM,
+        // and the lifecycle guard rides along with it.
+        let mut teardown = RemovedVmmTeardown::new(self, vm_id, proc, None, lifecycle);
+        self.shutdown_removed_vmm_or_kill(&mut teardown).await?;
         // Remove the runtime artifacts this adapter owns: the api socket,
         // the pid file and the persisted creation payload. Disk images and
         // the VM directory itself belong to the storage/authority layers.
@@ -9055,9 +9406,9 @@ impl ProcessCloudHypervisorAdapter {
     }
 
     /// Re-derives a runtime map entry from the shared on-disk layout for
-    /// a VM whose in-memory entry is gone — the force-stop residual (the
-    /// force paths' only lasting effect is removing the entry; the
-    /// persisted creation payload survives) — so a later start is
+    /// a VM whose in-memory entry is gone — the stop/force-stop residual
+    /// (those paths remove the entry while the persisted creation payload
+    /// survives) — so a later start is
     /// completable instead of terminally NotFound (M2.5 finding: after a
     /// force stop, only `create_vm` registration and startup adoption
     /// could re-insert an entry, and neither runs for a still-configured
@@ -9168,11 +9519,11 @@ impl ProcessCloudHypervisorAdapter {
                             error = %e,
                             "serial re-attach failed during re-adoption; console capture stays down"
                         );
-                        (Self::eof_placeholder_fd(), false)
+                        (Self::eof_placeholder_fd()?, false)
                     }
                 }
             }
-            _ => (Self::eof_placeholder_fd(), false),
+            _ => (Self::eof_placeholder_fd()?, false),
         };
 
         let (fanout, log_rx) = ConsoleFanout::new(Vec::new());
@@ -9272,7 +9623,7 @@ impl ProcessCloudHypervisorAdapter {
         Ok(())
     }
 
-    /// The no-entry delete path (force-stop residual, create-window
+    /// The no-entry delete path (stop/force-stop residual, create-window
     /// crash): the in-memory entry is gone while the persisted payload
     /// and stale sockets survive on disk. A delete's runtime goal is
     /// "no live VMM, no adapter-owned artifacts", so this proves no
@@ -9370,7 +9721,7 @@ impl ProcessCloudHypervisorAdapter {
         info!(
             vm_id = %vm_id,
             op = operation_id.unwrap_or("-"),
-            "deleted untracked vm runtime (force-stop residual or crash window)"
+            "deleted untracked vm runtime (stop/force-stop residual or crash window)"
         );
         Ok(())
     }
@@ -9489,14 +9840,14 @@ impl ProcessCloudHypervisorAdapter {
                                     error = %e,
                                     "serial re-attach failed during adoption; console capture stays down"
                                 );
-                                (Self::eof_placeholder_fd(), false)
+                                (Self::eof_placeholder_fd()?, false)
                             }
                         }
                     }
-                    SerialTransport::Pty => (Self::eof_placeholder_fd(), false),
+                    SerialTransport::Pty => (Self::eof_placeholder_fd()?, false),
                 }
             } else {
-                (Self::eof_placeholder_fd(), false)
+                (Self::eof_placeholder_fd()?, false)
             };
 
             let (fanout, log_rx) = ConsoleFanout::new(Vec::new());
@@ -9587,18 +9938,22 @@ impl ProcessCloudHypervisorAdapter {
     /// 2xx `vm.reboot`, which a dead VMM's missing api socket can never
     /// answer), and console keystrokes written to it fail with EPIPE —
     /// an honest error for a VM whose console is down.
-    fn eof_placeholder_fd() -> OwnedFd {
+    fn eof_placeholder_fd() -> Result<OwnedFd, ChvError> {
         match nix::unistd::pipe() {
             // Dropping the write end makes the read end return EOF.
             Ok((read_end, write_end)) => {
                 drop(write_end);
-                read_end
+                Ok(read_end)
             }
-            Err(_) => {
+            Err(pipe_error) => {
                 // /dev/null reads EOF forever — the last-resort stand-in.
                 std::fs::File::open("/dev/null")
-                    .expect("/dev/null must open")
-                    .into()
+                    .map(OwnedFd::from)
+                    .map_err(|null_error| ChvError::Internal {
+                        reason: format!(
+                            "cannot create an EOF placeholder: pipe failed: {pipe_error}; /dev/null failed: {null_error}"
+                        ),
+                    })
             }
         }
     }
@@ -13941,9 +14296,10 @@ mod tests {
         }
     }
 
-    /// A graceful stop must not park forever on a live console connection.
-    /// The drain half-closes the agent's write side so the VMM observes
-    /// EOF, but a live VMM keeps its own write side open; the dedicated
+    /// The agent-shutdown console drain must not park forever on a live
+    /// console connection. The drain half-closes the agent's write side so
+    /// the VMM observes EOF, but a live VMM keeps its own write side open;
+    /// the dedicated
     /// blocking reader therefore stays in `read()`. Tokio's runtime drop
     /// waits for blocking tasks, so the agent would hang until systemd's
     /// `TimeoutStopSec` (and, under the old `KillMode=mixed`, take the VMs
@@ -15735,6 +16091,68 @@ mod tests {
 
         reap_shell_standin(&mut orphan, orphan_pid).await;
         acceptor.join().expect("acceptor thread");
+    }
+
+    /// #1070 residual: a dead `Adopted(pid)` must be distinguishable from a
+    /// live one for the projection-less reclamation pass. The live entry is
+    /// the control: it stays protected and cannot be released. The dead
+    /// entry is reclaimable only through the pid-fenced release, which
+    /// re-validates identity and liveness immediately before the caller's
+    /// rename.
+    #[tokio::test]
+    async fn startup_adoption_separates_live_protection_from_dead_reclaim() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let runtime_root = dir.path().join("runtime");
+        let live_dir = runtime_root.join("vms").join("vm-live");
+        let dead_dir = runtime_root.join("vms").join("vm-dead");
+        std::fs::create_dir_all(&live_dir).unwrap();
+        std::fs::create_dir_all(&dead_dir).unwrap();
+
+        let fake_bin = write_vmm_standin_binary(dir.path());
+        let live_api_socket = live_dir.join("vm.sock");
+        let live = StandinVmm(spawn_vmm_standin(&fake_bin, &live_api_socket));
+        wait_for_standin_argv(live.pid());
+        std::fs::write(live_dir.join("ch.pid"), live.pid().to_string()).unwrap();
+
+        let mut dead_child = std::process::Command::new("true").spawn().unwrap();
+        let dead_pid = dead_child.id();
+        dead_child.wait().unwrap();
+        std::fs::write(dead_dir.join("ch.pid"), dead_pid.to_string()).unwrap();
+
+        let adapter = ProcessCloudHypervisorAdapter::new(&fake_bin);
+        adapter.adopt_running_vms(&runtime_root).await.unwrap();
+
+        let adoption = adapter.startup_adoption_state().await;
+        assert_eq!(
+            adoption.protected_vm_ids,
+            std::collections::BTreeSet::from(["vm-live".to_string()]),
+            "the live ch.pid entry must stay protected: {adoption:?}"
+        );
+        assert_eq!(
+            adoption.dead_adopted_vm_pids,
+            std::collections::BTreeMap::from([("vm-dead".to_string(), dead_pid)]),
+            "the dead ch.pid entry must be exposed for guarded reclamation: {adoption:?}"
+        );
+
+        // Control: neither a live entry nor a pid-mismatched entry may be
+        // released. Both fail closed before the quarantine caller renames.
+        assert!(!adapter.release_stale_adopted_vm("vm-live", live.pid()));
+        assert!(!adapter.release_stale_adopted_vm("vm-dead", live.pid()));
+        {
+            let vms = adapter.vms.read().await;
+            assert!(vms.contains_key("vm-live"));
+            assert!(vms.contains_key("vm-dead"));
+        }
+
+        assert!(adapter.release_stale_adopted_vm("vm-dead", dead_pid));
+        assert!(
+            !adapter.vms.read().await.contains_key("vm-dead"),
+            "the stale dead entry is released immediately before reclamation"
+        );
+        assert!(
+            adapter.vms.read().await.contains_key("vm-live"),
+            "releasing the dead entry must not touch the live control"
+        );
     }
 
     /// `.orphaned` is a valid VM id. Quarantine now lives beside `vms/`, so
@@ -18793,11 +19211,12 @@ mod tests {
         let mock = MockChApiHandle::spawn(&vm_dir.join("vm.sock"), 16);
         let log = vm_console_log(&vm_dir);
 
-        // Shape 1 — re-spawn over a TRUNCATED log (the graceful-stop
-        // shape): the new entry's watermark is 0, same as the old
-        // state's, so the pid is the ONLY stale signal — this pins the
-        // pid anchor specifically. The previous boot completed (evidence
-        // true); the new VMM's boot writes firmware only and freezes.
+        // Shape 1 — re-spawn with a fresh, zero-watermark console (the
+        // state an explicit stop leaves for the next VMM): the new entry's
+        // watermark is 0, same as the old state's, so the pid is the ONLY
+        // stale signal — this pins the pid anchor specifically.
+        // The previous boot completed (evidence true); the new VMM's boot
+        // writes firmware only and freezes.
         let old_boot = "Linux version 6.8.0\nsystemd-logind started\n";
         let _console_peer = insert_watchdog_vm(&adapter, "vm-wd-gen", &vm_dir, old_boot, 0).await;
         let _serial_listener = spawn_silent_serial_listener(&vm_dir.join("serial.sock"));
@@ -18806,9 +19225,9 @@ mod tests {
             watchdog_boot_complete(&adapter, "vm-wd-gen"),
             "precondition: the first generation's boot completed"
         );
-        // The re-spawn: the log is truncated (graceful stop) and the new
-        // boot's frozen-at-firmware output replaces it; the entry is
-        // replaced by a new VMM with a fresh (zero) watermark.
+        // Model the re-spawn: the new boot's frozen-at-firmware output
+        // starts the next live log and the entry is replaced by a new VMM
+        // with a fresh (zero) watermark.
         let firmware = "[INFO] Booting with PVH Boot Protocol\n";
         std::fs::write(&log, firmware).unwrap();
         {
@@ -19880,15 +20299,18 @@ mod tests {
         let api_sock = fx.vm_dir.join("vm.sock");
         let api_listener = std::os::unix::net::UnixListener::bind(&api_sock).unwrap();
         let api_server = std::thread::spawn(move || {
-            for _ in 0..2 {
+            for _ in 0..3 {
                 let Ok((mut conn, _)) = api_listener.accept() else {
                     return;
                 };
                 let mut request = [0u8; 1024];
                 let _ = conn.read(&mut request);
                 let head = String::from_utf8_lossy(&request);
-                if head.starts_with("PUT") {
-                    // vm.power-button
+                if head.starts_with("PUT /api/v1/vm.power-button") {
+                    let _ = conn.write_all(b"HTTP/1.1 204 No Content\r\n\r\n");
+                } else if head.starts_with("PUT /api/v1/vmm.shutdown") {
+                    // #1079: explicit stop terminates the VMM through the
+                    // orderly shutdown endpoint.
                     let _ = conn.write_all(b"HTTP/1.1 204 No Content\r\n\r\n");
                 } else {
                     // vm.info poll
@@ -19916,11 +20338,26 @@ mod tests {
         );
     }
 
+    /// #1079 cancellation safety: aborting the Stop RPC after the runtime
+    /// entry has been removed must not drop the last `VmProcess` over a
+    /// live VMM. The teardown guard owns the handle, kills and reaps the
+    /// VMM, and completes the console/relay cleanup even though the
+    /// caller's future is gone.
     #[tokio::test]
-    async fn stop_vm_keeps_live_vmm_and_vsock_relay_after_guest_shutdown() {
+    async fn stop_vm_cancellation_after_map_removal_does_not_orphan_vmm() {
         use std::io::{Read as _, Write as _};
-        let fx = vsock_relay_fixture("vm-stop-live");
-        let api_sock = fx.vm_dir.join("vm.sock");
+        let fx = vsock_relay_fixture("vm-stop-cancel");
+        let manager = Arc::clone(&fx.manager);
+        let vm_dir = fx.vm_dir.clone();
+        let relay_socket = fx.relay_socket.clone();
+        let _dir = fx._dir;
+        let gate = Arc::new(super::StopTeardownGate::default());
+        gate.arm();
+        let mut adapter = fx.adapter;
+        adapter.stop_teardown_gate = Arc::clone(&gate);
+        let adapter = Arc::new(adapter);
+
+        let api_sock = vm_dir.join("vm.sock");
         let api_listener = std::os::unix::net::UnixListener::bind(&api_sock).unwrap();
         let api_server = std::thread::spawn(move || {
             for _ in 0..2 {
@@ -19930,7 +20367,7 @@ mod tests {
                 let mut request = [0u8; 1024];
                 let _ = conn.read(&mut request);
                 let head = String::from_utf8_lossy(&request);
-                if head.starts_with("PUT") {
+                if head.starts_with("PUT /api/v1/vm.power-button") {
                     let _ = conn.write_all(b"HTTP/1.1 204 No Content\r\n\r\n");
                 } else {
                     let body = r#"{"state":"Shutdown"}"#;
@@ -19945,12 +20382,106 @@ mod tests {
                 }
             }
         });
+
+        insert_entry(&adapter, "vm-stop-cancel", &vm_dir, true).await;
+        manager.ensure_started("vm-stop-cancel", &vm_dir).await;
+        assert!(relay_socket.exists());
+        std::fs::write(vm_dir.join("console.log"), b"cancelled stop\n").unwrap();
+        let pid = adapter.vms.read().await["vm-stop-cancel"]
+            .child
+            .vmm_pid()
+            .unwrap();
+        let stop_adapter = Arc::clone(&adapter);
+        let stop_task = tokio::spawn(async move {
+            stop_adapter
+                .stop_vm("vm-stop-cancel", false, Some("op-cancel"))
+                .await
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !gate.reached.load(Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "stop never reached the post-removal cancellation gate"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        stop_task.abort();
+        assert!(
+            stop_task.await.unwrap_err().is_cancelled(),
+            "the RPC future must be cancelled at the gate"
+        );
+        api_server.join().expect("api server thread");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let vmm_gone = !std::path::Path::new(&format!("/proc/{pid}")).exists();
+            let entry_gone = !adapter.vms.read().await.contains_key("vm-stop-cancel");
+            let relay_gone = !relay_socket.exists();
+            if vmm_gone && entry_gone && relay_gone {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "cancelled stop leaked state: vmm_gone={vmm_gone} entry_gone={entry_gone} relay_gone={relay_gone}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            std::fs::read(vm_dir.join("console.log.last")).unwrap(),
+            b"cancelled stop\n",
+            "the cancellation path must preserve the stopped session's console evidence"
+        );
+        assert!(
+            !vm_dir.join("console.log").exists(),
+            "the cancellation path must rotate the live console log"
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_vm_terminates_live_vmm_and_vsock_relay_after_guest_shutdown() {
+        use std::io::{Read as _, Write as _};
+        let fx = vsock_relay_fixture("vm-stop-live");
+        let api_sock = fx.vm_dir.join("vm.sock");
+        let api_listener = std::os::unix::net::UnixListener::bind(&api_sock).unwrap();
         insert_entry(&fx.adapter, "vm-stop-live", &fx.vm_dir, true).await;
         fx.manager.ensure_started("vm-stop-live", &fx.vm_dir).await;
+        std::fs::write(fx.vm_dir.join("console.log"), b"guest session\n").unwrap();
         let pid = fx.adapter.vms.read().await["vm-stop-live"]
             .child
             .vmm_pid()
             .unwrap();
+
+        let api_server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut conn, _)) = api_listener.accept() else {
+                    return;
+                };
+                let mut request = [0u8; 1024];
+                let _ = conn.read(&mut request);
+                let head = String::from_utf8_lossy(&request);
+                if head.starts_with("PUT /api/v1/vm.power-button") {
+                    let _ = conn.write_all(b"HTTP/1.1 204 No Content\r\n\r\n");
+                } else if head.starts_with("PUT /api/v1/vmm.shutdown") {
+                    let _ = conn.write_all(b"HTTP/1.1 204 No Content\r\n\r\n");
+                    // Simulate cloud-hypervisor exiting on the orderly
+                    // VMM shutdown request.
+                    let _ = nix::sys::signal::kill(
+                        nix::unistd::Pid::from_raw(pid as i32),
+                        nix::sys::signal::Signal::SIGKILL,
+                    );
+                } else {
+                    let body = r#"{"state":"Shutdown"}"#;
+                    let _ = conn.write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                        .as_bytes(),
+                    );
+                }
+            }
+        });
 
         fx.adapter
             .stop_vm("vm-stop-live", false, None)
@@ -19958,29 +20489,89 @@ mod tests {
             .unwrap();
         api_server.join().expect("api server thread");
         assert!(
-            super::pid_exists(pid),
-            "clean guest stop keeps the VMM alive"
+            !super::pid_exists(pid),
+            "an explicit stop must terminate the VMM even after a clean guest shutdown"
         );
         assert!(
-            fx.relay_socket.exists(),
-            "the VMM's vsock relay stays attached"
+            !fx.relay_socket.exists(),
+            "a successful stop must stop the relay and remove its endpoint"
         );
-        assert!(matches!(
-            fx.adapter.vms.read().await["vm-stop-live"].child,
-            VmmChild::Owned(_)
-        ));
+        assert!(
+            !fx.adapter.vms.read().await.contains_key("vm-stop-live"),
+            "a successful stop must remove the runtime-map entry"
+        );
+        assert!(
+            !fx.vm_dir.join("console.log").exists(),
+            "the stopped session's console.log must be rotated away"
+        );
+        assert_eq!(
+            std::fs::read(fx.vm_dir.join("console.log.last")).unwrap(),
+            b"guest session\n",
+            "the stopped session's console evidence must survive"
+        );
+    }
 
-        let mut vms = fx.adapter.vms.write().await;
-        if let Some(proc) = vms.remove("vm-stop-live") {
-            let mut child = match proc.child {
-                VmmChild::Owned(child) => child,
-                _ => panic!("test VMM should remain owned"),
-            };
-            let _ = child.start_kill();
-            let _ = child.wait().await;
-        }
-        drop(vms);
-        fx.manager.stop("vm-stop-live").await;
+    /// #1079: when the orderly `vmm.shutdown` request is refused or fails,
+    /// the explicit stop must fall back to the identity-checked SIGKILL
+    /// path and still release the VMM, its map entry, and its relay.
+    #[tokio::test]
+    async fn stop_vm_graceful_falls_back_to_kill_when_vmm_shutdown_fails() {
+        use std::io::{Read as _, Write as _};
+        let fx = vsock_relay_fixture("vm-stop-fallback");
+        let api_sock = fx.vm_dir.join("vm.sock");
+        let api_listener = std::os::unix::net::UnixListener::bind(&api_sock).unwrap();
+        insert_entry(&fx.adapter, "vm-stop-fallback", &fx.vm_dir, true).await;
+        fx.manager
+            .ensure_started("vm-stop-fallback", &fx.vm_dir)
+            .await;
+        let pid = fx.adapter.vms.read().await["vm-stop-fallback"]
+            .child
+            .vmm_pid()
+            .unwrap();
+
+        let api_server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut conn, _)) = api_listener.accept() else {
+                    return;
+                };
+                let mut request = [0u8; 1024];
+                let _ = conn.read(&mut request);
+                let head = String::from_utf8_lossy(&request);
+                if head.starts_with("PUT /api/v1/vm.power-button") {
+                    let _ = conn.write_all(b"HTTP/1.1 204 No Content\r\n\r\n");
+                } else if head.starts_with("PUT /api/v1/vmm.shutdown") {
+                    let _ = conn.write_all(b"HTTP/1.1 500 Internal Server Error\r\n\r\n");
+                } else {
+                    let body = r#"{"state":"Shutdown"}"#;
+                    let _ = conn.write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                        .as_bytes(),
+                    );
+                }
+            }
+        });
+
+        fx.adapter
+            .stop_vm("vm-stop-fallback", false, None)
+            .await
+            .unwrap();
+        api_server.join().expect("api server thread");
+        assert!(
+            !super::pid_exists(pid),
+            "a failed vmm.shutdown must fall back to the verified kill"
+        );
+        assert!(
+            !fx.adapter.vms.read().await.contains_key("vm-stop-fallback"),
+            "the fallback kill must remove the runtime-map entry"
+        );
+        assert!(
+            !fx.relay_socket.exists(),
+            "the fallback path must stop the relay"
+        );
     }
 
     #[tokio::test]
@@ -20221,7 +20812,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stop_vm_graceful_clears_console_cache() {
+    async fn stop_vm_graceful_rotates_console_log_and_drops_entry() {
         let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
         let vm_dir = dir.path().join("vm-test");
         std::fs::create_dir_all(&vm_dir).unwrap();
@@ -20230,17 +20821,12 @@ mod tests {
         let console_log = vm_dir.join("console.log");
         std::fs::write(&console_log, b"boot log line 1\nboot log line 2\n").unwrap();
 
-        // For graceful stop we need a real CHV process or we skip the API part.
-        // Since we can't spawn real CHV, we test the cache-clear path by
-        // simulating what happens after the API shutdown succeeds: the VmProcess
-        // stays in the map and we clear its scrollback and truncate the log.
-        // We test this by manually exercising the internal logic via the adapter.
         let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
         let (fanout, _) = ConsoleFanout::new(Vec::from(b"scrollback data"));
         let console_io = std::fs::File::open("/dev/null").unwrap().into();
 
-        // Spawn a child that exits immediately so the graceful shutdown loop
-        // breaks early (CH process disappeared).
+        // An already-exited child: the explicit stop still removes the
+        // entry and rotates the console evidence.
         let mut child = tokio::process::Command::new("true").spawn().unwrap();
         let _ = child.wait().await;
 
@@ -20268,37 +20854,126 @@ mod tests {
             b"scrollback data"
         );
         assert!(console_log.exists());
-        let pre_size = std::fs::metadata(&console_log).unwrap().len();
-        assert!(pre_size > 0);
 
-        // Graceful stop: the CH API calls will fail (no real socket), so the
-        // loop breaks with "CH process disappeared" and then clears caches.
         adapter
             .stop_vm("vm-test", false, Some("op-test"))
             .await
             .unwrap();
 
-        // Post-stop assertions: scrollback cleared, log truncated.
-        assert_eq!(adapter.pty_scrollback("vm-test").await.unwrap(), b"");
+        // #1079: the entry (and its in-memory scrollback) is gone, and the
+        // console evidence is rotated one generation back rather than
+        // truncated in place — the writer no longer survives the stop.
         assert!(
-            console_log.exists(),
-            "console.log should still exist after graceful stop"
+            adapter.pty_scrollback("vm-test").await.is_none(),
+            "a successful stop must remove the entry and its scrollback"
         );
-        let post_size = std::fs::metadata(&console_log).unwrap().len();
+        assert!(
+            !console_log.exists(),
+            "console.log must be rotated away on explicit stop"
+        );
         assert_eq!(
-            post_size, 0,
-            "console.log should be truncated on graceful stop"
+            std::fs::read(vm_dir.join("console.log.last")).unwrap(),
+            b"boot log line 1\nboot log line 2\n",
+            "the stopped session's console evidence must survive"
+        );
+    }
+
+    /// #1079: a repeated Stop after the first one removed the runtime entry
+    /// is an idempotent success, not NotFound. The known VM is established
+    /// from the persisted payload plus a completed `/proc` scan proving no
+    /// live VMM owns the api socket.
+    #[tokio::test]
+    async fn stop_vm_repeated_after_successful_stop_is_idempotent() {
+        let fx = vsock_relay_fixture("vm-stop-twice");
+        let adapter = fx.adapter;
+        adapter.adopt_running_vms(fx._dir.path()).await.unwrap();
+        std::fs::write(fx.vm_dir.join("console.log"), b"first stop\n").unwrap();
+        insert_entry(&adapter, "vm-stop-twice", &fx.vm_dir, false).await;
+
+        adapter
+            .stop_vm("vm-stop-twice", false, Some("op-stop-1"))
+            .await
+            .expect("first stop succeeds");
+        assert!(
+            !adapter.vms.read().await.contains_key("vm-stop-twice"),
+            "the first stop must remove the runtime entry"
+        );
+        assert_eq!(
+            std::fs::read(fx.vm_dir.join("console.log.last")).unwrap(),
+            b"first stop\n"
+        );
+
+        adapter
+            .stop_vm("vm-stop-twice", false, Some("op-stop-2"))
+            .await
+            .expect("a repeated stop of a known already-stopped VM is idempotent");
+        assert!(
+            !adapter.vms.read().await.contains_key("vm-stop-twice"),
+            "the idempotent stop must not re-create a runtime entry"
+        );
+        let err = adapter
+            .stop_vm("vm-never-ran-here", false, Some("op-stop-unknown"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ChvError::NotFound { .. }),
+            "an unknown VM must retain NotFound, got {err:?}"
+        );
+    }
+
+    /// #1079: concurrent Stops for one VM must serialize through the
+    /// per-VM lifecycle lock and converge on the same truthful result: one
+    /// caller performs the teardown, the other observes the already-removed
+    /// VM through the idempotent path. Neither may resurrect a runtime entry
+    /// or report success over a live VMM.
+    #[tokio::test]
+    async fn stop_vm_concurrent_calls_are_idempotent() {
+        let fx = vsock_relay_fixture("vm-stop-concurrent");
+        let adapter = Arc::new(fx.adapter);
+        adapter.adopt_running_vms(fx._dir.path()).await.unwrap();
+        insert_entry(&adapter, "vm-stop-concurrent", &fx.vm_dir, true).await;
+        let vmm_pid = adapter.vms.read().await["vm-stop-concurrent"]
+            .child
+            .vmm_pid()
+            .expect("live fixture VMM pid");
+
+        let first = {
+            let adapter = Arc::clone(&adapter);
+            async move {
+                adapter
+                    .stop_vm("vm-stop-concurrent", false, Some("op-1"))
+                    .await
+            }
+        };
+        let second = {
+            let adapter = Arc::clone(&adapter);
+            async move {
+                adapter
+                    .stop_vm("vm-stop-concurrent", false, Some("op-2"))
+                    .await
+            }
+        };
+        let (first, second) = tokio::join!(first, second);
+        first.expect("first concurrent stop succeeds");
+        second.expect("second concurrent stop is idempotent");
+
+        assert!(
+            !adapter.vms.read().await.contains_key("vm-stop-concurrent"),
+            "concurrent stops must leave no runtime entry"
+        );
+        assert!(
+            !std::path::Path::new(&format!("/proc/{vmm_pid}")).exists(),
+            "concurrent stops must not leave the VMM process behind"
         );
     }
 
     #[tokio::test]
     async fn stop_vm_graceful_reaps_exited_child() {
-        // Regression test for the zombie left by the graceful stop path:
-        // the child HAS exited when the stop loop ends (guest down, CH
-        // exits with it), but nothing reaped it until the next
-        // `vm.start` ran `prove_exited` — a VM stopped and never
-        // restarted leaked a zombie for the agent's lifetime. The stop
-        // must now reap the child and mark the surviving entry `Dead`.
+        // Regression test for an unreaped child: when the stop loop ends
+        // the owned child may already have exited (guest down, CH exits
+        // with it). Explicit stop must remove the entry AND reap that
+        // child before returning; leaving it for a later start would defer
+        // reaping and leak it for as long as the VM stayed stopped.
         let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
         let vm_dir = dir.path().join("vm-test");
         std::fs::create_dir_all(&vm_dir).unwrap();
@@ -20331,47 +21006,88 @@ mod tests {
             );
         }
 
-        // Graceful stop: no real CH socket, so the loop breaks via the
-        // "CH process disappeared" branch and takes the post-loop
-        // graceful path.
+        // Explicit stop with no real CH socket: the guest-wait loop takes
+        // its API-unreachable branch, and the shared shutdown/kill helper
+        // confirms the already-exited child and reaps it.
         adapter
             .stop_vm("vm-test", false, Some("op-test"))
             .await
             .unwrap();
 
-        // The surviving entry's child is now `Dead` (the truthful state
-        // for an exited VMM), not an unreaped `Owned` handle.
-        {
-            let vms = adapter.vms.read().await;
-            let proc = vms.get("vm-test").expect("entry survives graceful stop");
-            assert!(
-                matches!(proc.child, VmmChild::Dead),
-                "graceful stop must mark the exited child Dead"
-            );
-        }
+        // #1079: the entry is removed, not retained with a Dead handle.
+        assert!(
+            !adapter.vms.read().await.contains_key("vm-test"),
+            "a successful stop must remove the runtime-map entry"
+        );
 
         // And the zombie is actually reaped: /proc/<pid> disappears
-        // once the detached reaper's wait() completes.
+        // once the helper's try_wait() completes.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while std::path::Path::new(&format!("/proc/{zombie_pid}")).exists() {
             assert!(
                 std::time::Instant::now() < deadline,
-                "zombie pid {zombie_pid} was not reaped within 5s of the graceful stop"
+                "zombie pid {zombie_pid} was not reaped within 5s of the explicit stop"
             );
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
     }
 
+    /// #1079: an explicit stop removes the in-memory entry but leaves the
+    /// persisted creation payload; a later start must re-derive the entry
+    /// and re-spawn from disk (the same residual contract as force stop).
+    #[tokio::test]
+    async fn start_after_graceful_stop_respawns_from_persisted_state() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let runtime_root = dir.path().join("runtime");
+        // Startup FIRST (nothing to adopt yet): the stop residual happens
+        // at runtime, so startup adoption must not mask it.
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv-missing"));
+        adapter.adopt_running_vms(&runtime_root).await.unwrap();
+
+        let vm_dir = runtime_root.join("vms").join("vm-stop-start");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        std::fs::write(vm_config_file(&vm_dir), r#"{"cpus":1}"#).unwrap();
+        std::fs::write(vm_dir.join("console.log"), b"stopped boot\n").unwrap();
+        insert_entry(&adapter, "vm-stop-start", &vm_dir, false).await;
+
+        adapter.stop_vm("vm-stop-start", false, None).await.unwrap();
+        assert!(
+            !adapter.vms.read().await.contains_key("vm-stop-start"),
+            "a successful stop must remove the runtime-map entry"
+        );
+        assert!(
+            vm_config_file(&vm_dir).is_file(),
+            "stop must keep the persisted payload for the next start"
+        );
+        assert_eq!(
+            std::fs::read(vm_dir.join("console.log.last")).unwrap(),
+            b"stopped boot\n",
+            "the stopped session's console evidence must survive"
+        );
+
+        // The missing VMM binary makes the re-spawn fail at spawn, proving
+        // the start re-derived the entry from the persisted payload.
+        let err = adapter.start_vm("vm-stop-start", None).await.unwrap_err();
+        assert!(
+            matches!(err, ChvError::Io { .. }),
+            "expected the re-spawn's spawn failure, got {err:?}"
+        );
+        assert!(
+            adapter.vms.read().await.contains_key("vm-stop-start"),
+            "the re-derived entry must stay tracked"
+        );
+    }
+
     #[tokio::test]
     async fn stop_vm_graceful_kills_live_child_after_dead_socket_loop() {
         // Regression test for the M4.3 run-5 wedge (issue #345): the
-        // graceful loop's dead-socket branch treats an unreachable API
-        // as "CH process disappeared" — but the process can still be
-        // alive (wedged control loop: guest powered down, API dead,
-        // SIGTERM ineffective). The stop must verify liveness after the
-        // loop and SIGKILL the survivor instead of reporting success
-        // over a live VMM that holds the VM's runtime dir and disk and
-        // blocks the next start (re-spawn refused on Alive).
+        // guest-wait loop can end on an unreachable API while the process
+        // is still alive (wedged control loop: guest powered down, API
+        // dead, SIGTERM ineffective). The shared shutdown helper must
+        // verify process death and SIGKILL the survivor instead of
+        // reporting success over a live VMM that holds the VM's runtime
+        // dir and disk and blocks the next start (re-spawn refused on
+        // Alive).
         let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
         let vm_dir = dir.path().join("vm-wedge");
         std::fs::create_dir_all(&vm_dir).unwrap();
@@ -20407,8 +21123,8 @@ mod tests {
             );
         }
 
-        // Graceful stop: no real CH socket, so the loop breaks via the
-        // dead-socket branch — over a process that is still alive.
+        // Explicit stop with no real CH socket: the guest-wait loop takes
+        // its API-unreachable branch while the process is still alive.
         adapter
             .stop_vm("vm-wedge", false, Some("op-test"))
             .await
@@ -20419,18 +21135,18 @@ mod tests {
         // from /proc (killed AND reaped).
         assert!(
             !std::path::Path::new(&format!("/proc/{wedged_pid}")).exists(),
-            "a live VMM must not outlive a successful graceful stop"
+            "a live VMM must not outlive a successful explicit stop"
         );
 
-        // The surviving entry's child is the truthful `Dead`.
-        {
-            let vms = adapter.vms.read().await;
-            let proc = vms.get("vm-wedge").expect("entry survives graceful stop");
-            assert!(
-                matches!(proc.child, VmmChild::Dead),
-                "graceful stop must mark the killed child Dead"
-            );
-        }
+        // #1079: the entry is removed, not retained with a Dead handle.
+        assert!(
+            !adapter.vms.read().await.contains_key("vm-wedge"),
+            "a successful stop must remove the runtime-map entry"
+        );
+        assert!(
+            vm_dir.join("console.log.last").exists(),
+            "the stopped session's console evidence must be rotated"
+        );
     }
 
     #[tokio::test]
@@ -20492,9 +21208,9 @@ mod tests {
             );
         }
 
-        // Graceful stop over a dead socket ends the loop while the
-        // process lives; the remediation SIGKILL is refused (exe
-        // mismatch) → the stop must fail loudly, not report success.
+        // The API-unreachable loop ends while the process lives; the
+        // remediation SIGKILL is refused (exe mismatch) → the stop must
+        // fail loudly, not report success.
         let err = adapter
             .stop_vm("vm-refused", false, Some("op-test"))
             .await
@@ -20691,10 +21407,11 @@ mod tests {
         assert!(!adapter.vms.read().await.contains_key("vm-del-dead"));
     }
 
-    /// #351's idempotency invariant, `Dead`-handle arm: a VM whose
-    /// graceful stop already marked the entry `Dead` (the truthful
-    /// post-stop state) must delete successfully — there is nothing to
-    /// signal, and the death confirmation sees the handle as gone.
+    /// #351's idempotency invariant, `Dead`-handle arm: a VM whose entry
+    /// carries a `Dead` handle (a re-derived/direct-seeded state — an
+    /// explicit StopVm instead removes the entry outright) must delete
+    /// successfully: there is nothing to signal, and the death
+    /// confirmation sees the handle as gone.
     #[tokio::test]
     async fn delete_vm_succeeds_for_dead_handle() {
         let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();

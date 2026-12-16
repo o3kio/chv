@@ -1,0 +1,12 @@
+-- #1081: persist the node an accepted operation must dispatch to.
+--
+-- Volume attach historically resolved its dispatch node from
+-- `volumes.node_id` at claim time. That is correct for node-local classes,
+-- but a shareable volume (nfs) must be attached on the VM's node.
+-- Recording the resolved dispatch node at accept makes the cross-node
+-- decision durable and keeps claim/retry from re-deriving a different target
+-- after a concurrent placement change.
+--
+-- NULL preserves the legacy claim-time resolution for every operation that
+-- does not set it (and for rows journaled before this migration).
+ALTER TABLE operations ADD COLUMN dispatch_node_id text;

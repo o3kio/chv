@@ -145,7 +145,7 @@ export interface ArchiveArchitectureResponse {
 /**
  * Thrown by `update`/`archive` when the BFF reports a 409 Conflict, indicating
  * the client's `expected_version` is behind the stored version. Callers should
- * surface a "stale version" banner with a Reload button. See ADR-001-Designer
+ * surface a "stale version" banner with a Reload button. See ADR-037
  * and the Phase 0 plan, Q3.
  */
 export class StaleVersionError extends Error {

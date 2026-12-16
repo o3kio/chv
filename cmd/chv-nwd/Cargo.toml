@@ -15,3 +15,6 @@ chv-observability = { path = "../../crates/chv-observability", features = ["http
 chv-nwd-core = { path = "../../crates/chv-nwd-core" }
 tokio = { workspace = true }
 tracing = { workspace = true }
+
+[lints]
+workspace = true

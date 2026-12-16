@@ -1,3 +1,5 @@
+#![allow(clippy::expect_used, reason = "integration test code")]
+
 //! End-to-end pin for the #405 fix at the composition layer: a VM created
 //! through the real `CloudHypervisorCoreRuntime`, then deleted by a FRESH
 //! runtime (an agent restart emptied the in-memory side-effect map) whose
@@ -73,7 +75,7 @@ fn definition(vm_id: &str) -> VmDefinition {
         }],
         requested_power_state: RequestedPowerState::Stopped,
         observed_power_state: ObservedPowerState::Unknown,
-        resource_version: ResourceVersion::new(1).expect("version"),
+        resource_version: ResourceVersion::ONE,
         cloud_init_userdata: None,
         hypervisor_tuning: None,
         vsock: None,

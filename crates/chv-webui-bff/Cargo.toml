@@ -81,3 +81,6 @@ test-http = ["chv-netbox-adapter/test-http"]
 # default features only. Changes to this gate are high-risk (ADR-024
 # consequences).
 netbox-demo = ["chv-netbox-adapter/test-http"]
+
+[lints]
+workspace = true

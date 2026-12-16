@@ -1,3 +1,10 @@
+#![allow(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unwrap_used,
+    reason = "integration test code"
+)]
+
 //! First end-to-end sender↔receiver storage-migration test (M4.6, PR B).
 //!
 //! Everything on the path is production code: a real `LocalFileBackend` on

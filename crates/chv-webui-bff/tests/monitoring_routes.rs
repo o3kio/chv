@@ -1,3 +1,9 @@
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "integration test code"
+)]
+
 //! Integration tests for the native monitoring read API (query/alerts
 //! contract v1, #602 PR-2): `GET /v1/monitoring/catalog`, `POST
 //! /v1/monitoring/{overview,current,history}`, `GET

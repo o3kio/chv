@@ -1,3 +1,9 @@
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "integration test code"
+)]
+
 //! Integration tests for the #368 P3 Failed-wins render in the BFF.
 //!
 //! Issue kubedoio/chv#368: a VM create whose Core effect terminally failed

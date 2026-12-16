@@ -252,10 +252,13 @@ impl PlacementRepository {
 
         let chosen = match request.policy {
             PlacementPolicy::Explicit => {
-                let node_id = request
-                    .node_id
-                    .as_deref()
-                    .expect("validate_request enforces explicit node_id");
+                let node_id =
+                    request
+                        .node_id
+                        .as_deref()
+                        .ok_or_else(|| PlacementRefusal::InvalidRequest {
+                            reason: "explicit placement requires node_id".to_string(),
+                        })?;
                 let candidate = candidates
                     .iter()
                     .find(|candidate| candidate.node_id == node_id)
@@ -333,7 +336,9 @@ impl PlacementRepository {
             "storage_class": request.storage_class,
             "network_class": request.network_class,
         }))
-        .expect("placement inputs are JSON-serializable");
+        .map_err(|error| PlacementRefusal::InvalidRequest {
+            reason: format!("failed to serialize placement inputs: {error}"),
+        })?;
 
         sqlx::query(
             "INSERT INTO placement_decisions \

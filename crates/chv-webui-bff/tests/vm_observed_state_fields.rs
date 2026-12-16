@@ -1,3 +1,10 @@
+#![allow(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unwrap_used,
+    reason = "integration test code"
+)]
+
 //! Integration tests for the #799 qualified VM power-state fields.
 //!
 //! Issue kubedoio/chv#799: the VM list/detail `power_state` is the control

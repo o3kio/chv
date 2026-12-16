@@ -1,4 +1,5 @@
 use crate::convergence_metrics::SharedConvergenceMetrics;
+use crate::error::ControlPlaneServiceError;
 use crate::fabric_planner::FabricPlanner;
 use crate::node_client::NfsSpec as AgentNfsSpec;
 use crate::node_client_pool::NodeClientPool;
@@ -10,7 +11,7 @@ use chv_controlplane_store::{
     DestroyLeaseClearance, DestroyLeaseRow, HypervisorSettingsRepository, HypervisorSettingsRow,
     NfsMountRecord, NfsMountRepository, NodeRepository, OperationCreateInput, OperationRepository,
     OperationStatusUpdateInput, SnapshotIntentClear, StorePool, TerminalStatusGuard,
-    VolumeLeaseRepository, BOOT_DID_NOT_EXECUTE_ERROR_CODE,
+    VolumeLeaseRepository, AUTHORITY_MODE_CORE_MANAGED, BOOT_DID_NOT_EXECUTE_ERROR_CODE,
 };
 use chv_controlplane_types::domain::{
     Generation, NodeId, OperationId, OperationStatus, ResourceId, ResourceKind,
@@ -178,6 +179,34 @@ const VM_LIFECYCLE_OPS: &[&str] = &[
     "PowerButtonVm",
 ];
 
+/// Volume operations whose intent is strictly ordered per volume (#1081).
+///
+/// `AttachVolume` and `DetachVolume` both write
+/// `volume_desired_state.attached_vm_id` at acceptance and are
+/// dispatched/retried through the same pipeline. An older undelivered
+/// attachment intent must not run after a newer accepted one: a retried
+/// attach would otherwise re-attach a volume the operator has since detached
+/// or attached to a different VM. Ordering uses the same durable
+/// generation sequence as VM lifecycle operations.
+const VOLUME_ATTACHMENT_OPS: &[&str] = &["AttachVolume", "DetachVolume"];
+/// Operation types whose agent ack reports the EXECUTOR outcome rather than
+/// mere submit acceptance. The three core-managed async execution kinds, plus
+/// `StopVm` since #1079: an explicit stop is only successful once the VMM has
+/// actually terminated, so the agent returns `in_progress` until the Core
+/// journal reaches a terminal state.
+///
+/// This set governs ack handling only. Dispatch-error observation stays
+/// scoped to the three async execution kinds: a StopVm whose RPC failed
+/// before the agent could ack keeps the lifecycle family's bounded retry
+/// semantics (and node-removal escalation), while an accepted stop is
+/// observed through journal replay on re-dispatch.
+fn is_execution_acked_operation(operation_type: &str) -> bool {
+    matches!(
+        operation_type,
+        "SnapshotVolume" | "CloneVolume" | "SnapshotVm" | "StopVm"
+    )
+}
+
 /// Translate a dispatched agent ack into the operation's terminal status,
 /// error code, and error message.
 ///
@@ -285,6 +314,10 @@ async fn superseded_by(
     pool: &StorePool,
     row: &AcceptedOperationRow,
 ) -> Result<Option<String>, ChvError> {
+    // #1081: volume attachment intents have their own per-volume ordering.
+    if VOLUME_ATTACHMENT_OPS.contains(&row.operation_type.as_str()) {
+        return volume_attachment_superseded_by(pool, row).await;
+    }
     if !VM_LIFECYCLE_OPS.contains(&row.operation_type.as_str()) {
         return Ok(None);
     }
@@ -341,6 +374,79 @@ async fn superseded_by(
         })
 }
 
+/// Returns the id of a newer accepted volume-attachment mutation that
+/// supersedes `row`, or `None` when the row is still the newest intent (or
+/// is not an Attach/Detach operation).
+///
+/// A newer `Accepted`/`Running`/`RetryPending`/`Succeeded` row wrote its
+/// attachment intent at acceptance, so it is authoritative. A `Failed` row
+/// counts only when its own operation-specific evidence proves the intent
+/// write landed: `volume_desired_state.attachment_operation_id` matching the
+/// failed row. The shared `desired_generation` cannot answer that question
+/// because resize/snapshot advance it while preserving the attachment
+/// (#1081). A failure before the intent write leaves the older attachment
+/// intent authoritative, matching the VM lifecycle rule. The terminal failure
+/// path restores the displaced attachment through the generation-fenced
+/// topology revert, so a failed newer row that did write intent still defines
+/// the ordering.
+async fn volume_attachment_superseded_by(
+    pool: &StorePool,
+    row: &AcceptedOperationRow,
+) -> Result<Option<String>, ChvError> {
+    let Some(generation) = row.desired_generation else {
+        // Pre-generation rows cannot be ordered safely; leave them to the
+        // agent's resource-version guard and the normal retry policy.
+        return Ok(None);
+    };
+    let placeholders = VOLUME_ATTACHMENT_OPS
+        .iter()
+        .map(|_| "?")
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!(
+        r#"SELECT operation_id FROM operations
+           WHERE LOWER(resource_kind) = 'volume' AND resource_id = ?
+             AND operation_id != ?
+             AND desired_generation IS NOT NULL
+             AND desired_generation > ?
+             AND operation_type IN ({placeholders})
+             AND (
+                   status IN ('Accepted', 'Running', 'RetryPending', 'Succeeded')
+                   OR (
+                        status = 'Failed'
+                        -- #1081: only the failed operation's own
+                        -- accept-time attachment write is evidence. The
+                        -- shared desired generation also advances for
+                        -- resize/snapshot, so it cannot prove this row's
+                        -- intent landed.
+                        AND EXISTS (
+                            SELECT 1 FROM volume_desired_state
+                             WHERE volume_id = operations.resource_id
+                               AND attachment_operation_id = operations.operation_id
+                        )
+                   )
+             )
+           ORDER BY desired_generation DESC, requested_at DESC
+           LIMIT 1"#
+    );
+    let mut query = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql))
+        .bind(&row.resource_id)
+        .bind(&row.operation_id)
+        .bind(generation);
+    for operation_type in VOLUME_ATTACHMENT_OPS {
+        query = query.bind(operation_type);
+    }
+    query
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| ChvError::Internal {
+            reason: format!(
+                "failed to resolve volume-attachment supersession for operation {}: {e}",
+                row.operation_id
+            ),
+        })
+}
+
 /// Terminalises a superseded lifecycle operation as `Stale`. It is not a
 /// failure: the newer intent wins and is (or has been) dispatched on its
 /// own, so the row must leave the retry set without triggering one.
@@ -359,9 +465,11 @@ async fn mark_superseded(
             operation_id,
             status: OperationStatus::Stale,
             error_code: Some(SUPERSEDED_ERROR_CODE.to_string()),
-            error_message: Some(format!(
-                "superseded by newer lifecycle operation {newer_operation_id}"
-            )),
+            error_message: Some(if VM_LIFECYCLE_OPS.contains(&row.operation_type.as_str()) {
+                format!("superseded by newer lifecycle operation {newer_operation_id}")
+            } else {
+                format!("superseded by newer volume attachment operation {newer_operation_id}")
+            }),
             observed_generation: None,
             updated_by: Some("orchestrator".to_string()),
             updated_unix_ms,
@@ -973,6 +1081,100 @@ pub struct Orchestrator {
     legacy_copy_registry: Mutex<LegacyCopyRegistry>,
 }
 
+/// #1081: claim SQL for `Accepted` operations. Kept as a named constant so
+/// the store/orchestrator tests exercise the exact production query, not a
+/// hand-maintained mirror. `AttachVolume` and `DetachVolume` honor the
+/// durable `dispatch_node_id`; every other operation keeps resource-derived
+/// resolution. The removed-node guard uses the same effective target.
+const CLAIM_ACCEPTED_OPERATIONS_SQL: &str = r#"
+    UPDATE operations SET status = 'Running', updated_by = 'orchestrator'
+    WHERE operation_id IN (
+        SELECT o.operation_id
+        FROM operations o
+        WHERE o.status = 'Accepted'
+          AND NOT EXISTS (
+              SELECT 1 FROM nodes n
+              WHERE n.node_id = COALESCE(
+                  CASE WHEN o.operation_type IN ('AttachVolume', 'DetachVolume')
+                       THEN o.dispatch_node_id END,
+                  (SELECT target_node_id FROM vm_desired_state WHERE vm_id = o.resource_id),
+                  (SELECT node_id FROM volumes WHERE volume_id = o.resource_id),
+                  (SELECT node_id FROM networks WHERE network_id = o.resource_id)
+              )
+                AND n.removed_at IS NOT NULL
+          )
+        ORDER BY o.requested_at ASC
+        LIMIT 10
+    )
+    RETURNING
+        operation_id,
+        idempotency_key,
+        operation_type,
+        resource_kind,
+        resource_id,
+        desired_generation,
+        expected_generation,
+        correlation_id,
+        COALESCE(
+            CASE WHEN operations.operation_type IN ('AttachVolume', 'DetachVolume')
+                 THEN operations.dispatch_node_id END,
+            (SELECT target_node_id FROM vm_desired_state WHERE vm_id = operations.resource_id),
+            (SELECT node_id FROM volumes WHERE volume_id = operations.resource_id),
+            (SELECT node_id FROM networks WHERE network_id = operations.resource_id)
+        ) AS node_id,
+        (SELECT storage_class FROM volumes WHERE volume_id = operations.resource_id) AS volume_storage_class,
+        (SELECT capacity_bytes FROM volumes WHERE volume_id = operations.resource_id) AS volume_capacity_bytes,
+        (SELECT image_type FROM volumes WHERE volume_id = operations.resource_id) AS volume_image_type,
+        (SELECT migratable FROM volumes WHERE volume_id = operations.resource_id) AS volume_migratable,
+        (SELECT volume_kind FROM volumes WHERE volume_id = operations.resource_id) AS volume_kind
+"#;
+
+/// #1081: retry-claim counterpart of [`CLAIM_ACCEPTED_OPERATIONS_SQL`], with
+/// the same effective dispatch-node semantics for attach/detach.
+const CLAIM_RETRY_OPERATIONS_SQL: &str = r#"
+    UPDATE operations SET status = 'Running', updated_by = 'orchestrator'
+    WHERE operation_id IN (
+        SELECT o.operation_id
+        FROM operations o
+        WHERE o.status = 'RetryPending'
+          AND o.next_retry_at <= strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+          AND NOT EXISTS (
+              SELECT 1 FROM nodes n
+              WHERE n.node_id = COALESCE(
+                  CASE WHEN o.operation_type IN ('AttachVolume', 'DetachVolume')
+                       THEN o.dispatch_node_id END,
+                  (SELECT target_node_id FROM vm_desired_state WHERE vm_id = o.resource_id),
+                  (SELECT node_id FROM volumes WHERE volume_id = o.resource_id),
+                  (SELECT node_id FROM networks WHERE network_id = o.resource_id)
+              )
+                AND n.removed_at IS NOT NULL
+          )
+        ORDER BY o.next_retry_at ASC
+        LIMIT 5
+    )
+    RETURNING
+        operation_id,
+        idempotency_key,
+        operation_type,
+        resource_kind,
+        resource_id,
+        desired_generation,
+        expected_generation,
+        correlation_id,
+        COALESCE(
+            CASE WHEN operations.operation_type IN ('AttachVolume', 'DetachVolume')
+                 THEN operations.dispatch_node_id END,
+            (SELECT target_node_id FROM vm_desired_state WHERE vm_id = operations.resource_id),
+            (SELECT node_id FROM volumes WHERE volume_id = operations.resource_id),
+            (SELECT node_id FROM networks WHERE network_id = operations.resource_id)
+        ) AS node_id,
+        (SELECT storage_class FROM volumes WHERE volume_id = operations.resource_id) AS volume_storage_class,
+        (SELECT capacity_bytes FROM volumes WHERE volume_id = operations.resource_id) AS volume_capacity_bytes,
+        (SELECT image_type FROM volumes WHERE volume_id = operations.resource_id) AS volume_image_type,
+        (SELECT migratable FROM volumes WHERE volume_id = operations.resource_id) AS volume_migratable,
+        (SELECT volume_kind FROM volumes WHERE volume_id = operations.resource_id) AS volume_kind
+"#;
+
 impl Orchestrator {
     pub fn new(
         pool: StorePool,
@@ -1214,100 +1416,21 @@ impl Orchestrator {
         // This prevents double-dispatch if tick overlaps (takes longer than interval)
         // and eliminates an N+1 query (was: 2 + N round trips per tick; now: 2).
         // SQLite 3.35+ supports correlated subqueries in RETURNING (sqlx 0.8 bundles 3.46+).
-        let claimed_rows = sqlx::query_as::<_, AcceptedOperationRow>(
-            r#"
-            UPDATE operations SET status = 'Running', updated_by = 'orchestrator'
-            WHERE operation_id IN (
-                SELECT o.operation_id
-                FROM operations o
-                WHERE o.status = 'Accepted'
-                  AND NOT EXISTS (
-                      SELECT 1 FROM nodes n
-                      WHERE n.node_id = COALESCE(
-                          (SELECT target_node_id FROM vm_desired_state WHERE vm_id = o.resource_id),
-                          (SELECT node_id FROM volumes WHERE volume_id = o.resource_id),
-                          (SELECT node_id FROM networks WHERE network_id = o.resource_id)
-                      )
-                        AND n.removed_at IS NOT NULL
-                  )
-                ORDER BY o.requested_at ASC
-                LIMIT 10
-            )
-            RETURNING
-                operation_id,
-                idempotency_key,
-                operation_type,
-                resource_kind,
-                resource_id,
-                desired_generation,
-                expected_generation,
-                correlation_id,
-                COALESCE(
-                    (SELECT target_node_id FROM vm_desired_state WHERE vm_id = operations.resource_id),
-                    (SELECT node_id FROM volumes WHERE volume_id = operations.resource_id),
-                    (SELECT node_id FROM networks WHERE network_id = operations.resource_id)
-                ) AS node_id,
-                (SELECT storage_class FROM volumes WHERE volume_id = operations.resource_id) AS volume_storage_class,
-                (SELECT capacity_bytes FROM volumes WHERE volume_id = operations.resource_id) AS volume_capacity_bytes,
-                (SELECT image_type FROM volumes WHERE volume_id = operations.resource_id) AS volume_image_type,
-                (SELECT migratable FROM volumes WHERE volume_id = operations.resource_id) AS volume_migratable,
-                (SELECT volume_kind FROM volumes WHERE volume_id = operations.resource_id) AS volume_kind
-            "#,
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| ChvError::Internal {
-            reason: format!("failed to claim accepted operations: {e}"),
-        })?;
+        let claimed_rows = sqlx::query_as::<_, AcceptedOperationRow>(CLAIM_ACCEPTED_OPERATIONS_SQL)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| ChvError::Internal {
+                reason: format!("failed to claim accepted operations: {e}"),
+            })?;
 
         // Also claim operations that are pending retry and whose next_retry_at has passed.
         // Same node_id resolution strategy as the Accepted-claim above.
-        let retryable_rows = sqlx::query_as::<_, AcceptedOperationRow>(
-            r#"
-            UPDATE operations SET status = 'Running', updated_by = 'orchestrator'
-            WHERE operation_id IN (
-                SELECT o.operation_id
-                FROM operations o
-                WHERE o.status = 'RetryPending'
-                  AND o.next_retry_at <= strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-                  AND NOT EXISTS (
-                      SELECT 1 FROM nodes n
-                      WHERE n.node_id = COALESCE(
-                          (SELECT target_node_id FROM vm_desired_state WHERE vm_id = o.resource_id),
-                          (SELECT node_id FROM volumes WHERE volume_id = o.resource_id),
-                          (SELECT node_id FROM networks WHERE network_id = o.resource_id)
-                      )
-                        AND n.removed_at IS NOT NULL
-                  )
-                ORDER BY o.next_retry_at ASC
-                LIMIT 5
-            )
-            RETURNING
-                operation_id,
-                idempotency_key,
-                operation_type,
-                resource_kind,
-                resource_id,
-                desired_generation,
-                expected_generation,
-                correlation_id,
-                COALESCE(
-                    (SELECT target_node_id FROM vm_desired_state WHERE vm_id = operations.resource_id),
-                    (SELECT node_id FROM volumes WHERE volume_id = operations.resource_id),
-                    (SELECT node_id FROM networks WHERE network_id = operations.resource_id)
-                ) AS node_id,
-                (SELECT storage_class FROM volumes WHERE volume_id = operations.resource_id) AS volume_storage_class,
-                (SELECT capacity_bytes FROM volumes WHERE volume_id = operations.resource_id) AS volume_capacity_bytes,
-                (SELECT image_type FROM volumes WHERE volume_id = operations.resource_id) AS volume_image_type,
-                (SELECT migratable FROM volumes WHERE volume_id = operations.resource_id) AS volume_migratable,
-                (SELECT volume_kind FROM volumes WHERE volume_id = operations.resource_id) AS volume_kind
-            "#,
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| ChvError::Internal {
-            reason: format!("failed to claim retryable operations: {e}"),
-        })?;
+        let retryable_rows = sqlx::query_as::<_, AcceptedOperationRow>(CLAIM_RETRY_OPERATIONS_SQL)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| ChvError::Internal {
+                reason: format!("failed to claim retryable operations: {e}"),
+            })?;
 
         // Combine accepted + retryable claims, preserving order (accepted first, then retryable).
         let mut claimed = Vec::with_capacity(claimed_rows.len() + retryable_rows.len());
@@ -1876,10 +1999,9 @@ impl Orchestrator {
                     break;
                 }
                 if registry.queued[index].enqueued_at.elapsed() >= queue_timeout {
-                    let queued = registry
-                        .queued
-                        .remove(index)
-                        .expect("queue index is in bounds");
+                    let Some(queued) = registry.queued.remove(index) else {
+                        break;
+                    };
                     metrics::counter!(
                         "orchestrator_legacy_copy_admissions_total",
                         "result" => "deferred_queue_timeout",
@@ -1899,10 +2021,9 @@ impl Orchestrator {
                     index += 1;
                     continue;
                 }
-                let queued = registry
-                    .queued
-                    .remove(index)
-                    .expect("queue index is in bounds");
+                let Some(queued) = registry.queued.remove(index) else {
+                    break;
+                };
                 let queue_wait_seconds = queued.enqueued_at.elapsed().as_secs_f64();
                 metrics::histogram!("orchestrator_legacy_copy_queue_wait_seconds")
                     .record(queue_wait_seconds);
@@ -2189,12 +2310,11 @@ impl Orchestrator {
                 .is_some_and(|running| {
                     running.attempt_id == attempt_id && running.node_id == node_id
                 });
-            let removed = matches.then(|| {
-                registry
-                    .running
-                    .remove(&row.operation_id)
-                    .expect("checked above")
-            });
+            let removed = if matches {
+                registry.running.remove(&row.operation_id)
+            } else {
+                None
+            };
             Self::set_legacy_copy_gauges(&registry);
             removed
         };
@@ -2282,12 +2402,11 @@ impl Orchestrator {
                             && running.node_id == node_id
                             && running.join.is_finished()
                     });
-                let running = matches.then(|| {
-                    registry
-                        .running
-                        .remove(&operation_id)
-                        .expect("checked above")
-                });
+                let running = if matches {
+                    registry.running.remove(&operation_id)
+                } else {
+                    None
+                };
                 Self::set_legacy_copy_gauges(&registry);
                 running
             };
@@ -2460,12 +2579,11 @@ impl Orchestrator {
                 .is_some_and(|running| {
                     running.attempt_id == outcome.attempt_id && running.node_id == outcome.node_id
                 });
-            let removed = matches.then(|| {
-                registry
-                    .running
-                    .remove(&outcome.operation_id)
-                    .expect("checked above")
-            });
+            let removed = if matches {
+                registry.running.remove(&outcome.operation_id)
+            } else {
+                None
+            };
             Self::set_legacy_copy_gauges(&registry);
             removed
         };
@@ -3377,6 +3495,150 @@ impl Orchestrator {
         Ok(())
     }
 
+    /// #1081: re-resolve an AttachVolume/DetachVolume's VM/volume placement
+    /// at dispatch. Returns the typed refusal when the operation must be
+    /// terminalised before any agent RPC; `Ok(None)` for other rows and
+    /// attach's fail-open unknown-placement cases.
+    ///
+    /// Detach deliberately resolves the VM through the physical `vms` row:
+    /// a successful VM-delete tombstone hides it from `live_vms`, but the
+    /// retained volume still has to be released on the node that held the
+    /// attachment. For detach, a missing volume row does not hide the VM
+    /// target; for attach it preserves the pre-existing accept-then-fail
+    /// shape.
+    async fn recheck_volume_attachment_dispatch_placement(
+        &self,
+        row: &AcceptedOperationRow,
+        actual_dispatch_node_id: &str,
+    ) -> Result<Option<ControlPlaneServiceError>, ChvError> {
+        let corr = row.correlation_id.as_deref().unwrap_or("");
+        let vm_id = corr
+            .strip_prefix("vm=")
+            .and_then(|s| s.split(':').next())
+            .unwrap_or(corr);
+        if vm_id.is_empty() {
+            // A legacy/malformed correlation has no VM identity to recheck.
+            // Keep the pre-existing dispatch behavior; the agent remains the
+            // enforcement boundary.
+            return Ok(None);
+        }
+        let volume = sqlx::query_as::<_, (Option<String>, Option<String>)>(
+            "SELECT node_id, storage_class FROM volumes WHERE volume_id = ?",
+        )
+        .bind(&row.resource_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| ChvError::Internal {
+            reason: format!(
+                "failed to re-resolve placement for volume {}: {e}",
+                row.resource_id
+            ),
+        })?;
+        if row.operation_type == "AttachVolume" {
+            let Some((volume_node_id, storage_class)) = volume else {
+                return Ok(None);
+            };
+            let vm_node_id =
+                crate::attach_placement::resolve_vm_authoritative_node(&self.pool, vm_id)
+                    .await
+                    .map_err(|e| ChvError::Internal {
+                        reason: format!("failed to re-resolve placement for vm {vm_id}: {e}"),
+                    })?;
+            return Ok(crate::attach_placement::recheck_dispatch_placement(
+                &row.resource_id,
+                vm_id,
+                volume_node_id.as_deref(),
+                vm_node_id.as_deref(),
+                storage_class.as_deref(),
+                actual_dispatch_node_id,
+            ));
+        }
+        if row.operation_type != "DetachVolume" {
+            return Ok(None);
+        }
+
+        let (volume_node_id, storage_class) = volume.unwrap_or((None, None));
+        let vm_node_id = crate::attach_placement::resolve_vm_recorded_node(&self.pool, vm_id)
+            .await
+            .map_err(|e| ChvError::Internal {
+                reason: format!("failed to re-resolve recorded placement for vm {vm_id}: {e}"),
+            })?;
+        Ok(crate::attach_placement::recheck_detach_dispatch_placement(
+            &row.resource_id,
+            vm_id,
+            volume_node_id.as_deref(),
+            vm_node_id.as_deref(),
+            storage_class.as_deref(),
+            actual_dispatch_node_id,
+        ))
+    }
+
+    /// #1079: Core mode has no force-stop mutation. The legacy adapter rejects
+    /// `force=true`, so dispatching a `ForceStopVm` there can only produce a
+    /// refusal (or, on an older/looser agent, an unintended non-Core path).
+    /// Refuse it before any RPC or dispatch-attempt accounting and terminalise
+    /// the operation truthfully; this must never be reported as success.
+    async fn fail_core_managed_force_stop(
+        &self,
+        row: &AcceptedOperationRow,
+        node_id: &str,
+    ) -> Result<(), ChvError> {
+        let status_update = OperationStatusUpdateInput {
+            operation_id: OperationId::new(row.operation_id.clone()).map_err(|e| {
+                ChvError::Internal {
+                    reason: format!("invalid operation_id: {e}"),
+                }
+            })?,
+            status: OperationStatus::Failed,
+            error_code: Some(UNSUPPORTED_BY_AGENT_ERROR_CODE.into()),
+            error_message: Some(format!(
+                "ForceStopVm is not supported on core-managed node {node_id}: \
+                 the Core command set has no force-stop mutation, so the \
+                 operation was not dispatched"
+            )),
+            observed_generation: None,
+            updated_by: Some("orchestrator".into()),
+            updated_unix_ms: now_unix_ms(),
+        };
+        let applied = self
+            .complete_terminal_and_clear_snapshot_intent(
+                row,
+                &status_update,
+                TerminalStatusGuard::ActiveOnly,
+            )
+            .await?;
+        if applied {
+            warn!(
+                operation_id = %row.operation_id,
+                node_id = %node_id,
+                "refusing ForceStopVm on a core-managed node: no force-capable Core command"
+            );
+        } else {
+            info!(
+                operation_id = %row.operation_id,
+                node_id = %node_id,
+                "core-managed ForceStopVm was already terminal; leaving its state untouched"
+            );
+        }
+        Ok(())
+    }
+
+    async fn node_is_core_managed(&self, node_id: &str) -> Result<bool, ChvError> {
+        let node_id = NodeId::new(node_id).map_err(|e| ChvError::Internal {
+            reason: format!("invalid node_id {node_id:?}: {e}"),
+        })?;
+        let mode = NodeRepository::new(self.pool.clone())
+            .get_authority_mode(&node_id)
+            .await
+            .map_err(|e| ChvError::Internal {
+                reason: format!(
+                    "failed to read authority mode for node {}: {e}",
+                    node_id.as_str()
+                ),
+            })?;
+        Ok(mode.as_deref() == Some(AUTHORITY_MODE_CORE_MANAGED))
+    }
+
     async fn dispatch_operation(&self, row: &AcceptedOperationRow) -> Result<(), ChvError> {
         // UpdateOverlay fans out to EVERY participating node of the network
         // (ADR-021 bounded flood list), not just the claim-resolved anchor
@@ -3444,6 +3706,62 @@ impl Orchestrator {
                 "refusing dispatch to a removed node"
             );
             return Ok(());
+        }
+
+        // #1081: close the accept/dispatch race. The accept boundary checked
+        // the VM/volume placement, but either can move before this dispatch.
+        // Re-resolve both and terminalise a newly-invalid non-shareable
+        // attach, a detach whose VM became unplaceable, or a shareable
+        // attachment op whose durable dispatch node is now stale BEFORE any
+        // agent RPC. The terminal write carries the generation-fenced
+        // topology revert, so the optimistic attachment intent is restored
+        // to its prior value in the same transaction.
+        if matches!(row.operation_type.as_str(), "AttachVolume" | "DetachVolume") {
+            if let Some(refusal) = self
+                .recheck_volume_attachment_dispatch_placement(row, node_id)
+                .await?
+            {
+                let (code, message) = match refusal {
+                    ControlPlaneServiceError::ClusterApi { code, message, .. } => (code, message),
+                    other => (
+                        chv_errors::ErrorCode::VOLUME_NODE_MISMATCH.to_string(),
+                        other.to_string(),
+                    ),
+                };
+                let status_update = OperationStatusUpdateInput {
+                    operation_id: OperationId::new(row.operation_id.clone()).map_err(|e| {
+                        ChvError::Internal {
+                            reason: format!("invalid operation_id: {e}"),
+                        }
+                    })?,
+                    status: OperationStatus::Failed,
+                    error_code: Some(code),
+                    error_message: Some(message.clone()),
+                    observed_generation: None,
+                    updated_by: Some("orchestrator".into()),
+                    updated_unix_ms: now_unix_ms(),
+                };
+                self.complete_terminal_and_clear_snapshot_intent(
+                    row,
+                    &status_update,
+                    TerminalStatusGuard::ActiveOnly,
+                )
+                .await?;
+                warn!(
+                    operation_id = %row.operation_id,
+                    volume_id = %row.resource_id,
+                    node_id = %node_id,
+                    "refusing attachment dispatch: placement changed after accept: {message}"
+                );
+                return Ok(());
+            }
+        }
+
+        // #1079: Core has no force-stop command. Do not send a force-stop
+        // RPC that the core-managed agent can only reject (the legacy
+        // adapter's `reject_force`): terminalise it here as unsupported.
+        if row.operation_type == "ForceStopVm" && self.node_is_core_managed(node_id).await? {
+            return self.fail_core_managed_force_stop(row, node_id).await;
         }
 
         // Schedulability check: operations that place new workloads require TenantReady
@@ -4289,10 +4607,7 @@ impl Orchestrator {
                 // instead of discarding it, so the operator surface keeps the
                 // machine-readable cause.
                 let result_meta = result.result.clone();
-                let async_execution = matches!(
-                    row.operation_type.as_str(),
-                    "SnapshotVolume" | "CloneVolume" | "SnapshotVm"
-                );
+                let async_execution = is_execution_acked_operation(row.operation_type.as_str());
                 if result_meta.is_none() && (async_execution || lane.is_supervised()) {
                     // #938 review: an empty ack for an execution operation is
                     // not evidence of success. It is a retryable contract
@@ -4351,9 +4666,11 @@ impl Orchestrator {
                             .await
                             .map_err(DispatchAckError::Store);
                     }
-                    // Outside the three async execution types `in_progress`
-                    // is a contract violation. Never silently succeed: fall
-                    // through to the ordinary non-ok (Failed) path.
+                    // Outside the execution-acked set (the three async
+                    // volume/VM-snapshot kinds plus explicit StopVm)
+                    // `in_progress` is a contract violation. Never silently
+                    // succeed: fall through to the ordinary non-ok (Failed)
+                    // path.
                     warn!(
                         operation_id = %row.operation_id,
                         operation_type = %row.operation_type,
@@ -5548,9 +5865,10 @@ impl Orchestrator {
     /// * `AttachVolume` failed → restore the attachment recorded in the
     ///   operation's `prev=` correlation segment (the attachment A that
     ///   attach-to-B would otherwise clear), or `NULL` when there was none;
-    /// * `DetachVolume` failed → the runtime still holds the attachment (the
-    ///   agent removes/close only on success): restore the attached VM named
-    ///   by the operation's correlation id.
+    /// * `DetachVolume` failed → restore the attached VM named by the
+    ///   operation's correlation id only when the successful-operation
+    ///   baseline (or a generation-fresh observation of an ambiguous
+    ///   attempt) says the runtime still holds that attachment.
     ///
     /// The write is generation-CAS'd so it is a no-op when a newer intent has
     /// already advanced the row. The failed operation row (carrying the
@@ -5568,24 +5886,75 @@ impl Orchestrator {
         let Some(revert) = volume_topology_revert(row) else {
             return;
         };
-        let result = sqlx::query(
-            "UPDATE volume_desired_state SET attached_vm_id = ?1 \
-             WHERE volume_id = ?2 AND desired_generation = ?3",
+        // #1081: mirror the store's terminal-path guard. A failed detach
+        // restores only an attachment the successful baseline (or a fresh
+        // observation of an ambiguous attempt) establishes; a
+        // never-dispatched attach superseded by this detach must not become
+        // a phantom attachment.
+        if row.operation_type == "DetachVolume" {
+            let Some(vm_id) = revert.attached_vm_id else {
+                return;
+            };
+            match chv_controlplane_store::volume_attachment_established(
+                &self.pool,
+                revert.volume_id,
+                vm_id,
+                &row.operation_id,
+                revert.desired_generation,
+            )
+            .await
+            {
+                Ok(true) => {}
+                Ok(false) => {
+                    tracing::debug!(
+                        operation_id = %row.operation_id,
+                        volume_id = %row.resource_id,
+                        "detach topology revert skipped: journal/observation does not establish the attachment"
+                    );
+                    return;
+                }
+                Err(error) => {
+                    tracing::error!(
+                        operation_id = %row.operation_id,
+                        volume_id = %row.resource_id,
+                        error = %error,
+                        "failed to evaluate detach attachment establishment; leaving the optimistic topology untouched"
+                    );
+                    return;
+                }
+            }
+        }
+        // #1081 review: mirror the store terminal path's operation-owned
+        // CAS. A sibling resize/snapshot may have advanced the shared
+        // generation while preserving this operation's attachment marker.
+        let mut conn = match self.pool.acquire().await {
+            Ok(conn) => conn,
+            Err(error) => {
+                tracing::error!(
+                    operation_id = %row.operation_id,
+                    volume_id = %row.resource_id,
+                    error = %error,
+                    "failed to acquire connection for the volume topology revert"
+                );
+                return;
+            }
+        };
+        let result = chv_controlplane_store::revert_volume_attachment_in(
+            &mut conn,
+            revert.volume_id,
+            &row.operation_id,
+            revert.desired_generation,
+            revert.attached_vm_id,
         )
-        .bind(revert.attached_vm_id)
-        .bind(revert.volume_id)
-        .bind(revert.desired_generation)
-        .execute(&self.pool)
-        .await
-        .map(|done| done.rows_affected());
+        .await;
         match result {
-            Ok(0) => tracing::debug!(
+            Ok(false) => tracing::debug!(
                 operation_id = %row.operation_id,
                 volume_id = %row.resource_id,
                 operation_type = %row.operation_type,
-                "volume topology revert skipped: a newer generation owns the desired row"
+                "volume topology revert skipped: a later attachment intent owns the desired row"
             ),
-            Ok(_) => tracing::warn!(
+            Ok(true) => tracing::warn!(
                 operation_id = %row.operation_id,
                 volume_id = %row.resource_id,
                 operation_type = %row.operation_type,
@@ -5671,12 +6040,13 @@ impl Orchestrator {
     /// fail-closed: the status still terminalises, the marker is left in
     /// place, and a warning names the operation.
     ///
-    /// Deliberate non-paths: `terminalise_if_superseded` only matches VM
-    /// lifecycle operations (`superseded_by` filters `resource_kind='vm'`),
-    /// the generic stuck-operation reaper only returns `Running` rows to
-    /// `Accepted`, and migration recovery/reaper owns `MigrateVm` rows. None
-    /// of them terminalises a volume snapshot-family operation, so none
-    /// needs a clear here.
+    /// Deliberate non-paths: `terminalise_if_superseded` only orders VM
+    /// lifecycle operations and the attach/detach pair
+    /// (`superseded_by` filters by resource kind), the generic
+    /// stuck-operation reaper only returns `Running` rows to `Accepted`, and
+    /// migration recovery/reaper owns `MigrateVm` rows. None of them
+    /// terminalises a volume snapshot-family operation, so none needs a
+    /// clear here.
     async fn complete_terminal_and_clear_snapshot_intent(
         &self,
         row: &AcceptedOperationRow,
@@ -7147,38 +7517,10 @@ mod tests {
     use chv_controlplane_store::{NfsMountInput, NfsMountStatus, NFS_MOUNT_STALE_AFTER_MS};
     use control_plane_node_api::control_plane_node_api as proto;
 
-    /// SQL used by `tick()` to claim Accepted operations and resolve `node_id`
-    /// in a single round trip via correlated subqueries in RETURNING.
-    /// Kept in sync with the production query in `tick()`.
-    const CLAIM_ACCEPTED_SQL: &str = r#"
-        UPDATE operations SET status = 'Running', updated_by = 'orchestrator'
-        WHERE operation_id IN (
-            SELECT o.operation_id
-            FROM operations o
-            WHERE o.status = 'Accepted'
-            ORDER BY o.requested_at ASC
-            LIMIT 10
-        )
-        RETURNING
-            operation_id,
-            idempotency_key,
-            operation_type,
-            resource_kind,
-            resource_id,
-            desired_generation,
-            expected_generation,
-            correlation_id,
-            COALESCE(
-                (SELECT target_node_id FROM vm_desired_state WHERE vm_id = operations.resource_id),
-                (SELECT node_id FROM volumes WHERE volume_id = operations.resource_id),
-                (SELECT node_id FROM networks WHERE network_id = operations.resource_id)
-            ) AS node_id,
-            (SELECT storage_class FROM volumes WHERE volume_id = operations.resource_id) AS volume_storage_class,
-            (SELECT capacity_bytes FROM volumes WHERE volume_id = operations.resource_id) AS volume_capacity_bytes,
-            (SELECT image_type FROM volumes WHERE volume_id = operations.resource_id) AS volume_image_type,
-            (SELECT migratable FROM volumes WHERE volume_id = operations.resource_id) AS volume_migratable,
-            (SELECT volume_kind FROM volumes WHERE volume_id = operations.resource_id) AS volume_kind
-    "#;
+    /// The exact production claim statements (#1081): aliases keep the
+    /// existing test call sites readable while eliminating mirror drift.
+    const CLAIM_ACCEPTED_SQL: &str = super::CLAIM_ACCEPTED_OPERATIONS_SQL;
+    const CLAIM_RETRY_SQL: &str = super::CLAIM_RETRY_OPERATIONS_SQL;
 
     async fn seed_node(pool: &StorePool, node_id: &str) {
         sqlx::query("INSERT INTO nodes (node_id, hostname, display_name) VALUES (?, ?, ?)")
@@ -7442,6 +7784,69 @@ mod tests {
         .execute(pool)
         .await
         .expect("insert operation");
+    }
+
+    /// #1081: seed one volume Attach/Detach operation with the durable
+    /// dispatch target and correlation the accept path would have written.
+    #[allow(clippy::too_many_arguments)]
+    async fn seed_volume_attachment_op(
+        pool: &StorePool,
+        operation_id: &str,
+        operation_type: &str,
+        volume_id: &str,
+        status: &str,
+        desired_generation: i64,
+        dispatch_node_id: Option<&str>,
+        correlation_id: &str,
+        requested_at: &str,
+    ) {
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+              status, desired_generation, correlation_id, dispatch_node_id, \
+              requested_at, updated_at) \
+             VALUES (?, ?, 'Volume', ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(operation_id)
+        .bind(format!("idem-{operation_id}"))
+        .bind(volume_id)
+        .bind(operation_type)
+        .bind(status)
+        .bind(desired_generation)
+        .bind(correlation_id)
+        .bind(dispatch_node_id)
+        .bind(requested_at)
+        .bind(requested_at)
+        .execute(pool)
+        .await
+        .expect("insert volume attachment operation");
+    }
+
+    /// A claimed volume-attachment row for the supersession helpers.
+    fn claimed_volume_attachment_row(
+        operation_id: &str,
+        operation_type: &str,
+        volume_id: &str,
+        desired_generation: i64,
+        node_id: &str,
+        correlation_id: &str,
+    ) -> AcceptedOperationRow {
+        AcceptedOperationRow {
+            operation_id: operation_id.to_string(),
+            idempotency_key: format!("idem-{operation_id}"),
+            operation_type: operation_type.to_string(),
+            resource_kind: "Volume".to_string(),
+            resource_id: volume_id.to_string(),
+            desired_generation: Some(desired_generation),
+            expected_generation: None,
+            node_id: Some(node_id.to_string()),
+            correlation_id: Some(correlation_id.to_string()),
+            volume_storage_class: None,
+            volume_capacity_bytes: None,
+            volume_image_type: None,
+            volume_migratable: None,
+            volume_kind: None,
+        }
     }
 
     /// #935: seeds a genuine pre-fix operation row. Before the payload fix
@@ -7819,6 +8224,21 @@ mod tests {
         .execute(&pool)
         .await
         .expect("seed volume desired state");
+        // #1081: the runtime holds the attachment because the attach that
+        // established it reached Succeeded. Without this evidence the
+        // failed detach must not resurrect the attachment.
+        seed_volume_attachment_op(
+            &pool,
+            "op-m2-detach-attach",
+            "AttachVolume",
+            "vol-m2-detach",
+            "Succeeded",
+            7,
+            Some("node-m2"),
+            "vm=vm-still-attached:prev=",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
         let orchestrator = test_orchestrator(&pool, "/tmp/m2-{node_id}.sock");
         let row = AcceptedOperationRow {
             operation_id: "op-m2-detach".into(),
@@ -7920,6 +8340,14 @@ mod tests {
         .execute(&pool)
         .await
         .expect("seed volume desired state");
+        sqlx::query(
+            "INSERT INTO volume_observed_state \
+             (volume_id, observed_generation, runtime_status, health_status, attached_vm_id) \
+             VALUES ('vol-m4-prev', 1, 'Attached', 'healthy', 'vm-a')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed the established prior attachment");
         seed_accepted_op(
             &pool,
             "op-m4-prev",
@@ -8107,6 +8535,17 @@ mod tests {
         .execute(&pool)
         .await
         .expect("seed volume desired state");
+        // #1081: the runtime still holds the attachment (observed evidence
+        // for a legacy/embedded attachment that has no AttachVolume journal
+        // row). A failed detach may restore only this established state.
+        sqlx::query(
+            "INSERT INTO volume_observed_state \
+             (volume_id, observed_generation, runtime_status, health_status, attached_vm_id) \
+             VALUES ('vol-topo-detach', 1, 'Attached', 'healthy', 'vm-still-attached')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed observed attachment");
         seed_accepted_op(
             &pool,
             "op-topo-detach",
@@ -8180,6 +8619,14 @@ mod tests {
         .execute(&pool)
         .await
         .expect("seed volume desired state");
+        sqlx::query(
+            "INSERT INTO volume_observed_state \
+             (volume_id, observed_generation, runtime_status, health_status, attached_vm_id) \
+             VALUES ('vol-m4-rm', 1, 'Attached', 'healthy', 'vm-a')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed the established prior attachment");
         seed_accepted_op(
             &pool,
             "op-m4-rm",
@@ -8249,6 +8696,14 @@ mod tests {
         .execute(&pool)
         .await
         .expect("seed volume desired state");
+        sqlx::query(
+            "INSERT INTO volume_observed_state \
+             (volume_id, observed_generation, runtime_status, health_status, attached_vm_id) \
+             VALUES ('vol-m4-df', 1, 'Attached', 'healthy', 'vm-a')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed the established prior attachment");
         seed_accepted_op(
             &pool,
             "op-m4-df",
@@ -8460,6 +8915,205 @@ mod tests {
                 .is_some_and(|message| message.contains("re-dispatching to observe")),
             "the pending-retry branch must not be taken for StopVm: {error_message:?}"
         );
+    }
+
+    /// #1079: an explicit stop's ack is an execution outcome, not a submit
+    /// receipt. While the agent's Core journal is Accepted/Running the CP row
+    /// must stay non-terminal, poll on the short cadence, and preserve the
+    /// dispatch-failure budget; the re-dispatch replays the same operation id
+    /// and the eventual `ok` lands only after the VMM is actually gone.
+    #[tokio::test]
+    async fn in_progress_stop_ack_polls_then_terminalises_on_replay() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-1079-stop").await;
+        seed_vm(&pool, "vm-1079-stop", "node-1079-stop").await;
+        seed_lifecycle_op(
+            &pool,
+            "StopVm-1079-poll",
+            "StopVm",
+            "vm-1079-stop",
+            100,
+            "Accepted",
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_ack(
+            "stop_vm",
+            chv_common::ACK_STATUS_IN_PROGRESS,
+            "",
+            "core stop is Running; the VMM is still being torn down",
+        );
+        spawn_mock_lifecycle_agent(&pattern, "node-1079-stop", agent.clone());
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("poll tick");
+
+        let (status, error_code, _, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, "StopVm-1079-poll").await;
+        assert_eq!(
+            status, "RetryPending",
+            "an accepted/running stop must not be recorded Succeeded"
+        );
+        assert_eq!(retry_count, 0, "polling must not burn the retry budget");
+        assert!(next_retry_at.is_some(), "a short re-dispatch is scheduled");
+        assert_eq!(completed_at, None);
+        assert_eq!(error_code, None);
+
+        // Replay the same operation id with the terminal execution result.
+        agent.set_ack(
+            "stop_vm",
+            chv_common::ACK_STATUS_OK,
+            "",
+            "VMM exited and its runtime resources were released",
+        );
+        backdate_next_retry_at(&pool, "StopVm-1079-poll").await;
+        orchestrator.tick().await.expect("terminal replay tick");
+
+        let (status, error_code, _, retry_count, _, completed_at) =
+            op_row(&pool, "StopVm-1079-poll").await;
+        assert_eq!(status, "Succeeded");
+        assert_eq!(error_code, None);
+        assert_eq!(retry_count, 0);
+        assert!(completed_at.is_some());
+    }
+
+    /// #1079 boundary: only the core-managed, executor-backed StopVm joins
+    /// the execution-ack set. `ForceStopVm` remains a synchronous legacy
+    /// operation (the core adapter rejects forced mutations), so an
+    /// `in_progress` reply for it is a contract violation that must fail
+    /// closed rather than silently poll or succeed.
+    #[tokio::test]
+    async fn in_progress_force_stop_ack_is_not_an_execution_poll() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-1079-force").await;
+        seed_vm(&pool, "vm-1079-force", "node-1079-force").await;
+        seed_lifecycle_op(
+            &pool,
+            "ForceStopVm-1079-poll",
+            "ForceStopVm",
+            "vm-1079-force",
+            100,
+            "Accepted",
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        agent.set_ack(
+            "stop_vm",
+            chv_common::ACK_STATUS_IN_PROGRESS,
+            "",
+            "must not make ForceStopVm pollable",
+        );
+        spawn_mock_lifecycle_agent(&pattern, "node-1079-force", agent);
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("dispatch tick");
+
+        let (status, _, _, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, "ForceStopVm-1079-poll").await;
+        assert_eq!(
+            status, "Failed",
+            "ForceStopVm is not in the execution-ack set; in_progress must fail closed"
+        );
+        assert_eq!(retry_count, 0);
+        assert_eq!(next_retry_at, None, "no execution poll is scheduled");
+        assert!(completed_at.is_some());
+    }
+
+    /// #1079: Core mode has no force-stop mutation. A `ForceStopVm` for a
+    /// core-managed node must therefore terminalise `Failed` before the
+    /// dispatch attempt is counted or any RPC reaches the agent, and a later
+    /// tick must never retry or resurrect it. The mock's
+    /// `supersede_on_stop` is an RPC-arrival tripwire: it inserts a newer
+    /// StartVm row from inside `stop_vm`, so a reached agent would leave
+    /// observable evidence even if its ack were ignored.
+    #[tokio::test]
+    async fn core_managed_force_stop_is_refused_before_any_agent_rpc() {
+        let pool = create_test_pool().await;
+        seed_copy_node(
+            &pool,
+            "node-1079-force-core",
+            AUTHORITY_MODE_CORE_MANAGED,
+            false,
+        )
+        .await;
+        seed_vm(&pool, "vm-1079-force-core", "node-1079-force-core").await;
+        seed_lifecycle_op(
+            &pool,
+            "ForceStopVm-1079-core",
+            "ForceStopVm",
+            "vm-1079-force-core",
+            100,
+            "Accepted",
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let mut agent = mock_lifecycle_agent();
+        agent.supersede_on_stop = Some((pool.clone(), "vm-1079-force-core".to_string(), 101));
+        spawn_mock_lifecycle_agent(&pattern, "node-1079-force-core", agent);
+
+        let orchestrator = test_orchestrator(&pool, &pattern);
+        orchestrator.tick().await.expect("guard tick");
+
+        let (status, error_code, error_message, retry_count, next_retry_at, completed_at) =
+            op_row(&pool, "ForceStopVm-1079-core").await;
+        assert_eq!(status, "Failed", "unsupported force-stop must not succeed");
+        assert_eq!(error_code.as_deref(), Some("UNSUPPORTED_BY_AGENT"));
+        assert!(
+            error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("no force-stop mutation"),
+            "the terminal cause must explain why no dispatch happened: {error_message:?}"
+        );
+        assert_eq!(retry_count, 0, "the terminal refusal is not retried");
+        assert_eq!(next_retry_at, None);
+        assert!(completed_at.is_some());
+        assert_eq!(
+            dispatch_attempts(&pool, "ForceStopVm-1079-core").await,
+            0,
+            "no dispatch attempt may be recorded"
+        );
+        let rpc_arrivals: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM operations \
+             WHERE resource_id = 'vm-1079-force-core' AND operation_type = 'StartVm'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("RPC tripwire count");
+        assert_eq!(rpc_arrivals, 0, "the agent must not receive a stop RPC");
+
+        // A later claim pass must leave the terminal row exactly as it is.
+        orchestrator.tick().await.expect("second tick");
+        let (status_after, _, _, retry_after, next_retry_after, completed_after) =
+            op_row(&pool, "ForceStopVm-1079-core").await;
+        assert_eq!(status_after, "Failed");
+        assert_eq!(retry_after, 0);
+        assert_eq!(next_retry_after, None);
+        assert_eq!(completed_after, completed_at);
+        assert_eq!(dispatch_attempts(&pool, "ForceStopVm-1079-core").await, 0);
     }
 
     /// #792 completion hook, success arm: a `DeleteVm` the agent acks OK
@@ -8938,6 +9592,14 @@ mod tests {
         .execute(&pool)
         .await
         .expect("seed optimistic volume desired state");
+        sqlx::query(
+            "INSERT INTO volume_observed_state \
+             (volume_id, observed_generation, runtime_status, health_status, attached_vm_id) \
+             VALUES ('vol-937', 1, 'Attached', 'healthy', 'vm-prior')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed the established prior attachment");
         seed_accepted_op(
             &pool,
             "op-937",
@@ -12761,6 +13423,7 @@ mod tests {
     async fn detach_completion_converges_observed_state_at_the_detach_generation() {
         let pool = create_test_pool().await;
         seed_node(&pool, "node-dt").await;
+        seed_vm(&pool, "vm-dt", "node-dt").await;
         seed_volume(&pool, "vol-dt", "node-dt").await;
         sqlx::query(
             "INSERT INTO volume_desired_state \
@@ -15470,6 +16133,14 @@ mod tests {
         /// OK ack so the dispatch converges; tests assert the
         /// `volume_spec_json` the CP threaded.
         attach_calls: std::sync::Arc<std::sync::Mutex<Vec<proto::AttachVolumeRequest>>>,
+        /// #1081: every DetachVolume request. A dispatch-time placement
+        /// refusal must leave this empty (no agent RPC).
+        detach_calls: std::sync::Arc<std::sync::Mutex<Vec<proto::DetachVolumeRequest>>>,
+        /// #1081: transport/refusal status for AttachVolume/DetachVolume.
+        /// Non-OK models a dispatch that reached the agent but did not
+        /// produce a successful terminal ack (ambiguous runtime effect).
+        attach_status: tonic::Status,
+        detach_status: tonic::Status,
         /// #513 PR 1: every CreateVolume request, answered with
         /// `create_status` (OK by default) so tests can pin the
         /// size/class the CP threaded — and the terminal fast-fail on a
@@ -15550,6 +16221,9 @@ mod tests {
                 overlay_calls: Default::default(),
                 overlay_status_by_node: Default::default(),
                 attach_calls: Default::default(),
+                detach_calls: Default::default(),
+                attach_status: tonic::Status::ok(""),
+                detach_status: tonic::Status::ok(""),
                 create_calls: Default::default(),
                 create_status: tonic::Status::ok(""),
                 delete_calls: Default::default(),
@@ -15581,6 +16255,9 @@ mod tests {
                 std::collections::HashMap::new(),
             )),
             attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            attach_status: tonic::Status::ok(""),
+            detach_status: tonic::Status::ok(""),
             network_policy_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             network_policy_status: tonic::Status::ok(""),
             stop_status: tonic::Status::unimplemented(""),
@@ -15817,7 +16494,7 @@ mod tests {
 
         async fn stop_vm(
             &self,
-            _request: tonic::Request<proto::StopVmRequest>,
+            request: tonic::Request<proto::StopVmRequest>,
         ) -> Result<tonic::Response<proto::AckResponse>, tonic::Status> {
             // #801: let the test insert the newer accepted intent while this
             // dispatch is in flight, then answer exactly as the agent's
@@ -15838,6 +16515,26 @@ mod tests {
                 .execute(pool)
                 .await
                 .expect("insert the newer accepted intent");
+            }
+            if let Some(ack) = self.ack_override("stop_vm") {
+                let op_id = request
+                    .into_inner()
+                    .meta
+                    .map(|meta| meta.operation_id)
+                    .unwrap_or_default();
+                if ack.omit_result {
+                    return Ok(tonic::Response::new(proto::AckResponse { result: None }));
+                }
+                return Ok(tonic::Response::new(proto::AckResponse {
+                    result: Some(proto::ResultMeta {
+                        operation_id: op_id,
+                        status: ack.status,
+                        node_observed_generation: "1".to_string(),
+                        error_code: ack.error_code,
+                        human_summary: ack.human_summary,
+                        receiver_url: String::new(),
+                    }),
+                }));
             }
             Err(self.stop_status.clone())
         }
@@ -15984,6 +16681,9 @@ mod tests {
                 .map(|m| m.operation_id.clone())
                 .unwrap_or_default();
             self.attach_calls.lock().unwrap().push(inner);
+            if self.attach_status.code() != tonic::Code::Ok {
+                return Err(self.attach_status.clone());
+            }
             if let Some(ack) = self.ack_override("attach_volume") {
                 if ack.error_code == chv_errors::STALE_GENERATION_REFUSAL {
                     return Err(stale_generation_refusal_status(&ack.human_summary));
@@ -16029,6 +16729,10 @@ mod tests {
                 .as_ref()
                 .map(|m| m.operation_id.clone())
                 .unwrap_or_default();
+            self.detach_calls.lock().unwrap().push(inner);
+            if self.detach_status.code() != tonic::Code::Ok {
+                return Err(self.detach_status.clone());
+            }
             Ok(tonic::Response::new(proto::AckResponse {
                 result: Some(proto::ResultMeta {
                     operation_id: op_id,
@@ -17811,8 +18515,9 @@ mod tests {
         );
     }
 
-    /// #938: `in_progress` is only meaningful for the three core-managed
-    /// async execution types. An ack of `in_progress` for any other operation
+    /// #938/#1079: `in_progress` is only meaningful for the execution-acked
+    /// set (the three core-managed async execution types plus StopVm). An ack
+    /// of `in_progress` for any other operation
     /// is a contract violation and must fail (never silently succeed).
     #[tokio::test]
     async fn in_progress_ack_on_create_vm_does_not_succeed() {
@@ -20091,9 +20796,12 @@ mod tests {
     /// before ticking.
     #[tokio::test]
     async fn agent_telemetry_composes_to_zero_drift() {
+        use crate::telemetry::{TelemetryService, TelemetryServiceImplementation};
         use chv_agent_core::cache::NodeCache;
-        use chv_agent_core::telemetry::volume_states_for_tick;
-        use chv_controlplane_store::{ObservedStateRepository, VolumeObservedStateInput};
+        use chv_agent_core::telemetry::{volume_states_for_tick, TelemetryReporter};
+        use chv_controlplane_store::{
+            AlertRepository, EventRepository, NodeRepository, ObservedStateRepository,
+        };
 
         let pool = create_test_pool().await;
         seed_node(&pool, "node-a").await;
@@ -20138,30 +20846,39 @@ mod tests {
             &cache.volume_generations,
             &cache.vm_attachments,
         );
-        let report = reports
+        let state = reports
             .get("vol-composed")
             .expect("the attached disk is reported by the agent tick");
-        assert_eq!(report.runtime_status, "Attached");
+        assert_eq!(state.runtime_status, "Attached");
+        assert_eq!(state.attached_vm_id.as_deref(), Some("vm-composed"));
 
-        ObservedStateRepository::new(pool.clone())
-            .upsert_volume(&VolumeObservedStateInput {
-                volume_id: ResourceId::new("vol-composed").expect("volume id"),
-                observed_generation: Generation::new(
-                    report
-                        .observed_generation
-                        .parse::<u64>()
-                        .expect("the tick carries the CP generation"),
-                ),
-                runtime_status: report.runtime_status.to_string(),
-                health_status: Some("unknown".into()),
-                attached_vm_id: Some(ResourceId::new("vm-composed").expect("vm id")),
-                device_path: None,
-                export_path: None,
-                last_transition_unix_ms: None,
-                observed_unix_ms: 1_000,
-            })
-            .await
-            .expect("ingest the agent's volume report");
+        let report = TelemetryReporter::new("node-a").volume_state_report(
+            "vol-composed",
+            state.runtime_status,
+            state.observed_generation.as_str(),
+            "unknown",
+            state.attached_vm_id.as_deref(),
+        );
+        TelemetryServiceImplementation::new(
+            NodeRepository::new(pool.clone()),
+            ObservedStateRepository::new(pool.clone()),
+            EventRepository::new(pool.clone()),
+            AlertRepository::new(pool.clone()),
+        )
+        .report_volume_state(report)
+        .await
+        .expect("ingest the agent's volume report through production telemetry");
+
+        let observed: (i64, String, Option<String>) = sqlx::query_as(
+            "SELECT observed_generation, runtime_status, attached_vm_id \
+             FROM volume_observed_state WHERE volume_id = 'vol-composed'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("observed volume state");
+        assert_eq!(observed.0, 42);
+        assert_eq!(observed.1, "Attached");
+        assert_eq!(observed.2.as_deref(), Some("vm-composed"));
 
         let orchestrator =
             test_orchestrator(&pool, "/tmp/chv-876-compose-no-such-agent-{node_id}.sock");
@@ -21535,6 +22252,3622 @@ mod tests {
             orchestrator.legacy_copy_deadline(&row),
             Duration::from_secs(604_800),
             "unknown size uses the ceiling, never the base"
+        );
+    }
+
+    /// #1081: an accepted attach claims its durable dispatch node even
+    /// though the volume lives elsewhere. The removed-node guard is
+    /// evaluated against that same effective target, so removing the
+    /// volume's home node does not block the attach, while removing the
+    /// dispatch node does (for both accepted and retry claims).
+    #[tokio::test]
+    async fn attach_claims_use_dispatch_node_for_accept_retry_and_removed_guard() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-claim-vol").await;
+        seed_node(&pool, "node-claim-vm").await;
+        seed_volume(&pool, "vol-claim", "node-claim-vol").await;
+        sqlx::query("UPDATE volumes SET storage_class = 'nfs' WHERE volume_id = 'vol-claim'")
+            .execute(&pool)
+            .await
+            .expect("class");
+        seed_volume_attachment_op(
+            &pool,
+            "op-claim-accepted",
+            "AttachVolume",
+            "vol-claim",
+            "Accepted",
+            1,
+            Some("node-claim-vm"),
+            "vm=vm-claim:prev=",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        seed_volume_attachment_op(
+            &pool,
+            "op-claim-retry",
+            "AttachVolume",
+            "vol-claim",
+            "RetryPending",
+            1,
+            Some("node-claim-vm"),
+            "vm=vm-claim:prev=",
+            "2026-01-01T00:00:01Z",
+        )
+        .await;
+        sqlx::query(
+            "UPDATE operations SET next_retry_at = '2000-01-01T00:00:00Z' \
+             WHERE operation_id = 'op-claim-retry'",
+        )
+        .execute(&pool)
+        .await
+        .expect("backdate retry");
+        // The volume's home node is gone; the durable VM dispatch node is
+        // live, so both claims must still resolve the VM node.
+        sqlx::query(
+            "UPDATE nodes SET removed_at = '2026-01-01T00:00:00Z' \
+             WHERE node_id = 'node-claim-vol'",
+        )
+        .execute(&pool)
+        .await
+        .expect("tombstone volume home");
+
+        let accepted = sqlx::query_as::<_, AcceptedOperationRow>(CLAIM_ACCEPTED_SQL)
+            .fetch_all(&pool)
+            .await
+            .expect("accepted claim");
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(accepted[0].operation_id, "op-claim-accepted");
+        assert_eq!(accepted[0].node_id.as_deref(), Some("node-claim-vm"));
+
+        let retry = sqlx::query_as::<_, AcceptedOperationRow>(CLAIM_RETRY_SQL)
+            .fetch_all(&pool)
+            .await
+            .expect("retry claim");
+        assert_eq!(retry.len(), 1);
+        assert_eq!(retry[0].operation_id, "op-claim-retry");
+        assert_eq!(retry[0].node_id.as_deref(), Some("node-claim-vm"));
+
+        // Requeue both and remove the dispatch node. Neither query may
+        // claim the row (the removal transaction owns terminalization).
+        sqlx::query(
+            "UPDATE operations SET status = 'Accepted' \
+             WHERE operation_id = 'op-claim-accepted'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE operations SET status = 'RetryPending', \
+             next_retry_at = '2000-01-01T00:00:00Z' \
+             WHERE operation_id = 'op-claim-retry'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE nodes SET removed_at = '2026-01-01T00:00:00Z' \
+             WHERE node_id = 'node-claim-vm'",
+        )
+        .execute(&pool)
+        .await
+        .expect("tombstone dispatch node");
+        assert!(
+            sqlx::query_as::<_, AcceptedOperationRow>(CLAIM_ACCEPTED_SQL)
+                .fetch_all(&pool)
+                .await
+                .expect("accepted claim after removal")
+                .is_empty()
+        );
+        assert!(sqlx::query_as::<_, AcceptedOperationRow>(CLAIM_RETRY_SQL)
+            .fetch_all(&pool)
+            .await
+            .expect("retry claim after removal")
+            .is_empty());
+    }
+
+    /// #1081: a cross-node detach uses the same durable VM-node dispatch
+    /// target as attach. Removing the volume's home node must not block
+    /// either the accepted or retry claim; removing the VM/dispatch node
+    /// must.
+    #[tokio::test]
+    async fn detach_claims_use_dispatch_node_for_accept_retry_and_removed_guard() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-detach-claim-home").await;
+        seed_node(&pool, "node-detach-claim-vm").await;
+        seed_vm(&pool, "vm-detach-claim", "node-detach-claim-vm").await;
+        seed_volume(&pool, "vol-detach-claim", "node-detach-claim-home").await;
+        sqlx::query(
+            "UPDATE volumes SET storage_class = 'nfs' WHERE volume_id = 'vol-detach-claim'",
+        )
+        .execute(&pool)
+        .await
+        .expect("class");
+        seed_volume_attachment_op(
+            &pool,
+            "op-detach-claim-accepted",
+            "DetachVolume",
+            "vol-detach-claim",
+            "Accepted",
+            1,
+            Some("node-detach-claim-vm"),
+            "vm=vm-detach-claim:force=false",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        seed_volume_attachment_op(
+            &pool,
+            "op-detach-claim-retry",
+            "DetachVolume",
+            "vol-detach-claim",
+            "RetryPending",
+            1,
+            Some("node-detach-claim-vm"),
+            "vm=vm-detach-claim:force=false",
+            "2026-01-01T00:00:01Z",
+        )
+        .await;
+        sqlx::query(
+            "UPDATE operations SET next_retry_at = '2000-01-01T00:00:00Z' \
+             WHERE operation_id = 'op-detach-claim-retry'",
+        )
+        .execute(&pool)
+        .await
+        .expect("backdate retry");
+
+        // The volume home is gone; the durable VM dispatch node is live,
+        // so both claims must still resolve it.
+        sqlx::query(
+            "UPDATE nodes SET removed_at = '2026-01-01T00:00:00Z' \
+             WHERE node_id = 'node-detach-claim-home'",
+        )
+        .execute(&pool)
+        .await
+        .expect("tombstone volume home");
+        let accepted = sqlx::query_as::<_, AcceptedOperationRow>(CLAIM_ACCEPTED_SQL)
+            .fetch_all(&pool)
+            .await
+            .expect("accepted claim");
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(accepted[0].operation_id, "op-detach-claim-accepted");
+        assert_eq!(accepted[0].node_id.as_deref(), Some("node-detach-claim-vm"));
+        let retry = sqlx::query_as::<_, AcceptedOperationRow>(CLAIM_RETRY_SQL)
+            .fetch_all(&pool)
+            .await
+            .expect("retry claim");
+        assert_eq!(retry.len(), 1);
+        assert_eq!(retry[0].operation_id, "op-detach-claim-retry");
+        assert_eq!(retry[0].node_id.as_deref(), Some("node-detach-claim-vm"));
+
+        // Requeue both and remove the dispatch node. Neither query may
+        // claim the row.
+        sqlx::query(
+            "UPDATE operations SET status = 'Accepted' \
+             WHERE operation_id = 'op-detach-claim-accepted'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE operations SET status = 'RetryPending', \
+             next_retry_at = '2000-01-01T00:00:00Z' \
+             WHERE operation_id = 'op-detach-claim-retry'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE nodes SET removed_at = '2026-01-01T00:00:00Z' \
+             WHERE node_id = 'node-detach-claim-vm'",
+        )
+        .execute(&pool)
+        .await
+        .expect("tombstone dispatch node");
+        assert!(
+            sqlx::query_as::<_, AcceptedOperationRow>(CLAIM_ACCEPTED_SQL)
+                .fetch_all(&pool)
+                .await
+                .expect("accepted claim after removal")
+                .is_empty()
+        );
+        assert!(sqlx::query_as::<_, AcceptedOperationRow>(CLAIM_RETRY_SQL)
+            .fetch_all(&pool)
+            .await
+            .expect("retry claim after removal")
+            .is_empty());
+    }
+
+    /// #1081: the accept/dispatch race. The attach was accepted while the
+    /// VM and volume shared a node, then the volume moved to another node
+    /// before the claim. Dispatch must terminalize the typed
+    /// VOLUME_NODE_MISMATCH, restore the prior attachment, and never invoke
+    /// the agent.
+    #[tokio::test]
+    async fn dispatch_recheck_refuses_new_cross_node_local_attach_and_restores_topology() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-race-vol").await;
+        seed_node(&pool, "node-race-vm").await;
+        seed_vm(&pool, "vm-race-a", "node-race-vm").await;
+        seed_vm(&pool, "vm-race-b", "node-race-vm").await;
+        // Accepted against the VM's node, then the volume moved away with
+        // its node-local class.
+        seed_volume(&pool, "vol-race-local", "node-race-vol").await;
+        sqlx::query(
+            "UPDATE volumes SET storage_class = 'local' WHERE volume_id = 'vol-race-local'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id) \
+             VALUES ('vol-race-local', 7, 'Attached', 'vm-race-b')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed optimistic attachment");
+        sqlx::query(
+            "INSERT INTO volume_observed_state \
+             (volume_id, observed_generation, runtime_status, health_status, attached_vm_id) \
+             VALUES ('vol-race-local', 6, 'Attached', 'healthy', 'vm-race-a')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed the established prior attachment");
+        seed_volume_attachment_op(
+            &pool,
+            "op-race-local",
+            "AttachVolume",
+            "vol-race-local",
+            "Accepted",
+            7,
+            Some("node-race-vm"),
+            "vm=vm-race-b:prev=vm-race-a",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let attach_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let agent = MockLifecycleAgent {
+            attach_calls: attach_calls.clone(),
+            ..MockLifecycleAgent::default()
+        };
+        spawn_mock_lifecycle_agent(&pattern, "node-race-vm", agent);
+        let orchestrator = test_orchestrator(&pool, &pattern);
+
+        let claimed = sqlx::query_as::<_, AcceptedOperationRow>(CLAIM_ACCEPTED_SQL)
+            .fetch_all(&pool)
+            .await
+            .expect("claim attach");
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].node_id.as_deref(), Some("node-race-vm"));
+        orchestrator
+            .dispatch_operation(&claimed[0])
+            .await
+            .expect("a stale placement terminalizes instead of erroring");
+
+        let (status, error_code, _, _, _, _) = op_row(&pool, "op-race-local").await;
+        assert_eq!(status, "Failed");
+        assert_eq!(
+            error_code.as_deref(),
+            Some(chv_errors::ErrorCode::VOLUME_NODE_MISMATCH)
+        );
+        let attached: Option<String> = sqlx::query_scalar(
+            "SELECT attached_vm_id FROM volume_desired_state \
+             WHERE volume_id = 'vol-race-local'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            attached.as_deref(),
+            Some("vm-race-a"),
+            "the generation-fenced terminal path must restore the prior attachment"
+        );
+        assert!(
+            attach_calls.lock().unwrap().is_empty(),
+            "the stale attach must be refused before any agent RPC"
+        );
+    }
+
+    /// #1081: the same dispatch-time recheck also fences a shareable attach
+    /// whose VM moved after accept. The durable target is the old VM node,
+    /// so the operation must fail rather than attach on the wrong host.
+    #[tokio::test]
+    async fn dispatch_recheck_refuses_stale_nfs_dispatch_node() {
+        let pool = create_test_pool().await;
+        for node in ["node-nfs-home", "node-nfs-old", "node-nfs-new"] {
+            seed_node(&pool, node).await;
+        }
+        seed_vm(&pool, "vm-nfs-prior", "node-nfs-new").await;
+        seed_vm(&pool, "vm-nfs-moved", "node-nfs-new").await;
+        seed_volume(&pool, "vol-nfs-moved", "node-nfs-home").await;
+        sqlx::query("UPDATE volumes SET storage_class = 'nfs' WHERE volume_id = 'vol-nfs-moved'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id) \
+             VALUES ('vol-nfs-moved', 8, 'Attached', 'vm-nfs-moved')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed optimistic attachment");
+        sqlx::query(
+            "INSERT INTO volume_observed_state \
+             (volume_id, observed_generation, runtime_status, health_status, attached_vm_id) \
+             VALUES ('vol-nfs-moved', 7, 'Attached', 'healthy', 'vm-nfs-prior')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed the established prior attachment");
+        seed_volume_attachment_op(
+            &pool,
+            "op-nfs-moved",
+            "AttachVolume",
+            "vol-nfs-moved",
+            "Accepted",
+            8,
+            Some("node-nfs-old"),
+            "vm=vm-nfs-moved:prev=vm-nfs-prior",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let attach_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let agent = MockLifecycleAgent {
+            attach_calls: attach_calls.clone(),
+            ..MockLifecycleAgent::default()
+        };
+        spawn_mock_lifecycle_agent(&pattern, "node-nfs-old", agent);
+        let orchestrator = test_orchestrator(&pool, &pattern);
+
+        let claimed = sqlx::query_as::<_, AcceptedOperationRow>(CLAIM_ACCEPTED_SQL)
+            .fetch_all(&pool)
+            .await
+            .expect("claim attach");
+        assert_eq!(claimed[0].node_id.as_deref(), Some("node-nfs-old"));
+        orchestrator
+            .dispatch_operation(&claimed[0])
+            .await
+            .expect("a stale durable dispatch target terminalizes");
+
+        let (status, error_code, message, _, _, _) = op_row(&pool, "op-nfs-moved").await;
+        assert_eq!(status, "Failed");
+        assert_eq!(
+            error_code.as_deref(),
+            Some(chv_errors::ErrorCode::VOLUME_NODE_MISMATCH)
+        );
+        assert!(
+            message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("node-nfs-new"),
+            "the refusal must name the current VM node: {message:?}"
+        );
+        let attached: Option<String> = sqlx::query_scalar(
+            "SELECT attached_vm_id FROM volume_desired_state \
+             WHERE volume_id = 'vol-nfs-moved'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(attached.as_deref(), Some("vm-nfs-prior"));
+        assert!(
+            attach_calls.lock().unwrap().is_empty(),
+            "the stale durable target must be refused before any agent RPC"
+        );
+    }
+
+    /// #1081: the detach dispatch recheck uses the VM's *current* recorded
+    /// node. A detach accepted for the old VM node must fail before the
+    /// agent RPC after the VM moves, and the failure must restore the
+    /// attachment the runtime still holds.
+    #[tokio::test]
+    async fn dispatch_recheck_refuses_stale_cross_node_detach_and_restores_topology() {
+        let pool = create_test_pool().await;
+        for node in [
+            "node-detach-recheck-home",
+            "node-detach-recheck-old",
+            "node-detach-recheck-new",
+        ] {
+            seed_node(&pool, node).await;
+        }
+        seed_vm(&pool, "vm-detach-recheck", "node-detach-recheck-new").await;
+        seed_volume(&pool, "vol-detach-recheck", "node-detach-recheck-home").await;
+        sqlx::query(
+            "UPDATE volumes SET storage_class = 'nfs' WHERE volume_id = 'vol-detach-recheck'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id) \
+             VALUES ('vol-detach-recheck', 9, 'Detached', NULL)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed the accepted detach intent");
+        seed_volume_attachment_op(
+            &pool,
+            "op-detach-recheck",
+            "DetachVolume",
+            "vol-detach-recheck",
+            "Accepted",
+            9,
+            Some("node-detach-recheck-old"),
+            "vm=vm-detach-recheck:force=false",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        // #1081: the attachment being detached was established by a
+        // successful attach, so the failed detach must restore it.
+        seed_volume_attachment_op(
+            &pool,
+            "op-detach-recheck-attach",
+            "AttachVolume",
+            "vol-detach-recheck",
+            "Succeeded",
+            8,
+            Some("node-detach-recheck-old"),
+            "vm=vm-detach-recheck:prev=",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let detach_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let agent = MockLifecycleAgent {
+            detach_calls: detach_calls.clone(),
+            ..MockLifecycleAgent::default()
+        };
+        spawn_mock_lifecycle_agent(&pattern, "node-detach-recheck-old", agent);
+        let orchestrator = test_orchestrator(&pool, &pattern);
+
+        let claimed = sqlx::query_as::<_, AcceptedOperationRow>(CLAIM_ACCEPTED_SQL)
+            .fetch_all(&pool)
+            .await
+            .expect("claim detach");
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(
+            claimed[0].node_id.as_deref(),
+            Some("node-detach-recheck-old")
+        );
+        orchestrator
+            .dispatch_operation(&claimed[0])
+            .await
+            .expect("a stale detach target terminalizes instead of erroring");
+
+        let (status, error_code, message, _, _, _) = op_row(&pool, "op-detach-recheck").await;
+        assert_eq!(status, "Failed");
+        assert_eq!(
+            error_code.as_deref(),
+            Some(chv_errors::ErrorCode::VOLUME_NODE_MISMATCH)
+        );
+        assert!(
+            message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("node-detach-recheck-new"),
+            "the refusal must name the current VM node: {message:?}"
+        );
+        let attached: Option<String> = sqlx::query_scalar(
+            "SELECT attached_vm_id FROM volume_desired_state \
+             WHERE volume_id = 'vol-detach-recheck'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            attached.as_deref(),
+            Some("vm-detach-recheck"),
+            "a failed detach must restore the attachment the runtime still holds"
+        );
+        assert!(
+            detach_calls.lock().unwrap().is_empty(),
+            "the stale detach must be refused before any agent RPC"
+        );
+    }
+
+    /// #1081: a detach whose VM loses its authoritative node after accept
+    /// fails closed at dispatch. Falling back to the volume's home node is
+    /// exactly the misrouting the durable target exists to prevent.
+    #[tokio::test]
+    async fn dispatch_recheck_refuses_detach_when_vm_node_is_unknown() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-detach-unplaced-home").await;
+        seed_node(&pool, "node-detach-unplaced-old").await;
+        seed_vm(&pool, "vm-detach-unplaced", "node-detach-unplaced-old").await;
+        sqlx::query(
+            "UPDATE vm_desired_state SET target_node_id = NULL \
+             WHERE vm_id = 'vm-detach-unplaced'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        seed_volume(&pool, "vol-detach-unplaced", "node-detach-unplaced-home").await;
+        sqlx::query(
+            "UPDATE volumes SET storage_class = 'nfs' \
+             WHERE volume_id = 'vol-detach-unplaced'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id) \
+             VALUES ('vol-detach-unplaced', 10, 'Detached', NULL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        seed_volume_attachment_op(
+            &pool,
+            "op-detach-unplaced",
+            "DetachVolume",
+            "vol-detach-unplaced",
+            "Accepted",
+            10,
+            Some("node-detach-unplaced-old"),
+            "vm=vm-detach-unplaced:force=false",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        // #1081: the attachment being detached was established by a
+        // successful attach, so the failed detach must restore it.
+        seed_volume_attachment_op(
+            &pool,
+            "op-detach-unplaced-attach",
+            "AttachVolume",
+            "vol-detach-unplaced",
+            "Succeeded",
+            9,
+            Some("node-detach-unplaced-old"),
+            "vm=vm-detach-unplaced:prev=",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let detach_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let agent = MockLifecycleAgent {
+            detach_calls: detach_calls.clone(),
+            ..MockLifecycleAgent::default()
+        };
+        spawn_mock_lifecycle_agent(&pattern, "node-detach-unplaced-old", agent);
+        let orchestrator = test_orchestrator(&pool, &pattern);
+
+        let claimed = sqlx::query_as::<_, AcceptedOperationRow>(CLAIM_ACCEPTED_SQL)
+            .fetch_all(&pool)
+            .await
+            .expect("claim detach");
+        orchestrator
+            .dispatch_operation(&claimed[0])
+            .await
+            .expect("an unplaceable VM terminalizes instead of erroring");
+
+        let (status, error_code, message, _, _, _) = op_row(&pool, "op-detach-unplaced").await;
+        assert_eq!(status, "Failed");
+        assert_eq!(
+            error_code.as_deref(),
+            Some(chv_errors::ErrorCode::VOLUME_NODE_MISMATCH)
+        );
+        assert!(
+            message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("no authoritative node"),
+            "the refusal must explain the missing VM node: {message:?}"
+        );
+        let attached: Option<String> = sqlx::query_scalar(
+            "SELECT attached_vm_id FROM volume_desired_state \
+             WHERE volume_id = 'vol-detach-unplaced'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(attached.as_deref(), Some("vm-detach-unplaced"));
+        assert!(
+            detach_calls.lock().unwrap().is_empty(),
+            "an unplaceable detach must be refused before any agent RPC"
+        );
+    }
+
+    /// #1081 (HIGH): a failed superseding detach must not recreate an
+    /// attachment that was never established. The attach was accepted, but
+    /// the newer detach superseded it before dispatch; when the detach then
+    /// fails its dispatch-time placement recheck, the revert must not
+    /// resurrect the never-dispatched attach.
+    #[tokio::test]
+    async fn failed_superseding_detach_does_not_recreate_a_never_dispatched_attachment() {
+        let pool = create_test_pool().await;
+        for node in [
+            "node-sup-high-home",
+            "node-sup-high-old",
+            "node-sup-high-new",
+        ] {
+            seed_node(&pool, node).await;
+        }
+        // The VM moved after the detach was accepted.
+        seed_vm(&pool, "vm-sup-high", "node-sup-high-new").await;
+        seed_volume(&pool, "vol-sup-high", "node-sup-high-home").await;
+        sqlx::query("UPDATE volumes SET storage_class = 'nfs' WHERE volume_id = 'vol-sup-high'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        // Detach accept already cleared the optimistic attachment.
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id) \
+             VALUES ('vol-sup-high', 2, 'Detached', NULL)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed the accepted detach intent");
+        // Attach gen1 was accepted while the VM was on the old node, but it
+        // has not dispatched (dispatch_attempts = 0).
+        seed_volume_attachment_op(
+            &pool,
+            "op-sup-high-attach",
+            "AttachVolume",
+            "vol-sup-high",
+            "Accepted",
+            1,
+            Some("node-sup-high-old"),
+            "vm=vm-sup-high:prev=",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        // Detach gen2 superseded it before the tick.
+        seed_volume_attachment_op(
+            &pool,
+            "op-sup-high-detach",
+            "DetachVolume",
+            "vol-sup-high",
+            "Accepted",
+            2,
+            Some("node-sup-high-old"),
+            "vm=vm-sup-high:force=false",
+            "2026-01-01T00:00:01Z",
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let attach_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let detach_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let agent = MockLifecycleAgent {
+            attach_calls: attach_calls.clone(),
+            detach_calls: detach_calls.clone(),
+            ..MockLifecycleAgent::default()
+        };
+        spawn_mock_lifecycle_agent(&pattern, "node-sup-high-old", agent);
+        let orchestrator = test_orchestrator(&pool, &pattern);
+
+        orchestrator.tick().await.expect("tick");
+
+        let (attach_status, attach_code, _, _, _, _) = op_row(&pool, "op-sup-high-attach").await;
+        assert_eq!(attach_status, "Stale");
+        assert_eq!(attach_code.as_deref(), Some(SUPERSEDED_ERROR_CODE));
+        assert_eq!(
+            dispatch_attempts(&pool, "op-sup-high-attach").await,
+            0,
+            "the superseded attach must never reach the agent"
+        );
+
+        let (detach_status, detach_code, _, _, _, _) = op_row(&pool, "op-sup-high-detach").await;
+        assert_eq!(detach_status, "Failed");
+        assert_eq!(
+            detach_code.as_deref(),
+            Some(chv_errors::ErrorCode::VOLUME_NODE_MISMATCH)
+        );
+
+        let attached: Option<String> = sqlx::query_scalar(
+            "SELECT attached_vm_id FROM volume_desired_state \
+             WHERE volume_id = 'vol-sup-high'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            attached, None,
+            "a failed superseding detach must not recreate the never-established attachment"
+        );
+        assert!(
+            attach_calls.lock().unwrap().is_empty(),
+            "the superseded attach must not dispatch"
+        );
+        assert!(
+            detach_calls.lock().unwrap().is_empty(),
+            "the stale detach must be refused before any agent RPC"
+        );
+    }
+
+    /// #1081 (HIGH): the exact production accept/dispatch/tick sequence.
+    ///
+    /// attach gen1 succeeds and is observed attached; detach gen2 reaches
+    /// the agent, loses its ack to UNAVAILABLE, becomes RetryPending and is
+    /// then superseded by detach gen3; gen3 fails its dispatch-time
+    /// placement recheck before any RPC. The ambiguous gen2 attempt must
+    /// not suppress restoration of the live attachment.
+    #[tokio::test]
+    async fn ambiguous_attempted_detach_does_not_suppress_live_attachment_restoration() {
+        use crate::lifecycle::{LifecycleService, LifecycleServiceImplementation};
+
+        let pool = create_test_pool().await;
+        for node in ["node-amb-home", "node-amb-old", "node-amb-new"] {
+            seed_node(&pool, node).await;
+        }
+        // The cross-node nfs attach/detach dispatches to the VM's node.
+        sqlx::query(
+            "INSERT INTO node_inventory \
+             (node_id, architecture, cpu_count, memory_bytes, storage_classes) \
+             VALUES ('node-amb-old', 'x86_64', 1, 1024, '[\"nfs\"]')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed nfs inventory");
+        seed_nfs_facts(
+            &pool,
+            "node-amb-old",
+            1 << 30,
+            1 << 30,
+            chv_common::now_unix_ms(),
+        )
+        .await;
+        seed_vm(&pool, "vm-amb", "node-amb-old").await;
+        seed_volume(&pool, "vol-amb", "node-amb-home").await;
+        sqlx::query("UPDATE volumes SET storage_class = 'nfs' WHERE volume_id = 'vol-amb'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id) \
+             VALUES ('vol-amb', 1, 'Detached', NULL)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed volume desired state");
+
+        let service = LifecycleServiceImplementation::new(
+            chv_controlplane_store::NodeRepository::new(pool.clone()),
+            OperationRepository::new(pool.clone()),
+            chv_controlplane_store::EventRepository::new(pool.clone()),
+            chv_controlplane_store::DesiredStateRepository::new(pool.clone()),
+        );
+        let meta = |generation: &str| proto::RequestMeta {
+            operation_id: String::new(),
+            requested_by: "test-user".into(),
+            target_node_id: "node-amb-old".into(),
+            desired_state_version: generation.into(),
+            request_unix_ms: 1000,
+        };
+        let attach_request = || proto::AttachVolumeRequest {
+            meta: Some(meta("1")),
+            node_id: "node-amb-home".into(),
+            volume: Some(proto::VolumeMutationSpec {
+                volume_id: "vol-amb".into(),
+                vm_id: "vm-amb".into(),
+                volume_spec_json: vec![],
+            }),
+        };
+        let detach_request = |generation: &str| proto::DetachVolumeRequest {
+            meta: Some(meta(generation)),
+            node_id: "node-amb-home".into(),
+            vm_id: "vm-amb".into(),
+            volume_id: "vol-amb".into(),
+            force: false,
+        };
+
+        let attach_ack = service
+            .attach_volume(attach_request(), None)
+            .await
+            .expect("attach gen1 accepts");
+        let attach_id = attach_ack.result.expect("attach ack").operation_id;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            detach_status: tonic::Status::unavailable("ack lost after detach"),
+            ..MockLifecycleAgent::default()
+        };
+        let attach_calls = agent.attach_calls.clone();
+        let detach_calls = agent.detach_calls.clone();
+        spawn_mock_lifecycle_agent(&pattern, "node-amb-old", agent);
+        let orchestrator = test_orchestrator(&pool, &pattern);
+
+        orchestrator.tick().await.expect("attach dispatch tick");
+        let (attach_status, attach_code, attach_message, _, _, _) = op_row(&pool, &attach_id).await;
+        assert_eq!(
+            attach_status, "Succeeded",
+            "attach failed: {attach_code:?} {attach_message:?}"
+        );
+        let attach_generation: i64 =
+            sqlx::query_scalar("SELECT desired_generation FROM operations WHERE operation_id = ?")
+                .bind(&attach_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        sqlx::query(
+            "INSERT INTO volume_observed_state \
+             (volume_id, observed_generation, runtime_status, health_status, attached_vm_id) \
+             VALUES ('vol-amb', ?, 'Attached', 'healthy', 'vm-amb')",
+        )
+        .bind(attach_generation)
+        .execute(&pool)
+        .await
+        .expect("seed the post-attach observation");
+
+        let detach2_ack = service
+            .detach_volume(detach_request("2"), None)
+            .await
+            .expect("detach gen2 accepts");
+        let detach2_id = detach2_ack.result.expect("detach ack").operation_id;
+        orchestrator
+            .tick()
+            .await
+            .expect("detach gen2 dispatch tick");
+        let (detach2_status, _, _, _, _, _) = op_row(&pool, &detach2_id).await;
+        assert_eq!(detach2_status, "RetryPending");
+        assert_eq!(dispatch_attempts(&pool, &detach2_id).await, 1);
+
+        // gen3 is accepted on the old node, then the VM moves. Its durable
+        // dispatch target is now stale, so dispatch must refuse before RPC.
+        let detach3_ack = service
+            .detach_volume(detach_request("3"), None)
+            .await
+            .expect("detach gen3 accepts");
+        let detach3_id = detach3_ack.result.expect("detach ack").operation_id;
+        sqlx::query(
+            "UPDATE vm_desired_state SET target_node_id = 'node-amb-new' \
+             WHERE vm_id = 'vm-amb'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        // Make the retry-pending gen2 claimable in the same tick as gen3.
+        sqlx::query(
+            "UPDATE operations SET next_retry_at = '2000-01-01T00:00:00Z' \
+             WHERE operation_id = ?",
+        )
+        .bind(&detach2_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        orchestrator
+            .tick()
+            .await
+            .expect("supersession + refusal tick");
+
+        let (detach2_status, detach2_code, _, _, _, _) = op_row(&pool, &detach2_id).await;
+        assert_eq!(detach2_status, "Stale");
+        assert_eq!(detach2_code.as_deref(), Some(SUPERSEDED_ERROR_CODE));
+        let (detach3_status, detach3_code, _, _, _, _) = op_row(&pool, &detach3_id).await;
+        assert_eq!(detach3_status, "Failed");
+        assert_eq!(
+            detach3_code.as_deref(),
+            Some(chv_errors::ErrorCode::VOLUME_NODE_MISMATCH)
+        );
+        assert_eq!(
+            attach_calls.lock().unwrap().len(),
+            1,
+            "only the gen1 attach may dispatch"
+        );
+        assert_eq!(
+            detach_calls.lock().unwrap().len(),
+            1,
+            "gen3 must be refused before any agent RPC"
+        );
+        let attached: Option<String> = sqlx::query_scalar(
+            "SELECT attached_vm_id FROM volume_desired_state WHERE volume_id = 'vol-amb'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            attached.as_deref(),
+            Some("vm-amb"),
+            "the ambiguous attempted detach must not suppress restoration \
+             of the live attachment"
+        );
+    }
+
+    /// #1081 (HIGH): two attempted detaches after a successful attach are a
+    /// single same-effect run. The gen2 observation proves the runtime is
+    /// detached; the later gen3 detach cannot reattach it, so a failed gen4
+    /// detach must not restore a phantom attachment.
+    #[tokio::test]
+    async fn same_effect_ambiguous_detach_run_does_not_restore_phantom_attachment() {
+        use crate::lifecycle::{LifecycleService, LifecycleServiceImplementation};
+        use chv_controlplane_store::{
+            volume_topology_revert_target, DesiredStateRepository, EventRepository, NodeRepository,
+            VolumeTopologyRevert,
+        };
+
+        let pool = create_test_pool().await;
+        sqlx::query(
+            "INSERT INTO nodes (node_id, hostname, display_name) \
+             VALUES ('node-multi-det', 'host', 'host')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO vms (vm_id, node_id, display_name) \
+             VALUES ('vm-multi-det', 'node-multi-det', 'vm')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO volumes (volume_id, node_id, display_name, capacity_bytes) \
+             VALUES ('vol-multi-det', 'node-multi-det', 'vol', 1024)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+              status, desired_generation, correlation_id, dispatch_attempts, \
+              requested_at, updated_at) \
+             VALUES ('op-multi-det-attach-ok', 'idem-op-multi-det-attach-ok', 'Volume', \
+                     'vol-multi-det', 'AttachVolume', 'Succeeded', 1, \
+                     'vm=vm-multi-det:prev=', 1, \
+                     '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let service = LifecycleServiceImplementation::new(
+            NodeRepository::new(pool.clone()),
+            OperationRepository::new(pool.clone()),
+            EventRepository::new(pool.clone()),
+            DesiredStateRepository::new(pool.clone()),
+        );
+        let detach = |op: &str, generation: &str| proto::DetachVolumeRequest {
+            meta: Some(proto::RequestMeta {
+                operation_id: op.into(),
+                requested_by: "test".into(),
+                target_node_id: "node-multi-det".into(),
+                desired_state_version: generation.into(),
+                request_unix_ms: 1_000,
+            }),
+            node_id: "node-multi-det".into(),
+            vm_id: "vm-multi-det".into(),
+            volume_id: "vol-multi-det".into(),
+            force: false,
+        };
+        let mut ids = Vec::new();
+        for (op, generation) in [
+            ("op-multi-det-2", "2"),
+            ("op-multi-det-3", "3"),
+            ("op-multi-det-4", "4"),
+        ] {
+            let ack = service
+                .detach_volume(detach(op, generation), None)
+                .await
+                .unwrap();
+            ids.push(ack.result.unwrap().operation_id);
+        }
+
+        // gen2 reached the runtime and was observed detached. gen3 was also
+        // attempted; gen4 was refused before its RPC.
+        for id in &ids[..2] {
+            sqlx::query(
+                "UPDATE operations \
+                 SET status = 'Stale', error_code = 'SUPERSEDED', dispatch_attempts = 1 \
+                 WHERE operation_id = ?",
+            )
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO volume_observed_state \
+             (volume_id, observed_generation, runtime_status, health_status, attached_vm_id) \
+             VALUES ('vol-multi-det', 2, 'Available', 'healthy', NULL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let correlation: String =
+            sqlx::query_scalar("SELECT correlation_id FROM operations WHERE operation_id = ?")
+                .bind(&ids[2])
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let target = volume_topology_revert_target("DetachVolume", Some(&correlation)).unwrap();
+        let revert = VolumeTopologyRevert {
+            volume_id: "vol-multi-det",
+            desired_generation: 4,
+            attached_vm_id: target,
+        };
+        let done = OperationRepository::new(pool.clone())
+            .complete_terminal_and_clear_snapshot_intent(
+                &OperationStatusUpdateInput {
+                    operation_id: OperationId::new(ids[2].clone()).unwrap(),
+                    status: OperationStatus::Failed,
+                    error_code: Some("VOLUME_NODE_MISMATCH".into()),
+                    error_message: Some("refused before RPC".into()),
+                    observed_generation: None,
+                    updated_by: Some("test".into()),
+                    updated_unix_ms: 2_000,
+                },
+                "DetachVolume",
+                "vol-multi-det",
+                None,
+                TerminalStatusGuard::ActiveOnly,
+                Some(&revert),
+            )
+            .await
+            .unwrap();
+        assert!(done.status_applied);
+
+        let attached: Option<String> = sqlx::query_scalar(
+            "SELECT attached_vm_id FROM volume_desired_state \
+             WHERE volume_id = 'vol-multi-det'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            attached, None,
+            "a later same-effect detach cannot undo the observed detachment"
+        );
+    }
+
+    /// #1081 (HIGH): symmetric same-effect attach run. A gen2 observation
+    /// proves the runtime is attached, so a later ambiguous attach of the
+    /// same VM cannot detach it and a failed gen4 detach must restore it.
+    #[tokio::test]
+    async fn same_effect_ambiguous_attach_run_restores_live_attachment() {
+        use crate::lifecycle::{LifecycleService, LifecycleServiceImplementation};
+        use chv_controlplane_store::{
+            volume_topology_revert_target, DesiredStateRepository, EventRepository, NodeRepository,
+            VolumeTopologyRevert,
+        };
+
+        let pool = create_test_pool().await;
+        sqlx::query(
+            "INSERT INTO nodes (node_id, hostname, display_name) \
+             VALUES ('node-multi-att', 'host', 'host')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO vms (vm_id, node_id, display_name) \
+             VALUES ('vm-multi-att', 'node-multi-att', 'vm')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO volumes (volume_id, node_id, display_name, capacity_bytes) \
+             VALUES ('vol-multi-att', 'node-multi-att', 'vol', 1024)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+              status, desired_generation, correlation_id, dispatch_attempts, \
+              requested_at, updated_at) \
+             VALUES ('op-multi-att-detach-ok', 'idem-op-multi-att-detach-ok', 'Volume', \
+                     'vol-multi-att', 'DetachVolume', 'Succeeded', 1, \
+                     'vm=vm-multi-att:force=false', 1, \
+                     '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let service = LifecycleServiceImplementation::new(
+            NodeRepository::new(pool.clone()),
+            OperationRepository::new(pool.clone()),
+            EventRepository::new(pool.clone()),
+            DesiredStateRepository::new(pool.clone()),
+        );
+        let meta = |op: &str, generation: &str| {
+            Some(proto::RequestMeta {
+                operation_id: op.into(),
+                requested_by: "test".into(),
+                target_node_id: "node-multi-att".into(),
+                desired_state_version: generation.into(),
+                request_unix_ms: 1_000,
+            })
+        };
+        let attach = |op: &str, generation: &str| proto::AttachVolumeRequest {
+            meta: meta(op, generation),
+            node_id: "node-multi-att".into(),
+            volume: Some(proto::VolumeMutationSpec {
+                volume_id: "vol-multi-att".into(),
+                vm_id: "vm-multi-att".into(),
+                volume_spec_json: vec![],
+            }),
+        };
+        let detach = |op: &str, generation: &str| proto::DetachVolumeRequest {
+            meta: meta(op, generation),
+            node_id: "node-multi-att".into(),
+            vm_id: "vm-multi-att".into(),
+            volume_id: "vol-multi-att".into(),
+            force: false,
+        };
+        let a2 = service
+            .attach_volume(attach("op-multi-att-2", "2"), None)
+            .await
+            .unwrap()
+            .result
+            .unwrap()
+            .operation_id;
+        let a3 = service
+            .attach_volume(attach("op-multi-att-3", "3"), None)
+            .await
+            .unwrap()
+            .result
+            .unwrap()
+            .operation_id;
+        let d4 = service
+            .detach_volume(detach("op-multi-att-4", "4"), None)
+            .await
+            .unwrap()
+            .result
+            .unwrap()
+            .operation_id;
+        for id in [&a2, &a3] {
+            sqlx::query(
+                "UPDATE operations \
+                 SET status = 'Stale', error_code = 'SUPERSEDED', dispatch_attempts = 1 \
+                 WHERE operation_id = ?",
+            )
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO volume_observed_state \
+             (volume_id, observed_generation, runtime_status, health_status, attached_vm_id) \
+             VALUES ('vol-multi-att', 2, 'Attached', 'healthy', 'vm-multi-att')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let correlation: String =
+            sqlx::query_scalar("SELECT correlation_id FROM operations WHERE operation_id = ?")
+                .bind(&d4)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let target = volume_topology_revert_target("DetachVolume", Some(&correlation)).unwrap();
+        let revert = VolumeTopologyRevert {
+            volume_id: "vol-multi-att",
+            desired_generation: 4,
+            attached_vm_id: target,
+        };
+        let done = OperationRepository::new(pool.clone())
+            .complete_terminal_and_clear_snapshot_intent(
+                &OperationStatusUpdateInput {
+                    operation_id: OperationId::new(d4).unwrap(),
+                    status: OperationStatus::Failed,
+                    error_code: Some("VOLUME_NODE_MISMATCH".into()),
+                    error_message: Some("refused before RPC".into()),
+                    observed_generation: None,
+                    updated_by: Some("test".into()),
+                    updated_unix_ms: 2_000,
+                },
+                "DetachVolume",
+                "vol-multi-att",
+                None,
+                TerminalStatusGuard::ActiveOnly,
+                Some(&revert),
+            )
+            .await
+            .unwrap();
+        assert!(done.status_applied);
+
+        let attached: Option<String> = sqlx::query_scalar(
+            "SELECT attached_vm_id FROM volume_desired_state \
+             WHERE volume_id = 'vol-multi-att'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            attached.as_deref(),
+            Some("vm-multi-att"),
+            "the live attachment must survive the later same-VM attach"
+        );
+    }
+
+    /// #1081 (HIGH): attach `prev=` is optimistic desired state, not proof
+    /// that the previous attach reached the runtime. Two real lifecycle
+    /// accepts run before either dispatch; A is superseded without a dispatch
+    /// attempt and B fails pre-RPC. Restoring A would manufacture an
+    /// attachment that never existed.
+    #[tokio::test]
+    async fn failed_attach_does_not_restore_unestablished_optimistic_prev() {
+        use crate::lifecycle::{LifecycleService, LifecycleServiceImplementation};
+        use chv_controlplane_store::{
+            volume_topology_revert_target, DesiredStateRepository, EventRepository, NodeRepository,
+            VolumeTopologyRevert,
+        };
+
+        let pool = create_test_pool().await;
+        sqlx::query(
+            "INSERT INTO nodes (node_id, hostname, display_name) \
+             VALUES ('node-prev', 'host', 'host')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        for vm in ["vm-prev-a", "vm-prev-b"] {
+            sqlx::query(
+                "INSERT INTO vms (vm_id, node_id, display_name) VALUES (?, 'node-prev', 'vm')",
+            )
+            .bind(vm)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO volumes (volume_id, node_id, display_name, capacity_bytes) \
+             VALUES ('vol-prev', 'node-prev', 'vol', 1024)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let service = LifecycleServiceImplementation::new(
+            NodeRepository::new(pool.clone()),
+            OperationRepository::new(pool.clone()),
+            EventRepository::new(pool.clone()),
+            DesiredStateRepository::new(pool.clone()),
+        );
+        let attach = |op: &str, generation: &str, vm: &str| proto::AttachVolumeRequest {
+            meta: Some(proto::RequestMeta {
+                operation_id: op.into(),
+                requested_by: "test".into(),
+                target_node_id: "node-prev".into(),
+                desired_state_version: generation.into(),
+                request_unix_ms: 1_000,
+            }),
+            node_id: "node-prev".into(),
+            volume: Some(proto::VolumeMutationSpec {
+                volume_id: "vol-prev".into(),
+                vm_id: vm.into(),
+                volume_spec_json: vec![],
+            }),
+        };
+
+        let a = service
+            .attach_volume(attach("op-prev-a", "1", "vm-prev-a"), None)
+            .await
+            .unwrap()
+            .result
+            .unwrap()
+            .operation_id;
+        let b = service
+            .attach_volume(attach("op-prev-b", "2", "vm-prev-b"), None)
+            .await
+            .unwrap()
+            .result
+            .unwrap()
+            .operation_id;
+        let correlation: String =
+            sqlx::query_scalar("SELECT correlation_id FROM operations WHERE operation_id = ?")
+                .bind(&b)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(correlation, "vm=vm-prev-b:prev=vm-prev-a");
+
+        // The per-volume ordering supersedes A before its first RPC.
+        sqlx::query(
+            "UPDATE operations SET status = 'Stale', error_code = 'SUPERSEDED' \
+             WHERE operation_id = ?",
+        )
+        .bind(&a)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let attempts: i64 =
+            sqlx::query_scalar("SELECT dispatch_attempts FROM operations WHERE operation_id = ?")
+                .bind(&a)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(attempts, 0);
+
+        let target = volume_topology_revert_target("AttachVolume", Some(&correlation)).unwrap();
+        let revert = VolumeTopologyRevert {
+            volume_id: "vol-prev",
+            desired_generation: 2,
+            attached_vm_id: target,
+        };
+        let done = OperationRepository::new(pool.clone())
+            .complete_terminal_and_clear_snapshot_intent(
+                &OperationStatusUpdateInput {
+                    operation_id: OperationId::new(b).unwrap(),
+                    status: OperationStatus::Failed,
+                    error_code: Some("VOLUME_NODE_MISMATCH".into()),
+                    error_message: Some("refused before RPC".into()),
+                    observed_generation: None,
+                    updated_by: Some("test".into()),
+                    updated_unix_ms: 2_000,
+                },
+                "AttachVolume",
+                "vol-prev",
+                None,
+                TerminalStatusGuard::ActiveOnly,
+                Some(&revert),
+            )
+            .await
+            .unwrap();
+        assert!(done.status_applied);
+
+        let attached: Option<String> = sqlx::query_scalar(
+            "SELECT attached_vm_id FROM volume_desired_state WHERE volume_id = 'vol-prev'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            attached, None,
+            "a failed attach must not materialize a prev= attachment that never existed"
+        );
+    }
+
+    /// Build one VM's volume observation through the agent's real tick
+    /// derivation, encode it with `TelemetryReporter`, ingest it through the
+    /// production telemetry service, and return the persisted row.
+    async fn ingest_agent_attachment_observation(
+        pool: &StorePool,
+        node_id: &str,
+        vm_id: &str,
+        volume_id: &str,
+        generation: &str,
+    ) -> (i64, String, Option<String>) {
+        let observed =
+            ingest_agent_attachment_observations(pool, node_id, &[vm_id], volume_id, generation)
+                .await;
+        assert_eq!(
+            observed.2.as_deref(),
+            Some(vm_id),
+            "a single-VM report must carry that VM's identity"
+        );
+        observed
+    }
+
+    /// Build a multi-VM shareable-volume observation through the agent's
+    /// real tick derivation and ingest it via production telemetry. The
+    /// scalar `attached_vm_id` is the deterministic lexicographically-smallest
+    /// attached VM, exactly as the agent reports it.
+    async fn ingest_agent_attachment_observations(
+        pool: &StorePool,
+        node_id: &str,
+        vm_ids: &[&str],
+        volume_id: &str,
+        generation: &str,
+    ) -> (i64, String, Option<String>) {
+        use crate::telemetry::{TelemetryService, TelemetryServiceImplementation};
+        use chv_agent_core::cache::NodeCache;
+        use chv_agent_core::telemetry::{volume_states_for_tick, TelemetryReporter};
+        use chv_controlplane_store::{
+            AlertRepository, EventRepository, NodeRepository, ObservedStateRepository,
+        };
+
+        let mut cache = NodeCache::new(node_id);
+        for vm_id in vm_ids {
+            cache.observe_vm_attachment_with_generation(
+                vm_id,
+                &[volume_id.to_string()],
+                &[],
+                generation,
+            );
+        }
+        let states = volume_states_for_tick(
+            &cache.volume_handles,
+            &cache.volume_generations,
+            &cache.vm_attachments,
+        );
+        let state = states
+            .get(volume_id)
+            .expect("the attached disk is reported by the agent tick");
+        assert_eq!(state.runtime_status, "Attached");
+
+        let report = TelemetryReporter::new(node_id).volume_state_report(
+            volume_id,
+            state.runtime_status,
+            state.observed_generation.as_str(),
+            "unknown",
+            state.attached_vm_id.as_deref(),
+        );
+        TelemetryServiceImplementation::new(
+            NodeRepository::new(pool.clone()),
+            ObservedStateRepository::new(pool.clone()),
+            EventRepository::new(pool.clone()),
+            AlertRepository::new(pool.clone()),
+        )
+        .report_volume_state(report)
+        .await
+        .expect("ingest the agent report through production telemetry");
+
+        sqlx::query_as(
+            "SELECT observed_generation, runtime_status, attached_vm_id \
+             FROM volume_observed_state WHERE volume_id = ?",
+        )
+        .bind(volume_id)
+        .fetch_one(pool)
+        .await
+        .expect("observed volume state")
+    }
+
+    /// #1081 (HIGH): ambiguous attach disambiguation must use the same
+    /// production telemetry path the agent runs, not a hand-seeded observed
+    /// row. Build the agent's tick state, encode it through
+    /// `TelemetryReporter`, ingest it via `TelemetryService`, then prove a
+    /// failed later detach restores the attachment the runtime holds.
+    #[tokio::test]
+    async fn ambiguous_attach_is_restored_from_production_telemetry() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-amb-att").await;
+        seed_vm(&pool, "vm-amb-att", "node-amb-att").await;
+        seed_volume(&pool, "vol-amb-att", "node-amb-att").await;
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id) \
+             VALUES ('vol-amb-att', 4, 'Detached', NULL)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed the accepted gen4 detach intent");
+
+        let observed = ingest_agent_attachment_observation(
+            &pool,
+            "node-amb-att",
+            "vm-amb-att",
+            "vol-amb-att",
+            "3",
+        )
+        .await;
+        assert_eq!(observed.0, 3);
+        assert_eq!(observed.1, "Attached");
+        assert_eq!(
+            observed.2.as_deref(),
+            Some("vm-amb-att"),
+            "the production telemetry path must persist the attachment identity"
+        );
+
+        // gen2 is the successful topology baseline (detached); gen3 is an
+        // ambiguous attach that reached the runtime but has no successful
+        // terminal ack. A failed gen4 detach must consult the fresh gen3
+        // observation and restore the attachment.
+        seed_volume_attachment_op(
+            &pool,
+            "op-amb-att-attach-ok",
+            "AttachVolume",
+            "vol-amb-att",
+            "Succeeded",
+            1,
+            Some("node-amb-att"),
+            "vm=vm-amb-att:prev=",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        seed_volume_attachment_op(
+            &pool,
+            "op-amb-att-detach-ok",
+            "DetachVolume",
+            "vol-amb-att",
+            "Succeeded",
+            2,
+            Some("node-amb-att"),
+            "vm=vm-amb-att:force=false",
+            "2026-01-01T00:00:01Z",
+        )
+        .await;
+        seed_volume_attachment_op(
+            &pool,
+            "op-amb-att-attach-ambiguous",
+            "AttachVolume",
+            "vol-amb-att",
+            "Failed",
+            3,
+            Some("node-amb-att"),
+            "vm=vm-amb-att:prev=",
+            "2026-01-01T00:00:02Z",
+        )
+        .await;
+        sqlx::query(
+            "UPDATE operations SET dispatch_attempts = 1 \
+             WHERE operation_id = 'op-amb-att-attach-ambiguous'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        seed_volume_attachment_op(
+            &pool,
+            "op-amb-att-detach-failed",
+            "DetachVolume",
+            "vol-amb-att",
+            "Accepted",
+            4,
+            Some("node-amb-att"),
+            "vm=vm-amb-att:force=false",
+            "2026-01-01T00:00:03Z",
+        )
+        .await;
+
+        let row = claimed_volume_attachment_row(
+            "op-amb-att-detach-failed",
+            "DetachVolume",
+            "vol-amb-att",
+            4,
+            "node-amb-att",
+            "vm=vm-amb-att:force=false",
+        );
+        let status_update = OperationStatusUpdateInput {
+            operation_id: OperationId::new("op-amb-att-detach-failed").unwrap(),
+            status: OperationStatus::Failed,
+            error_code: Some(chv_errors::ErrorCode::VOLUME_NODE_MISMATCH.to_string()),
+            error_message: Some("dispatch-time placement refusal".into()),
+            observed_generation: None,
+            updated_by: Some("test".into()),
+            updated_unix_ms: 4_000,
+        };
+        let orchestrator = test_orchestrator(&pool, "/tmp/chv-1081-amb-att-{node_id}.sock");
+        orchestrator
+            .complete_terminal_and_clear_snapshot_intent(
+                &row,
+                &status_update,
+                TerminalStatusGuard::ActiveOnly,
+            )
+            .await
+            .expect("terminalize the failed gen4 detach");
+
+        let attached: Option<String> = sqlx::query_scalar(
+            "SELECT attached_vm_id FROM volume_desired_state \
+             WHERE volume_id = 'vol-amb-att'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            attached.as_deref(),
+            Some("vm-amb-att"),
+            "the fresh production telemetry observation must resolve the \
+             ambiguous attach and restore the live attachment"
+        );
+    }
+
+    /// #1081: on a shareable volume, a successful attach to another VM must
+    /// not disestablish the queried VM. Both successful attaches are live, so
+    /// a failed detach of vm-a restores vm-a even though the newest
+    /// successful attach targeted vm-b.
+    #[tokio::test]
+    async fn failed_detach_restores_vm_a_after_successful_shareable_attach_to_vm_b() {
+        use crate::lifecycle::{LifecycleService, LifecycleServiceImplementation};
+        use chv_controlplane_store::{
+            volume_attachment_established_in, volume_topology_revert_target,
+            DesiredStateRepository, EventRepository, NodeRepository, VolumeTopologyRevert,
+        };
+
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-multi-base").await;
+        seed_vm(&pool, "vm-multi-base-a", "node-multi-base").await;
+        seed_vm(&pool, "vm-multi-base-b", "node-multi-base").await;
+        seed_volume(&pool, "vol-multi-base", "node-multi-base").await;
+        sqlx::query("UPDATE volumes SET storage_class = 'nfs' WHERE volume_id = 'vol-multi-base'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let service = LifecycleServiceImplementation::new(
+            NodeRepository::new(pool.clone()),
+            OperationRepository::new(pool.clone()),
+            EventRepository::new(pool.clone()),
+            DesiredStateRepository::new(pool.clone()),
+        );
+        let attach = |op: &str, generation: &str, vm: &str| proto::AttachVolumeRequest {
+            meta: Some(proto::RequestMeta {
+                operation_id: op.into(),
+                requested_by: "test".into(),
+                target_node_id: "node-multi-base".into(),
+                desired_state_version: generation.into(),
+                request_unix_ms: 1_000,
+            }),
+            node_id: "node-multi-base".into(),
+            volume: Some(proto::VolumeMutationSpec {
+                volume_id: "vol-multi-base".into(),
+                vm_id: vm.into(),
+                volume_spec_json: vec![],
+            }),
+        };
+
+        let a = service
+            .attach_volume(attach("op-multi-base-a", "1", "vm-multi-base-a"), None)
+            .await
+            .unwrap()
+            .result
+            .unwrap()
+            .operation_id;
+        let b = service
+            .attach_volume(attach("op-multi-base-b", "2", "vm-multi-base-b"), None)
+            .await
+            .unwrap()
+            .result
+            .unwrap()
+            .operation_id;
+        for id in [&a, &b] {
+            sqlx::query(
+                "UPDATE operations \
+                 SET status = 'Succeeded', dispatch_attempts = 1 WHERE operation_id = ?",
+            )
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        // The runtime holds both attachments even though desired state has
+        // one scalar pointer, currently naming B.
+        sqlx::query(
+            "UPDATE volume_desired_state SET attached_vm_id = 'vm-multi-base-b' \
+             WHERE volume_id = 'vol-multi-base'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let d = service
+            .detach_volume(
+                proto::DetachVolumeRequest {
+                    meta: Some(proto::RequestMeta {
+                        operation_id: "op-multi-base-detach-a".into(),
+                        requested_by: "test".into(),
+                        target_node_id: "node-multi-base".into(),
+                        desired_state_version: "3".into(),
+                        request_unix_ms: 1_000,
+                    }),
+                    node_id: "node-multi-base".into(),
+                    vm_id: "vm-multi-base-a".into(),
+                    volume_id: "vol-multi-base".into(),
+                    force: false,
+                },
+                None,
+            )
+            .await
+            .unwrap()
+            .result
+            .unwrap()
+            .operation_id;
+        let (d_generation, correlation): (i64, String) = sqlx::query_as(
+            "SELECT desired_generation, correlation_id FROM operations WHERE operation_id = ?",
+        )
+        .bind(&d)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        let established = volume_attachment_established_in(
+            &mut conn,
+            "vol-multi-base",
+            "vm-multi-base-a",
+            &d,
+            d_generation,
+        )
+        .await
+        .unwrap();
+        drop(conn);
+        assert!(
+            established,
+            "successful attach-to-B must not disestablish the still-live vm-a"
+        );
+
+        let target = volume_topology_revert_target("DetachVolume", Some(&correlation)).unwrap();
+        let revert = VolumeTopologyRevert {
+            volume_id: "vol-multi-base",
+            desired_generation: d_generation,
+            attached_vm_id: target,
+        };
+        let done = OperationRepository::new(pool.clone())
+            .complete_terminal_and_clear_snapshot_intent(
+                &OperationStatusUpdateInput {
+                    operation_id: OperationId::new(d).unwrap(),
+                    status: OperationStatus::Failed,
+                    error_code: Some("REVIEW_FAILURE".into()),
+                    error_message: Some("failed before RPC".into()),
+                    observed_generation: None,
+                    updated_by: Some("test".into()),
+                    updated_unix_ms: 5_000,
+                },
+                "DetachVolume",
+                "vol-multi-base",
+                None,
+                TerminalStatusGuard::ActiveOnly,
+                Some(&revert),
+            )
+            .await
+            .unwrap();
+        assert!(done.status_applied);
+        let attached: Option<String> = sqlx::query_scalar(
+            "SELECT attached_vm_id FROM volume_desired_state \
+             WHERE volume_id = 'vol-multi-base'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(attached.as_deref(), Some("vm-multi-base-a"));
+    }
+
+    /// #1081: the production telemetry contract is scalar. When a shareable
+    /// volume is attached to vm-a and vm-b, the agent reports the
+    /// lexicographically-smallest identity (vm-a). That is not proof vm-b is
+    /// detached, so a failed detach of vm-b must restore vm-b.
+    #[tokio::test]
+    async fn failed_detach_restores_vm_b_when_scalar_telemetry_names_vm_a() {
+        use crate::lifecycle::{LifecycleService, LifecycleServiceImplementation};
+        use chv_controlplane_store::{
+            volume_attachment_established_in, volume_topology_revert_target,
+            DesiredStateRepository, EventRepository, NodeRepository, VolumeTopologyRevert,
+        };
+
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-multi-scalar").await;
+        for vm in ["vm-scalar-a", "vm-scalar-b"] {
+            seed_vm(&pool, vm, "node-multi-scalar").await;
+        }
+        seed_volume(&pool, "vol-multi-scalar", "node-multi-scalar").await;
+        sqlx::query(
+            "UPDATE volumes SET storage_class = 'nfs' \
+             WHERE volume_id = 'vol-multi-scalar'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let service = LifecycleServiceImplementation::new(
+            NodeRepository::new(pool.clone()),
+            OperationRepository::new(pool.clone()),
+            EventRepository::new(pool.clone()),
+            DesiredStateRepository::new(pool.clone()),
+        );
+        let attach = |op: &str, generation: &str, vm: &str| proto::AttachVolumeRequest {
+            meta: Some(proto::RequestMeta {
+                operation_id: op.into(),
+                requested_by: "test".into(),
+                target_node_id: "node-multi-scalar".into(),
+                desired_state_version: generation.into(),
+                request_unix_ms: 1_000,
+            }),
+            node_id: "node-multi-scalar".into(),
+            volume: Some(proto::VolumeMutationSpec {
+                volume_id: "vol-multi-scalar".into(),
+                vm_id: vm.into(),
+                volume_spec_json: vec![],
+            }),
+        };
+
+        let a = service
+            .attach_volume(attach("op-scalar-a", "1", "vm-scalar-a"), None)
+            .await
+            .unwrap()
+            .result
+            .unwrap()
+            .operation_id;
+        let b = service
+            .attach_volume(attach("op-scalar-b", "2", "vm-scalar-b"), None)
+            .await
+            .unwrap()
+            .result
+            .unwrap()
+            .operation_id;
+        for id in [&a, &b] {
+            sqlx::query(
+                "UPDATE operations \
+                 SET status = 'Succeeded', dispatch_attempts = 1 WHERE operation_id = ?",
+            )
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        // An ambiguous same-VM attach was attempted after the baseline.
+        let ambiguous = service
+            .attach_volume(attach("op-scalar-ambiguous", "3", "vm-scalar-b"), None)
+            .await
+            .unwrap()
+            .result
+            .unwrap()
+            .operation_id;
+        sqlx::query(
+            "UPDATE operations SET status = 'Failed', dispatch_attempts = 1 \
+             WHERE operation_id = ?",
+        )
+        .bind(&ambiguous)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Production agent telemetry sees both attachments but the wire
+        // contract carries only the lexicographically-smallest identity.
+        let observed = ingest_agent_attachment_observations(
+            &pool,
+            "node-multi-scalar",
+            &["vm-scalar-a", "vm-scalar-b"],
+            "vol-multi-scalar",
+            "3",
+        )
+        .await;
+        assert_eq!(observed.0, 3);
+        assert_eq!(observed.1, "Attached");
+        assert_eq!(
+            observed.2.as_deref(),
+            Some("vm-scalar-a"),
+            "the scalar identity must come from the real agent tick"
+        );
+
+        let d = service
+            .detach_volume(
+                proto::DetachVolumeRequest {
+                    meta: Some(proto::RequestMeta {
+                        operation_id: "op-scalar-detach-b".into(),
+                        requested_by: "test".into(),
+                        target_node_id: "node-multi-scalar".into(),
+                        desired_state_version: "4".into(),
+                        request_unix_ms: 1_000,
+                    }),
+                    node_id: "node-multi-scalar".into(),
+                    vm_id: "vm-scalar-b".into(),
+                    volume_id: "vol-multi-scalar".into(),
+                    force: false,
+                },
+                None,
+            )
+            .await
+            .unwrap()
+            .result
+            .unwrap()
+            .operation_id;
+        let (d_generation, correlation): (i64, String) = sqlx::query_as(
+            "SELECT desired_generation, correlation_id FROM operations WHERE operation_id = ?",
+        )
+        .bind(&d)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        let established = volume_attachment_established_in(
+            &mut conn,
+            "vol-multi-scalar",
+            "vm-scalar-b",
+            &d,
+            d_generation,
+        )
+        .await
+        .unwrap();
+        drop(conn);
+        assert!(
+            established,
+            "the scalar vm-a observation must not prove vm-b is detached"
+        );
+
+        let target = volume_topology_revert_target("DetachVolume", Some(&correlation)).unwrap();
+        let revert = VolumeTopologyRevert {
+            volume_id: "vol-multi-scalar",
+            desired_generation: d_generation,
+            attached_vm_id: target,
+        };
+        let done = OperationRepository::new(pool.clone())
+            .complete_terminal_and_clear_snapshot_intent(
+                &OperationStatusUpdateInput {
+                    operation_id: OperationId::new(d).unwrap(),
+                    status: OperationStatus::Failed,
+                    error_code: Some("REVIEW_FAILURE".into()),
+                    error_message: Some("failed before RPC".into()),
+                    observed_generation: None,
+                    updated_by: Some("test".into()),
+                    updated_unix_ms: 5_000,
+                },
+                "DetachVolume",
+                "vol-multi-scalar",
+                None,
+                TerminalStatusGuard::ActiveOnly,
+                Some(&revert),
+            )
+            .await
+            .unwrap();
+        assert!(done.status_applied);
+        let attached: Option<String> = sqlx::query_scalar(
+            "SELECT attached_vm_id FROM volume_desired_state \
+             WHERE volume_id = 'vol-multi-scalar'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(attached.as_deref(), Some("vm-scalar-b"));
+    }
+
+    /// #1081 (HIGH): node removal uses the same establishment helper as
+    /// terminal failure handling. Its ambiguous-attach evidence must come
+    /// from the production telemetry path, not a hand-seeded observed row.
+    #[tokio::test]
+    async fn tombstone_node_restores_ambiguous_attach_from_production_telemetry() {
+        use chv_controlplane_store::NodeRemovalInput;
+
+        let pool = create_test_pool().await;
+        for node in ["node-rm-prod-home", "node-rm-prod-vm"] {
+            seed_node(&pool, node).await;
+        }
+        seed_vm(&pool, "vm-rm-prod", "node-rm-prod-vm").await;
+        seed_volume(&pool, "vol-rm-prod", "node-rm-prod-home").await;
+        sqlx::query("UPDATE volumes SET storage_class = 'nfs' WHERE volume_id = 'vol-rm-prod'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id) \
+             VALUES ('vol-rm-prod', 4, 'Detached', NULL)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed the accepted gen4 detach intent");
+
+        let observed = ingest_agent_attachment_observation(
+            &pool,
+            "node-rm-prod-vm",
+            "vm-rm-prod",
+            "vol-rm-prod",
+            "3",
+        )
+        .await;
+        assert_eq!(observed.0, 3);
+        assert_eq!(observed.1, "Attached");
+        assert_eq!(observed.2.as_deref(), Some("vm-rm-prod"));
+
+        // Successful gen2 detach is the baseline. Gen3 attach was attempted
+        // and failed (ambiguous), and the fresh production observation says
+        // it reached the runtime. Node removal is about to fail the queued
+        // gen4 detach, so it must restore the live attachment.
+        seed_volume_attachment_op(
+            &pool,
+            "op-rm-prod-attach-ok",
+            "AttachVolume",
+            "vol-rm-prod",
+            "Succeeded",
+            1,
+            Some("node-rm-prod-vm"),
+            "vm=vm-rm-prod:prev=",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        seed_volume_attachment_op(
+            &pool,
+            "op-rm-prod-detach-ok",
+            "DetachVolume",
+            "vol-rm-prod",
+            "Succeeded",
+            2,
+            Some("node-rm-prod-vm"),
+            "vm=vm-rm-prod:force=false",
+            "2026-01-01T00:00:01Z",
+        )
+        .await;
+        seed_volume_attachment_op(
+            &pool,
+            "op-rm-prod-attach-ambiguous",
+            "AttachVolume",
+            "vol-rm-prod",
+            "Failed",
+            3,
+            Some("node-rm-prod-vm"),
+            "vm=vm-rm-prod:prev=",
+            "2026-01-01T00:00:02Z",
+        )
+        .await;
+        sqlx::query(
+            "UPDATE operations SET dispatch_attempts = 1 \
+             WHERE operation_id = 'op-rm-prod-attach-ambiguous'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        seed_volume_attachment_op(
+            &pool,
+            "op-rm-prod-detach-queued",
+            "DetachVolume",
+            "vol-rm-prod",
+            "Accepted",
+            4,
+            Some("node-rm-prod-vm"),
+            "vm=vm-rm-prod:force=false",
+            "2026-01-01T00:00:03Z",
+        )
+        .await;
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status) \
+             VALUES ('op-rm-prod-remove', 'RemoveNode:node-rm-prod-vm:op-rm-prod-remove', \
+                     'Node', 'node-rm-prod-vm', 'RemoveNode', 'Pending')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let outcome = NodeRepository::new(pool.clone())
+            .tombstone_node(
+                &NodeRemovalInput {
+                    node_id: NodeId::new("node-rm-prod-vm").unwrap(),
+                    operation_id: "op-rm-prod-remove".into(),
+                    reason: "retire".into(),
+                    removed_by: None,
+                    removed_unix_ms: 2_000,
+                },
+                None,
+            )
+            .await
+            .expect("tombstone the node");
+        assert!(!outcome.already_removed);
+        assert!(outcome.in_flight_operations.is_empty());
+
+        let (status, code): (String, Option<String>) = sqlx::query_as(
+            "SELECT status, error_code FROM operations \
+             WHERE operation_id = 'op-rm-prod-detach-queued'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(status, "Failed");
+        assert_eq!(code.as_deref(), Some("NODE_REMOVED"));
+        let attached: Option<String> = sqlx::query_scalar(
+            "SELECT attached_vm_id FROM volume_desired_state \
+             WHERE volume_id = 'vol-rm-prod'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            attached.as_deref(),
+            Some("vm-rm-prod"),
+            "node removal must resolve the ambiguous attach from the fresh \
+             production observation and restore the live attachment"
+        );
+    }
+
+    /// #1081 (HIGH): node removal must apply the same attach `prev=`
+    /// validation as terminal failure handling. Two real lifecycle accepts
+    /// run before either dispatch; A is superseded with no dispatch attempt,
+    /// so removing the node must not resurrect A through B's optimistic
+    /// `prev=vm-a`.
+    #[tokio::test]
+    async fn tombstone_node_does_not_restore_unestablished_optimistic_prev() {
+        use crate::lifecycle::{LifecycleService, LifecycleServiceImplementation};
+        use chv_controlplane_store::{
+            DesiredStateRepository, EventRepository, NodeRemovalInput, NodeRepository,
+        };
+
+        let pool = create_test_pool().await;
+        sqlx::query(
+            "INSERT INTO nodes (node_id, hostname, display_name) \
+             VALUES ('node-rm-prev', 'host', 'host')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        for vm in ["vm-rm-prev-a", "vm-rm-prev-b"] {
+            sqlx::query(
+                "INSERT INTO vms (vm_id, node_id, display_name) \
+                 VALUES (?, 'node-rm-prev', 'vm')",
+            )
+            .bind(vm)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO volumes (volume_id, node_id, display_name, capacity_bytes) \
+             VALUES ('vol-rm-prev', 'node-rm-prev', 'vol', 1024)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let service = LifecycleServiceImplementation::new(
+            NodeRepository::new(pool.clone()),
+            OperationRepository::new(pool.clone()),
+            EventRepository::new(pool.clone()),
+            DesiredStateRepository::new(pool.clone()),
+        );
+        let attach = |op: &str, generation: &str, vm: &str| proto::AttachVolumeRequest {
+            meta: Some(proto::RequestMeta {
+                operation_id: op.into(),
+                requested_by: "test".into(),
+                target_node_id: "node-rm-prev".into(),
+                desired_state_version: generation.into(),
+                request_unix_ms: 1_000,
+            }),
+            node_id: "node-rm-prev".into(),
+            volume: Some(proto::VolumeMutationSpec {
+                volume_id: "vol-rm-prev".into(),
+                vm_id: vm.into(),
+                volume_spec_json: vec![],
+            }),
+        };
+
+        let a = service
+            .attach_volume(attach("op-rm-prev-a", "1", "vm-rm-prev-a"), None)
+            .await
+            .unwrap()
+            .result
+            .unwrap()
+            .operation_id;
+        let b = service
+            .attach_volume(attach("op-rm-prev-b", "2", "vm-rm-prev-b"), None)
+            .await
+            .unwrap()
+            .result
+            .unwrap()
+            .operation_id;
+        let correlation: String =
+            sqlx::query_scalar("SELECT correlation_id FROM operations WHERE operation_id = ?")
+                .bind(&b)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(correlation, "vm=vm-rm-prev-b:prev=vm-rm-prev-a");
+        sqlx::query(
+            "UPDATE operations SET status = 'Stale', error_code = 'SUPERSEDED' \
+             WHERE operation_id = ?",
+        )
+        .bind(&a)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let attempts: i64 =
+            sqlx::query_scalar("SELECT dispatch_attempts FROM operations WHERE operation_id = ?")
+                .bind(&a)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(attempts, 0);
+
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status) \
+             VALUES ('op-rm-prev-remove', 'RemoveNode:node-rm-prev:op-rm-prev-remove', \
+                     'Node', 'node-rm-prev', 'RemoveNode', 'Pending')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let outcome = NodeRepository::new(pool.clone())
+            .tombstone_node(
+                &NodeRemovalInput {
+                    node_id: NodeId::new("node-rm-prev").unwrap(),
+                    operation_id: "op-rm-prev-remove".into(),
+                    reason: "retire".into(),
+                    removed_by: None,
+                    removed_unix_ms: 2_000,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!outcome.already_removed);
+        assert!(outcome.in_flight_operations.is_empty());
+
+        let (status, code): (String, Option<String>) =
+            sqlx::query_as("SELECT status, error_code FROM operations WHERE operation_id = ?")
+                .bind(&b)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(status, "Failed");
+        assert_eq!(code.as_deref(), Some("NODE_REMOVED"));
+        let attached: Option<String> = sqlx::query_scalar(
+            "SELECT attached_vm_id FROM volume_desired_state WHERE volume_id = 'vol-rm-prev'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            attached, None,
+            "node removal must not materialize an optimistic prev= attachment \
+             whose attach never dispatched"
+        );
+    }
+
+    /// #1081: positive control for the establishment guard. The attach
+    /// reached `Succeeded` before the detach was accepted, so the failed
+    /// superseding detach must restore the attachment the runtime holds.
+    #[tokio::test]
+    async fn failed_superseding_detach_restores_an_established_attachment() {
+        let pool = create_test_pool().await;
+        for node in ["node-sup-ok-home", "node-sup-ok-old", "node-sup-ok-new"] {
+            seed_node(&pool, node).await;
+        }
+        seed_vm(&pool, "vm-sup-ok", "node-sup-ok-new").await;
+        seed_volume(&pool, "vol-sup-ok", "node-sup-ok-home").await;
+        sqlx::query("UPDATE volumes SET storage_class = 'nfs' WHERE volume_id = 'vol-sup-ok'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id) \
+             VALUES ('vol-sup-ok', 2, 'Detached', NULL)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed the accepted detach intent");
+        seed_volume_attachment_op(
+            &pool,
+            "op-sup-ok-attach",
+            "AttachVolume",
+            "vol-sup-ok",
+            "Succeeded",
+            1,
+            Some("node-sup-ok-old"),
+            "vm=vm-sup-ok:prev=",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        seed_volume_attachment_op(
+            &pool,
+            "op-sup-ok-detach",
+            "DetachVolume",
+            "vol-sup-ok",
+            "Accepted",
+            2,
+            Some("node-sup-ok-old"),
+            "vm=vm-sup-ok:force=false",
+            "2026-01-01T00:00:01Z",
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let detach_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let agent = MockLifecycleAgent {
+            detach_calls: detach_calls.clone(),
+            ..MockLifecycleAgent::default()
+        };
+        spawn_mock_lifecycle_agent(&pattern, "node-sup-ok-old", agent);
+        let orchestrator = test_orchestrator(&pool, &pattern);
+
+        orchestrator.tick().await.expect("tick");
+
+        let (detach_status, detach_code, _, _, _, _) = op_row(&pool, "op-sup-ok-detach").await;
+        assert_eq!(detach_status, "Failed");
+        assert_eq!(
+            detach_code.as_deref(),
+            Some(chv_errors::ErrorCode::VOLUME_NODE_MISMATCH)
+        );
+        let attached: Option<String> = sqlx::query_scalar(
+            "SELECT attached_vm_id FROM volume_desired_state \
+             WHERE volume_id = 'vol-sup-ok'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            attached.as_deref(),
+            Some("vm-sup-ok"),
+            "a failed detach must restore an attachment the runtime still holds"
+        );
+        assert!(
+            detach_calls.lock().unwrap().is_empty(),
+            "the stale detach must be refused before any agent RPC"
+        );
+    }
+
+    /// #1081 (HIGH): a Failed attach whose intent write never landed must not
+    /// supersede an older valid attach just because an unrelated resize
+    /// advanced the shared `volume_desired_state.desired_generation`.
+    /// Supersession needs the failed operation's own
+    /// `attachment_operation_id` evidence.
+    #[tokio::test]
+    async fn failed_attach_supersession_requires_operation_specific_intent_evidence() {
+        use crate::lifecycle::{LifecycleService, LifecycleServiceImplementation};
+        use chv_controlplane_store::{DesiredStateRepository, EventRepository, NodeRepository};
+
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-fence").await;
+        seed_vm(&pool, "vm-fence-a", "node-fence").await;
+        seed_vm(&pool, "vm-fence-b", "node-fence").await;
+        seed_volume(&pool, "vol-fence", "node-fence").await;
+        let service = LifecycleServiceImplementation::new(
+            NodeRepository::new(pool.clone()),
+            OperationRepository::new(pool.clone()),
+            EventRepository::new(pool.clone()),
+            DesiredStateRepository::new(pool.clone()),
+        );
+        let meta = |op: &str, generation: &str| proto::RequestMeta {
+            operation_id: op.into(),
+            requested_by: "test".into(),
+            target_node_id: "node-fence".into(),
+            desired_state_version: generation.into(),
+            request_unix_ms: 1_000,
+        };
+        let attach = |op: &str, generation: &str, vm: &str| proto::AttachVolumeRequest {
+            meta: Some(meta(op, generation)),
+            node_id: "node-fence".into(),
+            volume: Some(proto::VolumeMutationSpec {
+                volume_id: "vol-fence".into(),
+                vm_id: vm.into(),
+                volume_spec_json: vec![],
+            }),
+        };
+
+        // Generation 1 is the valid, still-undelivered attach.
+        let a_id = service
+            .attach_volume(attach("op-fence-a", "1", "vm-fence-a"), None)
+            .await
+            .expect("A accepts")
+            .result
+            .unwrap()
+            .operation_id;
+        let a_generation: i64 =
+            sqlx::query_scalar("SELECT desired_generation FROM operations WHERE operation_id = ?")
+                .bind(&a_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let marker: Option<String> = sqlx::query_scalar(
+            "SELECT attachment_operation_id FROM volume_desired_state \
+             WHERE volume_id = 'vol-fence'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            marker.as_deref(),
+            Some(a_id.as_str()),
+            "the accepted attach records its own intent evidence"
+        );
+
+        // Generation 2 fails while persisting its intent, leaving A's
+        // attachment and operation marker untouched.
+        sqlx::query(
+            "CREATE TRIGGER fail_vm_b_attach \
+             BEFORE UPDATE OF attached_vm_id ON volume_desired_state \
+             WHEN NEW.attached_vm_id = 'vm-fence-b' \
+             BEGIN SELECT RAISE(ABORT, 'injected attach intent failure'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let error = service
+            .attach_volume(attach("op-fence-b", "2", "vm-fence-b"), None)
+            .await
+            .expect_err("the injected intent write must fail");
+        assert!(
+            error.to_string().contains("injected attach intent failure"),
+            "{error}"
+        );
+        sqlx::query("DROP TRIGGER fail_vm_b_attach")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (b_id, b_generation, b_status, b_code): (String, i64, String, Option<String>) =
+            sqlx::query_as(
+                "SELECT operation_id, desired_generation, status, error_code \
+                 FROM operations WHERE idempotency_key = 'request:op-fence-b'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            (b_status.as_str(), b_code.as_deref()),
+            ("Failed", Some("INTENT_PERSISTENCE_FAILED"))
+        );
+        let marker: Option<String> = sqlx::query_scalar(
+            "SELECT attachment_operation_id FROM volume_desired_state \
+             WHERE volume_id = 'vol-fence'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            marker.as_deref(),
+            Some(a_id.as_str()),
+            "the failed pre-intent write must not steal A's evidence"
+        );
+
+        // Generation 3 is an unrelated resize. It advances the shared
+        // desired generation while preserving the attachment and marker.
+        service
+            .resize_volume(
+                proto::ResizeVolumeRequest {
+                    meta: Some(meta("op-fence-resize", "3")),
+                    node_id: "node-fence".into(),
+                    volume_id: "vol-fence".into(),
+                    new_size_bytes: 4096,
+                },
+                None,
+            )
+            .await
+            .expect("resize accepts");
+        let (vds_generation, attached, marker): (i64, Option<String>, Option<String>) =
+            sqlx::query_as(
+                "SELECT desired_generation, attached_vm_id, attachment_operation_id \
+                 FROM volume_desired_state WHERE volume_id = 'vol-fence'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(a_generation < b_generation && b_generation < vds_generation);
+        assert_eq!(attached.as_deref(), Some("vm-fence-a"));
+        assert_eq!(
+            marker.as_deref(),
+            Some(a_id.as_str()),
+            "resize must preserve the attachment operation marker"
+        );
+
+        let orchestrator = test_orchestrator(&pool, "/tmp/unused-1081-fence-{node_id}.sock");
+        let claimed = || {
+            claimed_volume_attachment_row(
+                &a_id,
+                "AttachVolume",
+                "vol-fence",
+                a_generation,
+                "node-fence",
+                "vm=vm-fence-a:prev=",
+            )
+        };
+        let kept = orchestrator
+            .discard_superseded_lifecycle_ops(vec![claimed()])
+            .await;
+        assert_eq!(
+            kept.len(),
+            1,
+            "a failed pre-intent attach must not fence the older valid attach"
+        );
+        let (a_status, a_code, _, _, _, _) = op_row(&pool, &a_id).await;
+        assert_eq!(a_status, "Accepted");
+        assert_eq!(a_code, None);
+
+        // Now model the other ordering: B's intent did commit before it
+        // failed. The operation-specific marker is the evidence that fences
+        // A even though the shared generation is unchanged by this update.
+        sqlx::query(
+            "UPDATE volume_desired_state \
+             SET attached_vm_id = 'vm-fence-b', attachment_operation_id = ? \
+             WHERE volume_id = 'vol-fence'",
+        )
+        .bind(&b_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let kept = orchestrator
+            .discard_superseded_lifecycle_ops(vec![claimed()])
+            .await;
+        assert!(
+            kept.is_empty(),
+            "a Failed attach whose intent committed must supersede the older attach"
+        );
+        let (a_status, a_code, _, _, _, _) = op_row(&pool, &a_id).await;
+        assert_eq!(a_status, "Stale");
+        assert_eq!(a_code.as_deref(), Some(SUPERSEDED_ERROR_CODE));
+    }
+
+    /// #1081: the same operation-specific evidence rule applies to failed
+    /// detaches. A resize must not make a pre-intent failed detach fence an
+    /// older attach, while a detach whose intent did commit must fence it.
+    #[tokio::test]
+    async fn failed_detach_supersession_requires_operation_specific_intent_evidence() {
+        use crate::lifecycle::{LifecycleService, LifecycleServiceImplementation};
+        use chv_controlplane_store::{DesiredStateRepository, EventRepository, NodeRepository};
+
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-fence-det").await;
+        seed_vm(&pool, "vm-fence-det", "node-fence-det").await;
+        seed_volume(&pool, "vol-fence-det", "node-fence-det").await;
+        let service = LifecycleServiceImplementation::new(
+            NodeRepository::new(pool.clone()),
+            OperationRepository::new(pool.clone()),
+            EventRepository::new(pool.clone()),
+            DesiredStateRepository::new(pool.clone()),
+        );
+        let meta = |op: &str, generation: &str| proto::RequestMeta {
+            operation_id: op.into(),
+            requested_by: "test".into(),
+            target_node_id: "node-fence-det".into(),
+            desired_state_version: generation.into(),
+            request_unix_ms: 1_000,
+        };
+        let a_id = service
+            .attach_volume(
+                proto::AttachVolumeRequest {
+                    meta: Some(meta("op-fence-det-a", "1")),
+                    node_id: "node-fence-det".into(),
+                    volume: Some(proto::VolumeMutationSpec {
+                        volume_id: "vol-fence-det".into(),
+                        vm_id: "vm-fence-det".into(),
+                        volume_spec_json: vec![],
+                    }),
+                },
+                None,
+            )
+            .await
+            .expect("A accepts")
+            .result
+            .unwrap()
+            .operation_id;
+        let a_generation: i64 =
+            sqlx::query_scalar("SELECT desired_generation FROM operations WHERE operation_id = ?")
+                .bind(&a_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+
+        sqlx::query(
+            "CREATE TRIGGER fail_detach_intent \
+             BEFORE UPDATE OF attached_vm_id ON volume_desired_state \
+             WHEN NEW.attached_vm_id IS NULL \
+             BEGIN SELECT RAISE(ABORT, 'injected detach intent failure'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let error = service
+            .detach_volume(
+                proto::DetachVolumeRequest {
+                    meta: Some(meta("op-fence-det-d", "2")),
+                    node_id: "node-fence-det".into(),
+                    vm_id: "vm-fence-det".into(),
+                    volume_id: "vol-fence-det".into(),
+                    force: false,
+                },
+                None,
+            )
+            .await
+            .expect_err("the injected detach intent write must fail");
+        assert!(
+            error.to_string().contains("injected detach intent failure"),
+            "{error}"
+        );
+        sqlx::query("DROP TRIGGER fail_detach_intent")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (d_id, d_generation, d_status): (String, i64, String) = sqlx::query_as(
+            "SELECT operation_id, desired_generation, status FROM operations \
+             WHERE idempotency_key = 'request:op-fence-det-d'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(d_status, "Failed");
+        let marker: Option<String> = sqlx::query_scalar(
+            "SELECT attachment_operation_id FROM volume_desired_state \
+             WHERE volume_id = 'vol-fence-det'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(marker.as_deref(), Some(a_id.as_str()));
+
+        service
+            .resize_volume(
+                proto::ResizeVolumeRequest {
+                    meta: Some(meta("op-fence-det-resize", "3")),
+                    node_id: "node-fence-det".into(),
+                    volume_id: "vol-fence-det".into(),
+                    new_size_bytes: 4096,
+                },
+                None,
+            )
+            .await
+            .expect("resize accepts");
+        let vds_generation: i64 = sqlx::query_scalar(
+            "SELECT desired_generation FROM volume_desired_state \
+             WHERE volume_id = 'vol-fence-det'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(a_generation < d_generation && d_generation < vds_generation);
+
+        let orchestrator = test_orchestrator(&pool, "/tmp/unused-1081-fence-det-{node_id}.sock");
+        let claimed = || {
+            claimed_volume_attachment_row(
+                &a_id,
+                "AttachVolume",
+                "vol-fence-det",
+                a_generation,
+                "node-fence-det",
+                "vm=vm-fence-det:prev=",
+            )
+        };
+        let kept = orchestrator
+            .discard_superseded_lifecycle_ops(vec![claimed()])
+            .await;
+        assert_eq!(
+            kept.len(),
+            1,
+            "a failed pre-intent detach must not fence the older valid attach"
+        );
+
+        sqlx::query(
+            "UPDATE volume_desired_state \
+             SET attached_vm_id = NULL, attachment_operation_id = ? \
+             WHERE volume_id = 'vol-fence-det'",
+        )
+        .bind(&d_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let kept = orchestrator
+            .discard_superseded_lifecycle_ops(vec![claimed()])
+            .await;
+        assert!(
+            kept.is_empty(),
+            "a Failed detach whose intent committed must fence the older attach"
+        );
+        let (a_status, a_code, _, _, _, _) = op_row(&pool, &a_id).await;
+        assert_eq!(a_status, "Stale");
+        assert_eq!(a_code.as_deref(), Some(SUPERSEDED_ERROR_CODE));
+    }
+
+    /// #1081: retrying a failed attach after the persistence fault clears
+    /// must commit the operation's own marker before re-accepting it.
+    #[tokio::test]
+    async fn failed_attach_intent_retry_writes_its_operation_marker() {
+        use crate::lifecycle::{LifecycleService, LifecycleServiceImplementation};
+        use chv_controlplane_store::{DesiredStateRepository, EventRepository, NodeRepository};
+
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-fence-retry").await;
+        seed_vm(&pool, "vm-fence-retry", "node-fence-retry").await;
+        seed_volume(&pool, "vol-fence-retry", "node-fence-retry").await;
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id) \
+             VALUES ('vol-fence-retry', 1, 'Detached', NULL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let service = LifecycleServiceImplementation::new(
+            NodeRepository::new(pool.clone()),
+            OperationRepository::new(pool.clone()),
+            EventRepository::new(pool.clone()),
+            DesiredStateRepository::new(pool.clone()),
+        );
+        let request = || proto::AttachVolumeRequest {
+            meta: Some(proto::RequestMeta {
+                operation_id: "op-fence-retry".into(),
+                requested_by: "test".into(),
+                target_node_id: "node-fence-retry".into(),
+                desired_state_version: "2".into(),
+                request_unix_ms: 1_000,
+            }),
+            node_id: "node-fence-retry".into(),
+            volume: Some(proto::VolumeMutationSpec {
+                volume_id: "vol-fence-retry".into(),
+                vm_id: "vm-fence-retry".into(),
+                volume_spec_json: vec![],
+            }),
+        };
+
+        sqlx::query(
+            "CREATE TRIGGER fail_retry_attach \
+             BEFORE UPDATE OF attached_vm_id ON volume_desired_state \
+             WHEN NEW.attached_vm_id = 'vm-fence-retry' \
+             BEGIN SELECT RAISE(ABORT, 'injected retry failure'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        service
+            .attach_volume(request(), None)
+            .await
+            .expect_err("the first intent write fails");
+        sqlx::query("DROP TRIGGER fail_retry_attach")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let failed: (String, Option<String>) = sqlx::query_as(
+            "SELECT status, error_code FROM operations \
+             WHERE idempotency_key = 'request:op-fence-retry'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            (failed.0.as_str(), failed.1.as_deref()),
+            ("Failed", Some("INTENT_PERSISTENCE_FAILED"))
+        );
+
+        let retry_id = service
+            .attach_volume(request(), None)
+            .await
+            .expect("the retry re-accepts after the fault clears")
+            .result
+            .unwrap()
+            .operation_id;
+        let (status, marker, attached): (String, Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT o.status, v.attachment_operation_id, v.attached_vm_id \
+                 FROM operations o \
+                 JOIN volume_desired_state v ON v.volume_id = 'vol-fence-retry' \
+                 WHERE o.operation_id = ?",
+        )
+        .bind(&retry_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(status, "Accepted");
+        assert_eq!(attached.as_deref(), Some("vm-fence-retry"));
+        assert_eq!(
+            marker.as_deref(),
+            Some(retry_id.as_str()),
+            "the retry must persist the operation-specific evidence in the same write"
+        );
+    }
+
+    /// #1081: volume attachment intents are ordered per volume just like VM
+    /// power intents. A retry-pending attach overtaken by a newer accepted
+    /// detach (or a retry-pending detach overtaken by a newer accepted
+    /// attach) becomes Stale/SUPERSEDED, leaves the retry set, and cannot
+    /// overwrite the newer desired topology.
+    #[tokio::test]
+    async fn superseded_attach_and_detach_are_terminalized_without_topology_regression() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-sup-vol").await;
+        seed_vm(&pool, "vm-sup-old", "node-sup-vol").await;
+        seed_vm(&pool, "vm-sup-new", "node-sup-vol").await;
+        let orchestrator = test_orchestrator(&pool, "/tmp/unused-1081-{node_id}.sock");
+
+        // Newer accepted detach owns the desired row (detached).
+        seed_volume(&pool, "vol-sup-attach", "node-sup-vol").await;
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id) \
+             VALUES ('vol-sup-attach', 21, 'Detached', NULL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        seed_volume_attachment_op(
+            &pool,
+            "op-sup-attach-old",
+            "AttachVolume",
+            "vol-sup-attach",
+            "RetryPending",
+            20,
+            Some("node-sup-vol"),
+            "vm=vm-sup-old:prev=",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        seed_volume_attachment_op(
+            &pool,
+            "op-sup-detach-new",
+            "DetachVolume",
+            "vol-sup-attach",
+            "Accepted",
+            21,
+            None,
+            "vm=vm-sup-old:force=false",
+            "2026-01-01T00:00:01Z",
+        )
+        .await;
+        let kept = orchestrator
+            .discard_superseded_lifecycle_ops(vec![claimed_volume_attachment_row(
+                "op-sup-attach-old",
+                "AttachVolume",
+                "vol-sup-attach",
+                20,
+                "node-sup-vol",
+                "vm=vm-sup-old:prev=",
+            )])
+            .await;
+        assert!(kept.is_empty());
+        let (status, code, _, _, _, _) = op_row(&pool, "op-sup-attach-old").await;
+        assert_eq!(status, "Stale");
+        assert_eq!(code.as_deref(), Some(SUPERSEDED_ERROR_CODE));
+        let attached: Option<String> = sqlx::query_scalar(
+            "SELECT attached_vm_id FROM volume_desired_state \
+             WHERE volume_id = 'vol-sup-attach'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(attached, None, "the newer detach intent must stand");
+
+        // Reverse ordering: a retry-pending detach must not undo a newer
+        // accepted attach.
+        seed_volume(&pool, "vol-sup-detach", "node-sup-vol").await;
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id) \
+             VALUES ('vol-sup-detach', 31, 'Attached', 'vm-sup-new')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        seed_volume_attachment_op(
+            &pool,
+            "op-sup-detach-old",
+            "DetachVolume",
+            "vol-sup-detach",
+            "RetryPending",
+            30,
+            None,
+            "vm=vm-sup-new:force=false",
+            "2026-01-01T00:00:02Z",
+        )
+        .await;
+        seed_volume_attachment_op(
+            &pool,
+            "op-sup-attach-new",
+            "AttachVolume",
+            "vol-sup-detach",
+            "Accepted",
+            31,
+            Some("node-sup-vol"),
+            "vm=vm-sup-new:prev=",
+            "2026-01-01T00:00:03Z",
+        )
+        .await;
+        let kept = orchestrator
+            .discard_superseded_lifecycle_ops(vec![claimed_volume_attachment_row(
+                "op-sup-detach-old",
+                "DetachVolume",
+                "vol-sup-detach",
+                30,
+                "node-sup-vol",
+                "vm=vm-sup-new:force=false",
+            )])
+            .await;
+        assert!(kept.is_empty());
+        let (status, code, _, _, _, _) = op_row(&pool, "op-sup-detach-old").await;
+        assert_eq!(status, "Stale");
+        assert_eq!(code.as_deref(), Some(SUPERSEDED_ERROR_CODE));
+        let attached: Option<String> = sqlx::query_scalar(
+            "SELECT attached_vm_id FROM volume_desired_state \
+             WHERE volume_id = 'vol-sup-detach'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            attached.as_deref(),
+            Some("vm-sup-new"),
+            "the newer attach intent must stand"
+        );
+
+        // A Pending newer row has not written its intent yet and must not
+        // supersede the older one.
+        seed_volume_attachment_op(
+            &pool,
+            "op-sup-attach-pending",
+            "AttachVolume",
+            "vol-sup-detach",
+            "Pending",
+            34,
+            Some("node-sup-vol"),
+            "vm=vm-sup-old:prev=vm-sup-new",
+            "2026-01-01T00:00:04Z",
+        )
+        .await;
+        seed_volume_attachment_op(
+            &pool,
+            "op-sup-detach-current",
+            "DetachVolume",
+            "vol-sup-detach",
+            "RetryPending",
+            33,
+            None,
+            "vm=vm-sup-new:force=false",
+            "2026-01-01T00:00:05Z",
+        )
+        .await;
+        sqlx::query(
+            "UPDATE volume_desired_state SET desired_generation = 33 \
+             WHERE volume_id = 'vol-sup-detach'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let kept = orchestrator
+            .discard_superseded_lifecycle_ops(vec![claimed_volume_attachment_row(
+                "op-sup-detach-current",
+                "DetachVolume",
+                "vol-sup-detach",
+                33,
+                "node-sup-vol",
+                "vm=vm-sup-new:force=false",
+            )])
+            .await;
+        assert_eq!(
+            kept.len(),
+            1,
+            "a Pending newer row must not supersede the current intent"
+        );
+        assert_eq!(kept[0].operation_id, "op-sup-detach-current");
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM operations WHERE operation_id = ?")
+                .bind("op-sup-detach-current")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            status, "RetryPending",
+            "the current row is not terminalized"
+        );
+    }
+
+    /// #1081 review A: a home-node Available report (for example the
+    /// home-node leg of a resize) must not erase the VM node's cross-node
+    /// attachment evidence. The VM node's re-report and a failed detach must
+    /// both still see the attachment.
+    #[tokio::test]
+    async fn home_node_available_telemetry_does_not_erase_cross_node_attachment() {
+        use crate::lifecycle::{LifecycleService, LifecycleServiceImplementation};
+        use crate::telemetry::{TelemetryService, TelemetryServiceImplementation};
+        use chv_agent_core::cache::NodeCache;
+        use chv_agent_core::telemetry::{volume_states_for_tick, TelemetryReporter};
+        use chv_controlplane_store::{
+            volume_topology_revert_target, AlertRepository, DesiredStateRepository,
+            EventRepository, NodeRepository, ObservedStateRepository, VolumeTopologyRevert,
+        };
+
+        let pool = create_test_pool().await;
+        for node in ["node-home-a", "node-vm-a"] {
+            seed_node(&pool, node).await;
+        }
+        seed_vm(&pool, "vm-home-a", "node-vm-a").await;
+        seed_volume(&pool, "vol-home-a", "node-home-a").await;
+        sqlx::query("UPDATE volumes SET storage_class = 'nfs' WHERE volume_id = 'vol-home-a'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let service = LifecycleServiceImplementation::new(
+            NodeRepository::new(pool.clone()),
+            OperationRepository::new(pool.clone()),
+            EventRepository::new(pool.clone()),
+            DesiredStateRepository::new(pool.clone()),
+        );
+
+        // Cross-node NFS attach accepted at generation 2, then successful.
+        let attach = service
+            .attach_volume(
+                proto::AttachVolumeRequest {
+                    meta: Some(proto::RequestMeta {
+                        operation_id: "op-home-a-attach".into(),
+                        requested_by: "test".into(),
+                        target_node_id: "node-home-a".into(),
+                        desired_state_version: "2".into(),
+                        request_unix_ms: 1_000,
+                    }),
+                    node_id: "node-home-a".into(),
+                    volume: Some(proto::VolumeMutationSpec {
+                        volume_id: "vol-home-a".into(),
+                        vm_id: "vm-home-a".into(),
+                        volume_spec_json: vec![],
+                    }),
+                },
+                None,
+            )
+            .await
+            .unwrap()
+            .result
+            .unwrap()
+            .operation_id;
+        sqlx::query(
+            "UPDATE operations SET status = 'Succeeded', dispatch_attempts = 1 \
+             WHERE operation_id = ?",
+        )
+        .bind(&attach)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let observed =
+            ingest_agent_attachment_observation(&pool, "node-vm-a", "vm-home-a", "vol-home-a", "2")
+                .await;
+        assert_eq!(observed, (2, "Attached".into(), Some("vm-home-a".into())));
+
+        // The resize is accepted on the volume's home node, which advances
+        // the volume-wide generation. Its agent still sees only its local,
+        // unattached view.
+        service
+            .resize_volume(
+                proto::ResizeVolumeRequest {
+                    meta: Some(proto::RequestMeta {
+                        operation_id: "op-home-a-resize".into(),
+                        requested_by: "test".into(),
+                        target_node_id: "node-home-a".into(),
+                        desired_state_version: "3".into(),
+                        request_unix_ms: 2_000,
+                    }),
+                    node_id: "node-home-a".into(),
+                    volume_id: "vol-home-a".into(),
+                    new_size_bytes: 2_048,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let mut home = NodeCache::new("node-home-a");
+        home.observe_generation("volume", "vol-home-a", "3");
+        let states = volume_states_for_tick(
+            &home.volume_handles,
+            &home.volume_generations,
+            &home.vm_attachments,
+        );
+        let state = states.get("vol-home-a").expect("home volume report");
+        assert_eq!(state.runtime_status, "Available");
+        assert_eq!(state.attached_vm_id, None);
+        let report = TelemetryReporter::new("node-home-a").volume_state_report(
+            "vol-home-a",
+            state.runtime_status,
+            state.observed_generation.as_str(),
+            "unknown",
+            state.attached_vm_id.as_deref(),
+        );
+        TelemetryServiceImplementation::new(
+            NodeRepository::new(pool.clone()),
+            ObservedStateRepository::new(pool.clone()),
+            EventRepository::new(pool.clone()),
+            AlertRepository::new(pool.clone()),
+        )
+        .report_volume_state(report)
+        .await
+        .unwrap();
+
+        let observed: (i64, String, Option<String>) = sqlx::query_as(
+            "SELECT observed_generation, runtime_status, attached_vm_id \
+             FROM volume_observed_state WHERE volume_id = 'vol-home-a'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            observed,
+            (3, "Attached".into(), Some("vm-home-a".into())),
+            "the home node's local Available view must not erase VM-node evidence"
+        );
+
+        // The VM node re-reports its older source generation. The scalar
+        // volume generation must not reject the attachment evidence.
+        let observed =
+            ingest_agent_attachment_observation(&pool, "node-vm-a", "vm-home-a", "vol-home-a", "2")
+                .await;
+        assert_eq!(observed, (3, "Attached".into(), Some("vm-home-a".into())));
+
+        // A later detach is accepted on the home node but dispatched to the
+        // VM node. Its pre-RPC failure must restore the live attachment.
+        let detach = service
+            .detach_volume(
+                proto::DetachVolumeRequest {
+                    meta: Some(proto::RequestMeta {
+                        operation_id: "op-home-a-detach".into(),
+                        requested_by: "test".into(),
+                        target_node_id: "node-home-a".into(),
+                        desired_state_version: "4".into(),
+                        request_unix_ms: 3_000,
+                    }),
+                    node_id: "node-home-a".into(),
+                    vm_id: "vm-home-a".into(),
+                    volume_id: "vol-home-a".into(),
+                    force: false,
+                },
+                None,
+            )
+            .await
+            .unwrap()
+            .result
+            .unwrap()
+            .operation_id;
+        let (generation, correlation): (i64, String) = sqlx::query_as(
+            "SELECT desired_generation, correlation_id FROM operations WHERE operation_id = ?",
+        )
+        .bind(&detach)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let target = volume_topology_revert_target("DetachVolume", Some(&correlation)).unwrap();
+        let revert = VolumeTopologyRevert {
+            volume_id: "vol-home-a",
+            desired_generation: generation,
+            attached_vm_id: target,
+        };
+        let done = OperationRepository::new(pool.clone())
+            .complete_terminal_and_clear_snapshot_intent(
+                &OperationStatusUpdateInput {
+                    operation_id: OperationId::new(detach).unwrap(),
+                    status: OperationStatus::Failed,
+                    error_code: Some("VOLUME_NODE_MISMATCH".into()),
+                    error_message: Some("refused before RPC".into()),
+                    observed_generation: None,
+                    updated_by: Some("test".into()),
+                    updated_unix_ms: 4_000,
+                },
+                "DetachVolume",
+                "vol-home-a",
+                None,
+                TerminalStatusGuard::ActiveOnly,
+                Some(&revert),
+            )
+            .await
+            .unwrap();
+        assert!(done.status_applied);
+        let desired: Option<String> = sqlx::query_scalar(
+            "SELECT attached_vm_id FROM volume_desired_state WHERE volume_id = 'vol-home-a'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            desired.as_deref(),
+            Some("vm-home-a"),
+            "the failed detach must restore the VM-node attachment"
+        );
+    }
+
+    /// #1081 review B: an old agent reports `Attached` with the additive
+    /// identity field empty. That means "identity unknown", not detached.
+    /// An embedded/pre-journal attachment must survive a refused detach, and
+    /// a later authoritative Available report must still clear it.
+    #[tokio::test]
+    async fn legacy_attached_without_identity_is_unknown_not_detached() {
+        use crate::lifecycle::{LifecycleService, LifecycleServiceImplementation};
+        use crate::telemetry::{TelemetryService, TelemetryServiceImplementation};
+        use chv_agent_core::telemetry::TelemetryReporter;
+        use chv_controlplane_store::{
+            volume_attachment_established_in, volume_topology_revert_target, AlertRepository,
+            DesiredStateRepository, EventRepository, NodeRepository, ObservedStateRepository,
+            VolumeTopologyRevert,
+        };
+
+        let pool = create_test_pool().await;
+        for node in ["node-legacy-home", "node-legacy-vm"] {
+            seed_node(&pool, node).await;
+        }
+        seed_vm(&pool, "vm-legacy", "node-legacy-vm").await;
+        seed_volume(&pool, "vol-legacy", "node-legacy-home").await;
+        sqlx::query("UPDATE volumes SET storage_class = 'nfs' WHERE volume_id = 'vol-legacy'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let service = LifecycleServiceImplementation::new(
+            NodeRepository::new(pool.clone()),
+            OperationRepository::new(pool.clone()),
+            EventRepository::new(pool.clone()),
+            DesiredStateRepository::new(pool.clone()),
+        );
+
+        // Embedded/pre-journal attachment: no successful AttachVolume row.
+        let detach = service
+            .detach_volume(
+                proto::DetachVolumeRequest {
+                    meta: Some(proto::RequestMeta {
+                        operation_id: "op-legacy-detach".into(),
+                        requested_by: "test".into(),
+                        target_node_id: "node-legacy-home".into(),
+                        desired_state_version: "2".into(),
+                        request_unix_ms: 1_000,
+                    }),
+                    node_id: "node-legacy-home".into(),
+                    vm_id: "vm-legacy".into(),
+                    volume_id: "vol-legacy".into(),
+                    force: false,
+                },
+                None,
+            )
+            .await
+            .unwrap()
+            .result
+            .unwrap()
+            .operation_id;
+
+        let telemetry = TelemetryServiceImplementation::new(
+            NodeRepository::new(pool.clone()),
+            ObservedStateRepository::new(pool.clone()),
+            EventRepository::new(pool.clone()),
+            AlertRepository::new(pool.clone()),
+        );
+        let report = TelemetryReporter::new("node-legacy-vm").volume_state_report(
+            "vol-legacy",
+            "Attached",
+            "2",
+            "Healthy",
+            None,
+        );
+        assert!(report.attached_vm_id.is_empty());
+        telemetry.report_volume_state(report).await.unwrap();
+        let observed: (String, Option<String>) = sqlx::query_as(
+            "SELECT runtime_status, attached_vm_id FROM volume_observed_state \
+             WHERE volume_id = 'vol-legacy'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(observed, ("Attached".into(), None));
+
+        let (generation, correlation): (i64, String) = sqlx::query_as(
+            "SELECT desired_generation, correlation_id FROM operations WHERE operation_id = ?",
+        )
+        .bind(&detach)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let target = volume_topology_revert_target("DetachVolume", Some(&correlation)).unwrap();
+        let revert = VolumeTopologyRevert {
+            volume_id: "vol-legacy",
+            desired_generation: generation,
+            attached_vm_id: target,
+        };
+        let done = OperationRepository::new(pool.clone())
+            .complete_terminal_and_clear_snapshot_intent(
+                &OperationStatusUpdateInput {
+                    operation_id: OperationId::new(detach).unwrap(),
+                    status: OperationStatus::Failed,
+                    error_code: Some("AGENT_REJECTED".into()),
+                    error_message: Some("refused before RPC; runtime still attached".into()),
+                    observed_generation: None,
+                    updated_by: Some("test".into()),
+                    updated_unix_ms: 2_000,
+                },
+                "DetachVolume",
+                "vol-legacy",
+                None,
+                TerminalStatusGuard::ActiveOnly,
+                Some(&revert),
+            )
+            .await
+            .unwrap();
+        assert!(done.status_applied);
+        let desired: Option<String> = sqlx::query_scalar(
+            "SELECT attached_vm_id FROM volume_desired_state WHERE volume_id = 'vol-legacy'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            desired.as_deref(),
+            Some("vm-legacy"),
+            "unknown identity must not be interpreted as proof of detachment"
+        );
+
+        // Authoritative Available/no-attachment telemetry is different: it
+        // must still clear the attachment and disestablish a later detach.
+        let report = TelemetryReporter::new("node-legacy-vm").volume_state_report(
+            "vol-legacy",
+            "Available",
+            "3",
+            "Healthy",
+            None,
+        );
+        telemetry.report_volume_state(report).await.unwrap();
+        let observed: (i64, String, Option<String>) = sqlx::query_as(
+            "SELECT observed_generation, runtime_status, attached_vm_id \
+             FROM volume_observed_state WHERE volume_id = 'vol-legacy'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(observed, (3, "Available".into(), None));
+        let mut conn = pool.acquire().await.unwrap();
+        let established =
+            volume_attachment_established_in(&mut conn, "vol-legacy", "vm-legacy", "op-new", 4)
+                .await
+                .unwrap();
+        assert!(
+            !established,
+            "authoritative Available telemetry must remain proof of detachment"
+        );
+    }
+
+    /// #1081 review C: the scalar agent contract names only the
+    /// lexicographically-smallest attached VM. For a same-node NFS volume
+    /// with A+B attached, an ambiguous vm-b re-attach and a later failed
+    /// vm-b detach must preserve/restore vm-b while the scalar still names
+    /// vm-a.
+    #[tokio::test]
+    async fn non_smallest_scalar_identity_does_not_clear_ambiguous_vm_b_attachment() {
+        use crate::lifecycle::{LifecycleService, LifecycleServiceImplementation};
+        use chv_controlplane_store::{
+            volume_topology_revert_target, DesiredStateRepository, EventRepository, NodeRepository,
+            VolumeTopologyRevert,
+        };
+
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-non-smallest").await;
+        for vm in ["vm-ns-a", "vm-ns-b"] {
+            seed_vm(&pool, vm, "node-non-smallest").await;
+        }
+        seed_volume(&pool, "vol-non-smallest", "node-non-smallest").await;
+        sqlx::query(
+            "UPDATE volumes SET storage_class = 'nfs' WHERE volume_id = 'vol-non-smallest'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let service = LifecycleServiceImplementation::new(
+            NodeRepository::new(pool.clone()),
+            OperationRepository::new(pool.clone()),
+            EventRepository::new(pool.clone()),
+            DesiredStateRepository::new(pool.clone()),
+        );
+        let attach = |op: &str, generation: &str, vm: &str| proto::AttachVolumeRequest {
+            meta: Some(proto::RequestMeta {
+                operation_id: op.into(),
+                requested_by: "test".into(),
+                target_node_id: "node-non-smallest".into(),
+                desired_state_version: generation.into(),
+                request_unix_ms: 1_000,
+            }),
+            node_id: "node-non-smallest".into(),
+            volume: Some(proto::VolumeMutationSpec {
+                volume_id: "vol-non-smallest".into(),
+                vm_id: vm.into(),
+                volume_spec_json: vec![],
+            }),
+        };
+        let detach = |op: &str, generation: &str, vm: &str| proto::DetachVolumeRequest {
+            meta: Some(proto::RequestMeta {
+                operation_id: op.into(),
+                requested_by: "test".into(),
+                target_node_id: "node-non-smallest".into(),
+                desired_state_version: generation.into(),
+                request_unix_ms: 1_000,
+            }),
+            node_id: "node-non-smallest".into(),
+            vm_id: vm.into(),
+            volume_id: "vol-non-smallest".into(),
+            force: false,
+        };
+        let set_status = |op: String, status: &str| {
+            let pool = pool.clone();
+            let status = status.to_string();
+            async move {
+                sqlx::query(
+                    "UPDATE operations SET status = ?, dispatch_attempts = 1 WHERE operation_id = ?",
+                )
+                .bind(status)
+                .bind(op)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+        };
+        let terminal = |op: String, operation_type: &str| {
+            let pool = pool.clone();
+            let operation_type = operation_type.to_string();
+            async move {
+                let (generation, correlation): (i64, String) = sqlx::query_as(
+                    "SELECT desired_generation, correlation_id FROM operations \
+                     WHERE operation_id = ?",
+                )
+                .bind(&op)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                let target =
+                    volume_topology_revert_target(&operation_type, Some(&correlation)).unwrap();
+                let revert = VolumeTopologyRevert {
+                    volume_id: "vol-non-smallest",
+                    desired_generation: generation,
+                    attached_vm_id: target,
+                };
+                let done = OperationRepository::new(pool.clone())
+                    .complete_terminal_and_clear_snapshot_intent(
+                        &OperationStatusUpdateInput {
+                            operation_id: OperationId::new(op).unwrap(),
+                            status: OperationStatus::Failed,
+                            error_code: Some("TEST_FAILURE".into()),
+                            error_message: Some("terminal failure".into()),
+                            observed_generation: None,
+                            updated_by: Some("test".into()),
+                            updated_unix_ms: 2_000,
+                        },
+                        &operation_type,
+                        "vol-non-smallest",
+                        None,
+                        TerminalStatusGuard::ActiveOnly,
+                        Some(&revert),
+                    )
+                    .await
+                    .unwrap();
+                assert!(done.status_applied);
+            }
+        };
+
+        let a1 = service
+            .attach_volume(attach("op-ns-a1", "1", "vm-ns-a"), None)
+            .await
+            .unwrap()
+            .result
+            .unwrap()
+            .operation_id;
+        set_status(a1, "Succeeded").await;
+        let b2 = service
+            .attach_volume(attach("op-ns-b2", "2", "vm-ns-b"), None)
+            .await
+            .unwrap()
+            .result
+            .unwrap()
+            .operation_id;
+        set_status(b2, "Succeeded").await;
+        let d3 = service
+            .detach_volume(detach("op-ns-d3", "3", "vm-ns-b"), None)
+            .await
+            .unwrap()
+            .result
+            .unwrap()
+            .operation_id;
+        set_status(d3, "Succeeded").await;
+
+        // vm-b re-attach reached the runtime, but its terminal ack is lost.
+        // It must be modeled as attempted; a never-dispatched row is not
+        // evidence of a runtime effect.
+        let b4 = service
+            .attach_volume(attach("op-ns-b4", "4", "vm-ns-b"), None)
+            .await
+            .unwrap()
+            .result
+            .unwrap()
+            .operation_id;
+        set_status(b4.clone(), "RetryPending").await;
+        terminal(b4, "AttachVolume").await;
+        let desired: Option<String> = sqlx::query_scalar(
+            "SELECT attached_vm_id FROM volume_desired_state \
+             WHERE volume_id = 'vol-non-smallest'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            desired.as_deref(),
+            Some("vm-ns-b"),
+            "the failed ambiguous re-attach must preserve its possible runtime effect"
+        );
+
+        // Production telemetry sees both attachments but can name only vm-a.
+        let observed = ingest_agent_attachment_observations(
+            &pool,
+            "node-non-smallest",
+            &["vm-ns-a", "vm-ns-b"],
+            "vol-non-smallest",
+            "4",
+        )
+        .await;
+        assert_eq!(observed, (4, "Attached".into(), Some("vm-ns-a".into())));
+
+        // A later failed detach of vm-b must restore vm-b: the scalar's
+        // other-identity report is inconclusive for the queried VM.
+        let d5 = service
+            .detach_volume(detach("op-ns-d5", "5", "vm-ns-b"), None)
+            .await
+            .unwrap()
+            .result
+            .unwrap()
+            .operation_id;
+        terminal(d5, "DetachVolume").await;
+        let desired: Option<String> = sqlx::query_scalar(
+            "SELECT attached_vm_id FROM volume_desired_state \
+             WHERE volume_id = 'vol-non-smallest'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let observed: (i64, String, Option<String>) = sqlx::query_as(
+            "SELECT observed_generation, runtime_status, attached_vm_id \
+             FROM volume_observed_state WHERE volume_id = 'vol-non-smallest'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(desired.as_deref(), Some("vm-ns-b"));
+        assert_eq!(
+            observed,
+            (4, "Attached".into(), Some("vm-ns-a".into())),
+            "the scalar compatibility row must still reflect the agent's vm-a report"
+        );
+    }
+
+    /// #1081 review C guard: a never-dispatched operation is not evidence of
+    /// a runtime effect. With no successful baseline, an other-identity
+    /// scalar observation must not manufacture the queried VM's attachment.
+    #[tokio::test]
+    async fn never_dispatched_other_identity_does_not_create_phantom_attachment() {
+        use chv_controlplane_store::volume_attachment_established_in;
+
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-phantom").await;
+        for vm in ["vm-phantom-a", "vm-phantom-b"] {
+            seed_vm(&pool, vm, "node-phantom").await;
+        }
+        seed_volume(&pool, "vol-phantom", "node-phantom").await;
+        sqlx::query("UPDATE volumes SET storage_class = 'nfs' WHERE volume_id = 'vol-phantom'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        ingest_agent_attachment_observations(
+            &pool,
+            "node-phantom",
+            &["vm-phantom-a"],
+            "vol-phantom",
+            "4",
+        )
+        .await;
+        seed_volume_attachment_op(
+            &pool,
+            "op-phantom-never",
+            "AttachVolume",
+            "vol-phantom",
+            "Failed",
+            5,
+            Some("node-phantom"),
+            "vm=vm-phantom-b:prev=",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+        let mut conn = pool.acquire().await.unwrap();
+        let established = volume_attachment_established_in(
+            &mut conn,
+            "vol-phantom",
+            "vm-phantom-b",
+            "op-phantom-never",
+            5,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !established,
+            "an other-VM scalar and a never-dispatched operation cannot establish vm-b"
         );
     }
 }

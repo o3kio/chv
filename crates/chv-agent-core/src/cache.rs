@@ -108,6 +108,12 @@ fn reserve_save(path: &Path) -> io::Result<(Arc<Mutex<SaveOrder>>, u64)> {
     Ok((order, sequence))
 }
 
+fn effective_uid() -> u32 {
+    // SAFETY: `geteuid` takes no arguments, has no preconditions, and only
+    // reads the calling process's effective user ID.
+    unsafe { libc::geteuid() }
+}
+
 fn validate_cache_parent(parent: &Path) -> io::Result<()> {
     let metadata = fs::symlink_metadata(parent)?;
     if !metadata.file_type().is_dir() {
@@ -116,7 +122,7 @@ fn validate_cache_parent(parent: &Path) -> io::Result<()> {
             "cache parent must be a real directory, not a symlink or special file",
         ));
     }
-    if metadata.uid() != unsafe { libc::geteuid() } {
+    if metadata.uid() != effective_uid() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "cache parent must be owned by the service user",
@@ -135,7 +141,7 @@ fn validate_cache_destination(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(metadata)
             if metadata.file_type().is_file()
-                && metadata.uid() == unsafe { libc::geteuid() }
+                && metadata.uid() == effective_uid()
                 && metadata.mode() & 0o777 == CACHE_FILE_MODE
                 && metadata.nlink() == 1 =>
         {

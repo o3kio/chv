@@ -1,3 +1,5 @@
+#![allow(clippy::expect_used, reason = "integration test code")]
+
 //! Durable privileged-mutation audit trail (#658).
 //!
 //! These tests boot the real `bff_router` and assert the middleware

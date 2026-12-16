@@ -811,6 +811,7 @@ const DEV_SECRET: &str = "chv-dev-secret-change-in-production";
 fn derive_domain_secret(master: &str, domain: &str) -> String {
     use hmac::{Hmac, KeyInit, Mac};
     use sha2::Sha256;
+    #[allow(clippy::expect_used, reason = "HMAC-SHA256 accepts keys of any length")]
     let mut mac =
         Hmac::<Sha256>::new_from_slice(master.as_bytes()).expect("HMAC accepts keys of any length");
     mac.update(b"chv-secret-v1");
@@ -1884,8 +1885,10 @@ fn materialize_agent_jwt_secret(cfg: &mut AgentConfig) {
     }
 }
 
-const DEFAULT_CONTROLPLANE_GRPC_BIND: &str = "127.0.0.1:8443";
-const DEFAULT_CONTROLPLANE_HTTP_BIND: &str = "127.0.0.1:8080";
+const DEFAULT_CONTROLPLANE_GRPC_BIND: SocketAddr =
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 8443);
+const DEFAULT_CONTROLPLANE_HTTP_BIND: SocketAddr =
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 8080);
 const DEFAULT_CONTROLPLANE_LOG_LEVEL: &str = "info";
 const DEFAULT_CONTROLPLANE_RUNTIME_DIR: &str = "/run/chv/controlplane";
 const DEFAULT_CONTROLPLANE_DATABASE_URL: &str = "sqlite:///var/lib/chv/controlplane.db";
@@ -3335,12 +3338,8 @@ impl Default for ControlPlaneDatabaseConfig {
 impl Default for ControlPlaneConfig {
     fn default() -> Self {
         Self {
-            grpc_bind: DEFAULT_CONTROLPLANE_GRPC_BIND
-                .parse()
-                .expect("valid default grpc bind"),
-            http_bind: DEFAULT_CONTROLPLANE_HTTP_BIND
-                .parse()
-                .expect("valid default http bind"),
+            grpc_bind: DEFAULT_CONTROLPLANE_GRPC_BIND,
+            http_bind: DEFAULT_CONTROLPLANE_HTTP_BIND,
             metrics_bind: None,
             log_level: DEFAULT_CONTROLPLANE_LOG_LEVEL.to_string(),
             runtime_dir: PathBuf::from(DEFAULT_CONTROLPLANE_RUNTIME_DIR),

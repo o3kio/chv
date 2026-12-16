@@ -1,3 +1,5 @@
+#![allow(clippy::expect_used, reason = "integration test code")]
+
 //! End-to-end seed-idempotency test.
 //!
 //! Spins up an in-memory SQLite, runs the full migrations stack, calls

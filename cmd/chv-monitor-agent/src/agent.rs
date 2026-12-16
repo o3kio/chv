@@ -84,6 +84,11 @@ pub struct Agent {
     spool: Spool,
     credential: Option<StoredCredential>,
     client: Option<ManagerClient>,
+    /// The credential `client` was actually built with. After a
+    /// rotation rebuild failure the old client remains usable through
+    /// the manager's grace window, so envelope identity must come from
+    /// this matching credential rather than the newly persisted one.
+    client_credential: Option<StoredCredential>,
     enroll_client: ManagerClient,
     manager_ca_pem: String,
     /// G5: the vsock loopback forwarder, alive exactly as long as the
@@ -93,12 +98,15 @@ pub struct Agent {
     /// Set when the manager answered 401 — suppresses ingestion until
     /// a fresh claim re-enrolls (or the manager clears the conflict).
     unauthorized: bool,
+    /// Unit-test fault injection: fail the next client construction once.
+    #[cfg(test)]
+    fail_next_client_build: bool,
 }
 
 /// Time-gated family scheduling. `due` is true on the first tick and
 /// again after the family's interval has elapsed — a pure decision
 /// over the last-collection timestamp, unit-tested without a clock.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct FamilyCadence {
     last_filesystems_ms: Option<i64>,
     last_processes_ms: Option<i64>,
@@ -175,6 +183,14 @@ impl Agent {
             ),
             None => None,
         };
+        // `client` is `Some` exactly when a persisted credential exists
+        // (construction above is fatal on failure), so the pair starts
+        // consistent.
+        let client_credential = if client.is_some() {
+            credential.clone()
+        } else {
+            None
+        };
         let enroll_client = ManagerClient::new(
             &config.server_url,
             &manager_ca_pem,
@@ -211,10 +227,13 @@ impl Agent {
             spool,
             credential,
             client,
+            client_credential,
             enroll_client,
             manager_ca_pem,
             transport,
             unauthorized: false,
+            #[cfg(test)]
+            fail_next_client_build: false,
         })
     }
 
@@ -226,24 +245,133 @@ impl Agent {
         self.credential.is_some()
     }
 
+    /// True when the current client was built for exactly `credential`.
+    fn client_matches_credential(&self, credential: &StoredCredential) -> bool {
+        self.client.is_some()
+            && self.client_credential.as_ref().is_some_and(|active| {
+                active.agent_id == credential.agent_id
+                    && active.credential_epoch == credential.credential_epoch
+                    && active.certificate_pem == credential.certificate_pem
+            })
+    }
+
+    /// Build and install a client for `credential`, mutating the client
+    /// slot only after construction succeeds. On failure the previous
+    /// client (if any) remains available for the rotation grace window.
+    fn try_install_client(&mut self, credential: StoredCredential) -> Result<(), ClientError> {
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_next_client_build) {
+            return Err(ClientError::InvalidServerUrl(
+                "injected test client-build failure".to_string(),
+            ));
+        }
+        let client = ManagerClient::new(
+            &self.config.server_url,
+            &self.manager_ca_pem,
+            Some(&credential),
+            self.transport.as_ref(),
+        )?;
+        self.client = Some(client);
+        self.client_credential = Some(credential);
+        Ok(())
+    }
+
+    /// Reconcile the client with the persisted credential. This is the
+    /// retry path for the window where enrollment/rotation has durably
+    /// stored a credential but the immediately-following client build
+    /// failed. Without it a credential-present/client-absent agent would
+    /// skip enrollment forever and spool indefinitely.
+    fn ensure_manager_client(&mut self) -> bool {
+        let Some(credential) = self.credential.clone() else {
+            return false;
+        };
+        if self.client_matches_credential(&credential) {
+            return true;
+        }
+        match self.try_install_client(credential) {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::error!(
+                    %error,
+                    "failed to rebuild manager client for the persisted credential; will retry"
+                );
+                false
+            }
+        }
+    }
+
+    /// The credential matching the client that will actually send the
+    /// batch. If no client exists, the desired credential is used so the
+    /// batch is already consistent when a client is rebuilt and drains it.
+    fn active_credential(&self) -> Option<StoredCredential> {
+        if self.client.is_some() {
+            if let Some(credential) = &self.client_credential {
+                return Some(credential.clone());
+            }
+        }
+        self.credential.clone()
+    }
+
+    /// Install a freshly enrolled identity. Any previous client belongs
+    /// to the old/revoked identity and must not survive a failed build.
+    fn adopt_enrolled_credential(&mut self, credential: StoredCredential) {
+        self.credential = Some(credential.clone());
+        if let Err(error) = self.try_install_client(credential) {
+            self.client = None;
+            self.client_credential = None;
+            tracing::error!(
+                %error,
+                "enrolled but failed to rebuild manager client; will retry"
+            );
+        }
+    }
+
+    /// Install a rotated identity. If construction fails, retain the old
+    /// client (and its matching credential) for the manager's grace
+    /// window while the next tick retries the persisted credential.
+    fn adopt_rotated_credential(&mut self, credential: StoredCredential) {
+        self.credential = Some(credential.clone());
+        if let Err(error) = self.try_install_client(credential) {
+            tracing::error!(
+                %error,
+                "rotated but failed to rebuild manager client; \
+                 retaining the previous client and retrying"
+            );
+        }
+    }
+
     /// One collection/delivery cycle. Never panics, never blocks
     /// indefinitely; all failures degrade to spooling or idling.
     pub async fn tick(&mut self) -> TickOutcome {
+        // A previous tick may have persisted a credential but failed to
+        // build its client. Retry that reconstruction before deciding
+        // whether enrollment is needed; otherwise the credential would
+        // suppress enrollment forever while every batch stayed spooled.
+        self.ensure_manager_client();
         let enrolled_this_tick = self.ensure_enrolled().await;
         if enrolled_this_tick {
             // Enrollment is a complete, auditable step on its own; the
             // first collection follows on the next tick.
             return TickOutcome::Enrolled;
         }
-        let Some(credential) = self.credential.clone() else {
+        if self.credential.is_none() {
             return TickOutcome::Idle;
-        };
+        }
         if self.unauthorized {
             return TickOutcome::Unauthorized;
         }
+        let Some(credential) = self.active_credential() else {
+            return TickOutcome::Idle;
+        };
 
         let now_ms = system_now_unix_ms();
-        let envelope = self.build_envelope(&credential, now_ms).await;
+        let envelope = match self.build_envelope(&credential, now_ms).await {
+            Ok(envelope) => envelope,
+            Err(error) => {
+                tracing::error!(%error, "failed to allocate a telemetry sequence");
+                return TickOutcome::Idle;
+            }
+        };
         let samples = envelope.samples.len();
         if let Err(e) = self.spool.push(SpoolEntry {
             agent_id: envelope.agent_id.clone(),
@@ -255,10 +383,10 @@ impl Agent {
             return TickOutcome::Spooled;
         }
 
-        let client = self
-            .client
-            .clone()
-            .expect("client exists while a credential exists");
+        let Some(client) = self.client.clone() else {
+            tracing::error!("credential present without a manager client; batch remains spooled");
+            return TickOutcome::Spooled;
+        };
         let drain_summary: DrainSummary = match self
             .spool
             .drain(|entry| {
@@ -322,7 +450,13 @@ impl Agent {
         let Some(claim) = self.read_claim() else {
             return false;
         };
-        let (csr_pem, key_pem) = generate_csr();
+        let (csr_pem, key_pem) = match generate_csr() {
+            Ok(material) => material,
+            Err(error) => {
+                tracing::error!(%error, "failed to generate enrollment key material");
+                return false;
+            }
+        };
         let install_id = self.state.install_id().to_string();
         match self
             .enroll_client
@@ -344,16 +478,11 @@ impl Agent {
                 if let Err(e) = self.spool.purge_other_agents(&resp.agent_id) {
                     tracing::warn!(error = %e, "failed to purge stale spool entries");
                 }
-                self.credential = Some(credential.clone());
-                self.client = Some(
-                    ManagerClient::new(
-                        &self.config.server_url,
-                        &self.manager_ca_pem,
-                        Some(&credential),
-                        self.transport.as_ref(),
-                    )
-                    .expect("client rebuilt from a working config"),
-                );
+                // The old client (if any) belonged to the revoked identity, so
+                // the enrolled path clears it on a rebuild failure. The
+                // credential is already durable; the next tick's
+                // ensure_manager_client retries reconstruction.
+                self.adopt_enrolled_credential(credential);
                 self.unauthorized = false;
                 tracing::info!(
                     agent_id = %resp.agent_id,
@@ -373,13 +502,21 @@ impl Agent {
     }
 
     async fn rotate_now(&mut self) {
-        let Some(credential) = self.credential.clone() else {
+        // Rotate the credential that matches the active client, not a
+        // newer persisted credential whose client build is still failing.
+        let Some(credential) = self.client_credential.clone() else {
             return;
         };
         let Some(client) = self.client.clone() else {
             return;
         };
-        let (csr_pem, key_pem) = generate_csr();
+        let (csr_pem, key_pem) = match generate_csr() {
+            Ok(material) => material,
+            Err(error) => {
+                tracing::error!(%error, "failed to generate rotation key material");
+                return;
+            }
+        };
         match client.rotate(&csr_pem).await {
             Ok(resp) => {
                 let mut cred = credential;
@@ -395,16 +532,10 @@ impl Agent {
                     tracing::error!(error = %e, "rotated but failed to persist credential");
                     return;
                 }
-                self.credential = Some(cred.clone());
-                self.client = Some(
-                    ManagerClient::new(
-                        &self.config.server_url,
-                        &self.manager_ca_pem,
-                        Some(&cred),
-                        self.transport.as_ref(),
-                    )
-                    .expect("client rebuilt from a working config"),
-                );
+                // Keep the old client AND its matching credential on failure so
+                // the grace window remains usable; the next tick retries
+                // the persisted credential before collecting.
+                self.adopt_rotated_credential(cred);
                 tracing::info!(epoch = resp.credential_epoch, "credential rotated");
             }
             Err(e) => {
@@ -429,22 +560,33 @@ impl Agent {
         }
     }
 
-    async fn build_envelope(&mut self, credential: &StoredCredential, now_ms: i64) -> EnvelopeJson {
+    async fn build_envelope(
+        &mut self,
+        credential: &StoredCredential,
+        now_ms: i64,
+    ) -> Result<EnvelopeJson, crate::state::StateError> {
         // Baseline (resources profile) rides every tick; the G4
         // families follow their profile cadence. Everything collected
         // in one cycle forms one batch, bounded by the family budgets
         // (worst case stays under the contract's 512 samples).
+        //
+        // Cadence and plugin due-ness are staged locally: sequence
+        // allocation below is fallible, and a failure discards this
+        // envelope. Committing the schedule before allocation would
+        // skip the affected due windows on the retry.
+        let mut next_cadence = self.cadence;
+        let mut next_plugin_last_run = self.plugin_last_run.clone();
         let mut collected = self.collectors.collect();
-        if self.cadence.filesystems_due(now_ms) {
+        if next_cadence.filesystems_due(now_ms) {
             collected.extend(self.collectors.collect_filesystems());
-            self.cadence.last_filesystems_ms = Some(now_ms);
+            next_cadence.last_filesystems_ms = Some(now_ms);
         }
         // The network profile is 15 s — the default tick — so it
         // rides every tick rather than its own gate.
         collected.extend(self.collectors.collect_network());
-        if self.cadence.processes_due(now_ms) {
+        if next_cadence.processes_due(now_ms) {
             collected.extend(self.collectors.collect_processes(now_ms.unsigned_abs()));
-            self.cadence.last_processes_ms = Some(now_ms);
+            next_cadence.last_processes_ms = Some(now_ms);
         }
         // The checks family (60 s profile): systemd services,
         // declarative local http/tcp and due plugins. The outcomes
@@ -457,8 +599,8 @@ impl Agent {
         // contract's 512-sample batch ceiling (see the budget note on
         // the collectors' bound constants).
         let mut checks_json: Vec<CheckJson> = Vec::new();
-        if self.cadence.checks_due(now_ms) {
-            self.cadence.last_checks_ms = Some(now_ms);
+        if next_cadence.checks_due(now_ms) {
+            next_cadence.last_checks_ms = Some(now_ms);
             let mut outcomes: Vec<CheckOutcome> = Vec::new();
             if self.config.collectors.services {
                 let services = self
@@ -476,7 +618,7 @@ impl Agent {
                 outcomes.extend(self.local_checks.run(&self.config.checks, now_ms).await);
             }
             if let Some(engine) = &self.plugin_engine {
-                outcomes.extend(engine.run_due(now_ms, &mut self.plugin_last_run).await);
+                outcomes.extend(engine.run_due(now_ms, &mut next_plugin_last_run).await);
             }
             let (records, samples) = outcomes_to_wire(outcomes);
             checks_json = records;
@@ -494,10 +636,14 @@ impl Agent {
                 b
             }
         };
-        let sequence = self
-            .state
-            .next_sequence(&boot_id)
-            .expect("sequence allocation is local and atomic");
+        let sequence = commit_collection_schedule(
+            &self.state,
+            &boot_id,
+            next_cadence,
+            next_plugin_last_run,
+            &mut self.cadence,
+            &mut self.plugin_last_run,
+        )?;
         let identity_epoch = credential.identity_epoch();
         let samples = build_samples(
             &collected,
@@ -506,7 +652,7 @@ impl Agent {
             &identity_epoch,
             now_ms,
         );
-        EnvelopeJson {
+        Ok(EnvelopeJson {
             schema_version: SCHEMA_VERSION,
             agent_id: credential.agent_id.clone(),
             install_id: self.state.install_id().to_string(),
@@ -522,8 +668,26 @@ impl Agent {
             // The 60 s checks family's records (empty when no checks
             // are configured or the family is between cadence ticks).
             checks: checks_json,
-        }
+        })
     }
+}
+
+/// Allocate the durable sequence first, then publish the collection
+/// schedule that produced its envelope. If allocation fails, neither
+/// cadence nor plugin last-run state advances, so the next tick sees the
+/// same due windows instead of silently skipping them.
+fn commit_collection_schedule(
+    state: &AgentState,
+    boot_id: &str,
+    next_cadence: FamilyCadence,
+    next_plugin_last_run: HashMap<String, i64>,
+    cadence: &mut FamilyCadence,
+    plugin_last_run: &mut HashMap<String, i64>,
+) -> Result<u64, crate::state::StateError> {
+    let sequence = state.next_sequence(boot_id)?;
+    *cadence = next_cadence;
+    *plugin_last_run = next_plugin_last_run;
+    Ok(sequence)
 }
 
 /// Map check-engine outcomes to their envelope forms: the records
@@ -669,8 +833,8 @@ fn build_samples(
         .collect()
 }
 
-fn generate_csr() -> (String, String) {
-    let key = rcgen::KeyPair::generate().expect("key generation cannot fail");
+fn generate_csr() -> Result<(String, String), String> {
+    let key = rcgen::KeyPair::generate().map_err(|error| format!("key generation: {error}"))?;
     let mut params = rcgen::CertificateParams::default();
     params.distinguished_name = rcgen::DistinguishedName::new();
     // The manager overrides the subject to CN=agent_id; the CSR
@@ -680,10 +844,10 @@ fn generate_csr() -> (String, String) {
         .push(rcgen::DnType::CommonName, "chv-monitor-agent");
     let csr = params
         .serialize_request(&key)
-        .expect("csr serialization cannot fail")
+        .map_err(|error| format!("CSR serialization: {error}"))?
         .pem()
-        .expect("pem serialization cannot fail");
-    (csr, key.serialize_pem())
+        .map_err(|error| format!("CSR PEM encoding: {error}"))?;
+    Ok((csr, key.serialize_pem()))
 }
 
 fn system_now_unix_ms() -> i64 {
@@ -710,6 +874,58 @@ fn error_chain(e: &dyn std::error::Error) -> String {
 mod tests {
     use super::*;
     use chv_monitor_collectors::SampleValue;
+
+    fn test_agent() -> (tempfile::TempDir, Agent) {
+        let directory = tempfile::tempdir().unwrap();
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let mut ca_params = rcgen::CertificateParams::default();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params.distinguished_name = rcgen::DistinguishedName::new();
+        ca_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "monitor-agent-unit-test-ca");
+        let ca = ca_params.self_signed(&ca_key).unwrap();
+        let ca_path = directory.path().join("manager-ca.pem");
+        std::fs::write(&ca_path, ca.pem()).unwrap();
+
+        let config = AgentConfig {
+            server_url: "https://127.0.0.1:9".to_string(),
+            manager_ca_path: ca_path,
+            claim_path: directory.path().join("claim"),
+            credential_path: directory.path().join("credential.json"),
+            state_dir: directory.path().join("state"),
+            spool_dir: directory.path().join("spool"),
+            interval_seconds: 15,
+            max_spool_batches: 16,
+            spool_max_age_seconds: 60,
+            log_level: "info".to_string(),
+            collectors: Default::default(),
+            services: Default::default(),
+            checks: Default::default(),
+            plugins: Default::default(),
+            transport: Default::default(),
+        };
+        let agent = Agent::start(config).unwrap();
+        (directory, agent)
+    }
+
+    fn test_credential(agent_id: &str, credential_epoch: u64) -> StoredCredential {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut params = rcgen::CertificateParams::default();
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, agent_id);
+        let certificate = params.self_signed(&key).unwrap();
+        StoredCredential {
+            agent_id: agent_id.to_string(),
+            vm_id: "vm-unit-test".to_string(),
+            certificate_pem: certificate.pem(),
+            private_key_pem: key.serialize_pem(),
+            credential_epoch,
+            expires_at_ms: i64::MAX,
+        }
+    }
 
     #[test]
     fn family_cadence_gates_sixty_and_thirty_second_families() {
@@ -876,5 +1092,125 @@ mod tests {
         // Kind/unit resolve from the registry, never hard-coded.
         assert_eq!(out[0].kind, "counter");
         assert_eq!(out[0].unit, "bytes");
+    }
+
+    #[test]
+    fn enrolled_client_failure_is_retried_from_the_persisted_credential() {
+        let (_directory, mut agent) = test_agent();
+        let old = test_credential("agent-old", 1);
+        agent.adopt_enrolled_credential(old.clone());
+        assert!(agent.client_matches_credential(&old));
+
+        // Simulate a transient client-construction failure after the new
+        // credential was durably stored: enrollment must not retain the
+        // old identity's client, and the next tick must rebuild it.
+        let enrolled = test_credential("agent-new", 1);
+        agent.fail_next_client_build = true;
+        agent.adopt_enrolled_credential(enrolled.clone());
+        assert!(agent.client.is_none());
+        assert!(agent.client_credential.is_none());
+        assert_eq!(
+            agent
+                .credential
+                .as_ref()
+                .map(|credential| credential.agent_id.as_str()),
+            Some("agent-new")
+        );
+
+        assert!(
+            agent.ensure_manager_client(),
+            "the persisted credential must be retried, not stranded"
+        );
+        assert!(agent.client_matches_credential(&enrolled));
+    }
+
+    #[test]
+    fn rotation_client_failure_retains_old_client_and_retries_new_credential() {
+        let (_directory, mut agent) = test_agent();
+        let old = test_credential("agent-rotation", 1);
+        agent.adopt_enrolled_credential(old.clone());
+
+        let rotated = test_credential("agent-rotation", 2);
+        agent.fail_next_client_build = true;
+        agent.adopt_rotated_credential(rotated.clone());
+
+        // The old client (and its matching envelope identity) remains
+        // usable through the manager's grace window; the new credential
+        // is the desired state and must be retried.
+        assert!(agent.client.is_some());
+        assert!(agent.client_matches_credential(&old));
+        assert_eq!(
+            agent
+                .active_credential()
+                .map(|credential| credential.credential_epoch),
+            Some(1)
+        );
+        assert_eq!(
+            agent
+                .credential
+                .as_ref()
+                .map(|credential| credential.credential_epoch),
+            Some(2)
+        );
+
+        assert!(agent.ensure_manager_client());
+        assert!(agent.client_matches_credential(&rotated));
+        assert_eq!(
+            agent
+                .active_credential()
+                .map(|credential| credential.credential_epoch),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn failed_sequence_allocation_leaves_due_schedule_for_retry() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = AgentState::load(directory.path()).unwrap();
+        let original_cadence = FamilyCadence::default();
+        let pending_cadence = FamilyCadence {
+            last_filesystems_ms: Some(1_000),
+            last_processes_ms: Some(1_000),
+            last_checks_ms: Some(1_000),
+        };
+        let pending_plugin_last_run = || HashMap::from([("plugin:test".to_string(), 1_000)]);
+        let mut cadence = original_cadence;
+        let mut plugin_last_run = HashMap::from([("plugin:test".to_string(), 500)]);
+
+        // Force next_sequence's create_dir_all to fail after the
+        // collection phase has staged every cadence/plugin update.
+        let sequences = directory.path().join("sequences");
+        std::fs::write(&sequences, b"not a directory").unwrap();
+        let result = commit_collection_schedule(
+            &state,
+            "boot-test",
+            pending_cadence,
+            pending_plugin_last_run(),
+            &mut cadence,
+            &mut plugin_last_run,
+        );
+        assert!(result.is_err());
+        assert_eq!(cadence, original_cadence);
+        assert_eq!(plugin_last_run.get("plugin:test"), Some(&500));
+        assert!(
+            cadence.filesystems_due(61_000)
+                && cadence.processes_due(31_000)
+                && cadence.checks_due(61_000),
+            "failed allocation must leave every due window retryable"
+        );
+
+        std::fs::remove_file(&sequences).unwrap();
+        let sequence = commit_collection_schedule(
+            &state,
+            "boot-test",
+            pending_cadence,
+            pending_plugin_last_run(),
+            &mut cadence,
+            &mut plugin_last_run,
+        )
+        .unwrap();
+        assert_eq!(sequence, 1);
+        assert_eq!(cadence, pending_cadence);
+        assert_eq!(plugin_last_run.get("plugin:test"), Some(&1_000));
     }
 }

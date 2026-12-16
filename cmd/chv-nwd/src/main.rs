@@ -14,6 +14,10 @@ use tracing::info;
 /// restrict access at the network layer (issue #657).
 const DEFAULT_METRICS_BIND: &str = "127.0.0.1:9102";
 
+#[allow(
+    clippy::print_stdout,
+    reason = "CLI --version output is part of the daemon operator interface"
+)]
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Capture the true process start before any work so the metrics listener

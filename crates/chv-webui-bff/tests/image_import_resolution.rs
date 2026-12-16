@@ -1,3 +1,9 @@
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "integration test code"
+)]
+
 //! Integration tests for the image-import → vm-create resolution chain
 //! (`POST /v1/images/import`, `POST /v1/vms/create`).
 //!

@@ -1,3 +1,9 @@
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "integration test code"
+)]
+
 //! Integration tests for the Phase 5 Architecture Designer apply / destroy
 //! handlers (`POST /v1/architectures/apply`, `POST /v1/architectures/destroy`).
 //!

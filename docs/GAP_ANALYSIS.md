@@ -207,7 +207,7 @@ Open issues at the time of this re-check, not claimed closed here: #756, #755,
 - **Priority:** P2
 
 ### 3.3 "awaiting-operator-input" Task State — ✅ RESOLVED 2026-06-02
-- **Spec:** ADR-004-WebUI: Required task states include `awaiting-operator-input` (reserved for later)
+- **Spec:** ADR-046: Required task states include `awaiting-operator-input` (reserved for later)
 - **Resolution:** Added `AwaitingOperatorInput` to `OperationStatus` enum with `is_active()` helper. UI displays the state with a warning-tone badge, includes it in active ops count, and the migration reaper excludes it from timeout failures.
 - **Evidence:** `crates/chv-controlplane-types/src/domain.rs:280`, `ui/src/lib/webui/tasks.ts:137-142`, `ui/src/routes/tasks/+page.svelte:99-103`
 - **Priority:** P3
@@ -283,7 +283,7 @@ exists on `main`; rows marked otherwise are not complete.
 | 2.1 stord security hardening | — | chv-stord-spec | — | 🟡 Partial; dedicated user deferred (#700) |
 | 3.1 Components >300 lines | CLAUDE.md | — | Phase 3 | ❌ Open (767/520/346-line components) |
 | 3.2 InventoryListPage `any` types | CONTRIBUTING.md | — | — | ✅ Resolved |
-| 3.3 awaiting-operator-input | ADR-004-WebUI | — | — | ✅ Resolved |
+| 3.3 awaiting-operator-input | ADR-046 | — | — | ✅ Resolved |
 | 4.1 Multi-node WS routing | — | — | Phase 3 | 🟡 Routing code only; multi-host unsupported |
 | 4.2 Docker compose production | DEPLOYMENT.md | — | — | ❌ Unsupported; legacy/unmaintained |
 

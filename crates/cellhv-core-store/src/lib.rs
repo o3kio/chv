@@ -39,6 +39,12 @@ const SNAPSHOT_CLONE_OPERATIONS_MIGRATION_SQL: &str =
 const MAX_RECOVERY_EVIDENCE_BYTES: usize = 16 * 1024;
 static STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+fn effective_uid() -> u32 {
+    // SAFETY: `geteuid` takes no arguments, has no preconditions, and only
+    // reads the calling process's effective user ID.
+    unsafe { libc::geteuid() }
+}
+
 #[derive(Debug, Error)]
 pub enum StoreError {
     #[error("core store already exists: {0}")]
@@ -827,6 +833,24 @@ impl CoreStore {
             definitions.push(serde_json::from_str(&row?)?);
         }
         Ok(definitions)
+    }
+
+    /// Ids whose VM row is retained as a delete tombstone (#792/#974).
+    ///
+    /// A normal Core-managed delete tombstones the `vms` row at accept time
+    /// and deliberately leaves `vms/<vm_id>/` plus the volume backing in
+    /// place. Those rows are absent from [`Self::list_vms`] but are NOT
+    /// authority-unknown orphans: startup projection-less reclamation must
+    /// treat them as retained storage and leave them for the explicit #974
+    /// reclamation path. Ordered by id for deterministic startup snapshots.
+    pub fn list_retained_deleted_vm_ids(&self) -> Result<Vec<String>> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT vm_id FROM vms WHERE deleted_at IS NOT NULL ORDER BY vm_id")?;
+        let ids = statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(ids)
     }
 
     #[cfg(test)]
@@ -2013,7 +2037,7 @@ fn enforce_database_modes(path: &Path) -> Result<()> {
         match std::fs::symlink_metadata(&candidate) {
             Ok(metadata)
                 if metadata.file_type().is_file()
-                    && metadata.uid() == unsafe { libc::geteuid() }
+                    && metadata.uid() == effective_uid()
                     && metadata.nlink() == 1 =>
             {
                 std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o600))
@@ -2048,7 +2072,7 @@ fn validate_database_sidecars(path: &Path) -> Result<()> {
         match std::fs::symlink_metadata(&candidate) {
             Ok(metadata)
                 if metadata.file_type().is_file()
-                    && metadata.uid() == unsafe { libc::geteuid() }
+                    && metadata.uid() == effective_uid()
                     && metadata.permissions().mode() & 0o077 == 0
                     && metadata.nlink() == 1 => {}
             Ok(_) => {
@@ -2078,7 +2102,7 @@ fn validate_database_file(path: &Path) -> Result<()> {
         }
     })?;
     if !metadata.file_type().is_file()
-        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.uid() != effective_uid()
         || metadata.permissions().mode() & 0o777 != 0o600
         || metadata.nlink() != 1
     {
@@ -2267,7 +2291,7 @@ fn validate_openable_schema(conn: &Connection) -> Result<bool> {
     let user_version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     let latest = MIGRATIONS
         .last()
-        .expect("migration registry nonempty")
+        .ok_or_else(|| StoreError::Schema("migration registry is empty".to_owned()))?
         .version;
     if user_version == latest {
         validate(conn)?;
@@ -2355,7 +2379,7 @@ fn validate_fresh_parent(path: &Path) -> Result<()> {
         ))
     })?;
     if !metadata.file_type().is_dir()
-        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.uid() != effective_uid()
         || (metadata.permissions().mode() & 0o777 != 0o700
             && metadata.permissions().mode() & 0o777 != 0o750)
     {
@@ -2429,6 +2453,9 @@ fn rename_noreplace(source: &Path, destination: &Path) -> Result<()> {
         .map_err(|_| StoreError::Integrity("fresh Core staging path contains NUL".to_owned()))?;
     let destination = CString::new(destination.as_os_str().as_bytes())
         .map_err(|_| StoreError::Integrity("fresh Core authority path contains NUL".to_owned()))?;
+    // SAFETY: both C strings are NUL-terminated and valid for the call;
+    // AT_FDCWD selects the current working directory and the kernel does not
+    // retain either pointer after `renameat2` returns.
     let result = unsafe {
         libc::renameat2(
             libc::AT_FDCWD,
@@ -2483,7 +2510,7 @@ fn validate(conn: &Connection) -> Result<()> {
     let user_version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     let latest = MIGRATIONS
         .last()
-        .expect("migration registry nonempty")
+        .ok_or_else(|| StoreError::Schema("migration registry is empty".to_owned()))?
         .version;
     if user_version != latest {
         return Err(StoreError::Schema(format!(
@@ -4981,6 +5008,95 @@ mod tests {
         ));
     }
 
+    /// #1079 removal shape: the CP journals StartVm(G) first, then a
+    /// removal-scoped StopVm whose auto-reserved generation is strictly
+    /// greater than G. The Start's agent dispatch is delayed until after the
+    /// Stop reaches Core. Core accepts equal generations, so the Stop must
+    /// carry the newer number; the delayed Start then hits this fence instead
+    /// of creating a VMM after teardown/tombstone.
+    #[test]
+    fn delayed_equal_generation_start_is_stale_after_newer_removal_stop() {
+        let (_directory, _path, mut store) = new_store();
+        store.create_vm(&vm("vm-1", 1)).unwrap();
+
+        const DELAYED_START_GENERATION: u64 = 2;
+        const REMOVAL_STOP_GENERATION: u64 = DELAYED_START_GENERATION + 1;
+
+        let stop_request = serde_json::json!({"action":"stop"});
+        let stop_operation = Operation {
+            kind: OperationKind::StopVm,
+            ..operation(
+                "op-removal-stop-gen-3",
+                &canonical_request_fingerprint(&stop_request).unwrap(),
+            )
+        };
+        let mut stopped = vm("vm-1", 2);
+        stopped.requested_power_state = RequestedPowerState::Stopped;
+        let stop_metadata = OperationRequestMetadata {
+            legacy_generation: Some(REMOVAL_STOP_GENERATION),
+            ..test_metadata()
+        };
+        store
+            .accept_operation(&AcceptOperation {
+                operation: &stop_operation,
+                request: &stop_request,
+                desired_vm: Some(&stopped),
+                metadata: &stop_metadata,
+                idempotency_scope: "removal",
+                idempotency_key: &IdempotencyKey::new("stop").unwrap(),
+                expected_vm_version: Some(version(1)),
+            })
+            .expect("the removal StopVm with the newer generation is accepted first");
+
+        let start_request = serde_json::json!({"action":"start"});
+        let start_operation = operation(
+            "op-delayed-start-gen-2",
+            &canonical_request_fingerprint(&start_request).unwrap(),
+        );
+        let mut running = vm("vm-1", 3);
+        running.requested_power_state = RequestedPowerState::Running;
+        let start_metadata = OperationRequestMetadata {
+            legacy_generation: Some(DELAYED_START_GENERATION),
+            ..test_metadata()
+        };
+        let error = store
+            .accept_operation(&AcceptOperation {
+                operation: &start_operation,
+                request: &start_request,
+                desired_vm: Some(&running),
+                metadata: &start_metadata,
+                idempotency_scope: "removal",
+                idempotency_key: &IdempotencyKey::new("start").unwrap(),
+                expected_vm_version: Some(version(2)),
+            })
+            .expect_err("the delayed lower-generation StartVm must be refused");
+        assert!(
+            matches!(
+                error,
+                StoreError::StaleGeneration {
+                    kind: "vm",
+                    ref id,
+                    offered: DELAYED_START_GENERATION,
+                    journaled: REMOVAL_STOP_GENERATION,
+                } if id == "vm-1"
+            ),
+            "the refusal must come from Core's journaled-generation fence: {error:?}"
+        );
+        assert!(
+            matches!(
+                store.operation(&start_operation.id),
+                Err(StoreError::NotFound { .. })
+            ),
+            "the stale delayed StartVm must not be journaled"
+        );
+        let live = store.get_vm(&VmId::new("vm-1").unwrap()).unwrap();
+        assert_eq!(
+            live.requested_power_state,
+            RequestedPowerState::Stopped,
+            "the delayed StartVm must not overwrite the removal StopVm's desired state"
+        );
+    }
+
     #[test]
     fn stale_acceptance_and_failed_event_roll_back_completely() {
         let (_directory, _path, mut store) = new_store();
@@ -5213,12 +5329,22 @@ mod tests {
                 expected_vm_version: Some(version(1)),
             })
             .unwrap();
+        assert!(
+            store.list_retained_deleted_vm_ids().unwrap().is_empty(),
+            "a live VM is not retained-delete evidence"
+        );
         store.delete_vm(&vm_id, version(2)).unwrap();
         assert!(matches!(
             store.get_vm(&vm_id),
             Err(StoreError::NotFound { .. })
         ));
         assert!(store.list_vms().unwrap().is_empty());
+        assert_eq!(
+            store.list_retained_deleted_vm_ids().unwrap(),
+            vec!["vm-1".to_string()],
+            "the tombstoned row must be exposed so startup does not treat its \
+             retained runtime directory/volume backing as an orphan"
+        );
         assert_eq!(store.operation(&op.id).unwrap().id, op.id);
     }
 

@@ -1,3 +1,9 @@
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "integration test code"
+)]
+
 //! Integration tests for the #502 terminal-failure-cause surfacing —
 //! `error_code`/`error_message` on every BFF response that carries
 //! operation status.

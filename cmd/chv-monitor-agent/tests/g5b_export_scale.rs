@@ -1,3 +1,10 @@
+#![allow(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unwrap_used,
+    reason = "integration test code"
+)]
+
 //! G5b gate evidence: the optional external export (prompt-05 task 7,
 //! ADR-027 decision 9) against a REAL VictoriaMetrics single-node
 //! binary — the compatibility testing ADR-027 decision 12 requires

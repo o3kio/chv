@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "public test double; lock poisoning means the test already failed"
+)]
+
 use async_trait::async_trait;
 use chv_errors::ChvError;
 use chv_hypervisor_api::resources::HostResourceController;

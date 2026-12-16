@@ -1331,7 +1331,7 @@ mod tests {
             _locator: &BackendLocator,
             _policy: &DevicePolicy,
         ) -> Result<VolumeExport, ChvError> {
-            unimplemented!("not needed for sender tests")
+            panic!("not needed for sender tests")
         }
 
         async fn close(&self, _volume_id: &str, _handle: &str) -> Result<(), ChvError> {
@@ -1344,7 +1344,7 @@ mod tests {
             _handle: &str,
             _vm_id: &str,
         ) -> Result<VolumeExport, ChvError> {
-            unimplemented!("not needed for sender tests")
+            panic!("not needed for sender tests")
         }
 
         async fn detach(
@@ -1463,7 +1463,7 @@ mod tests {
             _size_bytes: u64,
             _format: &str,
         ) -> Result<VolumeExport, ChvError> {
-            unimplemented!("not needed for sender tests")
+            panic!("not needed for sender tests")
         }
 
         async fn write_canary_probe(

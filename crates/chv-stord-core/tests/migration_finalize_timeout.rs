@@ -1,3 +1,10 @@
+#![allow(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unwrap_used,
+    reason = "integration test code"
+)]
+
 //! Regression coverage for the bounded `FinalizeAck` wait (issue #656).
 //!
 //! The sender used to wait for `FinalizeAck` in an unbounded loop. A

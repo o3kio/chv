@@ -18,6 +18,11 @@ and the explicit volume-owner transition ship, `chv-stord` remains the current
 storage service. It will remain the compatibility service for volumes assigned
 to the legacy path during migration.
 
+Per-class support lifetimes, the interim `nfs` sunset (trigger, calendar
+backstop, and migration-off path), the disposition of the stord iSCSI/Ceph
+adapters, and the gate for starting Volvisor integration are recorded in
+[ADR-049](049-storage-class-roadmap.md).
+
 ## Storage classes in MVP-1
 This list describes the original CHV storage contract; provider lifecycle
 ownership is now governed by ADR-028. The current implementation serves these
@@ -30,7 +35,10 @@ Mandatory:
 - Ceph RBD
 
 Deferred:
-- NFS-backed tenant disks
+- General/unconstrained NFS-backed tenant disks (the constrained interim
+  `nfs` class is the [ADR-031](031-shared-storage-migration-substrate.md)
+  exception, not a strategic class; its lifetime is governed by
+  [ADR-049](049-storage-class-roadmap.md))
 - NVMe-oF
 - distributed replication control
 - advanced storage migration logic

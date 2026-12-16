@@ -1,3 +1,9 @@
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "integration test code"
+)]
+
 //! Integration tests for volume-row ownership on the two creation paths
 //! that previously inserted ownerless volumes (kubedoio/chv#386).
 //!

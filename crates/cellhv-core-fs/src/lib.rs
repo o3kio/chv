@@ -11,6 +11,12 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+fn effective_uid() -> u32 {
+    // SAFETY: `geteuid` takes no arguments, has no preconditions, and only
+    // reads the calling process's effective user ID.
+    unsafe { libc::geteuid() }
+}
+
 /// An exclusive process-lifetime lease for one Core database authority.
 ///
 /// The lease is released by the kernel when this value is dropped or its
@@ -92,7 +98,7 @@ impl AuthorityLock {
         })?;
         let parent_metadata = fs::symlink_metadata(parent)?;
         if !parent_metadata.file_type().is_dir()
-            || parent_metadata.uid() != unsafe { libc::geteuid() }
+            || parent_metadata.uid() != effective_uid()
             || parent_metadata.permissions().mode() & 0o022 != 0
         {
             return Err(io::Error::new(
@@ -119,7 +125,7 @@ impl AuthorityLock {
             .open(&path)?;
         let metadata = file.metadata()?;
         if !metadata.file_type().is_file()
-            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.uid() != effective_uid()
             || metadata.permissions().mode() & 0o777 != 0o600
             || metadata.nlink() != 1
         {
@@ -212,7 +218,7 @@ fn validate_private_parent(parent: &Path) -> io::Result<()> {
     let metadata = fs::symlink_metadata(parent)?;
     if !metadata.file_type().is_dir()
         || metadata.file_type().is_symlink()
-        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.uid() != effective_uid()
         || (metadata.permissions().mode() & 0o777 != 0o700
             && metadata.permissions().mode() & 0o777 != 0o750)
     {
@@ -228,7 +234,7 @@ fn validate_existing_regular_file(path: &Path, label: &str) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(metadata)
             if !metadata.file_type().is_file()
-                || metadata.uid() != unsafe { libc::geteuid() }
+                || metadata.uid() != effective_uid()
                 || metadata.permissions().mode() & 0o777 != 0o600
                 || metadata.nlink() != 1 =>
         {
@@ -246,7 +252,7 @@ fn validate_existing_regular_file(path: &Path, label: &str) -> io::Result<()> {
 fn validate_open_file(file: &File, label: &str) -> io::Result<()> {
     let metadata = file.metadata()?;
     if !metadata.file_type().is_file()
-        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.uid() != effective_uid()
         || metadata.permissions().mode() & 0o777 != 0o600
         || metadata.nlink() != 1
     {
@@ -268,7 +274,7 @@ fn validate_path_matches_file(path: &Path, file: &File) -> io::Result<()> {
         ));
     }
     if !path_metadata.file_type().is_file()
-        || path_metadata.uid() != unsafe { libc::geteuid() }
+        || path_metadata.uid() != effective_uid()
         || path_metadata.permissions().mode() & 0o777 != 0o600
         || path_metadata.nlink() != 1
     {

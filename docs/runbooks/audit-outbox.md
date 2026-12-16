@@ -247,8 +247,9 @@ visible failure, but it does not retract or replay anything.
   replication, failover, or second dispatcher; the 60 s lease only
   recovers rows across a process restart on that host. Disk loss or
   database corruption loses the mutation and its evidence together, and
-  no code path can replay it. Multi-host control planes are not
-  supported (ADR-029 is design-only).
+  no code path can replay it. Multi-host control-plane HA/replication
+  remains unsupported. ADR-029 P1 transport is implemented and
+  lab-exercised, but unqualified and unsupported.
 - **Multi-commit residuals.** `EnrollNode` consumes the token before its
   coupled write; the lifecycle `operations`/`OperationStarted` commits
   precede the intent; the reconcile event append and operation-status

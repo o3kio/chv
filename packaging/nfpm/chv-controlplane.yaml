@@ -48,6 +48,10 @@ contents:
   - src: ${TMPDIR}/configs/controlplane.toml
     dst: /etc/chv/controlplane.toml
     type: config|noreplace
+  - src: packaging/scripts/lib/systemd-unit-layout.sh
+    dst: /usr/lib/chv/chv-controlplane/systemd-unit-layout.sh
+  - src: packaging/scripts/lib/chv-clean-legacy-units.sh
+    dst: /usr/lib/chv/chv-controlplane/chv-clean-legacy-units.sh
 scripts:
   postinstall: packaging/scripts/postinstall.sh
   preremove: packaging/scripts/preremove.sh

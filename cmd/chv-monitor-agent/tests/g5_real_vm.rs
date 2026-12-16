@@ -1,3 +1,10 @@
+#![allow(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unwrap_used,
+    reason = "integration test code"
+)]
+
 //! G5 gate evidence: the vsock monitoring transport and VM lifecycle
 //! qualification on a REAL VM.
 //!

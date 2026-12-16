@@ -1,6 +1,7 @@
 # CHV Deployment Architecture — Single Source of Truth
 
-> **Status (2026-11-29, `main` `95e23f8b`; Prompt-06 status updated 2026-12-03):**
+> **Status (2026-12-15 reconciliation; original baseline 2026-11-29, `main`
+> `95e23f8b`; Prompt-06 status updated 2026-12-03):**
 > this document is the authoritative reference for **what deploys, how the
 > components connect, and which use cases are supported at which confidence
 > tier**. It does not replace the operator how-to ([DEPLOYMENT.md](DEPLOYMENT.md)),
@@ -8,11 +9,14 @@
 > release engineering ([release/PIPELINE.md](release/PIPELINE.md)), or day-2
 > operations ([OPERATIONS.md](OPERATIONS.md)); those documents link here for
 > architecture and capability tier, and keep their own roles.
-> Capability claims in this document are capped at **KVM-VERIFIED (single
-> host)** per the frozen release declaration
+> Qualified capability claims in this document are capped at **KVM-VERIFIED
+> (single host)** per the frozen release declaration
 > ([evidence/production-readiness/v0.3.0-rc1/00-execution-declaration.md](evidence/production-readiness/v0.3.0-rc1/00-execution-declaration.md)
 > §5). MULTI-HOST-VERIFIED and FIELD-QUALIFIED are **unprovable** on the
 > qualification infrastructure and are reported as unproven, never claimed.
+> Multi-host transport is separately **code-supported and lab-exercised** on
+> nested KVM; that evidence does not promote it to a qualified or supported
+> deployment profile.
 >
 > **Post-campaign reconciliation (2026-11-05).** Findings that the prompt-04
 > close-out recorded as open have since been fixed on `main`:
@@ -50,12 +54,14 @@
 > green exact-tag real-KVM lane and an open Stage C window; it was **superseded
 > on 2026-12-14** by post-rc.18 product work and is not qualified.
 > `v0.4.0-rc.19` was cut from the frozen tree at `8d7b3a94` and published on
-> 2026-12-14; its Stage C window opened with the clean install that day and the
-> exact-tag real-KVM lane has not run. It is not qualified. See the
+> 2026-12-14. Its clean install opened a Stage C window that day, but the first
+> Phase 1 product merge invalidated that window; rc.19 is now **superseded as
+> the stable base** and is not qualified. Its exact-tag real-KVM 6/6 lane has
+> not run, and its fresh-host 4/4 lane passed locally at the tag rather than in
+> GitHub Actions. `v0.4.0-rc.20` has not been cut. See the
 > [release status page](release/current-status.md) for the current candidate,
-> evidence, and window. rc.10's pre-window drills and
-> tag lanes are recorded in §5
-> and are not claimed as field-window evidence.
+> evidence, and window. rc.10's pre-window drills and tag lanes are recorded in
+> §5 and are not claimed as field-window evidence.
 
 ---
 
@@ -87,13 +93,16 @@ RELEASED), narrowed to what is provable today.
 | **[QUALIFIED — KVM-VERIFIED]** | Behavior proven on the real KVM host, in-stack, with forbidden-outcome assertions. Single host only. | Prompt-04 milestone evidence: [m4.1](evidence/production-readiness/v0.3.0-rc1/04-real-host-qualification/m4.1-harness.md)–[m4.9](evidence/production-readiness/v0.3.0-rc1/04-real-host-qualification/m4.9-status.md) |
 | **[CI-VERIFIED]** | Repository CI proves the contract at non-privileged tiers (package build, smoke, and lifecycle tests). | [release/PIPELINE.md](release/PIPELINE.md); `scripts/package/` tests in `release.yml` / `package-nightly.yml` |
 | **[CONTAINER-VERIFIED]** | A clean-container leg proves the packaging/systemd/installer contract, not host-level behavior. A subset of CI-VERIFIED evidence, called out where the distinction matters. | [m4.2 install-sh leg](evidence/production-readiness/v0.3.0-rc1/04-real-host-qualification/m4.2-clean-install.md) |
-| **[CODE-SUPPORTED, UNQUALIFIED]** | Code exists and is wired, but no qualified path exercises it. | Code references in this document |
+| **[CODE-SUPPORTED, UNQUALIFIED]** | Code exists and is wired, but no qualified path exercises it. Lab evidence may exist; it does not promote the tier or create a supported profile. | Code references and explicitly labelled lab evidence in this document |
 | **[DESIGN-ONLY]** | An accepted ADR defines the design; the capability is not qualified (and may not be implemented end-to-end). | [specs/adr/](specs/adr/) |
 | **[UNSUPPORTED/ABSENT]** | No support. Stated as an explicit non-claim. | Declaration §3/§6; this document |
 
 **Cap:** the qualification infrastructure is a single shared host (16 vCPU /
-31 GiB, nested KVM). Per declaration §5, no capability may be labeled above
-KVM-VERIFIED, and multi-host behavior is reported as unproven.
+31 GiB, nested KVM). Per declaration §5, no qualified capability may be labeled
+above KVM-VERIFIED. Multi-host transport is
+**[CODE-SUPPORTED, UNQUALIFIED]**: the E01 lanes exercise it on nested KVM, but
+it is not `MULTI-HOST-VERIFIED`, `FIELD-QUALIFIED`, or a supported deployment
+profile. E13 owns bare-metal multi-host qualification.
 
 ### 1.3 Terminology
 
@@ -196,7 +205,7 @@ require review against the declaration.
 |---|---|---|---|---|---|
 | Control-plane gRPC | `127.0.0.1:8443` | gRPC, mTLS (server cert + client CA; agents present CA-signed certs) | `chv-agent` (enrollment, reports), loopback tooling | Do not expose. | [QUALIFIED — KVM-VERIFIED] ([m4.1](evidence/production-readiness/v0.3.0-rc1/04-real-host-qualification/m4.1-harness.md)) |
 | Control-plane HTTP / BFF | `127.0.0.1:8080` | HTTP (BFF `/v1/…`, admin `/api/v1/…`, health) | nginx, `chvctl` | Do not expose directly; nginx is the edge. | [QUALIFIED — KVM-VERIFIED] |
-| Agent serial console | `127.0.0.1:8444` | WebSocket (`/vms/{vm_id}/console`, ticket in `Sec-WebSocket-Protocol`) | nginx (`/ws/vms/…` proxy) | **Must not be exposed.** Default from `chv-config` (`crates/chv-config/src/lib.rs:642-643`). | [QUALIFIED — KVM-VERIFIED] |
+| Agent serial console | `127.0.0.1:8444` | WebSocket (`/vms/{vm_id}/console`, ticket in `Sec-WebSocket-Protocol`) | nginx (`/ws/vms/…` proxy) | **Must not be exposed.** Default from `chv-config` (`crates/chv-config/src/lib.rs:1758-1759`). | [QUALIFIED — KVM-VERIFIED] |
 | Agent metrics | `127.0.0.1:9100` (qualification config, `deploy.sh`); packaged/install.sh default `127.0.0.1:9901`; code fallback when `metrics_bind` is unset: `127.0.0.1:9100` (loopback) | HTTP `/metrics` | Prometheus-style scrapers | Loopback in the qualified config. | [QUALIFIED — KVM-VERIFIED] |
 | Control-plane metrics | `127.0.0.1:9103` (`metrics_bind` default) | HTTP `/metrics` | Prometheus-style scrapers | Dedicated unauthenticated loopback listener; the legacy `/metrics` on `http_bind` stays admin-gated. | [IMPLEMENTED] — #657 tests; not KVM-qualified |
 | Storage daemon metrics | `127.0.0.1:9101` (`metrics_bind` default) | HTTP `/metrics` | Prometheus-style scrapers | Loopback by default; invalid bind aborts startup. | [IMPLEMENTED] — #657 tests; not KVM-qualified |
@@ -205,13 +214,19 @@ require review against the declaration.
 | stord migration receiver | disabled by default; example `127.0.0.1:50052` | gRPC, mTLS, mandatory client certs; no plaintext mode | peer `chv-stord` | Opt-in only. With any receiver field set while `enabled = false`, the daemon refuses to start (fail-closed). | [QUALIFIED — KVM-VERIFIED] between two stord instances on one host ([m4.6](evidence/production-readiness/v0.3.0-rc1/04-real-host-qualification/m4.6-migration.md)) |
 | Fabric WireGuard | `65001/udp` (default; configurable) | WireGuard underlay mesh | peer `chv-nwd` | Underlay network only; peer-authenticated. | [DESIGN-ONLY] — [ADR-021](specs/adr/021-stretched-l2-vxlan-her-wireguard-fabric.md); fails closed today. |
 | Fabric VXLAN | `4789/udp` | kernel VXLAN overlay | peer `chv-nwd` | Underlay network only; peered to ADR-021's WireGuard fabric. | [DESIGN-ONLY] — ADR-021. |
-| Control-plane gRPC (multi-host) | operator-declared management bind (proposed default `:8443`) | gRPC, mTLS (server cert carries the advertised management identity; client CA = node CA) | remote `chv-agent` (enrollment, reports) | Management network only; never public. **[ACCEPTED — ADR-029; NOT IMPLEMENTED]** | [DESIGN-ONLY] |
-| Agent gRPC (multi-host) | operator-declared management bind + `advertise_addr` (proposed default `:9443`) | gRPC, mTLS (server cert `CN=<node_id>`; client CA = dedicated control-plane client CA) | `chv-controlplane` (dispatch) | Management network only; requires explicit opt-in, `advertise_addr`, and a non-wildcard bind. **[ACCEPTED — ADR-029; NOT IMPLEMENTED]** | [DESIGN-ONLY] |
+| Control-plane gRPC (multi-host) | operator-declared management bind (for example `:8443`) | gRPC, mTLS (server cert carries the advertised management identity; client CA = node CA) | remote `chv-agent` (enrollment, reports) | Management network only; never public. Requires `deployment.topology = "multi-host"` and validated TLS material. | [CODE-SUPPORTED, UNQUALIFIED] — E01 lab evidence |
+| Agent gRPC (multi-host) | operator-declared management bind + `advertise_addr` (default port `:9443`) | gRPC, mTLS (server cert `CN=<node_id>`; client CA = dedicated control-plane client CA) | `chv-controlplane` (dispatch) | Management network only; requires explicit multi-host topology, `advertise_addr`, and a non-wildcard bind. | [CODE-SUPPORTED, UNQUALIFIED] — E01 lab evidence |
 
-The two multi-host rows are accepted as design by
-[ADR-029](specs/adr/029-multi-host-dispatch.md) (ratified 2026-11-03) and are
-**not implemented**. Until the P1 gate passes, only the loopback listeners
-above exist.
+The two multi-host rows implement the transport accepted in
+[ADR-029](specs/adr/029-multi-host-dispatch.md) (ratified 2026-11-03). The
+control plane binds its management listener and dials learned TCP endpoints;
+the agent binds its mTLS listener and advertises a unicast endpoint. The
+single-host Unix-socket path remains the default. E01 exercised the transport
+on a five-node nested-KVM lab and on a package-installed three-node lab
+([E01](evidence/cluster-1.0/E01-transport.md),
+[three-node lane](evidence/cluster-1.0/2026-12-15-e01-three-node-transport.md)).
+This is lab evidence only: neither listener is qualified or part of the
+supported deployment envelope.
 
 ### 3.2 Unix sockets
 
@@ -224,35 +239,35 @@ above exist.
 
 ### 3.3 The control-plane → agent dispatch constraint (decisive)
 
-`chv-controlplane` reaches agents by resolving the configured
-`agent_socket_pattern` to a **filesystem path** and connecting over a **Unix
-socket**:
+`chv-controlplane` selects one of two explicit transport paths:
 
-- `resolve_agent_socket` returns a `PathBuf`
-  (`crates/chv-controlplane-service/src/migration.rs:1654-1665`); node ids are
-  validated as single safe path components.
-- The orchestrator dispatches through the node client pool with that path
-  (`crates/chv-controlplane-service/src/orchestrator.rs:768-771` and
-  `:1605-1609`), and the client connects with `UnixStream::connect`
-  (`crates/chv-controlplane-service/src/node_client.rs:204-211`).
-- The agent serves gRPC from a `UnixListener`
-  (`crates/chv-agent-core/src/agent_server.rs:181-188`). **The agent has no TCP
-  gRPC listener.** Its only TCP listeners are the console (`:8444`) and
-  metrics (`metrics_bind`: packaged/installer `:9901`, qualification and
-  unset-fallback `:9100`) bindings.
+- **Unix socket (single-host default).** The configured
+  `agent_socket_pattern` resolves to a filesystem path; node ids are validated
+  as single safe path components. The node client connects with
+  `UnixStream::connect`, and the agent serves gRPC from a `UnixListener`.
+- **TCP with mandatory mTLS (multi-host).** Authenticated inventory persists a
+  `NodeEndpoint::Tcp { host, port, server_name }`. The node client pool dials
+  it through `NodeClient::connect_tcp`, pinning the certificate subject CN to
+  the node id and checking the revocation denylist. On the node,
+  `load_tcp_listener_config` loads the managed node-server identity and
+  `AgentServer::serve_tcp` serves the listener. A multi-host topology requires
+  this path; a failed TCP dial never falls back to a local socket.
 
-Consequence: **a control plane cannot reach an agent on another host as
-coded.** This is the decisive multi-host constraint; see UC-6 and decision D1.
+The Unix path remains the qualified single-host mechanism. The TCP path makes
+remote agents reachable when the multi-host topology is explicitly configured;
+it is **[CODE-SUPPORTED, UNQUALIFIED]**, not a supported deployment profile.
 
-#### 3.3.1 Accepted multi-host dispatch design (ADR-029 — not implemented)
+#### 3.3.1 Implemented multi-host dispatch (ADR-029 P1)
 
-[ADR-029](specs/adr/029-multi-host-dispatch.md) specifies replacing the path
-resolution with a `NodeEndpoint` resolver (`Unix { path }` |
-`Tcp { host, port, server_name }`) backed by node-advertised state, plus the
-optional agent TCP listener listed in §3.1. None of this is implemented.
-
-Until ADR-029's P1 gate passes, every statement in §3.3 remains true, UC-6
-remains [UNSUPPORTED/ABSENT], and no multi-host claim may be made.
+[ADR-029](specs/adr/029-multi-host-dispatch.md)'s `NodeEndpoint` resolver
+(`Unix { path }` | `Tcp { host, port, server_name }`), learned endpoints,
+per-node client/server identities, generation-fenced pooled clients, and
+optional agent TCP listener are implemented. E01 records enrollment,
+inventory, rotation, revocation, endpoint-generation eviction,
+control-plane restart, partition, and node-reboot scenarios on nested KVM,
+including the package-installed three-node lane. E13 still owns
+`MULTI-HOST-VERIFIED`; no qualification or support claim follows from these
+labs.
 
 ### 3.4 Certificate and identity model
 
@@ -262,14 +277,15 @@ remains [UNSUPPORTED/ABSENT], and no multi-host claim may be made.
 | Node certificates | Issued by the control plane at enrollment; subject `CN = <node_id>`; serial recorded in the nodes table | `crates/chv-controlplane-service/src/enrollment.rs`; `peer_identity.rs` |
 | Enrollment client cert | Pre-placed by the operator/installer at `/run/chv/agent/agent.crt` (+ key), with `CN`/`DNS` = the node id; used only for the EnrollNode handshake | `scripts/install.sh` `generate_certs`; `scripts/quick-install.sh` `generate_certs`; m4.1 harness invariants |
 | Steady-state agent TLS | Managed generation under `/var/lib/chv/agent/identity/<generation>/` (`client.crt`/`client.key`/`ca.crt`, node-server pair); the cache points at it and `identity/current` is the commit pointer. The old flat `runtime_dir/agent.crt` is a read-only legacy fallback | `docs/examples/agent.toml`; [multi-host PKI](runbooks/multi-host-pki.md) §4 |
-| Bootstrap token | One-time; minted/rotated over loopback `/internal/bootstrap-token` | `scripts/install.sh:1283-1284` (mint), `:1447-1449` (API seed); m4.1 asserts single consumption |
+| Bootstrap token | One-time; minted/rotated over loopback `/internal/bootstrap-token` | `scripts/install.sh:3300-3306` (mint), `:3466-3476` (API seed); m4.1 asserts single consumption |
 | Peer identity enforcement | stord↔stord migration peers authenticate by certificate identity; negative cases fail closed with zero bytes leaving the source | [m4.6](evidence/production-readiness/v0.3.0-rc1/04-real-host-qualification/m4.6-migration.md) |
 
-**Accepted design (ADR-029, not implemented):** split node identities
-(`node-client` / `node-server`), a dedicated control-plane client CA for
-CP→agent dispatch, explicit EKUs, and an IP SAN for `advertise_addr`. The
-table above describes the shipped model and remains accurate until the P1
-gate is implemented.
+**Multi-host identity (ADR-029 P1, implemented):** the TCP transport uses split
+node identities (`node-client` / `node-server`), a dedicated control-plane
+client CA for CP→agent dispatch, explicit EKUs, and an IP SAN for the
+advertised endpoint. These credentials and their rotation/revocation behavior
+are code-supported and lab-exercised, not qualified or supported. The Unix
+path retains the local bearer-token and `SO_PEERCRED` model described above.
 
 ## 4. Security-provisioning model
 
@@ -278,7 +294,7 @@ runtime posture.
 
 | Path | Provisioning | Result |
 |---|---|---|
-| `scripts/install.sh` (all-in-one) | Generates CA + server/client certs, writes configs, mints the encryption key and bootstrap token, seeds the admin user (forced password change), base image, default network, and `dev-vm-1` (skippable with `INSTALL_CHV_NO_SEED=1`), installs and starts nginx + the four units. Root-only (`scripts/install.sh:168`). | Working single-host deployment. [QUALIFIED — KVM-VERIFIED] topology; the install path itself carries the m4.2 install-sh contract leg (clean container, ~30 assertions + 7 host-side checks, errors=0 warnings=0). |
+| `scripts/install.sh` (all-in-one) | Generates CA + server/client certs, writes configs, mints the encryption key and bootstrap token, seeds the admin user (forced password change), base image, default network, and `dev-vm-1` (skippable with `INSTALL_CHV_NO_SEED=1`), installs and starts nginx + the four units. Root-only (`scripts/install.sh:4621-4624`). | Working single-host deployment. [QUALIFIED — KVM-VERIFIED] topology; the install path itself carries the m4.2 install-sh contract leg (clean container, ~30 assertions + 7 host-side checks, errors=0 warnings=0). |
 | Packages on a clean host | Layout only. The control plane **fails closed** at startup without operator provisioning: CA + server/client certs, a real `jwt_secret`, and admin seeding (typed error, restart loop, no insecure fallback). | [QUALIFIED — KVM-VERIFIED] as the fail-closed boundary ([m4.2](evidence/production-readiness/v0.3.0-rc1/04-real-host-qualification/m4.2-clean-install.md) §3). |
 
 Additional provisioning facts:
@@ -405,21 +421,21 @@ re-qualification; it is not an operator install path.
 
 ### UC-6 — Multi-host (control plane + remote nodes)
 
-**Status: [UNSUPPORTED/ABSENT] as a qualified capability — and
-architecturally blocked as coded. Single-host is the declared posture for
-now (decision D1, option (b)). ADR-029 is accepted as design but not
-implemented, so it does not change this status.**
+**Status: [CODE-SUPPORTED, UNQUALIFIED]. The transport is implemented and
+lab-exercised; multi-host operation is not qualified or supported. The
+supported deployment envelope remains single-host.**
 
 | Aspect | Statement |
 |---|---|
-| The blocker | The CP→agent dispatch resolves to a Unix-socket filesystem path (§3.3). The agent has no TCP gRPC listener. A remote node cannot be reached, by construction. |
+| Transport | CP→agent dispatch uses a learned `NodeEndpoint::Tcp` and `NodeClient::connect_tcp` over mTLS; the agent loads its managed node-server identity and serves `AgentServer::serve_tcp`. Multi-host topology requires TCP and refuses Unix fallback (§3.3). |
 | The packaging blocker | Resolved: `chv-node` no longer depends on `chv-controlplane`, so a node-only host does not install a control plane (decision D2). |
-| What IS code-supported | The enrollment protocol (cert issue, `CN = <node_id>`, bootstrap token, node rows) works over the mTLS gRPC surface; nothing in the protocol is single-host-specific. |
+| What IS code-supported | Token-gated enrollment, per-node client/server identities, certificate rotation and revocation, endpoint advertisement and generation-fenced pooled clients, the CP management listener, and CP→agent TCP dispatch. |
+| Lab evidence | [E01](evidence/cluster-1.0/E01-transport.md) records a five-node nested-KVM lane. The [2026-12-15 package-installed three-node lane](evidence/cluster-1.0/2026-12-15-e01-three-node-transport.md) re-exercised rotation, endpoint-generation eviction, CP restart, partition, node reboot, and revocation/re-enrollment. Both are lab-only and make no qualification claim. |
 | What IS documented | Multi-node serial-console routing via nginx (`agent_ws_address` direct mode, or the proxied `/ws/vms/{node_id}` map) — [DEPLOYMENT.md](DEPLOYMENT.md) "Multi-Node WebSocket Console Routing". |
-| Declaration | MULTI-HOST-VERIFIED is **unprovable** on this infrastructure (declaration §5); multi-host migration and multi-node network semantics are not claimed. |
-| Posture | **Single-host is the declared posture for now (decision D1, option (b)).** The opt-in TCP gRPC listener that multi-host needs is an unstarted project; no multi-host claim may be made without MULTI-HOST-VERIFIED evidence. |
-| Options | Decision **D1** (and D2). D1 is resolved as option (b); D2 (the `chv-node` dependency) follows from that choice. |
-| Accepted design | [ADR-029](specs/adr/029-multi-host-dispatch.md) (Status: **Accepted — implementation not started**, ratified 2026-11-03) specifies a refined option (a): opt-in agent TCP gRPC with mandatory mTLS, split node identities, a dedicated control-plane client CA, learned endpoints, and a CP gRPC management bind. It is **not implemented**; the posture and status above are unchanged until the P1 gate passes. |
+| Declaration | MULTI-HOST-VERIFIED is **unprovable** on the qualification infrastructure (declaration §5); multi-host migration and multi-node network semantics are not claimed. E13 owns bare-metal multi-host qualification. |
+| Posture | **Code-supported, unqualified, and not a supported deployment profile.** E01 does not promote the tier. The [current release status](release/current-status.md) records that the E01 package-installed three-node lane has run as Stage 1.3 lab evidence; the remaining Stage 1.3 lanes (E07, E04, E03 three-node, E08/#893, E09 three-node, #480) have not run on the Phase 1 tree. E07 and E04 have earlier partial lab records at `1d9f56a5`, and #480 has a later partial smoke record at `6f7c0d36`; those are lab evidence, not the outstanding Stage 1.3 runs. E03 three-node, E08/#893, and E09 three-node remain unrun. E01 lab evidence must not be recast as those lanes or as qualification. |
+| Options | Decision **D1** (and D2). D1 selected the ADR-029 transport design; D2 (the `chv-node` dependency) is resolved independently. |
+| Accepted design / implementation | [ADR-029](specs/adr/029-multi-host-dispatch.md) (ratified 2026-11-03) selected opt-in agent TCP gRPC with mandatory mTLS, split node identities, a dedicated control-plane client CA, learned endpoints, and a CP gRPC management bind. E01 ([#863](https://github.com/o3kio/chv/issues/863)) implemented that transport; the qualification tier is unchanged. |
 
 ### UC-7 — Multi-host stretched-L2 fabric (VXLAN over WireGuard)
 
@@ -439,7 +455,7 @@ identity`, m4.1 §6). No multi-host fabric behavior is claimed.
 
 Escape hatches exist in `scripts/install.sh` — `INSTALL_CHV_TARBALL_PATH`
 (local tarball), `INSTALL_CHV_SKIP_DEPS=1`, `INSTALL_CHV_SKIP_CLOUD_HV=1`,
-and pre-staged base-image paths (`scripts/install.sh:634-640`) — but no
+and pre-staged base-image paths (`scripts/install.sh:1755-1769`) — but no
 documented offline recipe exists, and the installer's default flow downloads
 the tarball, Cloud Hypervisor, and the base image from the network. Whether
 to define and document an air-gap profile is decision **D4**.
@@ -486,16 +502,16 @@ This section becomes an evidence-backed tier only when the filled field
 report is linked from §7 and the support decision document is published.
 
 This is the narrow, reproducible profile Prompt 06 will exercise. It is
-deliberately **single-host**: the control plane reaches an agent only through
-a local filesystem path, and the agent has no TCP gRPC listener (ADR-029 is
-accepted but not implemented), so a multi-node deployment would not exercise a
+deliberately **single-host** because that is the declared qualified/supported
+envelope. Multi-host TCP transport is implemented and lab-exercised, but it is
+not qualified or supported, so a multi-node deployment would not exercise a
 supported product path. The Prompt 06 example of one control plane plus two or
-three compute nodes is therefore out of scope for this release; that topology
-belongs to MH-A.
+three compute nodes is therefore out of scope for this field profile; multi-host
+qualification belongs to the cluster E13 lane.
 
 | Aspect | Profile (planned) | Boundary |
 |---|---|---|
-| Topology | One host runs `chv-controlplane`, `chv-agent`, `chv-stord`, `chv-nwd`, and nginx; internal listeners loopback; nginx is the edge | Multi-host, remote nodes, node-only packaging: unsupported |
+| Topology | One host runs `chv-controlplane`, `chv-agent`, `chv-stord`, `chv-nwd`, and nginx; internal listeners loopback; nginx is the edge | Multi-host and remote nodes: outside this single-host field profile; node-only packaging: code-supported, but not field-qualified here (D2) |
 | Host | Ubuntu 24.04 noble amd64; **bare metal preferred**. A KVM-capable cloud VM is allowed only when it exposes `/dev/kvm`, and it is recorded as virtualized — never described as bare metal. Hardware is recorded, not promoted to a qualified minimum | arm64 unsupported; no qualified hardware minimum (§7) |
 | VMM | Cloud Hypervisor **v53.0**, digest-verified by the installer | Serial-console containment boundary remains (#345/#409) |
 | Artifacts | Published **`.deb`** set for the tag, installed by the published quick installer pinned to that tag; the upgrade drill starts from the previous published RC's tarball and moves to the candidate's packages | RPM built but unexercised; no source builds or local patches |
@@ -536,7 +552,7 @@ is not supported.
 
 | Dimension | Supported statement | Source |
 |---|---|---|
-| Host count | **Single host.** All qualification evidence is single-host (nested KVM on a shared self-hosted qualification host; 16 vCPU / 31 GiB at campaign close-out, reported as 12 vCPU / 31 GiB on the 2026-11-04 nightly runner). | Declaration §5; m4.9 §3; [nightly note](evidence/production-readiness/v0.3.0-rc1/04-real-host-qualification/nightly-kvm-2026-11-04.md) §2 |
+| Host count | **Single host for the qualified/supported envelope.** All qualification evidence is single-host (nested KVM on a shared self-hosted qualification host; 16 vCPU / 31 GiB at campaign close-out, reported as 12 vCPU / 31 GiB on the 2026-11-04 nightly runner). Multi-host transport has separate lab evidence but is not qualified or supported; see the Multi-host row. | Declaration §5; m4.9 §3; [nightly note](evidence/production-readiness/v0.3.0-rc1/04-real-host-qualification/nightly-kvm-2026-11-04.md) §2 |
 | VMM | Cloud Hypervisor only, pinned **v53.0** (moved from v43.0 via the #448 campaign — [campaign evidence root](evidence/vmm-requalification/v53.0/README.md); installer digest-verifies the qualified assets). The CH serial-console upstream defect (silent serial-manager thread death — present at both v43.0 and v53.0, campaign leg 02) is the recorded gate above KVM-VERIFIED; re-verify at any Cloud Hypervisor upgrade. | Declaration §3; m4.9 §3; #448 leg 02 |
 | Architecture / OS | Linux x86_64; `.deb` + `.rpm`. Qualified on Ubuntu noble amd64; `.rpm` built but not exercised end-to-end on a real host. arm64 is **not** a support claim (no released artifact). | Declaration §3; m4.2; declaration §10 |
 | Network profile | Single-host CHV-owned bridge overlay (local bridge + taps) with the nwd host-safety gate. Operator firewall policy materializes at attach time and on update, with the DP4 baseline for empty rulesets. Multi-host VXLAN fabric unproven. | Declaration §3 with the m4.9 §4.5 precision record; m4.4; run 41938443045 |
@@ -546,7 +562,7 @@ is not supported.
 | Backup/restore | **Hard-fenced (`501 NOT_IMPLEMENTED`).** No execution engine or restore validation exists; tenant-data backup is the operator's responsibility. | Declaration §3; this document §5 UC-9 |
 | Upgrade | Package upgrade (deb/rpm) is CI-verified; migrations are forward-only and **downgrade is unsupported**. Rolling node upgrade is absent (the `SystemdNodeUpgrader` stack was deleted in #213; ADR-007 is not implemented). The fresh-host install + package upgrade + uninstall path (#666) and the published quick installer (#556) passed on `v0.4.0-rc.1` in a clean container — [CONTAINER-VERIFIED], not bare-metal evidence. `v0.4.0-rc.2`'s clean-install path has a blocker-class data-loss defect (acknowledged API writes lost on restart/upgrade, #722), fixed in `scripts/install.sh` for `v0.4.0-rc.3`; the rc.3 quick installer still had it, fixed in `v0.4.0-rc.4` (#725). rc.4's quick installer itself has two blocker-class defects (a fresh install can complete with no enrolled node; a documented re-run destroys the enrolled identity), fixed in `v0.4.0-rc.5` (#727); the rc.4 tarball/package and upgrade path is unaffected and passed its lane. `v0.4.0-rc.5` then failed the field plan §6.4 agent-restart-with-running-VMs drill blocker-class (the VMM was killed after `TimeoutStopSec`, and a plain stop/start removed `/run/chv`, unlinking the stord/nwd sockets), fixed in `v0.4.0-rc.6` (#732); every final removal path in rc.6 also stops surviving VMMs and deletes the host network state. **`v0.4.0-rc.6` is disqualified as the field/stable base:** a clean install from the published rc.6 tarball reproduced four blocker-class defects and two operational install defects (device cgroup denied `/dev/net/tun`; swallowed `vm.boot` failure; duplicate default gateway; unwritable dnsmasq lease file; `--wipe` identity conflict; and local release mode reporting `0.3.0` while installing the rc artifact), fixed in `v0.4.0-rc.7` (B1–B5 and B7, with B6 as the visible consequence). The rc.5 post-publication lane ([42159563210](https://github.com/o3kio/chv/actions/runs/42159563210)) passed all four legs, including the published quick installer in candidate mode (node enrolled, credential persistence across a restart, WAL retained); it is evidence for the #727 installer fixes, **not** for the rc.6/rc.7 runtime or removal paths. Neither the rc.6 nor the rc.7 post-publication lane has run at tag time. See the [rc.5 evidence report](evidence/production-readiness/v0.4.0-rc5/fresh-host-qualification.md), [rc.6 blocker report](evidence/production-readiness/v0.4.0/field-qualification/01-rc6-blockers.md), and [rc.7 release notes](release/v0.4.0-rc.7-release-notes.md). | §6; `scripts/package/lifecycle-{deb,rpm}.sh`; [fresh-host report](evidence/production-readiness/v0.4.0-rc1/fresh-host-qualification.md); [rc.5 release notes](release/v0.4.0-rc.5-release-notes.md) |
 | Scale | **No concurrency, density, throughput, or requests-per-second claim.** M4.8 numbers are baselines on the qualification host only. | m4.8; m4.9 §3 |
-| Multi-host | **Unsupported/absent.** Control-plane→agent dispatch is a Unix-socket path; the agent has no TCP gRPC listener. ADR-029 is accepted as design but **not implemented**. | §3.3, §5 UC-6; [ADR-029](specs/adr/029-multi-host-dispatch.md) |
+| Multi-host | **[CODE-SUPPORTED, UNQUALIFIED] — not a supported deployment profile.** ADR-029 P1 transport is implemented: the control plane dials learned TCP endpoints over mTLS and the agent serves its managed-identity TCP listener. E01 is nested-KVM lab evidence, including a package-installed three-node lane; it is not `MULTI-HOST-VERIFIED`, `FIELD-QUALIFIED`, or a support claim. | §3.3, §5 UC-6; [ADR-029](specs/adr/029-multi-host-dispatch.md); [E01](evidence/cluster-1.0/E01-transport.md); [three-node lane](evidence/cluster-1.0/2026-12-15-e01-three-node-transport.md) |
 | Volvisor | **Design-only.** ADR-028 selects Volvisor as the future storage authority; runtime integration is pending (pin/contract work upstream). The qualified storage path remains `chv-stord`. | [ADR-028](specs/adr/028-volvisor-storage-orchestration.md) |
 | Hardware minimums | **No qualified minimum.** [DEPLOYMENT.md](DEPLOYMENT.md) states "Minimum 4 cores, 8 GB RAM, 50 GB disk" and labels it an **unevidenced recommendation**. ADR-011's "approximately 20 nodes" is a design target, not a qualified scale claim. | This document; [DEPLOYMENT.md](DEPLOYMENT.md) Prerequisites; ADR-011 |
 | Qualification status | The full real-KVM lane (m4.3–m4.8) is green on **run 41938443045** (`e82d49a1`) and on the `v0.4.0-rc.1` lineage (`c25360a8`) in **Stage A run 42055268623** for m4.3–m4.7. Stage A's m4.8 leg failed only the pre-#702 metric-cardinality baseline (the registry families materialize on first use); the harness verdict was corrected and the **rc.2 lane [42067288852](https://github.com/o3kio/chv/actions/runs/42067288852)** is green on the rc.2 product+harness tree (`c1effc71`; the tag adds docs only). rc.3, rc.4, and rc.5 change no runtime code, so that lane remains the runtime evidence for the pre-rc.6 runtime; the installer fixes (#722/#725/#727) are covered by the fresh-host lane instead. **rc.6 changes the agent runtime, the packaged agent unit, and the removal scripts (#732), so the rc.2 lane does not cover the rc.6 restart/drain or removal paths.** Those paths are covered by unit/runtime tests, packaging tests, and a pre-publication field-host drill; no rc.6 real-KVM lane has run. **rc.6 is disqualified by its own clean install** (B1–B5, B7 in the [blocker report](evidence/production-readiness/v0.4.0/field-qualification/01-rc6-blockers.md)); **rc.7 changes the agent unit, the boot-verdict path, the nwd dnsmasq spawn paths, three installer paths, and local-mode version reporting**, so no existing lane covers rc.7 either. rc.7's deltas are covered by targeted Rust tests, packaging contract tests, and the rc.6 pre-window mechanism probes; no rc.7 real-KVM lane or post-publication lane has run at tag time. **rc.7 is disqualified by its own pre-window upgrade drill on `field-host-1`** (B8/B9 — see the [rc.8 release notes](release/v0.4.0-rc.8-release-notes.md)). **rc.8 changes the nwd sandbox capabilities, the durable nwd topology/policy/DHCP journals, the `--wipe` durable-state cleanup, and persistent DHCP reservations**, so the rc.2 lane and the rc.6/rc.7 mechanism probes do not cover the rc.8 runtime. rc.8's deltas are covered by targeted Rust tests, packaging contract tests (22/22), and the pre-window drill evidence that reproduced B8/B9; **no rc.8 real-KVM lane or post-publication lane has run**, and neither is claimed. `main` has since advanced past rc.8 with product changes (#706 outbox adoption, #776 fixes, the Tailwind 3→4 move and dependency majors), so **`v0.4.0-rc.9` was cut from `main` on 2026-11-30** as the stable base. Its post-publication fresh-host lane passed ([46391384862](https://github.com/o3kio/chv/actions/runs/46391384862)) and the real-KVM full lane passed on the byte-identical product tree ([46438537855](https://github.com/o3kio/chv/actions/runs/46438537855), final harness); `m4.4` also passes on the literal tag when run alone ([46432615523](https://github.com/o3kio/chv/actions/runs/46432615523)). A literal-tag *full* lane fails m4.4 because m4.3's durable nwd journal survives the tag harness's teardown and is replayed — rc.9 introduced those journals, so this is a harness ordering defect, not a product result. **The §6.4 pre-window drill disqualified rc.9:** its upgrade leg passed, but the clean-install leg exited 1 because the single-owner gateway gate ran before the installer's VM attach could materialize the seeded network. `v0.4.0-rc.10` fixes that ordering and the silent seeding skips; it was qualified as an artifact (its §6.4 pre-window drills passed on `field-host-1` on 2026-12-01, [field profile](evidence/production-readiness/v0.4.0/field-qualification/00-profile-and-host.md#rc10-64-pre-window-drills-on-field-host-1-2026-12-01), its exact-tag real-KVM lane passed 6/6 on the literal tag ([run 46612877066](https://github.com/o3kio/chv/actions/runs/46612877066)), and its post-publication fresh-host lane passed 4/4 ([run 46622413438](https://github.com/o3kio/chv/actions/runs/46622413438), container tier)), but **its Stage C 21–30 day field window, opened 2026-12-01 with a clean rc.10 install and a day-1 baseline, was terminated on 2026-12-02** by a lifecycle state divergence that does not self-heal ([#798](https://github.com/o3kio/chv/issues/798)); see [01-deployment.md](evidence/production-readiness/v0.4.0/field-qualification/01-deployment.md). rc.10 is not the stable base; `v0.4.0-rc.11` carried the fix and reopened the window on 2026-12-02, but its Stage C window was superseded before completion because `pin-project-lite 0.2.18` was yanked and `v0.4.0` cannot pass its release preflight on rc.11's lockfile ([#803](https://github.com/o3kio/chv/issues/803)). `v0.4.0-rc.12` carries the one-line lockfile fix (0.2.19), was published on 2026-12-03, passed its exact-tag real-KVM lane 6/6 on the literal tag ([run 47094630524](https://github.com/o3kio/chv/actions/runs/47094630524)) and its post-publication fresh-host lane 4/4 ([run 47094636952](https://github.com/o3kio/chv/actions/runs/47094636952), container tier), and opened its Stage C window with a clean install at 2026-12-03T12:16:44Z; day 1 completed, then the window closed on 2026-12-04 when #815/#816 landed on `main`. rc.12 is not qualified, a new `v0.4.0-rc.13` is required, and no completion result is claimed. #666's fresh-host demonstration passed on `v0.4.0-rc.1` in a clean container (run [42042149140](https://github.com/o3kio/chv/actions/runs/42042149140)), which is [CONTAINER-VERIFIED], not bare metal; #556's published quick installer passed in the same run. The rc.3 post-publication lane ([42139285660](https://github.com/o3kio/chv/actions/runs/42139285660)) is green on the tarball/package path, but its quick leg did not run the persistence gate and the rc.3 quick installer is defective. The rc.4 post-publication lane ([42148690329](https://github.com/o3kio/chv/actions/runs/42148690329)) passed tarball, packages, and upgrade, but its quick leg failed `node enrolled and visible`; the rc.4 quick installer is defective and fixed in rc.5 (#727). The rc.5 post-publication lane ([42159563210](https://github.com/o3kio/chv/actions/runs/42159563210)) passed all four legs, including the quick leg in candidate mode (an enrolled node and credential persistence across a control-plane restart); it is evidence for the #727 installer fixes only, and rc.5 was superseded by rc.6 for the restart defect. **rc.6 is disqualified by its clean-install blocker report and superseded by rc.7.** See the [rc.5 evidence report](evidence/production-readiness/v0.4.0-rc5/fresh-host-qualification.md), [rc.6 blocker report](evidence/production-readiness/v0.4.0/field-qualification/01-rc6-blockers.md), and [rc.7 release notes](release/v0.4.0-rc.7-release-notes.md). | [nightly note](evidence/production-readiness/v0.3.0-rc1/04-real-host-qualification/nightly-kvm-2026-11-04.md) §4–§5; [fresh-host report](evidence/production-readiness/v0.4.0-rc1/fresh-host-qualification.md); Stage A run 42055268623 |
@@ -598,7 +614,7 @@ options, the trade-offs, and what would unblock it.
 
 | # | Decision | Options | Trade-offs | What unblocks it |
 |---|---|---|---|---|
-| D1 | Multi-host dispatch: how can a control plane reach remote agents? | (a) Add an opt-in TCP gRPC listener to `chv-agent` (mTLS, node-cert identity). (b) Declare single-host-only and document it. (c) Stage both: document single-host now, land the listener behind a feature flag later. | (a) Unblocks real multi-host but adds an exposed listener, new attack surface, and requires MULTI-HOST-VERIFIED evidence that the current infrastructure cannot produce (declaration §5). (b) Honest and cheap, but strands the code-supported enrollment protocol and the documented console routing. (c) Keeps both paths open, but carries undecided surface area longer. | Maintainer choice plus a qualification topology with a second host (or an explicit re-scoping of the claim). **Declared posture 2026-10-30 — option (b), pending maintainer ratification of the decision record: single-host is the declared posture for now. The opt-in TCP gRPC listener remains an unstarted project; any multi-host claim requires MULTI-HOST-VERIFIED evidence.** [2026-11-03: **Accepted supersession** — [ADR-029](specs/adr/029-multi-host-dispatch.md) (Status: **Accepted — implementation not started**, ratified 2026-11-03) selects a refined option (a): an opt-in agent TCP gRPC listener with mandatory mTLS, split node identities, a dedicated control-plane client CA, and learned endpoints. It replaces option (b) as the design; the [DESIGN-ONLY] tier stands and no multi-host claim may be made until the P1 gate passes.] |
+| D1 | Multi-host dispatch: how can a control plane reach remote agents? | (a) Add an opt-in TCP gRPC listener to `chv-agent` (mTLS, node-cert identity). (b) Declare single-host-only and document it. (c) Stage both: document single-host now, land the listener behind a feature flag later. | (a) Unblocks real multi-host but adds an exposed listener, new attack surface, and requires MULTI-HOST-VERIFIED evidence that the current infrastructure cannot produce (declaration §5). (b) Honest and cheap, but strands the code-supported enrollment protocol and the documented console routing. (c) Keeps both paths open, but carries undecided surface area longer. | **Resolved 2026-11-03 — ADR-029 selects a refined option (a).** [ADR-029](specs/adr/029-multi-host-dispatch.md) ratifies the opt-in agent TCP gRPC listener with mandatory mTLS, split node identities, a dedicated control-plane client CA, and learned endpoints. E01 implemented that transport ([#863](https://github.com/o3kio/chv/issues/863)) and exercised it on nested-KVM labs. The tier remains **[CODE-SUPPORTED, UNQUALIFIED]**: the supported envelope stays single-host, and E13 owns `MULTI-HOST-VERIFIED`. The original 2026-10-30 option-(b) declaration is historical, not the current transport status. |
 | D2 | `chv-node` package dependency: keep or relax the hard dependency on `chv-controlplane`? | (a) Keep. (b) Drop to `recommends`/`suggests`. (c) Split a `chv-node-common` and make the CP dependency explicit only in a meta-package. | (a) Simple, matches the qualified single-host topology; installs a useless control plane on every future node host. (b) Correct shape for node-only hosts, but changes tested install semantics and can produce half-provisioned hosts (CP fails closed anyway). (c) Cleanest dependency graph, most packaging work. | D1: node-only hosts only matter if multi-host dispatch exists. [2026-11-02: ADR-029 does not decide D2. The transition plan sequenced the package split after remote dispatch.] [2026-12-11: **Resolved — the hard dependency was dropped.** `chv-node` declares only its runtime tools (`dnsmasq`/`qemu-img` hard, `wireguard-tools`/`genisoimage` recommends on rpm; deb equivalents); nfpm is authoritative. A `chv-node-common` split is not planned unless multi-host changes the packaging shape.] |
 | D3 | Serving the UI from packages | (a) Headless-only posture: document `chvctl` as the package-mode interface; UI requires install.sh. (b) Document an operator-provided reverse proxy against `/usr/share/chv/ui` + the BFF/console proxies. (c) The deb configures nginx itself (or ships a snippet). (d) Serve the UI from `chv-controlplane` itself (tower-http `ServeDir` from disk, opt-in `[webui]` config section). | (a) Cheapest, narrows the product. (b) Flexible, pushes TLS/edge concerns to the operator with no contract. (c) Best out-of-box parity with install.sh, but adds a web-server dependency and edge ownership to the packages. (d) Out-of-box parity without an edge dependency, but adds a serving surface to the binary and needs its own qualification. | **Resolved 2026-10-03, phased: interim (b), target (d); (c) rejected.** Interim: the packages ship an example nginx conf (`/usr/share/chv/examples/chv-example.conf`) plus operator docs ([DEPLOYMENT.md](DEPLOYMENT.md) "Serving the Web UI in package mode"); serving-from-packages is [CODE-SUPPORTED, UNQUALIFIED] until a container qualification leg exists. Target: serve from the binary — tracked in #447. (c) is rejected permanently: it breaks the fail-closed "packages provide layout only" contract (§4) and forces nginx onto every host. [2026-10-07, #447:] target (d) implemented — `tower-http` `ServeDir` from disk behind an opt-in `[webui]` config section (`enabled`, default `false`; `dir`, default `/usr/share/chv/ui`), prefix-guarded static fallback with SPA and cache headers in `admin_router`; `install_nginx` and the example conf shrunk to proxy-only edges; the `/ws/` console proxy stays at the edge by decision (maintainer-ratified 2026-10-07). [2026-10-08, #549:] the container package-smoke leg ran and passed (`scripts/package/smoke-webui.sh`, wired into `package-pr.yml`) — serving-from-packages moved [CODE-SUPPORTED, UNQUALIFIED] → [CONTAINER-VERIFIED] (§5 UC-3). |
 | D4 | Air-gapped support | (a) Not supported; state it. (b) Document an offline recipe from the existing escape hatches (`INSTALL_CHV_TARBALL_PATH`, `INSTALL_CHV_SKIP_DEPS`, `INSTALL_CHV_SKIP_CLOUD_HV`, pre-staged images). (c) Add a first-class offline mode to the installer. | (a) Free, loses sovereign/edge adopters the positioning targets. (b) Cheap documentation work; the hatches exist but are untested as a recipe. (c) Real installer work plus a qualification leg. | Maintainer priority; a qualification leg if (b) or (c). |
@@ -622,8 +638,10 @@ found it.
 - Nested virtualization only; bare-metal KVM behavior is not separately
   evidenced.
 - All M4.8 numbers are baselines on this host; no scale claims derivable.
-- Multi-host anything is unprovable (declaration §5); capability is capped at
-  KVM-VERIFIED.
+- Multi-host qualification is unprovable on the qualification infrastructure
+  (declaration §5); qualified capability is capped at KVM-VERIFIED. E01's
+  nested-KVM transport labs do not change that boundary or create a supported
+  multi-host profile.
 
 **Still-true boundaries (worst-first; reconciled with the issue tracker on
 2026-11-05):**
@@ -649,9 +667,21 @@ found it.
   change is needed to close it). stord-side task state is in-memory, so a
   stord restart loses a live transfer; the control-plane registry is
   persisted and reconciled (#691).
-- **M2.5 delete retention** — `vm delete` removes authority-side state but
-  the BFF list row, CP row, VM directory, volume row, and backing file
-  persist (warned, never gated, in M4.3/M4.5/M4.7/M4.8 and the nightly lane).
+- **M2.5 delete retention: partially fixed; a narrower #974 residual remains.**
+  #792 (merged in PR #824, shipped in rc.14) removed the operator-visible
+  `Deleted` tombstone, clears `volume_desired_state.attached_vm_id`, and
+  releases the VM's DHCP reservation after a successful delete. The internal
+  `vms` row remains only as an idempotency/audit tombstone. Materialized
+  volumes are intentionally **detached and retained** with their backing
+  files; explicit `volume delete` is the destructive action. For a failed
+  create, #1015 releases a never-materialized boot volume at a fresh
+  generation with no observed row or artifact. The remaining **#974** problem
+  is safe reclamation of the resulting detached, never-materialized boot-volume
+  rows (and any partially materialized artifact): the row has no owner/product
+  delete path on core-managed nodes, and a row delete cannot prove artifact
+  absence. It is deferred post-stable; #792 retention for materialized volumes
+  is unchanged. Evidence: [rc.19 day-1](evidence/production-readiness/v0.4.0-rc19/clean-install-day1.md)
+  and the [Phase 1 three-node refresh](evidence/cluster-1.0/2026-12-15-phase1-three-node-refresh.md).
 - **CP-orchestrated migration** (`agent migrate_vm`) fails closed in
   core-managed mode by design (single-writer enforcement); M4.6 drives
   stord↔stord directly and makes no claim about the legacy CP path.
@@ -717,8 +747,10 @@ found it.
   created before an agent restart and asserts zero live stord sessions (run
   [42067288852](https://github.com/o3kio/chv/actions/runs/42067288852));
   Stage A recorded the same zero-session result on `c25360a8`. No VM remains
-  attached and the backing is retained under M2.5 in either case. Sessions
-  orphaned by a crash on a
+  attached and the backing is retained in either case. Under the current #792
+  semantics that retention is the expected detach-and-retain behavior for a
+  materialized volume; #974 owns the narrower never-materialized boot-volume
+  residual. Sessions orphaned by a crash on a
   **pre-upgrade** stord (the old detach left `runtime_status = "open"`) are
   not reclaimed by the VM-delete sweep, because they are indistinguishable from
   a live opened-but-attach-pending session; `DeleteVolume` closes every session
@@ -736,9 +768,11 @@ found it.
   supported for the reference deployment" remains scoped to the exercised
   surfaces.
 - **Backup/restore is hard-fenced** (§5 UC-9), not DR-validated.
-- **Multi-host and Volvisor are design-only** — ADR-029 (multi-host dispatch)
-  and ADR-028 (Volvisor storage orchestration) are accepted, but neither is
-  implemented. No multi-host or Volvisor capability is claimed.
+- **Multi-host qualification and Volvisor integration remain unclaimed** —
+  ADR-029's multi-host transport is implemented and lab-exercised, but it is
+  not qualified or supported. ADR-028's Volvisor storage orchestration remains
+  design-only and unintegrated. No `MULTI-HOST-VERIFIED`, field-qualified
+  multi-host, or Volvisor capability is claimed.
 
 **Resolved since close-out (history preserved, not a boundary):**
 
@@ -789,7 +823,9 @@ found it.
   `v0.4.0-rc.18` was superseded as the stable base on 2026-12-14 after its
   window opened but before completion (not qualified). `v0.4.0-rc.19` was
   published on 2026-12-14 and opened its Stage C window that day, but its
-  exact-tag real-KVM lane has not run and it is not qualified.**
+  exact-tag real-KVM lane has not run and it is not qualified. The first Phase
+  1 product merge then invalidated that window; rc.19 is superseded as the
+  stable base.**
   `v0.3.0`, `v0.4.0-rc.1`, and `v0.4.0-rc.2` could lose API writes
   acknowledged during the install process lifetime (a direct `sqlite3` write
   unlinked the WAL the live control plane still held open); fixed in

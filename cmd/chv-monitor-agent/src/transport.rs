@@ -508,6 +508,8 @@ mod tests {
         // the kernel offers no vsock family or exposes AF_VSOCK without a
         // working local loopback transport (CI containers, bare metal) —
         // the g5 rig covers the full path on real hardware.
+        // SAFETY: `socket` takes integer arguments only and returns a new
+        // descriptor or -1 without accessing caller memory.
         let listen =
             unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
         if listen < 0 {
@@ -519,6 +521,8 @@ mod tests {
         // auto-assign ephemeral ports for port 0, so getsockname would
         // report 0. The port is pid-mixed to dodge collisions with a
         // concurrently running copy of this test binary.
+        // SAFETY: an all-zero `sockaddr_vm` is valid; all fields used by
+        // `bind` are initialized below before the address is passed to it.
         let mut addr: libc::sockaddr_vm = unsafe { std::mem::zeroed() };
         addr.svm_family = libc::AF_VSOCK as libc::sa_family_t;
         addr.svm_cid = libc::VMADDR_CID_ANY;
@@ -532,6 +536,8 @@ mod tests {
             )
         };
         assert_eq!(rc, 0, "bind: {}", io::Error::last_os_error());
+        // SAFETY: `listen` is the valid bound socket descriptor and the
+        // backlog is an integer argument; no caller memory is accessed.
         assert_eq!(unsafe { libc::listen(listen, 16) }, 0);
         let port = addr.svm_port;
         assert_ne!(port, 0, "the port must be the one we chose");
@@ -543,8 +549,12 @@ mod tests {
         // loopback transport once and skip when it is not truly usable.
         let mut probe_addr = addr;
         probe_addr.svm_cid = libc::VMADDR_CID_LOCAL;
+        // SAFETY: `socket` takes integer arguments only and returns a new
+        // descriptor or -1 without accessing caller memory.
         let probe =
             unsafe { libc::socket(libc::AF_VSOCK, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+        // SAFETY: `probe` is non-negative on the right-hand side, the address
+        // is initialized above, and `sockaddr_vm` matches the advertised size.
         let probe_ok = probe >= 0
             && unsafe {
                 libc::connect(
@@ -570,6 +580,8 @@ mod tests {
         // Drain the probe connection so the echo thread accepts the
         // forwarder's connection (the listen backlog would otherwise hand
         // it the already-closed probe first).
+        // SAFETY: `listen` is a valid listening socket; null address and
+        // length pointers are explicitly permitted by `accept`.
         let accepted = unsafe { libc::accept(listen, std::ptr::null_mut(), std::ptr::null_mut()) };
         // SAFETY: probe is a valid connected fd; accepted is valid on success.
         unsafe {

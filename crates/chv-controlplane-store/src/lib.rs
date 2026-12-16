@@ -122,12 +122,14 @@ pub use observed_state::{
     VmObservedStateInput, VolumeObservedStateInput,
 };
 pub use operations::{
-    snapshot_name_from_correlation, snapshot_op_for_operation_type, volume_topology_revert_target,
-    AdoptedAcceptance, AutoOperationCreateInput, AutoOperationKey, CloneRefusalCompletion,
-    CloneRetentionReason, CloneTargetDiscard, CreateVmFailureCompletion, OperationCreateInput,
-    OperationRepository, OperationStatusUpdateInput, ReclaimCloneTarget,
+    revert_volume_attachment_in, snapshot_name_from_correlation, snapshot_op_for_operation_type,
+    volume_attachment_established, volume_attachment_established_in, volume_topology_revert_target,
+    AdoptedAcceptance, AttachPlacementGuard, AutoOperationCreateInput, AutoOperationKey,
+    CloneRefusalCompletion, CloneRetentionReason, CloneTargetDiscard, CreateVmFailureCompletion,
+    OperationCreateInput, OperationRepository, OperationStatusUpdateInput, ReclaimCloneTarget,
     ReclaimCloneTargetCandidate, ReclaimCloneTargetOutcome, SnapshotIntentClear,
-    TerminalCompletion, TerminalStatusGuard, VolumeTopologyRevert, BOOT_DID_NOT_EXECUTE_ERROR_CODE,
+    TerminalCompletion, TerminalStatusGuard, VmTeardownOperation, VolumePlacementGuard,
+    VolumeTopologyRevert, BOOT_DID_NOT_EXECUTE_ERROR_CODE,
 };
 pub use placement::{
     PlacementCandidate, PlacementDecision, PlacementError, PlacementPolicy, PlacementRefusal,

@@ -176,7 +176,15 @@ fn validate_spec_metrics(spec: &AlertRuleSpec) -> Result<(), BffError> {
 
 /// Render a rule as the contract's flat wire shape.
 fn rule_wire(rule: &AlertRule) -> Value {
+    #[allow(
+        clippy::expect_used,
+        reason = "AlertRuleSpec is a derived, closed enum of scalar/array fields and always serializes to an object"
+    )]
     let mut wire = serde_json::to_value(&rule.spec).expect("spec serialization is infallible");
+    #[allow(
+        clippy::expect_used,
+        reason = "AlertRuleSpec is a derived enum with named fields and always serializes to a JSON object"
+    )]
     let object = wire.as_object_mut().expect("spec serializes to an object");
     object.insert("rule_id".into(), json!(rule.rule_id));
     object.insert("name".into(), json!(rule.name));

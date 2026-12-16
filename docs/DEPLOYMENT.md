@@ -769,10 +769,10 @@ rotation semantics.
 ### 9. systemd Services
 
 ```bash
-sudo cp docs/examples/systemd/chv-controlplane.service /etc/systemd/system/
-sudo cp docs/examples/systemd/chv-agent.service        /etc/systemd/system/
-sudo cp docs/examples/systemd/chv-stord.service        /etc/systemd/system/
-sudo cp docs/examples/systemd/chv-nwd.service          /etc/systemd/system/
+sudo cp docs/examples/systemd/chv-controlplane.service /usr/lib/systemd/system/
+sudo cp docs/examples/systemd/chv-agent.service        /usr/lib/systemd/system/
+sudo cp docs/examples/systemd/chv-stord.service        /usr/lib/systemd/system/
+sudo cp docs/examples/systemd/chv-nwd.service          /usr/lib/systemd/system/
 # The hardened chv-nwd unit needs /run/netns to exist (root:chv 0770).
 # The .deb ships this as a tmpfiles entry; on the tarball/manual path install
 # the same entry so it is recreated on every boot, then apply it now:
@@ -780,6 +780,24 @@ sudo cp packaging/tmpfiles/chv-node.conf /usr/lib/tmpfiles.d/chv-node.conf
 sudo systemd-tmpfiles --create /usr/lib/tmpfiles.d/chv-node.conf
 sudo systemctl daemon-reload
 ```
+
+The files under `/usr/lib/systemd/system` are vendor-owned. Do not edit them in
+place: both package upgrades and tarball installs replace those files. Put
+local changes in a drop-in instead:
+
+```bash
+sudo systemctl edit chv-agent
+# Add only the overridden settings, for example:
+# [Service]
+# Environment=CHV_LOG_LEVEL=debug
+```
+
+Avoid creating a full `/etc/systemd/system/chv-*.service` copy. A full unit in
+`/etc` has higher precedence than the vendor unit, so it keeps shadowing vendor
+fixes even after a successful upgrade. The installers remove only pristine
+historical copies; a modified full-unit override is preserved and reported so
+an administrator can migrate its local settings to a drop-in. Inspect the
+effective unit and its drop-ins with `systemctl cat chv-agent`.
 
 Service startup order:
 - `chv-controlplane` — starts first (runs migrations, opens SQLite DB)

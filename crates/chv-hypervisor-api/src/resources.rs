@@ -53,6 +53,25 @@ pub fn is_known_backend_class(class: &str) -> bool {
     BACKEND_CLASSES.contains(&class)
 }
 
+/// Whether a volume of `class` may be attached to a VM on a different node
+/// than the volume's own `volumes.node_id` (#1081).
+///
+/// `nfs` is the only storage class this repository's contracts qualify as
+/// shared across hosts (ADR-031, and the shared-storage migration preflight
+/// which rejects every non-`nfs` class as `MIGRATION_UNSUPPORTED_LOCAL_STORAGE`).
+/// `ceph` is intentionally NOT in this set: the migration contract lists it
+/// alongside `local`/`lvm`/`iscsi` as unsupported shared storage, so treating
+/// it as shareable here would re-open the cross-node misdispatch this guard
+/// exists to prevent. `None`/empty normalizes to `local`, and unknown classes
+/// deliberately fail closed as non-shareable — a class the control plane does
+/// not understand must never be assumed multi-host safe.
+pub fn is_shareable_storage_class(class: Option<&str>) -> bool {
+    // Match the exact token the rest of the NFS carrier path recognizes
+    // (`storage_class == "nfs"`). Do not trim/case-fold here: a class the
+    // control plane would not dispatch as NFS must not be treated as shared.
+    matches!(class, Some("nfs"))
+}
+
 /// The volume-capacity ceiling every create surface enforces (#513
 /// PR 3 consolidation): 64 TiB, in BYTES. This is the single shared
 /// definition — the same constant-of-record discipline as
@@ -872,6 +891,33 @@ mod tests {
         }
         assert_eq!(normalize_storage_class("lvm"), "lvm");
         assert_eq!(normalize_storage_class("ceph"), "ceph");
+    }
+
+    /// #1081: only `nfs` is qualified as cross-node shareable. `ceph` is
+    /// explicitly in the migration contract's unsupported-local set, and
+    /// unknown classes fail closed as non-shareable rather than being
+    /// assumed multi-host safe.
+    #[test]
+    fn shareable_storage_class_is_nfs_only() {
+        use super::is_shareable_storage_class;
+        assert!(is_shareable_storage_class(Some("nfs")));
+        for class in [
+            None,
+            Some(""),
+            Some("local"),
+            Some("local-file"),
+            Some("localdisk"),
+            Some("lvm"),
+            Some("iscsi"),
+            Some("ceph"),
+            Some("NFS"),
+            Some("future-shared-fs"),
+        ] {
+            assert!(
+                !is_shareable_storage_class(class),
+                "{class:?} must be treated as node-local"
+            );
+        }
     }
 
     #[tokio::test]

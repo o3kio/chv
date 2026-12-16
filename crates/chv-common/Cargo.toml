@@ -14,3 +14,6 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 hmac = "0.13"
 time = { workspace = true }
+
+[lints]
+workspace = true

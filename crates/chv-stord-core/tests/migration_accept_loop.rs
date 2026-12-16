@@ -1,3 +1,10 @@
+#![allow(
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unwrap_used,
+    reason = "integration test code"
+)]
+
 //! Hardening tests for the migration receiver's chv-owned TLS accept loop
 //! (post-#479 follow-up): the loop is now responsible not just for
 //! observability but for the lifetime of every accepted connection, so its

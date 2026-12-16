@@ -180,7 +180,7 @@ pub struct ArchitecturePlan {
     pub created_by: Option<String>,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
-    /// Hard expiry; computed as `created_at + 15min` per ADR-004-Designer.
+    /// Hard expiry; computed as `created_at + 15min` per ADR-040.
     #[serde(with = "time::serde::rfc3339")]
     pub expires_at: OffsetDateTime,
     #[serde(default, with = "time::serde::rfc3339::option")]

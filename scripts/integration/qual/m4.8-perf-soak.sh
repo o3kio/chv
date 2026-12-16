@@ -1202,7 +1202,7 @@ for c in $(seq 1 "$N_SOAK"); do
         NOTE="graceful"
         [ "$VM_LAST_STOP_WEDGED" = "1" ] && NOTE="#345-wedge-sigkill"
         echo "${c},stop,$(latency_s "$T_SUB" "$T_ACC"),$(latency_s "$T_ACC" "$T_CONV"),${NOTE}" >> "$LIFECYCLE_CSV"
-        qual_pass "cycle ${c}: stop converged in $(latency_s "$T_ACC" "$T_CONV") s (guest terminal; VMM retained until delete; ${NOTE})"
+        qual_pass "cycle ${c}: stop converged in $(latency_s "$T_ACC" "$T_CONV") s (guest terminal; VMM terminated and runtime entry removed; ${NOTE})"
     else
         echo "${c},stop,$(latency_s "$T_SUB" "$T_ACC"),timeout,stop-timeout" >> "$LIFECYCLE_CSV"
     fi

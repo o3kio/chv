@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, reason = "integration test code")]
+
 use chv_observability::Metrics;
 use chv_stord_api::chv_stord_api::{
     storage_service_client::StorageServiceClient, AttachVolumeToVmRequest, BackendLocator,

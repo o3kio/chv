@@ -1,3 +1,9 @@
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "integration test code"
+)]
+
 //! Integration tests for the overview counts derived from observed state
 //! (#794 review): node/network health values written by agents are
 //! case-insensitive (`Healthy` from legacy paths, `healthy` from the new nwd

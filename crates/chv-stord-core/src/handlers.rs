@@ -3197,7 +3197,7 @@ mod tests {
             _handle: &str,
             _vm_id: &str,
         ) -> Result<chv_stord_backends::VolumeExport, ChvError> {
-            unimplemented!("not needed for witness handler tests")
+            panic!("not needed for witness handler tests")
         }
 
         async fn detach(
@@ -3215,7 +3215,7 @@ mod tests {
             _volume_id: &str,
             _handle: &str,
         ) -> Result<chv_stord_backends::BackendHealth, ChvError> {
-            unimplemented!("not needed for witness handler tests")
+            panic!("not needed for witness handler tests")
         }
 
         async fn resize(
@@ -3234,7 +3234,7 @@ mod tests {
             _ownership: chv_common::AttachmentOwnership,
             _snapshot_name: &str,
         ) -> Result<(), ChvError> {
-            unimplemented!("not needed for witness handler tests")
+            panic!("not needed for witness handler tests")
         }
 
         async fn prepare_clone(
@@ -3244,7 +3244,7 @@ mod tests {
             _ownership: chv_common::AttachmentOwnership,
             _clone_name: &str,
         ) -> Result<(), ChvError> {
-            unimplemented!("not needed for witness handler tests")
+            panic!("not needed for witness handler tests")
         }
 
         async fn restore_snapshot(
@@ -3253,7 +3253,7 @@ mod tests {
             _handle: &str,
             _snapshot_name: &str,
         ) -> Result<(), ChvError> {
-            unimplemented!("not needed for witness handler tests")
+            panic!("not needed for witness handler tests")
         }
 
         async fn delete_snapshot(
@@ -3262,7 +3262,7 @@ mod tests {
             _handle: &str,
             _snapshot_name: &str,
         ) -> Result<(), ChvError> {
-            unimplemented!("not needed for witness handler tests")
+            panic!("not needed for witness handler tests")
         }
 
         async fn destroy(
@@ -3315,7 +3315,7 @@ mod tests {
             _size_bytes: u64,
             _format: &str,
         ) -> Result<chv_stord_backends::VolumeExport, ChvError> {
-            unimplemented!("not needed for witness handler tests")
+            panic!("not needed for witness handler tests")
         }
     }
 

@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, reason = "integration test code")]
+
 //! Privileged host-safety regression test for the CHV firewall (#227).
 //!
 //! Proves on a real Linux host that CHV firewall policy is confined to

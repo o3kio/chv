@@ -180,6 +180,8 @@ impl LinuxOwnershipObservation {
     }
 
     fn open_pidfd(&self, pid: u32) -> Result<(), LinuxObservationError> {
+        // SAFETY: `pidfd_open` takes integer arguments only and returns a
+        // new descriptor (or -1) without accessing caller memory.
         let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) as i32 };
         if fd < 0 {
             let error = std::io::Error::last_os_error();
@@ -196,9 +198,13 @@ impl LinuxOwnershipObservation {
             .lock()
             .map_err(|_| LinuxObservationError::Poisoned)?;
         if pidfd.is_some() {
+            // SAFETY: `fd` is the live descriptor returned above and has no
+            // other owner on this early-return path.
             unsafe { libc::close(fd) };
             return Err(LinuxObservationError::IdentityChanged);
         }
+        // SAFETY: `fd` is a fresh descriptor from `pidfd_open`; ownership is
+        // transferred exactly once to `OwnedFd`, which closes it on drop.
         *pidfd = Some(unsafe { OwnedFd::from_raw_fd(fd) });
         Ok(())
     }
@@ -252,6 +258,8 @@ impl Observation for LinuxOwnershipObservation {
             events: libc::POLLIN,
             revents: 0,
         };
+        // SAFETY: `pollfd` points to one initialized `pollfd`, `nfds` is
+        // one, and the kernel only reads/writes that value during the call.
         let result = unsafe { libc::poll(&mut pollfd, 1, 0) };
         if result < 0 {
             return Err(std::io::Error::last_os_error().into());
@@ -349,6 +357,8 @@ fn open_directory(path: &Path) -> Result<File, LinuxObservationError> {
         return Err(LinuxObservationError::UnsafePath);
     }
     let base = if path.is_absolute() { c"/" } else { c"." };
+    // SAFETY: `base` is a NUL-terminated C string literal that `open` reads
+    // only for the duration of the call.
     let fd = unsafe {
         libc::open(
             base.as_ptr(),
@@ -358,6 +368,8 @@ fn open_directory(path: &Path) -> Result<File, LinuxObservationError> {
     if fd < 0 {
         return Err(std::io::Error::last_os_error().into());
     }
+    // SAFETY: `open` returned a fresh owned descriptor and ownership is
+    // transferred exactly once to `File`.
     let mut current = unsafe { File::from_raw_fd(fd) };
     require_trusted_directory(&current.metadata()?)?;
     for component in path.components() {
@@ -376,6 +388,8 @@ fn open_directory(path: &Path) -> Result<File, LinuxObservationError> {
 }
 
 fn openat_directory(parent: RawFd, name: &CStr) -> std::io::Result<File> {
+    // SAFETY: the caller supplies a live directory descriptor for the call
+    // and `name` is a NUL-terminated C string; `openat` retains neither.
     let fd = unsafe {
         libc::openat(
             parent,
@@ -386,15 +400,21 @@ fn openat_directory(parent: RawFd, name: &CStr) -> std::io::Result<File> {
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
+    // SAFETY: `openat` returned a fresh owned descriptor and ownership is
+    // transferred exactly once to `File`.
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
 fn openat(parent: RawFd, name: &CStr, flags: i32, nofollow: bool) -> std::io::Result<File> {
     let flags = flags | libc::O_CLOEXEC | if nofollow { libc::O_NOFOLLOW } else { 0 };
+    // SAFETY: the caller supplies a live directory descriptor for the call
+    // and `name` is a NUL-terminated C string; `openat` retains neither.
     let fd = unsafe { libc::openat(parent, name.as_ptr(), flags) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
+    // SAFETY: `openat` returned a fresh owned descriptor and ownership is
+    // transferred exactly once to `File`.
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
@@ -428,8 +448,16 @@ fn file_identity(metadata: &std::fs::Metadata) -> FileIdentity {
     }
 }
 
+fn effective_uid() -> u32 {
+    // SAFETY: `geteuid` takes no arguments, has no preconditions, and only
+    // reads the calling process's effective user ID.
+    unsafe { libc::geteuid() }
+}
+
 fn socket_stat(parent: RawFd) -> std::io::Result<FileIdentity> {
     let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `parent` is a live directory descriptor, the path is a
+    // NUL-terminated literal, and `stat` is writable storage for one `stat`.
     if unsafe {
         libc::fstatat(
             parent,
@@ -441,11 +469,12 @@ fn socket_stat(parent: RawFd) -> std::io::Result<FileIdentity> {
     {
         return Err(std::io::Error::last_os_error());
     }
+    // SAFETY: `fstatat` returned success and initialized the `stat` value.
     let stat = unsafe { stat.assume_init() };
     if stat.st_mode & libc::S_IFMT != libc::S_IFSOCK {
         return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
     }
-    if stat.st_uid != unsafe { libc::geteuid() } || stat.st_mode & 0o022 != 0 {
+    if stat.st_uid != effective_uid() || stat.st_mode & 0o022 != 0 {
         return Err(std::io::Error::from_raw_os_error(libc::EACCES));
     }
     Ok(FileIdentity {
@@ -457,6 +486,8 @@ fn socket_stat(parent: RawFd) -> std::io::Result<FileIdentity> {
 fn peer_credentials(stream: &UnixStream) -> std::io::Result<libc::ucred> {
     let mut value = std::mem::MaybeUninit::<libc::ucred>::uninit();
     let mut length = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `stream` is a live socket and `value`/`length` are writable
+    // storage of the size advertised to the kernel for this call.
     if unsafe {
         libc::getsockopt(
             stream.as_raw_fd(),
@@ -472,6 +503,7 @@ fn peer_credentials(stream: &UnixStream) -> std::io::Result<libc::ucred> {
     if length as usize != std::mem::size_of::<libc::ucred>() {
         return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
     }
+    // SAFETY: `getsockopt` returned success and reported a full `ucred`.
     Ok(unsafe { value.assume_init() })
 }
 
@@ -481,6 +513,8 @@ fn connect_anchored(parent: RawFd, timeout: Duration) -> Result<UnixStream, Linu
     if path.as_bytes().len() >= std::mem::size_of::<libc::sockaddr_un>() - 2 {
         return Err(LinuxObservationError::UnsafePath);
     }
+    // SAFETY: `socket` takes integer arguments only and returns a new
+    // descriptor or -1 without accessing caller memory.
     let fd = unsafe {
         libc::socket(
             libc::AF_UNIX,
@@ -491,9 +525,15 @@ fn connect_anchored(parent: RawFd, timeout: Duration) -> Result<UnixStream, Linu
     if fd < 0 {
         return Err(std::io::Error::last_os_error().into());
     }
+    // SAFETY: `socket` returned a fresh owned descriptor and ownership is
+    // transferred exactly once to `OwnedFd`.
     let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    // SAFETY: an all-zero `sockaddr_un` is a valid initialized value; the
+    // family and path fields are populated below before use.
     let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     address.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    // SAFETY: the length check above guarantees the path including its
+    // trailing NUL fits in `sun_path`; source and destination do not overlap.
     unsafe {
         std::ptr::copy_nonoverlapping(
             path.as_ptr(),
@@ -503,6 +543,8 @@ fn connect_anchored(parent: RawFd, timeout: Duration) -> Result<UnixStream, Linu
     };
     let length = (std::mem::size_of::<libc::sa_family_t>() + path.as_bytes_with_nul().len())
         as libc::socklen_t;
+    // SAFETY: `fd` is the live socket owned by `owned`, `address` is a fully
+    // initialized Unix address, and `length` covers its family and path.
     let result =
         unsafe { libc::connect(fd, (&address as *const libc::sockaddr_un).cast(), length) };
     if result < 0 {
@@ -526,6 +568,8 @@ fn connect_anchored(parent: RawFd, timeout: Duration) -> Result<UnixStream, Linu
                 revents: 0,
             };
             let milliseconds = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+            // SAFETY: `pollfd` points to one initialized value, `nfds` is
+            // one, and the kernel only accesses it during this call.
             let polled = unsafe { libc::poll(&mut pollfd, 1, milliseconds) };
             if polled < 0 {
                 let error = std::io::Error::last_os_error();
@@ -539,6 +583,8 @@ fn connect_anchored(parent: RawFd, timeout: Duration) -> Result<UnixStream, Linu
             }
             let mut socket_error = 0i32;
             let mut size = std::mem::size_of::<i32>() as libc::socklen_t;
+            // SAFETY: `fd` is a live socket, `socket_error` is writable
+            // storage for one `i32`, and `size` accurately describes it.
             if unsafe {
                 libc::getsockopt(
                     fd,
@@ -557,7 +603,10 @@ fn connect_anchored(parent: RawFd, timeout: Duration) -> Result<UnixStream, Linu
             break;
         }
     }
+    // SAFETY: `F_GETFL` takes no pointer arguments and `fd` is a live socket.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    // SAFETY: short-circuiting means `F_SETFL` runs only with flags returned
+    // by the successful `F_GETFL`; this command takes an integer argument.
     if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0 {
         return Err(std::io::Error::last_os_error().into());
     }
@@ -590,17 +639,14 @@ fn parse_cgroup(bytes: &[u8]) -> Result<String, LinuxObservationError> {
 }
 
 fn require_owned_not_writable(metadata: &std::fs::Metadata) -> Result<(), LinuxObservationError> {
-    if !metadata.is_dir()
-        || metadata.uid() != unsafe { libc::geteuid() }
-        || metadata.mode() & 0o022 != 0
-    {
+    if !metadata.is_dir() || metadata.uid() != effective_uid() || metadata.mode() & 0o022 != 0 {
         return Err(LinuxObservationError::UnsafePath);
     }
     Ok(())
 }
 
 fn require_trusted_directory(metadata: &std::fs::Metadata) -> Result<(), LinuxObservationError> {
-    let effective_uid = unsafe { libc::geteuid() };
+    let effective_uid = effective_uid();
     if !metadata.is_dir()
         || (metadata.uid() != 0 && metadata.uid() != effective_uid)
         || metadata.mode() & 0o022 != 0
@@ -780,7 +826,9 @@ mod tests {
                 device: 1,
                 inode: 1,
             },
-            uid: unsafe { libc::geteuid() },
+            uid: effective_uid(),
+            // SAFETY: `getegid` takes no arguments and only reads the
+            // calling process's effective group ID.
             gid: unsafe { libc::getegid() },
             cgroup_fingerprint: "/test".into(),
             runtime_directory_name: "vm-1".into(),

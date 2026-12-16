@@ -92,11 +92,10 @@ impl CoreApiListener {
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
         }
-        self.join
-            .take()
-            .expect("listener join handle is owned until shutdown")
-            .await
-            .map_err(ListenerError::Join)?
+        match self.join.take() {
+            Some(join) => join.await.map_err(ListenerError::Join),
+            None => Ok(Ok(())),
+        }?
     }
 }
 
@@ -145,6 +144,9 @@ pub(crate) fn set_socket_mode(
 ) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
     set_socket_mode_with(path, identity, || {
+        // SAFETY: `path_file` is a live descriptor, `c""` is a valid empty
+        // C string, and AT_EMPTY_PATH makes the kernel use the descriptor
+        // instead of retaining or reading through a path pointer.
         if unsafe {
             nix::libc::syscall(
                 nix::libc::SYS_fchmodat2,

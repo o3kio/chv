@@ -23,3 +23,6 @@ tempfile = { workspace = true }
 # Test material for the migration-wiring tests (self-signed cert/key pair);
 # same version/features as `chv-stord-core`'s test-support usage.
 rcgen = { version = "0.14", features = ["pem"] }
+
+[lints]
+workspace = true

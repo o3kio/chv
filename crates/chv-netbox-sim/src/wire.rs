@@ -131,7 +131,7 @@ pub(crate) fn opt_nullable_i64(
 ) -> Result<Value, WireError> {
     match object.get(field) {
         None | Some(Value::Null) => Ok(Value::Null),
-        Some(Value::Number(_)) => Ok(object.get(field).expect("checked above").clone()),
+        Some(value @ Value::Number(_)) => Ok(value.clone()),
         Some(_) => Err(WireError::Field {
             field,
             message: "A valid integer is required.",
@@ -146,7 +146,7 @@ pub(crate) fn opt_nullable_number(
 ) -> Result<Value, WireError> {
     match object.get(field) {
         None | Some(Value::Null) => Ok(Value::Null),
-        Some(Value::Number(_)) => Ok(object.get(field).expect("checked above").clone()),
+        Some(value @ Value::Number(_)) => Ok(value.clone()),
         Some(_) => Err(WireError::Field {
             field,
             message: "A valid number is required.",

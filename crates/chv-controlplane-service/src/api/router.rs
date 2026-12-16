@@ -30,16 +30,22 @@ async fn security_headers(req: Request, next: Next) -> impl IntoResponse {
     let mut response = next.run(req).await;
     let headers = response.headers_mut();
     headers.insert(
-        "content-security-policy",
-        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'"
-            .parse()
-            .unwrap(),
+        header::HeaderName::from_static("content-security-policy"),
+        header::HeaderValue::from_static(
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'",
+        ),
     );
-    headers.insert("x-content-type-options", "nosniff".parse().unwrap());
-    headers.insert("x-frame-options", "DENY".parse().unwrap());
     headers.insert(
-        "referrer-policy",
-        "strict-origin-when-cross-origin".parse().unwrap(),
+        header::HeaderName::from_static("x-content-type-options"),
+        header::HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::HeaderName::from_static("x-frame-options"),
+        header::HeaderValue::from_static("DENY"),
+    );
+    headers.insert(
+        header::HeaderName::from_static("referrer-policy"),
+        header::HeaderValue::from_static("strict-origin-when-cross-origin"),
     );
     response
 }
@@ -130,28 +136,25 @@ async fn webui_fallback(Extension(webui): Extension<WebUiFallback>, req: Request
     // ServeDir handles `try_files $uri $uri/` (file, then directory
     // index); its error type is Infallible. Non-GET/HEAD methods get a
     // 405 from ServeDir itself (nginx parity: static files reject POST).
-    let mut response = webui
-        .serve_dir
-        .clone()
-        .oneshot(req)
-        .await
-        .expect("ServeDir is infallible")
-        .into_response();
+    let mut response = match webui.serve_dir.clone().oneshot(req).await {
+        Ok(response) => response.into_response(),
+        Err(never) => match never {},
+    };
 
     if response.status() == StatusCode::NOT_FOUND {
         // SPA fallback — the `/index.html` leg of try_files.
-        let index_request = Request::builder()
+        let index_request = match Request::builder()
             .method(Method::GET)
             .uri("/index.html")
             .body(axum::body::Body::empty())
-            .expect("static index request is always constructible");
-        response = webui
-            .index_file
-            .clone()
-            .oneshot(index_request)
-            .await
-            .expect("ServeFile is infallible")
-            .into_response();
+        {
+            Ok(request) => request,
+            Err(_) => return not_found_handler().await.into_response(),
+        };
+        response = match webui.index_file.clone().oneshot(index_request).await {
+            Ok(response) => response.into_response(),
+            Err(never) => match never {},
+        };
         apply_cache_control(&mut response, WEBUI_INDEX_CACHE_CONTROL);
         return response;
     }

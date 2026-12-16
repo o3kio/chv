@@ -51,3 +51,6 @@ tracing-subscriber = { workspace = true }
 # `cmd/chv-stord` does at startup (required before any tonic/rustls TLS
 # connection can be established).
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
+
+[lints]
+workspace = true

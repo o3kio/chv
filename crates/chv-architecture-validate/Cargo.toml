@@ -24,3 +24,6 @@ criterion = "0.8"
 [[bench]]
 name = "large_graph"
 harness = false
+
+[lints]
+workspace = true
