@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod flow_control;
+pub mod journal;
 pub mod receiver;
 pub mod sender;
 pub mod service;

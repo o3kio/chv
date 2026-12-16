@@ -519,7 +519,7 @@ matrix no broader than the evidence.
 | Node-upgrade orchestration | **[CODE-SUPPORTED, UNQUALIFIED]** — partial, and narrower than documented | What exists: the compatibility-matrix boot gate (`crates/chv-controlplane-service/src/compat.rs`, wired at startup via `cmd/chv-controlplane/src/bootstrap.rs`, opt-in through `CHV_COMPAT_MATRIX_PATH`, fail-closed) and the `DrainNode` / `EnterMaintenance` / resume-scheduling gRPC handlers. What does **not** exist: the `SystemdNodeUpgrader` rolling-upgrade stack was **deleted as dead code** (PR #213, commit `26209555`); [ARCHITECTURE.md](ARCHITECTURE.md) still references it (stale — see §9). ADR-007's bundle-upgrade/one-step-rollback model is not implemented by the package lifecycle; how to present that gap is decision **D8**. |
 | `chvctl upgrade` subcommands | **Removed** | `chvctl upgrade start/status/rollback/list` POSTed to BFF `/v1/upgrades` routes, which were **never registered** in the BFF router (`crates/chv-webui-bff/src/router.rs`), so the commands could not succeed. Originally recorded here as a finding (same class as the fixed #320); the dead surface was **removed** in #427. |
 | Live network-policy update | **[QUALIFIED — KVM-VERIFIED]** | Policy enforcement is end-to-end: attach-time materialization plus live re-dispatch. #355 PRs #565/#566/#567 journal `UpdateNetworkPolicy` on `POST /v1/networks/update` and fan the stored ruleset out to every node with a live attached VM; the UI firewall editor that wrote a dead-end store was removed (#451), and the legacy empty-ruleset hazard is guarded (#360 → #452). An empty or never-set ruleset resolves to the DP4 baseline (DHCP/DNS/conntrack allowed, default-deny otherwise), never a bare default-deny. The 2026-11-04 nightly m4.4 leg proves the empty-ruleset baseline and a both-direction allow through the BFF on real KVM ([run 41938443045](https://github.com/o3kio/chv/actions/runs/41938443045)). Pre-fix stored-data caveats (pre-#365 NULL gateways, pre-#369 dialect rules) are repaired by re-saving the network. |
-| Storage migration during upgrade | Boundary | **Pause-first stop-the-world is the only operator-facing mode (#656/#683):** the BFF, control-plane mutation service, `chvctl`, and the WebUI reject `pause_first=false` (and a missing field), so the VM is paused before any source byte is read and the transfer is correct for any write pattern at the cost of downtime equal to the full disk+memory transfer. The underlying stord↔stord disk-transfer primitive (mTLS, SHA-256 finalize digest) is qualified with a quiescent source; concurrent-write ("live") migration remains **not claimed**. #394 closed by #578; the #582 tracker items landed (#583/#584/#585/#590), with the multi-volume convergence-skew residual disclosed in the adoption record. stord-side task state is in-memory (a stord restart loses a live transfer); the control-plane migration registry is persisted and reconciled (#691). No cross-restart stord resume claim. |
+| Storage migration during upgrade | Boundary | **Pause-first stop-the-world is the only operator-facing mode (#656/#683):** the BFF, control-plane mutation service, `chvctl`, and the WebUI reject `pause_first=false` (and a missing field), so the VM is paused before any source byte is read and the transfer is correct for any write pattern at the cost of downtime equal to the full disk+memory transfer. The underlying stord↔stord disk-transfer primitive (mTLS, SHA-256 finalize digest) is qualified with a quiescent source; concurrent-write ("live") migration remains **not claimed**. #394 closed by #578; the #582 tracker items landed (#583/#584/#585/#590), with the multi-volume convergence-skew residual disclosed in the adoption record. The control-plane migration registry is persisted and reconciled (#691). As of #1057, stord also durably journals source/destination migration ownership under `<runtime_dir>/migrations/` in an atomic, versioned format: after a stord restart, an interrupted source task is reported terminal `Failed` (so the agent resumes the paused VM without waiting for the reaper) and a provably stord-created partial destination volume is destroyed or explicitly retained/fail-closed as recorded. This is **fast-fail plus cleanup, not stream/bitmap resume**; a retry is a fresh full transfer. Regular `.json` journal entries that are symlink/non-regular, corrupt, misnamed, or unsupported-version fail stord startup loudly (non-`.json`/non-UTF-8 strays and `.tmp` siblings are ignored); journal write/setup failures are surfaced rather than ignored; ambiguous ownership, invalid local locators, or non-local backends that refuse destroy require operator cleanup. Terminal source records are retained for post-restart status rather than auto-pruned (a documented growth residual). No cross-restart stord stream-resume claim. |
 
 ## 7. Supported envelope
 
@@ -613,9 +613,27 @@ found it.
   multi-volume skew an early volume can declare convergence while a later
   volume is still in bulk copy, starting the memory-phase timeout budget
   early (the migration still completes correctly; a telemetry-contract
-  change is needed to close it). stord-side task state is in-memory, so a
-  stord restart loses a live transfer; the control-plane registry is
-  persisted and reconciled (#691).
+  change is needed to close it). The control-plane registry is persisted and
+  reconciled (#691). stord-side migration ownership is now durably journaled
+  (#1057) under `<runtime_dir>/migrations/`: a stord restart fast-fails an
+  interrupted source task as terminal `Failed` (the agent poll then resumes
+  the paused source VM without waiting for the reaper) and restart recovery
+  destroys provably stord-created partial destination volumes idempotently
+  (after validating local-class locators are exactly `{volume_id}.img` and
+  canonically contained under `runtime_dir`), while preserving verified
+  `Finalized` (record removed only after the verified ack is queued),
+  pre-existing, and explicitly `Retained` fail-closed partial volumes. Regular
+  `.json` entries that are symlink/non-regular, corrupt, misnamed, or
+  unsupported-version fail startup loudly (non-`.json`/non-UTF-8 strays and
+  `.tmp` siblings are ignored), journal write/setup failures are surfaced,
+  explicit rejection retention is journaled (or the stale active record is
+  removed) before `AckCrcMismatch`/`FinalizeAck{verified:false}` is sent, and
+  ambiguous ownership, failed ambiguous-downgrade neutralization, invalid
+  locators, or non-local backends that refuse `destroy` fail closed for
+  operator cleanup. Terminal source records are retained rather than
+  auto-pruned as a known journal-growth residual.
+  There is **no stream/bitmap resume**: a retried migration starts a fresh
+  full transfer.
 - **M2.5 delete retention: partially fixed; a narrower #974 residual remains.**
   #792 (merged in PR #824, shipped in rc.14) removed the operator-visible
   `Deleted` tombstone, clears `volume_desired_state.attached_vm_id`, and
@@ -637,7 +655,13 @@ found it.
 - **The dnsmasq runtime path is hardcoded to `/run/chv/nwd`**
   (`crates/chv-nwd-core/src/dns.rs`) — a single-host assumption.
 - **Cross-restart snapshot-lifecycle edge** — a stord restart does not
-  rehydrate handles taken before the restart (#376 side effect).
+  rehydrate in-memory handles taken before the restart (#376 side effect).
+  #1003/#1057 narrow the safe local-carrier path: detached `local` (including
+  legacy aliases) snapshot, clone, restore, and delete-snapshot resolve the
+  canonical `{volume_id}.img` carrier and are pinned by a restart test with a
+  fresh session table. Non-local classes and carriers that need a session or
+  export identity keep the #376/#1003 refusal/operator boundary; this is not a
+  general claim that arbitrary pre-restart snapshot handles are rehydrated.
 - **#336 (resolved in this release)** — the `CHV_JWT_SECRET` fallback that
   coupled S3 credential encryption to the JWT signing secret has been removed.
   Credential encryption now requires the dedicated key file (or explicit

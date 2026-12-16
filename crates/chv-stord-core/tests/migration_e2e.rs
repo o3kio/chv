@@ -1673,3 +1673,432 @@ async fn corrupted_destination_fails_at_finalize() {
         "destination must be the source bytes plus exactly the injected corruption"
     );
 }
+
+/// **Restart recovery (issue #1057)**: killing the source stord mid-transfer
+/// (pause-first, paused before any byte is copied) must not strand the paused
+/// VM or leave an orphaned destination volume.
+///
+/// The source service runs in a dedicated runtime in another thread and is
+/// killed by dropping that runtime at `PausedPreCopy` — no graceful sender
+/// exit runs. The durable journal has the active checkpoint and the
+/// destination journal owns the partial receiving volume. After the kill:
+///
+/// - the destination receiver sees the dropped stream and destroys its
+///   stord-owned partial volume + journal record (no orphan, retry unblocked),
+/// - a restarted source service rehydrates the active record as terminal
+///   `Failed` immediately, so an agent poll resumes the paused VM without
+///   waiting for the control-plane reaper,
+/// - a second restart rehydrates the terminal `Failed` record idempotently,
+/// - retrying the same volume succeeds and produces the source bytes on the
+///   destination.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn source_stord_kill_mid_transfer_fails_fast_and_destination_cleans_partial() {
+    install_crypto_provider();
+
+    let src_dir = tempfile::tempdir().unwrap();
+    let dest_dir = tempfile::tempdir().unwrap();
+    let expected = write_source_image(src_dir.path(), "vol-restart.img", 1);
+    let (addr, ca) = spawn_receiver(dest_dir.path()).await;
+
+    let dest_path = dest_dir.path().join("vol-restart.img");
+    let dest_journal =
+        chv_stord_core::migration::journal::MigrationJournal::for_runtime_dir(dest_dir.path());
+    let src_journal =
+        chv_stord_core::migration::journal::MigrationJournal::for_runtime_dir(src_dir.path());
+
+    let src_path = src_dir.path().to_path_buf();
+    let sender_tls_cfg = sender_tls(&ca);
+    let trigger_token = migration_token("vol-restart", BLOCK);
+    let dest_endpoint = format!("https://{addr}");
+
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<String>();
+    let (kill_tx, kill_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let source_thread = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("source runtime build failed: {e}"))?;
+        rt.block_on(async move {
+            let backend = Arc::new(LocalFileBackend::new(src_path.clone()));
+            let svc = chv_stord_core::handlers::StorageServiceImpl::new(
+                backend.clone(),
+                Arc::new(chv_stord_core::session::SessionTable::new()),
+                Arc::new(chv_observability::Metrics::new()),
+                src_path.clone(),
+                vec!["local".to_string()],
+                vec![],
+                vec![],
+                vec![],
+                Some(sender_tls_cfg),
+            );
+            let handle = open_source_volume(&backend, "vol-restart", "vol-restart.img", BLOCK).await;
+            svc.sessions().upsert(chv_stord_core::session::Session {
+                volume_id: "vol-restart".to_string(),
+                vm_id: None,
+                attachment_handle: handle.clone(),
+                export_kind: "raw".to_string(),
+                export_path: src_path
+                    .join("vol-restart.img")
+                    .to_string_lossy()
+                    .to_string(),
+                runtime_status: "open".to_string(),
+                backend_class: "local".to_string(),
+            });
+            let resp =
+                chv_stord_api::chv_stord_api::storage_service_server::StorageService::trigger_disk_migration(
+                    &svc,
+                    Request::new(chv_stord_api::chv_stord_api::TriggerDiskMigrationRequest {
+                        meta: None,
+                        volume_id: "vol-restart".to_string(),
+                        attachment_handle: handle,
+                        dest_endpoint,
+                        pause_first: true,
+                        migration_authorization: trigger_token,
+                    }),
+                )
+                .await
+                .map_err(|e| format!("trigger RPC failed: {e}"))?
+                .into_inner();
+            if resp.result.as_ref().map(|r| r.status.as_str()) != Some("OK") {
+                return Err(format!("trigger rejected: {:?}", resp.result));
+            }
+            let migration_id = resp.migration_id;
+            let deadline = tokio::time::Instant::now() + MIGRATION_TIMEOUT;
+            loop {
+                let status =
+                    chv_stord_api::chv_stord_api::storage_service_server::StorageService::get_disk_migration_status(
+                        &svc,
+                        Request::new(chv_stord_api::chv_stord_api::GetDiskMigrationStatusRequest {
+                            migration_id: migration_id.clone(),
+                        }),
+                    )
+                    .await
+                    .map_err(|e| format!("status RPC failed: {e}"))?
+                    .into_inner();
+                assert_ne!(
+                    status.phase,
+                    chv_stord_api::chv_stord_api::get_disk_migration_status_response::Phase::Failed
+                        as i32,
+                    "migration failed before the pause-first gate: {}",
+                    status.error_message
+                );
+                if status.phase
+                    == chv_stord_api::chv_stord_api::get_disk_migration_status_response::Phase::PausedPreCopy
+                        as i32
+                {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "sender never reached PausedPreCopy"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // Hand the migration id to the test, then stay alive until the
+            // test kills this runtime abruptly at the pause gate.
+            ready_tx.send(migration_id.clone()).unwrap();
+            let _ = kill_rx.await;
+            Ok(())
+        })
+    });
+
+    let migration_id = tokio::task::spawn_blocking(move || ready_rx.recv().unwrap())
+        .await
+        .unwrap();
+
+    // Mid-transfer evidence: the destination has a Receiving journal record
+    // and a partial receiving volume on disk.
+    let dest_records = dest_journal.load_all().await.unwrap();
+    assert_eq!(
+        dest_records.len(),
+        1,
+        "destination must own one receiving journal record"
+    );
+    match &dest_records[0] {
+        chv_stord_core::migration::journal::JournalRecord::Destination(record) => {
+            assert_eq!(
+                record.phase,
+                chv_stord_core::migration::journal::DestinationPhase::Receiving
+            );
+            assert_eq!(record.handle, "local-vol-restart-vol-restart.img");
+        }
+        other => panic!("expected destination record, got {other:?}"),
+    }
+    assert!(
+        dest_path.exists(),
+        "destination must have created the partial receiving volume"
+    );
+
+    // Kill the source stord runtime while the sender is parked at the pause
+    // gate (no graceful cleanup).
+    kill_tx.send(()).unwrap();
+    source_thread
+        .await
+        .expect("source thread must not panic")
+        .expect("source thread must succeed");
+
+    // Destination receiver observes dropped stream and cleans its partial
+    // volume + journal without waiting for a restart.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let records = dest_journal.load_all().await.unwrap();
+        if !dest_path.exists() && records.is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "destination partial volume/journal were not cleaned after source death \
+             (exists={}, records={})",
+            dest_path.exists(),
+            records.len()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Restarted stord rehydrates the active source checkpoint as Failed.
+    let restarted_backend = Arc::new(LocalFileBackend::new(src_dir.path().to_path_buf()));
+    let restarted = chv_stord_core::handlers::StorageServiceImpl::new(
+        restarted_backend.clone(),
+        Arc::new(chv_stord_core::session::SessionTable::new()),
+        Arc::new(chv_observability::Metrics::new()),
+        src_dir.path().to_path_buf(),
+        vec!["local".to_string()],
+        vec![],
+        vec![],
+        vec![],
+        Some(sender_tls(&ca)),
+    );
+    let recovered = restarted
+        .recover_migrations()
+        .await
+        .expect("source journal recovery must succeed");
+    assert_eq!(recovered, 1, "one active source task must be recovered");
+
+    let status =
+        chv_stord_api::chv_stord_api::storage_service_server::StorageService::get_disk_migration_status(
+            &restarted,
+            Request::new(chv_stord_api::chv_stord_api::GetDiskMigrationStatusRequest {
+                migration_id: migration_id.clone(),
+            }),
+        )
+        .await
+        .expect("status must be served after restart")
+        .into_inner();
+    assert_eq!(
+        status.phase,
+        chv_stord_api::chv_stord_api::get_disk_migration_status_response::Phase::Failed as i32,
+        "interrupted active task must be reported Failed immediately"
+    );
+    assert!(
+        !status.needs_vm_pause,
+        "failed recovered task must not request a pause that can never be released"
+    );
+    assert!(
+        status.error_message.contains("stord restarted"),
+        "error must explain the restart: {}",
+        status.error_message
+    );
+    assert_eq!(
+        status.total_bytes, BLOCK,
+        "identity/checkpoint metadata must survive the restart"
+    );
+
+    // Agent-style poller: a Failed status immediately resumes the paused VM
+    // (no waiting for the control-plane reaper).
+    let mut vm_paused = true;
+    if status.phase
+        == chv_stord_api::chv_stord_api::get_disk_migration_status_response::Phase::Failed as i32
+    {
+        vm_paused = false;
+    }
+    assert!(!vm_paused, "source VM must be resumed on fast-fail");
+
+    // A resume-all racing the terminal recovery is a benign no-op.
+    let resume =
+        chv_stord_api::chv_stord_api::storage_service_server::StorageService::resume_disk_migration(
+            &restarted,
+            Request::new(chv_stord_api::chv_stord_api::ResumeDiskMigrationRequest {
+                migration_id: migration_id.clone(),
+                vm_paused: true,
+            }),
+        )
+        .await
+        .expect("resume must be served")
+        .into_inner();
+    assert_eq!(
+        resume.result.expect("resume result present").status,
+        "OK",
+        "resume on a recovered terminal task must be a benign no-op"
+    );
+
+    // The durable source record itself is now terminal Failed with an
+    // advanced generation.
+    let source_records = src_journal.load_all().await.unwrap();
+    let source_failed = source_records
+        .iter()
+        .find_map(|record| match record {
+            chv_stord_core::migration::journal::JournalRecord::Source(source)
+                if source.migration_id == migration_id =>
+            {
+                Some(source)
+            }
+            _ => None,
+        })
+        .expect("source journal record must exist after recovery");
+    assert_eq!(
+        source_failed.phase,
+        chv_stord_core::migration::journal::JournalPhase::Failed
+    );
+    assert!(
+        source_failed.generation >= 2,
+        "recovery must persist a new generation, got {}",
+        source_failed.generation
+    );
+    assert!(!source_failed.needs_vm_pause);
+
+    // Second restart rehydrates the terminal record without rewriting it.
+    let second_backend = Arc::new(LocalFileBackend::new(src_dir.path().to_path_buf()));
+    let second = chv_stord_core::handlers::StorageServiceImpl::new(
+        second_backend.clone(),
+        Arc::new(chv_stord_core::session::SessionTable::new()),
+        Arc::new(chv_observability::Metrics::new()),
+        src_dir.path().to_path_buf(),
+        vec!["local".to_string()],
+        vec![],
+        vec![],
+        vec![],
+        Some(sender_tls(&ca)),
+    );
+    assert_eq!(second.recover_migrations().await.unwrap(), 1);
+    let second_status =
+        chv_stord_api::chv_stord_api::storage_service_server::StorageService::get_disk_migration_status(
+            &second,
+            Request::new(chv_stord_api::chv_stord_api::GetDiskMigrationStatusRequest {
+                migration_id: migration_id.clone(),
+            }),
+        )
+        .await
+        .expect("status must be served after second restart")
+        .into_inner();
+    assert_eq!(second_status.phase, status.phase);
+    assert_eq!(second_status.error_message, status.error_message);
+    let source_records_after_second = src_journal.load_all().await.unwrap();
+    let source_failed_after_second = source_records_after_second
+        .iter()
+        .find_map(|record| match record {
+            chv_stord_core::migration::journal::JournalRecord::Source(source)
+                if source.migration_id == migration_id =>
+            {
+                Some(source)
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        source_failed_after_second.generation, source_failed.generation,
+        "terminal rehydration must not bump the generation"
+    );
+
+    // Retry the same volume on the restarted stord: the destination partial
+    // volume/journal are gone, so a fresh trigger succeeds end-to-end.
+    let handle = open_source_volume(&second_backend, "vol-restart", "vol-restart.img", BLOCK).await;
+    second.sessions().upsert(chv_stord_core::session::Session {
+        volume_id: "vol-restart".to_string(),
+        vm_id: None,
+        attachment_handle: handle.clone(),
+        export_kind: "raw".to_string(),
+        export_path: src_dir
+            .path()
+            .join("vol-restart.img")
+            .to_string_lossy()
+            .to_string(),
+        runtime_status: "open".to_string(),
+        backend_class: "local".to_string(),
+    });
+    let retry = chv_stord_api::chv_stord_api::storage_service_server::StorageService::trigger_disk_migration(
+        &second,
+        Request::new(chv_stord_api::chv_stord_api::TriggerDiskMigrationRequest {
+            meta: None,
+            volume_id: "vol-restart".to_string(),
+            attachment_handle: handle,
+            dest_endpoint: format!("https://{addr}"),
+            pause_first: false,
+            migration_authorization: migration_token("vol-restart", BLOCK),
+        }),
+    )
+    .await
+    .expect("retry trigger must be served")
+    .into_inner();
+    assert_eq!(
+        retry.result.as_ref().map(|r| r.status.as_str()),
+        Some("OK"),
+        "retry must start after partial destination cleanup"
+    );
+    let retry_id = retry.migration_id;
+    assert_ne!(
+        retry_id, migration_id,
+        "retry must use a fresh migration id"
+    );
+    let deadline = tokio::time::Instant::now() + MIGRATION_TIMEOUT;
+    let mut resumed = false;
+    loop {
+        let retry_status =
+            chv_stord_api::chv_stord_api::storage_service_server::StorageService::get_disk_migration_status(
+                &second,
+                Request::new(chv_stord_api::chv_stord_api::GetDiskMigrationStatusRequest {
+                    migration_id: retry_id.clone(),
+                }),
+            )
+            .await
+            .expect("retry status must be served")
+            .into_inner();
+        if retry_status.needs_vm_pause && !resumed {
+            let resume = chv_stord_api::chv_stord_api::storage_service_server::StorageService::resume_disk_migration(
+                &second,
+                Request::new(chv_stord_api::chv_stord_api::ResumeDiskMigrationRequest {
+                    migration_id: retry_id.clone(),
+                    vm_paused: true,
+                }),
+            )
+            .await
+            .expect("retry resume must be served")
+            .into_inner();
+            assert_eq!(resume.result.unwrap().status, "OK");
+            resumed = true;
+        }
+        if retry_status.phase
+            == chv_stord_api::chv_stord_api::get_disk_migration_status_response::Phase::Completed
+                as i32
+        {
+            break;
+        }
+        assert_ne!(
+            retry_status.phase,
+            chv_stord_api::chv_stord_api::get_disk_migration_status_response::Phase::Failed as i32,
+            "retry failed: {}",
+            retry_status.error_message
+        );
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "retry migration did not complete before timeout"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        std::fs::read(&dest_path).expect("verified retry destination must exist"),
+        expected,
+        "retried migration must produce the source bytes"
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if dest_journal.load_all().await.unwrap().is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "verified destination journal record must be retired"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}

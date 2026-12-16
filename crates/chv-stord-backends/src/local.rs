@@ -2564,14 +2564,30 @@ impl StorageBackend for LocalFileBackend {
                     }));
                 }
             };
-            file.set_len(size_bytes).map_err(|e| {
-                capacity_exhausted_error("", "failed to size receiving volume", &e).unwrap_or_else(
-                    || ChvError::Io {
-                        path: dest_clone.display().to_string(),
-                        source: e,
-                    },
-                )
-            })?;
+            if let Err(e) = file.set_len(size_bytes) {
+                drop(file);
+                // `create_new` proved this path did not exist and the file
+                // descriptor is ours; remove the half-created carrier before
+                // returning so a failed create cannot leave a partial volume
+                // that blocks retries or confuses restart recovery.
+                let cleanup = std::fs::remove_file(&dest_clone);
+                if let Err(cleanup_error) = cleanup {
+                    if cleanup_error.kind() != std::io::ErrorKind::NotFound {
+                        tracing::warn!(
+                            path = %dest_clone.display(),
+                            error = %cleanup_error,
+                            "failed to remove partially created receiving volume after set_len failure"
+                        );
+                    }
+                }
+                return Err(
+                    capacity_exhausted_error("", "failed to size receiving volume", &e)
+                        .unwrap_or_else(|| ChvError::Io {
+                            path: dest_clone.display().to_string(),
+                            source: e,
+                        }),
+                );
+            }
             Ok(())
         })
         .await

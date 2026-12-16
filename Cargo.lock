@@ -1647,6 +1647,7 @@ dependencies = [
  "chv-stord-backends",
  "crc32fast",
  "dashmap",
+ "http-body-util",
  "hyper-util",
  "libc",
  "metrics",
