@@ -529,6 +529,21 @@ pub async fn build_service(
             None => BackupRepository::new(pool.clone()),
         },
     };
+    // Per-node control-plane -> agent credentials (#1054, ADR-029 §6). Same
+    // fail-closed encryption key resolution as backups: an unavailable key
+    // makes credential issuance fail before a bootstrap token is consumed.
+    let node_agent_credential_repo = match credential_encryption_key.as_deref() {
+        Some(key) => {
+            chv_controlplane_store::NodeAgentCredentialRepository::new_with_key(pool.clone(), key)
+        }
+        None => match credential_encryption_key_file.as_deref() {
+            Some(path) => chv_controlplane_store::NodeAgentCredentialRepository::new_with_key_file(
+                pool.clone(),
+                path,
+            ),
+            None => chv_controlplane_store::NodeAgentCredentialRepository::new(pool.clone()),
+        },
+    };
     let topology_repo = chv_controlplane_store::TopologyRepository::new(pool.clone());
     let vtep_repo = VtepRepository::new(pool.clone());
 
@@ -546,7 +561,9 @@ pub async fn build_service(
         // every pooled reuse; an unreadable denylist fails closed (ADR-029 §3).
         .with_certificate_revocations(Some(
             chv_controlplane_store::CertificateRevocationRepository::new(pool.clone()),
-        ));
+        ))
+        .with_node_agent_credentials(Some(node_agent_credential_repo.clone()))
+        .with_deployment_topology(config.deployment.topology);
 
     // E09 §5.7: parsed once at startup; unset stays valid and refuses every
     // shared-storage migration at preflight (fail closed). Shared by the
@@ -873,7 +890,8 @@ pub async fn build_service(
     .with_deployment_topology(config.deployment.topology)
     .with_certificate_revocations(
         chv_controlplane_store::CertificateRevocationRepository::new(pool.clone()),
-    );
+    )
+    .with_node_agent_credentials(node_agent_credential_repo.clone());
     let inventory_service = InventoryServiceImplementation::new(
         node_repo.clone(),
         vtep_repo.clone(),

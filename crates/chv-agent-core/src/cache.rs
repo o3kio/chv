@@ -652,6 +652,11 @@ pub struct NodeCache {
     /// Private key for `server_certificate_path`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_private_key_path: Option<String>,
+    /// Path to the mode-0600 per-node credential file inside the live
+    /// identity generation (#1054). Only the path is cached; the secret is
+    /// never written to `cache.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_credential_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_certificate_rotation_unix_ms: Option<i64>,
     pub vm_generations: HashMap<String, String>,
@@ -740,6 +745,7 @@ impl NodeCache {
             ca_path: None,
             server_certificate_path: None,
             server_private_key_path: None,
+            node_credential_path: None,
             last_certificate_rotation_unix_ms: None,
             vm_generations: HashMap::new(),
             volume_generations: HashMap::new(),

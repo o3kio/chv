@@ -22,13 +22,67 @@ pub const ACK_STATUS_FAILED: &str = "failed";
 /// Defined once so the BFF mint path and the agent validator cannot drift.
 pub const CONSOLE_AUDIENCE: &str = "chv:console";
 
-/// Application-layer credential the control plane presents on the
-/// control-plane → agent hop. The transport is a local Unix-domain socket
-/// (0600); this metadata key carries the control plane's agent bearer
-/// token, which the agent validates before any handler runs. See
-/// `docs/ARCHITECTURE.md` and
-/// `docs/runbooks/agent-auth-and-secret-rotation.md`.
+/// Legacy shared application-layer credential the control plane presents on
+/// the control-plane → agent hop. Retained only for single-host
+/// backward compatibility with agents/control planes that predate #1054.
+/// New and multi-host paths use the per-node credential metadata below.
 pub const NODE_AUTH_METADATA_KEY: &str = "x-chv-agent-token";
+
+/// Per-node control-plane → agent credential headers (#1054, ADR-029 §6).
+///
+/// The credential is bound to one node id and an audience
+/// (`chv:agent:<node_id>`) and is rotated/revoked per node. Only the opaque
+/// credential id and node/audience/epoch metadata are safe for audit; the
+/// secret header is never logged or recorded.
+pub const NODE_CREDENTIAL_ID_METADATA_KEY: &str = "x-chv-node-credential-id";
+pub const NODE_CREDENTIAL_SECRET_METADATA_KEY: &str = "x-chv-node-credential-secret";
+pub const NODE_CREDENTIAL_NODE_METADATA_KEY: &str = "x-chv-node-credential-node";
+pub const NODE_CREDENTIAL_AUDIENCE_METADATA_KEY: &str = "x-chv-node-credential-audience";
+pub const NODE_CREDENTIAL_EPOCH_METADATA_KEY: &str = "x-chv-node-credential-epoch";
+
+/// Audience bound to a node's agent credential. Domain-separates node A's
+/// credential from node B's even before the per-node id check.
+pub fn node_agent_audience(node_id: &str) -> String {
+    format!("chv:agent:{node_id}")
+}
+
+/// Generate a 256-bit opaque per-node credential secret (64 lowercase hex
+/// characters). Returned to the node exactly once at enrollment/rotation.
+pub fn gen_node_agent_credential_secret() -> String {
+    use rand::RngExt;
+    let bytes: [u8; 32] = rand::rng().random();
+    hex::encode(bytes)
+}
+
+/// Generate an opaque per-node credential identifier (128-bit hex).
+pub fn gen_node_agent_credential_id() -> String {
+    format!("chv-cred-{}", gen_resource_id())
+}
+
+/// Runtime per-node credential metadata (including the secret).
+///
+/// `Debug` redacts the secret so accidental tracing of this value cannot leak
+/// it. Callers must never include `secret` in logs, argv, or audit rows.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NodeAgentCredential {
+    pub credential_id: String,
+    pub secret: String,
+    pub node_id: String,
+    pub audience: String,
+    pub epoch: u64,
+}
+
+impl std::fmt::Debug for NodeAgentCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodeAgentCredential")
+            .field("credential_id", &self.credential_id)
+            .field("secret", &"<redacted>")
+            .field("node_id", &self.node_id)
+            .field("audience", &self.audience)
+            .field("epoch", &self.epoch)
+            .finish()
+    }
+}
 
 /// gRPC request metadata marker a control plane sets on a legacy-mode volume
 /// copy dispatch (`SnapshotVolume` / `CloneVolume` / `RestoreVolume`) after it

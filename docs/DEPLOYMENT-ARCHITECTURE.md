@@ -230,6 +230,21 @@ supported deployment envelope.
   `AgentServer::serve_tcp` serves the listener. A multi-host topology requires
   this path; a failed TCP dial never falls back to a local socket.
 
+Both paths authenticate the application layer with a per-node agent credential
+(#1054, [ADR-029](specs/adr/029-multi-host-dispatch.md) §6.2): enrollment and
+certificate rotation issue a high-entropy credential bound to the target node
+id and audience `chv:agent:<node_id>`. The control plane stores only encrypted
+ciphertext (`node_agent_credentials`, protected by the credential-encryption
+key) and resolves the active credential before connecting or reusing a pooled
+channel; the agent persists it as `node-credential.json` (mode `0600`) inside
+the identity generation and checks id, secret, node, audience, and epoch in
+constant time. Rotation/revocation of one node changes its credential id and
+evicts only that node's pooled channel; missing, stale, revoked,
+wrong-audience, malformed, or undecryptable credentials fail closed. Multi-host
+enrollment/dispatch requires the per-node credential and never sends the legacy
+shared `x-chv-agent-token`; that token is a single-host compatibility fallback
+only for nodes/agents with no per-node credential.
+
 The Unix path remains the qualified single-host mechanism. The TCP path makes
 remote agents reachable when the multi-host topology is explicitly configured;
 it is **[CODE-SUPPORTED, UNQUALIFIED]**, not a supported deployment profile.
@@ -238,13 +253,17 @@ it is **[CODE-SUPPORTED, UNQUALIFIED]**, not a supported deployment profile.
 
 [ADR-029](specs/adr/029-multi-host-dispatch.md)'s `NodeEndpoint` resolver
 (`Unix { path }` | `Tcp { host, port, server_name }`), learned endpoints,
-per-node client/server identities, generation-fenced pooled clients, and
-optional agent TCP listener are implemented. E01 records enrollment,
-inventory, rotation, revocation, endpoint-generation eviction,
-control-plane restart, partition, and node-reboot scenarios on nested KVM,
-including the package-installed three-node lane. E13 still owns
-`MULTI-HOST-VERIFIED`; no qualification or support claim follows from these
-labs.
+per-node client/server identities, per-node agent credentials (#1054),
+generation-fenced pooled clients, and optional agent TCP listener are
+implemented. E01 records enrollment, inventory, rotation, revocation,
+endpoint-generation eviction, control-plane restart, partition, and
+node-reboot scenarios on nested KVM, including the package-installed
+three-node lane. #1054 adds unit/integration evidence for credential binding
+(node A rejected by node B), encrypted storage and migration, rotation and
+revocation isolation, pooled-channel eviction, audit allowlist evidence, and
+BFF revocation paths; it is not separate-host qualification evidence. E13 still
+owns `MULTI-HOST-VERIFIED`; no qualification or support claim follows from these
+labs or tests.
 
 ### 3.4 Certificate and identity model
 
@@ -254,15 +273,20 @@ labs.
 | Node certificates | Issued by the control plane at enrollment; subject `CN = <node_id>`; serial recorded in the nodes table | `crates/chv-controlplane-service/src/enrollment.rs`; `peer_identity.rs` |
 | Enrollment client cert | Pre-placed by the operator/installer at `/run/chv/agent/agent.crt` (+ key), with `CN`/`DNS` = the node id; used only for the EnrollNode handshake | `scripts/install.sh` `generate_certs`; `scripts/quick-install.sh` `generate_certs`; m4.1 harness invariants |
 | Steady-state agent TLS | Managed generation under `/var/lib/chv/agent/identity/<generation>/` (`client.crt`/`client.key`/`ca.crt`, node-server pair); the cache points at it and `identity/current` is the commit pointer. The old flat `runtime_dir/agent.crt` is a read-only legacy fallback | `docs/examples/agent.toml`; [multi-host PKI](runbooks/multi-host-pki.md) §4 |
+| Per-node agent credential | Minted at enrollment and atomically rotated with node certificates; opaque 32-byte secret bound to `node_id` + audience `chv:agent:<node_id>` and monotonic per-node epoch; returned once; control plane stores encrypted ciphertext (`node_agent_credentials`), agent stores `node-credential.json` mode `0600` in the identity generation; revoked per node | #1054; `crates/chv-controlplane-store/src/node_agent_credentials.rs`; `cmd/chv-agent/src/identity.rs`; migration `0100_node_agent_credentials.sql` |
 | Bootstrap token | One-time; minted/rotated over loopback `/internal/bootstrap-token` | `scripts/install.sh:3300-3306` (mint), `:3466-3476` (API seed); m4.1 asserts single consumption |
 | Peer identity enforcement | stord↔stord migration peers authenticate by certificate identity; negative cases fail closed with zero bytes leaving the source | [m4.6](evidence/production-readiness/v0.3.0-rc1/04-real-host-qualification/m4.6-migration.md) |
 
 **Multi-host identity (ADR-029 P1, implemented):** the TCP transport uses split
 node identities (`node-client` / `node-server`), a dedicated control-plane
 client CA for CP→agent dispatch, explicit EKUs, and an IP SAN for the
-advertised endpoint. These credentials and their rotation/revocation behavior
-are code-supported and lab-exercised, not qualified or supported. The Unix
-path retains the local bearer-token and `SO_PEERCRED` model described above.
+advertised endpoint. Both Unix and TCP dispatch also carry the per-node agent
+credential (#1054); multi-host requires it and refuses the legacy shared
+bearer token. These credentials and their rotation/revocation behavior are
+code-supported and lab-exercised (transport) or unit/integration-tested
+(per-node credentials), not qualified or supported. The Unix path retains
+`SO_PEERCRED` and accepts the legacy shared token only as a single-host
+compatibility fallback for nodes/agents without a per-node credential.
 
 ## 4. Security-provisioning model
 
@@ -280,9 +304,12 @@ Additional provisioning facts:
   harness asserts its absence (m4.1).
 - The credential-encryption key lives in `/etc/chv/encryption.key` (mode
   `0600`, owned by the service user; `/etc/chv/encryption.env` is a pointer
-  shim). It is minted once by postinstall and never regenerated. The old
-  `CHV_JWT_SECRET` fallback was removed in #336; hosts that used it must set
-  the key file to the old JWT secret value or re-enter credentials.
+  shim). It is minted once by postinstall and never regenerated. It encrypts
+  stored backup S3/NetBox secrets and per-node agent credentials (#1054). The
+  old `CHV_JWT_SECRET` fallback was removed in #336; hosts that used it must
+  set the key file to the old JWT secret value or re-enter credentials. A
+  missing/unusable key makes enrollment/rotation fail closed before a bootstrap
+  token is consumed or certificates are minted.
 - Authority mode: every shipped configuration surface selects
   `authority_mode = "core-managed"` (single durable CellHV Core authority).
   The reference-only `packaging/config/chv.yaml` now matches (`core-managed`,
@@ -409,15 +436,15 @@ supported deployment envelope remains single-host.**
 
 | Aspect | Statement |
 |---|---|
-| Transport | CP→agent dispatch uses a learned `NodeEndpoint::Tcp` and `NodeClient::connect_tcp` over mTLS; the agent loads its managed node-server identity and serves `AgentServer::serve_tcp`. Multi-host topology requires TCP and refuses Unix fallback (§3.3). |
+| Transport | CP→agent dispatch uses a learned `NodeEndpoint::Tcp` and `NodeClient::connect_tcp` over mTLS; the agent loads its managed node-server identity and serves `AgentServer::serve_tcp`. Multi-host topology requires TCP and refuses Unix fallback (§3.3). Dispatch also requires the per-node agent credential (#1054) and never sends the legacy shared token. |
 | The packaging blocker | Resolved: `chv-node` no longer depends on `chv-controlplane`, so a node-only host does not install a control plane (decision D2). |
-| What IS code-supported | Token-gated enrollment, per-node client/server identities, certificate rotation and revocation, endpoint advertisement and generation-fenced pooled clients, the CP management listener, and CP→agent TCP dispatch. |
+| What IS code-supported | Token-gated enrollment, per-node client/server identities, per-node agent credentials with node/audience binding and isolated rotation/revocation, certificate rotation and revocation, endpoint advertisement and generation-fenced pooled clients, the CP management listener, and CP→agent TCP dispatch. |
 | Lab evidence | [E01](evidence/cluster-1.0/E01-transport.md) records a five-node nested-KVM lane. The [2026-12-15 package-installed three-node lane](evidence/cluster-1.0/2026-12-15-e01-three-node-transport.md) re-exercised rotation, endpoint-generation eviction, CP restart, partition, node reboot, and revocation/re-enrollment. Both are lab-only and make no qualification claim. |
 | What IS documented | Multi-node serial-console routing via nginx (`agent_ws_address` direct mode, or the proxied `/ws/vms/{node_id}` map) — [DEPLOYMENT.md](DEPLOYMENT.md) "Multi-Node WebSocket Console Routing". |
 | Declaration | MULTI-HOST-VERIFIED is **unprovable** on the qualification infrastructure (declaration §5); multi-host migration and multi-node network semantics are not claimed. E13 owns bare-metal multi-host qualification. |
 | Posture | **Code-supported, unqualified, and not a supported deployment profile.** E01 does not promote the tier. The [current release status](release/current-status.md) records that the E01 package-installed three-node lane has run as Stage 1.3 lab evidence; the remaining Stage 1.3 lanes (E07, E04, E03 three-node, E08/#893, E09 three-node, #480) have not run on the Phase 1 tree. E07 and E04 have earlier partial lab records at `1d9f56a5`, and #480 has a later partial smoke record at `6f7c0d36`; those are lab evidence, not the outstanding Stage 1.3 runs. E03 three-node, E08/#893, and E09 three-node remain unrun. E01 lab evidence must not be recast as those lanes or as qualification. |
 | Options | Decision **D1** (and D2). D1 selected the ADR-029 transport design; D2 (the `chv-node` dependency) is resolved independently. |
-| Accepted design / implementation | [ADR-029](specs/adr/029-multi-host-dispatch.md) (ratified 2026-11-03) selected opt-in agent TCP gRPC with mandatory mTLS, split node identities, a dedicated control-plane client CA, learned endpoints, and a CP gRPC management bind. E01 ([#863](https://github.com/o3kio/chv/issues/863)) implemented that transport; the qualification tier is unchanged. |
+| Accepted design / implementation | [ADR-029](specs/adr/029-multi-host-dispatch.md) (ratified 2026-11-03) selected opt-in agent TCP gRPC with mandatory mTLS, split node identities, a dedicated control-plane client CA, learned endpoints, and a CP gRPC management bind. E01 ([#863](https://github.com/o3kio/chv/issues/863)) implemented that transport; #1054 implemented per-node agent credentials and isolated rotation/revocation. The qualification tier is unchanged. |
 
 ### UC-7 — Multi-host stretched-L2 fabric (VXLAN over WireGuard)
 
@@ -545,7 +572,7 @@ is not supported.
 | Backup/restore | [UNSUPPORTED/ABSENT] | **Hard-fenced (`501 NOT_IMPLEMENTED`).** No execution engine or restore validation exists; tenant-data backup is the operator's responsibility. | Declaration §3; this document §5 UC-9 |
 | Upgrade | [CI-VERIFIED] | Package upgrade (deb/rpm) is CI-verified; migrations are forward-only and **downgrade is unsupported**. Rolling node upgrade is absent (ADR-007 is not implemented). Fresh-host install/upgrade/uninstall is container-verified, not bare-metal. Per-RC history is in the [release history](release/history.md). | §6; `scripts/package/lifecycle-{deb,rpm}.sh`; [package contract](release/package-contract.md); [rc history](release/history.md) |
 | Scale | [UNSUPPORTED/ABSENT] | **No concurrency, density, throughput, or requests-per-second claim.** M4.8 numbers are baselines on the qualification host only. | m4.8; m4.9 §3 |
-| Multi-host | [CODE-SUPPORTED, UNQUALIFIED] | **Not a supported deployment profile.** ADR-029 P1 TCP/mTLS transport is implemented and lab-exercised (E01, including a package-installed three-node lane), but it is not `MULTI-HOST-VERIFIED`, field-qualified, or a support claim. | §3.3, §5 UC-6; [ADR-029](specs/adr/029-multi-host-dispatch.md); [E01 three-node lane](evidence/cluster-1.0/2026-12-15-e01-three-node-transport.md) |
+| Multi-host | [CODE-SUPPORTED, UNQUALIFIED] | **Not a supported deployment profile.** ADR-029 P1 TCP/mTLS transport is implemented and lab-exercised (E01, including a package-installed three-node lane), and per-node agent credential binding/rotation/revocation (#1054) is implemented with unit/integration tests, but multi-host is not `MULTI-HOST-VERIFIED`, field-qualified, or a support claim. | §3.3, §5 UC-6; [ADR-029](specs/adr/029-multi-host-dispatch.md); [E01 three-node lane](evidence/cluster-1.0/2026-12-15-e01-three-node-transport.md) |
 | Volvisor | [DESIGN-ONLY] | ADR-028 selects Volvisor as the future storage authority; runtime integration is pending. The qualified storage path remains `chv-stord`. | [ADR-028](specs/adr/028-volvisor-storage-orchestration.md) |
 | Hardware minimums | [UNSUPPORTED/ABSENT] | **No qualified minimum.** [DEPLOYMENT.md](DEPLOYMENT.md)'s "Minimum 4 cores, 8 GB RAM, 50 GB disk" is an unevidenced recommendation. ADR-011's "approximately 20 nodes" is a design target, not a qualified scale claim. | This document; [DEPLOYMENT.md](DEPLOYMENT.md) Prerequisites; ADR-011 |
 

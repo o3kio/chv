@@ -210,7 +210,9 @@ a key. Do not rely on auto-generation.
 
 If you configure `[secrets]`, the control plane needs `user_jwt`, `console_jwt`,
 and `agent_auth_token`; the agent needs the same `console_jwt` and
-`agent_auth_token`.
+`agent_auth_token`. `agent_auth_token` is the legacy shared compatibility token;
+per-node agent credentials (#1054) are issued automatically at enrollment and
+persisted `0600` in the agent identity generation.
 
 #### 3. Agent control-plane address
 

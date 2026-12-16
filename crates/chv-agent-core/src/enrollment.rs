@@ -19,6 +19,10 @@ pub struct BootstrapResponse {
     pub ca_pem: Vec<u8>,
     pub server_certificate_pem: Vec<u8>,
     pub server_private_key_pem: Vec<u8>,
+    /// Per-node control-plane -> agent credential issued once with this
+    /// enrollment (#1054). `None` when talking to a control plane that
+    /// predates per-node credentials (single-host legacy compatibility).
+    pub node_credential: Option<chv_common::NodeAgentCredential>,
 }
 
 /// Both identities rotated in one commit. `server_*` is empty when the control
@@ -29,6 +33,39 @@ pub struct RotatedCertificate {
     pub ca_pem: Vec<u8>,
     pub server_certificate_pem: Vec<u8>,
     pub server_private_key_pem: Vec<u8>,
+    /// Fresh per-node agent credential rotated atomically with the certs
+    /// (#1054). `None` from a legacy control plane.
+    pub node_credential: Option<chv_common::NodeAgentCredential>,
+}
+
+/// Convert the additive per-node credential fields from a proto response.
+/// All-or-nothing: a partially populated response is refused rather than
+/// silently downgrading the node to the legacy shared token.
+fn node_credential_from_proto(
+    credential_id: String,
+    secret: String,
+    audience: String,
+    epoch: u64,
+) -> Result<Option<chv_common::NodeAgentCredential>, ChvError> {
+    if credential_id.is_empty() && secret.is_empty() && audience.is_empty() && epoch == 0 {
+        return Ok(None);
+    }
+    if credential_id.trim().is_empty()
+        || secret.trim().is_empty()
+        || audience.trim().is_empty()
+        || epoch == 0
+    {
+        return Err(ChvError::Internal {
+            reason: "control plane returned a partial or malformed node credential".to_string(),
+        });
+    }
+    Ok(Some(chv_common::NodeAgentCredential {
+        credential_id,
+        secret,
+        node_id: String::new(),
+        audience,
+        epoch,
+    }))
 }
 
 /// Whether the enrollment dial must speak TLS. A trust anchor or a client
@@ -147,6 +184,24 @@ impl EnrollmentClient {
                 reason: result.human_summary,
             });
         }
+        let mut node_credential = node_credential_from_proto(
+            inner.node_credential_id,
+            inner.node_credential_secret,
+            inner.node_credential_audience,
+            inner.node_credential_epoch,
+        )?;
+        if let Some(credential) = node_credential.as_mut() {
+            let expected_audience = chv_common::node_agent_audience(&inner.issued_node_id);
+            if credential.audience != expected_audience {
+                return Err(ChvError::Internal {
+                    reason: format!(
+                        "control plane issued a node credential for audience {:?}, expected {:?}",
+                        credential.audience, expected_audience
+                    ),
+                });
+            }
+            credential.node_id = inner.issued_node_id.clone();
+        }
         Ok(BootstrapResponse {
             node_id: inner.issued_node_id,
             certificate_pem: inner.certificate_pem,
@@ -154,6 +209,7 @@ impl EnrollmentClient {
             ca_pem: inner.ca_pem,
             server_certificate_pem: inner.server_certificate_pem,
             server_private_key_pem: inner.server_private_key_pem,
+            node_credential,
         })
     }
 
@@ -180,12 +236,31 @@ impl EnrollmentClient {
                 reason: result.human_summary,
             });
         }
+        let mut node_credential = node_credential_from_proto(
+            inner.node_credential_id,
+            inner.node_credential_secret,
+            inner.node_credential_audience,
+            inner.node_credential_epoch,
+        )?;
+        if let Some(credential) = node_credential.as_mut() {
+            let expected_audience = chv_common::node_agent_audience(node_id);
+            if credential.audience != expected_audience {
+                return Err(ChvError::Internal {
+                    reason: format!(
+                        "control plane issued a rotated node credential for audience {:?}, expected {:?}",
+                        credential.audience, expected_audience
+                    ),
+                });
+            }
+            credential.node_id = node_id.to_string();
+        }
         Ok(RotatedCertificate {
             certificate_pem: inner.certificate_pem,
             private_key_pem: inner.private_key_pem,
             ca_pem: inner.ca_pem,
             server_certificate_pem: inner.server_certificate_pem,
             server_private_key_pem: inner.server_private_key_pem,
+            node_credential,
         })
     }
 
@@ -282,6 +357,11 @@ mod tests {
                 ca_pem: b"ca-pem".to_vec(),
                 server_certificate_pem: b"server-cert-pem".to_vec(),
                 server_private_key_pem: b"server-key-pem".to_vec(),
+                node_credential_id: "chv-cred-0123456789abcdef0123456789abcdef".to_string(),
+                node_credential_secret:
+                    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
+                node_credential_audience: "chv:agent:node-123".to_string(),
+                node_credential_epoch: 1,
             }))
         }
 
@@ -303,6 +383,11 @@ mod tests {
                 ca_pem: b"rotated-ca".to_vec(),
                 server_certificate_pem: b"rotated-server-cert".to_vec(),
                 server_private_key_pem: b"rotated-server-key".to_vec(),
+                node_credential_id: "chv-cred-fedcba9876543210fedcba9876543210".to_string(),
+                node_credential_secret:
+                    "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210".to_string(),
+                node_credential_audience: "chv:agent:node-123".to_string(),
+                node_credential_epoch: 2,
             }))
         }
 
@@ -387,6 +472,14 @@ mod tests {
         assert_eq!(resp.ca_pem, b"ca-pem");
         assert_eq!(resp.server_certificate_pem, b"server-cert-pem");
         assert_eq!(resp.server_private_key_pem, b"server-key-pem");
+        let credential = resp.node_credential.expect("per-node credential");
+        assert_eq!(
+            credential.credential_id,
+            "chv-cred-0123456789abcdef0123456789abcdef"
+        );
+        assert_eq!(credential.node_id, "node-123");
+        assert_eq!(credential.audience, "chv:agent:node-123");
+        assert_eq!(credential.epoch, 1);
 
         let _ = tx.send(());
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
@@ -432,9 +525,43 @@ mod tests {
         assert_eq!(resp.ca_pem, b"rotated-ca");
         assert_eq!(resp.server_certificate_pem, b"rotated-server-cert");
         assert_eq!(resp.server_private_key_pem, b"rotated-server-key");
+        let credential = resp.node_credential.expect("rotated per-node credential");
+        assert_eq!(
+            credential.credential_id,
+            "chv-cred-fedcba9876543210fedcba9876543210"
+        );
+        assert_eq!(credential.node_id, "node-123");
+        assert_eq!(credential.audience, "chv:agent:node-123");
+        assert_eq!(credential.epoch, 2);
 
         let _ = tx.send(());
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+    }
+
+    #[test]
+    fn node_credential_proto_conversion_is_all_or_nothing() {
+        assert!(
+            node_credential_from_proto(String::new(), String::new(), String::new(), 0)
+                .expect("all-empty legacy response is valid")
+                .is_none()
+        );
+
+        for (id, secret, audience, epoch) in [
+            ("chv-cred-x", "", "chv:agent:node-123", 1),
+            ("chv-cred-x", "secret", "", 1),
+            ("", "secret", "chv:agent:node-123", 1),
+            ("chv-cred-x", "secret", "chv:agent:node-123", 0),
+            ("   ", "secret", "chv:agent:node-123", 1),
+        ] {
+            let error = node_credential_from_proto(
+                id.to_string(),
+                secret.to_string(),
+                audience.to_string(),
+                epoch,
+            )
+            .expect_err("partial/malformed credential must be refused");
+            assert!(error.to_string().contains("partial or malformed"));
+        }
     }
 
     #[tokio::test]

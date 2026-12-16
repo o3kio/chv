@@ -108,7 +108,13 @@ nwd_config_path = "/etc/chv/nwd.toml"
 # Per-purpose secrets (#662).
 [secrets]
 # console_jwt = "<same as controlplane.toml [secrets] console_jwt>"
-# agent_auth_token = "<same as controlplane.toml [secrets] agent_auth_token; one shared value for every agent behind that control plane>"
+# Legacy shared compatibility token. The per-node agent credential (#1054) is
+# issued automatically at enrollment/rotation and persisted as node-credential.json
+# (mode 0600) in the identity generation; with that credential configured the
+# agent requires per-node credential headers and never accepts this shared
+# token as a downgrade. Keep this matching during upgrades for single-host
+# compatibility with pre-#1054 control planes.
+# agent_auth_token = "<same as controlplane.toml [secrets] agent_auth_token>"
 # credential_encryption is a control-plane-only key; it is accepted here
 # for config symmetry but is not used or validated by the agent.
 

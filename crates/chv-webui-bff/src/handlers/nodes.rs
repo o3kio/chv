@@ -683,7 +683,7 @@ pub async fn revoke_node_certificate(
         })?;
 
         let outcome = repo
-            .revoke(&RevokeCertificateInput {
+            .revoke_node_certificate_serial(&RevokeCertificateInput {
                 certificate_serial: &certificate_serial,
                 node_id: node_id.as_str(),
                 reason,
@@ -697,6 +697,7 @@ pub async fn revoke_node_certificate(
         } else {
             vec![certificate_serial.clone()]
         };
+        let revoked_credential_ids = outcome.revoked_credential_ids;
         emit_revocation_audit(
             &state,
             &claims.username,
@@ -704,6 +705,7 @@ pub async fn revoke_node_certificate(
             reason,
             expires_at,
             &newly_revoked,
+            &revoked_credential_ids,
         )
         .await;
 
@@ -725,6 +727,7 @@ pub async fn revoke_node_certificate(
             "expires_at": revocation.expires_at,
             "already_revoked": outcome.already_revoked,
             "active_serial": recorded.certificate_serial,
+            "revoked_credential_ids": revoked_credential_ids,
         })));
     }
 
@@ -759,6 +762,7 @@ pub async fn revoke_node_certificate(
             reason,
             expires_at,
             std::slice::from_ref(serial),
+            &outcome.revoked_credential_ids,
         )
         .await;
     }
@@ -792,6 +796,7 @@ pub async fn revoke_node_certificate(
         "expires_at": primary.expires_at,
         "already_revoked": already_revoked,
         "active_serial": recorded.certificate_serial,
+        "revoked_credential_ids": outcome.revoked_credential_ids,
     })))
 }
 
@@ -808,11 +813,13 @@ async fn emit_revocation_audit(
     reason: &str,
     expires_at: Option<&str>,
     newly_revoked: &[String],
+    revoked_credential_ids: &[String],
 ) {
-    if newly_revoked.is_empty() {
+    if newly_revoked.is_empty() && revoked_credential_ids.is_empty() {
         return;
     }
     let serials = newly_revoked.join(", ");
+    let credential_ids = revoked_credential_ids.join(", ");
     tracing::warn!(
         target: "audit",
         user = %actor,
@@ -820,8 +827,9 @@ async fn emit_revocation_audit(
         resource_kind = "node",
         resource_id = %node_id,
         certificate_serials = %serials,
+        node_credential_ids = %credential_ids,
         reason = %reason,
-        "node certificate(s) revoked"
+        "node certificate(s) and per-node agent credential(s) revoked"
     );
 
     let event = EventAppendInput {
@@ -838,10 +846,14 @@ async fn emit_revocation_audit(
         actor_id: ActorId::new(actor.to_string()).ok(),
         requested_by: Some(actor.to_string()),
         correlation_id: None,
-        message: format!("node certificate revoked for {node_id} (serials {serials}): {reason}"),
+        message: format!(
+            "node certificate revoked for {node_id} (serials {serials}, credential ids \
+             {credential_ids}): {reason}"
+        ),
         details: Some(
             json!({
                 "certificate_serials": newly_revoked,
+                "revoked_node_credential_ids": revoked_credential_ids,
                 "reason": reason,
                 "expires_at": expires_at,
             })

@@ -256,15 +256,20 @@ The agent refuses to start when:
 | `[agent.grpc].cert_path` or `key_path` is set | only the managed identity can be rotated and revoked by the control plane |
 | `allowed_client_identity` equals this node's own id | a node must not authenticate as the control plane |
 | a TCP bind is a wildcard without `allow_wildcard_bind` | accidental exposure (ADR-029 §2.2) |
+| the persisted per-node agent credential is missing/malformed (multi-host, non-dev) | multi-host dispatch requires a #1054 node-bound credential; legacy shared-token fallback is refused |
 
 The node-server certificate used by the listener is always the **managed
 enrolled node-server identity**. Enrollment publishes the complete
-node-client/node-server/CA set as a managed generation under
+node-client/node-server/CA set plus the per-node agent credential
+(`node-credential.json`, mode `0600`, schema 1) as a managed generation under
 `{runtime_dir}/identity/<generation>/` (`client.crt`, `client.key`, `ca.crt`,
-`server.crt`, `server.key`, plus `enrollment.json`) and commits it with the
-`identity/current` pointer replace that rotation uses; startup completes that
-commit if a crash lands before the replace. Startup adoption and
-every rotation write the same layout. A fresh enrollment therefore supersedes
+`server.crt`, `server.key`, `node-credential.json`, plus `enrollment.json`)
+and commits it with the `identity/current` pointer replace that rotation uses;
+startup completes that commit if a crash lands before the replace. Startup
+adoption and every rotation write the same layout. `cache.json` records only
+the path to the credential, never its secret; the agent rejects a credential
+file that is not a regular file mode `0600` or whose node id/audience does not
+match this node. A fresh enrollment therefore supersedes
 any older generation atomically: the previous generation is demoted to
 `identity/previous`, never left able to outrank the newly issued identity. If a
 crash lands between the generation rename and that pointer replace, startup
@@ -374,8 +379,9 @@ bounded to the time between receiving the response and writing the marker.
    `control_plane_addr` (override the default `https://127.0.0.1:8443` for a
    remote CP), verifies the CP server certificate against
    `control_plane_ca_cert_path`, enrolls, and receives the node-client and
-   node-server identities. Delete the bootstrap pair after the node reports
-   `TenantReady`.
+   node-server identities plus the per-node agent credential (#1054), which it
+   persists only inside the new mode-0600 identity generation. Delete the
+   bootstrap pair after the node reports `TenantReady`.
 5. The control plane first binds the inventory's asserted `node_id` to the mTLS
    peer identity. A bootstrap credential whose CN/DNS SAN is a different node id
    is refused with `PermissionDenied` **before** the token is consumed, so the
@@ -409,6 +415,7 @@ openssl s_client -connect 192.168.122.11:9443 \
 | Credential | Mechanism | Operator action |
 |---|---|---|
 | node-client / node-server | automatic, every 12 h (`rotate_certificate_serials` CAS + denylist) | none; a successful rotation advances `agent_endpoint_generation` and atomically publishes a new identity generation, then the live listener reloads in-process. A failed rotation before the commit leaves the previous generation live and the cache unchanged; a cache-save failure after the commit keeps the new generation authoritative and is repaired at startup |
+| per-node agent credential | automatic with node certificate rotation or re-enrollment (#1054) | none; the control plane commits the fresh node/audience-bound credential atomically with the rotated serials, returns the secret once, revokes the previous epoch, and evicts only that node's pooled channel; the agent publishes it in the new identity generation (`node-credential.json`, `0600`) and switches live auth immediately. A revoked node's active credential never falls back to the legacy shared token |
 | control-plane server certificate | manual | change `--control-plane-address`/`--control-plane-dns` and rerun: the installer detects a stale SAN and reissues the leaf from the existing CA; otherwise replace `server_cert_path`/`server_key_path`, restart; agents verify on reconnect |
 | control-plane client identity | manual | replace `[agent_transport.tls].client_*`, restart; a node listener accepts the new CN-identical certificate without a config change |
 | node CA | out of scope for v1 | re-enrollment |
@@ -445,11 +452,18 @@ node-client/node-server serials, the bounded previous serials when a rotation
 recorded them (they are valid rotation proof, so leaving them live would let a
 stolen predecessor rotate), and every superseded generation in the append-only
 `node_certificate_issued_serials` history (written by enrollment and each
-successful rotation, and never deleted by re-enrollment). The set is
-deduplicated and inserted once. The BFF default
-(`chvctl node revoke-certificate <id>`, no `certificate_serial`) uses that
-containment form and emits one audit event per newly denied serial; an explicit
-`certificate_serial` keeps single-serial semantics for retiring a stale leaf.
+successful rotation, and never deleted by re-enrollment). The same containment
+transaction also retires that node's active per-node agent credential rows
+(#1054; other nodes are untouched), and the BFF records the revoked credential
+ids in the response (`revoked_credential_ids`) and audit event details
+(`revoked_node_credential_ids`). The set is deduplicated and inserted once.
+The BFF default (`chvctl node revoke-certificate <id>`, no
+`certificate_serial`) uses that containment form and emits one audit event per
+newly denied serial; an explicit `certificate_serial` keeps single-serial
+semantics for retiring a stale leaf and retires the node's active per-node
+credential atomically in the same transaction only when that serial equals the
+node's current client or server serial. A stale/previous/nonexistent serial
+denylists only that serial and leaves the healthy active credential intact.
 After a containment revocation:
 
 - every steady-state RPC from either presented leaf is refused;
@@ -634,6 +648,12 @@ The rotation contract is covered by:
 | `NODE_ENDPOINT_INVALID: … advertises unix` in a multi-host fleet | the agent was configured single-host | set `deployment.topology = "multi-host"` and `[agent.grpc]` |
 | `NODE_ENDPOINT_INVALID: node … has persisted agent_transport = unix` under `mode = "auto"` | the node row is a single-host row (or was relabelled) in a multi-host fleet | re-enroll the node with a unicast TCP advertisement; `auto` never dials a socket on multi-host |
 | `NODE_IDENTITY_REVOKED: … re-enrollment … required` | the node's current client or server serial is denylisted, or the agent presented a denylisted node-server leaf at connect/reuse | re-enroll with a fresh one-time bootstrap token (§5); the old denylist rows stay |
+| `NODE_CREDENTIAL_MISSING: … multi-host dispatch refuses the legacy shared token` | node has no active per-node credential in a multi-host fleet | re-enroll or rotate the node to issue one; verify the control plane has the credential repository and migration `0100` applied |
+| `NODE_CREDENTIAL_REVOKED: …` | the node's per-node credential was revoked and no active epoch exists | re-enroll the node with a fresh bootstrap token or rotate an authorized healthy lineage; do not expect fallback to `agent_auth_token` |
+| `NODE_CREDENTIAL_INVALID: …` / agent `UNAUTHENTICATED: invalid per-node agent credential` | active credential row is bound to another node/audience, malformed, or presented metadata does not match the agent's persisted credential | inspect `node_agent_credentials` metadata and the agent's `node-credential.json` binding/path; re-enroll/rotate rather than editing the DB or copying files between nodes; confirm `credential_encryption` key resolution is consistent |
+| `cannot resolve the per-node agent credential … fail-closed` / internal `cannot decrypt node agent credential` | encryption key is missing, changed/rotated, or ciphertext is tampered; dispatch fails closed and never falls back to `agent_auth_token` for a node with credential history | restore the matching `/etc/chv/encryption.key` with the database, or install a usable key and rotate/re-enroll each affected node to reissue its credential under the active key (`agent-auth-and-secret-rotation.md` §6) |
+| agent: `deployment.topology = multi-host requires the per-node agent credential` | multi-host agent identity generation lacks `node-credential.json` (pre-#1054 or deleted/partial generation) | re-enroll the node (§5) to obtain a credential; do not enable the dev insecure bypass in production |
+| agent: `node credential must have mode 0600` / `bound to node …` / symlink or path-escape error | credential file permissions/owner changed, a symlinked path component or credential file was introduced, the file is missing at the recorded path, or a file from another node/generation was copied in | restore a regular mode-0600 file owned by the agent user inside the live `identity/<generation>/` directory (do not follow symlinks) or re-enroll/rotate; a missing recorded credential never downgrades to legacy, and never copy credential files between nodes |
 | `agent_transport.tls: …` at control-plane startup | dispatch identity material is unreadable, the key does not match the certificate, the client subject CN is not `chv-controlplane-client` (a DNS SAN alone is not accepted), EKU is not `clientAuth`, or the node CA is not a CA | fix `[agent_transport.tls].client_cert_path`/`client_key_path`/`ca_cert_path`; startup refuses until all three validate |
 | agent: `… client_ca_path … is the node CA` | `[agent.grpc].client_ca_path` points at the enrolled node CA | point it at the dedicated control-plane client CA; trusting the node CA would let any node authenticate as the control plane |
 | agent: `[agent.grpc].client_ca_path … not a valid PEM certificate` | the configured client CA is missing or unparseable | install the control-plane client CA (§2/§4); startup is fatal |

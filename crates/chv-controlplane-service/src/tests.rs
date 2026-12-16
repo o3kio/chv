@@ -660,6 +660,335 @@ async fn revoke_certificate_default_denylists_all_identities_and_audits_each_new
     assert_eq!(audit_count, 2, "a retry must not inflate the journal");
 }
 
+#[tokio::test]
+async fn revoke_certificate_revokes_per_node_credential_in_default_and_explicit_paths() {
+    use axum::body::Body;
+    use axum::http::StatusCode;
+    use tower::ServiceExt;
+
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let node_repo = NodeRepository::new(pool.clone());
+    seed_node_with_dual_serials_and_transport(
+        &node_repo,
+        "node-cred-revoke",
+        Some("0a1b2c3d"),
+        Some("0b2c3d4e"),
+        None,
+        None,
+        None,
+    )
+    .await;
+    seed_node_with_dual_serials_and_transport(
+        &node_repo,
+        "node-cred-explicit",
+        Some("1a2b3c4d"),
+        Some("1b2c3d4e"),
+        None,
+        None,
+        None,
+    )
+    .await;
+    let credential_repo = NodeAgentCredentialRepository::with_crypto(
+        pool.clone(),
+        chv_controlplane_store::test_util::test_credential_encryption(),
+    );
+    let revoked_default = credential_repo
+        .issue_or_rotate("node-cred-revoke", Some("enrollment"))
+        .await
+        .unwrap();
+    let revoked_explicit = credential_repo
+        .issue_or_rotate("node-cred-explicit", Some("enrollment"))
+        .await
+        .unwrap();
+    assert_ne!(
+        revoked_default.credential.secret,
+        revoked_explicit.credential.secret
+    );
+
+    let app = crate::api::router::admin_router(
+        test_app_state(pool.clone()),
+        crate::convergence_metrics::new_shared(),
+        chv_config::WebUiConfig::default(),
+    );
+    let post = |body: serde_json::Value| {
+        axum::http::Request::post("/v1/nodes/revoke-certificate")
+            .header("authorization", format!("Bearer {}", test_admin_token()))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+
+    // Default (whole-node) containment revokes the active credential and names
+    // its id in the response and audit evidence without leaking the secret.
+    let response = app
+        .clone()
+        .oneshot(post(serde_json::json!({
+            "node_id": "node-cred-revoke",
+            "reason": "host compromise"
+        })))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        parsed["revoked_credential_ids"],
+        serde_json::json!([revoked_default.credential.credential_id])
+    );
+    assert!(credential_repo
+        .get_active("node-cred-revoke")
+        .await
+        .unwrap()
+        .is_none());
+    // The other node's credential is not part of the containment.
+    assert_eq!(
+        credential_repo
+            .get_active("node-cred-explicit")
+            .await
+            .unwrap()
+            .unwrap()
+            .credential,
+        revoked_explicit.credential
+    );
+    let rows = credential_repo
+        .list_for_node("node-cred-revoke")
+        .await
+        .unwrap();
+    assert_eq!(rows[0].revoked_reason.as_deref(), Some("host compromise"));
+    assert_eq!(rows[0].revoked_by.as_deref(), Some("admin"));
+
+    let details: Vec<String> = sqlx::query_scalar(
+        "SELECT details FROM events WHERE event_type = 'Audit' AND resource_id = 'node-cred-revoke' AND details IS NOT NULL",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(
+        !details.is_empty(),
+        "revocation audit evidence must be written"
+    );
+    for detail in &details {
+        let value: serde_json::Value = serde_json::from_str(detail).unwrap();
+        assert_eq!(
+            value["revoked_node_credential_ids"],
+            serde_json::json!([revoked_default.credential.credential_id])
+        );
+        assert!(
+            !detail.contains(&revoked_default.credential.secret),
+            "credential secret must never appear in audit details"
+        );
+    }
+
+    // Explicit serial path revokes the node-bound credential when the serial
+    // matches the node's current identity, atomically with the denylist row,
+    // and records both in the audit evidence without leaking the secret.
+    let response = app
+        .clone()
+        .oneshot(post(serde_json::json!({
+            "node_id": "node-cred-explicit",
+            "certificate_serial": "1a2b3c4d",
+            "reason": "current leaf compromise"
+        })))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        parsed["revoked_credential_ids"],
+        serde_json::json!([revoked_explicit.credential.credential_id])
+    );
+    assert!(credential_repo
+        .get_active("node-cred-explicit")
+        .await
+        .unwrap()
+        .is_none());
+    let explicit_details: Vec<String> = sqlx::query_scalar(
+        "SELECT details FROM events WHERE event_type = 'Audit' AND resource_id = 'node-cred-explicit' AND details IS NOT NULL",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(explicit_details.len(), 1);
+    let detail: serde_json::Value = serde_json::from_str(&explicit_details[0]).unwrap();
+    assert_eq!(
+        detail["certificate_serials"],
+        serde_json::json!(["1a2b3c4d"])
+    );
+    assert_eq!(
+        detail["revoked_node_credential_ids"],
+        serde_json::json!([revoked_explicit.credential.credential_id])
+    );
+    assert!(!explicit_details[0].contains(&revoked_explicit.credential.secret));
+    assert!(
+        chv_controlplane_store::CertificateRevocationRepository::new(pool.clone())
+            .is_revoked("1a2b3c4d")
+            .await
+            .unwrap()
+    );
+
+    // Retry is idempotent: no new revocation and no duplicate audit event.
+    let retry = app
+        .oneshot(post(serde_json::json!({
+            "node_id": "node-cred-explicit",
+            "certificate_serial": "1a2b3c4d",
+            "reason": "retry"
+        })))
+        .await
+        .unwrap();
+    assert_eq!(retry.status(), StatusCode::OK);
+    let audit_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM events \
+         WHERE event_type = 'Audit' AND resource_id = 'node-cred-explicit'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(audit_count, 1, "a retry must not duplicate the audit event");
+}
+
+#[tokio::test]
+async fn revoke_certificate_explicit_stale_serial_keeps_active_credential_and_audits() {
+    use axum::body::Body;
+    use axum::http::StatusCode;
+    use tower::ServiceExt;
+
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let node_repo = NodeRepository::new(pool.clone());
+    seed_node_with_dual_serials_and_transport(
+        &node_repo,
+        "node-cred-stale",
+        Some("2a2b2c2d"),
+        Some("2b2c2d2e"),
+        None,
+        None,
+        None,
+    )
+    .await;
+    let node_id = NodeId::new("node-cred-stale").unwrap();
+    assert!(node_repo
+        .rotate_certificate_serials(&node_id, "2a2b2c2d", "3a2b2c2d", Some("3b2c2d2e"), None,)
+        .await
+        .unwrap());
+    let credential_repo = NodeAgentCredentialRepository::with_crypto(
+        pool.clone(),
+        chv_controlplane_store::test_util::test_credential_encryption(),
+    );
+    let active = credential_repo
+        .issue_or_rotate("node-cred-stale", Some("enrollment"))
+        .await
+        .unwrap();
+
+    let app = crate::api::router::admin_router(
+        test_app_state(pool.clone()),
+        crate::convergence_metrics::new_shared(),
+        chv_config::WebUiConfig::default(),
+    );
+    let post = |body: serde_json::Value| {
+        axum::http::Request::post("/v1/nodes/revoke-certificate")
+            .header("authorization", format!("Bearer {}", test_admin_token()))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+
+    // Previous (stale) client serial: denylisted only; the healthy active
+    // credential stays usable.
+    let response = app
+        .clone()
+        .oneshot(post(serde_json::json!({
+            "node_id": "node-cred-stale",
+            "certificate_serial": "2a2b2c2d",
+            "reason": "stale leaf"
+        })))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(parsed["revoked_credential_ids"], serde_json::json!([]));
+    assert_eq!(
+        credential_repo
+            .get_active("node-cred-stale")
+            .await
+            .unwrap()
+            .unwrap()
+            .credential,
+        active.credential
+    );
+
+    // Nonexistent serial: also leaves the active credential alive.
+    let response = app
+        .clone()
+        .oneshot(post(serde_json::json!({
+            "node_id": "node-cred-stale",
+            "certificate_serial": "deadbeef",
+            "reason": "typo stale leaf"
+        })))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(parsed["revoked_credential_ids"], serde_json::json!([]));
+    assert_eq!(
+        credential_repo
+            .get_active("node-cred-stale")
+            .await
+            .unwrap()
+            .unwrap()
+            .credential,
+        active.credential
+    );
+
+    let stale_details: Vec<String> = sqlx::query_scalar(
+        "SELECT details FROM events WHERE event_type = 'Audit' AND resource_id = 'node-cred-stale' AND details IS NOT NULL ORDER BY message",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stale_details.len(), 2);
+    for detail in &stale_details {
+        let value: serde_json::Value = serde_json::from_str(detail).unwrap();
+        assert_eq!(value["revoked_node_credential_ids"], serde_json::json!([]));
+        assert!(!detail.contains(&active.credential.secret));
+    }
+
+    // Current serial still retires the credential.
+    let response = app
+        .oneshot(post(serde_json::json!({
+            "node_id": "node-cred-stale",
+            "certificate_serial": "3a2b2c2d",
+            "reason": "current leaf compromise"
+        })))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        parsed["revoked_credential_ids"],
+        serde_json::json!([active.credential.credential_id])
+    );
+    assert!(credential_repo
+        .get_active("node-cred-stale")
+        .await
+        .unwrap()
+        .is_none());
+}
+
 /// A node that rotated before compromise has older serials that are neither
 /// current nor the single recorded predecessor. The default containment must
 /// denylist the whole issuance history, not just the active pair.
@@ -3437,6 +3766,10 @@ fn ca_backed_service(
         Some(Arc::new(test_ca_issuer())),
         VtepRepository::new(db.pool.clone()),
     )
+    .with_node_agent_credentials(NodeAgentCredentialRepository::with_crypto(
+        db.pool.clone(),
+        chv_controlplane_store::test_util::test_credential_encryption(),
+    ))
 }
 
 #[tokio::test]
@@ -3661,6 +3994,273 @@ async fn enrollment_over_tcp_returns_and_persists_both_identities() {
 }
 
 #[tokio::test]
+async fn enrollment_and_rotation_issue_and_rotate_a_node_bound_credential() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    seed_dual_enrollment_token(&test_db.pool).await;
+    let node_repo = NodeRepository::new(test_db.pool.clone());
+    let credential_repo = NodeAgentCredentialRepository::with_crypto(
+        test_db.pool.clone(),
+        chv_controlplane_store::test_util::test_credential_encryption(),
+    );
+    let service = ca_backed_service(&test_db);
+
+    let enrolled = service
+        .enroll_node(
+            enrollment_request(
+                "node-credential",
+                proto::AgentTransport::Tcp,
+                "192.168.10.20",
+                9443,
+            ),
+            None,
+            None,
+        )
+        .await
+        .expect("enrollment issues a credential");
+
+    assert!(!enrolled.node_credential_id.is_empty());
+    assert_eq!(enrolled.node_credential_secret.len(), 64);
+    assert_eq!(
+        enrolled.node_credential_audience,
+        "chv:agent:node-credential"
+    );
+    assert_eq!(enrolled.node_credential_epoch, 1);
+    let active = credential_repo
+        .get_active("node-credential")
+        .await
+        .unwrap()
+        .expect("enrollment persisted the active credential");
+    assert_eq!(active.credential.credential_id, enrolled.node_credential_id);
+    assert_eq!(active.credential.secret, enrolled.node_credential_secret);
+    assert_eq!(active.credential.node_id, "node-credential");
+    assert_eq!(
+        active.credential.audience,
+        enrolled.node_credential_audience
+    );
+    assert_eq!(active.credential.epoch, 1);
+
+    let stored_secret: String = sqlx::query_scalar(
+        "SELECT secret_ciphertext FROM node_agent_credentials WHERE node_id = 'node-credential'",
+    )
+    .fetch_one(&test_db.pool)
+    .await
+    .unwrap();
+    assert!(stored_secret.starts_with("enc:"));
+    assert!(!stored_secret.contains(&enrolled.node_credential_secret));
+
+    // Rotation issues a fresh credential in the same commit as the new
+    // certificate serials and retires the enrollment credential.
+    let node_id = NodeId::new("node-credential").unwrap();
+    let serial_before = node_repo
+        .get_certificate_serials(&node_id)
+        .await
+        .unwrap()
+        .certificate_serial
+        .expect("enrolled serial");
+    let rotated = service
+        .rotate_node_certificate(
+            rotate_certificate_request("node-credential"),
+            Some(serial_before),
+            false,
+            None,
+        )
+        .await
+        .expect("rotation issues a fresh credential");
+
+    assert!(!rotated.node_credential_id.is_empty());
+    assert_ne!(rotated.node_credential_id, enrolled.node_credential_id);
+    assert_ne!(
+        rotated.node_credential_secret,
+        enrolled.node_credential_secret
+    );
+    assert_eq!(
+        rotated.node_credential_audience,
+        "chv:agent:node-credential"
+    );
+    assert_eq!(rotated.node_credential_epoch, 2);
+    let active = credential_repo
+        .get_active("node-credential")
+        .await
+        .unwrap()
+        .expect("rotated credential is active");
+    assert_eq!(active.credential.credential_id, rotated.node_credential_id);
+    assert_eq!(active.credential.secret, rotated.node_credential_secret);
+    assert_eq!(active.credential.epoch, 2);
+
+    let rows = credential_repo
+        .list_for_node("node-credential")
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].credential_id, enrolled.node_credential_id);
+    assert!(rows[0].revoked_at.is_some());
+    assert_eq!(rows[0].revoked_reason.as_deref(), Some("rotated"));
+    assert_eq!(rows[1].credential_id, rotated.node_credential_id);
+    assert!(rows[1].revoked_at.is_none());
+}
+
+#[tokio::test]
+async fn multi_host_enrollment_refuses_to_issue_without_a_credential_repository() {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let node_repo = NodeRepository::new(pool.clone());
+    let issuer = Arc::new(CountingCertIssuer::default());
+    let service = EnrollmentServiceImplementation::new(
+        node_repo,
+        BootstrapTokenRepository::new(pool.clone()),
+        Some(issuer.clone()),
+        VtepRepository::new(pool.clone()),
+    )
+    .with_deployment_topology(DeploymentTopology::MultiHost);
+
+    sqlx::query("INSERT INTO bootstrap_tokens (token_hash, one_time_use) VALUES (?, true)")
+        .bind(DUAL_TOKEN_HASH)
+        .execute(&pool)
+        .await
+        .expect("seed one-time bootstrap token");
+
+    let error = service
+        .enroll_node(
+            enrollment_request(
+                "node-mh-no-cred",
+                proto::AgentTransport::Tcp,
+                "192.168.10.20",
+                9443,
+            ),
+            None,
+            None,
+        )
+        .await
+        .expect_err("multi-host must refuse to enroll without a node credential repository");
+    assert!(
+        matches!(error, ControlPlaneServiceError::Internal(_)),
+        "got {error:?}"
+    );
+    assert!(
+        error.to_string().contains("credential repository"),
+        "got {error}"
+    );
+    assert_eq!(issuer.calls(), 0, "no certificate may be minted");
+    let used_at: Option<String> =
+        sqlx::query_scalar("SELECT used_at FROM bootstrap_tokens WHERE token_hash = ?")
+            .bind(DUAL_TOKEN_HASH)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(used_at, None, "the bootstrap token must not be consumed");
+    let node_rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM nodes WHERE node_id = 'node-mh-no-cred'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(node_rows, 0);
+}
+
+#[tokio::test]
+async fn enrollment_and_rotation_fail_closed_before_token_mint_or_cas_when_encryption_is_unavailable(
+) {
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let node_repo = NodeRepository::new(pool.clone());
+    let issuer = Arc::new(CountingCertIssuer::default());
+    let service = EnrollmentServiceImplementation::new(
+        node_repo.clone(),
+        BootstrapTokenRepository::new(pool.clone()),
+        Some(issuer.clone()),
+        VtepRepository::new(pool.clone()),
+    )
+    .with_node_agent_credentials(NodeAgentCredentialRepository::with_crypto(
+        pool.clone(),
+        chv_controlplane_store::CredentialEncryption::without_key(),
+    ));
+
+    sqlx::query("INSERT INTO bootstrap_tokens (token_hash, one_time_use) VALUES (?, true)")
+        .bind(DUAL_TOKEN_HASH)
+        .execute(&pool)
+        .await
+        .expect("seed one-time bootstrap token");
+
+    let error = service
+        .enroll_node(
+            enrollment_request(
+                "node-no-key",
+                proto::AgentTransport::Tcp,
+                "192.168.10.20",
+                9443,
+            ),
+            None,
+            None,
+        )
+        .await
+        .expect_err("missing encryption key must fail enrollment closed");
+    assert!(
+        matches!(error, ControlPlaneServiceError::Store(_)),
+        "got {error:?}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("credential encryption is unavailable"),
+        "got {error}"
+    );
+    assert_eq!(issuer.calls(), 0);
+    let used_at: Option<String> =
+        sqlx::query_scalar("SELECT used_at FROM bootstrap_tokens WHERE token_hash = ?")
+            .bind(DUAL_TOKEN_HASH)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(used_at, None, "encryption failure must not burn the token");
+    let node_rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM nodes WHERE node_id = 'node-no-key'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(node_rows, 0);
+
+    // Rotation must fail before minting certificates or changing serials.
+    seed_node_with_dual_serials_and_transport(
+        &node_repo,
+        "node-no-key-rot",
+        Some("client-old"),
+        Some("server-old"),
+        Some(NodeTransport::Tcp),
+        Some("192.168.10.20"),
+        Some(9443),
+    )
+    .await;
+    let rotation_error = service
+        .rotate_node_certificate(
+            rotate_certificate_request("node-no-key-rot"),
+            Some("client-old".into()),
+            false,
+            None,
+        )
+        .await
+        .expect_err("missing encryption key must fail rotation closed");
+    assert!(
+        matches!(rotation_error, ControlPlaneServiceError::Store(_)),
+        "got {rotation_error:?}"
+    );
+    assert!(
+        rotation_error
+            .to_string()
+            .contains("credential encryption is unavailable"),
+        "got {rotation_error}"
+    );
+    assert_eq!(issuer.calls(), 0, "rotation must not mint key material");
+    let stored = node_repo
+        .get_certificate_serials(&NodeId::new("node-no-key-rot").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(stored.certificate_serial.as_deref(), Some("client-old"));
+    assert_eq!(
+        stored.server_certificate_serial.as_deref(),
+        Some("server-old")
+    );
+}
+
+#[tokio::test]
 async fn enrollment_over_unix_issues_a_server_identity_without_ip_san() {
     use x509_parser::prelude::*;
 
@@ -3753,7 +4353,11 @@ async fn multi_host_enrollment_rejects_a_unix_advertisement_without_writes_or_to
         Some(issuer.clone()),
         VtepRepository::new(pool.clone()),
     )
-    .with_deployment_topology(DeploymentTopology::MultiHost);
+    .with_deployment_topology(DeploymentTopology::MultiHost)
+    .with_node_agent_credentials(NodeAgentCredentialRepository::with_crypto(
+        pool.clone(),
+        chv_controlplane_store::test_util::test_credential_encryption(),
+    ));
 
     // One-time token: a refusal that consumed it would make recovery
     // impossible without operator action.
@@ -3863,7 +4467,11 @@ async fn multi_host_rotation_refuses_a_persisted_unix_node() {
         Some(issuer.clone()),
         VtepRepository::new(test_db.pool.clone()),
     )
-    .with_deployment_topology(DeploymentTopology::MultiHost);
+    .with_deployment_topology(DeploymentTopology::MultiHost)
+    .with_node_agent_credentials(NodeAgentCredentialRepository::with_crypto(
+        test_db.pool.clone(),
+        chv_controlplane_store::test_util::test_credential_encryption(),
+    ));
     let node_id = "node-mh-rot-unix";
     seed_node_with_dual_serials_and_transport(
         &node_repo,

@@ -1,5 +1,9 @@
 use crate::audit_outbox::{enqueue_adopted_row, AuditOutboxInsert};
 use crate::nfs_mounts::{NfsMountRepository, NFS_MOUNT_STALE_AFTER_MS};
+use crate::node_agent_credentials::{
+    issue_or_rotate_node_agent_credential_on, revoke_node_agent_credentials_on,
+    IssuedNodeAgentCredential, PreparedNodeAgentCredential,
+};
 use crate::{StoreError, StorePool};
 use chv_controlplane_types::domain::{Generation, NodeId, NodeState};
 use chv_controlplane_types::transport::NodeTransport;
@@ -918,6 +922,20 @@ impl NodeRepository {
     }
 
     pub async fn upsert_node(&self, input: &NodeUpsertInput) -> Result<(), StoreError> {
+        self.upsert_node_with_credential(input, None)
+            .await
+            .map(|_| ())
+    }
+
+    /// Upsert a node and, when supplied, atomically issue/rotate its per-node
+    /// agent credential in the same transaction (#1054). A re-enrollment
+    /// retires the previous active credential row, so the response's credential
+    /// is the only one accepted from then on.
+    pub async fn upsert_node_with_credential(
+        &self,
+        input: &NodeUpsertInput,
+        prepared_credential: Option<&PreparedNodeAgentCredential>,
+    ) -> Result<Option<IssuedNodeAgentCredential>, StoreError> {
         let endpoint = EndpointBinding::from_upsert(input)?;
         let mut tx = self.pool.begin().await?;
         let result = sqlx::query(UPSERT_NODE_SQL)
@@ -965,8 +983,26 @@ impl NodeRepository {
             "server",
         )
         .await?;
+        let issued_credential = match prepared_credential {
+            Some(prepared) => {
+                if prepared.node_id != input.node_id.as_str() {
+                    tx.rollback().await?;
+                    return Err(StoreError::InvalidConfiguration {
+                        reason: format!(
+                            "prepared node agent credential is bound to node {}, not {}",
+                            prepared.node_id, input.node_id
+                        ),
+                    });
+                }
+                Some(
+                    issue_or_rotate_node_agent_credential_on(&mut tx, prepared, Some("enrollment"))
+                        .await?,
+                )
+            }
+            None => None,
+        };
         tx.commit().await?;
-        Ok(())
+        Ok(issued_credential)
     }
 
     pub async fn ensure_node_record(
@@ -1638,66 +1674,83 @@ impl NodeRepository {
         new_server_serial: Option<&str>,
         audit: Option<&AuditOutboxInsert>,
     ) -> Result<bool, StoreError> {
-        match audit {
-            None => {
-                let mut tx = self.pool.begin().await?;
-                let rotated = Self::rotate_certificate_serials_on(
-                    &mut tx,
-                    node_id,
-                    expected_client_serial,
-                    presented_client_serial,
-                    new_client_serial,
-                    new_server_serial,
-                )
-                .await?;
-                if !rotated {
-                    tx.rollback().await?;
-                    return Ok(false);
-                }
-                record_issued_certificate_serial_on(
-                    &mut tx,
-                    node_id,
-                    Some(new_client_serial),
-                    "client",
-                )
-                .await?;
-                record_issued_certificate_serial_on(&mut tx, node_id, new_server_serial, "server")
-                    .await?;
-                tx.commit().await?;
-                Ok(true)
-            }
-            Some(audit) => {
-                let mut tx = self.pool.begin().await?;
-                if !Self::rotate_certificate_serials_on(
-                    &mut tx,
-                    node_id,
-                    expected_client_serial,
-                    presented_client_serial,
-                    new_client_serial,
-                    new_server_serial,
-                )
-                .await?
-                {
-                    tx.rollback().await?;
-                    return Ok(false);
-                }
-                // The issued-serial history commits with the serial update: a
-                // failed history write rolls the rotation back instead of
-                // leaving an unrecorded credential in the wild.
-                record_issued_certificate_serial_on(
-                    &mut tx,
-                    node_id,
-                    Some(new_client_serial),
-                    "client",
-                )
-                .await?;
-                record_issued_certificate_serial_on(&mut tx, node_id, new_server_serial, "server")
-                    .await?;
-                enqueue_adopted_row(&mut tx, audit).await?;
-                tx.commit().await?;
-                Ok(true)
-            }
+        Ok(self
+            .rotate_certificate_serials_with_proof_and_credential(
+                node_id,
+                expected_client_serial,
+                presented_client_serial,
+                new_client_serial,
+                new_server_serial,
+                None,
+                audit,
+            )
+            .await?
+            .rotated)
+    }
+
+    /// Rotate certificate serials and, when supplied, issue/rotate the node's
+    /// per-node agent credential in the same transaction (#1054). A lost CAS
+    /// rolls back everything: neither new serials nor a new credential exist.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn rotate_certificate_serials_with_proof_and_credential(
+        &self,
+        node_id: &NodeId,
+        expected_client_serial: &str,
+        presented_client_serial: &str,
+        new_client_serial: &str,
+        new_server_serial: Option<&str>,
+        prepared_credential: Option<&PreparedNodeAgentCredential>,
+        audit: Option<&AuditOutboxInsert>,
+    ) -> Result<NodeCredentialRotationOutcome, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        if !Self::rotate_certificate_serials_on(
+            &mut tx,
+            node_id,
+            expected_client_serial,
+            presented_client_serial,
+            new_client_serial,
+            new_server_serial,
+        )
+        .await?
+        {
+            tx.rollback().await?;
+            return Ok(NodeCredentialRotationOutcome {
+                rotated: false,
+                node_credential: None,
+            });
         }
+        // The issued-serial history and credential commit with the serial
+        // update: any failure rolls the rotation back instead of leaving an
+        // unrecorded credential in the wild.
+        record_issued_certificate_serial_on(&mut tx, node_id, Some(new_client_serial), "client")
+            .await?;
+        record_issued_certificate_serial_on(&mut tx, node_id, new_server_serial, "server").await?;
+        let node_credential = match prepared_credential {
+            Some(prepared) => {
+                if prepared.node_id != node_id.as_str() {
+                    tx.rollback().await?;
+                    return Err(StoreError::InvalidConfiguration {
+                        reason: format!(
+                            "prepared node agent credential is bound to node {}, not {node_id}",
+                            prepared.node_id
+                        ),
+                    });
+                }
+                Some(
+                    issue_or_rotate_node_agent_credential_on(&mut tx, prepared, Some("rotation"))
+                        .await?,
+                )
+            }
+            None => None,
+        };
+        if let Some(audit) = audit {
+            enqueue_adopted_row(&mut tx, audit).await?;
+        }
+        tx.commit().await?;
+        Ok(NodeCredentialRotationOutcome {
+            rotated: true,
+            node_credential,
+        })
     }
 
     async fn rotate_certificate_serials_on(
@@ -1733,25 +1786,45 @@ impl NodeRepository {
         serial: &str,
         audit: Option<&AuditOutboxInsert>,
     ) -> Result<(), StoreError> {
-        match audit {
-            None => {
-                let mut tx = self.pool.begin().await?;
-                Self::update_certificate_serial_on(&mut tx, node_id, serial).await?;
-                record_issued_certificate_serial_on(&mut tx, node_id, Some(serial), "client")
-                    .await?;
-                tx.commit().await?;
-                Ok(())
+        self.update_certificate_serial_with_credential(node_id, serial, None, audit)
+            .await
+            .map(|_| ())
+    }
+
+    /// Insecure/dev legacy-row update with optional atomic credential issuance.
+    pub async fn update_certificate_serial_with_credential(
+        &self,
+        node_id: &NodeId,
+        serial: &str,
+        prepared_credential: Option<&PreparedNodeAgentCredential>,
+        audit: Option<&AuditOutboxInsert>,
+    ) -> Result<Option<IssuedNodeAgentCredential>, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        Self::update_certificate_serial_on(&mut tx, node_id, serial).await?;
+        record_issued_certificate_serial_on(&mut tx, node_id, Some(serial), "client").await?;
+        let node_credential = match prepared_credential {
+            Some(prepared) => {
+                if prepared.node_id != node_id.as_str() {
+                    tx.rollback().await?;
+                    return Err(StoreError::InvalidConfiguration {
+                        reason: format!(
+                            "prepared node agent credential is bound to node {}, not {node_id}",
+                            prepared.node_id
+                        ),
+                    });
+                }
+                Some(
+                    issue_or_rotate_node_agent_credential_on(&mut tx, prepared, Some("rotation"))
+                        .await?,
+                )
             }
-            Some(audit) => {
-                let mut tx = self.pool.begin().await?;
-                Self::update_certificate_serial_on(&mut tx, node_id, serial).await?;
-                record_issued_certificate_serial_on(&mut tx, node_id, Some(serial), "client")
-                    .await?;
-                enqueue_adopted_row(&mut tx, audit).await?;
-                tx.commit().await?;
-                Ok(())
-            }
+            None => None,
+        };
+        if let Some(audit) = audit {
+            enqueue_adopted_row(&mut tx, audit).await?;
         }
+        tx.commit().await?;
+        Ok(node_credential)
     }
 
     async fn update_certificate_serial_on(
@@ -2173,6 +2246,18 @@ impl NodeRepository {
         // one), not merely the first serial in the lineage.
         let revoked_serial = certificate_serial;
 
+        // #1054: containment includes the per-node agent credential lineage.
+        // Only this node's active credential rows are revoked; other nodes are
+        // unaffected.
+        revoke_node_agent_credentials_on(
+            &mut tx,
+            input.node_id.as_str(),
+            &reason,
+            input.removed_by.as_deref(),
+            None,
+        )
+        .await?;
+
         sqlx::query(PAUSE_NODE_SCHEDULING_ON_REMOVAL_SQL)
             .bind(input.node_id.as_str())
             .bind(input.removed_unix_ms)
@@ -2222,6 +2307,15 @@ impl NodeRepository {
         }
         Ok(())
     }
+}
+
+/// Result of an atomic certificate + node-credential rotation (#1054).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeCredentialRotationOutcome {
+    /// `false` when the compare-and-swap lost; nothing was written.
+    pub rotated: bool,
+    /// The newly issued per-node credential when one was prepared.
+    pub node_credential: Option<IssuedNodeAgentCredential>,
 }
 
 /// Both certificate serials recorded for a node (ADR-029 §3).

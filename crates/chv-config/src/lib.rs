@@ -1553,12 +1553,11 @@ pub struct AgentConfig {
     #[serde(default = "default_agent_jwt_secret")]
     pub jwt_secret: String,
     /// Per-purpose secrets (#662). `console_jwt` must match the control
-    /// plane's value; `agent_auth_token` must match the control plane's
-    /// `[secrets] agent_auth_token`. The control plane sends one token to
-    /// every agent it serves today, so all agents behind one control plane
-    /// share that token (per-node tokens are future ADR-029 work). Both may
-    /// instead be derived from the same legacy `jwt_secret` on a
-    /// single-host install.
+    /// plane's value; `agent_auth_token` is the legacy shared bearer token
+    /// retained for single-host compatibility with nodes/agents that have no
+    /// per-node credential (#1054). New/multi-host dispatch uses a per-node
+    /// credential issued at enrollment/rotation instead. Both may instead be
+    /// derived from the same legacy `jwt_secret` on a single-host install.
     #[serde(default)]
     pub secrets: SecretsConfig,
     /// Production/development security switches (#662). Production is the
@@ -1858,12 +1857,13 @@ impl AgentConfig {
         self.secrets.console_jwt(&self.jwt_secret)
     }
 
-    /// Bearer token the control plane presents on every agent RPC.
+    /// Legacy shared bearer token retained for single-host compatibility
+    /// with nodes/agents that have no per-node credential (#1054).
     /// Explicit `[secrets] agent_auth_token` wins; otherwise this is a
-    /// distinct domain-separated derivation of the legacy master. The
-    /// control plane uses one token for all agents it serves, so every one
-    /// of those agents must use the same effective value. Per-node tokens
-    /// are future ADR-029 work.
+    /// distinct domain-separated derivation of the legacy master. New and
+    /// multi-host dispatch uses a per-node credential minted at enrollment
+    /// and rotated with the node certificate; the shared token is never sent
+    /// on the multi-host path.
     pub fn effective_agent_auth_token(&self) -> String {
         self.secrets.agent_auth_token(&self.jwt_secret)
     }
@@ -3531,10 +3531,11 @@ impl ControlPlaneConfig {
         self.secrets.console_jwt(&self.jwt_secret)
     }
 
-    /// Bearer token presented on every agent RPC. Explicit configuration
-    /// wins; otherwise it is derived from the legacy master. One value is
-    /// sent to every agent this control plane serves, so all of those
-    /// agents must share it. Per-node tokens are future ADR-029 work.
+    /// Legacy shared bearer token for single-host compatibility with
+    /// nodes/agents that have no per-node credential (#1054). Explicit
+    /// configuration wins; otherwise it is derived from the legacy master.
+    /// New/multi-host dispatch uses the per-node credential minted at
+    /// enrollment and rotated with the node certificate.
     pub fn effective_agent_auth_token(&self) -> String {
         self.secrets.agent_auth_token(&self.jwt_secret)
     }

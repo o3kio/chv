@@ -151,29 +151,49 @@ struct AuthWarnState {
 }
 
 /// Application-layer authentication for the control-plane → agent hop
-/// (#662).
+/// (#662, #1054).
 ///
-/// The transport is a local Unix-domain socket (0600), so the filesystem
-/// permission check is the first boundary. This layer adds two more:
+/// The transport is a local Unix-domain socket (0600) or the mTLS TCP
+/// listener (ADR-029). This layer adds:
 ///
 /// 1. Unix peer credentials: only the configured UID set (default: the
 ///    agent's own effective UID) may complete a connection.
-/// 2. The control plane's agent bearer token, carried in gRPC metadata on
-///    every RPC and compared in constant time before any handler runs.
-///    The control plane has one token and sends it to every agent it
-///    serves today; per-node tokens are future ADR-029 work.
+/// 2. A per-node credential bound to this node id and audience
+///    (`chv:agent:<node_id>`), compared in constant time before any handler
+///    runs (#1054). A credential issued to node A is rejected by node B.
+///    Rotation updates the shared state in place; the previous credential is
+///    rejected as soon as the new generation commits.
+/// 3. Legacy single-host compatibility: the shared `x-chv-agent-token`
+///    bearer token is accepted only when the deployment explicitly allows it
+///    and no per-node credential header is presented. Multi-host deployments
+///    set `allow_legacy_token = false` and fail closed without a per-node
+///    credential.
 ///
 /// `allow_insecure` is an explicit local-development bypass. It is refused
 /// when the config declares `security.production = true` (the default).
 #[derive(Clone)]
+struct AgentAuthState {
+    legacy_token: Option<Arc<str>>,
+    node_credential: Option<Arc<chv_common::NodeAgentCredential>>,
+    allow_legacy_token: bool,
+    /// True once a per-node credential has ever been installed. Clearing the
+    /// credential afterwards must never reopen the legacy shared-token path.
+    credential_adopted: bool,
+}
+
+#[derive(Clone)]
 pub struct AgentAuth {
-    token: Option<Arc<str>>,
+    state: Arc<std::sync::RwLock<AgentAuthState>>,
     allow_insecure: bool,
     allowed_peer_uids: Arc<Vec<u32>>,
     warn_state: Arc<std::sync::Mutex<AuthWarnState>>,
 }
 
 impl AgentAuth {
+    /// Legacy shared-token constructor kept for single-host compatibility and
+    /// tests. Production wiring uses [`Self::with_node_credential`] (or this
+    /// constructor when an old single-host control plane issues no per-node
+    /// credential).
     pub fn new(
         token: impl Into<String>,
         allow_insecure: bool,
@@ -182,20 +202,102 @@ impl AgentAuth {
         let token = token.into();
         let token = token.trim();
         Self {
-            token: (!token.is_empty()).then(|| Arc::<str>::from(token)),
+            state: Arc::new(std::sync::RwLock::new(AgentAuthState {
+                legacy_token: (!token.is_empty()).then(|| Arc::<str>::from(token)),
+                node_credential: None,
+                allow_legacy_token: true,
+                credential_adopted: false,
+            })),
             allow_insecure,
             allowed_peer_uids: Arc::new(allowed_peer_uids),
             warn_state: Arc::new(std::sync::Mutex::new(AuthWarnState::default())),
         }
     }
 
+    /// Construct with a per-node credential (#1054). `allow_legacy_token`
+    /// must be `false` for multi-host deployments; `true` retains single-host
+    /// compatibility with older control planes that only send the shared
+    /// token.
+    pub fn with_node_credential(
+        token: impl Into<String>,
+        credential: chv_common::NodeAgentCredential,
+        allow_legacy_token: bool,
+        allow_insecure: bool,
+        allowed_peer_uids: Vec<u32>,
+    ) -> Self {
+        let token = token.into();
+        let token = token.trim();
+        Self {
+            state: Arc::new(std::sync::RwLock::new(AgentAuthState {
+                legacy_token: (!token.is_empty()).then(|| Arc::<str>::from(token)),
+                node_credential: Some(Arc::new(credential)),
+                allow_legacy_token,
+                credential_adopted: true,
+            })),
+            allow_insecure,
+            allowed_peer_uids: Arc::new(allowed_peer_uids),
+            warn_state: Arc::new(std::sync::Mutex::new(AuthWarnState::default())),
+        }
+    }
+
+    /// Replace (or clear) the accepted per-node credential after enrollment
+    /// or rotation. All clones share the same state, so a running server
+    /// switches immediately and the previous credential stops authenticating.
+    ///
+    /// Once a per-node credential has been adopted, clearing it does not
+    /// re-enable the legacy shared token; that state fails closed instead of
+    /// downgrading.
+    pub fn set_node_credential(
+        &self,
+        credential: Option<chv_common::NodeAgentCredential>,
+    ) -> Result<(), &'static str> {
+        let mut state = self
+            .state
+            .write()
+            .map_err(|_| "agent authentication state lock is poisoned")?;
+        match credential {
+            Some(credential) => {
+                state.node_credential = Some(Arc::new(credential));
+                state.credential_adopted = true;
+            }
+            None => {
+                state.node_credential = None;
+                if state.credential_adopted {
+                    state.allow_legacy_token = false;
+                    state.legacy_token = None;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Permanently reject every request on this shared auth state. Used when
+    /// a rotation/enrollment leaves the live credential unusable and the
+    /// process is about to shut down for supervisor restart.
+    pub fn fail_closed(&self) -> Result<(), &'static str> {
+        let mut state = self
+            .state
+            .write()
+            .map_err(|_| "agent authentication state lock is poisoned")?;
+        state.legacy_token = None;
+        state.node_credential = None;
+        state.allow_legacy_token = false;
+        state.credential_adopted = true;
+        Ok(())
+    }
+
     /// Fail-closed default used by direct constructors and tests that do
     /// not exercise the transport: every request is rejected. Production
-    /// startup always installs a concrete token via
+    /// startup always installs concrete authentication via
     /// [`AgentServer::with_agent_auth`].
     pub fn deny_all() -> Self {
         Self {
-            token: None,
+            state: Arc::new(std::sync::RwLock::new(AgentAuthState {
+                legacy_token: None,
+                node_credential: None,
+                allow_legacy_token: false,
+                credential_adopted: false,
+            })),
             allow_insecure: false,
             allowed_peer_uids: Arc::new(Vec::new()),
             warn_state: Arc::new(std::sync::Mutex::new(AuthWarnState::default())),
@@ -213,8 +315,8 @@ impl AgentAuth {
     }
 
     /// Log a rejection at most once per [`AUTH_REJECTION_WARN_INTERVAL`].
-    /// The `reason` is always a static string; token material is never
-    /// logged.
+    /// The `reason` is always a static string; token/credential material is
+    /// never logged.
     fn warn_rejection(&self, reason: &'static str) {
         let now = Instant::now();
         let Ok(mut state) = self.warn_state.lock() else {
@@ -238,6 +340,35 @@ impl AgentAuth {
             suppressed, "agent rejected a control-plane RPC authentication attempt"
         );
     }
+
+    fn reject(&self, reason: &'static str, message: &'static str) -> Status {
+        self.warn_rejection(reason);
+        Status::unauthenticated(message)
+    }
+}
+
+/// Read one metadata header as bytes, rejecting duplicate values for the key
+/// instead of silently trusting the first one.
+fn metadata_single_bytes<'a>(
+    metadata: &'a tonic::metadata::MetadataMap,
+    key: &str,
+) -> Result<Option<&'a [u8]>, ()> {
+    let mut values = metadata.get_all(key).iter();
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(());
+    }
+    Ok(Some(first.as_bytes()))
+}
+
+fn node_credential_headers_present(metadata: &tonic::metadata::MetadataMap) -> bool {
+    metadata.contains_key(chv_common::NODE_CREDENTIAL_ID_METADATA_KEY)
+        || metadata.contains_key(chv_common::NODE_CREDENTIAL_SECRET_METADATA_KEY)
+        || metadata.contains_key(chv_common::NODE_CREDENTIAL_NODE_METADATA_KEY)
+        || metadata.contains_key(chv_common::NODE_CREDENTIAL_AUDIENCE_METADATA_KEY)
+        || metadata.contains_key(chv_common::NODE_CREDENTIAL_EPOCH_METADATA_KEY)
 }
 
 impl tonic::service::Interceptor for AgentAuth {
@@ -245,23 +376,140 @@ impl tonic::service::Interceptor for AgentAuth {
         if self.allow_insecure {
             return Ok(req);
         }
-        let Some(expected) = self.token.as_deref() else {
-            self.warn_rejection("agent authentication is not configured");
-            return Err(Status::unauthenticated(
+        let state = match self.state.read() {
+            Ok(state) => state,
+            Err(_) => {
+                return Err(self.reject(
+                    "agent authentication state lock is poisoned",
+                    "agent authentication is unavailable",
+                ));
+            }
+        };
+
+        // If any per-node credential header is present, authenticate strictly
+        // with the per-node credential. A bad per-node credential is never
+        // rescued by a valid legacy shared token.
+        if node_credential_headers_present(req.metadata()) {
+            let Some(expected) = state.node_credential.as_ref() else {
+                return Err(self.reject(
+                    "per-node agent credential presented but none is configured",
+                    "invalid per-node agent credential",
+                ));
+            };
+            if expected.node_id.trim().is_empty()
+                || expected.audience != chv_common::node_agent_audience(&expected.node_id)
+            {
+                return Err(self.reject(
+                    "configured per-node agent credential is not bound to this node/audience",
+                    "agent authentication is misconfigured",
+                ));
+            }
+            let presented_secret = metadata_single_bytes(
+                req.metadata(),
+                chv_common::NODE_CREDENTIAL_SECRET_METADATA_KEY,
+            );
+            let presented_id =
+                metadata_single_bytes(req.metadata(), chv_common::NODE_CREDENTIAL_ID_METADATA_KEY);
+            let presented_node = metadata_single_bytes(
+                req.metadata(),
+                chv_common::NODE_CREDENTIAL_NODE_METADATA_KEY,
+            );
+            let presented_audience = metadata_single_bytes(
+                req.metadata(),
+                chv_common::NODE_CREDENTIAL_AUDIENCE_METADATA_KEY,
+            );
+            let presented_epoch = metadata_single_bytes(
+                req.metadata(),
+                chv_common::NODE_CREDENTIAL_EPOCH_METADATA_KEY,
+            );
+            let (
+                Ok(Some(presented_secret)),
+                Ok(Some(presented_id)),
+                Ok(Some(presented_node)),
+                Ok(Some(presented_audience)),
+                Ok(Some(presented_epoch)),
+            ) = (
+                presented_secret,
+                presented_id,
+                presented_node,
+                presented_audience,
+                presented_epoch,
+            )
+            else {
+                return Err(self.reject(
+                    "incomplete per-node agent credential metadata",
+                    "invalid per-node agent credential",
+                ));
+            };
+            let epoch_matches = std::str::from_utf8(presented_epoch)
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                == Some(expected.epoch);
+            let matches =
+                chv_common::constant_time_eq(presented_secret, expected.secret.as_bytes())
+                    && chv_common::constant_time_eq(
+                        presented_id,
+                        expected.credential_id.as_bytes(),
+                    )
+                    && chv_common::constant_time_eq(presented_node, expected.node_id.as_bytes())
+                    && chv_common::constant_time_eq(
+                        presented_audience,
+                        expected.audience.as_bytes(),
+                    )
+                    && epoch_matches;
+            if matches {
+                return Ok(req);
+            }
+            return Err(self.reject(
+                "invalid per-node agent credential",
+                "invalid per-node agent credential",
+            ));
+        }
+
+        // Legacy shared-token path: only allowed on explicitly single-host
+        // deployments AND only when no per-node credential is configured. A
+        // node that has a per-node credential must never accept the shared
+        // token as a downgrade (missing/stale/revoked credential fails
+        // closed). Multi-host fails closed here too.
+        if state.node_credential.is_some() {
+            return Err(self.reject(
+                "missing per-node agent credential",
+                "missing per-node agent credential",
+            ));
+        }
+        if !state.allow_legacy_token {
+            return Err(self.reject(
+                "agent authentication is not configured",
+                "agent authentication is not configured",
+            ));
+        }
+        let Some(expected) = state.legacy_token.as_deref() else {
+            return Err(self.reject(
+                "agent authentication is not configured",
                 "agent authentication is not configured",
             ));
         };
-        let Some(presented) = req.metadata().get(chv_common::NODE_AUTH_METADATA_KEY) else {
-            self.warn_rejection("missing agent authentication token");
-            return Err(Status::unauthenticated(
+        let Some(presented) =
+            (match metadata_single_bytes(req.metadata(), chv_common::NODE_AUTH_METADATA_KEY) {
+                Ok(value) => value,
+                Err(()) => {
+                    return Err(self.reject(
+                        "duplicate agent authentication token metadata",
+                        "invalid agent authentication token",
+                    ));
+                }
+            })
+        else {
+            return Err(self.reject(
+                "missing agent authentication token",
                 "missing agent authentication token",
             ));
         };
-        if chv_common::constant_time_eq(presented.as_bytes(), expected.as_bytes()) {
+        if chv_common::constant_time_eq(presented, expected.as_bytes()) {
             Ok(req)
         } else {
-            self.warn_rejection("invalid agent authentication token");
-            Err(Status::unauthenticated(
+            Err(self.reject(
+                "invalid agent authentication token",
                 "invalid agent authentication token",
             ))
         }
@@ -8440,6 +8688,389 @@ mod tests {
             .apply_node_desired_state(with_token(node_desired_state_request(), TEST_AGENT_TOKEN))
             .await
             .expect("authorized token must reach the handler");
+        assert_eq!(
+            response.into_inner().result.expect("result meta").status,
+            "ok"
+        );
+    }
+
+    fn test_node_credential(
+        node_id: &str,
+        credential_id: &str,
+        secret: &str,
+        epoch: u64,
+    ) -> chv_common::NodeAgentCredential {
+        chv_common::NodeAgentCredential {
+            credential_id: credential_id.to_string(),
+            secret: secret.to_string(),
+            node_id: node_id.to_string(),
+            audience: chv_common::node_agent_audience(node_id),
+            epoch,
+        }
+    }
+
+    fn with_node_credential<T>(req: T, credential: &chv_common::NodeAgentCredential) -> Request<T> {
+        let mut request = Request::new(req);
+        let metadata = request.metadata_mut();
+        metadata.insert(
+            chv_common::NODE_CREDENTIAL_ID_METADATA_KEY,
+            credential
+                .credential_id
+                .parse()
+                .expect("credential id metadata"),
+        );
+        metadata.insert(
+            chv_common::NODE_CREDENTIAL_SECRET_METADATA_KEY,
+            credential
+                .secret
+                .parse()
+                .expect("credential secret metadata"),
+        );
+        metadata.insert(
+            chv_common::NODE_CREDENTIAL_NODE_METADATA_KEY,
+            credential
+                .node_id
+                .parse()
+                .expect("credential node metadata"),
+        );
+        metadata.insert(
+            chv_common::NODE_CREDENTIAL_AUDIENCE_METADATA_KEY,
+            credential
+                .audience
+                .parse()
+                .expect("credential audience metadata"),
+        );
+        metadata.insert(
+            chv_common::NODE_CREDENTIAL_EPOCH_METADATA_KEY,
+            credential
+                .epoch
+                .to_string()
+                .parse()
+                .expect("credential epoch metadata"),
+        );
+        request
+    }
+
+    #[test]
+    fn per_node_credential_is_bound_to_its_node_and_audience() {
+        let credential_b = test_node_credential("node-b", "chv-cred-b", "secret-b", 7);
+        let mut auth = AgentAuth::with_node_credential(
+            TEST_AGENT_TOKEN,
+            credential_b.clone(),
+            false,
+            false,
+            Vec::new(),
+        );
+
+        // Matching node B credential is accepted.
+        tonic::service::Interceptor::call(&mut auth, with_node_credential((), &credential_b))
+            .expect("node B credential must authenticate node B");
+
+        // A credential issued to node A (even with a valid shape and secret)
+        // is rejected by node B, as are tampered fields and a legacy token.
+        let credential_a = test_node_credential("node-a", "chv-cred-a", "secret-a", 1);
+        for (label, request) in [
+            ("node A credential", with_node_credential((), &credential_a)),
+            (
+                "wrong secret",
+                with_node_credential(
+                    (),
+                    &test_node_credential("node-b", "chv-cred-b", "wrong-secret", 7),
+                ),
+            ),
+            (
+                "wrong credential id",
+                with_node_credential(
+                    (),
+                    &test_node_credential("node-b", "chv-cred-other", "secret-b", 7),
+                ),
+            ),
+            (
+                "wrong node",
+                with_node_credential(
+                    (),
+                    &test_node_credential("node-c", "chv-cred-b", "secret-b", 7),
+                ),
+            ),
+            (
+                "stale epoch",
+                with_node_credential(
+                    (),
+                    &test_node_credential("node-b", "chv-cred-b", "secret-b", 6),
+                ),
+            ),
+        ] {
+            let err = tonic::service::Interceptor::call(&mut auth, request).expect_err(label);
+            assert_eq!(err.code(), tonic::Code::Unauthenticated, "{label}");
+        }
+
+        // The legacy shared token is never accepted as a downgrade once a
+        // per-node credential is configured, even if allow_legacy_token is set.
+        let mut compat = AgentAuth::with_node_credential(
+            TEST_AGENT_TOKEN,
+            credential_b.clone(),
+            true,
+            false,
+            Vec::new(),
+        );
+        for label in ["legacy token", "missing credential"] {
+            let request = if label == "legacy token" {
+                with_token((), TEST_AGENT_TOKEN)
+            } else {
+                Request::new(())
+            };
+            let err = tonic::service::Interceptor::call(&mut compat, request).expect_err(label);
+            assert_eq!(err.code(), tonic::Code::Unauthenticated, "{label}");
+        }
+
+        // A missing field in an otherwise matching credential is incomplete.
+        let mut missing = with_node_credential((), &credential_b);
+        missing
+            .metadata_mut()
+            .remove(chv_common::NODE_CREDENTIAL_AUDIENCE_METADATA_KEY);
+        let err = tonic::service::Interceptor::call(&mut auth, missing)
+            .expect_err("incomplete credential metadata");
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+    }
+
+    #[test]
+    fn legacy_shared_token_is_single_host_compatibility_only() {
+        let token_request = || with_token((), TEST_AGENT_TOKEN);
+        let mut legacy = AgentAuth::new(TEST_AGENT_TOKEN, false, Vec::new());
+        tonic::service::Interceptor::call(&mut legacy, token_request())
+            .expect("single-host legacy shared token remains compatible");
+
+        // Multi-host/no-legacy deployment with no per-node credential fails closed.
+        let mut denied = AgentAuth::deny_all();
+        let err = tonic::service::Interceptor::call(&mut denied, token_request())
+            .expect_err("legacy token must fail closed when disabled");
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+
+        // Clearing the per-node credential on a rotation/compat state also
+        // fails closed rather than silently reopening the shared token, even
+        // in single-host mode where legacy was originally allowed.
+        let credential = test_node_credential("node-b", "chv-cred-b", "secret-b", 2);
+        for allow_legacy in [false, true] {
+            let mut auth = AgentAuth::with_node_credential(
+                TEST_AGENT_TOKEN,
+                credential.clone(),
+                allow_legacy,
+                false,
+                Vec::new(),
+            );
+            let err = tonic::service::Interceptor::call(&mut auth, token_request())
+                .expect_err("legacy token disabled while per-node credential is configured");
+            assert_eq!(err.code(), tonic::Code::Unauthenticated);
+            auth.set_node_credential(None).expect("clear credential");
+            let err = tonic::service::Interceptor::call(&mut auth, token_request())
+                .expect_err("cleared credential must fail closed without downgrading");
+            assert_eq!(err.code(), tonic::Code::Unauthenticated);
+
+            // fail_closed also retires the credential itself and never
+            // reopens legacy afterwards.
+            let mut auth = AgentAuth::with_node_credential(
+                TEST_AGENT_TOKEN,
+                credential.clone(),
+                allow_legacy,
+                false,
+                Vec::new(),
+            );
+            auth.fail_closed().expect("fail closed");
+            let err =
+                tonic::service::Interceptor::call(&mut auth, with_node_credential((), &credential))
+                    .expect_err("fail_closed must reject the previous per-node credential");
+            assert_eq!(err.code(), tonic::Code::Unauthenticated);
+            let err = tonic::service::Interceptor::call(&mut auth, token_request())
+                .expect_err("fail_closed must reject the legacy token");
+            assert_eq!(err.code(), tonic::Code::Unauthenticated);
+        }
+    }
+
+    #[test]
+    fn duplicate_per_node_credential_metadata_headers_are_rejected() {
+        let credential = test_node_credential("node-b", "chv-cred-b", "secret-b", 7);
+        let mut auth = AgentAuth::with_node_credential(
+            TEST_AGENT_TOKEN,
+            credential.clone(),
+            false,
+            false,
+            Vec::new(),
+        );
+
+        // Duplicate identical header value.
+        let mut duplicated = with_node_credential((), &credential);
+        let value: tonic::metadata::MetadataValue<tonic::metadata::Ascii> =
+            credential.secret.parse().unwrap();
+        duplicated.metadata_mut().append(
+            chv_common::NODE_CREDENTIAL_SECRET_METADATA_KEY,
+            value.clone(),
+        );
+        let err = tonic::service::Interceptor::call(&mut auth, duplicated)
+            .expect_err("duplicate credential header must be rejected");
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+
+        // Conflicting duplicate header value for the credential id.
+        let mut conflicting = with_node_credential((), &credential);
+        let other_id: tonic::metadata::MetadataValue<tonic::metadata::Ascii> =
+            "chv-cred-other".parse().unwrap();
+        conflicting
+            .metadata_mut()
+            .append(chv_common::NODE_CREDENTIAL_ID_METADATA_KEY, other_id);
+        let err = tonic::service::Interceptor::call(&mut auth, conflicting)
+            .expect_err("conflicting duplicate credential header must be rejected");
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+
+        // The unduplicated credential still works.
+        tonic::service::Interceptor::call(&mut auth, with_node_credential((), &credential))
+            .expect("valid single-valued credential must still authenticate");
+    }
+
+    #[test]
+    fn legacy_token_metadata_duplicates_and_mixed_credential_headers_are_rejected() {
+        let credential = test_node_credential("node-b", "chv-cred-b", "secret-b", 8);
+        let token_value: tonic::metadata::MetadataValue<tonic::metadata::Ascii> =
+            TEST_AGENT_TOKEN.parse().unwrap();
+
+        // Duplicate identical NODE_AUTH_METADATA_KEY on a legacy-only request.
+        let mut legacy = AgentAuth::new(TEST_AGENT_TOKEN, false, Vec::new());
+        let mut duplicated = with_token((), TEST_AGENT_TOKEN);
+        duplicated
+            .metadata_mut()
+            .append(chv_common::NODE_AUTH_METADATA_KEY, token_value.clone());
+        let err = tonic::service::Interceptor::call(&mut legacy, duplicated)
+            .expect_err("duplicate legacy token header must be rejected");
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+
+        // Conflicting duplicate NODE_AUTH_METADATA_KEY on a legacy-only request.
+        let mut conflicting = with_token((), TEST_AGENT_TOKEN);
+        conflicting.metadata_mut().append(
+            chv_common::NODE_AUTH_METADATA_KEY,
+            "wrong-token-0123456789abcdef0123456789".parse().unwrap(),
+        );
+        let err = tonic::service::Interceptor::call(&mut legacy, conflicting)
+            .expect_err("conflicting legacy token header must be rejected");
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+
+        // Any credential header selects credential authentication; a valid
+        // legacy token cannot rescue a credential-only legacy auth config.
+        let mut credential_header_with_legacy = with_token((), TEST_AGENT_TOKEN);
+        credential_header_with_legacy.metadata_mut().insert(
+            chv_common::NODE_CREDENTIAL_SECRET_METADATA_KEY,
+            "secret-b".parse().unwrap(),
+        );
+        let err = tonic::service::Interceptor::call(&mut legacy, credential_header_with_legacy)
+            .expect_err("credential header alongside valid legacy token must fail closed");
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+        tonic::service::Interceptor::call(&mut legacy, with_token((), TEST_AGENT_TOKEN))
+            .expect("valid single-valued legacy request still authenticates");
+
+        // With a per-node credential configured and legacy compatibility
+        // enabled, invalid credential metadata is never rescued by the valid
+        // legacy token.
+        let mut compat = AgentAuth::with_node_credential(
+            TEST_AGENT_TOKEN,
+            credential.clone(),
+            true,
+            false,
+            Vec::new(),
+        );
+        let attach_legacy_token = |request: &mut Request<()>, token: &str| {
+            let value: tonic::metadata::MetadataValue<tonic::metadata::Ascii> =
+                token.parse().expect("legacy token metadata value");
+            request
+                .metadata_mut()
+                .insert(chv_common::NODE_AUTH_METADATA_KEY, value);
+        };
+        let invalid_credential = test_node_credential("node-b", "chv-cred-b", "wrong-secret", 8);
+        let mut wrong_secret = with_node_credential((), &invalid_credential);
+        attach_legacy_token(&mut wrong_secret, TEST_AGENT_TOKEN);
+        let mut incomplete = Request::new(());
+        incomplete.metadata_mut().insert(
+            chv_common::NODE_CREDENTIAL_ID_METADATA_KEY,
+            "chv-cred-b".parse().unwrap(),
+        );
+        attach_legacy_token(&mut incomplete, TEST_AGENT_TOKEN);
+        for (label, request) in [
+            (
+                "wrong credential secret with valid legacy token",
+                wrong_secret,
+            ),
+            ("incomplete credential with valid legacy token", incomplete),
+        ] {
+            let err = tonic::service::Interceptor::call(&mut compat, request).expect_err(label);
+            assert_eq!(err.code(), tonic::Code::Unauthenticated, "{label}");
+        }
+
+        // A valid credential alongside the valid legacy token succeeds via
+        // credential authentication; an invalid legacy token alongside the
+        // valid credential is ignored because the credential path decides.
+        let mut both_valid = with_node_credential((), &credential);
+        attach_legacy_token(&mut both_valid, TEST_AGENT_TOKEN);
+        tonic::service::Interceptor::call(&mut compat, both_valid)
+            .expect("valid credential alongside legacy token must authenticate");
+        let mut valid_credential_wrong_legacy = with_node_credential((), &credential);
+        attach_legacy_token(
+            &mut valid_credential_wrong_legacy,
+            "wrong-token-0123456789abcdef0123456789",
+        );
+        tonic::service::Interceptor::call(&mut compat, valid_credential_wrong_legacy)
+            .expect("valid credential must authenticate without consulting the legacy token");
+    }
+
+    #[test]
+    fn rotating_the_per_node_credential_retires_the_previous_one() {
+        let old = test_node_credential("node-b", "chv-cred-old", "secret-old", 1);
+        let new = test_node_credential("node-b", "chv-cred-new", "secret-new", 2);
+        let mut auth = AgentAuth::with_node_credential(
+            TEST_AGENT_TOKEN,
+            old.clone(),
+            false,
+            false,
+            Vec::new(),
+        );
+        let shared = auth.clone();
+        auth.set_node_credential(Some(new.clone()))
+            .expect("rotate credential");
+
+        let err = tonic::service::Interceptor::call(&mut auth, with_node_credential((), &old))
+            .expect_err("previous credential must be retired after rotation");
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+        // Every clone shares the state, so the running server switches too.
+        let mut shared_clone = shared;
+        tonic::service::Interceptor::call(&mut shared_clone, with_node_credential((), &new))
+            .expect("new credential must be accepted by running server clones");
+    }
+
+    #[tokio::test]
+    async fn agent_b_rejects_node_a_credential_and_accepts_its_own_over_uds() {
+        let credential_a = test_node_credential("node-a", "chv-cred-a", "secret-a", 1);
+        let credential_b = test_node_credential("node-b", "chv-cred-b", "secret-b", 2);
+        let (_dir, socket) = spawn_agent_with_auth(AgentAuth::with_node_credential(
+            TEST_AGENT_TOKEN,
+            credential_b.clone(),
+            false,
+            false,
+            vec![nix::unistd::geteuid().as_raw()],
+        ))
+        .await;
+        let mut client = connect_reconcile(&socket).await;
+
+        let status = client
+            .apply_node_desired_state(with_node_credential(
+                node_desired_state_request(),
+                &credential_a,
+            ))
+            .await
+            .expect_err("node A credential must be rejected by node B");
+        assert_eq!(status.code(), tonic::Code::Unauthenticated);
+
+        let response = client
+            .apply_node_desired_state(with_node_credential(
+                node_desired_state_request(),
+                &credential_b,
+            ))
+            .await
+            .expect("node B credential must authenticate node B");
         assert_eq!(
             response.into_inner().result.expect("result meta").status,
             "ok"

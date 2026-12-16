@@ -845,6 +845,7 @@ fn cached_identity_paths(cache: &NodeCache) -> Option<IdentityPaths> {
         ca_certificate: PathBuf::from(cache.ca_path.as_deref()?),
         server_certificate: cache.server_certificate_path.as_deref().map(PathBuf::from),
         server_private_key: cache.server_private_key_path.as_deref().map(PathBuf::from),
+        node_credential: cache.node_credential_path.as_deref().map(PathBuf::from),
     })
 }
 
@@ -931,6 +932,11 @@ async fn recover_identity_layout(config: &AgentConfig, cache: &mut NodeCache) {
         .server_private_key
         .as_ref()
         .map(|path| path.to_string_lossy().to_string());
+    let node_credential_path = resolved
+        .paths
+        .node_credential
+        .as_ref()
+        .map(|path| path.to_string_lossy().to_string());
 
     let changed = cache.certificate_path.as_deref() != Some(client_certificate.as_str())
         || cache.private_key_path.as_deref() != Some(client_private_key.as_str())
@@ -938,7 +944,8 @@ async fn recover_identity_layout(config: &AgentConfig, cache: &mut NodeCache) {
         || (server_certificate.is_some()
             && cache.server_certificate_path.as_deref() != server_certificate.as_deref())
         || (server_private_key.is_some()
-            && cache.server_private_key_path.as_deref() != server_private_key.as_deref());
+            && cache.server_private_key_path.as_deref() != server_private_key.as_deref())
+        || cache.node_credential_path.as_deref() != node_credential_path.as_deref();
     if !changed {
         return;
     }
@@ -1004,6 +1011,15 @@ async fn finalize_enrollment_from_marker(config: &AgentConfig, cache: &mut NodeC
     };
     let generation = adopted.generation.as_str();
     let metadata = &adopted.metadata;
+    if cache.node_credential_path.is_some() && adopted.paths.node_credential.is_none() {
+        warn!(
+            generation,
+            enrollment_id = %intent.enrollment_id,
+            "the matching enrollment generation has no per-node credential but the cache \
+             records one; refusing to finalize a credential downgrade"
+        );
+        return false;
+    }
 
     // `identity/current` is the commit pointer for serving. A crash between
     // the generation rename and the pointer replace leaves the matching
@@ -1056,6 +1072,110 @@ async fn finalize_enrollment_from_marker(config: &AgentConfig, cache: &mut NodeC
         "finalized an interrupted enrollment from the committed identity generation"
     );
     true
+}
+
+/// Build the inbound agent authentication state from the enrolled identity.
+///
+/// A present per-node credential is bound to this node/audience and installed
+/// with the shared token allowed only in single-host deployments. A missing
+/// credential is accepted only for single-host compatibility with a control
+/// plane that predates #1054; multi-host fails closed before serving.
+async fn build_agent_auth(
+    config: &AgentConfig,
+    cache: &Arc<tokio::sync::Mutex<NodeCache>>,
+) -> Result<AgentAuth, ChvError> {
+    let credential = load_cached_node_credential(config, cache).await?;
+    let multi_host = config.deployment.topology == DeploymentTopology::MultiHost;
+    if multi_host && credential.is_none() && !config.security.allow_insecure_agent_auth {
+        return Err(ChvError::InvalidArgument {
+            field: "node_credential".to_string(),
+            reason: "deployment.topology = multi-host requires the per-node agent credential \
+                     issued at enrollment (ADR-029 §6); refusing to start without it"
+                .to_string(),
+        });
+    }
+    let allow_legacy_token = !multi_host;
+    Ok(match credential {
+        Some(credential) => AgentAuth::with_node_credential(
+            config.effective_agent_auth_token(),
+            credential,
+            allow_legacy_token,
+            config.security.allow_insecure_agent_auth,
+            config.security.agent_auth_allowed_peer_uids.clone(),
+        ),
+        None => AgentAuth::new(
+            config.effective_agent_auth_token(),
+            config.security.allow_insecure_agent_auth,
+            config.security.agent_auth_allowed_peer_uids.clone(),
+        ),
+    })
+}
+
+/// Load and validate the per-node credential recorded by the live identity
+/// generation. `Ok(None)` means the generation (or legacy layout) has no
+/// credential file, which is only acceptable on the single-host compat path.
+async fn load_cached_node_credential(
+    config: &AgentConfig,
+    cache: &Arc<tokio::sync::Mutex<NodeCache>>,
+) -> Result<Option<chv_common::NodeAgentCredential>, ChvError> {
+    let (path, expected_node_id) = {
+        let cache = cache.lock().await;
+        (
+            cache.node_credential_path.clone(),
+            expected_identity_node_id(config, &cache),
+        )
+    };
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    identity::read_runtime_node_credential(&config.runtime_dir, Path::new(&path), &expected_node_id)
+        .await
+        .map(Some)
+        .map_err(|error| ChvError::InvalidArgument {
+            field: "node_credential".to_string(),
+            reason: format!("{error}; refusing to start or authenticate with it"),
+        })
+}
+
+/// Update the running server's accepted credential after enrollment/rotation.
+/// The previous credential stops authenticating immediately because every
+/// `AgentAuth` clone shares the same state.
+///
+/// Failure fails closed: any load/validation error (or a multi-host
+/// deployment with no credential) disables both the old per-node credential
+/// and the legacy shared token before returning, so the caller's shutdown for
+/// supervisor restart can never leave the superseded credential accepted.
+async fn refresh_agent_auth_credential(
+    auth: &AgentAuth,
+    config: &AgentConfig,
+    cache: &Arc<tokio::sync::Mutex<NodeCache>>,
+) -> Result<(), String> {
+    let result = async {
+        let credential = load_cached_node_credential(config, cache)
+            .await
+            .map_err(|error| error.to_string())?;
+        if config.deployment.topology == DeploymentTopology::MultiHost
+            && credential.is_none()
+            && !config.security.allow_insecure_agent_auth
+        {
+            return Err(
+                "deployment.topology = multi-host requires a per-node agent credential \
+                 (ADR-029 §6)"
+                    .to_string(),
+            );
+        }
+        auth.set_node_credential(credential).map_err(str::to_string)
+    }
+    .await;
+    if result.is_err() {
+        if let Err(close_error) = auth.fail_closed() {
+            tracing::error!(
+                error = %close_error,
+                "failed to fail-close agent authentication after credential refresh error"
+            );
+        }
+    }
+    result
 }
 
 /// Resolve and validate the mTLS material the agent's TCP listener serves.
@@ -1894,6 +2014,67 @@ async fn persist_enrollment_material_with_hooks(
         return false;
     }
 
+    // Older control planes omit the per-node credential from enrollment too.
+    // Never downgrade an adopted credential by dropping it; carry it into the
+    // new generation only when it is bound to the node being enrolled.
+    let node_credential = if let Some(credential) = issued.node_credential.as_ref() {
+        if credential.node_id != issued.node_id
+            || credential.audience != chv_common::node_agent_audience(&issued.node_id)
+            || credential.credential_id.trim().is_empty()
+            || credential.secret.trim().is_empty()
+            || credential.epoch == 0
+        {
+            warn!(
+                node_id = %issued.node_id,
+                credential_id = %credential.credential_id,
+                "control plane returned a node credential that is not bound to this node; \
+                 refusing to persist the enrollment"
+            );
+            return false;
+        }
+        Some(credential.clone())
+    } else if let Some(path) = cache.node_credential_path.as_deref() {
+        if expected_identity_node_id(config, cache) != issued.node_id {
+            warn!(
+                node_id = %issued.node_id,
+                "existing recorded node credential belongs to a different node id; refusing to \
+                 enroll without a credential (would downgrade to the legacy path)"
+            );
+            return false;
+        }
+        match identity::read_runtime_node_credential(
+            &config.runtime_dir,
+            Path::new(path),
+            &issued.node_id,
+        )
+        .await
+        {
+            Ok(credential) => Some(credential),
+            Err(error) => {
+                warn!(
+                    error = %error,
+                    path,
+                    "existing recorded node credential is unusable; refusing to persist an \
+                     enrollment generation without it (would downgrade)"
+                );
+                return false;
+            }
+        }
+    } else {
+        None
+    };
+    if node_credential.is_none()
+        && config.deployment.topology == DeploymentTopology::MultiHost
+        && !config.security.allow_insecure_agent_auth
+    {
+        warn!(
+            node_id = %issued.node_id,
+            "multi-host enrollment requires a per-node agent credential (ADR-029 §6); refusing \
+             to persist a credential-less enrollment"
+        );
+        return false;
+    }
+
     let now = now_unix_ms();
     let intent =
         identity::EnrollmentIntent::new(issued.node_id.clone(), Some(client_serial.clone()), now);
@@ -1917,6 +2098,7 @@ async fn persist_enrollment_material_with_hooks(
         server_certificate: server_material.map(|(certificate, _)| certificate),
         server_private_key: server_material.map(|(_, private_key)| private_key),
         enrollment: Some(&metadata),
+        node_credential: node_credential.as_ref(),
     };
     let published = match identity::publish_generation(
         &config.runtime_dir,
@@ -1993,6 +2175,10 @@ fn record_generation_paths(cache: &mut NodeCache, paths: &IdentityPaths) {
         cache.server_certificate_path = Some(certificate.to_string_lossy().to_string());
         cache.server_private_key_path = Some(private_key.to_string_lossy().to_string());
     }
+    cache.node_credential_path = paths
+        .node_credential
+        .as_ref()
+        .map(|path| path.to_string_lossy().to_string());
 }
 
 /// Warn once and return `false` when the control plane returned no node-server
@@ -2070,6 +2256,60 @@ async fn apply_rotation(
         );
     }
 
+    // A rotation response from a #1054 control plane carries the fresh
+    // per-node credential. An older control plane omits it; keep the existing
+    // generation's credential (if any) rather than silently downgrading. A
+    // recorded credential whose file is missing is an error, never a legacy
+    // fallback.
+    let node_credential = match rotated.node_credential.as_ref() {
+        Some(credential) => {
+            let expected_node_id = expected_identity_node_id(config, &snapshot);
+            if credential.node_id != expected_node_id
+                || credential.audience != chv_common::node_agent_audience(&expected_node_id)
+                || credential.credential_id.trim().is_empty()
+                || credential.secret.trim().is_empty()
+                || credential.epoch == 0
+            {
+                return Err(format!(
+                    "control plane returned a node credential for node {:?} / audience {:?} \
+                     that does not match this node {:?}; refusing the rotation",
+                    credential.node_id, credential.audience, expected_node_id
+                ));
+            }
+            Some(credential.clone())
+        }
+        None => match snapshot.node_credential_path.as_deref() {
+            Some(path) => {
+                let expected_node_id = expected_identity_node_id(config, &snapshot);
+                Some(
+                    identity::read_runtime_node_credential(
+                        &config.runtime_dir,
+                        Path::new(path),
+                        &expected_node_id,
+                    )
+                    .await
+                    .map_err(|error| {
+                        format!(
+                            "existing node credential at {} is unusable; refusing the rotation \
+                             without downgrading: {error}",
+                            path
+                        )
+                    })?,
+                )
+            }
+            None => None,
+        },
+    };
+    if node_credential.is_none()
+        && config.deployment.topology == DeploymentTopology::MultiHost
+        && !config.security.allow_insecure_agent_auth
+    {
+        return Err(
+            "deployment.topology = multi-host requires a per-node agent credential; refusing a \
+             rotation response without one (ADR-029 §6)"
+                .to_string(),
+        );
+    }
     let material = GenerationMaterial {
         client_certificate: &rotated.certificate_pem,
         client_private_key: &rotated.private_key_pem,
@@ -2081,6 +2321,7 @@ async fn apply_rotation(
             .as_ref()
             .map(|(_, private_key)| private_key.as_slice()),
         enrollment: None,
+        node_credential: node_credential.as_ref(),
     };
     let published = identity::publish_generation(
         &config.runtime_dir,
@@ -2127,6 +2368,11 @@ async fn apply_rotation(
         if server_private_key.is_some() {
             cache.server_private_key_path = server_private_key;
         }
+        cache.node_credential_path = published
+            .paths
+            .node_credential
+            .as_ref()
+            .map(|path| path.to_string_lossy().to_string());
         cache.last_certificate_rotation_unix_ms = Some(now_unix_ms());
         cache.save(&config.cache_path).await
     };
@@ -2695,6 +2941,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err(error.into());
     }
 
+    // #1054 / ADR-029 §6: resolve the per-node credential persisted with the
+    // enrolled identity. Multi-host requires one and never falls back to the
+    // legacy shared token; single-host keeps the legacy token only for old
+    // control planes that do not issue a per-node credential.
+    let agent_auth = build_agent_auth(&config, &cache).await?;
+
     let process_adapter = Arc::new(
         ProcessCloudHypervisorAdapter::new(&config.chv_binary_path)
             // #1064: operator-configured bounded boot-liveness window.
@@ -2749,6 +3001,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         adopt_server_identity(&config, &cache)
             .await
             .map_err(|e| format!("cannot start the TCP listener: {e}"))?;
+        // Adoption is a rotation and may have issued a fresh per-node
+        // credential; switch the already-built auth state to it before the
+        // server starts accepting control-plane RPCs.
+        refresh_agent_auth_credential(&agent_auth, &config, &cache)
+            .await
+            .map_err(|e| format!("cannot adopt the rotated per-node credential: {e}"))?;
     }
 
     // E07.3: one class-`nfs` lease coordinator for every agent surface
@@ -2866,11 +3124,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // #662: fail-closed application-layer authentication for the
     // control-plane → agent Unix socket. Config validation has already
     // refused the insecure bypass in production.
-    .with_agent_auth(AgentAuth::new(
-        config.effective_agent_auth_token(),
-        config.security.allow_insecure_agent_auth,
-        config.security.agent_auth_allowed_peer_uids.clone(),
-    ))
+    .with_agent_auth(agent_auth.clone())
     .with_allow_insecure_migration_dispatch(config.allow_insecure_migration_dispatch);
     if config.allow_insecure_migration_dispatch {
         tracing::warn!(
@@ -3277,6 +3531,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .await
                         {
                             Ok(()) => {
+                                if let Err(error) =
+                                    refresh_agent_auth_credential(&agent_auth, &config, &cache)
+                                        .await
+                                {
+                                    tracing::error!(
+                                        error = %error,
+                                        "late enrollment left the agent without a usable per-node credential — shutting down for supervisor restart"
+                                    );
+                                    supervisor.shutdown().await;
+                                    process_adapter.drain_and_close_consoles().await;
+                                    return Err(error.into());
+                                }
                                 // Drop the pre-enrollment control-plane pool.
                                 // The drain below only uses an existing client;
                                 // the next `send_or_defer_control_plane_message`
@@ -3425,6 +3691,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         generation = %outcome.generation,
                                         "published a complete rotated identity generation"
                                     );
+                                    if let Err(error) =
+                                        refresh_agent_auth_credential(&agent_auth, &config, &cache)
+                                            .await
+                                    {
+                                        tracing::error!(
+                                            error = %error,
+                                            "rotated identity has no usable per-node credential — \
+                                             authentication is fail-closed; shutting down for \
+                                             supervisor restart"
+                                        );
+                                        supervisor.shutdown().await;
+                                        process_adapter.drain_and_close_consoles().await;
+                                        return Err(error.into());
+                                    }
                                     // Only now — the generation is durable,
                                     // validated, pointer-committed, and the
                                     // cache saved — may the live listener
@@ -3941,6 +4221,7 @@ mod tests {
     use super::*;
     use control_plane_node_api::control_plane_node_api as proto;
     use proto::enrollment_service_server::{EnrollmentService, EnrollmentServiceServer};
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::PermissionsExt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::oneshot;
@@ -5452,6 +5733,7 @@ mod tests {
             // tests cover the node-client/reporting path only.
             server_certificate_pem: Vec::new(),
             server_private_key_pem: Vec::new(),
+            node_credential: None,
         };
         let mut cache = NodeCache::new("qual-enroll");
 
@@ -5527,6 +5809,7 @@ mod tests {
             // tests cover the node-client/reporting path only.
             server_certificate_pem: Vec::new(),
             server_private_key_pem: Vec::new(),
+            node_credential: None,
         };
         let mut cache = NodeCache::new("qual-enroll");
 
@@ -5577,6 +5860,7 @@ mod tests {
             // tests cover the node-client/reporting path only.
             server_certificate_pem: Vec::new(),
             server_private_key_pem: Vec::new(),
+            node_credential: None,
         };
         let mut cache = NodeCache::new("qual-enroll");
 
@@ -5659,6 +5943,7 @@ mod tests {
             ca_pem: ca.cert_pem.clone(),
             server_certificate_pem: server_cert.clone(),
             server_private_key_pem: server_key.clone(),
+            node_credential: None,
         };
         (issued, server_cert, server_key)
     }
@@ -5696,6 +5981,7 @@ mod tests {
             server_certificate: Some(&issued.server_certificate_pem),
             server_private_key: Some(&issued.server_private_key_pem),
             enrollment: metadata,
+            node_credential: issued.node_credential.as_ref(),
         }
     }
 
@@ -5838,6 +6124,600 @@ mod tests {
             .expect("rustls must accept the persisted ECDSA PKCS#8 node-server key");
     }
 
+    fn test_node_agent_credential(
+        node_id: &str,
+        credential_id: &str,
+        secret: &str,
+        epoch: u64,
+    ) -> chv_common::NodeAgentCredential {
+        chv_common::NodeAgentCredential {
+            credential_id: credential_id.to_string(),
+            secret: secret.to_string(),
+            node_id: node_id.to_string(),
+            audience: chv_common::node_agent_audience(node_id),
+            epoch,
+        }
+    }
+
+    #[tokio::test]
+    async fn enrollment_persists_node_credential_mode_0600_without_caching_the_secret() {
+        let ca = enrollment_test_ca("test-ca");
+        let (mut issued, _server_cert, _server_key) = enrollment_response_with_server_identity(&ca);
+        let credential = test_node_agent_credential(
+            "node-1",
+            "chv-cred-test-1",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            1,
+        );
+        issued.node_credential = Some(credential.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let config = enrollment_test_config(&dir);
+        let mut cache = NodeCache::new("qual-enroll");
+
+        assert!(
+            persist_enrollment_material(&config, &mut cache, &issued).await,
+            "enrollment with a node credential must persist"
+        );
+        assert!(cache.enrollment_complete);
+        let credential_path = cache
+            .node_credential_path
+            .as_deref()
+            .expect("credential path recorded");
+        let credential_path = Path::new(credential_path);
+        let client_certificate = Path::new(cache.certificate_path.as_deref().unwrap());
+        assert_eq!(
+            credential_path.parent(),
+            client_certificate.parent(),
+            "the credential belongs to the same identity generation"
+        );
+        let mode = std::fs::metadata(credential_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "node credential file must be mode 0600");
+        assert_eq!(
+            identity::read_node_credential(credential_path, "node-1")
+                .await
+                .expect("persisted credential is readable and bound"),
+            credential
+        );
+        let cache_text = std::fs::read_to_string(&config.cache_path).expect("cache file written");
+        assert!(cache_text.contains("node_credential_path"));
+        assert!(
+            !cache_text.contains(&credential.secret),
+            "cache.json must never contain the credential secret"
+        );
+
+        // Validation is fail-closed on mode, node/audience binding, and
+        // malformed records; error text never includes the secret.
+        std::fs::set_permissions(credential_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = identity::read_node_credential(credential_path, "node-1")
+            .await
+            .expect_err("mode 0644 must be refused");
+        assert!(err.to_string().contains("0600"), "{err}");
+        assert!(!err.to_string().contains(&credential.secret));
+        std::fs::set_permissions(credential_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let err = identity::read_node_credential(credential_path, "node-2")
+            .await
+            .expect_err("credential issued to node-1 must not be adopted by node-2");
+        assert!(err.to_string().contains("node-1") || err.to_string().contains("node-2"));
+
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(credential_path).unwrap()).unwrap();
+        record["audience"] = serde_json::json!("chv:agent:node-2");
+        std::fs::write(credential_path, serde_json::to_vec(&record).unwrap()).unwrap();
+        std::fs::set_permissions(credential_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        identity::read_node_credential(credential_path, "node-1")
+            .await
+            .expect_err("wrong audience must be refused");
+    }
+
+    fn write_test_credential_file(path: &Path, credential: &chv_common::NodeAgentCredential) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let record = identity::NodeCredentialRecord::from_credential(credential);
+        std::fs::write(path, serde_json::to_vec(&record).unwrap()).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    fn credential_auth_request(credential: &chv_common::NodeAgentCredential) -> tonic::Request<()> {
+        let mut request = tonic::Request::new(());
+        for (key, value) in [
+            (
+                chv_common::NODE_CREDENTIAL_ID_METADATA_KEY,
+                credential.credential_id.as_str(),
+            ),
+            (
+                chv_common::NODE_CREDENTIAL_SECRET_METADATA_KEY,
+                credential.secret.as_str(),
+            ),
+            (
+                chv_common::NODE_CREDENTIAL_NODE_METADATA_KEY,
+                credential.node_id.as_str(),
+            ),
+            (
+                chv_common::NODE_CREDENTIAL_AUDIENCE_METADATA_KEY,
+                credential.audience.as_str(),
+            ),
+        ] {
+            request
+                .metadata_mut()
+                .insert(key, value.parse().expect("credential metadata value"));
+        }
+        request.metadata_mut().insert(
+            chv_common::NODE_CREDENTIAL_EPOCH_METADATA_KEY,
+            credential.epoch.to_string().parse().unwrap(),
+        );
+        request
+    }
+
+    fn legacy_token_auth_request(token: &str) -> tonic::Request<()> {
+        let mut request = tonic::Request::new(());
+        request.metadata_mut().insert(
+            chv_common::NODE_AUTH_METADATA_KEY,
+            token.parse().expect("legacy token metadata value"),
+        );
+        request
+    }
+
+    #[tokio::test]
+    async fn credential_refresh_failure_fails_closed_and_blocks_restart_in_both_topologies() {
+        for topology in [
+            DeploymentTopology::SingleHost,
+            DeploymentTopology::MultiHost,
+        ] {
+            let ca = enrollment_test_ca("node-ca");
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = enrollment_test_config(&dir);
+            config.deployment.topology = topology;
+            let (mut issued, _, _) = enrollment_response_with_server_identity(&ca);
+            let old = test_node_agent_credential(
+                "node-1",
+                "chv-cred-old",
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                1,
+            );
+            issued.node_credential = Some(old.clone());
+            let mut cache = NodeCache::new("qual-enroll");
+            assert!(persist_enrollment_material(&config, &mut cache, &issued).await);
+            let credential_path = PathBuf::from(
+                cache
+                    .node_credential_path
+                    .clone()
+                    .expect("credential recorded"),
+            );
+            let cache = Arc::new(tokio::sync::Mutex::new(cache));
+            let mut auth = AgentAuth::with_node_credential(
+                "legacy-shared-token",
+                old.clone(),
+                true,
+                false,
+                Vec::new(),
+            );
+            tonic::service::Interceptor::call(&mut auth, credential_auth_request(&old))
+                .expect("the old credential authenticates before the failed refresh");
+
+            std::fs::remove_file(&credential_path).unwrap();
+            let error = refresh_agent_auth_credential(&auth, &config, &cache)
+                .await
+                .expect_err("a missing recorded credential must fail the refresh");
+            assert!(
+                error.contains("node credential") || error.contains("node_credential"),
+                "refresh error must name the credential failure: {error}"
+            );
+            let status =
+                tonic::service::Interceptor::call(&mut auth, credential_auth_request(&old))
+                    .expect_err("failure after rotation must retire the superseded credential");
+            assert_eq!(status.code(), tonic::Code::Unauthenticated);
+            let status = tonic::service::Interceptor::call(
+                &mut auth,
+                legacy_token_auth_request("legacy-shared-token"),
+            )
+            .expect_err("failure must not reopen the legacy shared token");
+            assert_eq!(status.code(), tonic::Code::Unauthenticated);
+
+            let restart = build_agent_auth(&config, &cache)
+                .await
+                .err()
+                .expect("restart with a missing recorded credential must fail closed");
+            let message = restart.to_string();
+            assert!(
+                message.contains("credential") || message.contains("node_credential"),
+                "restart error must explain the missing credential: {message}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn old_control_plane_rotation_omission_preserves_existing_credential_and_rejects_missing_one(
+    ) {
+        for topology in [
+            DeploymentTopology::SingleHost,
+            DeploymentTopology::MultiHost,
+        ] {
+            let ca = enrollment_test_ca("node-ca");
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = enrollment_test_config(&dir);
+            config.deployment.topology = topology;
+            let (mut issued, _, _) = enrollment_response_with_server_identity(&ca);
+            let credential = test_node_agent_credential(
+                "node-1",
+                "chv-cred-stable",
+                "1111111111111111111111111111111111111111111111111111111111111111",
+                1,
+            );
+            issued.node_credential = Some(credential.clone());
+            let mut cache = NodeCache::new("qual-enroll");
+            assert!(persist_enrollment_material(&config, &mut cache, &issued).await);
+            let old_path = PathBuf::from(
+                cache
+                    .node_credential_path
+                    .clone()
+                    .expect("credential recorded"),
+            );
+            let cache = Arc::new(tokio::sync::Mutex::new(cache));
+
+            // An older control plane omits node_credential on rotation. The
+            // existing credential must be carried into the new generation.
+            let mut rotated = issued_rotation(&ca);
+            rotated.node_credential = None;
+            apply_rotation(&config, &cache, &rotated, StageHooks::default())
+                .await
+                .expect("old-control-plane rotation must preserve the existing credential");
+            let new_path = PathBuf::from(
+                cache
+                    .lock()
+                    .await
+                    .node_credential_path
+                    .clone()
+                    .expect("new generation still records the credential"),
+            );
+            assert_ne!(new_path, old_path);
+            assert_eq!(
+                identity::read_runtime_node_credential(&config.runtime_dir, &new_path, "node-1",)
+                    .await
+                    .unwrap(),
+                credential
+            );
+
+            // A recorded credential whose file disappeared is never treated as
+            // legacy compatibility: an old-CP rotation without a credential
+            // must fail instead of publishing a credential-less generation.
+            std::fs::remove_file(&new_path).unwrap();
+            let before = cache.lock().await.certificate_path.clone();
+            let error = apply_rotation(
+                &config,
+                &cache,
+                &issued_rotation(&ca),
+                StageHooks::default(),
+            )
+            .await
+            .expect_err("missing recorded credential must fail the rotation");
+            assert!(
+                error.contains("downgrading") || error.contains("unusable"),
+                "rotation error must refuse the downgrade: {error}"
+            );
+            assert_eq!(
+                cache.lock().await.certificate_path,
+                before,
+                "{topology:?}: failed rotation must leave the cache untouched"
+            );
+        }
+
+        // A pre-#1054 single-host identity with no credential history remains
+        // compatible with an old control plane's rotation response.
+        let ca = enrollment_test_ca("node-ca");
+        let dir = tempfile::tempdir().unwrap();
+        let config = rotation_config(&dir, &ca);
+        let mut cache = NodeCache::new("node-1");
+        seed_legacy_identity(&config, &mut cache, &ca);
+        let cache = Arc::new(tokio::sync::Mutex::new(cache));
+        let mut rotated = issued_rotation(&ca);
+        rotated.node_credential = None;
+        apply_rotation(&config, &cache, &rotated, StageHooks::default())
+            .await
+            .expect("single-host legacy identity keeps working without a credential");
+        assert!(cache.lock().await.node_credential_path.is_none());
+
+        // Multi-host has no legacy compatibility: omitting the credential
+        // without prior credential history is refused before publish.
+        let ca = enrollment_test_ca("node-ca");
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = rotation_config(&dir, &ca);
+        config.deployment.topology = DeploymentTopology::MultiHost;
+        let mut cache = NodeCache::new("node-1");
+        seed_legacy_identity(&config, &mut cache, &ca);
+        let cache = Arc::new(tokio::sync::Mutex::new(cache));
+        let mut rotated = issued_rotation(&ca);
+        rotated.node_credential = None;
+        let error = apply_rotation(&config, &cache, &rotated, StageHooks::default())
+            .await
+            .expect_err("multi-host must refuse a credential-less rotation");
+        assert!(error.contains("multi-host"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn old_control_plane_enrollment_omission_does_not_drop_an_adopted_credential() {
+        for topology in [
+            DeploymentTopology::SingleHost,
+            DeploymentTopology::MultiHost,
+        ] {
+            let ca = enrollment_test_ca("node-ca");
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = enrollment_test_config(&dir);
+            config.deployment.topology = topology;
+            let (mut issued, _, _) = enrollment_response_with_server_identity(&ca);
+            let credential = test_node_agent_credential(
+                "node-1",
+                "chv-cred-keep",
+                "2222222222222222222222222222222222222222222222222222222222222222",
+                1,
+            );
+            issued.node_credential = Some(credential.clone());
+            let mut cache = NodeCache::new("qual-enroll");
+            assert!(persist_enrollment_material(&config, &mut cache, &issued).await);
+
+            let (mut old_cp, _, _) = enrollment_response_with_server_identity(&ca);
+            old_cp.node_credential = None;
+            assert!(
+                persist_enrollment_material(&config, &mut cache, &old_cp).await,
+                "{topology:?}: old-CP re-enrollment must preserve the adopted credential"
+            );
+            let path = PathBuf::from(
+                cache
+                    .node_credential_path
+                    .clone()
+                    .expect("credential recorded"),
+            );
+            assert_eq!(
+                identity::read_runtime_node_credential(&config.runtime_dir, &path, "node-1")
+                    .await
+                    .unwrap(),
+                credential
+            );
+        }
+    }
+
+    async fn assert_missing_recorded_credential_cannot_fall_back_to_legacy(
+        config: &AgentConfig,
+        cache: &mut NodeCache,
+    ) {
+        let recorded = PathBuf::from(
+            cache
+                .node_credential_path
+                .clone()
+                .expect("credential path recorded"),
+        );
+        std::fs::remove_file(&recorded).unwrap();
+        let cached = cached_identity_paths(cache);
+        let resolved = identity::resolve_identity(
+            &config.runtime_dir,
+            "node-1",
+            cached.as_ref(),
+            server_validation(config.agent.grpc.as_ref()),
+            config.agent.grpc.is_some(),
+        )
+        .await;
+        assert!(
+            resolved.is_none(),
+            "a missing recorded credential must fail closed, not fall back to the legacy layout"
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_recorded_credential_file_fails_closed_in_both_topologies() {
+        for topology in [
+            DeploymentTopology::SingleHost,
+            DeploymentTopology::MultiHost,
+        ] {
+            let ca = enrollment_test_ca("node-ca");
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = enrollment_test_config(&dir);
+            config.deployment.topology = topology;
+            // Seed the flat legacy layout as well: once a credential is
+            // recorded, its missing file must not fall back to this layout.
+            let mut cache = NodeCache::new("node-1");
+            seed_legacy_identity(&config, &mut cache, &ca);
+            let (mut issued, _, _) = enrollment_response_with_server_identity(&ca);
+            issued.node_credential = Some(test_node_agent_credential(
+                "node-1",
+                "chv-cred-missing",
+                "3333333333333333333333333333333333333333333333333333333333333333",
+                1,
+            ));
+            assert!(persist_enrollment_material(&config, &mut cache, &issued).await);
+            let cache_arc = Arc::new(tokio::sync::Mutex::new(cache.clone()));
+            load_cached_node_credential(&config, &cache_arc)
+                .await
+                .expect("recorded credential loads before deletion");
+            assert_missing_recorded_credential_cannot_fall_back_to_legacy(&config, &mut cache)
+                .await;
+            let cache_arc = Arc::new(tokio::sync::Mutex::new(cache));
+            let err = build_agent_auth(&config, &cache_arc)
+                .await
+                .err()
+                .expect("missing recorded credential must block startup auth");
+            assert!(
+                err.to_string().contains("credential"),
+                "{topology:?}: {err}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn identity_credential_loader_rejects_symlinks_path_escape_and_insecure_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime_dir = dir.path().join("runtime");
+        let identity_dir = runtime_dir.join("identity");
+        let generation = "g0000000000001-abc";
+        let credential = test_node_agent_credential(
+            "node-1",
+            "chv-cred-loader",
+            "4444444444444444444444444444444444444444444444444444444444444444",
+            1,
+        );
+        let credential_path = identity_dir
+            .join(generation)
+            .join(identity::NODE_CREDENTIAL);
+        write_test_credential_file(&credential_path, &credential);
+
+        assert_eq!(
+            identity::read_runtime_node_credential(&runtime_dir, &credential_path, "node-1")
+                .await
+                .expect("valid runtime credential loads"),
+            credential
+        );
+
+        // Mode rejection on the runtime loader.
+        std::fs::set_permissions(&credential_path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let error =
+            identity::read_runtime_node_credential(&runtime_dir, &credential_path, "node-1")
+                .await
+                .expect_err("mode 0640 must be rejected");
+        assert!(error.to_string().contains("0600"), "{error}");
+        std::fs::set_permissions(&credential_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        // A special file (FIFO) at the credential path must be rejected by
+        // regular-file validation without waiting for a writer.
+        std::fs::remove_file(&credential_path).unwrap();
+        let fifo_path = std::ffi::CString::new(credential_path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: fifo_path is a valid NUL-terminated path in our tempdir.
+        let mkfifo_result = unsafe { libc::mkfifo(fifo_path.as_ptr(), 0o600) };
+        assert_eq!(
+            mkfifo_result,
+            0,
+            "mkfifo failed: {}",
+            std::io::Error::last_os_error()
+        );
+        let fifo_runtime_dir = runtime_dir.clone();
+        let fifo_credential_path = credential_path.clone();
+        let fifo_load = tokio::spawn(async move {
+            identity::read_runtime_node_credential(
+                &fifo_runtime_dir,
+                &fifo_credential_path,
+                "node-1",
+            )
+            .await
+        });
+        let error = tokio::time::timeout(Duration::from_secs(2), fifo_load)
+            .await
+            .expect("special-file credential validation must not block")
+            .expect("credential loader task must not panic")
+            .expect_err("FIFO credential path must be rejected");
+        assert!(error.to_string().contains("regular file"), "{error}");
+
+        // Final-component symlink must be rejected even when it targets a
+        // valid 0600 credential file.
+        let outside = dir.path().join("outside");
+        let outside_credential = outside.join("node-credential.json");
+        write_test_credential_file(&outside_credential, &credential);
+        std::fs::remove_file(&credential_path).unwrap();
+        std::os::unix::fs::symlink(&outside_credential, &credential_path).unwrap();
+        let error =
+            identity::read_runtime_node_credential(&runtime_dir, &credential_path, "node-1")
+                .await
+                .expect_err("symlinked credential file must be rejected");
+        assert!(
+            error.to_string().contains("symlink") || error.to_string().contains("regular file"),
+            "{error}"
+        );
+        std::fs::remove_file(&credential_path).unwrap();
+
+        // Symlinked generation directory must be rejected via O_NOFOLLOW.
+        let outside_generation = outside.join("generation");
+        write_test_credential_file(
+            &outside_generation.join(identity::NODE_CREDENTIAL),
+            &credential,
+        );
+        std::os::unix::fs::symlink(&outside_generation, identity_dir.join("g0000000000002-def"))
+            .unwrap();
+        let symlinked_generation = identity_dir
+            .join("g0000000000002-def")
+            .join(identity::NODE_CREDENTIAL);
+        let error =
+            identity::read_runtime_node_credential(&runtime_dir, &symlinked_generation, "node-1")
+                .await
+                .expect_err("symlinked identity generation must be rejected");
+        assert!(
+            error.to_string().contains("symlink") || error.to_string().contains("real directory"),
+            "{error}"
+        );
+
+        // Symlinked identity directory itself must be rejected.
+        let symlink_root = dir.path().join("runtime-symlink");
+        std::fs::create_dir_all(&symlink_root).unwrap();
+        std::os::unix::fs::symlink(&identity_dir, symlink_root.join("identity")).unwrap();
+        let through_identity_symlink = symlink_root
+            .join("identity")
+            .join(generation)
+            .join(identity::NODE_CREDENTIAL);
+        let error = identity::read_runtime_node_credential(
+            &symlink_root,
+            &through_identity_symlink,
+            "node-1",
+        )
+        .await
+        .expect_err("symlinked identity path component must be rejected");
+        assert!(
+            error.to_string().contains("symlink") || error.to_string().contains("real directory"),
+            "{error}"
+        );
+
+        // A path outside the expected runtime identity generation is rejected
+        // before any file is opened.
+        let outside_runtime = dir.path().join("other-runtime");
+        let outside_path = outside_runtime
+            .join("identity")
+            .join(generation)
+            .join("node-credential.json");
+        write_test_credential_file(&outside_path, &credential);
+        let error = identity::read_runtime_node_credential(&runtime_dir, &outside_path, "node-1")
+            .await
+            .expect_err("credential path outside runtime identity dir must be rejected");
+        assert!(error.to_string().contains("must be inside"), "{error}");
+        let traversal = identity_dir
+            .join("..")
+            .join("outside")
+            .join("node-credential.json");
+        write_test_credential_file(
+            &runtime_dir.join("outside").join("node-credential.json"),
+            &credential,
+        );
+        let error = identity::read_runtime_node_credential(&runtime_dir, &traversal, "node-1")
+            .await
+            .expect_err("path traversal outside identity dir must be rejected");
+        assert!(error.to_string().contains("must be inside"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn enrollment_refuses_a_node_credential_bound_to_another_node() {
+        let ca = enrollment_test_ca("test-ca");
+        let (mut issued, _server_cert, _server_key) = enrollment_response_with_server_identity(&ca);
+        issued.node_credential = Some(test_node_agent_credential(
+            "node-other",
+            "chv-cred-other",
+            "secret-other",
+            1,
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        let config = enrollment_test_config(&dir);
+        let mut cache = NodeCache::new("qual-enroll");
+
+        assert!(
+            !persist_enrollment_material(&config, &mut cache, &issued).await,
+            "a credential bound to another node must not be persisted"
+        );
+        assert!(!cache.enrollment_complete);
+        assert!(cache.node_credential_path.is_none());
+        assert!(
+            cache.certificate_path.is_none(),
+            "no identity generation may be published"
+        );
+    }
+
     #[tokio::test]
     async fn enrollment_without_server_pems_keeps_existing_server_identity() {
         let ca = enrollment_test_ca("test-ca");
@@ -5862,6 +6742,7 @@ mod tests {
             // An older control plane: no node-server identity in the response.
             server_certificate_pem: Vec::new(),
             server_private_key_pem: Vec::new(),
+            node_credential: None,
         };
 
         assert!(
@@ -6106,6 +6987,7 @@ mod tests {
             server_certificate: Some(&issued.server_certificate_pem),
             server_private_key: Some(&issued.server_private_key_pem),
             enrollment: Some(&metadata),
+            node_credential: None,
         };
         identity::publish_generation(&config.runtime_dir, material, None, StageHooks::default())
             .await
@@ -6504,6 +7386,7 @@ mod tests {
             server_certificate: Some(&issued.server_certificate_pem),
             server_private_key: Some(&issued.server_private_key_pem),
             enrollment: Some(&metadata),
+            node_credential: None,
         };
         let published = identity::publish_generation(
             &config.runtime_dir,
@@ -6591,6 +7474,7 @@ mod tests {
             ca_pem: ca.cert_pem.clone(),
             server_certificate_pem: server_cert,
             server_private_key_pem: server_key,
+            node_credential: None,
         }
     }
 
@@ -6634,6 +7518,7 @@ mod tests {
             server_certificate: Some(&rotated.server_certificate_pem),
             server_private_key: Some(&rotated.server_private_key_pem),
             enrollment: None,
+            node_credential: rotated.node_credential.as_ref(),
         }
     }
 

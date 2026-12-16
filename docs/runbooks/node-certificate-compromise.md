@@ -112,7 +112,14 @@ active pair: the control plane reads `node_certificate_issued_serials` (every
 serial written by enrollment or a successful rotation), adds the current and
 predecessor columns, deduplicates, and denylists the set in one transaction.
 An explicit `certificate_serial` keeps single-serial semantics so an operator
-can retire a stale leaf without taking down the node's current identity.
+can retire a stale leaf without taking down the node's current identity. It
+retires the node's active per-node agent credential atomically in the same
+store transaction **only** when the serial equals the node's current client or
+server serial; revoking a previous/stale or nonexistent serial adds only the
+denylist row and leaves the healthy active credential untouched. A serial
+already revoked for a different node is a conflict (rolled back), an unknown or
+removed node is not found, and an idempotent retry of a current serial still
+retires any lingering active credential.
 
 The endpoint is **admin-only**, **idempotent**, and records one `Audit` event
 per newly denied serial, naming the serial, reason, actor, and timestamp. A
@@ -163,6 +170,21 @@ sqlite3 "file:/var/lib/chv/controlplane.db?mode=ro" \
      FROM node_certificate_revocations
     WHERE certificate_serial = '<SERIAL>';"
 ```
+
+Exception: if `<SERIAL>` was the node's current client or server serial, its
+per-node agent credential was retired in the same transaction — check that no
+active row remains for that node:
+
+```bash
+sqlite3 "file:/var/lib/chv/controlplane.db?mode=ro" \
+  "SELECT credential_id, node_id, audience, epoch, revoked_at, revoked_reason
+     FROM node_agent_credentials WHERE node_id = '<NODE_ID>' AND revoked_at IS NULL;"
+```
+
+An empty result for a current-serial revocation confirms containment. For a
+stale/previous/nonexistent serial, the node's current active credential row
+must remain active (unless already revoked) because the healthy identity was
+not targeted.
 
 ### 2.2 Confirm the peer is rejected
 
@@ -249,6 +271,14 @@ fresh credential **without** suspecting compromise.
   displaced, so the same superseded serial cannot mint again and cannot lock the
   live credential out of rotation. Anything older, expired, or revoked is
   rejected with `PermissionDenied` and no key material is minted.
+- **The per-node agent credential rotates in the same commit (#1054).** A
+  successful `RotateNodeCertificate` also mints a fresh opaque credential bound
+  to the node id/audience, revokes the previous active credential epoch, and
+  returns the new secret once. The agent persists it as `node-credential.json`
+  (`0600`) in the new identity generation and switches its live authentication
+  state immediately; the old credential stops authenticating and the control
+  plane evicts only that node's pooled channel. Other nodes' certificates and
+  credentials are unaffected.
 - **A revoked serial never recovers by rotation.** Revocation deliberately burns
   that serial. Re-enrollment is the only path back to service.
 
@@ -272,6 +302,21 @@ The committed `identity/current` generation is authoritative. If the agent
 committed a rotation but could not save its cache, it keeps serving the new
 generation, logs a warning, and the next startup rewrites the cache from the
 pointer. Do not "fix" this by deleting the generation or editing the cache.
+`node-credential.json` must remain a regular mode-`0600` file owned by the
+agent's effective UID inside that generation; a missing or invalid recorded
+credential fails startup/rotation closed instead of downgrading to the legacy
+token. If the live auth-state refresh after a committed rotation fails, the
+agent fails closed and exits for supervisor restart rather than continuing to
+accept the superseded credential.
+
+Because the per-node credential rotates atomically with the certificate, a lost
+rotation response can leave the control plane holding a newer credential epoch
+than the agent's current generation. Control-plane → agent dispatch for that
+node fails closed (`UNAUTHENTICATED` / credential-mismatch) until the agent's
+rotation retry succeeds and commits the delivered response; certificate
+rotation itself remains recoverable through the predecessor proof above. The
+retry issues another fresh credential epoch, so do not copy credential files
+between generations or nodes to work around the gap.
 
 If the agent still fails with `presented certificate serial does not match`:
 
@@ -348,11 +393,14 @@ production does not accept unauthenticated TLS clients.
    ```
 
    The agent consumes the token, receives a **new certificate with a new
-   serial**, publishes it as a fresh generation (atomically superseding any
-   older one), and records it. Re-enrollment appends the new client/server
-   serials to the issuance history and never deletes serials from the old
-   lineage; those remain containment targets. The old serial also stays in the
-   denylist; no operator action removes it.
+   serial** and a **fresh per-node agent credential** (returned once, persisted
+   as `node-credential.json` mode `0600` in the new generation), publishes that
+   generation (atomically superseding any older one), and records it.
+   Re-enrollment appends the new client/server serials to the issuance history
+   and never deletes serials from the old lineage; those remain containment
+   targets. The old serial stays in the denylist and the old credential lineage
+   remains revoked; no operator action removes either. Multi-host refuses
+   startup without the persisted credential.
 
    If only the cache was deleted and a valid generation remains, the agent
    deliberately does **not** finalize from that markerless generation: it
@@ -373,6 +421,12 @@ production does not accept unauthenticated TLS clients.
      "SELECT COUNT(*) FROM node_certificate_revocations
        WHERE certificate_serial = '<NEW_SERIAL>';"
 
+   # New per-node credential epoch is active and old epochs are revoked
+   # (metadata only; the secret is encrypted at rest and never selected here):
+   sqlite3 "file:/var/lib/chv/controlplane.db?mode=ro" \
+     "SELECT credential_id, audience, epoch, issued_at, revoked_at, revoked_reason
+        FROM node_agent_credentials WHERE node_id = '<NODE_ID>' ORDER BY epoch;"
+
    # The served generation's paths, then the serial of the certificate the
    # agent actually serves (compare its canonical text with the DB value):
    cache=/var/lib/chv/cache/agent-cache.json
@@ -382,7 +436,9 @@ production does not accept unauthenticated TLS clients.
 
    Remember the `openssl` HEX-vs-canonical encoding note in §3.2. Re-read the
    cache after the restart (not before it) so you confirm the generation the
-   agent will actually serve.
+   agent will actually serve. Confirm the generation's `node-credential.json`
+   exists as a regular mode-0600 file and matches the new active epoch; do not
+   print its secret or copy it elsewhere.
 
 5. **Confirm normal reporting resumes** (`chv-agent` logs show successful
    inventory/telemetry; the node is `Unknown`→`Ready` in the UI).
@@ -409,6 +465,15 @@ production does not accept unauthenticated TLS clients.
   the revoked certificate satisfies TLS client authentication but is not the
   enrollment factor.
 - Prevents that serial from being rotated into a new certificate.
+- Whole-node containment retires that node's active per-node agent credential
+  rows in the same store transaction as the denylist inserts. Explicit-serial
+  revocation retires them in the same transaction only when the serial equals
+  the node's current client or server serial; a stale/previous/nonexistent
+  serial leaves the healthy active credential intact (denylist-only).
+  Responses return `revoked_credential_ids` and audit event details record
+  `revoked_node_credential_ids` (never the secret); other nodes' credentials
+  and pooled channels are unaffected. A node whose credential was revoked
+  never falls back to the legacy shared token.
 - Persists across control-plane restarts (table-backed, loaded before the gRPC
   listener starts).
 - Fail-closed: if the denylist cannot be loaded at startup in production mode,
@@ -490,6 +555,15 @@ the row. If you believe a row is wrong, capture evidence first, then re-enroll.
   older leaf authenticate again. Retention is **at least 90 days and currently
   indefinite**; no code prunes this table. Any future pruner must not remove a
   serial while its certificate can still authenticate.
+- Migration `0100_node_agent_credentials.sql` adds the per-node credential
+  table and its unique partial active-row index. It does not alter existing
+  tables; rollback of the binary leaves the table in place (inert). Do not drop
+  it or delete rows to force legacy fallback — the control plane treats a node
+  with credential history and no active row as revoked (fail-closed). If the
+  credential-encryption key is lost or rotated, dispatch fails closed for
+  nodes with active credential rows until each node is reissued by certificate
+  rotation or re-enrollment under the active key (see
+  `agent-auth-and-secret-rotation.md` §6).
 - Refresh interval: set `CHV_REVOCATION_REFRESH_SECS` (1–300) in the control
   plane's environment file and restart. Lowering it shortens the revocation
   propagation window; it does not affect rotation, which is database-enforced.

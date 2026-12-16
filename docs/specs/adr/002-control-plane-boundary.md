@@ -16,19 +16,27 @@ The control plane communicates only with `chv-agent`.
 
 The shipped single-host topology and the explicitly configured multi-host
 topology use different transports. ADR-029 tracks the design and qualification
-gates; its P1 TCP/mTLS transport is implemented and lab-exercised, but remains
-unqualified and unsupported. Until that qualification gate passes, single-host
-is the only qualified and supported row below.
+gates; its P1 TCP/mTLS transport is implemented and lab-exercised, and per-node
+agent credentials (#1054) are implemented with unit/integration tests, but
+multi-host remains unqualified and unsupported. Until that qualification gate
+passes, single-host is the only qualified and supported row below.
 
 - **Single host (shipped):** gRPC over a local Unix-domain socket
   (`0600`) at the agent's configured `socket_path`.
-  - Every control-plane → agent RPC carries the control plane's agent bearer
-    token in the `x-chv-agent-token` gRPC metadata key. The agent compares it
-    in constant time before any handler runs and rejects missing, wrong, or
-    unconfigured tokens with `UNAUTHENTICATED` (fail-closed). One control
-    plane sends the same token to every agent it serves, so those agents must
-    share that control plane's token; per-node token selection is future
-    ADR-029 work and does not provide per-node containment today.
+  - Since #1054 (ADR-029 §6.2), the control plane presents a per-node agent
+    credential (`x-chv-node-credential-id` / `-secret` / `-node` /
+    `-audience` / `-epoch`) minted at enrollment and rotated with the node
+    certificate. It is bound to one node id and audience
+    `chv:agent:<node_id>`; the agent compares it in constant time before any
+    handler runs and rejects missing, stale, revoked, wrong-node,
+    wrong-audience, or malformed credentials with `UNAUTHENTICATED`
+    (fail-closed). A credential issued to node A is rejected by node B.
+  - The legacy shared bearer token (`x-chv-agent-token`) remains only as a
+    single-host compatibility path for nodes/agents without a per-node
+    credential. An agent with a configured per-node credential never accepts
+    the legacy header as a downgrade, and a node whose per-node credential
+    was revoked never falls back to the shared token. The legacy token does
+    not provide per-node containment; new multi-host paths never send it.
   - The agent additionally verifies the peer UID of each accepted Unix
     connection via `SO_PEERCRED`. An empty
     `[security] agent_auth_allowed_peer_uids` means "the agent's own
@@ -38,10 +46,14 @@ is the only qualified and supported row below.
     bypass. It is refused when `security.production = true` (the default) and
     requires a `dev`-feature agent build.
 - **Multi-host (code-supported, unqualified; ADR-029):** gRPC over mTLS with
-  certificate-based steady-state trust. E01 (#863) implemented this transport
-  and exercised it on nested-KVM labs; it is not qualified or supported.
+  certificate-based steady-state trust plus a required per-node agent
+  credential; the legacy shared token is never sent. Enrollment/dispatch fails
+  closed without a valid credential. E01 (#863) implemented the transport and
+  exercised it on nested-KVM labs; #1054 implemented per-node credentials and
+  their rotation/revocation isolation tests; neither is qualified or supported.
 - Bootstrap token for initial enrollment.
-- Certificate-based steady-state trust after enrollment.
+- Per-node agent credential plus certificate-based steady-state trust after
+  enrollment.
 
 ### Secret separation (#662)
 
@@ -53,8 +65,8 @@ configurable under `[secrets]`:
 |-----|---------|-------|
 | `user_jwt` | End-user session JWTs (BFF login) | Rejected for console/agent use |
 | `console_jwt` | Short-lived serial-console JWTs | Must match on control plane and agent; tokens carry `aud = "chv:console"` |
-| `agent_auth_token` | Control-plane → agent bearer token | One shared value: every agent served by a control plane must use that control plane's token. Per-node tokens are future ADR-029 work |
-| `credential_encryption` | Backup S3 / NetBox credential encryption at rest | Explicit key; takes precedence over the key file and environment |
+| `agent_auth_token` | Legacy control-plane → agent shared bearer token | Single-host compatibility fallback only for nodes/agents without a per-node credential (#1054). One shared value: every such agent served by a control plane must use that control plane's token. New/multi-host paths use per-node credentials minted at enrollment and stored encrypted via the credential-encryption key; a revoked/rotated node credential never falls back to this token |
+| `credential_encryption` | Backup S3 / NetBox secrets and per-node agent credentials encryption at rest | Explicit key; takes precedence over the key file and environment |
 | `credential_encryption_file` | Path to a 0600 64-hex key file | Takes precedence over `CHV_ENCRYPTION_KEY_FILE` / `CHV_ENCRYPTION_KEY`; never derived from `jwt_secret` (#336) |
 
 When a key is absent, it is derived from the legacy `jwt_secret` with
@@ -90,9 +102,12 @@ Cons:
 
 ## Rules
 - all remote mutations flow through `chv-agent`
-- every control-plane → agent RPC carries the control plane's agent bearer
-  token (shared by all agents that control plane serves); the agent rejects
-  unauthenticated requests before running a handler
+- every control-plane → agent RPC carries a per-node agent credential bound to
+  that node id/audience (or, only on the single-host compatibility path for
+  nodes with no credential, the legacy shared bearer token); the agent rejects
+  unauthenticated requests before running a handler. Multi-host dispatch
+  requires and sends only the per-node credential and fails closed without one;
+  rotation/revocation of one node's credential does not affect another node
 - the single-host agent listener is a Unix-domain socket, `0600`, and gated
   by peer UID; the explicitly configured multi-host listener is TCP with
   mTLS and certificate identity (code-supported and lab-exercised, but

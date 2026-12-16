@@ -2,9 +2,10 @@
 
 ## Status
 
-Accepted — P1 transport implemented; code-supported and lab-exercised, not
-qualified or supported (ratified 2026-11-03; implementation status reconciled
-2026-12-15). The decisions (D-MH1–D-MH8) are ratified at Gate P0 of the
+Accepted — P1 transport implemented and lab-exercised, and per-node agent
+credentials implemented and unit/integration-tested; **[CODE-SUPPORTED,
+UNQUALIFIED]**, not qualified or supported (ratified 2026-11-03;
+implementation status reconciled 2026-12-16 with #1054). The decisions (D-MH1–D-MH8) are ratified at Gate P0 of the
 transition plan. A qualified or supported multi-host posture still requires
 the P1 dispatch gate, and console routing requires the P2 gate. This ADR:
 
@@ -21,21 +22,27 @@ The qualified and supported deployment posture remains single-host. The
 decision text below is the ratified design baseline; only statements explicitly
 identified as implementation status describe shipped code.
 
-**Single-host path (implemented, #662):** the control-plane → agent hop is gRPC
-over a `0600` Unix-domain socket. Each RPC carries the control plane's agent
-bearer token (`x-chv-agent-token`, constant-time comparison in the agent
-interceptor) and accepted connections are filtered by Unix `SO_PEERCRED` UID
-before HTTP/2 starts. The control plane has one token and sends it to every
-agent it serves, so all of those agents share it: this is not per-node
-isolation. Per-node bearer-token selection remains future work. Per-purpose
-secrets are split under `[secrets]` so the agent token, console key,
-user-session key, and credential-encryption key are not the same value.
+**Single-host path (implemented, #662; per-node credential #1054):** the
+control-plane → agent hop is gRPC over a `0600` Unix-domain socket, and
+accepted connections are filtered by Unix `SO_PEERCRED` UID before HTTP/2
+starts. Each RPC carries a per-node credential bound to one node id and
+audience `chv:agent:<node_id>` (`x-chv-node-credential-*` metadata,
+constant-time comparison in the agent interceptor; §6.2). The credential is
+minted at enrollment, rotated atomically with the node certificates, and
+revoked per node (§3, §6.2). The legacy shared bearer token
+(`x-chv-agent-token`, #662) is retained only as a single-host compatibility
+path for nodes/agents without a per-node credential; it is not per-node
+isolation and is never sent on the multi-host path. Per-purpose secrets are
+split under `[secrets]` so the legacy agent token, console key, user-session
+key, and credential-encryption key are not the same value.
 
-**Remote path (implemented, E01 #863):** the TCP/mTLS transport described below
-is code-supported and lab-exercised, but it is not qualified or supported. An
-agent on another host is unreachable from the default single-host
-configuration; reaching it requires an explicitly configured multi-host
-topology. The nested-KVM evidence is indexed by
+**Remote path (implemented, E01 #863; per-node credential #1054):** the
+TCP/mTLS transport described below is code-supported and lab-exercised, but it
+is not qualified or supported. An agent on another host is unreachable from
+the default single-host configuration; reaching it requires an explicitly
+configured multi-host topology, and multi-host enrollment/dispatch requires the
+per-node agent credential and fails closed without it. The nested-KVM evidence
+is indexed by
 [E01](../../evidence/cluster-1.0/E01-transport.md), including the
 [package-installed three-node lane](../../evidence/cluster-1.0/2026-12-15-e01-three-node-transport.md).
 It does not satisfy the separate-host qualification gate below and makes no
@@ -58,12 +65,16 @@ It does not satisfy the separate-host qualification gate below and makes no
   existed at that time. Capability claims remained gated by the P1/P2
   (multi-host) and P3/P4 (Volvisor) evidence gates.
 
-**Current implementation status (2026-12-15):** E01 (#863) has since
+**Current implementation status (2026-12-16):** E01 (#863) has since
 implemented the ADR-029 P1 TCP/mTLS transport and exercised it on nested-KVM
-labs. That evidence does not pass the separate-host qualification gate and
-does not change the supported envelope. Volvisor integration remains
-design-only and unintegrated under ADR-028. The P1/P2 and P3/P4 evidence gates
-continue to govern capability claims.
+labs. #1054 implemented per-node control-plane → agent credentials with
+node/audience binding, encrypted storage, atomic rotation with node
+certificates, isolated revocation, and audit binding evidence (unit and
+integration tests; §6.2). Neither the E01 labs nor the #1054 tests pass the
+separate-host qualification gate or change the supported envelope
+(`[CODE-SUPPORTED, UNQUALIFIED]`). Volvisor integration remains design-only
+and unintegrated under ADR-028. The P1/P2 and P3/P4 evidence gates continue to
+govern capability claims.
 
 The decision statuses are recorded in
 [`../../plans/2026-11-02-multihost-and-volvisor-transition.md`](../../plans/2026-11-02-multihost-and-volvisor-transition.md)
@@ -119,7 +130,9 @@ it. At that point, the missing piece was the transport, not the model.
   credential encryption, derived from the legacy master only when omitted. A
   fleet still shares the console key across the control plane and its agents,
   so any node holding it can mint a console token accepted by another node
-  until §6's per-node audience and asymmetric signing land.
+  until the Console rules in §6.1 (per-node audience and asymmetric signing)
+  land. The per-node agent dispatch credential implemented in §6.2 does not
+  fix that separate console trust-root gap.
 
 ### 4. Why now
 
@@ -249,6 +262,9 @@ Certificate content rules:
    Operators revoke through the admin-only `POST /v1/nodes/revoke-certificate`
    route (`chvctl node revoke-certificate`); see
    [`docs/runbooks/node-certificate-compromise.md`](../../runbooks/node-certificate-compromise.md).
+   Node identity revocation also retires that node's active per-node agent
+   credential rows in the same containment transaction (§6.2); other nodes are
+   unaffected.
 
 The CP MUST verify that the agent's server certificate chains to the node CA,
 carries `serverAuth`, and has `CN == expected node_id` for the endpoint being
@@ -315,7 +331,9 @@ NodeEndpoint = Unix { path } | Tcp { host, port, server_name }
 - A TCP dial failure MUST NOT fall back to a Unix path. Fallback would hide a
   misconfigured node behind a successful local operation.
 
-### 6. Console
+### 6. Console and per-node dispatch credentials
+
+#### 6.1 Console
 
 Console is not multiplexed onto the gRPC listener.
 
@@ -325,6 +343,69 @@ Console is not multiplexed onto the gRPC listener.
   `node:<node_id>`. The shared symmetric `jwt_secret` MUST NOT be the
   cross-host trust root.
 - The nginx edge remains the only browser-facing surface.
+- Console token signing is still pending the P2 work described above; the
+  per-node dispatch credential below is separate and does not change console
+  authentication.
+
+#### 6.2 Per-node agent dispatch credential (implemented, #1054)
+
+**Status: [CODE-SUPPORTED, UNQUALIFIED].** The control-plane → agent dispatch
+credential is no longer fleet-wide on new paths. Multi-host remains
+code-supported and unqualified; this implementation does not pass the
+separate-host qualification gate or change the supported envelope.
+
+- The control plane mints an opaque 256-bit credential at enrollment and on
+  every successful `RotateNodeCertificate`, atomically with the node row and
+  certificate serials. It has a credential id (`chv-cred-…`), a per-node
+  monotonic epoch, and audience `chv:agent:<node_id>`. The response returns
+  the secret exactly once; the store keeps only its encrypted ciphertext
+  (`node_agent_credentials`, mode-protected by the credential-encryption key)
+  and metadata. The secret is never stored in `cache.json`, logs, argv, or
+  audit rows.
+- The agent persists the credential as `node-credential.json` (mode `0600`,
+  schema 1) inside the enrolled identity generation alongside the certificates,
+  validates regular-file mode/owner/path confinement (rejecting symlinks and
+  path escape) plus node id and audience on every load, and installs it in the
+  live authentication state. A credential issued to node A is rejected by
+  node B; rotation replaces it immediately so the previous credential stops
+  authenticating. Once adopted, a credential is never downgraded back to the
+  legacy-compatible state; a missing/invalid recorded credential or failed
+  post-rotation auth refresh fails closed.
+- Dispatch resolves the active credential for the target node before using a
+  pooled channel and re-resolves on reuse. Rotation changes the credential id
+  and evicts only the affected node's pooled channel; whole-node revocation of
+  node A retires its active credential and evicts its channel without affecting
+  node B. Explicit-serial revocation retires the active credential atomically
+  only when the serial is the node's current client or server serial; a
+  stale/previous/nonexistent serial is denylist-only and leaves the healthy
+  active credential intact. Missing, stale, revoked, wrong-audience, malformed,
+  or undecryptable credentials fail closed. Multi-host dispatch never sends the legacy shared
+  token and requires a per-node credential; multi-host enrollment refuses to
+  issue identities without the credential repository, and a multi-host agent
+  refuses to start without its persisted credential (unless the dev-only
+  insecure bypass is explicitly enabled).
+- Legacy compatibility is bounded to single-host deployments when a node/agent
+  has no per-node credential (pre-#1054 upgrade path). A node with credential
+  history whose active credential was revoked never falls back to the shared
+  token, and an agent that has a per-node credential configured never accepts
+  the legacy header as a downgrade.
+- Audit evidence for authenticated gRPC rows records the non-secret binding
+  fields (`peer_node_id`, `certificate_serial`,
+  `node_credential_id`, `node_credential_node`,
+  `node_credential_audience`, `node_credential_epoch`) and never the secret.
+  The `node_credential_*` fields are derived server-side from the active,
+  non-revoked credential row keyed by the transport-verified `PeerNodeId` for
+  certificate-authenticated mTLS handlers; client-supplied
+  `x-chv-node-credential-*` headers are ignored for audit and cannot fabricate
+  evidence, and anonymous bootstrap-token enrollment rows emit none. BFF
+  certificate revocation records the credential ids retired by that request in
+  its audit event and response.
+- Verification is unit/integration evidence in this repository (store
+  encryption/migration/rotation/revocation isolation, pool resolution and
+  eviction, agent node/audience rejection over UDS, enrollment persistence
+  mode/binding, audit allowlist/evidence, and BFF revocation paths). It is not
+  separate-host qualification evidence and is not an E13 `MULTI-HOST-VERIFIED`
+  claim.
 
 ### 7. Deployment declaration
 
@@ -368,6 +449,13 @@ it refuses `[agent.grpc]` unless its own config declares
     updated in the same change that adds a listener.
 12. **I12** — ADR-002's rule that only `chv-agent` reaches Cloud Hypervisor
     is unchanged; the new listener adds no VMM surface.
+13. **I13** — Per-node agent credentials are bound to one `node_id` and
+    audience `chv:agent:<node_id>`; the secret is never shared across nodes,
+    logged, cached in `cache.json`, or written to audit rows. Multi-host
+    dispatches fail closed without a valid credential.
+14. **I14** — Rotating or revoking one node's certificate/credential lineage
+    retires that node's active credential and pooled channel without affecting
+    another node.
 
 ## Consequences
 
@@ -397,6 +485,8 @@ it refuses `[agent.grpc]` unless its own config declares
 | Certificate SAN changes break `peer_identity` | Keep `node_id` as DNS SAN index 0; test the parser against new certificates |
 | Operators expose the agent listener to the internet | Wildcard guard, documented exposure rule, startup refusal without `advertise_addr` |
 | Console secret reuse across the fleet | Asymmetric, audience-scoped tokens; no shared `jwt_secret` path for console |
+| One node's dispatch credential replayed against another node | Credential id/secret bound to node id + `chv:agent:<node_id>` audience and checked in constant time; node A credential rejected by node B test |
+| Revoked/rotated node keeps dispatching with an old pooled channel | Pool re-resolves the active credential id on every reuse and evicts only the affected node; fail-closed tests |
 
 ## Rejected alternatives
 
@@ -428,6 +518,8 @@ lifecycle.
 5. Endpoint generation change evicts the pooled client.
 6. Single-host regression suite is unchanged.
 7. Revoked serial cannot reconnect.
+8. Per-node agent credential issued to node A is rejected by node B, and
+   rotation/revocation of node A does not affect node B.
 
 No `MULTI-HOST-VERIFIED` claim may be made from container legs or from
 multiple processes on one kernel. The gate requires separate kernels or

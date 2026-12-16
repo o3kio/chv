@@ -257,8 +257,9 @@ capabilities:
     statement: >-
       **Not a supported deployment profile.** ADR-029 P1 TCP/mTLS transport
       is implemented and lab-exercised (E01, including a package-installed
-      three-node lane), but it is not `MULTI-HOST-VERIFIED`, field-qualified,
-      or a support claim.
+      three-node lane), and per-node agent credential binding/rotation/revocation
+      (#1054) is implemented with unit/integration tests, but multi-host is not
+      `MULTI-HOST-VERIFIED`, field-qualified, or a support claim.
     source: >-
       §3.3, §5 UC-6; [ADR-029](specs/adr/029-multi-host-dispatch.md); [E01 three-node lane](evidence/cluster-1.0/2026-12-15-e01-three-node-transport.md)
   - id: volvisor
