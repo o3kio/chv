@@ -114,6 +114,34 @@ pub struct InterruptedMigrationUpdate {
     pub error_message: String,
 }
 
+const MARK_AGENT_CANCEL_PENDING_SQL: &str = r#"
+UPDATE migrations
+   SET agent_cancel_pending = 1,
+       -- A row that was already queued keeps its retry history; a
+       -- row re-marked after a confirmed cancel starts fresh.
+       agent_cancel_attempts = CASE
+           WHEN agent_cancel_pending = 1 THEN agent_cancel_attempts
+           ELSE 0
+       END,
+       agent_cancel_last_attempt_at = CASE
+           WHEN agent_cancel_pending = 1 THEN agent_cancel_last_attempt_at
+           ELSE NULL
+       END,
+       -- A row re-marked after a previous confirmed or abandoned
+       -- cancel has not been confirmed yet. Leaving the old
+       -- timestamp would make a resume gate treat it as done.
+       agent_cancel_confirmed_at = CASE
+           WHEN agent_cancel_pending = 1 THEN agent_cancel_confirmed_at
+           ELSE NULL
+       END,
+       agent_cancel_last_error = CASE
+           WHEN agent_cancel_pending = 1 THEN agent_cancel_last_error
+           ELSE NULL
+       END
+ WHERE migration_id = ?
+   AND phase IN ('Failed', 'RolledBack')
+"#;
+
 #[derive(Clone)]
 pub struct MigrationRepository {
     pool: StorePool,
@@ -416,38 +444,23 @@ impl MigrationRepository {
     /// `cancel_requested_at` path instead. Returns `true` when the row is (now)
     /// marked.
     pub async fn mark_agent_cancel_pending(&self, migration_id: &str) -> Result<bool, StoreError> {
-        let result = sqlx::query(
-            r#"
-            UPDATE migrations
-               SET agent_cancel_pending = 1,
-                   -- A row that was already queued keeps its retry history; a
-                   -- row re-marked after a confirmed cancel starts fresh.
-                   agent_cancel_attempts = CASE
-                       WHEN agent_cancel_pending = 1 THEN agent_cancel_attempts
-                       ELSE 0
-                   END,
-                   agent_cancel_last_attempt_at = CASE
-                       WHEN agent_cancel_pending = 1 THEN agent_cancel_last_attempt_at
-                       ELSE NULL
-                   END,
-                   -- A row re-marked after a previous confirmed or abandoned
-                   -- cancel has not been confirmed yet. Leaving the old
-                   -- timestamp would make a resume gate treat it as done.
-                   agent_cancel_confirmed_at = CASE
-                       WHEN agent_cancel_pending = 1 THEN agent_cancel_confirmed_at
-                       ELSE NULL
-                   END,
-                   agent_cancel_last_error = CASE
-                       WHEN agent_cancel_pending = 1 THEN agent_cancel_last_error
-                       ELSE NULL
-                   END
-             WHERE migration_id = ?
-               AND phase IN ('Failed', 'RolledBack')
-            "#,
-        )
-        .bind(migration_id)
-        .execute(&self.pool)
-        .await?;
+        let result = sqlx::query(MARK_AGENT_CANCEL_PENDING_SQL)
+            .bind(migration_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Transaction-participating form of [`Self::mark_agent_cancel_pending`].
+    pub async fn mark_agent_cancel_pending_in_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        migration_id: &str,
+    ) -> Result<bool, StoreError> {
+        let result = sqlx::query(MARK_AGENT_CANCEL_PENDING_SQL)
+            .bind(migration_id)
+            .execute(&mut **tx)
+            .await?;
         Ok(result.rows_affected() > 0)
     }
 

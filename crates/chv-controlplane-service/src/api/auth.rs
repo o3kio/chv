@@ -4,6 +4,7 @@ use axum::{
     response::{IntoResponse, Json},
     Json as AxumJson,
 };
+use chv_webui_bff::audit::{commit_adopted_mutation, AuditTicket};
 use chv_webui_bff::auth::Claims;
 use chv_webui_bff::AppState;
 use serde_json::Value;
@@ -209,22 +210,61 @@ pub async fn me_handler(
 /// clearing the cookie works even for an already-expired session.
 pub async fn logout_handler(
     State(state): State<AppState>,
+    ticket: AuditTicket,
     headers: axum::http::HeaderMap,
 ) -> impl axum::response::IntoResponse {
     if let Some(token) = chv_webui_bff::auth::request_token(&headers) {
         if let Ok(claims) = chv_webui_bff::auth::validate_token(&token, &state.jwt_secret) {
-            match chv_controlplane_store::UserRepository::new(state.pool.clone())
-                .bump_token_version(&claims.sub)
-                .await
-            {
-                Ok(_) => {}
-                // The account is already gone: nothing left to revoke, so
-                // logout succeeds and still clears every cookie (M2).
-                Err(chv_controlplane_store::StoreError::NotFound { .. }) => {
+            let mut tx = match state.pool.begin_with("BEGIN IMMEDIATE;").await {
+                Ok(tx) => tx,
+                Err(e) => {
+                    tracing::error!(error = %e, "logout failed to begin token_version transaction");
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(serde_json::json!({
+                            "message": "failed to revoke session",
+                            "code": "INTERNAL"
+                        })),
+                    )
+                        .into_response();
+                }
+            };
+            let updated = sqlx::query(
+                "UPDATE users \
+                 SET token_version = token_version + 1, \
+                     updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') \
+                 WHERE user_id = ?",
+            )
+            .bind(&claims.sub)
+            .execute(&mut *tx)
+            .await
+            .map(|r| r.rows_affected());
+            match updated {
+                Ok(0) => {
+                    // The account is already gone: nothing left to revoke, so
+                    // logout succeeds and still clears every cookie (M2).
+                    // Drop the empty transaction; the middleware records the
+                    // request on the direct path.
+                    drop(tx);
                     tracing::debug!(
                         sub = %claims.sub,
                         "logout for deleted user: nothing to revoke, clearing cookies"
                     );
+                }
+                Ok(_) => {
+                    ticket.set_resource(Some("user"), Some(&claims.sub));
+                    ticket.set_final_outcome(chv_controlplane_store::AUDIT_OUTCOME_SUCCESS, 200);
+                    if let Err(e) = commit_adopted_mutation(tx, ticket.as_ref()).await {
+                        tracing::error!(error = ?e, "logout failed to commit session revocation with audit");
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!({
+                                "message": "failed to revoke session",
+                                "code": "INTERNAL"
+                            })),
+                        )
+                            .into_response();
+                    }
                 }
                 Err(e) => {
                     tracing::error!(error = %e, "logout failed to bump token_version");

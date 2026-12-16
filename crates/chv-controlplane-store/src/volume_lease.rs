@@ -235,6 +235,11 @@ pub enum VolumeLeaseError {
 
     #[error(transparent)]
     Database(#[from] sqlx::Error),
+
+    /// Transactional audit-outbox enqueue failed; the mutation transaction
+    /// was rolled back (fail-closed: no mutation without evidence).
+    #[error(transparent)]
+    Audit(#[from] crate::StoreError),
 }
 
 /// A live volume lease. `handoff_destination_node_id`/`handoff_epoch` are the
@@ -1544,9 +1549,10 @@ impl VolumeLeaseRepository {
     /// * an idempotent replay of the same cleared row is a no-op success
     ///   (`Ok(false)`), like the other release paths.
     ///
-    /// The CP audit outbox row is written by the HTTP/Admin surface that
-    /// calls this method; the store commit here is the state change that
-    /// row describes.
+    /// [`Self::force_release_with_audit`] enqueues the CP audit outbox row
+    /// inside this method's own transaction so the mutation and its evidence
+    /// share one commit; the bare `force_release` is the un-audited store API
+    /// used by store tests and non-HTTP callers.
     pub async fn force_release(
         &self,
         volume_id: &ResourceId,
@@ -1555,6 +1561,33 @@ impl VolumeLeaseRepository {
         expected_node_id: &NodeId,
         expected_epoch: u64,
         now_unix_ms: i64,
+    ) -> Result<bool, VolumeLeaseError> {
+        self.force_release_with_audit(
+            volume_id,
+            operator,
+            reason,
+            expected_node_id,
+            expected_epoch,
+            now_unix_ms,
+            None,
+        )
+        .await
+    }
+
+    /// Audited form of [`Self::force_release`]: an optional audit outbox row
+    /// is enqueued inside the same `BEGIN IMMEDIATE` transaction as the lease
+    /// clear (including idempotent replays), and rolled back with it if the
+    /// enqueue fails.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn force_release_with_audit(
+        &self,
+        volume_id: &ResourceId,
+        operator: &str,
+        reason: &str,
+        expected_node_id: &NodeId,
+        expected_epoch: u64,
+        now_unix_ms: i64,
+        audit: Option<&crate::audit_outbox::AuditOutboxInsert>,
     ) -> Result<bool, VolumeLeaseError> {
         let operator = operator.trim();
         let reason = reason.trim();
@@ -1574,7 +1607,13 @@ impl VolumeLeaseRepository {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
         let Some(lease) = load_live(&mut tx, volume_id.as_str()).await? else {
             // Already released/cleared: replay succeeds. This is the same
-            // idempotent-release contract as `release`.
+            // idempotent-release contract as `release`; commit the evidence
+            // row in this transaction as well so every admin call lands in
+            // the outbox atomically.
+            if let Some(audit) = audit {
+                crate::audit_outbox::enqueue_adopted_row(&mut tx, audit).await?;
+            }
+            tx.commit().await?;
             return Ok(false);
         };
         if lease.owner_node_id != *expected_node_id || lease.epoch != expected_epoch {
@@ -1616,6 +1655,9 @@ impl VolumeLeaseRepository {
                 reason: "live suspect/fenced lease disappeared inside its own reconciliation"
                     .into(),
             });
+        }
+        if let Some(audit) = audit {
+            crate::audit_outbox::enqueue_adopted_row(&mut tx, audit).await?;
         }
         tx.commit().await?;
         Ok(true)

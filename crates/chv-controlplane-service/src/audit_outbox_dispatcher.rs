@@ -13,9 +13,11 @@
 //!
 //! ## Rollout status
 //!
-//! Adopted: the pure-DB BFF mutations (PR 2) and the three enrollment
-//! gRPC RPCs (PR 3a). Unadopted paths never enqueue, so in a deployment
-//! with no adopted traffic the worker simply drains an empty table.
+//! Every audited state-mutating BFF/operator/control-plane HTTP route and
+//! all 43 adopted gRPC RPCs (3 enrollment, 5 reconcile, 35 non-shim
+//! lifecycle) enqueue their evidence in the mutation transaction. Only
+//! non-mutating/direct-evidence paths never enqueue, so an idle deployment
+//! simply drains an empty table. See `docs/specs/component/audit-log.md`.
 
 use chv_controlplane_store::{AuditOutboxRepository, AuditOutboxRow, StoreError};
 use std::sync::Arc;

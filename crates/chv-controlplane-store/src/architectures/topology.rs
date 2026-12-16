@@ -7,7 +7,7 @@ use chv_controlplane_types::architecture::{
     FleetCheckStatus, ValidationStatus,
 };
 use chv_controlplane_types::domain::IdentifierError;
-use sqlx::Row;
+use sqlx::{Row, Sqlite, Transaction};
 
 const ENTITY: &str = "architecture_topology";
 
@@ -74,6 +74,19 @@ impl TopologyRepository {
         &self,
         input: TopologyCreateInput,
     ) -> Result<ArchitectureTopology, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let topology = self.create_in_tx(&mut tx, input).await?;
+        tx.commit().await?;
+        Ok(topology)
+    }
+
+    /// Create a topology on an existing transaction so callers can couple
+    /// audit outbox evidence (and any other writes) into the same commit.
+    pub async fn create_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        input: TopologyCreateInput,
+    ) -> Result<ArchitectureTopology, StoreError> {
         let result = sqlx::query(
             r#"
             INSERT INTO architecture_topologies (
@@ -101,7 +114,7 @@ impl TopologyRepository {
         .bind(&input.owner_user_id)
         .bind(&input.design_graph_json)
         .bind(&input.latest_yaml)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut **tx)
         .await;
 
         match result {
@@ -252,7 +265,18 @@ impl TopologyRepository {
         visible_to_user: Option<&str>,
     ) -> Result<ArchitectureTopology, StoreError> {
         let mut tx = self.pool.begin().await?;
+        let topology = self.update_in_tx(&mut tx, input, visible_to_user).await?;
+        tx.commit().await?;
+        Ok(topology)
+    }
 
+    /// Update on an existing transaction (see [`Self::update`]).
+    pub async fn update_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        input: TopologyUpdateInput,
+        visible_to_user: Option<&str>,
+    ) -> Result<ArchitectureTopology, StoreError> {
         // Two static SQL shapes (unscoped / ownership-scoped) — same
         // no-reused-parameter constraint documented in [`Self::list`].
         let result = match visible_to_user {
@@ -285,7 +309,7 @@ impl TopologyRepository {
                 .bind(input.last_validation_status.map(|s| s.as_str()))
                 .bind(input.last_fleet_check_status.map(|s| s.as_str()))
                 .bind(input.expected_version)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?
             }
             Some(uid) => {
@@ -319,17 +343,16 @@ impl TopologyRepository {
                 .bind(input.last_fleet_check_status.map(|s| s.as_str()))
                 .bind(input.expected_version)
                 .bind(uid)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?
             }
         };
 
         if result.rows_affected() == 0 {
-            let probe = fetch_version_and_archived_in_tx(&mut tx, &input.id).await?;
+            let probe = fetch_version_and_archived_in_tx(tx, &input.id).await?;
             // We ran no UPDATE; commit-or-rollback are equivalent. Rolling
             // back keeps our intent explicit ("this transaction made no
             // change").
-            tx.rollback().await?;
             return Err(stale_or_not_found(probe, &input.id, input.expected_version));
         }
 
@@ -338,10 +361,9 @@ impl TopologyRepository {
         // writer.
         let row = sqlx::query(r#"SELECT * FROM architecture_topologies WHERE id = $1"#)
             .bind(input.id.as_str())
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await?;
         let topology = row_to_topology(&row)?;
-        tx.commit().await?;
         Ok(topology)
     }
 
@@ -364,7 +386,21 @@ impl TopologyRepository {
         visible_to_user: Option<&str>,
     ) -> Result<ArchitectureTopology, StoreError> {
         let mut tx = self.pool.begin().await?;
+        let topology = self
+            .archive_in_tx(&mut tx, id, expected_version, visible_to_user)
+            .await?;
+        tx.commit().await?;
+        Ok(topology)
+    }
 
+    /// Archive on an existing transaction (see [`Self::archive`]).
+    pub async fn archive_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        id: &ArchitectureId,
+        expected_version: i64,
+        visible_to_user: Option<&str>,
+    ) -> Result<ArchitectureTopology, StoreError> {
         // Two static SQL shapes (unscoped / ownership-scoped) — same
         // no-reused-parameter constraint documented in [`Self::list`].
         let result = match visible_to_user {
@@ -381,7 +417,7 @@ impl TopologyRepository {
                 )
                 .bind(id.as_str())
                 .bind(expected_version)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?
             }
             Some(uid) => {
@@ -399,23 +435,21 @@ impl TopologyRepository {
                 .bind(id.as_str())
                 .bind(expected_version)
                 .bind(uid)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?
             }
         };
 
         if result.rows_affected() == 0 {
-            let probe = fetch_version_and_archived_in_tx(&mut tx, id).await?;
-            tx.rollback().await?;
+            let probe = fetch_version_and_archived_in_tx(tx, id).await?;
             return Err(stale_or_not_found(probe, id, expected_version));
         }
 
         let row = sqlx::query(r#"SELECT * FROM architecture_topologies WHERE id = $1"#)
             .bind(id.as_str())
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await?;
         let topology = row_to_topology(&row)?;
-        tx.commit().await?;
         Ok(topology)
     }
 
@@ -444,7 +478,22 @@ impl TopologyRepository {
         visible_to_user: Option<&str>,
     ) -> Result<ArchitectureTopology, StoreError> {
         let mut tx = self.pool.begin().await?;
+        let topology = self
+            .set_validation_status_in_tx(&mut tx, id, expected_version, status, visible_to_user)
+            .await?;
+        tx.commit().await?;
+        Ok(topology)
+    }
 
+    /// Record a validation outcome on an existing transaction.
+    pub async fn set_validation_status_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        id: &ArchitectureId,
+        expected_version: i64,
+        status: ValidationStatus,
+        visible_to_user: Option<&str>,
+    ) -> Result<ArchitectureTopology, StoreError> {
         // Two static SQL shapes (unscoped / ownership-scoped) — same
         // no-reused-parameter constraint documented in [`Self::list`].
         let result = match visible_to_user {
@@ -461,7 +510,7 @@ impl TopologyRepository {
                 .bind(id.as_str())
                 .bind(status.as_str())
                 .bind(expected_version)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?
             }
             Some(uid) => {
@@ -479,23 +528,21 @@ impl TopologyRepository {
                 .bind(status.as_str())
                 .bind(expected_version)
                 .bind(uid)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?
             }
         };
 
         if result.rows_affected() == 0 {
-            let probe = fetch_version_and_archived_in_tx(&mut tx, id).await?;
-            tx.rollback().await?;
+            let probe = fetch_version_and_archived_in_tx(tx, id).await?;
             return Err(stale_or_not_found(probe, id, expected_version));
         }
 
         let row = sqlx::query(r#"SELECT * FROM architecture_topologies WHERE id = $1"#)
             .bind(id.as_str())
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await?;
         let topology = row_to_topology(&row)?;
-        tx.commit().await?;
         Ok(topology)
     }
 
@@ -534,7 +581,22 @@ impl TopologyRepository {
         visible_to_user: Option<&str>,
     ) -> Result<ArchitectureTopology, StoreError> {
         let mut tx = self.pool.begin().await?;
+        let topology = self
+            .set_lifecycle_status_in_tx(&mut tx, id, status, expected_version, visible_to_user)
+            .await?;
+        tx.commit().await?;
+        Ok(topology)
+    }
 
+    /// Record a lifecycle transition on an existing transaction.
+    pub async fn set_lifecycle_status_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        id: &ArchitectureId,
+        status: ArchitectureStatus,
+        expected_version: i64,
+        visible_to_user: Option<&str>,
+    ) -> Result<ArchitectureTopology, StoreError> {
         // Two static SQL shapes (unscoped / ownership-scoped) — same
         // no-reused-parameter constraint documented in [`Self::list`].
         let result = match visible_to_user {
@@ -551,7 +613,7 @@ impl TopologyRepository {
                 .bind(id.as_str())
                 .bind(status.as_str())
                 .bind(expected_version)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?
             }
             Some(uid) => {
@@ -569,23 +631,21 @@ impl TopologyRepository {
                 .bind(status.as_str())
                 .bind(expected_version)
                 .bind(uid)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await?
             }
         };
 
         if result.rows_affected() == 0 {
-            let probe = fetch_version_and_archived_in_tx(&mut tx, id).await?;
-            tx.rollback().await?;
+            let probe = fetch_version_and_archived_in_tx(tx, id).await?;
             return Err(stale_or_not_found(probe, id, expected_version));
         }
 
         let row = sqlx::query(r#"SELECT * FROM architecture_topologies WHERE id = $1"#)
             .bind(id.as_str())
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await?;
         let topology = row_to_topology(&row)?;
-        tx.commit().await?;
         Ok(topology)
     }
 }

@@ -11,7 +11,7 @@ use chv_controlplane_types::architecture::{
     InventorySnapshotId, PlanMode, PlanStatus,
 };
 use chv_controlplane_types::domain::IdentifierError;
-use sqlx::Row;
+use sqlx::{Row, Sqlite, Transaction};
 
 const ENTITY: &str = "architecture_plan";
 
@@ -60,6 +60,18 @@ impl PlanRepository {
     }
 
     pub async fn create(&self, input: PlanCreateInput) -> Result<ArchitecturePlan, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let plan = self.create_in_tx(&mut tx, input).await?;
+        tx.commit().await?;
+        Ok(plan)
+    }
+
+    /// Insert a plan on an existing transaction.
+    pub async fn create_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        input: PlanCreateInput,
+    ) -> Result<ArchitecturePlan, StoreError> {
         let row = sqlx::query(
             r#"
             INSERT INTO architecture_plans (
@@ -88,7 +100,7 @@ impl PlanRepository {
         .bind(&input.summary_json)
         .bind(&input.created_by)
         .bind(format_ts(input.expires_at))
-        .fetch_one(&self.pool)
+        .fetch_one(&mut **tx)
         .await
         .map_err(|err| match &err {
             sqlx::Error::Database(db_err) if db_err.is_foreign_key_violation() => {
@@ -167,6 +179,18 @@ impl PlanRepository {
         &self,
         input: PlanStatusUpdateInput,
     ) -> Result<ArchitecturePlan, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let plan = self.update_status_in_tx(&mut tx, input).await?;
+        tx.commit().await?;
+        Ok(plan)
+    }
+
+    /// Update a plan's status on an existing transaction.
+    pub async fn update_status_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        input: PlanStatusUpdateInput,
+    ) -> Result<ArchitecturePlan, StoreError> {
         let result = sqlx::query(
             r#"
             UPDATE architecture_plans SET
@@ -184,7 +208,7 @@ impl PlanRepository {
         .bind(if input.mark_confirmed { 1_i64 } else { 0_i64 })
         .bind(if input.mark_discarded { 1_i64 } else { 0_i64 })
         .bind(&input.discarded_by)
-        .execute(&self.pool)
+        .execute(&mut **tx)
         .await?;
 
         if result.rows_affected() == 0 {
@@ -194,7 +218,11 @@ impl PlanRepository {
             });
         }
 
-        self.get(&input.id, None).await
+        let row = sqlx::query(r#"SELECT * FROM architecture_plans WHERE id = $1"#)
+            .bind(input.id.as_str())
+            .fetch_one(&mut **tx)
+            .await?;
+        row_to_plan(&row)
     }
 
     /// Atomic status transition with a precondition: the row only updates
@@ -206,6 +234,28 @@ impl PlanRepository {
     /// transition without a separate read; if a concurrent discard or
     /// apply already moved the row, the apply path rolls back its own
     /// state without leaving a stuck `Applying` plan behind.
+    pub async fn update_status_if_current_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        plan_id: &ArchitecturePlanId,
+        from: PlanStatus,
+        to: PlanStatus,
+    ) -> Result<bool, StoreError> {
+        let result = sqlx::query(
+            r#"
+            UPDATE architecture_plans
+            SET status = $3
+            WHERE id = $1 AND status = $2
+            "#,
+        )
+        .bind(plan_id.as_str())
+        .bind(from.as_str())
+        .bind(to.as_str())
+        .execute(&mut **tx)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
     pub async fn update_status_if_current(
         &self,
         plan_id: &ArchitecturePlanId,

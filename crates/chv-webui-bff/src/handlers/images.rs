@@ -1,6 +1,7 @@
 use axum::{extract::State, response::Json};
 use serde_json::{json, Value};
 
+use crate::audit::{commit_adopted_mutation, AuditTicket};
 use crate::router::AppState;
 use crate::BffError;
 
@@ -102,6 +103,7 @@ pub(crate) fn normalize_source_url(source_url: &str) -> String {
 pub async fn import_image(
     crate::auth::BearerToken(claims): crate::auth::BearerToken,
     State(state): State<AppState>,
+    ticket: AuditTicket,
     axum::Json(payload): axum::Json<Value>,
 ) -> Result<Json<Value>, BffError> {
     crate::auth::require_operator_or_admin(&claims)?;
@@ -134,13 +136,19 @@ pub async fn import_image(
 
     let checksum = payload.get("checksum").and_then(|v| v.as_str());
 
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE;")
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to begin transaction: {}", e)))?;
+
     // Check for duplicate by source_url — on the canonical form, so
     // `file:///x.img` and `/x.img` (the same physical file) cannot
     // import as two rows whose name collision then resolves silently.
     if !source_url.is_empty() {
         let existing: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM images WHERE source_url = ?")
             .bind(&source_url)
-            .fetch_one(&state.pool)
+            .fetch_one(&mut *tx)
             .await
             .map_err(|e| BffError::Internal(format!("failed to check existing image: {}", e)))?;
 
@@ -165,9 +173,11 @@ pub async fn import_image(
     .bind(&source_url)
     .bind(os)
     .bind(architecture)
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await
     .map_err(|e| BffError::Internal(format!("failed to insert image: {}", e)))?;
+    ticket.set_resource(Some("image"), Some(&image_id));
+    commit_adopted_mutation(tx, ticket.as_ref()).await?;
     state.cache.invalidate("overview").await;
 
     Ok(Json(json!({
@@ -182,6 +192,7 @@ pub async fn import_image(
 pub async fn delete_image(
     crate::auth::BearerToken(claims): crate::auth::BearerToken,
     State(state): State<AppState>,
+    ticket: AuditTicket,
     axum::Json(payload): axum::Json<Value>,
 ) -> Result<Json<Value>, BffError> {
     crate::auth::require_operator_or_admin(&claims)?;
@@ -190,12 +201,18 @@ pub async fn delete_image(
         .and_then(|v| v.as_str())
         .ok_or_else(|| BffError::BadRequest("missing image_id".into()))?;
 
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE;")
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to begin transaction: {}", e)))?;
+
     // Check if image exists
     let exists: bool = sqlx::query_scalar(
         "SELECT COUNT(*) > 0 FROM images WHERE image_id = ? AND status != 'deleted'",
     )
     .bind(image_id)
-    .fetch_one(&state.pool)
+    .fetch_one(&mut *tx)
     .await
     .map_err(|e| BffError::Internal(format!("db error: {}", e)))?;
 
@@ -206,16 +223,18 @@ pub async fn delete_image(
     // Check usage_count
     let usage: i64 = sqlx::query_scalar("SELECT usage_count FROM images WHERE image_id = ?")
         .bind(image_id)
-        .fetch_one(&state.pool)
+        .fetch_one(&mut *tx)
         .await
         .map_err(|e| BffError::Internal(format!("db error: {}", e)))?;
 
     // Soft delete
     sqlx::query("UPDATE images SET status = 'deleted', updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE image_id = ?")
         .bind(image_id)
-        .execute(&state.pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| BffError::Internal(format!("failed to delete image: {}", e)))?;
+    ticket.set_resource(Some("image"), Some(image_id));
+    commit_adopted_mutation(tx, ticket.as_ref()).await?;
     state.cache.invalidate("overview").await;
 
     Ok(Json(json!({

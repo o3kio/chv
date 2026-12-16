@@ -5,6 +5,7 @@ use std::sync::LazyLock;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
 
+use crate::audit::{commit_adopted_mutation, AuditTicket};
 use crate::auth::BearerToken;
 use crate::router::AppState;
 use crate::BffError;
@@ -248,29 +249,44 @@ pub async fn login(
 /// the browser still clears the cookie client-side on redirect.
 pub async fn logout(
     State(state): State<AppState>,
+    ticket: AuditTicket,
     headers: axum::http::HeaderMap,
 ) -> Result<(axum::http::HeaderMap, Json<Value>), BffError> {
     if let Some(token) = crate::auth::request_token(&headers) {
         match crate::auth::validate_token(&token, &state.jwt_secret) {
             Ok(claims) => {
-                match chv_controlplane_store::UserRepository::new(state.pool.clone())
-                    .bump_token_version(&claims.sub)
+                let mut tx = state
+                    .pool
+                    .begin_with("BEGIN IMMEDIATE;")
                     .await
-                {
-                    Ok(_) => {}
-                    // The account is already gone: there is no session left
-                    // to revoke. Treat logout as successful and still clear
-                    // every cookie (M2).
-                    Err(chv_controlplane_store::StoreError::NotFound { .. }) => {
-                        tracing::debug!(
-                            sub = %claims.sub,
-                            "logout for deleted user: nothing to revoke, clearing cookies"
-                        );
-                    }
-                    Err(e) => {
-                        tracing::error!(error = %e, "logout failed to bump token_version");
-                        return Err(BffError::Internal("failed to revoke session".into()));
-                    }
+                    .map_err(|e| {
+                        tracing::error!(error = %e, "logout failed to begin transaction");
+                        BffError::Internal("failed to revoke session".into())
+                    })?;
+                let updated = sqlx::query(
+                    "UPDATE users \
+                     SET token_version = token_version + 1, \
+                         updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') \
+                     WHERE user_id = ?",
+                )
+                .bind(&claims.sub)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| {
+                    tracing::error!(error = %e, "logout failed to bump token_version");
+                    BffError::Internal("failed to revoke session".into())
+                })?
+                .rows_affected();
+                if updated == 0 {
+                    // The account is already gone: drop the uncommitted tx
+                    // and treat logout as successful, clearing every cookie.
+                    tracing::debug!(
+                        sub = %claims.sub,
+                        "logout for deleted user: nothing to revoke, clearing cookies"
+                    );
+                } else {
+                    ticket.set_resource(Some("user"), Some(&claims.sub));
+                    commit_adopted_mutation(tx, ticket.as_ref()).await?;
                 }
             }
             Err(e) => {
@@ -337,6 +353,7 @@ struct PasswordRow {
 pub async fn change_password(
     BearerToken(claims): BearerToken,
     State(state): State<AppState>,
+    ticket: AuditTicket,
     axum::Json(payload): axum::Json<Value>,
 ) -> Result<Json<Value>, BffError> {
     let current_password = payload
@@ -378,6 +395,14 @@ pub async fn change_password(
         BffError::Internal("failed to hash password".into())
     })?;
 
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE;")
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "change_password failed to begin transaction");
+            BffError::Internal("failed to update password".into())
+        })?;
     let updated = sqlx::query(
         "UPDATE users \
          SET password_hash = ?, \
@@ -388,7 +413,7 @@ pub async fn change_password(
     )
     .bind(&new_hash)
     .bind(&claims.sub)
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await
     .map_err(|e| {
         tracing::error!(error = %e, "change_password db update failed");
@@ -398,6 +423,8 @@ pub async fn change_password(
     if updated.rows_affected() != 1 {
         return Err(BffError::Internal("password update affected 0 rows".into()));
     }
+    ticket.set_resource(Some("user"), Some(&claims.sub));
+    commit_adopted_mutation(tx, ticket.as_ref()).await?;
 
     Ok(Json(json!({ "ok": true })))
 }
@@ -914,6 +941,7 @@ mod tests {
         let resp = change_password(
             BearerToken(claims),
             axum::extract::State(state.clone()),
+            crate::audit::AuditTicket(None),
             axum::Json(body),
         )
         .await
@@ -951,6 +979,7 @@ mod tests {
         let result = change_password(
             BearerToken(claims),
             axum::extract::State(state.clone()),
+            crate::audit::AuditTicket(None),
             axum::Json(body),
         )
         .await;
@@ -988,6 +1017,7 @@ mod tests {
         let result = change_password(
             BearerToken(claims),
             axum::extract::State(state.clone()),
+            crate::audit::AuditTicket(None),
             axum::Json(body),
         )
         .await;

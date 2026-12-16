@@ -7,7 +7,7 @@ use chv_controlplane_types::architecture::{
     DriftStatus, InventorySnapshotId,
 };
 use chv_controlplane_types::domain::IdentifierError;
-use sqlx::Row;
+use sqlx::{Row, Sqlite, Transaction};
 
 const ENTITY: &str = "architecture_drift_report";
 
@@ -40,6 +40,18 @@ impl DriftReportRepository {
         &self,
         input: DriftReportCreateInput,
     ) -> Result<ArchitectureDriftReport, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let report = self.create_in_tx(&mut tx, input).await?;
+        tx.commit().await?;
+        Ok(report)
+    }
+
+    /// Insert a drift report on an existing transaction.
+    pub async fn create_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        input: DriftReportCreateInput,
+    ) -> Result<ArchitectureDriftReport, StoreError> {
         let row = sqlx::query(
             r#"
             INSERT INTO architecture_drift_reports (
@@ -62,7 +74,7 @@ impl DriftReportRepository {
         .bind(input.status.as_str())
         .bind(&input.summary_json)
         .bind(&input.findings_json)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut **tx)
         .await
         .map_err(|err| match &err {
             sqlx::Error::Database(db_err) if db_err.is_foreign_key_violation() => {

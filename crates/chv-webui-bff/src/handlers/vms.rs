@@ -914,6 +914,7 @@ pub async fn create_vm(
     .await?;
 
     let vm_id = chv_common::gen_resource_id();
+    ticket.set_resource(Some("vm"), Some(&vm_id));
     let volume_id = chv_common::gen_resource_id();
     let operation_id = correlation_id.unwrap_or_else(chv_common::gen_resource_id);
     tracing::info!(%vm_id, %volume_id, %operation_id, "create_vm: generated IDs, continuing transaction");
@@ -1347,6 +1348,7 @@ pub async fn delete_vm(
         .and_then(|v| v.as_str())
         .ok_or_else(|| BffError::BadRequest("missing vm_id".into()))?
         .to_string();
+    ticket.set_resource(Some("vm"), Some(&vm_id));
 
     let requested_by = claims.sub.clone();
 
@@ -1658,6 +1660,7 @@ pub async fn resize_vm(
         .and_then(|v| v.as_str())
         .ok_or_else(|| BffError::BadRequest("missing vm_id".into()))?
         .to_string();
+    ticket.set_resource(Some("vm"), Some(&vm_id));
 
     let cpu_count = payload.get("cpu_count").and_then(|v| v.as_i64());
 
@@ -1906,6 +1909,7 @@ pub async fn mutate_vm(
         .and_then(|v| v.as_str())
         .ok_or_else(|| BffError::BadRequest("missing vm_id".into()))?
         .to_string();
+    ticket.set_resource(Some("vm"), Some(&vm_id));
 
     let action = payload
         .get("action")

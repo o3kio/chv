@@ -376,7 +376,7 @@ pub fn bff_router_unaudited(state: AppState) -> Router<AppState> {
         )
         .route(
             "/v1/architectures/validate",
-            post(crate::handlers::architectures::validate_architecture),
+            post(crate::handlers::architectures::validate_architecture_audited),
         )
         .route(
             "/v1/architectures/versions/list",
@@ -560,19 +560,19 @@ pub fn bff_router_unaudited(state: AppState) -> Router<AppState> {
         // stubs. Apply/destroy live in the admin layer below.
         .route(
             "/v1/architectures/create",
-            post(crate::handlers::architectures::create_architecture),
+            post(crate::handlers::architectures::create_architecture_audited),
         )
         .route(
             "/v1/architectures/update",
-            post(crate::handlers::architectures::update_architecture),
+            post(crate::handlers::architectures::update_architecture_audited),
         )
         .route(
             "/v1/architectures/archive",
-            post(crate::handlers::architectures::archive_architecture),
+            post(crate::handlers::architectures::archive_architecture_audited),
         )
         .route(
             "/v1/architectures/check-fleet",
-            post(crate::handlers::architectures::check_fleet_architecture),
+            post(crate::handlers::architectures::check_fleet_architecture_audited),
         )
         .route(
             "/v1/architectures/generate-yaml",
@@ -584,19 +584,19 @@ pub fn bff_router_unaudited(state: AppState) -> Router<AppState> {
         )
         .route(
             "/v1/architectures/import-yaml",
-            post(crate::handlers::architectures::import_yaml_architecture),
+            post(crate::handlers::architectures::import_yaml_architecture_audited),
         )
         .route(
             "/v1/architectures/plan",
-            post(crate::handlers::architectures::plan_architecture),
+            post(crate::handlers::architectures::plan_architecture_audited),
         )
         .route(
             "/v1/architectures/destroy-plan",
-            post(crate::handlers::architectures::destroy_plan_architecture),
+            post(crate::handlers::architectures::destroy_plan_architecture_audited),
         )
         .route(
             "/v1/architectures/discard-plan",
-            post(crate::handlers::architectures::discard_plan_architecture),
+            post(crate::handlers::architectures::discard_plan_architecture_audited),
         )
         // Architecture Designer (Phase 5) — apply / destroy. The
         // production-environment guard inside the handler (see
@@ -608,11 +608,11 @@ pub fn bff_router_unaudited(state: AppState) -> Router<AppState> {
         // proceed normally.
         .route(
             "/v1/architectures/apply",
-            post(crate::handlers::architectures::apply_architecture),
+            post(crate::handlers::architectures::apply_architecture_audited),
         )
         .route(
             "/v1/architectures/destroy",
-            post(crate::handlers::architectures::destroy_architecture),
+            post(crate::handlers::architectures::destroy_architecture_audited),
         )
         // Architecture Designer (Phase 5/6) — apply-run history. Lifted from
         // the viewer block because run history can leak operational details
@@ -631,7 +631,7 @@ pub fn bff_router_unaudited(state: AppState) -> Router<AppState> {
         // detail.
         .route(
             "/v1/architectures/drift",
-            post(crate::handlers::architectures::get_architecture_drift),
+            post(crate::handlers::architectures::get_architecture_drift_audited),
         )
         // NetBox projection (#239, PR 5) — the eight POST-only endpoints
         // of docs/specs/architecture-designer/contracts/
@@ -648,19 +648,19 @@ pub fn bff_router_unaudited(state: AppState) -> Router<AppState> {
         )
         .route(
             "/v1/architectures/netbox/config/upsert",
-            post(crate::handlers::netbox::netbox_config_upsert),
+            post(crate::handlers::netbox::netbox_config_upsert_audited),
         )
         .route(
             "/v1/architectures/netbox/config/delete",
-            post(crate::handlers::netbox::netbox_config_delete),
+            post(crate::handlers::netbox::netbox_config_delete_audited),
         )
         .route(
             "/v1/architectures/netbox/export/dry-run",
-            post(crate::handlers::netbox::netbox_dry_run),
+            post(crate::handlers::netbox::netbox_dry_run_audited),
         )
         .route(
             "/v1/architectures/netbox/export",
-            post(crate::handlers::netbox::netbox_export),
+            post(crate::handlers::netbox::netbox_export_audited),
         )
         .route(
             "/v1/architectures/netbox/runs/list",
@@ -672,7 +672,7 @@ pub fn bff_router_unaudited(state: AppState) -> Router<AppState> {
         )
         .route(
             "/v1/architectures/netbox/runs/retry",
-            post(crate::handlers::netbox::netbox_runs_retry),
+            post(crate::handlers::netbox::netbox_runs_retry_audited),
         )
         .layer(middleware::from_fn_with_state(
             state.clone(),

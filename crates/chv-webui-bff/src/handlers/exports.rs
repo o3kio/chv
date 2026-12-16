@@ -4,6 +4,7 @@ use axum::{
 };
 use serde_json::{json, Value};
 
+use crate::audit::{commit_adopted_mutation, AuditTicket};
 use crate::router::AppState;
 use crate::BffError;
 
@@ -28,6 +29,7 @@ struct VolumeRow {
 pub async fn export_vm(
     crate::auth::BearerToken(claims): crate::auth::BearerToken,
     State(state): State<AppState>,
+    ticket: AuditTicket,
     Path(vm_id): Path<String>,
 ) -> Result<Json<Value>, BffError> {
     crate::auth::require_operator_or_admin(&claims)?;
@@ -42,6 +44,9 @@ pub async fn export_vm(
         .await
         .map_err(|e| BffError::Internal(format!("db connection: {e}")))?;
     super::vms::require_vm_owner(&mut conn, &vm_id, &claims.sub, claims.role == "admin").await?;
+    // Release the pooled connection before the remaining reads/transaction
+    // on `state.pool`; a single-connection pool would otherwise deadlock.
+    drop(conn);
 
     // Verify VM exists (#792: a succeeded-delete tombstone is not exportable)
     let vm = sqlx::query_as::<_, VmRow>("SELECT display_name FROM live_vms WHERE vm_id = ?")
@@ -116,12 +121,19 @@ pub async fn export_vm(
             .map_err(|e| BffError::Internal(format!("failed to copy disk image: {}", e)))?;
     }
 
-    // Create a tar archive of the export directory
+    // Create a tar archive of the export directory. Stage the archive
+    // outside the directory being archived: writing it inside `export_dir`
+    // makes GNU tar include its own growing output file, exits non-zero
+    // ("file changed as we read it"), and yields a corrupt archive.
     let filename = format!("{}-export.tar.gz", safe_name);
     let archive_path = export_dir.join(&filename);
+    let staging_path = state
+        .agent_runtime_dir
+        .join("exports")
+        .join(format!("{export_id}.tar.gz.partial"));
     let tar_status = tokio::process::Command::new("tar")
         .arg("czf")
-        .arg(&archive_path)
+        .arg(&staging_path)
         .arg("-C")
         .arg(&export_dir)
         .arg(".")
@@ -130,12 +142,29 @@ pub async fn export_vm(
         .map_err(|e| BffError::Internal(format!("failed to run tar: {}", e)))?;
 
     if !tar_status.success() {
+        let _ = tokio::fs::remove_file(&staging_path).await;
         let _ = tokio::fs::remove_dir_all(&export_dir).await;
         return Err(BffError::Internal("tar archive creation failed".into()));
     }
+    if let Err(error) = tokio::fs::rename(&staging_path, &archive_path).await {
+        let _ = tokio::fs::remove_file(&staging_path).await;
+        let _ = tokio::fs::remove_dir_all(&export_dir).await;
+        return Err(BffError::Internal(format!(
+            "failed to finalize export archive: {}",
+            error
+        )));
+    }
 
-    // Insert export record as 'creating' first, then update to 'ready'
-    sqlx::query(
+    // Insert the export record and its audit evidence in one transaction.
+    // The archive was built before this transaction (filesystem work is not
+    // transactional): a crash between tar completion and commit can leave an
+    // unreferenced export directory, never a committed row without evidence.
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE;")
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to begin transaction: {}", e)))?;
+    if let Err(error) = sqlx::query(
         r#"
         INSERT INTO vm_exports (export_id, vm_id, filename, export_path, status)
         VALUES (?, ?, ?, ?, 'creating')
@@ -145,15 +174,32 @@ pub async fn export_vm(
     .bind(&vm_id)
     .bind(&filename)
     .bind(archive_path.to_string_lossy().to_string())
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await
-    .map_err(|e| BffError::Internal(format!("failed to insert export record: {}", e)))?;
+    {
+        let _ = tokio::fs::remove_dir_all(&export_dir).await;
+        return Err(BffError::Internal(format!(
+            "failed to insert export record: {}",
+            error
+        )));
+    }
 
-    sqlx::query("UPDATE vm_exports SET status = 'ready' WHERE export_id = ?")
+    if let Err(error) = sqlx::query("UPDATE vm_exports SET status = 'ready' WHERE export_id = ?")
         .bind(&export_id)
-        .execute(&state.pool)
+        .execute(&mut *tx)
         .await
-        .map_err(|e| BffError::Internal(format!("failed to update export status: {}", e)))?;
+    {
+        let _ = tokio::fs::remove_dir_all(&export_dir).await;
+        return Err(BffError::Internal(format!(
+            "failed to update export status: {}",
+            error
+        )));
+    }
+    ticket.set_resource(Some("vm"), Some(&vm_id));
+    if let Err(error) = commit_adopted_mutation(tx, ticket.as_ref()).await {
+        let _ = tokio::fs::remove_dir_all(&export_dir).await;
+        return Err(error);
+    }
 
     let download_url = format!("/api/v1/exports/{}/download", export_id);
     state.cache.invalidate("vms:").await;

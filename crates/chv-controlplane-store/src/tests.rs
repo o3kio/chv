@@ -45,6 +45,72 @@ async fn test_bootstrap_token_validation() {
     );
 }
 
+#[tokio::test]
+async fn test_bootstrap_token_validate_is_read_only_and_reports_state() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let repo = BootstrapTokenRepository::new(pool.clone());
+    let hash = "a665a45920422f9d417e4867efdc4fb8a04a1f3fff1fa07e998e86f7f7a27ae3"; // sha256("123")
+
+    sqlx::query("INSERT INTO bootstrap_tokens (token_hash, one_time_use) VALUES ($1, true)")
+        .bind(hash)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        repo.validate("123").await.unwrap(),
+        BootstrapTokenValidation::Valid
+    );
+    // Preflight must not consume a one-time token.
+    assert_eq!(
+        repo.validate("123").await.unwrap(),
+        BootstrapTokenValidation::Valid
+    );
+    let used_at: Option<String> =
+        sqlx::query_scalar("SELECT used_at FROM bootstrap_tokens WHERE token_hash = $1")
+            .bind(hash)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(used_at, None, "validate is advisory and read-only");
+
+    assert_eq!(
+        repo.validate_and_consume("123", "node-a").await.unwrap(),
+        BootstrapTokenValidation::Valid
+    );
+    assert_eq!(
+        repo.validate("123").await.unwrap(),
+        BootstrapTokenValidation::AlreadyUsed {
+            consumed_by_node_id: Some("node-a".into())
+        }
+    );
+    assert_eq!(
+        repo.validate("missing").await.unwrap(),
+        BootstrapTokenValidation::Invalid
+    );
+}
+
+#[tokio::test]
+async fn test_bootstrap_token_validate_reports_expired() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let repo = BootstrapTokenRepository::new(pool.clone());
+    let hash = "a665a45920422f9d417e4867efdc4fb8a04a1f3fff1fa07e998e86f7f7a27ae3";
+    sqlx::query(
+        "INSERT INTO bootstrap_tokens (token_hash, one_time_use, expires_at) \
+         VALUES ($1, true, strftime('%Y-%m-%dT%H:%M:%SZ', strftime('%s','now') - 3600, 'unixepoch'))",
+    )
+    .bind(hash)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        repo.validate("123").await.unwrap(),
+        BootstrapTokenValidation::Expired
+    );
+}
+
 /// A one-time token consumed before migration 0090 has no recorded consumer
 /// (the additive column is NULL). The store must report that absence rather
 /// than inventing an attribution; enrollment maps it to
@@ -4787,6 +4853,7 @@ fn reclaim_input<'a>(operation_id: &'a str) -> ReclaimCloneTarget<'a> {
         desired_generation: 7,
         actor: "admin-990",
         now_unix_ms: 3000,
+        audit_operation_id: None,
     }
 }
 
@@ -5120,7 +5187,7 @@ async fn test_set_vm_resources_stale_vs_not_found() {
         target_node_id: None,
         requested_unix_ms: 2000,
     };
-    match repo.set_vm_resources(&stale_patch).await {
+    match repo.set_vm_resources(&stale_patch, None).await {
         Err(StoreError::StaleGeneration { entity, .. }) => {
             assert_eq!(entity, "vm");
         }
@@ -5137,7 +5204,7 @@ async fn test_set_vm_resources_stale_vs_not_found() {
         target_node_id: None,
         requested_unix_ms: 2000,
     };
-    match repo.set_vm_resources(&missing_patch).await {
+    match repo.set_vm_resources(&missing_patch, None).await {
         Err(StoreError::NotFound { entity, .. }) => {
             assert_eq!(entity, "vm");
         }
@@ -6763,14 +6830,17 @@ async fn network_status_patch_refuses_to_journal_over_a_deleting_tombstone() {
     seed_nds_network(&pool, "net-499-verb", 2, Some("Deleting")).await;
 
     let err = repo
-        .set_network_status(&NetworkStatusPatchInput {
-            network_id: ResourceId::new("net-499-verb").unwrap(),
-            desired_generation: Generation::new(CP_WALL_CLOCK_GENERATION as u64),
-            desired_status: Some("Active".into()),
-            requested_by: Some("test".into()),
-            updated_by: None,
-            requested_unix_ms: CP_WALL_CLOCK_GENERATION,
-        })
+        .set_network_status(
+            &NetworkStatusPatchInput {
+                network_id: ResourceId::new("net-499-verb").unwrap(),
+                desired_generation: Generation::new(CP_WALL_CLOCK_GENERATION as u64),
+                desired_status: Some("Active".into()),
+                requested_by: Some("test".into()),
+                updated_by: None,
+                requested_unix_ms: CP_WALL_CLOCK_GENERATION,
+            },
+            None,
+        )
         .await
         .expect_err("a status patch over a tombstone must fail");
     assert!(

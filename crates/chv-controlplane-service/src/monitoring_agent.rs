@@ -25,6 +25,7 @@
 //!   codes; monitoring degradation never backpressenses the control
 //!   plane.
 
+use crate::audit_coupling::AdoptedAudit;
 use crate::error::ControlPlaneServiceError;
 use crate::monitoring_validate::{
     validate_checks, validate_sample, RawCheck, RawSample, RawValue, SampleRejection,
@@ -511,10 +512,33 @@ impl MonitoringAgentService {
         issued_by: &str,
         now_ms: i64,
     ) -> Result<chv_controlplane_store::IssuedClaim, ControlPlaneServiceError> {
+        self.issue_claim_with_audit(vm_id, issued_by, now_ms, None)
+            .await
+    }
+
+    /// Issue a claim with its audit-outbox row committed in the same
+    /// transaction (#706). The handler's response carries the plaintext
+    /// token, so an audit enqueue failure must roll the claim back.
+    pub async fn issue_claim_with_audit(
+        &self,
+        vm_id: &str,
+        issued_by: &str,
+        now_ms: i64,
+        audit: Option<&AdoptedAudit<'_>>,
+    ) -> Result<chv_controlplane_store::IssuedClaim, ControlPlaneServiceError> {
         let claim = self
             .repo
-            .issue_claim(vm_id, issued_by, self.limits.claim_ttl_ms, now_ms)
+            .issue_claim(
+                vm_id,
+                issued_by,
+                self.limits.claim_ttl_ms,
+                now_ms,
+                audit.map(AdoptedAudit::insert),
+            )
             .await?;
+        if let Some(audit) = audit {
+            audit.mark_committed();
+        }
         self.audit(
             now_ms,
             Some(vm_id),
@@ -524,6 +548,62 @@ impl MonitoringAgentService {
         )
         .await;
         Ok(claim)
+    }
+
+    /// Revoke an agent with its audit-outbox row committed in the same
+    /// transaction (#706).
+    pub async fn revoke_agent_with_audit(
+        &self,
+        agent_id: &str,
+        revoked_by: &str,
+        now_ms: i64,
+        audit: Option<&AdoptedAudit<'_>>,
+    ) -> Result<MonitoringAgentRow, chv_controlplane_store::StoreError> {
+        let row = self
+            .repo
+            .revoke_agent(
+                agent_id,
+                revoked_by,
+                now_ms,
+                audit.map(AdoptedAudit::insert),
+            )
+            .await?;
+        if let Some(audit) = audit {
+            audit.mark_committed();
+        }
+        Ok(row)
+    }
+
+    /// Force credential rotation with its audit-outbox row committed in
+    /// the same transaction (#706).
+    pub async fn set_rotation_pending_with_audit(
+        &self,
+        agent_id: &str,
+        audit: Option<&AdoptedAudit<'_>>,
+    ) -> Result<(), chv_controlplane_store::StoreError> {
+        self.repo
+            .set_rotation_pending(agent_id, audit.map(AdoptedAudit::insert))
+            .await?;
+        if let Some(audit) = audit {
+            audit.mark_committed();
+        }
+        Ok(())
+    }
+
+    /// Clear an identity conflict with its audit-outbox row committed in
+    /// the same transaction (#706).
+    pub async fn clear_conflict_with_audit(
+        &self,
+        agent_id: &str,
+        audit: Option<&AdoptedAudit<'_>>,
+    ) -> Result<(), chv_controlplane_store::StoreError> {
+        self.repo
+            .clear_conflict(agent_id, audit.map(AdoptedAudit::insert))
+            .await?;
+        if let Some(audit) = audit {
+            audit.mark_committed();
+        }
+        Ok(())
     }
 
     /// Redeem a claim: atomically consume it, enroll a fresh agent

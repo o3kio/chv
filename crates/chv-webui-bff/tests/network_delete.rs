@@ -1069,14 +1069,17 @@ async fn a_network_delete_accepted_between_start_reservation_and_persist_wins() 
     // generation. The later acceptance wins; the tombstone stays put.
     let refused = state
         .desired_state_repo
-        .set_network_status(&NetworkStatusPatchInput {
-            network_id: ResourceId::new(&net_id).unwrap(),
-            desired_generation: Generation::new(u64::try_from(start_generation).unwrap()),
-            desired_status: Some("Active".into()),
-            requested_by: Some("u-operator".into()),
-            updated_by: None,
-            requested_unix_ms: 2000,
-        })
+        .set_network_status(
+            &NetworkStatusPatchInput {
+                network_id: ResourceId::new(&net_id).unwrap(),
+                desired_generation: Generation::new(u64::try_from(start_generation).unwrap()),
+                desired_status: Some("Active".into()),
+                requested_by: Some("u-operator".into()),
+                updated_by: None,
+                requested_unix_ms: 2000,
+            },
+            None,
+        )
         .await;
     assert!(
         matches!(refused, Err(StoreError::Conflict { .. })),

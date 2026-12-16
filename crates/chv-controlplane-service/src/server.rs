@@ -519,56 +519,9 @@ async fn patch_final_outcome(
     }
 }
 
-/// Wrap the standard peer-pinned service shape (validate node identity,
-/// call the service) in one audited result.
-macro_rules! audited_service_call {
-    ($self:ident, $request:ident, $action:literal, $service_path:expr, $span:literal, $method:ident, $kind:expr, $resource_id:expr) => {{
-        let context = GrpcAuditContext::new(
-            $self.audit.as_ref(),
-            &$request,
-            $action,
-            $service_path,
-            $kind,
-            $resource_id,
-            None,
-        )
-        .await;
-        let op_id = extract_op_id(&$request).unwrap_or_default();
-        let result = async {
-            reject_reserved_generation($request.get_ref().meta.as_ref(), $span)?;
-            enforce_peer_node_id(&$request, &$request.get_ref().node_id, $span)?;
-            let _span = tracing::info_span!($span, %op_id);
-            let resp = $self
-                .service
-                .$method($request.into_inner())
-                .instrument(_span)
-                .await
-                .map_err(tonic::Status::from)?;
-            Ok(Response::new(resp))
-        }
-        .await;
-        finish_audited($self.audit.as_ref(), &context, None, None, result).await
-    }};
-}
-
-macro_rules! audited_lifecycle_call {
-    ($self:ident, $request:ident, $action:literal, $span:literal, $method:ident, $kind:expr, $resource_id:expr) => {
-        audited_service_call!(
-            $self,
-            $request,
-            $action,
-            LIFECYCLE_SERVICE_PATH,
-            $span,
-            $method,
-            $kind,
-            $resource_id
-        )
-    };
-}
-
-/// Same peer-pinned shape as [`audited_lifecycle_call`], but for a
-/// lifecycle RPC whose service enqueues the audit row inside its intent
-/// transaction (#706 PRs 3c and 4).
+/// Wrap the standard peer-pinned service shape for a lifecycle RPC
+/// whose service enqueues the audit row inside its intent transaction
+/// (#706 PRs 3c, 4, and the remaining lifecycle mutations).
 ///
 /// The adapter mints the ticket, hands the coupling to the service, and
 /// then runs the same check-or-insert as every other adopted path.
@@ -614,9 +567,9 @@ macro_rules! audited_adopted_lifecycle_call {
     }};
 }
 
-/// Same peer-pinned shape as [`audited_service_call`], but for a reconcile
-/// RPC whose service enqueues the audit row inside its desired-state
-/// transaction (#706 PR 3b).
+/// Same peer-pinned shape as [`audited_adopted_lifecycle_call`], but for a
+/// reconcile RPC whose service enqueues the audit row inside its
+/// desired-state transaction (#706 PR 3b).
 ///
 /// The adapter mints the ticket, hands the coupling to the service, and
 /// then runs the same check-or-insert as every other adopted path.
@@ -1360,7 +1313,7 @@ impl proto::lifecycle_service_server::LifecycleService for LifecycleServer {
         &self,
         request: Request<proto::CreateVmRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
-        audited_lifecycle_call!(
+        audited_adopted_lifecycle_call!(
             self,
             request,
             "CreateVm",
@@ -1541,7 +1494,7 @@ impl proto::lifecycle_service_server::LifecycleService for LifecycleServer {
         &self,
         request: Request<proto::ResizeVmRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
-        audited_lifecycle_call!(
+        audited_adopted_lifecycle_call!(
             self,
             request,
             "ResizeVm",
@@ -1796,7 +1749,7 @@ impl proto::lifecycle_service_server::LifecycleService for LifecycleServer {
         &self,
         request: Request<proto::PowerButtonVmRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
-        audited_lifecycle_call!(
+        audited_adopted_lifecycle_call!(
             self,
             request,
             "PowerButtonVm",
@@ -1811,7 +1764,7 @@ impl proto::lifecycle_service_server::LifecycleService for LifecycleServer {
         &self,
         request: Request<proto::AddDiskRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
-        audited_lifecycle_call!(
+        audited_adopted_lifecycle_call!(
             self,
             request,
             "AddDisk",
@@ -1826,7 +1779,7 @@ impl proto::lifecycle_service_server::LifecycleService for LifecycleServer {
         &self,
         request: Request<proto::RemoveDeviceRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
-        audited_lifecycle_call!(
+        audited_adopted_lifecycle_call!(
             self,
             request,
             "RemoveDevice",
@@ -1841,7 +1794,7 @@ impl proto::lifecycle_service_server::LifecycleService for LifecycleServer {
         &self,
         request: Request<proto::AddNetRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
-        audited_lifecycle_call!(
+        audited_adopted_lifecycle_call!(
             self,
             request,
             "AddNet",
@@ -1856,7 +1809,7 @@ impl proto::lifecycle_service_server::LifecycleService for LifecycleServer {
         &self,
         request: Request<proto::ResizeDiskRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
-        audited_lifecycle_call!(
+        audited_adopted_lifecycle_call!(
             self,
             request,
             "ResizeDisk",
@@ -1901,7 +1854,7 @@ impl proto::lifecycle_service_server::LifecycleService for LifecycleServer {
         &self,
         request: Request<proto::CoredumpVmRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
-        audited_lifecycle_call!(
+        audited_adopted_lifecycle_call!(
             self,
             request,
             "CoredumpVm",
@@ -1916,7 +1869,7 @@ impl proto::lifecycle_service_server::LifecycleService for LifecycleServer {
         &self,
         request: Request<proto::StartNetworkRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
-        audited_lifecycle_call!(
+        audited_adopted_lifecycle_call!(
             self,
             request,
             "StartNetwork",
@@ -1931,7 +1884,7 @@ impl proto::lifecycle_service_server::LifecycleService for LifecycleServer {
         &self,
         request: Request<proto::StopNetworkRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
-        audited_lifecycle_call!(
+        audited_adopted_lifecycle_call!(
             self,
             request,
             "StopNetwork",
@@ -1946,7 +1899,7 @@ impl proto::lifecycle_service_server::LifecycleService for LifecycleServer {
         &self,
         request: Request<proto::RestartNetworkRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
-        audited_lifecycle_call!(
+        audited_adopted_lifecycle_call!(
             self,
             request,
             "RestartNetwork",
@@ -1991,7 +1944,7 @@ impl proto::lifecycle_service_server::LifecycleService for LifecycleServer {
         &self,
         request: Request<proto::UpdateOverlayRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
-        audited_lifecycle_call!(
+        audited_adopted_lifecycle_call!(
             self,
             request,
             "UpdateOverlay",
@@ -2006,7 +1959,7 @@ impl proto::lifecycle_service_server::LifecycleService for LifecycleServer {
         &self,
         request: Request<proto::SendGratuitousArpRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
-        audited_lifecycle_call!(
+        audited_adopted_lifecycle_call!(
             self,
             request,
             "SendGratuitousArp",

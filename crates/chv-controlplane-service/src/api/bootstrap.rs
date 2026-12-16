@@ -3,6 +3,7 @@ use axum::{
     http::StatusCode,
     Json,
 };
+use chv_webui_bff::audit::{commit_adopted_mutation, AuditTicket};
 use chv_webui_bff::AppState;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
@@ -35,6 +36,7 @@ pub struct SeedTokenResponse {
 pub async fn seed_bootstrap_token(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     State(state): State<AppState>,
+    ticket: AuditTicket,
     Json(body): Json<SeedTokenRequest>,
 ) -> Result<Json<SeedTokenResponse>, StatusCode> {
     // Only allow from localhost
@@ -52,6 +54,14 @@ pub async fn seed_bootstrap_token(
 
     let token_hash = chv_common::sha256_hex(&body.token);
 
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE;")
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "failed to begin bootstrap token seed transaction");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
     sqlx::query(
         r#"INSERT OR REPLACE INTO bootstrap_tokens
            (token_hash, description, one_time_use, used_at, expires_at, created_at, updated_at)
@@ -62,12 +72,22 @@ pub async fn seed_bootstrap_token(
     .bind(&token_hash)
     .bind(&body.description)
     .bind(body.one_time_use)
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await
     .map_err(|e| {
         tracing::error!(error = %e, "failed to seed bootstrap token");
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
+    // The hash (never the plaintext token) identifies the resource in the
+    // audit row; the response is a deterministic 200.
+    ticket.set_resource(Some("bootstrap_token"), Some(token_hash.as_str()));
+    ticket.set_final_outcome(chv_controlplane_store::AUDIT_OUTCOME_SUCCESS, 200);
+    commit_adopted_mutation(tx, ticket.as_ref())
+        .await
+        .map_err(|e| {
+            tracing::error!(error = ?e, "failed to commit bootstrap token seed with audit evidence");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?;
 
     tracing::info!(
         description = %body.description,

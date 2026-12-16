@@ -16,6 +16,7 @@
 //! the due-time doubles as the lease, so a crashed dispatcher's
 //! claims expire and the events retry without a reaper.
 
+use crate::audit_outbox::{enqueue_adopted_row, AuditOutboxInsert};
 use crate::{StoreError, StorePool};
 use sqlx::Transaction;
 
@@ -179,7 +180,17 @@ impl NotificationOutboxRepository {
     /// inserted, `false` when an event with the same id already
     /// existed (the desired outcome of a crash-replay).
     pub async fn enqueue(&self, input: &NotificationEventInput) -> Result<bool, StoreError> {
+        self.enqueue_with_audit(input, None).await
+    }
+
+    /// Enqueue a notification event and its audit evidence in one transaction.
+    pub async fn enqueue_with_audit(
+        &self,
+        input: &NotificationEventInput,
+        audit: Option<&AuditOutboxInsert>,
+    ) -> Result<bool, StoreError> {
         input.validate()?;
+        let mut tx = self.pool.begin().await?;
         let result = sqlx::query(ENQUEUE_SQL)
             .bind(&input.event_id)
             .bind(&input.alert_id)
@@ -192,8 +203,12 @@ impl NotificationOutboxRepository {
             .bind(input.occurred_at_ms)
             .bind(&input.payload)
             .bind(&input.channel)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+        if let Some(audit) = audit {
+            enqueue_adopted_row(&mut tx, audit).await?;
+        }
+        tx.commit().await?;
         Ok(result.rows_affected() > 0)
     }
 

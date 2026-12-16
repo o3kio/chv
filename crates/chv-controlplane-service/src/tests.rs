@@ -1627,13 +1627,28 @@ async fn production_router_audits_all_privileged_surfaces_exactly_once() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    let rows = rows_for(&pool, "/admin/migrations/m-1/cancel").await;
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].action, "migration.cancel");
-    assert_eq!(rows[0].resource_kind.as_deref(), Some("migration"));
-    assert_eq!(rows[0].resource_id.as_deref(), Some("m-1"));
-    assert_eq!(rows[0].actor_id, "test-admin-id");
-    assert_eq!(rows[0].actor_role, "admin");
+    // The cancel handler now owns the transaction and commits the audit
+    // evidence as an outbox row; the 404 outcome is pre-stamped, and the
+    // direct audit_log stays empty until the dispatcher drains it.
+    assert!(
+        rows_for(&pool, "/admin/migrations/m-1/cancel")
+            .await
+            .is_empty(),
+        "the adopted cancel row must not be written directly by the middleware"
+    );
+    let outbox_rows = monitoring_outbox_rows(&pool).await;
+    assert_eq!(outbox_rows.len(), 1);
+    let cancel_payload = outbox_rows[0]
+        .parse_payload()
+        .expect("migration cancel outbox payload parses");
+    assert_eq!(cancel_payload.action, "migration.cancel");
+    assert_eq!(cancel_payload.path, "/admin/migrations/m-1/cancel");
+    assert_eq!(cancel_payload.resource_kind.as_deref(), Some("migration"));
+    assert_eq!(cancel_payload.resource_id.as_deref(), Some("m-1"));
+    assert_eq!(cancel_payload.actor_id, "test-admin-id");
+    assert_eq!(cancel_payload.actor_role, "admin");
+    assert_eq!(cancel_payload.outcome, "failed");
+    assert_eq!(cancel_payload.status_code, 404);
 
     // (b) /internal surface: the bootstrap-token seed only accepts
     // loopback ConnectInfo; the request injects it the same way the
@@ -1649,10 +1664,36 @@ async fn production_router_audits_all_privileged_surfaces_exactly_once() {
     ));
     let response = app.clone().oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    let rows = rows_for(&pool, "/internal/bootstrap-token").await;
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].action, "bootstrap_token.seed");
-    assert_eq!(rows[0].status_code, 200);
+    assert!(
+        rows_for(&pool, "/internal/bootstrap-token")
+            .await
+            .is_empty(),
+        "the adopted bootstrap-token seed row must not be written directly"
+    );
+    let outbox_rows = monitoring_outbox_rows(&pool).await;
+    assert_eq!(outbox_rows.len(), 2);
+    let seed_payload = outbox_rows
+        .iter()
+        .map(|row| row.parse_payload().expect("outbox payload parses"))
+        .find(|payload| payload.path == "/internal/bootstrap-token")
+        .expect("bootstrap-token outbox row committed");
+    assert_eq!(seed_payload.action, "bootstrap_token.seed");
+    // The durable resource identifier is the SHA-256 of the token, never
+    // the plaintext supplied in the request body.
+    assert_eq!(
+        seed_payload.resource_kind.as_deref(),
+        Some("bootstrap_token")
+    );
+    assert_eq!(
+        seed_payload.resource_id.as_deref(),
+        Some(chv_common::sha256_hex("regression-test-token").as_str())
+    );
+    assert_ne!(
+        seed_payload.resource_id.as_deref(),
+        Some("regression-test-token")
+    );
+    assert_eq!(seed_payload.status_code, 200);
+    assert_eq!(seed_payload.outcome, "success");
 
     // (b) Guest-agent browser surface (operator tier, disabled arm):
     // the 503 is typed, and the attempt is recorded.
@@ -1695,6 +1736,11 @@ async fn production_router_audits_all_privileged_surfaces_exactly_once() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+    let created_user_id: String =
+        sqlx::query_scalar("SELECT user_id FROM users WHERE username = 'prod-audit-user'")
+            .fetch_one(&pool)
+            .await
+            .expect("created user id");
     // `/v1/users/create` is an outbox-adopted mutation (#706 PR 2): the
     // handler commits its row into `audit_outbox` with the mutation and
     // the middleware's check-or-insert skips the direct insert. Until the
@@ -1708,7 +1754,10 @@ async fn production_router_audits_all_privileged_surfaces_exactly_once() {
         .pending_stats(chv_common::now_unix_ms())
         .await
         .expect("outbox stats");
-    assert_eq!(pending, 1, "exactly one pending outbox row for the request");
+    assert_eq!(
+        pending, 3,
+        "migration cancel, bootstrap seed, and user create each hold one pending row"
+    );
     // One real dispatcher pass (the same worker mounted in production).
     let dispatcher =
         crate::audit_outbox_dispatcher::AuditOutboxDispatcher::new(outbox, 7 * 86_400_000);
@@ -1716,18 +1765,51 @@ async fn production_router_audits_all_privileged_surfaces_exactly_once() {
         .dispatch_pass(chv_common::now_unix_ms() + 1)
         .await
         .expect("dispatch pass");
-    assert_eq!(dispatched, 1);
+    assert_eq!(dispatched, 3);
+
+    let bootstrap_hash = chv_common::sha256_hex("regression-test-token");
+    let expected = [
+        (
+            "/admin/migrations/m-1/cancel",
+            "migration.cancel",
+            "migration",
+            "m-1",
+            "failed",
+            404,
+        ),
+        (
+            "/internal/bootstrap-token",
+            "bootstrap_token.seed",
+            "bootstrap_token",
+            bootstrap_hash.as_str(),
+            "success",
+            200,
+        ),
+        (
+            "/v1/users/create",
+            "user.create",
+            "user",
+            created_user_id.as_str(),
+            "success",
+            200,
+        ),
+    ];
+    for (path, action, resource_kind, resource_id, outcome, status_code) in expected {
+        let rows = rows_for(&pool, path).await;
+        assert_eq!(
+            rows.len(),
+            1,
+            "{path} must be audited exactly once — no double audit"
+        );
+        assert_eq!(rows[0].action, action);
+        assert_eq!(rows[0].resource_kind.as_deref(), Some(resource_kind));
+        assert_eq!(rows[0].resource_id.as_deref(), Some(resource_id));
+        assert_eq!(rows[0].outcome, outcome);
+        assert_eq!(rows[0].status_code, status_code);
+    }
 
     let rows = rows_for(&pool, "/v1/users/create").await;
-    assert_eq!(
-        rows.len(),
-        1,
-        "routed BFF mutation must be audited exactly once — no double audit"
-    );
-    assert_eq!(rows[0].action, "user.create");
     assert_eq!(rows[0].actor_id, "test-admin-id");
-    assert_eq!(rows[0].outcome, "success");
-    assert_eq!(rows[0].status_code, 200);
 
     // Reads stay out of the trail, and the five mutations above are the
     // COMPLETE table contents — nothing extra, nothing duplicated.
@@ -1747,6 +1829,1364 @@ async fn production_router_audits_all_privileged_surfaces_exactly_once() {
         .unwrap();
     assert_eq!(total, 5, "exactly the five audited attempts above");
     assert!(rows_for(&pool, "/health").await.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// #1056 — control-plane admin/internal/legacy mutations commit their audit
+// evidence in the same transaction as the local state change.
+// ---------------------------------------------------------------------------
+
+async fn cp_test_post(
+    app: &axum::Router,
+    path: &str,
+    token: Option<&str>,
+    body: Option<&str>,
+    loopback: bool,
+) -> axum::response::Response {
+    use tower::ServiceExt;
+    let mut builder = axum::http::Request::builder().method("POST").uri(path);
+    if let Some(token) = token {
+        builder = builder.header("authorization", format!("Bearer {token}"));
+    }
+    if body.is_some() {
+        builder = builder.header("content-type", "application/json");
+    }
+    let mut request = builder
+        .body(axum::body::Body::from(body.unwrap_or("").to_string()))
+        .unwrap();
+    if loopback {
+        request.extensions_mut().insert(axum::extract::ConnectInfo(
+            "127.0.0.1:54321".parse::<std::net::SocketAddr>().unwrap(),
+        ));
+    }
+    app.clone().oneshot(request).await.unwrap()
+}
+
+async fn dispatch_pending_cp_outbox(pool: &StorePool) -> usize {
+    let rows = monitoring_outbox_rows(pool).await;
+    let due_at_ms = rows
+        .iter()
+        .filter(|row| row.status == AUDIT_OUTBOX_PENDING)
+        .map(|row| row.created_at_ms)
+        .max()
+        .unwrap_or(0)
+        + 1;
+    let dispatcher = crate::audit_outbox_dispatcher::AuditOutboxDispatcher::new(
+        AuditOutboxRepository::new(pool.clone()),
+        7 * 86_400_000,
+    );
+    dispatcher
+        .dispatch_pass(due_at_ms)
+        .await
+        .expect("dispatch cp outbox")
+}
+
+async fn seed_migration_row_for_cancel(pool: &StorePool, migration_id: &str, phase: &str) {
+    let vm_id = format!("vm-{migration_id}");
+    let operation_id = format!("op-{migration_id}");
+    sqlx::query("INSERT INTO vms (vm_id, display_name) VALUES (?, ?)")
+        .bind(&vm_id)
+        .bind(&vm_id)
+        .execute(pool)
+        .await
+        .expect("seed migration vm");
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, operation_type, status) \
+         VALUES (?, ?, 'vm', ?, 'MigrateVm', 'Pending')",
+    )
+    .bind(&operation_id)
+    .bind(&operation_id)
+    .bind(&vm_id)
+    .execute(pool)
+    .await
+    .expect("seed migration operation");
+    sqlx::query(
+        r#"INSERT INTO migrations
+           (migration_id, operation_id, vm_id, source_node_id, destination_node_id, phase)
+           VALUES (?, ?, ?, 'node-a', 'node-b', ?)"#,
+    )
+    .bind(migration_id)
+    .bind(&operation_id)
+    .bind(&vm_id)
+    .bind(phase)
+    .execute(pool)
+    .await
+    .expect("seed migration row");
+}
+
+fn cp_admin_app(pool: StorePool) -> axum::Router {
+    crate::api::router::admin_router(
+        test_app_state(pool),
+        crate::convergence_metrics::new_shared(),
+        chv_config::WebUiConfig::default(),
+    )
+}
+
+#[tokio::test]
+async fn force_release_route_commits_outbox_replays_and_dispatches_exactly_once() {
+    use axum::http::StatusCode;
+
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_node_without_inventory(&pool, "node-a").await;
+    seed_volume_on_node(&pool, "vol-force", "node-a").await;
+    let repo = VolumeLeaseRepository::new(pool.clone());
+    repo.acquire(
+        &ResourceId::new("vol-force").unwrap(),
+        &NodeId::new("node-a").unwrap(),
+        "op-force",
+        chv_controlplane_store::LeasePurpose::Write,
+        1_000,
+    )
+    .await
+    .expect("acquire force-release lease");
+    sqlx::query("UPDATE volume_lease SET state = 'fenced' WHERE volume_id = 'vol-force'")
+        .execute(&pool)
+        .await
+        .expect("mark lease fenced");
+    let app = cp_admin_app(pool.clone());
+    let body = serde_json::json!({
+        "holder_node_id": "node-a",
+        "epoch": 1,
+        "confirm_holder_node_id": "node-a",
+        "reason": "inspected the export; holder confirmed stopped",
+        "confirm": "force-release",
+    })
+    .to_string();
+
+    let response = cp_test_post(
+        &app,
+        "/admin/volumes/vol-force/lease/force-release",
+        Some(&test_admin_token()),
+        Some(&body),
+        false,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let parsed_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(parsed_body["cleared"], true);
+
+    let (state, released, reason): (String, Option<i64>, Option<String>) = sqlx::query_as(
+        "SELECT state, released_unix_ms, release_reason FROM volume_lease \
+         WHERE volume_id = 'vol-force' ORDER BY lease_id DESC LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read force-released lease");
+    assert_eq!(state, "fenced");
+    assert!(released.is_some(), "lease must be durably cleared");
+    assert!(reason
+        .as_deref()
+        .is_some_and(|r| r.contains("operator-force-release: test-admin-id:")));
+
+    // Crash boundary: mutation + pending evidence committed, dispatcher not
+    // yet run, no direct row from the middleware.
+    assert!(
+        monitoring_route_audit_rows(&pool, "/admin/volumes/vol-force/lease/force-release")
+            .await
+            .is_empty(),
+        "adopted force-release must not write a direct audit row"
+    );
+    let outbox = monitoring_outbox_rows(&pool).await;
+    assert_eq!(outbox.len(), 1);
+    assert_eq!(outbox[0].status, AUDIT_OUTBOX_PENDING);
+    let payload = outbox[0].parse_payload().expect("payload parses");
+    assert_eq!(payload.action, "volume.force_release");
+    assert_eq!(payload.path, "/admin/volumes/vol-force/lease/force-release");
+    assert_eq!(payload.resource_kind.as_deref(), Some("volume"));
+    assert_eq!(payload.resource_id.as_deref(), Some("vol-force"));
+    assert_eq!(payload.actor_id, "test-admin-id");
+    assert_eq!(payload.actor_role, "admin");
+    assert_eq!(payload.outcome, "success");
+    assert_eq!(payload.status_code, 200);
+
+    assert_eq!(dispatch_pending_cp_outbox(&pool).await, 1);
+    let rows =
+        monitoring_route_audit_rows(&pool, "/admin/volumes/vol-force/lease/force-release").await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].audit_id, outbox[0].audit_id);
+    assert_eq!(rows[0].action, "volume.force_release");
+    assert_eq!(rows[0].resource_id.as_deref(), Some("vol-force"));
+    assert_eq!(rows[0].status_code, 200);
+    assert_eq!(rows[0].outcome, "success");
+    assert_eq!(dispatch_pending_cp_outbox(&pool).await, 0);
+    assert_eq!(
+        monitoring_route_audit_rows(&pool, "/admin/volumes/vol-force/lease/force-release")
+            .await
+            .len(),
+        1
+    );
+
+    // Idempotent replay: the lease is already cleared, the response reports
+    // cleared=false, and a fresh request still gets its own durable evidence
+    // row (no duplicate for the first request).
+    let response = cp_test_post(
+        &app,
+        "/admin/volumes/vol-force/lease/force-release",
+        Some(&test_admin_token()),
+        Some(&body),
+        false,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let replay_body: serde_json::Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(replay_body["cleared"], false);
+    let outbox = monitoring_outbox_rows(&pool).await;
+    assert_eq!(outbox.len(), 2);
+    let replay_row = outbox
+        .iter()
+        .find(|row| row.status == AUDIT_OUTBOX_PENDING)
+        .expect("replay evidence is pending");
+    let replay_payload = replay_row.parse_payload().expect("replay payload parses");
+    assert_eq!(replay_payload.action, "volume.force_release");
+    assert_eq!(replay_payload.resource_kind.as_deref(), Some("volume"));
+    assert_eq!(replay_payload.resource_id.as_deref(), Some("vol-force"));
+    assert_eq!(replay_payload.outcome, "success");
+    assert_eq!(replay_payload.status_code, 200);
+    assert_ne!(replay_row.audit_id, outbox[0].audit_id);
+    assert_eq!(
+        monitoring_route_audit_rows(&pool, "/admin/volumes/vol-force/lease/force-release")
+            .await
+            .len(),
+        1,
+        "replay must not duplicate the already-dispatched row before dispatch"
+    );
+    assert_eq!(dispatch_pending_cp_outbox(&pool).await, 1);
+    let rows =
+        monitoring_route_audit_rows(&pool, "/admin/volumes/vol-force/lease/force-release").await;
+    assert_eq!(rows.len(), 2, "one row per accepted admin request");
+}
+
+#[tokio::test]
+async fn force_release_route_rolls_back_when_outbox_enqueue_fails() {
+    use axum::http::StatusCode;
+
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_node_without_inventory(&pool, "node-a").await;
+    seed_volume_on_node(&pool, "vol-force", "node-a").await;
+    let repo = VolumeLeaseRepository::new(pool.clone());
+    repo.acquire(
+        &ResourceId::new("vol-force").unwrap(),
+        &NodeId::new("node-a").unwrap(),
+        "op-force",
+        chv_controlplane_store::LeasePurpose::Write,
+        1_000,
+    )
+    .await
+    .expect("acquire force-release lease");
+    sqlx::query("UPDATE volume_lease SET state = 'suspect', violation_reason = 'write_unfenced: test' WHERE volume_id = 'vol-force'")
+        .execute(&pool)
+        .await
+        .expect("mark lease suspect");
+    sqlx::query("DROP TABLE audit_outbox")
+        .execute(&pool)
+        .await
+        .expect("drop outbox table");
+    let app = cp_admin_app(pool.clone());
+    let body = serde_json::json!({
+        "holder_node_id": "node-a",
+        "epoch": 1,
+        "confirm_holder_node_id": "node-a",
+        "confirm_violation_reason": "write_unfenced: test",
+        "reason": "inspected the export; holder confirmed stopped",
+        "confirm": "force-release",
+    })
+    .to_string();
+
+    let response = cp_test_post(
+        &app,
+        "/admin/volumes/vol-force/lease/force-release",
+        Some(&test_admin_token()),
+        Some(&body),
+        false,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    let (state, released): (String, Option<i64>) = sqlx::query_as(
+        "SELECT state, released_unix_ms FROM volume_lease \
+         WHERE volume_id = 'vol-force' ORDER BY lease_id DESC LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read refused lease");
+    assert_eq!(
+        state, "suspect",
+        "failed evidence enqueue must roll back state"
+    );
+    assert!(released.is_none(), "lease must not be cleared on rollback");
+
+    let rows =
+        monitoring_route_audit_rows(&pool, "/admin/volumes/vol-force/lease/force-release").await;
+    assert_eq!(rows.len(), 1, "failed attempt audited once on direct path");
+    assert_eq!(rows[0].action, "volume.force_release");
+    assert_eq!(rows[0].resource_kind.as_deref(), Some("volume"));
+    assert_eq!(rows[0].resource_id.as_deref(), Some("vol-force"));
+    assert_eq!(rows[0].outcome, "failed");
+    assert_eq!(rows[0].status_code, 500);
+}
+
+#[tokio::test]
+async fn migration_cancel_route_prestamps_outcomes_commits_outbox_and_dispatches_once() {
+    use axum::http::StatusCode;
+
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_migration_row_for_cancel(&pool, "mig-req", "ConvergingDisk").await;
+    seed_migration_row_for_cancel(&pool, "mig-term", "Completed").await;
+    seed_migration_row_for_cancel(&pool, "mig-failed", "Failed").await;
+    let app = cp_admin_app(pool.clone());
+    let token = test_admin_token();
+
+    // Requested -> 202 with success/202 pre-stamped on the pending row.
+    let response = cp_test_post(
+        &app,
+        "/admin/migrations/mig-req/cancel",
+        Some(&token),
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let flag: Option<String> = sqlx::query_scalar(
+        "SELECT cancel_requested_at FROM migrations WHERE migration_id = 'mig-req'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(flag.is_some(), "cancel flag committed with evidence");
+    assert!(
+        monitoring_route_audit_rows(&pool, "/admin/migrations/mig-req/cancel")
+            .await
+            .is_empty()
+    );
+    let outbox = monitoring_outbox_rows(&pool).await;
+    assert_eq!(outbox.len(), 1);
+    let payload = outbox[0].parse_payload().unwrap();
+    assert_eq!(payload.action, "migration.cancel");
+    assert_eq!(payload.resource_kind.as_deref(), Some("migration"));
+    assert_eq!(payload.resource_id.as_deref(), Some("mig-req"));
+    assert_eq!(payload.actor_id, "test-admin-id");
+    assert_eq!(payload.outcome, "success");
+    assert_eq!(payload.status_code, 202);
+
+    // AlreadyRequested replay -> 202, original flag retained, new evidence row.
+    let response = cp_test_post(
+        &app,
+        "/admin/migrations/mig-req/cancel",
+        Some(&token),
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let flag_after: Option<String> = sqlx::query_scalar(
+        "SELECT cancel_requested_at FROM migrations WHERE migration_id = 'mig-req'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        flag, flag_after,
+        "idempotent replay must not rewrite the flag"
+    );
+    let outbox = monitoring_outbox_rows(&pool).await;
+    assert_eq!(outbox.len(), 2);
+    let replay = outbox
+        .iter()
+        .find(|row| row.status == AUDIT_OUTBOX_PENDING)
+        .expect("replay pending row");
+    let replay_payload = replay.parse_payload().unwrap();
+    assert_eq!(replay_payload.action, "migration.cancel");
+    assert_eq!(replay_payload.resource_id.as_deref(), Some("mig-req"));
+    assert_eq!(replay_payload.outcome, "success");
+    assert_eq!(replay_payload.status_code, 202);
+
+    // Completed -> 200 AlreadyTerminal, no flag flip, no agent-cancel marker.
+    let response = cp_test_post(
+        &app,
+        "/admin/migrations/mig-term/cancel",
+        Some(&token),
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let (flag, pending): (Option<String>, i64) = sqlx::query_as(
+        "SELECT cancel_requested_at, agent_cancel_pending FROM migrations WHERE migration_id = 'mig-term'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(flag.is_none());
+    assert_eq!(pending, 0);
+
+    // Failed -> 200 AlreadyTerminal plus agent_cancel_pending marker in the
+    // same transaction as the outbox row.
+    let response = cp_test_post(
+        &app,
+        "/admin/migrations/mig-failed/cancel",
+        Some(&token),
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let (flag, pending): (Option<String>, i64) = sqlx::query_as(
+        "SELECT cancel_requested_at, agent_cancel_pending FROM migrations WHERE migration_id = 'mig-failed'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(flag.is_none());
+    assert_eq!(
+        pending, 1,
+        "Failed terminal migration queues agent-side cancel inside the tx"
+    );
+
+    // Missing migration -> 404 with failed/404 pre-stamped evidence row.
+    let response = cp_test_post(
+        &app,
+        "/admin/migrations/missing/cancel",
+        Some(&token),
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    let outbox = monitoring_outbox_rows(&pool).await;
+    assert_eq!(outbox.len(), 5, "each cancel request has one pending row");
+    for row in &outbox {
+        assert_eq!(row.status, AUDIT_OUTBOX_PENDING);
+        let payload = row.parse_payload().unwrap();
+        assert_eq!(payload.action, "migration.cancel");
+        assert_eq!(payload.resource_kind.as_deref(), Some("migration"));
+        assert_eq!(payload.actor_id, "test-admin-id");
+        match payload.resource_id.as_deref() {
+            Some("mig-term") | Some("mig-failed") => {
+                assert_eq!(payload.outcome, "success");
+                assert_eq!(payload.status_code, 200);
+            }
+            Some("mig-req") => {
+                assert_eq!(payload.outcome, "success");
+                assert_eq!(payload.status_code, 202);
+            }
+            Some("missing") => {
+                assert_eq!(payload.outcome, "failed");
+                assert_eq!(payload.status_code, 404);
+            }
+            other => panic!("unexpected migration cancel subject: {other:?}"),
+        }
+    }
+
+    assert_eq!(dispatch_pending_cp_outbox(&pool).await, 5);
+    for (path, expected_rows, outcome, status) in [
+        ("/admin/migrations/mig-req/cancel", 2, "success", 202),
+        ("/admin/migrations/mig-term/cancel", 1, "success", 200),
+        ("/admin/migrations/mig-failed/cancel", 1, "success", 200),
+        ("/admin/migrations/missing/cancel", 1, "failed", 404),
+    ] {
+        let rows = monitoring_route_audit_rows(&pool, path).await;
+        assert_eq!(rows.len(), expected_rows, "{path}");
+        for row in rows {
+            assert_eq!(row.action, "migration.cancel");
+            assert_eq!(row.resource_kind.as_deref(), Some("migration"));
+            assert_eq!(row.outcome, outcome);
+            assert_eq!(row.status_code, status);
+        }
+    }
+    assert_eq!(dispatch_pending_cp_outbox(&pool).await, 0);
+}
+
+#[tokio::test]
+async fn migration_cancel_route_rolls_back_when_outbox_enqueue_fails() {
+    use axum::http::StatusCode;
+
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_migration_row_for_cancel(&pool, "mig-rb", "ConvergingDisk").await;
+    seed_migration_row_for_cancel(&pool, "mig-rb-failed", "Failed").await;
+    sqlx::query("DROP TABLE audit_outbox")
+        .execute(&pool)
+        .await
+        .expect("drop outbox table");
+    let app = cp_admin_app(pool.clone());
+    let token = test_admin_token();
+
+    for (mig, path) in [
+        ("mig-rb", "/admin/migrations/mig-rb/cancel"),
+        ("mig-rb-failed", "/admin/migrations/mig-rb-failed/cancel"),
+    ] {
+        let response = cp_test_post(&app, path, Some(&token), None, false).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{path}"
+        );
+        let rows = monitoring_route_audit_rows(&pool, path).await;
+        assert_eq!(rows.len(), 1, "{path}: failed attempt audited once");
+        assert_eq!(rows[0].action, "migration.cancel");
+        assert_eq!(rows[0].outcome, "failed");
+        assert_eq!(rows[0].status_code, 500);
+
+        let (flag, pending): (Option<String>, i64) = sqlx::query_as(
+            "SELECT cancel_requested_at, agent_cancel_pending FROM migrations WHERE migration_id = ?",
+        )
+        .bind(mig)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(flag.is_none(), "{path}: cancel flag must roll back");
+        assert_eq!(pending, 0, "{path}: agent cancel marker must roll back");
+    }
+}
+
+#[tokio::test]
+async fn bootstrap_token_seed_route_rolls_back_when_outbox_enqueue_fails() {
+    use axum::http::StatusCode;
+
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    sqlx::query("DROP TABLE audit_outbox")
+        .execute(&pool)
+        .await
+        .expect("drop outbox table");
+    let app = cp_admin_app(pool.clone());
+    let body = serde_json::json!({
+        "token": "rollback-bootstrap-token",
+        "description": "rollback test",
+        "one_time_use": true
+    })
+    .to_string();
+
+    let response = cp_test_post(&app, "/internal/bootstrap-token", None, Some(&body), true).await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    let tokens: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM bootstrap_tokens")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        tokens, 0,
+        "failed evidence enqueue must roll back the token seed"
+    );
+    let rows = monitoring_route_audit_rows(&pool, "/internal/bootstrap-token").await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].action, "bootstrap_token.seed");
+    assert_eq!(rows[0].resource_kind.as_deref(), Some("bootstrap_token"));
+    assert_eq!(
+        rows[0].resource_id.as_deref(),
+        Some(chv_common::sha256_hex("rollback-bootstrap-token").as_str())
+    );
+    assert_eq!(rows[0].outcome, "failed");
+    assert_eq!(rows[0].status_code, 500);
+}
+
+#[tokio::test]
+async fn legacy_logout_with_valid_token_commits_outbox_and_rolls_back_on_failure() {
+    use axum::http::StatusCode;
+
+    // Success: valid session token -> token_version bump and outbox row share
+    // one transaction; cookies still clear; dispatcher delivers exactly once.
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let before: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(token_version, 0) FROM users WHERE user_id = 'u-admin'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let token = test_token_claims("u-admin", "admin", "admin");
+    let app = cp_admin_app(pool.clone());
+    let response = cp_test_post(&app, "/api/v1/auth/logout", Some(&token), None, false).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let set_cookies: Vec<&str> = response
+        .headers()
+        .get_all(axum::http::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect();
+    assert_eq!(set_cookies.len(), 3, "got: {set_cookies:?}");
+    assert!(set_cookies.iter().any(|c| c.starts_with("chv_session=;")));
+
+    let after: i64 =
+        sqlx::query_scalar("SELECT token_version FROM users WHERE user_id = 'u-admin'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(after, before + 1, "logout must bump token_version");
+    assert!(
+        monitoring_route_audit_rows(&pool, "/api/v1/auth/logout")
+            .await
+            .is_empty(),
+        "adopted logout must not write a direct row"
+    );
+    let outbox = monitoring_outbox_rows(&pool).await;
+    assert_eq!(outbox.len(), 1);
+    assert_eq!(outbox[0].status, AUDIT_OUTBOX_PENDING);
+    let payload = outbox[0].parse_payload().unwrap();
+    assert_eq!(payload.action, "auth.logout");
+    assert_eq!(payload.path, "/api/v1/auth/logout");
+    assert_eq!(payload.resource_kind.as_deref(), Some("user"));
+    assert_eq!(payload.resource_id.as_deref(), Some("u-admin"));
+    assert_eq!(payload.actor_id, "u-admin");
+    assert_eq!(payload.outcome, "success");
+    assert_eq!(payload.status_code, 200);
+    assert_eq!(dispatch_pending_cp_outbox(&pool).await, 1);
+    let rows = monitoring_route_audit_rows(&pool, "/api/v1/auth/logout").await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].audit_id, outbox[0].audit_id);
+    assert_eq!(rows[0].action, "auth.logout");
+
+    // Rollback: enqueue failure fails closed (500), revoke is rolled back.
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let before: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(token_version, 0) FROM users WHERE user_id = 'u-admin'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query("DROP TABLE audit_outbox")
+        .execute(&pool)
+        .await
+        .expect("drop outbox table");
+    let app = cp_admin_app(pool.clone());
+    let response = cp_test_post(&app, "/api/v1/auth/logout", Some(&token), None, false).await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(
+        response
+            .headers()
+            .get_all(axum::http::header::SET_COOKIE)
+            .iter()
+            .next()
+            .is_none(),
+        "failed logout must not return cookie-clearing success shape"
+    );
+    let after: i64 =
+        sqlx::query_scalar("SELECT token_version FROM users WHERE user_id = 'u-admin'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        after, before,
+        "failed evidence enqueue must roll back revocation"
+    );
+    let rows = monitoring_route_audit_rows(&pool, "/api/v1/auth/logout").await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].action, "auth.logout");
+    assert_eq!(rows[0].resource_kind.as_deref(), Some("user"));
+    assert_eq!(rows[0].resource_id.as_deref(), Some("u-admin"));
+    assert_eq!(rows[0].outcome, "failed");
+    assert_eq!(rows[0].status_code, 500);
+}
+
+#[tokio::test]
+async fn non_mutating_cp_http_surfaces_write_direct_evidence_only() {
+    use axum::http::StatusCode;
+
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let app = cp_admin_app(pool.clone());
+    let token = test_admin_token();
+
+    // Legacy backup fence: authenticated 501, no state write, direct row.
+    let response = cp_test_post(
+        &app,
+        "/api/v1/backup-jobs/j-9/run",
+        Some(&token),
+        Some("{}"),
+        false,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+
+    // Install bootstrap/repair stubs: 200 status-only, no state write.
+    for path in ["/api/v1/install/bootstrap", "/api/v1/install/repair"] {
+        let response = cp_test_post(&app, path, Some(&token), Some("{}"), false).await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+    }
+
+    // Unknown non-safe path through the production fallback: 404 direct row.
+    let response = cp_test_post(&app, "/v1/future-unimplemented-write", None, None, false).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    // Read-shaped POSTs are not mutations: no audit_log row and no outbox row.
+    let response = cp_test_post(
+        &app,
+        "/v1/quotas/check",
+        Some(&token),
+        Some(r#"{"requested_vms":1}"#),
+        false,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = cp_test_post(
+        &app,
+        "/v1/cloud-init-templates/t-missing/render",
+        Some(&token),
+        Some("{}"),
+        false,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    assert!(
+        monitoring_outbox_rows(&pool).await.is_empty(),
+        "read-only/stub/fence/fallback surfaces never enqueue an outbox row"
+    );
+    let rows = monitoring_route_audit_rows(&pool, "/api/v1/backup-jobs/j-9/run").await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].action, "backup.run");
+    assert_eq!(rows[0].resource_kind.as_deref(), Some("backup"));
+    assert_eq!(rows[0].resource_id.as_deref(), Some("j-9"));
+    assert_eq!(rows[0].outcome, "failed");
+    assert_eq!(rows[0].status_code, 501);
+    assert_eq!(rows[0].actor_id, "test-admin-id");
+
+    for (path, action) in [
+        ("/api/v1/install/bootstrap", "install.bootstrap"),
+        ("/api/v1/install/repair", "install.repair"),
+        (
+            "/v1/future-unimplemented-write",
+            "future-unimplemented-write.post",
+        ),
+    ] {
+        let rows = monitoring_route_audit_rows(&pool, path).await;
+        assert_eq!(rows.len(), 1, "{path}");
+        assert_eq!(
+            rows[0].resource_kind.as_deref(),
+            Some(match path {
+                "/v1/future-unimplemented-write" => "unknown",
+                _ => "install",
+            })
+        );
+        assert_eq!(rows[0].action, action);
+        assert_eq!(
+            rows[0].outcome,
+            match path {
+                "/v1/future-unimplemented-write" => "failed",
+                _ => "success",
+            }
+        );
+        assert_eq!(
+            rows[0].status_code,
+            match path {
+                "/v1/future-unimplemented-write" => 404,
+                _ => 200,
+            }
+        );
+    }
+    assert!(
+        monitoring_route_audit_rows(&pool, "/v1/quotas/check")
+            .await
+            .is_empty(),
+        "read-shaped quota check must not be audited"
+    );
+    assert!(
+        monitoring_route_audit_rows(&pool, "/v1/cloud-init-templates/t-missing/render")
+            .await
+            .is_empty(),
+        "render read-shaped POST must not be audited"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// #1056 — guest monitoring-agent operator routes commit audit evidence in
+// the same transaction as the mutation (production router + middleware).
+// ---------------------------------------------------------------------------
+
+fn monitoring_agent_test_router(pool: StorePool) -> axum::Router {
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let mut params = rcgen::CertificateParams::default();
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    params.distinguished_name = rcgen::DistinguishedName::new();
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "chv-test-agent-ca");
+    let ca_cert = params.self_signed(&ca_key).unwrap();
+    let issuer = Arc::new(
+        crate::monitoring_agent::AgentCertificateIssuer::new(
+            &ca_cert.pem(),
+            &ca_key.serialize_pem(),
+        )
+        .unwrap(),
+    );
+    let service = Arc::new(crate::monitoring_agent::MonitoringAgentService::new(
+        chv_controlplane_store::MonitoringAgentRepository::new(pool.clone()),
+        issuer,
+        None,
+        chv_monitoring_store::MonitoringHealth::new(),
+        chv_controlplane_store::EventRepository::new(pool.clone()),
+        Default::default(),
+        None,
+    ));
+    let admin_state = Arc::new(crate::api::agent_admin::AgentAdminState {
+        service,
+        offline_after_ms: 300_000,
+        enrollment_grace_ms: 600_000,
+        renewal_window_ms: 86_400_000,
+    });
+    crate::api::router::admin_router_with_guest_agents(
+        test_app_state(pool),
+        crate::convergence_metrics::new_shared(),
+        chv_config::WebUiConfig::default(),
+        Some((
+            crate::api::agent_admin::agent_viewer_router(admin_state.clone()),
+            crate::api::agent_admin::agent_operator_router(admin_state),
+        )),
+        None,
+        chv_common::build_info::BuildInfo::unknown(),
+    )
+}
+
+async fn seed_monitoring_agent_vm(pool: &StorePool, vm_id: &str) {
+    sqlx::query("INSERT INTO vms (vm_id, display_name) VALUES (?, ?)")
+        .bind(vm_id)
+        .bind(vm_id)
+        .execute(pool)
+        .await
+        .expect("seed monitoring agent vm");
+}
+
+async fn seed_active_monitoring_agent(pool: &StorePool, agent_id: &str, vm_id: &str) {
+    seed_monitoring_agent_vm(pool, vm_id).await;
+    let now_ms = chv_common::now_unix_ms();
+    chv_controlplane_store::MonitoringAgentRepository::new(pool.clone())
+        .enroll_agent(
+            agent_id,
+            vm_id,
+            "install-1",
+            &chv_controlplane_store::AgentCredential {
+                cert_serial: format!("serial-{agent_id}"),
+                cert_fingerprint: format!("fingerprint-{agent_id}"),
+                cert_not_after_ms: now_ms + 86_400_000,
+            },
+            "seed",
+            now_ms,
+        )
+        .await
+        .expect("seed active monitoring agent");
+}
+
+async fn monitoring_route_audit_rows(pool: &StorePool, path: &str) -> Vec<AuditLogRow> {
+    sqlx::query_as::<_, AuditLogRow>(
+        "SELECT * FROM audit_log WHERE path = ? ORDER BY occurred_at_ms ASC, audit_id ASC",
+    )
+    .bind(path)
+    .fetch_all(pool)
+    .await
+    .expect("query monitoring route audit rows")
+}
+
+async fn monitoring_outbox_rows(pool: &StorePool) -> Vec<AuditOutboxRow> {
+    sqlx::query_as::<_, AuditOutboxRow>(
+        "SELECT * FROM audit_outbox ORDER BY created_at_ms ASC, outbox_id ASC",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("query monitoring outbox rows")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MonitoringOperatorRoute {
+    Claim,
+    Revoke,
+    Rotate,
+    Reset,
+}
+
+impl MonitoringOperatorRoute {
+    const ALL: [Self; 4] = [Self::Claim, Self::Revoke, Self::Rotate, Self::Reset];
+
+    fn path(self) -> &'static str {
+        match self {
+            Self::Claim => "/v1/monitoring/agents/claim",
+            Self::Revoke => "/v1/monitoring/agents/revoke",
+            Self::Rotate => "/v1/monitoring/agents/rotate",
+            Self::Reset => "/v1/monitoring/agents/reset",
+        }
+    }
+
+    fn action(self) -> &'static str {
+        match self {
+            Self::Claim => "agent.issue_claim",
+            Self::Revoke => "agent.revoke",
+            Self::Rotate => "agent.rotate",
+            Self::Reset => "agent.reset",
+        }
+    }
+
+    fn expected_status(self) -> axum::http::StatusCode {
+        match self {
+            Self::Claim => axum::http::StatusCode::CREATED,
+            _ => axum::http::StatusCode::OK,
+        }
+    }
+
+    fn body(self) -> serde_json::Value {
+        match self {
+            Self::Claim => serde_json::json!({ "vm_id": "vm-agent" }),
+            _ => serde_json::json!({ "agent_id": "agent-1" }),
+        }
+    }
+}
+
+async fn send_monitoring_operator_route(
+    app: &axum::Router,
+    route: MonitoringOperatorRoute,
+) -> axum::response::Response {
+    use tower::ServiceExt;
+    app.clone()
+        .oneshot(
+            axum::http::Request::post(route.path())
+                .header("authorization", format!("Bearer {}", test_admin_token()))
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(route.body().to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+async fn assert_monitoring_route_mutated(
+    pool: &StorePool,
+    route: MonitoringOperatorRoute,
+    claim_token: Option<&str>,
+) {
+    match route {
+        MonitoringOperatorRoute::Claim => {
+            let hash: String = sqlx::query_scalar("SELECT claim_hash FROM monitoring_agent_claims")
+                .fetch_one(pool)
+                .await
+                .expect("claim row committed");
+            let token = claim_token.expect("claim response carries plaintext token");
+            assert_eq!(hash, chv_common::sha256_hex(token));
+        }
+        MonitoringOperatorRoute::Revoke => {
+            let status: String = sqlx::query_scalar(
+                "SELECT status FROM monitoring_agents WHERE agent_id = 'agent-1'",
+            )
+            .fetch_one(pool)
+            .await
+            .expect("agent row");
+            assert_eq!(status, "revoked");
+        }
+        MonitoringOperatorRoute::Rotate => {
+            let pending: bool = sqlx::query_scalar(
+                "SELECT rotation_pending FROM monitoring_agents WHERE agent_id = 'agent-1'",
+            )
+            .fetch_one(pool)
+            .await
+            .expect("agent row");
+            assert!(pending, "forced rotation must set rotation_pending");
+        }
+        MonitoringOperatorRoute::Reset => {
+            let conflict: bool = sqlx::query_scalar(
+                "SELECT identity_conflict FROM monitoring_agents WHERE agent_id = 'agent-1'",
+            )
+            .fetch_one(pool)
+            .await
+            .expect("agent row");
+            assert!(!conflict, "reset must clear identity_conflict");
+        }
+    }
+}
+
+async fn assert_monitoring_route_mutation_absent(pool: &StorePool, route: MonitoringOperatorRoute) {
+    match route {
+        MonitoringOperatorRoute::Claim => {
+            let claims: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM monitoring_agent_claims")
+                .fetch_one(pool)
+                .await
+                .expect("count claims");
+            assert_eq!(claims, 0, "failed claim enqueue must roll back the claim");
+        }
+        MonitoringOperatorRoute::Revoke => {
+            let status: String = sqlx::query_scalar(
+                "SELECT status FROM monitoring_agents WHERE agent_id = 'agent-1'",
+            )
+            .fetch_one(pool)
+            .await
+            .expect("agent row");
+            assert_eq!(status, "active", "failed revoke enqueue must roll back");
+        }
+        MonitoringOperatorRoute::Rotate => {
+            let pending: bool = sqlx::query_scalar(
+                "SELECT rotation_pending FROM monitoring_agents WHERE agent_id = 'agent-1'",
+            )
+            .fetch_one(pool)
+            .await
+            .expect("agent row");
+            assert!(!pending, "failed rotate enqueue must roll back");
+        }
+        MonitoringOperatorRoute::Reset => {
+            let conflict: bool = sqlx::query_scalar(
+                "SELECT identity_conflict FROM monitoring_agents WHERE agent_id = 'agent-1'",
+            )
+            .fetch_one(pool)
+            .await
+            .expect("agent row");
+            assert!(conflict, "failed reset enqueue must roll back");
+        }
+    }
+}
+
+#[tokio::test]
+async fn monitoring_agent_operator_routes_commit_outbox_and_survive_crash_before_dispatch() {
+    use axum::http::StatusCode;
+    use tower::ServiceExt;
+
+    for route in MonitoringOperatorRoute::ALL {
+        let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+        let pool = test_db.pool.clone();
+        match route {
+            MonitoringOperatorRoute::Claim => {
+                seed_monitoring_agent_vm(&pool, "vm-agent").await;
+            }
+            MonitoringOperatorRoute::Revoke | MonitoringOperatorRoute::Rotate => {
+                seed_active_monitoring_agent(&pool, "agent-1", "vm-agent").await;
+            }
+            MonitoringOperatorRoute::Reset => {
+                seed_active_monitoring_agent(&pool, "agent-1", "vm-agent").await;
+                sqlx::query(
+                    "UPDATE monitoring_agents \
+                     SET identity_conflict = 1, conflict_reason = 'cloned image' \
+                     WHERE agent_id = 'agent-1'",
+                )
+                .execute(&pool)
+                .await
+                .expect("flag conflict");
+            }
+        }
+        let app = monitoring_agent_test_router(pool.clone());
+
+        let response = send_monitoring_operator_route(&app, route).await;
+        assert_eq!(
+            response.status(),
+            route.expected_status(),
+            "{route:?}: normal response preserved"
+        );
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let claim_token = (route == MonitoringOperatorRoute::Claim).then(|| {
+            body["claim_token"]
+                .as_str()
+                .expect("plaintext claim token")
+                .to_string()
+        });
+        if let Some(token) = claim_token.as_deref() {
+            assert!(token.starts_with("chvm_"));
+        }
+        assert_monitoring_route_mutated(&pool, route, claim_token.as_deref()).await;
+
+        // Deterministic crash boundary: the handler committed the mutation
+        // and the outbox row, but the dispatcher has not run yet.
+        assert!(
+            monitoring_route_audit_rows(&pool, route.path())
+                .await
+                .is_empty(),
+            "{route:?}: adopted route must not write a direct audit_log row"
+        );
+        let pending = monitoring_outbox_rows(&pool).await;
+        assert_eq!(pending.len(), 1, "{route:?}: one pending outbox row");
+        assert_eq!(pending[0].status, AUDIT_OUTBOX_PENDING);
+        let payload = pending[0].parse_payload().expect("payload parses");
+        assert_eq!(payload.action, route.action());
+        assert_eq!(payload.path, route.path());
+        assert_eq!(payload.resource_kind.as_deref(), Some("monitoring_agent"));
+        assert_eq!(
+            payload.resource_id.as_deref(),
+            Some(match route {
+                MonitoringOperatorRoute::Claim => "vm-agent",
+                _ => "agent-1",
+            })
+        );
+        assert_eq!(payload.actor_id, "test-admin-id");
+        assert_eq!(
+            payload.status_code,
+            i64::from(route.expected_status().as_u16())
+        );
+        assert_eq!(payload.outcome, "success");
+
+        let dispatcher = crate::audit_outbox_dispatcher::AuditOutboxDispatcher::new(
+            AuditOutboxRepository::new(pool.clone()),
+            7 * 86_400_000,
+        );
+        let dispatched = dispatcher
+            .dispatch_pass(pending[0].created_at_ms + 1)
+            .await
+            .expect("dispatch pass");
+        assert_eq!(
+            dispatched, 1,
+            "{route:?}: pending row dispatches after restart"
+        );
+        let rows = monitoring_route_audit_rows(&pool, route.path()).await;
+        assert_eq!(rows.len(), 1, "{route:?}: exactly one evidence row");
+        assert_eq!(rows[0].audit_id, pending[0].audit_id);
+        assert_eq!(rows[0].action, route.action());
+        assert_eq!(
+            rows[0].resource_id.as_deref(),
+            payload.resource_id.as_deref()
+        );
+        assert_eq!(
+            rows[0].status_code,
+            i64::from(route.expected_status().as_u16())
+        );
+        assert_eq!(rows[0].outcome, "success");
+
+        let again = dispatcher
+            .dispatch_pass(pending[0].created_at_ms + 60_000)
+            .await
+            .expect("second dispatch pass");
+        assert_eq!(again, 0, "{route:?}: dispatched row is never replayed");
+        assert_eq!(
+            monitoring_route_audit_rows(&pool, route.path()).await.len(),
+            1
+        );
+
+        // The rejected/failed state mapping is unchanged for ordinary
+        // handler errors: a missing agent still answers 404 and writes a
+        // single direct failed row (no outbox entry).
+        if route != MonitoringOperatorRoute::Claim {
+            let response = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::post(route.path())
+                        .header("authorization", format!("Bearer {}", test_admin_token()))
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(
+                            serde_json::json!({ "agent_id": "agent-missing" }).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{route:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn monitoring_agent_operator_routes_roll_back_mutation_when_outbox_enqueue_fails() {
+    use axum::http::StatusCode;
+
+    for route in MonitoringOperatorRoute::ALL {
+        let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+        let pool = test_db.pool.clone();
+        match route {
+            MonitoringOperatorRoute::Claim => {
+                seed_monitoring_agent_vm(&pool, "vm-agent").await;
+            }
+            MonitoringOperatorRoute::Revoke | MonitoringOperatorRoute::Rotate => {
+                seed_active_monitoring_agent(&pool, "agent-1", "vm-agent").await;
+            }
+            MonitoringOperatorRoute::Reset => {
+                seed_active_monitoring_agent(&pool, "agent-1", "vm-agent").await;
+                sqlx::query(
+                    "UPDATE monitoring_agents \
+                     SET identity_conflict = 1, conflict_reason = 'cloned image' \
+                     WHERE agent_id = 'agent-1'",
+                )
+                .execute(&pool)
+                .await
+                .expect("flag conflict");
+            }
+        }
+        sqlx::query("DROP TABLE audit_outbox")
+            .execute(&pool)
+            .await
+            .expect("drop outbox table");
+        let app = monitoring_agent_test_router(pool.clone());
+
+        let response = send_monitoring_operator_route(&app, route).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{route:?}: failed evidence enqueue must fail closed"
+        );
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(body.get("claim_token").is_none());
+        assert_eq!(body["code"], "internal_error");
+
+        assert_monitoring_route_mutation_absent(&pool, route).await;
+
+        // No post-commit service audit event was emitted for the failed
+        // mutation; the middleware records the failed attempt directly.
+        let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events")
+            .fetch_one(&pool)
+            .await
+            .expect("count events");
+        assert_eq!(
+            events, 0,
+            "{route:?}: failed mutation emits no success event"
+        );
+        let rows = monitoring_route_audit_rows(&pool, route.path()).await;
+        assert_eq!(rows.len(), 1, "{route:?}: failed attempt audited once");
+        assert_eq!(rows[0].action, route.action());
+        assert_eq!(rows[0].outcome, "failed");
+        assert_eq!(rows[0].status_code, 500);
+        assert_eq!(rows[0].resource_kind.as_deref(), Some("monitoring_agent"));
+        assert_eq!(
+            rows[0].resource_id.as_deref(),
+            Some(match route {
+                MonitoringOperatorRoute::Claim => "vm-agent",
+                _ => "agent-1",
+            })
+        );
+    }
+}
+
+/// F4: claim issuance deterministically answers `201 Created`, and the
+/// handler stamps that outcome/status on the outbox row *before* enqueueing.
+/// Invoke the handler directly (no audit middleware): the committed pending
+/// row must already carry 201, so a dispatcher racing ahead of the
+/// middleware's post-handler finalization can never deliver a stale 200.
+#[tokio::test]
+async fn monitoring_agent_claim_prestamps_created_status_before_middleware() {
+    use axum::http::StatusCode;
+    use chv_webui_bff::audit::AuditTicket;
+    use chv_webui_bff::auth::{BearerToken, Claims};
+
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_monitoring_agent_vm(&pool, "vm-agent").await;
+
+    let ca_key = rcgen::KeyPair::generate().unwrap();
+    let mut params = rcgen::CertificateParams::default();
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    params.distinguished_name = rcgen::DistinguishedName::new();
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "chv-test-agent-ca");
+    let ca_cert = params.self_signed(&ca_key).unwrap();
+    let issuer = Arc::new(
+        crate::monitoring_agent::AgentCertificateIssuer::new(
+            &ca_cert.pem(),
+            &ca_key.serialize_pem(),
+        )
+        .unwrap(),
+    );
+    let service = Arc::new(crate::monitoring_agent::MonitoringAgentService::new(
+        chv_controlplane_store::MonitoringAgentRepository::new(pool.clone()),
+        issuer,
+        None,
+        chv_monitoring_store::MonitoringHealth::new(),
+        chv_controlplane_store::EventRepository::new(pool.clone()),
+        Default::default(),
+        None,
+    ));
+    let admin_state = Arc::new(crate::api::agent_admin::AgentAdminState {
+        service,
+        offline_after_ms: 300_000,
+        enrollment_grace_ms: 600_000,
+        renewal_window_ms: 86_400_000,
+    });
+
+    let ticket = chv_webui_bff::audit::AuditOutboxTicket::from_payload(AuditLogInsert {
+        occurred_at_ms: 1_000,
+        actor_id: "test-admin-id".into(),
+        actor_username: "admin".into(),
+        actor_role: "admin".into(),
+        action: "agent.issue_claim".into(),
+        method: "POST".into(),
+        path: "/v1/monitoring/agents/claim".into(),
+        resource_kind: Some("monitoring_agent".into()),
+        resource_id: None,
+        outcome: "success".into(),
+        status_code: 200,
+        correlation_id: None,
+        operation_id: None,
+        source_ip: None,
+        metadata: r#"{"auth_source":"bearer_jwt"}"#.into(),
+    });
+    let claims = Claims {
+        sub: "test-admin-id".into(),
+        username: "admin".into(),
+        role: "admin".into(),
+        exp: 0,
+        must_change_password: false,
+        aud: None,
+        token_version: None,
+    };
+    let response = crate::api::agent_admin::issue_claim(
+        axum::Extension(admin_state),
+        BearerToken(claims),
+        AuditTicket(Some(ticket.clone())),
+        axum::Json(crate::api::agent_admin::ClaimRequest {
+            vm_id: "vm-agent".into(),
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+
+    assert!(
+        monitoring_route_audit_rows(&pool, "/v1/monitoring/agents/claim")
+            .await
+            .is_empty(),
+        "no middleware ran: evidence is only in the outbox"
+    );
+    let outbox = monitoring_outbox_rows(&pool).await;
+    assert_eq!(outbox.len(), 1);
+    assert_eq!(outbox[0].status, AUDIT_OUTBOX_PENDING);
+    let payload = outbox[0].parse_payload().expect("payload parses");
+    assert_eq!(payload.action, "agent.issue_claim");
+    assert_eq!(payload.resource_kind.as_deref(), Some("monitoring_agent"));
+    assert_eq!(payload.resource_id.as_deref(), Some("vm-agent"));
+    assert_eq!(payload.outcome, "success");
+    assert_eq!(
+        payload.status_code, 201,
+        "201 must be stamped before enqueue/commit"
+    );
+    assert_eq!(outbox[0].audit_id, ticket.audit_id());
+}
+
+#[tokio::test]
+async fn monitoring_agent_operator_route_survives_service_audit_event_failure() {
+    use axum::http::StatusCode;
+
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    seed_active_monitoring_agent(&pool, "agent-1", "vm-agent").await;
+    // The best-effort `events` trail is not the durable audit evidence;
+    // its failure logs a warning and must not fail or roll back the route.
+    sqlx::query("DROP TABLE events")
+        .execute(&pool)
+        .await
+        .expect("drop events table");
+    let app = monitoring_agent_test_router(pool.clone());
+
+    let response = send_monitoring_operator_route(&app, MonitoringOperatorRoute::Revoke).await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    assert_monitoring_route_mutated(&pool, MonitoringOperatorRoute::Revoke, None).await;
+    let outbox = monitoring_outbox_rows(&pool).await;
+    assert_eq!(outbox.len(), 1);
+    assert_eq!(outbox[0].status, AUDIT_OUTBOX_PENDING);
+    assert_eq!(outbox[0].parse_payload().unwrap().action, "agent.revoke");
+    assert!(
+        monitoring_route_audit_rows(&pool, "/v1/monitoring/agents/revoke")
+            .await
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -5395,7 +6835,7 @@ async fn test_create_vm_creates_operation() {
         }),
     };
 
-    let result = service.create_vm(request).await;
+    let result = service.create_vm(request, None).await;
     assert!(result.is_ok(), "Expected success, got {:?}", result);
 
     let row = sqlx::query(
@@ -6306,8 +7746,8 @@ async fn test_duplicate_idempotency_returns_same_operation() {
         }),
     };
 
-    let result1 = service.create_vm(request.clone()).await.unwrap();
-    let result2 = service.create_vm(request).await.unwrap();
+    let result1 = service.create_vm(request.clone(), None).await.unwrap();
+    let result2 = service.create_vm(request, None).await.unwrap();
 
     assert_eq!(
         result1.result.unwrap().operation_id,
@@ -6444,7 +7884,7 @@ async fn test_create_vm_writes_desired_state() {
         }),
     };
 
-    let resp = service.create_vm(req).await.unwrap();
+    let resp = service.create_vm(req, None).await.unwrap();
     assert_eq!(resp.result.unwrap().status, "OK");
 
     let row = sqlx::query("SELECT desired_power_state FROM vm_desired_state WHERE vm_id = ?")
@@ -8631,6 +10071,32 @@ async fn test_logout_for_deleted_user_still_clears_cookies() {
             "logout must clear {name}, got: {set_cookies:?}"
         );
     }
+
+    // The account is gone, so there is no local revocation mutation to
+    // couple: the handler drops its transaction and the middleware records
+    // one direct evidence row (never an outbox row).
+    let outbox: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_outbox")
+        .fetch_one(&test_db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        outbox, 0,
+        "deleted-user logout must not enqueue an outbox row"
+    );
+    let rows: Vec<AuditLogRow> = sqlx::query_as(
+        "SELECT * FROM audit_log WHERE path = '/api/v1/auth/logout' ORDER BY occurred_at_ms ASC",
+    )
+    .fetch_all(&test_db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        rows.len(),
+        1,
+        "deleted-user logout still leaves direct evidence"
+    );
+    assert_eq!(rows[0].action, "auth.logout");
+    assert_eq!(rows[0].outcome, "success");
+    assert_eq!(rows[0].status_code, 200);
 }
 
 #[tokio::test]
@@ -12699,7 +14165,7 @@ async fn create_vm_rejects_disk_class_the_node_does_not_offer() {
         {"volume_id":"vol-dp4-a","backend_class":"lvm"},
         {"volume_id":"vol-dp4-b"}]}"#;
     let result = service
-        .create_vm(dp4_create_vm_request("node-local", "vm-dp4-1", spec))
+        .create_vm(dp4_create_vm_request("node-local", "vm-dp4-1", spec), None)
         .await;
     match result {
         Err(ControlPlaneServiceError::InvalidArgument(msg)) => {
@@ -12745,7 +14211,7 @@ async fn create_vm_nfs_disk_without_facts_returns_503_and_journals_nothing() {
     let spec = br#"{"cpu_count":1,"memory_bytes":1024,"disks":[{"volume_id":"vol-nfs-miss","backend_class":"nfs"}]}"#;
 
     let result = service
-        .create_vm(dp4_create_vm_request("node-nfs", "vm-nfs-miss", spec))
+        .create_vm(dp4_create_vm_request("node-nfs", "vm-nfs-miss", spec), None)
         .await;
     match result {
         Err(ControlPlaneServiceError::ClusterApi {
@@ -12774,7 +14240,7 @@ async fn create_vm_nfs_disk_with_fresh_facts_is_accepted() {
     let spec = br#"{"cpu_count":1,"memory_bytes":1024,"disks":[{"volume_id":"vol-nfs-ok","backend_class":"nfs"}]}"#;
 
     let ack = service
-        .create_vm(dp4_create_vm_request("node-nfs", "vm-nfs-ok", spec))
+        .create_vm(dp4_create_vm_request("node-nfs", "vm-nfs-ok", spec), None)
         .await
         .expect("fresh eligible facts must accept");
     assert_eq!(ack.result.expect("ack result").status, "OK");
@@ -12789,7 +14255,7 @@ async fn create_vm_rejects_classless_disk_on_lvm_only_node() {
     seed_node_with_storage_classes(&pool, "node-lvm", &["lvm"]).await;
     let spec = br#"{"cpu_count":1,"memory_bytes":1024,"disks":[{"volume_id":"vol-dp4-c"}]}"#;
     let result = service
-        .create_vm(dp4_create_vm_request("node-lvm", "vm-dp4-2", spec))
+        .create_vm(dp4_create_vm_request("node-lvm", "vm-dp4-2", spec), None)
         .await;
     match result {
         Err(ControlPlaneServiceError::InvalidArgument(msg)) => {
@@ -12811,7 +14277,7 @@ async fn create_vm_accepts_offered_class_and_fails_open_without_report() {
     let spec = br#"{"cpu_count":1,"memory_bytes":1024,"disks":[
         {"volume_id":"vol-dp4-d","backend_class":"lvm"}]}"#;
     let ack = service
-        .create_vm(dp4_create_vm_request("node-lvm", "vm-dp4-3", spec))
+        .create_vm(dp4_create_vm_request("node-lvm", "vm-dp4-3", spec), None)
         .await
         .expect("an offered class must accept");
     assert_eq!(ack.result.expect("ack result").status, "OK");
@@ -12836,7 +14302,7 @@ async fn create_vm_accepts_offered_class_and_fails_open_without_report() {
         ),
     ] {
         let ack = service
-            .create_vm(dp4_create_vm_request(node, vm_id, spec))
+            .create_vm(dp4_create_vm_request(node, vm_id, spec), None)
             .await
             .unwrap_or_else(|e| panic!("{node} must fail open: {e:?}"));
         assert_eq!(ack.result.expect("ack result").status, "OK");
@@ -18270,7 +19736,7 @@ async fn reclaim_clone_target_probes_then_deletes_and_audits() {
     let service = reclaim_service(&pool, probe.clone());
 
     let report = service
-        .reclaim_clone_target("vol-990-svc-dst", "admin-990")
+        .reclaim_clone_target("vol-990-svc-dst", "admin-990", None)
         .await
         .expect("a clean probe must let the guarded reclaim proceed");
 
@@ -18319,7 +19785,7 @@ async fn reclaim_clone_target_refuses_a_published_or_in_flight_artifact() {
         let service = reclaim_service(&pool, probe);
 
         let err = service
-            .reclaim_clone_target("vol-990-svc-dst", "admin-990")
+            .reclaim_clone_target("vol-990-svc-dst", "admin-990", None)
             .await
             .expect_err("an artifact or live .part must refuse the reclaim");
         assert!(matches!(err, ControlPlaneServiceError::Conflict(_)));
@@ -18341,7 +19807,7 @@ async fn reclaim_clone_target_transport_failure_removes_nothing() {
     let service = reclaim_service(&pool, FixedArtifactProbe::unavailable());
 
     let err = service
-        .reclaim_clone_target("vol-990-svc-dst", "admin-990")
+        .reclaim_clone_target("vol-990-svc-dst", "admin-990", None)
         .await
         .expect_err("an unreachable probe must not be read as absence");
     assert!(
@@ -18373,7 +19839,7 @@ async fn reclaim_clone_target_refuses_a_non_local_class_before_probing() {
     let service = reclaim_service(&pool, probe.clone());
 
     let err = service
-        .reclaim_clone_target("vol-990-svc-dst", "admin-990")
+        .reclaim_clone_target("vol-990-svc-dst", "admin-990", None)
         .await
         .expect_err("a class whose carrier is outside the runtime dir must not be probed");
     assert!(
@@ -18416,7 +19882,7 @@ async fn reclaim_clone_target_fences_on_the_operation_acceptance_generation() {
     let service = reclaim_service(&pool, probe.clone());
 
     let err = service
-        .reclaim_clone_target("vol-990-svc-dst", "admin-990")
+        .reclaim_clone_target("vol-990-svc-dst", "admin-990", None)
         .await
         .expect_err("the store must fence the row to the operation's acceptance generation");
     assert!(
@@ -18444,7 +19910,7 @@ async fn reclaim_clone_target_accepts_a_fresh_clone_id_after_reclaim() {
     seed_reclaim_service_target(&pool, "Failed", 2).await;
     let service = reclaim_service(&pool, FixedArtifactProbe::clean());
     service
-        .reclaim_clone_target("vol-990-svc-dst", "admin-990")
+        .reclaim_clone_target("vol-990-svc-dst", "admin-990", None)
         .await
         .expect("the reclaim must succeed");
 

@@ -114,6 +114,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   role-specific `/etc/chv/pki/cp-server-ca.crt` trust CA, and
   quick-install's edge signing uses a temporary CA serial file (no
   `/etc/chv/certs/ca.srl` side effect).
+- **Transactional audit-outbox coverage now includes every audited
+  state-mutating route and RPC (#1056).** All audited mutating BFF/operator
+  routes, control-plane admin/internal/legacy mutation routes, and 43 gRPC
+  RPCs (3 enrollment, 5 reconcile, all 35 non-shim lifecycle RPCs) enqueue
+  their evidence in the mutation's transaction and commit or roll back with
+  it. Newly adopted BFF/operator/CP surfaces include users/tokens, networks,
+  VMs/volumes/imports/exports, snapshots, nodes (including enroll and
+  revoke-certificate), monitoring-agent claim/revoke/rotate/reset, auth
+  change-password/logout, images, VM/cloud-init templates, quotas, hypervisor
+  settings, alert rules/alerts/notification test, all architecture mutations
+  (create/update/archive/validate/check-fleet/import-yaml/plan/destroy-plan/
+  discard-plan/apply/destroy/drift), NetBox config/dry-run/export/retry, and
+  `/admin/volumes/:id/lease/force-release`, `/admin/migrations/:id/cancel`,
+  `/internal/bootstrap-token`, and legacy `/api/v1/auth/logout`. Alert rule
+  update/delete fold active-incident retirement and notification outbox writes
+  into the same transaction; monitoring-agent claim sets explicit resource
+  `monitoring_agent`/`vm_id` and pre-stamps `success`/201 on the ticket before
+  enqueue; `/v1/networks/mutate` sets `network`/`network_id`; node
+  revoke-certificate (`POST /v1/nodes/revoke-certificate`) sets
+  `node`/`node_id`. The middleware still patches
+  pending rows for non-deterministic final status/outcome mismatches and logs
+  if dispatch already won the race. `MigrateVm` `Pending` replay uses the
+  atomic guarded accept-plus-enqueue transaction (rollback on enqueue failure,
+  pending row survives crash); a pure already-`Accepted` replay writes no
+  state and records one direct row. `EnrollNode` validates and consumes its
+  one-time bootstrap token, upserts node/inventory/version, performs optional
+  VTEP/fabric registration, and enqueues evidence in one `BEGIN IMMEDIATE`
+  transaction (certificate minting and per-node credential preparation still
+  precede the transaction as a disclosed residual). The interceptor-denial
+  writer drains every queued event losslessly on clean shutdown instead of
+  capping at 64, logs the drained
+  count, rejects shutdown-racing denials as `cause="closed"`, and still bounds
+  the hard-kill/aborted-5s-drain residual. Direct inserts remain only for
+  denials/failed-before-commit requests, read-shaped POSTs, no-op/idempotent
+  branches, hard backup fences (501), install stubs, unknown-path 404
+  fallbacks, the three `Unimplemented` lifecycle shims, and the
+  `ResolveInspectRequiredOperation` relay; `/monitoring/v1/*` and excluded
+  read-only/machine gRPC services are outside the operator audit surface.
+  Multi-commit residuals (pre-transaction filesystem work, best-effort
+  auxiliary `events` journal rows, architecture apply/destroy later
+  plan/topology/operation commits) are documented in
+  [audit-log.md](docs/specs/component/audit-log.md) and the
+  [audit-outbox runbook](docs/runbooks/audit-outbox.md). Crash-injection,
+  replay, rollback, refusal, resource/action, and status-pre-stamp tests cover
+  each slice; no schema migration was required.
 
 ### Added
 - **Core-managed standalone volume reclamation (#1080).** Deleting a detached,

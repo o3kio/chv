@@ -44,9 +44,6 @@ pub const DENIAL_DEDUPE_WINDOW: Duration = Duration::from_secs(60);
 /// Maximum entries retained in the dedupe map before stale entries are pruned.
 const DENIAL_DEDUPE_MAX_ENTRIES: usize = 1024;
 
-/// On shutdown, flush at most this many already-queued events before returning.
-const SHUTDOWN_DRAIN_LIMIT: usize = 64;
-
 /// Same bound as the server adapters' `capped_audit_field` so a hostile or
 /// misconfigured service label cannot inflate audit rows.
 const MAX_AUDIT_FIELD_LEN: usize = 256;
@@ -198,25 +195,28 @@ pub async fn run_writer(
             }
             changed = shutdown.changed() => {
                 if changed.is_err() {
-                    return;
+                    tracing::warn!(
+                        target: "audit",
+                        "denial audit shutdown sender dropped; draining queued events before exit"
+                    );
                 }
-                // Best effort: flush a bounded slice of already-queued
-                // rejections so a clean shutdown does not lose the most
-                // recent evidence, then let the task finish promptly.
-                for _ in 0..SHUTDOWN_DRAIN_LIMIT {
-                    match rx.try_recv() {
-                        Ok(event) => write_event(&repo, &mut recent, &event).await,
-                        Err(_) => break,
-                    }
+                // Close the receiver to reject new sends, then drain every
+                // event already buffered. `Receiver::close` leaves buffered
+                // messages readable, so this loop is lossless for queued
+                // denials and terminates even while interceptor sink clones
+                // still exist. Events racing after the close are rejected by
+                // `emit` with `cause="closed"` and counted there.
+                rx.close();
+                let mut drained = 0u64;
+                while let Some(event) = rx.recv().await {
+                    write_event(&repo, &mut recent, &event).await;
+                    drained += 1;
                 }
-                let leftover = rx.len() as u64;
-                if leftover > 0 {
-                    metrics::counter!(
-                        "chv_grpc_denial_audit_dropped_total",
-                        "cause" => "shutdown",
-                    )
-                    .increment(leftover);
-                }
+                tracing::info!(
+                    target: "audit",
+                    drained,
+                    "denial audit writer flushed queued events on shutdown"
+                );
                 return;
             }
         }
@@ -400,6 +400,114 @@ mod tests {
             3,
             "each distinct (service, reason, peer) key gets its own row"
         );
+    }
+
+    #[tokio::test]
+    async fn shutdown_flushes_more_than_64_queued_events_losslessly() {
+        let db = TestDb::new().await;
+        let (sink, rx) = DenialAuditSink::channel();
+        let (shutdown_tx, shutdown_rx) = watch::channel(());
+        let writer = tokio::spawn(run_writer(
+            AuditLogRepository::new(db.pool.clone()),
+            rx,
+            shutdown_rx,
+        ));
+
+        // No await between emits: all 200 events are buffered before the
+        // writer polls. The old shutdown drain stopped at 64.
+        for i in 0..200 {
+            sink.emit(revoked_event(&format!("serial-{i:03}")));
+        }
+        shutdown_tx.send(()).expect("signal shutdown");
+
+        tokio::time::timeout(Duration::from_secs(10), writer)
+            .await
+            .expect("writer flushes and exits well within budget")
+            .expect("writer task does not panic");
+
+        let rows = audit_rows(&db.pool).await;
+        assert_eq!(rows.len(), 200, "every queued denial is flushed");
+        let mut serials: Vec<String> = rows
+            .iter()
+            .map(|row| {
+                let metadata: serde_json::Value =
+                    serde_json::from_str(&row.metadata).expect("metadata json");
+                metadata["certificate_serial"]
+                    .as_str()
+                    .expect("serial recorded")
+                    .to_string()
+            })
+            .collect();
+        serials.sort();
+        serials.dedup();
+        assert_eq!(
+            serials.len(),
+            200,
+            "each distinct queued denial recorded once"
+        );
+
+        // The receiver is closed after shutdown; producers racing after the
+        // close are rejected without panicking or writing a late row.
+        sink.emit(revoked_event("serial-after-close"));
+        assert_eq!(audit_rows(&db.pool).await.len(), 200);
+    }
+
+    #[tokio::test]
+    async fn shutdown_drain_keeps_dedupe_for_repeated_denials() {
+        let db = TestDb::new().await;
+        let (sink, rx) = DenialAuditSink::channel();
+        let (shutdown_tx, shutdown_rx) = watch::channel(());
+        let writer = tokio::spawn(run_writer(
+            AuditLogRepository::new(db.pool.clone()),
+            rx,
+            shutdown_rx,
+        ));
+
+        for _ in 0..20 {
+            sink.emit(revoked_event("same-serial"));
+        }
+        for i in 0..80 {
+            sink.emit(revoked_event(&format!("distinct-{i:03}")));
+        }
+        shutdown_tx.send(()).expect("signal shutdown");
+
+        tokio::time::timeout(Duration::from_secs(10), writer)
+            .await
+            .expect("writer flushes within budget")
+            .expect("writer task does not panic");
+
+        let rows = audit_rows(&db.pool).await;
+        assert_eq!(
+            rows.len(),
+            81,
+            "80 distinct peers plus one row for the repeated serial"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_flush_write_failures_are_logged_not_panics() {
+        let db = TestDb::new().await;
+        sqlx::query("DROP TABLE audit_log")
+            .execute(&db.pool)
+            .await
+            .expect("drop audit_log to force write failures");
+        let (sink, rx) = DenialAuditSink::channel();
+        let (shutdown_tx, shutdown_rx) = watch::channel(());
+        let writer = tokio::spawn(run_writer(
+            AuditLogRepository::new(db.pool.clone()),
+            rx,
+            shutdown_rx,
+        ));
+
+        for i in 0..80 {
+            sink.emit(revoked_event(&format!("failing-{i:03}")));
+        }
+        shutdown_tx.send(()).expect("signal shutdown");
+
+        tokio::time::timeout(Duration::from_secs(5), writer)
+            .await
+            .expect("writer does not hang on persistent write failures")
+            .expect("writer task does not panic on write failures");
     }
 
     #[test]

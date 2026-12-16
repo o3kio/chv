@@ -4,6 +4,7 @@ use axum::{
 };
 use serde_json::{json, Value};
 
+use crate::audit::{commit_adopted_mutation, AuditTicket};
 use crate::router::AppState;
 use crate::BffError;
 
@@ -132,6 +133,7 @@ pub async fn get_my_quota(
 pub async fn create_quota(
     crate::auth::BearerToken(claims): crate::auth::BearerToken,
     State(state): State<AppState>,
+    ticket: AuditTicket,
     axum::Json(payload): axum::Json<Value>,
 ) -> Result<Json<Value>, BffError> {
     crate::auth::require_operator_or_admin(&claims)?;
@@ -154,6 +156,11 @@ pub async fn create_quota(
         "max_storage_gb",
     )?;
 
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE;")
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to begin transaction: {}", e)))?;
     sqlx::query(
         r#"
         INSERT INTO quotas (user_id, max_vms, max_cpu, max_memory_bytes, max_storage_bytes, updated_at)
@@ -171,9 +178,11 @@ pub async fn create_quota(
     .bind(max_cpu)
     .bind(max_memory_bytes)
     .bind(max_storage_bytes)
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await
     .map_err(|e| BffError::Internal(format!("failed to create quota: {}", e)))?;
+    ticket.set_resource(Some("quota"), Some(user_id));
+    commit_adopted_mutation(tx, ticket.as_ref()).await?;
     state.cache.invalidate("overview").await;
 
     Ok(Json(json!({
@@ -188,23 +197,11 @@ pub async fn create_quota(
 pub async fn update_quota(
     crate::auth::BearerToken(claims): crate::auth::BearerToken,
     State(state): State<AppState>,
+    ticket: AuditTicket,
     Path(user_id): Path<String>,
     axum::Json(payload): axum::Json<Value>,
 ) -> Result<Json<Value>, BffError> {
     crate::auth::require_operator_or_admin(&claims)?;
-
-    let exists: bool = sqlx::query_scalar("SELECT COUNT(*) > 0 FROM quotas WHERE user_id = ?")
-        .bind(&user_id)
-        .fetch_one(&state.pool)
-        .await
-        .map_err(|e| BffError::Internal(format!("db error: {}", e)))?;
-
-    if !exists {
-        return Err(BffError::NotFound(format!(
-            "quota for user {} not found",
-            user_id
-        )));
-    }
 
     let max_vms = payload.get("max_vms").and_then(|v| v.as_i64());
     let max_cpu = payload.get("max_cpu").and_then(|v| v.as_i64());
@@ -218,6 +215,24 @@ pub async fn update_quota(
         MAX_STORAGE_GB,
         "max_storage_gb",
     )?;
+
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE;")
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to begin transaction: {}", e)))?;
+    let exists: bool = sqlx::query_scalar("SELECT COUNT(*) > 0 FROM quotas WHERE user_id = ?")
+        .bind(&user_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| BffError::Internal(format!("db error: {}", e)))?;
+
+    if !exists {
+        return Err(BffError::NotFound(format!(
+            "quota for user {} not found",
+            user_id
+        )));
+    }
 
     sqlx::query(
         r#"
@@ -235,9 +250,11 @@ pub async fn update_quota(
     .bind(max_memory_bytes)
     .bind(max_storage_bytes)
     .bind(&user_id)
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await
     .map_err(|e| BffError::Internal(format!("failed to update quota: {}", e)))?;
+    ticket.set_resource(Some("quota"), Some(&user_id));
+    commit_adopted_mutation(tx, ticket.as_ref()).await?;
     state.cache.invalidate("overview").await;
 
     Ok(Json(json!({
@@ -252,15 +269,23 @@ pub async fn update_quota(
 pub async fn delete_quota(
     crate::auth::BearerToken(claims): crate::auth::BearerToken,
     State(state): State<AppState>,
+    ticket: AuditTicket,
     Path(user_id): Path<String>,
 ) -> Result<Json<Value>, BffError> {
     crate::auth::require_operator_or_admin(&claims)?;
 
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE;")
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to begin transaction: {}", e)))?;
     sqlx::query("DELETE FROM quotas WHERE user_id = ?")
         .bind(&user_id)
-        .execute(&state.pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| BffError::Internal(format!("failed to delete quota: {}", e)))?;
+    ticket.set_resource(Some("quota"), Some(&user_id));
+    commit_adopted_mutation(tx, ticket.as_ref()).await?;
     state.cache.invalidate("overview").await;
 
     Ok(Json(json!({

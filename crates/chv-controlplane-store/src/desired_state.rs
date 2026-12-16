@@ -730,7 +730,37 @@ impl DesiredStateRepository {
         Ok(())
     }
 
-    pub async fn set_vm_resources(&self, input: &VmResourcesPatchInput) -> Result<(), StoreError> {
+    /// Persist a VM resource intent fragment.
+    ///
+    /// `audit` is the request's pre-minted audit-outbox row (#706). When
+    /// present, the intent patch and the outbox enqueue share one
+    /// `BEGIN IMMEDIATE` transaction, so the evidence commits with the
+    /// resource change or not at all. Every other caller passes `None`
+    /// and keeps the original autocommit statement byte-for-byte.
+    pub async fn set_vm_resources(
+        &self,
+        input: &VmResourcesPatchInput,
+        audit: Option<&AuditOutboxInsert>,
+    ) -> Result<(), StoreError> {
+        match audit {
+            None => {
+                let mut conn = self.pool.acquire().await?;
+                Self::set_vm_resources_on(&mut conn, input).await
+            }
+            Some(audit) => {
+                let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
+                Self::set_vm_resources_on(&mut tx, input).await?;
+                enqueue_adopted_row(&mut tx, audit).await?;
+                tx.commit().await?;
+                Ok(())
+            }
+        }
+    }
+
+    async fn set_vm_resources_on(
+        conn: &mut sqlx::SqliteConnection,
+        input: &VmResourcesPatchInput,
+    ) -> Result<(), StoreError> {
         let generation = generation_to_i64(input.desired_generation)?;
         let rows = sqlx::query(PATCH_VM_RESOURCES_SQL)
             .bind(input.vm_id.as_str())
@@ -740,7 +770,7 @@ impl DesiredStateRepository {
             .bind(&input.requested_by)
             .bind(input.target_node_id.as_ref().map(NodeId::as_str))
             .bind(input.requested_unix_ms)
-            .execute(&self.pool)
+            .execute(&mut *conn)
             .await
             .map_err(|e| match &e {
                 sqlx::Error::Database(db_err) if db_err.is_foreign_key_violation() => {
@@ -756,7 +786,7 @@ impl DesiredStateRepository {
                 "SELECT EXISTS(SELECT 1 FROM vm_desired_state WHERE vm_id = $1)",
             )
             .bind(input.vm_id.as_str())
-            .fetch_one(&self.pool)
+            .fetch_one(&mut *conn)
             .await?;
             if exists {
                 return Err(StoreError::StaleGeneration {
@@ -1652,8 +1682,35 @@ impl DesiredStateRepository {
         Ok(())
     }
 
+    /// Persist a network status intent fragment.
+    ///
+    /// `audit` is the request's pre-minted audit-outbox row (#706). When
+    /// present, the intent patch and the outbox enqueue share one
+    /// `BEGIN IMMEDIATE` transaction, so the evidence commits with the
+    /// network status change or not at all. Every other caller passes
+    /// `None` and keeps the original autocommit statement byte-for-byte.
     pub async fn set_network_status(
         &self,
+        input: &NetworkStatusPatchInput,
+        audit: Option<&AuditOutboxInsert>,
+    ) -> Result<(), StoreError> {
+        match audit {
+            None => {
+                let mut conn = self.pool.acquire().await?;
+                Self::set_network_status_on(&mut conn, input).await
+            }
+            Some(audit) => {
+                let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
+                Self::set_network_status_on(&mut tx, input).await?;
+                enqueue_adopted_row(&mut tx, audit).await?;
+                tx.commit().await?;
+                Ok(())
+            }
+        }
+    }
+
+    async fn set_network_status_on(
+        conn: &mut sqlx::SqliteConnection,
         input: &NetworkStatusPatchInput,
     ) -> Result<(), StoreError> {
         let generation = generation_to_i64(input.desired_generation)?;
@@ -1664,7 +1721,7 @@ impl DesiredStateRepository {
             .bind(&input.requested_by)
             .bind(&input.updated_by)
             .bind(input.requested_unix_ms)
-            .execute(&self.pool)
+            .execute(&mut *conn)
             .await
             .map_err(|e| match &e {
                 sqlx::Error::Database(db_err) if db_err.is_foreign_key_violation() => {
@@ -1679,12 +1736,8 @@ impl DesiredStateRepository {
             // #499 (the #522 review-S1 sibling-verb guard): a 'Deleting'
             // tombstone blocks the conflict arm (see the SQL) — refuse
             // loudly instead of reporting a stale generation.
-            return Self::refuse_network_write_if_deleting(
-                &self.pool,
-                &input.network_id,
-                generation,
-            )
-            .await;
+            return Self::refuse_network_write_if_deleting(conn, &input.network_id, generation)
+                .await;
         }
         Ok(())
     }

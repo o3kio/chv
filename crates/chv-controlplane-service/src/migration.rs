@@ -2117,105 +2117,161 @@ pub async fn request_migration_cancel(
     pool: &StorePool,
     migration_id: &str,
 ) -> Result<CancelMigrationOutcome, ChvError> {
-    // Look up current phase and existing flag in one read.
+    request_migration_cancel_with_audit(pool, migration_id, None).await
+}
+
+/// Audited form of [`request_migration_cancel`].
+///
+/// The phase read, cancel-flag update, terminal agent-cancel marker, and the
+/// audit outbox row all share one `BEGIN IMMEDIATE` transaction. A failure to
+/// enqueue the evidence rolls the mutation back (fail-closed); the ticket is
+/// only marked committed after the transaction commits. Deterministic
+/// outcomes pre-stamp their final status (202 requested/already-requested,
+/// 200 already-terminal, 404 not-found) before the outbox row is written.
+pub async fn request_migration_cancel_with_audit(
+    pool: &StorePool,
+    migration_id: &str,
+    audit: Option<&chv_webui_bff::audit::AuditTicket>,
+) -> Result<CancelMigrationOutcome, ChvError> {
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE;")
+        .await
+        .map_err(|e| ChvError::Internal {
+            reason: format!("failed to begin migration cancel transaction for {migration_id}: {e}"),
+        })?;
+
+    // Look up current phase and existing flag in one read inside the tx.
     let row: Option<(String, Option<String>)> =
         sqlx::query_as("SELECT phase, cancel_requested_at FROM migrations WHERE migration_id = ?")
             .bind(migration_id)
-            .fetch_optional(pool)
+            .fetch_optional(&mut *tx)
             .await
             .map_err(|e| ChvError::Internal {
                 reason: format!("failed to look up migration {migration_id} for cancel: {e}"),
             })?;
 
-    let (phase, existing_flag) = match row {
-        Some(r) => r,
-        None => return Ok(CancelMigrationOutcome::NotFound),
+    let repo = chv_controlplane_store::MigrationRepository::new(pool.clone());
+    let outcome = match row {
+        None => CancelMigrationOutcome::NotFound,
+        Some((phase, existing_flag)) => {
+            // Once terminal, cancel is meaningless — do not flip the flag. A
+            // `Failed`/`RolledBack` row, however, may still have a detached source
+            // agent task: queue the agent-side cancel so an operator-initiated
+            // cancel of an already-terminal migration can still abort it (#656).
+            if matches!(
+                phase.as_str(),
+                "Completed" | "Failed" | "RolledBack" | "NeedsAttention"
+            ) {
+                // `Failed`/`RolledBack` may still have a detached agent task to abort.
+                // `NeedsAttention` is post-send ambiguity: the runbook forbids aborting
+                // a possibly-live receiver, so it never queues an agent cancel.
+                if matches!(phase.as_str(), "Failed" | "RolledBack") {
+                    repo.mark_agent_cancel_pending_in_tx(&mut tx, migration_id)
+                        .await
+                        .map_err(|e| ChvError::Internal {
+                            reason: format!(
+                                "failed to queue agent cancel for terminal migration {migration_id}: {e}"
+                            ),
+                        })?;
+                }
+                CancelMigrationOutcome::AlreadyTerminal
+            } else if existing_flag.is_some() {
+                CancelMigrationOutcome::AlreadyRequested
+            } else {
+                // Set the flag. The phase guard in WHERE is belt-and-suspenders against a
+                // race where the migration completed between the SELECT above and this UPDATE.
+                let affected = sqlx::query(
+                    r#"UPDATE migrations
+                          SET cancel_requested_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+                        WHERE migration_id = ?
+                          AND cancel_requested_at IS NULL
+                          AND phase NOT IN ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')"#,
+                )
+                .bind(migration_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| ChvError::Internal {
+                    reason: format!("failed to set cancel flag for {migration_id}: {e}"),
+                })?
+                .rows_affected();
+
+                if affected == 0 {
+                    // Race: another writer set the flag, or migration reached terminal
+                    // phase. Re-read inside the same transaction for a precise outcome.
+                    let phase_now: Option<String> =
+                        sqlx::query_scalar("SELECT phase FROM migrations WHERE migration_id = ?")
+                            .bind(migration_id)
+                            .fetch_optional(&mut *tx)
+                            .await
+                            .map_err(|e| ChvError::Internal {
+                                reason: format!("failed to recheck phase after cancel race: {e}"),
+                            })?;
+                    match phase_now.as_deref() {
+                        Some("Failed") | Some("RolledBack") => {
+                            // We lost the race to a terminal transition that may have been
+                            // written by an older/agent-reported path. Queue the
+                            // agent-side cancel here too instead of assuming it happened.
+                            repo.mark_agent_cancel_pending_in_tx(&mut tx, migration_id)
+                                .await
+                                .map_err(|e| ChvError::Internal {
+                                    reason: format!(
+                                        "failed to queue agent cancel after terminal race for {migration_id}: {e}"
+                                    ),
+                                })?;
+                            CancelMigrationOutcome::AlreadyTerminal
+                        }
+                        Some("Completed") | Some("NeedsAttention") => {
+                            CancelMigrationOutcome::AlreadyTerminal
+                        }
+                        Some(_) => CancelMigrationOutcome::AlreadyRequested,
+                        None => CancelMigrationOutcome::NotFound,
+                    }
+                } else {
+                    CancelMigrationOutcome::Requested
+                }
+            }
+        }
     };
 
-    // Once terminal, cancel is meaningless — do not flip the flag. A
-    // `Failed`/`RolledBack` row, however, may still have a detached source
-    // agent task: queue the agent-side cancel so an operator-initiated
-    // cancel of an already-terminal migration can still abort it (#656).
-    if matches!(
-        phase.as_str(),
-        "Completed" | "Failed" | "RolledBack" | "NeedsAttention"
-    ) {
-        // `Failed`/`RolledBack` may still have a detached agent task to abort.
-        // `NeedsAttention` is post-send ambiguity: the runbook forbids aborting
-        // a possibly-live receiver, so it never queues an agent cancel.
-        if matches!(phase.as_str(), "Failed" | "RolledBack") {
-            chv_controlplane_store::MigrationRepository::new(pool.clone())
-                .mark_agent_cancel_pending(migration_id)
+    if let Some(ticket) = audit {
+        ticket.set_resource(Some("migration"), Some(migration_id));
+        let (outcome_label, status_code) = match outcome {
+            CancelMigrationOutcome::Requested | CancelMigrationOutcome::AlreadyRequested => {
+                (chv_controlplane_store::AUDIT_OUTCOME_SUCCESS, 202_i64)
+            }
+            CancelMigrationOutcome::AlreadyTerminal => {
+                (chv_controlplane_store::AUDIT_OUTCOME_SUCCESS, 200_i64)
+            }
+            CancelMigrationOutcome::NotFound => {
+                (chv_controlplane_store::AUDIT_OUTCOME_FAILED, 404_i64)
+            }
+        };
+        ticket.set_final_outcome(outcome_label, status_code);
+        if let Some(inner) = ticket.as_ref() {
+            let insert = inner.outbox_insert();
+            chv_controlplane_store::audit_outbox::enqueue_on_tx(&mut tx, &insert)
                 .await
                 .map_err(|e| ChvError::Internal {
-                    reason: format!(
-                        "failed to queue agent cancel for terminal migration {migration_id}: {e}"
-                    ),
+                    reason: format!("failed to enqueue migration cancel audit evidence: {e}"),
                 })?;
         }
-        return Ok(CancelMigrationOutcome::AlreadyTerminal);
     }
 
-    if existing_flag.is_some() {
-        return Ok(CancelMigrationOutcome::AlreadyRequested);
+    tx.commit().await.map_err(|e| ChvError::Internal {
+        reason: format!("failed to commit migration cancel for {migration_id}: {e}"),
+    })?;
+    if let Some(ticket) = audit {
+        ticket.mark_committed();
     }
 
-    // Set the flag. The phase guard in WHERE is belt-and-suspenders against a
-    // race where the migration completed between the SELECT above and this UPDATE.
-    let affected = sqlx::query(
-        r#"UPDATE migrations
-              SET cancel_requested_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
-            WHERE migration_id = ?
-              AND cancel_requested_at IS NULL
-              AND phase NOT IN ('Completed', 'Failed', 'RolledBack', 'NeedsAttention')"#,
-    )
-    .bind(migration_id)
-    .execute(pool)
-    .await
-    .map_err(|e| ChvError::Internal {
-        reason: format!("failed to set cancel flag for {migration_id}: {e}"),
-    })?
-    .rows_affected();
-
-    if affected == 0 {
-        // Race: another writer set the flag, or migration reached terminal phase.
-        // Re-read to give a precise outcome.
-        let phase_now: Option<String> =
-            sqlx::query_scalar("SELECT phase FROM migrations WHERE migration_id = ?")
-                .bind(migration_id)
-                .fetch_optional(pool)
-                .await
-                .map_err(|e| ChvError::Internal {
-                    reason: format!("failed to recheck phase after cancel race: {e}"),
-                })?;
-        return Ok(match phase_now.as_deref() {
-            Some("Failed") | Some("RolledBack") => {
-                // We lost the race to a terminal transition that may have been
-                // written by an older/agent-reported path. Queue the
-                // agent-side cancel here too instead of assuming it happened.
-                chv_controlplane_store::MigrationRepository::new(pool.clone())
-                    .mark_agent_cancel_pending(migration_id)
-                    .await
-                    .map_err(|e| ChvError::Internal {
-                        reason: format!(
-                            "failed to queue agent cancel after terminal race for {migration_id}: {e}"
-                        ),
-                    })?;
-                CancelMigrationOutcome::AlreadyTerminal
-            }
-            Some("Completed") | Some("NeedsAttention") => CancelMigrationOutcome::AlreadyTerminal,
-            Some(_) => CancelMigrationOutcome::AlreadyRequested,
-            None => CancelMigrationOutcome::NotFound,
-        });
+    if matches!(outcome, CancelMigrationOutcome::Requested) {
+        info!(
+            migration_id = %migration_id,
+            "cancel requested for migration"
+        );
+        metrics::counter!("chv_migration_cancel_requested_total").increment(1);
     }
-
-    info!(
-        migration_id = %migration_id,
-        phase = %phase,
-        "cancel requested for migration"
-    );
-    metrics::counter!("chv_migration_cancel_requested_total").increment(1);
-    Ok(CancelMigrationOutcome::Requested)
+    Ok(outcome)
 }
 
 /// Create a migration record in the database.

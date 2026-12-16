@@ -520,7 +520,7 @@ async fn claims_are_single_use_and_rate_limited() {
     // After revoke, a replacement enrolls through a fresh claim.
     fx.service
         .repo()
-        .revoke_agent(&fx.agent_id, "op-user", 202_000)
+        .revoke_agent(&fx.agent_id, "op-user", 202_000, None)
         .await
         .unwrap();
     let claim = fx
@@ -649,7 +649,7 @@ async fn forced_rotation_surfaces_renewal_due() {
 
     fx.service
         .repo()
-        .set_rotation_pending(&fx.agent_id)
+        .set_rotation_pending(&fx.agent_id, None)
         .await
         .unwrap();
     match fx
@@ -697,7 +697,7 @@ async fn cloned_install_is_flagged_and_blocked() {
 
     fx.service
         .repo()
-        .clear_conflict(&fx.agent_id)
+        .clear_conflict(&fx.agent_id, None)
         .await
         .unwrap();
     match fx
@@ -747,7 +747,7 @@ async fn revoked_agent_cannot_report() {
     let now = 100_000i64;
     fx.service
         .repo()
-        .revoke_agent(&fx.agent_id, "op-user", now)
+        .revoke_agent(&fx.agent_id, "op-user", now, None)
         .await
         .unwrap();
     match fx
@@ -1003,6 +1003,7 @@ async fn tls_round_trip_enroll_ingest_and_unauthenticated() {
             &fx.agent_id,
             "op-user",
             chv_common::datetime::unix_timestamp_millis(time::OffsetDateTime::now_utc()),
+            None,
         )
         .await
         .unwrap();

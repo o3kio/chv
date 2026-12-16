@@ -23,15 +23,14 @@
 //!
 //! ## Rollout status
 //!
-//! Adopted: the pure-DB BFF mutations (PR 2), the three enrollment
-//! gRPC RPCs (`EnrollNode`, `RotateNodeCertificate`,
-//! `ReportBootstrapResult`) in PR 3a, the five reconcile RPCs in PR 3b,
-//! the five node-lifecycle transitions (`PauseNodeScheduling`,
-//! `ResumeNodeScheduling`, `DrainNode`, `EnterMaintenance`,
-//! `ExitMaintenance`) in PR 3c, and the three volume snapshot-family
-//! transitions (`SnapshotVolume`, `RestoreVolume`,
-//! `DeleteVolumeSnapshot`) in PR 4. Every other request path still
-//! writes its audit row post-hoc and never touches this table.
+//! Adopted across the audited mutation surfaces: all mutating BFF/operator
+//! routes, the control-plane admin/internal/legacy mutation routes, the
+//! three enrollment gRPC RPCs, the five reconcile gRPC RPCs, and every
+//! non-shim lifecycle gRPC RPC. Non-mutating or read-only direct-evidence
+//! paths (unimplemented shims, the inspect relay, read-shaped POSTs, the
+//! backup fence, install stubs, and unknown-path fallbacks) do not touch
+//! this table. See `docs/specs/component/audit-log.md` for the complete
+//! classification and residuals.
 
 use crate::audit_log::{insert_row_on_tx, AuditLogInsert};
 use crate::{StoreError, StorePool};

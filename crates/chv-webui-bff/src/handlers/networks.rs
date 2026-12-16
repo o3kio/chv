@@ -366,6 +366,7 @@ pub async fn create_network(
     };
 
     let network_id = chv_common::gen_resource_id();
+    ticket.set_resource(Some("network"), Some(&network_id));
 
     let mut tx = state
         .pool
@@ -457,7 +458,7 @@ pub async fn delete_network(
         .and_then(|v| v.as_str())
         .ok_or_else(|| BffError::BadRequest("missing network_id".into()))?
         .to_string();
-
+    ticket.set_resource(Some("network"), Some(&network_id));
     let mut conn = state
         .pool
         .acquire()
@@ -672,6 +673,7 @@ pub async fn update_network(
         .and_then(|v| v.as_str())
         .ok_or_else(|| BffError::BadRequest("missing network_id".into()))?
         .to_string();
+    ticket.set_resource(Some("network"), Some(&network_id));
 
     let mut conn = state
         .pool
@@ -1917,6 +1919,7 @@ struct AttachedVmRow {
 
 pub async fn mutate_network(
     crate::auth::BearerToken(claims): crate::auth::BearerToken,
+    ticket: crate::audit::AuditTicket,
     State(state): State<AppState>,
     axum::Json(payload): axum::Json<Value>,
 ) -> Result<Json<Value>, BffError> {
@@ -1926,6 +1929,9 @@ pub async fn mutate_network(
         .and_then(|v| v.as_str())
         .ok_or_else(|| BffError::BadRequest("missing network_id".into()))?
         .to_string();
+    // `/v1/networks/mutate` carries the subject in the body and the path's
+    // action word (`mutate`) is not an id; name the network explicitly.
+    ticket.set_resource(Some("network"), Some(&network_id));
 
     let mut conn = state
         .pool
@@ -1933,6 +1939,7 @@ pub async fn mutate_network(
         .await
         .map_err(|e| BffError::Internal(format!("failed to acquire connection: {}", e)))?;
     require_network_owner(&mut conn, &network_id, &claims.sub, claims.role == "admin").await?;
+    drop(conn);
 
     let action = payload
         .get("action")
@@ -1947,7 +1954,7 @@ pub async fn mutate_network(
 
     let response = state
         .mutations
-        .mutate_network(network_id, action, force, claims.sub)
+        .mutate_network_with_audit(network_id, action, force, claims.sub, ticket.as_ref())
         .await?;
 
     state.cache.invalidate("networks:").await;

@@ -1,3 +1,4 @@
+use crate::audit_outbox::{enqueue_adopted_row, AuditOutboxInsert};
 use crate::node_agent_credentials::revoke_node_agent_credentials_on;
 use crate::{StoreError, StorePool};
 use std::collections::HashSet;
@@ -174,6 +175,19 @@ impl CertificateRevocationRepository {
         &self,
         input: &RevokeCertificateInput<'_>,
     ) -> Result<RevokeCertificateOutcome, StoreError> {
+        self.revoke_with_audit(input, None).await
+    }
+
+    /// Revoke `certificate_serial` and enqueue the request's audit
+    /// evidence in the same transaction. The idempotent already-revoked
+    /// path still commits the request's own outbox row (each request has
+    /// its own server-minted outbox id), while preserving the original
+    /// revocation row's reason/actor/timestamp.
+    pub async fn revoke_with_audit(
+        &self,
+        input: &RevokeCertificateInput<'_>,
+        audit: Option<&AuditOutboxInsert>,
+    ) -> Result<RevokeCertificateOutcome, StoreError> {
         if input.certificate_serial.trim().is_empty() {
             return Err(StoreError::InvalidConfiguration {
                 reason: "certificate serial must not be empty".into(),
@@ -190,6 +204,7 @@ impl CertificateRevocationRepository {
             });
         }
 
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
         let result = sqlx::query(INSERT_REVOCATION_SQL)
             .bind(input.certificate_serial)
             .bind(input.node_id)
@@ -197,26 +212,34 @@ impl CertificateRevocationRepository {
             .bind(input.revoked_at)
             .bind(input.revoked_by)
             .bind(input.expires_at)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
 
         let already_revoked = result.rows_affected() == 0;
-        let revocation =
-            self.get(input.certificate_serial)
-                .await?
-                .ok_or_else(|| StoreError::Conflict {
-                    entity: "node_certificate_revocation",
-                    id: input.certificate_serial.to_string(),
-                    reason: "revocation row vanished between insert and read".into(),
-                })?;
+        let sql = format!("{SELECT_REVOCATION_SQL} WHERE certificate_serial = ?");
+        let revocation = sqlx::query_as::<_, NodeCertificateRevocation>(sqlx::AssertSqlSafe(sql))
+            .bind(input.certificate_serial)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| StoreError::Conflict {
+                entity: "node_certificate_revocation",
+                id: input.certificate_serial.to_string(),
+                reason: "revocation row vanished between insert and read".into(),
+            })?;
 
         if revocation.node_id != input.node_id {
+            tx.rollback().await?;
             return Err(StoreError::Conflict {
                 entity: "node_certificate_revocation",
                 id: input.certificate_serial.to_string(),
                 reason: "certificate serial is already revoked for a different node".into(),
             });
         }
+
+        if let Some(audit) = audit {
+            enqueue_adopted_row(&mut tx, audit).await?;
+        }
+        tx.commit().await?;
 
         Ok(RevokeCertificateOutcome {
             revocation,
@@ -250,6 +273,23 @@ impl CertificateRevocationRepository {
         &self,
         input: &RevokeCertificateInput<'_>,
     ) -> Result<RevokeCertificateOutcome, StoreError> {
+        self.revoke_node_certificate_serial_with_audit(input, None)
+            .await
+    }
+
+    /// Atomically revoke one explicit certificate serial for a live node and
+    /// enqueue the request's audit evidence in the same transaction (#1054,
+    /// #1056).
+    ///
+    /// The denylist insert, any active per-node agent credential retirement,
+    /// and the outbox row commit together or not at all. The idempotent
+    /// already-revoked path still commits this request's own outbox row, while
+    /// preserving the original revocation row's reason/actor/timestamp.
+    pub async fn revoke_node_certificate_serial_with_audit(
+        &self,
+        input: &RevokeCertificateInput<'_>,
+        audit: Option<&AuditOutboxInsert>,
+    ) -> Result<RevokeCertificateOutcome, StoreError> {
         if input.certificate_serial.trim().is_empty() {
             return Err(StoreError::InvalidConfiguration {
                 reason: "certificate serial must not be empty".into(),
@@ -266,7 +306,7 @@ impl CertificateRevocationRepository {
             });
         }
 
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
         let serials: Option<(Option<String>, Option<String>)> =
             sqlx::query_as(SELECT_LIVE_NODE_SERIALS_SQL)
                 .bind(input.node_id)
@@ -334,6 +374,9 @@ impl CertificateRevocationRepository {
         } else {
             Vec::new()
         };
+        if let Some(audit) = audit {
+            enqueue_adopted_row(&mut tx, audit).await?;
+        }
         tx.commit().await?;
 
         Ok(RevokeCertificateOutcome {
@@ -374,6 +417,23 @@ impl CertificateRevocationRepository {
         revoked_at: Option<&str>,
         expires_at: Option<&str>,
     ) -> Result<RevokedNodeIdentities, StoreError> {
+        self.revoke_node_identities_with_audit(
+            node_id, reason, revoked_by, revoked_at, expires_at, None,
+        )
+        .await
+    }
+
+    /// Revoke every certificate identity the node has ever been issued and
+    /// enqueue the request's audit evidence in the same transaction.
+    pub async fn revoke_node_identities_with_audit(
+        &self,
+        node_id: &str,
+        reason: &str,
+        revoked_by: Option<&str>,
+        revoked_at: Option<&str>,
+        expires_at: Option<&str>,
+        audit: Option<&AuditOutboxInsert>,
+    ) -> Result<RevokedNodeIdentities, StoreError> {
         if node_id.trim().is_empty() {
             return Err(StoreError::InvalidConfiguration {
                 reason: "node_id must not be empty".into(),
@@ -385,7 +445,7 @@ impl CertificateRevocationRepository {
             });
         }
 
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
         let serials = sqlx::query_as::<
             _,
             (
@@ -456,6 +516,9 @@ impl CertificateRevocationRepository {
         let revoked_credential_ids =
             revoke_node_agent_credentials_on(&mut tx, node_id, reason, revoked_by, revoked_at)
                 .await?;
+        if let Some(audit) = audit {
+            enqueue_adopted_row(&mut tx, audit).await?;
+        }
         tx.commit().await?;
 
         Ok(RevokedNodeIdentities {

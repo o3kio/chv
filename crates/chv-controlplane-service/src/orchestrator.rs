@@ -11506,18 +11506,21 @@ mod tests {
         );
         let destination = "/var/lib/chv/coredumps/vm-core-935.core";
         let ack = lifecycle
-            .coredump_vm(proto::CoredumpVmRequest {
-                meta: Some(proto::RequestMeta {
-                    operation_id: String::new(),
-                    requested_by: "test".into(),
-                    target_node_id: "node-core-935".into(),
-                    desired_state_version: "1".into(),
-                    request_unix_ms: 1000,
-                }),
-                node_id: "node-core-935".into(),
-                vm_id: "vm-core-935".into(),
-                destination: destination.into(),
-            })
+            .coredump_vm(
+                proto::CoredumpVmRequest {
+                    meta: Some(proto::RequestMeta {
+                        operation_id: String::new(),
+                        requested_by: "test".into(),
+                        target_node_id: "node-core-935".into(),
+                        desired_state_version: "1".into(),
+                        request_unix_ms: 1000,
+                    }),
+                    node_id: "node-core-935".into(),
+                    vm_id: "vm-core-935".into(),
+                    destination: destination.into(),
+                },
+                None,
+            )
             .await
             .expect("coredump must be accepted");
         assert_eq!(ack.result.expect("ack result").status, "OK");
@@ -11581,18 +11584,21 @@ mod tests {
         );
 
         let result = lifecycle
-            .coredump_vm(proto::CoredumpVmRequest {
-                meta: Some(proto::RequestMeta {
-                    operation_id: String::new(),
-                    requested_by: "test".into(),
-                    target_node_id: "node-core-empty".into(),
-                    desired_state_version: "1".into(),
-                    request_unix_ms: 1000,
-                }),
-                node_id: "node-core-empty".into(),
-                vm_id: "vm-core-empty".into(),
-                destination: String::new(),
-            })
+            .coredump_vm(
+                proto::CoredumpVmRequest {
+                    meta: Some(proto::RequestMeta {
+                        operation_id: String::new(),
+                        requested_by: "test".into(),
+                        target_node_id: "node-core-empty".into(),
+                        desired_state_version: "1".into(),
+                        request_unix_ms: 1000,
+                    }),
+                    node_id: "node-core-empty".into(),
+                    vm_id: "vm-core-empty".into(),
+                    destination: String::new(),
+                },
+                None,
+            )
             .await;
         match result {
             Err(crate::ControlPlaneServiceError::InvalidArgument(message)) => {
@@ -11630,18 +11636,21 @@ mod tests {
         );
 
         let result = lifecycle
-            .coredump_vm(proto::CoredumpVmRequest {
-                meta: Some(proto::RequestMeta {
-                    operation_id: String::new(),
-                    requested_by: "test".into(),
-                    target_node_id: "node-core-relative".into(),
-                    desired_state_version: "1".into(),
-                    request_unix_ms: 1000,
-                }),
-                node_id: "node-core-relative".into(),
-                vm_id: "vm-core-relative".into(),
-                destination: "coredumps/vm-core-relative.core".into(),
-            })
+            .coredump_vm(
+                proto::CoredumpVmRequest {
+                    meta: Some(proto::RequestMeta {
+                        operation_id: String::new(),
+                        requested_by: "test".into(),
+                        target_node_id: "node-core-relative".into(),
+                        desired_state_version: "1".into(),
+                        request_unix_ms: 1000,
+                    }),
+                    node_id: "node-core-relative".into(),
+                    vm_id: "vm-core-relative".into(),
+                    destination: "coredumps/vm-core-relative.core".into(),
+                },
+                None,
+            )
             .await;
         match result {
             Err(crate::ControlPlaneServiceError::InvalidArgument(message)) => {
@@ -11681,18 +11690,21 @@ mod tests {
         let caller_id = "/tmp/ambiguous.core";
 
         let result = lifecycle
-            .coredump_vm(proto::CoredumpVmRequest {
-                meta: Some(proto::RequestMeta {
-                    operation_id: caller_id.into(),
-                    requested_by: "test".into(),
-                    target_node_id: "node-core-ambiguous".into(),
-                    desired_state_version: "1".into(),
-                    request_unix_ms: 1000,
-                }),
-                node_id: "node-core-ambiguous".into(),
-                vm_id: "vm-core-ambiguous".into(),
-                destination: caller_id.into(),
-            })
+            .coredump_vm(
+                proto::CoredumpVmRequest {
+                    meta: Some(proto::RequestMeta {
+                        operation_id: caller_id.into(),
+                        requested_by: "test".into(),
+                        target_node_id: "node-core-ambiguous".into(),
+                        desired_state_version: "1".into(),
+                        request_unix_ms: 1000,
+                    }),
+                    node_id: "node-core-ambiguous".into(),
+                    vm_id: "vm-core-ambiguous".into(),
+                    destination: caller_id.into(),
+                },
+                None,
+            )
             .await;
         match result {
             Err(crate::ControlPlaneServiceError::InvalidArgument(message)) => {
@@ -12258,18 +12270,21 @@ mod tests {
             DesiredStateRepository::new(pool.clone()),
         );
         let ack = lifecycle
-            .coredump_vm(proto::CoredumpVmRequest {
-                meta: Some(proto::RequestMeta {
-                    operation_id: String::new(),
-                    requested_by: "test".into(),
-                    target_node_id: "node-core-replay".into(),
-                    desired_state_version: "1".into(),
-                    request_unix_ms: 1000,
-                }),
-                node_id: "node-core-replay".into(),
-                vm_id: "vm-core-replay".into(),
-                destination: "/tmp/pre-fix-replay.core".into(),
-            })
+            .coredump_vm(
+                proto::CoredumpVmRequest {
+                    meta: Some(proto::RequestMeta {
+                        operation_id: String::new(),
+                        requested_by: "test".into(),
+                        target_node_id: "node-core-replay".into(),
+                        desired_state_version: "1".into(),
+                        request_unix_ms: 1000,
+                    }),
+                    node_id: "node-core-replay".into(),
+                    vm_id: "vm-core-replay".into(),
+                    destination: "/tmp/pre-fix-replay.core".into(),
+                },
+                None,
+            )
             .await
             .expect("replay must be accepted");
         assert_eq!(ack.result.expect("ack result").status, "OK");

@@ -6,7 +6,7 @@
 use crate::architectures::parse_ts;
 use crate::{StoreError, StorePool};
 use chv_controlplane_types::architecture::{InventorySnapshot, InventorySnapshotId};
-use sqlx::Row;
+use sqlx::{Row, Sqlite, Transaction};
 
 const ENTITY: &str = "inventory_snapshot";
 
@@ -37,6 +37,18 @@ impl InventorySnapshotRepository {
         &self,
         input: InventorySnapshotCreateInput,
     ) -> Result<InventorySnapshot, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let snapshot = self.create_in_tx(&mut tx, input).await?;
+        tx.commit().await?;
+        Ok(snapshot)
+    }
+
+    /// Insert a snapshot row on an existing transaction.
+    pub async fn create_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        input: InventorySnapshotCreateInput,
+    ) -> Result<InventorySnapshot, StoreError> {
         let row = sqlx::query(
             r#"
             INSERT INTO inventory_snapshots (
@@ -51,7 +63,7 @@ impl InventorySnapshotRepository {
         .bind(&input.snapshot_json)
         .bind(&input.summary_json)
         .bind(&input.captured_by)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut **tx)
         .await?;
 
         row_to_snapshot(&row)

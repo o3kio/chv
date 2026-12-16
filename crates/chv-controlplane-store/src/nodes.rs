@@ -936,53 +936,8 @@ impl NodeRepository {
         input: &NodeUpsertInput,
         prepared_credential: Option<&PreparedNodeAgentCredential>,
     ) -> Result<Option<IssuedNodeAgentCredential>, StoreError> {
-        let endpoint = EndpointBinding::from_upsert(input)?;
         let mut tx = self.pool.begin().await?;
-        let result = sqlx::query(UPSERT_NODE_SQL)
-            .bind(input.node_id.as_str())
-            .bind(&input.hostname)
-            .bind(&input.display_name)
-            .bind(&input.certificate_serial)
-            .bind(&input.agent_version)
-            .bind(&input.control_plane_version)
-            .bind(input.enrolled_unix_ms)
-            .bind(input.last_seen_unix_ms)
-            .bind(endpoint.transport)
-            .bind(endpoint.address)
-            .bind(endpoint.port)
-            .bind(endpoint.advertise_addr)
-            .bind(endpoint.reported)
-            .bind(&input.server_certificate_serial)
-            .execute(&mut *tx)
-            .await?;
-        if result.rows_affected() == 0 {
-            // The only reason the upsert is a no-op is the tombstone guard:
-            // a removed node id must never be resurrected (ADR-030 §3).
-            tx.rollback().await?;
-            return Err(StoreError::Conflict {
-                entity: "node",
-                id: input.node_id.to_string(),
-                reason: "node id is a tombstone; re-enroll with a new node_id".into(),
-            });
-        }
-        // Enrollment issues both identities; record them in the same
-        // transaction as the node row so history can never lag the active
-        // serials. A re-enrollment writes a new lineage but never deletes the
-        // previous lineage's history rows (containment still covers them).
-        record_issued_certificate_serial_on(
-            &mut tx,
-            &input.node_id,
-            input.certificate_serial.as_deref(),
-            "client",
-        )
-        .await?;
-        record_issued_certificate_serial_on(
-            &mut tx,
-            &input.node_id,
-            input.server_certificate_serial.as_deref(),
-            "server",
-        )
-        .await?;
+        self.upsert_node_on(&mut tx, input).await?;
         let issued_credential = match prepared_credential {
             Some(prepared) => {
                 if prepared.node_id != input.node_id.as_str() {
@@ -1003,6 +958,62 @@ impl NodeRepository {
         };
         tx.commit().await?;
         Ok(issued_credential)
+    }
+
+    /// Transaction-participating node upsert plus issued-serial history write.
+    /// Callers own the transaction and can fold this into a larger atomic
+    /// mutation (for example `commit_enrollment`).
+    pub(crate) async fn upsert_node_on(
+        &self,
+        conn: &mut sqlx::SqliteConnection,
+        input: &NodeUpsertInput,
+    ) -> Result<(), StoreError> {
+        let endpoint = EndpointBinding::from_upsert(input)?;
+        let result = sqlx::query(UPSERT_NODE_SQL)
+            .bind(input.node_id.as_str())
+            .bind(&input.hostname)
+            .bind(&input.display_name)
+            .bind(&input.certificate_serial)
+            .bind(&input.agent_version)
+            .bind(&input.control_plane_version)
+            .bind(input.enrolled_unix_ms)
+            .bind(input.last_seen_unix_ms)
+            .bind(endpoint.transport)
+            .bind(endpoint.address)
+            .bind(endpoint.port)
+            .bind(endpoint.advertise_addr)
+            .bind(endpoint.reported)
+            .bind(&input.server_certificate_serial)
+            .execute(&mut *conn)
+            .await?;
+        if result.rows_affected() == 0 {
+            // The only reason the upsert is a no-op is the tombstone guard:
+            // a removed node id must never be resurrected (ADR-030 §3).
+            return Err(StoreError::Conflict {
+                entity: "node",
+                id: input.node_id.to_string(),
+                reason: "node id is a tombstone; re-enroll with a new node_id".into(),
+            });
+        }
+        // Enrollment issues both identities; record them in the same
+        // transaction as the node row so history can never lag the active
+        // serials. A re-enrollment writes a new lineage but never deletes the
+        // previous lineage's history rows (containment still covers them).
+        record_issued_certificate_serial_on(
+            conn,
+            &input.node_id,
+            input.certificate_serial.as_deref(),
+            "client",
+        )
+        .await?;
+        record_issued_certificate_serial_on(
+            conn,
+            &input.node_id,
+            input.server_certificate_serial.as_deref(),
+            "server",
+        )
+        .await?;
+        Ok(())
     }
 
     pub async fn ensure_node_record(
@@ -1129,13 +1140,42 @@ impl NodeRepository {
             // its generation untouched (the single-host Unix path is
             // byte-identical to before this slice).
             let mut conn = self.pool.acquire().await?;
-            return Self::upsert_inventory_on(&mut conn, input).await;
+            return self.upsert_inventory_on(&mut conn, input).await;
         }
 
         // An advertised endpoint and the inventory row it arrived with commit
         // together, so a failed inventory write cannot leave the dial target
         // fenced ahead of the report that justified it.
         let mut tx = self.pool.begin().await?;
+        self.apply_endpoint_update_on(&mut tx, input, &endpoint)
+            .await?;
+        self.upsert_inventory_on(&mut tx, input).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Transaction-participating enrollment inventory write: applies the
+    /// advertised endpoint fence (when one was reported) and upserts the
+    /// inventory row on the caller's connection.
+    pub(crate) async fn upsert_inventory_with_endpoint_on(
+        &self,
+        conn: &mut sqlx::SqliteConnection,
+        input: &NodeInventoryInput,
+    ) -> Result<(), StoreError> {
+        let endpoint = EndpointBinding::from_inventory(input)?;
+        if endpoint.reported {
+            self.apply_endpoint_update_on(conn, input, &endpoint)
+                .await?;
+        }
+        self.upsert_inventory_on(conn, input).await
+    }
+
+    async fn apply_endpoint_update_on(
+        &self,
+        conn: &mut sqlx::SqliteConnection,
+        input: &NodeInventoryInput,
+        endpoint: &EndpointBinding<'_>,
+    ) -> Result<(), StoreError> {
         sqlx::query(UPDATE_NODE_ENDPOINT_SQL)
             .bind(input.node_id.as_str())
             .bind(endpoint.transport)
@@ -1143,14 +1183,13 @@ impl NodeRepository {
             .bind(endpoint.port)
             .bind(endpoint.advertise_addr)
             .bind(input.reported_unix_ms)
-            .execute(&mut *tx)
+            .execute(&mut *conn)
             .await?;
-        Self::upsert_inventory_on(&mut tx, input).await?;
-        tx.commit().await?;
         Ok(())
     }
 
     async fn upsert_inventory_on(
+        &self,
         conn: &mut sqlx::SqliteConnection,
         input: &NodeInventoryInput,
     ) -> Result<(), StoreError> {
@@ -1379,11 +1418,11 @@ impl NodeRepository {
         match audit {
             None => {
                 let mut conn = self.pool.acquire().await?;
-                Self::append_version_on(&mut conn, input).await
+                self.append_version_on(&mut conn, input).await
             }
             Some(audit) => {
                 let mut tx = self.pool.begin().await?;
-                Self::append_version_on(&mut tx, input).await?;
+                self.append_version_on(&mut tx, input).await?;
                 enqueue_adopted_row(&mut tx, audit).await?;
                 tx.commit().await?;
                 Ok(())
@@ -1391,7 +1430,8 @@ impl NodeRepository {
         }
     }
 
-    async fn append_version_on(
+    pub(crate) async fn append_version_on(
+        &self,
         conn: &mut sqlx::SqliteConnection,
         input: &NodeVersionInput,
     ) -> Result<(), StoreError> {

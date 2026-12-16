@@ -560,6 +560,7 @@ pub async fn create_volume(
     // path's caller-supplied id exists for replay semantics this
     // surface doesn't need).
     let volume_id = chv_common::gen_resource_id();
+    ticket.set_resource(Some("volume"), Some(&volume_id));
     let operation_id = correlation_id.unwrap_or_else(chv_common::gen_resource_id);
     let requested_by = claims.sub.clone();
     tracing::info!(%volume_id, %operation_id, %node_id, "create_volume: generated IDs, continuing transaction");
@@ -655,6 +656,7 @@ pub async fn mutate_volume(
         .and_then(|v| v.as_str())
         .ok_or_else(|| BffError::BadRequest("missing volume_id".into()))?
         .to_string();
+    ticket.set_resource(Some("volume"), Some(&volume_id));
 
     let mut conn = state
         .pool
@@ -720,6 +722,7 @@ pub async fn snapshot_volume(
         .and_then(|v| v.as_str())
         .ok_or_else(|| BffError::BadRequest("missing volume_id".into()))?
         .to_string();
+    ticket.set_resource(Some("volume"), Some(&volume_id));
 
     let mut conn = state
         .pool
@@ -766,6 +769,7 @@ pub async fn restore_volume_snapshot(
         .and_then(|v| v.as_str())
         .ok_or_else(|| BffError::BadRequest("missing volume_id".into()))?
         .to_string();
+    ticket.set_resource(Some("volume"), Some(&volume_id));
 
     let mut conn = state
         .pool
@@ -812,6 +816,7 @@ pub async fn delete_volume_snapshot(
         .and_then(|v| v.as_str())
         .ok_or_else(|| BffError::BadRequest("missing volume_id".into()))?
         .to_string();
+    ticket.set_resource(Some("volume"), Some(&volume_id));
 
     let mut conn = state
         .pool
@@ -882,6 +887,9 @@ pub async fn clone_volume(
         .and_then(|v| v.as_str())
         .ok_or_else(|| BffError::BadRequest("missing target_volume_id".into()))?
         .to_string();
+    // The clone's durable result is the target volume; name it as the
+    // request subject before dispatch/refusal.
+    ticket.set_resource(Some("volume"), Some(&target_volume_id));
 
     let response = state
         .mutations
@@ -1027,6 +1035,7 @@ pub async fn delete_volume(
         .and_then(|v| v.as_str())
         .ok_or_else(|| BffError::BadRequest("missing volume_id".into()))?
         .to_string();
+    ticket.set_resource(Some("volume"), Some(&volume_id));
 
     // Contract §4 rule 10: the caller must state the generation it observed.
     // The value is compared inside the tombstone transaction (below) and

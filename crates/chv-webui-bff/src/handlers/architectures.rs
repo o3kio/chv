@@ -68,7 +68,7 @@
 
 use axum::{extract::State, Json};
 use chv_architecture_reconcile::apply::{
-    apply_plan, ApplyContext, ApplyError, ApplyOutcome, ConfirmationToken,
+    apply_plan_adopted, ApplyContext, ApplyError, ApplyOutcome, ConfirmationToken,
 };
 use chv_architecture_reconcile::drift::{compute_drift, DriftFinding, DriftReport, DriftSummary};
 use chv_architecture_reconcile::FleetInventoryProvider;
@@ -89,6 +89,7 @@ use chv_controlplane_types::architecture::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::audit::{commit_adopted_mutation, AuditTicket};
 use crate::auth::{has_apply_permission, require_operator_or_admin, BearerToken, Claims, Role};
 use crate::metrics_apply::{record_apply_status, ApplyStatusLabel, ApplyTimer};
 use crate::metrics_drift::{record_drift_status, DriftStatusLabel};
@@ -449,6 +450,25 @@ pub async fn create_architecture(
     State(state): State<AppState>,
     Json(req): Json<CreateArchitectureRequest>,
 ) -> Result<Json<CreateArchitectureResponse>, BffError> {
+    create_architecture_inner(claims, state, AuditTicket(None), req).await
+}
+
+/// Audited router entry point: evidence commits with the topology row.
+pub async fn create_architecture_audited(
+    BearerToken(claims): BearerToken,
+    State(state): State<AppState>,
+    ticket: AuditTicket,
+    Json(req): Json<CreateArchitectureRequest>,
+) -> Result<Json<CreateArchitectureResponse>, BffError> {
+    create_architecture_inner(claims, state, ticket, req).await
+}
+
+async fn create_architecture_inner(
+    claims: Claims,
+    state: AppState,
+    ticket: AuditTicket,
+    req: CreateArchitectureRequest,
+) -> Result<Json<CreateArchitectureResponse>, BffError> {
     require_operator_or_admin(&claims)?;
     if req.name.trim().is_empty() {
         return Err(BffError::BadRequest("name must not be blank".into()));
@@ -468,20 +488,30 @@ pub async fn create_architecture(
     let id = ArchitectureId::new(chv_common::gen_resource_id())
         .map_err(|e| BffError::Internal(format!("failed to mint architecture id: {e}")))?;
     tracing::info!(architecture_id = %id, name = %req.name, "create_architecture");
+    ticket.set_resource(Some("architecture"), Some(id.as_str()));
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE;")
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to begin transaction: {e}")))?;
     let topo = state
         .topology_repo
-        .create(TopologyCreateInput {
-            id,
-            name: req.name,
-            display_name: req.display_name,
-            description: req.description,
-            environment: req.environment,
-            status: ArchitectureStatus::Draft,
-            owner_user_id: Some(claims.sub.clone()),
-            design_graph_json: req.design_graph_json,
-            latest_yaml: req.latest_yaml,
-        })
+        .create_in_tx(
+            &mut tx,
+            TopologyCreateInput {
+                id,
+                name: req.name,
+                display_name: req.display_name,
+                description: req.description,
+                environment: req.environment,
+                status: ArchitectureStatus::Draft,
+                owner_user_id: Some(claims.sub.clone()),
+                design_graph_json: req.design_graph_json,
+                latest_yaml: req.latest_yaml,
+            },
+        )
         .await?;
+    commit_adopted_mutation(tx, ticket.as_ref()).await?;
     Ok(Json(CreateArchitectureResponse {
         architecture: ArchitectureSummary::from(topo),
     }))
@@ -505,6 +535,25 @@ pub async fn update_architecture(
     BearerToken(claims): BearerToken,
     State(state): State<AppState>,
     Json(req): Json<UpdateArchitectureRequest>,
+) -> Result<Json<UpdateArchitectureResponse>, BffError> {
+    update_architecture_inner(claims, state, AuditTicket(None), req).await
+}
+
+/// Audited router entry point: evidence commits with the topology update.
+pub async fn update_architecture_audited(
+    BearerToken(claims): BearerToken,
+    State(state): State<AppState>,
+    ticket: AuditTicket,
+    Json(req): Json<UpdateArchitectureRequest>,
+) -> Result<Json<UpdateArchitectureResponse>, BffError> {
+    update_architecture_inner(claims, state, ticket, req).await
+}
+
+async fn update_architecture_inner(
+    claims: Claims,
+    state: AppState,
+    ticket: AuditTicket,
+    req: UpdateArchitectureRequest,
 ) -> Result<Json<UpdateArchitectureResponse>, BffError> {
     require_operator_or_admin(&claims)?;
     let id = parse_id(&req.id)?;
@@ -576,6 +625,11 @@ pub async fn update_architecture(
         });
     }
 
+    // Name the subject before the no-op readback path so even a
+    // no-field-change request (which performs no local write and gets a
+    // direct evidence row from the middleware) carries the real id.
+    ticket.set_resource(Some("architecture"), Some(id.as_str()));
+
     // Skip the UPDATE entirely when the caller sent no field changes — this
     // keeps version_number stable for clients that re-submit a PATCH-style
     // form without modifying anything. The row was already fetched (and
@@ -591,10 +645,15 @@ pub async fn update_architecture(
             architecture: ArchitectureSummary::from(topo),
         }));
     }
-
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE;")
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to begin transaction: {e}")))?;
     let result = state
         .topology_repo
-        .update(
+        .update_in_tx(
+            &mut tx,
             TopologyUpdateInput {
                 id: id.clone(),
                 expected_version: req.expected_version,
@@ -614,9 +673,12 @@ pub async fn update_architecture(
         )
         .await;
     match result {
-        Ok(topo) => Ok(Json(UpdateArchitectureResponse {
-            architecture: ArchitectureSummary::from(topo),
-        })),
+        Ok(topo) => {
+            commit_adopted_mutation(tx, ticket.as_ref()).await?;
+            Ok(Json(UpdateArchitectureResponse {
+                architecture: ArchitectureSummary::from(topo),
+            }))
+        }
         // Surface a stable, human-readable conflict message — the
         // From<StoreError> impl on BffError already does this, but we
         // explicitly build the message here to match the wording the
@@ -639,6 +701,25 @@ pub async fn archive_architecture(
     State(state): State<AppState>,
     Json(req): Json<ArchiveArchitectureRequest>,
 ) -> Result<Json<ArchiveArchitectureResponse>, BffError> {
+    archive_architecture_inner(claims, state, AuditTicket(None), req).await
+}
+
+/// Audited router entry point: evidence commits with the archive update.
+pub async fn archive_architecture_audited(
+    BearerToken(claims): BearerToken,
+    State(state): State<AppState>,
+    ticket: AuditTicket,
+    Json(req): Json<ArchiveArchitectureRequest>,
+) -> Result<Json<ArchiveArchitectureResponse>, BffError> {
+    archive_architecture_inner(claims, state, ticket, req).await
+}
+
+async fn archive_architecture_inner(
+    claims: Claims,
+    state: AppState,
+    ticket: AuditTicket,
+    req: ArchiveArchitectureRequest,
+) -> Result<Json<ArchiveArchitectureResponse>, BffError> {
     require_operator_or_admin(&claims)?;
     let id = parse_id(&req.id)?;
     tracing::info!(
@@ -654,14 +735,23 @@ pub async fn archive_architecture(
     let topo = get_topology_authorized(&state, &claims, &id).await?;
     require_owner_or_admin(&claims, topo.owner_user_id.as_deref())?;
     let scope = caller_visible_scope(&claims)?;
+    ticket.set_resource(Some("architecture"), Some(id.as_str()));
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE;")
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to begin transaction: {e}")))?;
     let result = state
         .topology_repo
-        .archive(&id, req.expected_version, scope.as_deref())
+        .archive_in_tx(&mut tx, &id, req.expected_version, scope.as_deref())
         .await;
     match result {
-        Ok(topo) => Ok(Json(ArchiveArchitectureResponse {
-            architecture: ArchitectureSummary::from(topo),
-        })),
+        Ok(topo) => {
+            commit_adopted_mutation(tx, ticket.as_ref()).await?;
+            Ok(Json(ArchiveArchitectureResponse {
+                architecture: ArchitectureSummary::from(topo),
+            }))
+        }
         Err(StoreError::StaleVersion {
             current, expected, ..
         }) => Err(BffError::Conflict(format!(
@@ -746,6 +836,25 @@ pub async fn validate_architecture(
     State(state): State<AppState>,
     Json(req): Json<ValidateArchitectureRequest>,
 ) -> Result<Json<ValidateArchitectureResponse>, BffError> {
+    validate_architecture_inner(claims, state, AuditTicket(None), req).await
+}
+
+/// Audited router entry point: evidence commits with the validation-status update.
+pub async fn validate_architecture_audited(
+    BearerToken(claims): BearerToken,
+    State(state): State<AppState>,
+    ticket: AuditTicket,
+    Json(req): Json<ValidateArchitectureRequest>,
+) -> Result<Json<ValidateArchitectureResponse>, BffError> {
+    validate_architecture_inner(claims, state, ticket, req).await
+}
+
+async fn validate_architecture_inner(
+    claims: Claims,
+    state: AppState,
+    ticket: AuditTicket,
+    req: ValidateArchitectureRequest,
+) -> Result<Json<ValidateArchitectureResponse>, BffError> {
     require_operator_or_admin(&claims)?;
     let id = parse_id(&req.id)?;
     tracing::info!(architecture_id = %id, "validate_architecture");
@@ -774,12 +883,26 @@ pub async fn validate_architecture(
         ValidationStatus::Failed
     };
     let scope = caller_visible_scope(&claims)?;
+    ticket.set_resource(Some("architecture"), Some(id.as_str()));
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE;")
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to begin transaction: {e}")))?;
     match state
         .topology_repo
-        .set_validation_status(&id, topo.version_number, new_status, scope.as_deref())
+        .set_validation_status_in_tx(
+            &mut tx,
+            &id,
+            topo.version_number,
+            new_status,
+            scope.as_deref(),
+        )
         .await
     {
-        Ok(_) => {}
+        Ok(_) => {
+            commit_adopted_mutation(tx, ticket.as_ref()).await?;
+        }
         Err(StoreError::StaleVersion {
             current, expected, ..
         }) => {
@@ -842,6 +965,25 @@ pub async fn import_yaml_architecture(
     State(state): State<AppState>,
     Json(req): Json<ImportYamlRequest>,
 ) -> Result<Json<ImportYamlResponse>, BffError> {
+    import_yaml_architecture_inner(claims, state, AuditTicket(None), req).await
+}
+
+/// Audited router entry point: evidence commits with the YAML import update.
+pub async fn import_yaml_architecture_audited(
+    BearerToken(claims): BearerToken,
+    State(state): State<AppState>,
+    ticket: AuditTicket,
+    Json(req): Json<ImportYamlRequest>,
+) -> Result<Json<ImportYamlResponse>, BffError> {
+    import_yaml_architecture_inner(claims, state, ticket, req).await
+}
+
+async fn import_yaml_architecture_inner(
+    claims: Claims,
+    state: AppState,
+    ticket: AuditTicket,
+    req: ImportYamlRequest,
+) -> Result<Json<ImportYamlResponse>, BffError> {
     require_operator_or_admin(&claims)?;
     let id = parse_id(&req.id)?;
     if req.yaml.trim().is_empty() {
@@ -866,9 +1008,16 @@ pub async fn import_yaml_architecture(
     };
 
     let scope = caller_visible_scope(&claims)?;
+    ticket.set_resource(Some("architecture"), Some(id.as_str()));
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE;")
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to begin transaction: {e}")))?;
     let update_result = state
         .topology_repo
-        .update(
+        .update_in_tx(
+            &mut tx,
             TopologyUpdateInput {
                 id: id.clone(),
                 expected_version: topo.version_number,
@@ -886,7 +1035,10 @@ pub async fn import_yaml_architecture(
         )
         .await;
     match update_result {
-        Ok(_) => Ok(Json(ImportYamlResponse { result })),
+        Ok(_) => {
+            commit_adopted_mutation(tx, ticket.as_ref()).await?;
+            Ok(Json(ImportYamlResponse { result }))
+        }
         Err(StoreError::StaleVersion {
             current, expected, ..
         }) => Err(BffError::Conflict(format!(
@@ -972,6 +1124,26 @@ pub async fn plan_architecture(
     State(state): State<AppState>,
     Json(req): Json<PlanArchitectureRequest>,
 ) -> Result<Json<PlanResponse>, BffError> {
+    plan_architecture_inner(claims, state, AuditTicket(None), req, PlanMode::Apply).await
+}
+
+/// Audited router entry point: evidence commits with the plan/snapshot rows.
+pub async fn plan_architecture_audited(
+    BearerToken(claims): BearerToken,
+    State(state): State<AppState>,
+    ticket: AuditTicket,
+    Json(req): Json<PlanArchitectureRequest>,
+) -> Result<Json<PlanResponse>, BffError> {
+    plan_architecture_inner(claims, state, ticket, req, PlanMode::Apply).await
+}
+
+async fn plan_architecture_inner(
+    claims: Claims,
+    state: AppState,
+    ticket: AuditTicket,
+    req: PlanArchitectureRequest,
+    mode: PlanMode,
+) -> Result<Json<PlanResponse>, BffError> {
     require_operator_or_admin(&claims)?;
     let id = parse_id(&req.id)?;
     let refresh = req.refresh_inventory.unwrap_or(true);
@@ -979,7 +1151,7 @@ pub async fn plan_architecture(
     // during apply. Phase 4 plan generation always returns warnings inline;
     // the apply handler is the one that gates on the flag.
     let _ = req.allow_warnings;
-    let resp = generate_plan_inner(&state, &claims, id, PlanMode::Apply, refresh).await?;
+    let resp = generate_plan_inner(&state, &claims, id, mode, refresh, ticket).await?;
     Ok(Json(resp))
 }
 
@@ -991,10 +1163,29 @@ pub async fn destroy_plan_architecture(
     State(state): State<AppState>,
     Json(req): Json<PlanArchitectureRequest>,
 ) -> Result<Json<PlanResponse>, BffError> {
+    destroy_plan_architecture_inner(claims, state, AuditTicket(None), req).await
+}
+
+/// Audited router entry point: evidence commits with the destroy plan rows.
+pub async fn destroy_plan_architecture_audited(
+    BearerToken(claims): BearerToken,
+    State(state): State<AppState>,
+    ticket: AuditTicket,
+    Json(req): Json<PlanArchitectureRequest>,
+) -> Result<Json<PlanResponse>, BffError> {
+    destroy_plan_architecture_inner(claims, state, ticket, req).await
+}
+
+async fn destroy_plan_architecture_inner(
+    claims: Claims,
+    state: AppState,
+    ticket: AuditTicket,
+    req: PlanArchitectureRequest,
+) -> Result<Json<PlanResponse>, BffError> {
     require_operator_or_admin(&claims)?;
     let id = parse_id(&req.id)?;
     let refresh = req.refresh_inventory.unwrap_or(true);
-    let resp = generate_plan_inner(&state, &claims, id, PlanMode::Destroy, refresh).await?;
+    let resp = generate_plan_inner(&state, &claims, id, PlanMode::Destroy, refresh, ticket).await?;
     Ok(Json(resp))
 }
 
@@ -1016,6 +1207,25 @@ pub async fn discard_plan_architecture(
     State(state): State<AppState>,
     Json(req): Json<DiscardPlanRequest>,
 ) -> Result<Json<DiscardPlanResponse>, BffError> {
+    discard_plan_architecture_inner(claims, state, AuditTicket(None), req).await
+}
+
+/// Audited router entry point: evidence commits with the discard update.
+pub async fn discard_plan_architecture_audited(
+    BearerToken(claims): BearerToken,
+    State(state): State<AppState>,
+    ticket: AuditTicket,
+    Json(req): Json<DiscardPlanRequest>,
+) -> Result<Json<DiscardPlanResponse>, BffError> {
+    discard_plan_architecture_inner(claims, state, ticket, req).await
+}
+
+async fn discard_plan_architecture_inner(
+    claims: Claims,
+    state: AppState,
+    ticket: AuditTicket,
+    req: DiscardPlanRequest,
+) -> Result<Json<DiscardPlanResponse>, BffError> {
     require_operator_or_admin(&claims)?;
     let plan_id = ArchitecturePlanId::new(req.plan_id.clone())
         .map_err(|e| BffError::BadRequest(format!("invalid plan id: {e}")))?;
@@ -1032,6 +1242,7 @@ pub async fn discard_plan_architecture(
         actor = %claims.sub,
         "discard_plan_architecture"
     );
+    ticket.set_resource(Some("architecture"), Some(plan.architecture_id.as_str()));
     if plan.status == PlanStatus::Discarded {
         return Ok(Json(DiscardPlanResponse {
             status: "discarded".to_string(),
@@ -1061,16 +1272,25 @@ pub async fn discard_plan_architecture(
         }
         _ => {}
     }
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE;")
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to begin transaction: {e}")))?;
     plan_repo
-        .update_status(PlanStatusUpdateInput {
-            id: plan_id,
-            status: PlanStatus::Discarded,
-            confirmed_by: None,
-            mark_confirmed: false,
-            mark_discarded: true,
-            discarded_by: Some(claims.sub.clone()),
-        })
+        .update_status_in_tx(
+            &mut tx,
+            PlanStatusUpdateInput {
+                id: plan_id,
+                status: PlanStatus::Discarded,
+                confirmed_by: None,
+                mark_confirmed: false,
+                mark_discarded: true,
+                discarded_by: Some(claims.sub.clone()),
+            },
+        )
         .await?;
+    commit_adopted_mutation(tx, ticket.as_ref()).await?;
     Ok(Json(DiscardPlanResponse {
         status: "discarded".to_string(),
     }))
@@ -1093,6 +1313,7 @@ async fn generate_plan_inner(
     id: ArchitectureId,
     mode: PlanMode,
     refresh_inventory: bool,
+    ticket: AuditTicket,
 ) -> Result<PlanResponse, BffError> {
     tracing::info!(
         target: "architecture.plan",
@@ -1118,10 +1339,12 @@ async fn generate_plan_inner(
         ));
     }
 
-    // Capture or reload the inventory snapshot.
+    // Capture the inventory snapshot before opening the transaction; the
+    // snapshot row itself is persisted atomically with the version/plan/audit
+    // rows below.
     let snapshot_repo =
         chv_controlplane_store::InventorySnapshotRepository::new(state.pool.clone());
-    let (snapshot, snapshot_id) = if refresh_inventory {
+    let (snapshot, snapshot_create_input) = if refresh_inventory {
         let provider = FleetInventoryProvider {
             nodes: state.node_repo.clone(),
             networks: state.network_repo.clone(),
@@ -1148,16 +1371,16 @@ async fn generate_plan_inner(
             })
             .to_string(),
         );
-        let saved = snapshot_repo
-            .create(InventorySnapshotCreateInput {
+        (
+            snapshot.clone(),
+            InventorySnapshotCreateInput {
                 id: snap_id.clone(),
                 source: snapshot.source.clone(),
                 snapshot_json,
                 summary_json,
                 captured_by: Some(caller.to_string()),
-            })
-            .await?;
-        (snapshot, saved.id)
+            },
+        )
     } else {
         // Phase 4 keeps the no-refresh path simple: there is no
         // `latest_for_architecture` API yet, so callers explicitly opting out
@@ -1166,6 +1389,7 @@ async fn generate_plan_inner(
             "refresh_inventory=false is not yet supported; omit or set true".into(),
         ));
     };
+    let snapshot_id = snapshot_create_input.id.clone();
 
     // Parse the model and run pure-data fleet checks. Static validation is
     // a separate user-initiated action (`POST /v1/architectures/validate`)
@@ -1190,14 +1414,15 @@ async fn generate_plan_inner(
     // the topology already carries one, reuse it; otherwise create a fresh
     // version row from the current YAML so the plan FK resolves cleanly.
     let version_repo = VersionRepository::new(state.pool.clone());
-    let version_id = match &topo.latest_version_id {
-        Some(v) => v.clone(),
+    let (version_id, version_create_input) = match &topo.latest_version_id {
+        Some(v) => (v.clone(), None),
         None => {
             let new_id = ArchitectureVersionId::new(chv_common::gen_resource_id())
                 .map_err(|e| BffError::Internal(format!("mint version id: {e}")))?;
-            version_repo
-                .create(VersionCreateInput {
-                    id: new_id.clone(),
+            (
+                new_id.clone(),
+                Some(VersionCreateInput {
+                    id: new_id,
                     architecture_id: id.clone(),
                     version_number: topo.version_number,
                     yaml_content: yaml.to_string(),
@@ -1205,9 +1430,8 @@ async fn generate_plan_inner(
                     normalized_model_json: None,
                     change_summary: Some("auto-created by bff/plan".to_string()),
                     created_by: Some(caller.to_string()),
-                })
-                .await?;
-            new_id
+                }),
+            )
         }
     };
 
@@ -1224,7 +1448,7 @@ async fn generate_plan_inner(
     let now = state.clock.now();
     let expires_at = now + time::Duration::minutes(15);
 
-    if !blocking.is_empty() {
+    let (plan_create, status, summary, changes, warnings) = if !blocking.is_empty() {
         // Failed-validation plan: persist with empty changes, warnings carry
         // the blocking finding messages so the UI can render them.
         let blocking_messages: Vec<String> = blocking.iter().map(|f| f.message.clone()).collect();
@@ -1240,8 +1464,8 @@ async fn generate_plan_inner(
         };
         let plan_json = serde_json::to_string(&plan_struct)?;
         let summary_json = serde_json::to_string(&summary)?;
-        let persisted = plan_repo
-            .create(PlanCreateInput {
+        (
+            PlanCreateInput {
                 id: plan_id.clone(),
                 architecture_id: id.clone(),
                 architecture_version_id: version_id,
@@ -1252,55 +1476,59 @@ async fn generate_plan_inner(
                 summary_json: Some(summary_json),
                 created_by: Some(caller.to_string()),
                 expires_at,
-            })
-            .await?;
-        tracing::info!(
-            target: "architecture.plan",
-            architecture_id = %id,
-            plan_id = %persisted.id,
-            mode = ?mode,
-            status = ?PlanStatus::FailedValidation,
-            "plan generated"
-        );
-        return Ok(PlanResponse {
-            plan_id: persisted.id.into_inner(),
-            architecture_id: id.into_inner(),
-            architecture_version,
-            architecture_version_id: version_id_string,
-            status: PlanStatus::FailedValidation,
-            mode,
+            },
+            PlanStatus::FailedValidation,
             summary,
-            changes: Vec::new(),
-            warnings: blocking_messages,
-            expires_at: persisted.expires_at,
-            created_at: persisted.created_at,
-        });
-    }
-
-    // Success path: build a real plan.
-    let plan_struct =
-        chv_architecture_reconcile::build_plan(&model, &snapshot, mode, warning_messages);
-    let status = if plan_struct.changes.iter().any(|c| c.requires_confirmation) {
-        PlanStatus::RequiresConfirmation
+            Vec::new(),
+            blocking_messages,
+        )
     } else {
-        PlanStatus::ReadyToApply
-    };
-    let plan_json = serde_json::to_string(&plan_struct)?;
-    let summary_json = serde_json::to_string(&plan_struct.summary)?;
-    let persisted = plan_repo
-        .create(PlanCreateInput {
-            id: plan_id.clone(),
-            architecture_id: id.clone(),
-            architecture_version_id: version_id,
-            inventory_snapshot_id: Some(snapshot_id),
-            mode,
+        // Success path: build a real plan.
+        let plan_struct =
+            chv_architecture_reconcile::build_plan(&model, &snapshot, mode, warning_messages);
+        let status = if plan_struct.changes.iter().any(|c| c.requires_confirmation) {
+            PlanStatus::RequiresConfirmation
+        } else {
+            PlanStatus::ReadyToApply
+        };
+        let plan_json = serde_json::to_string(&plan_struct)?;
+        let summary_json = serde_json::to_string(&plan_struct.summary)?;
+        (
+            PlanCreateInput {
+                id: plan_id.clone(),
+                architecture_id: id.clone(),
+                architecture_version_id: version_id,
+                inventory_snapshot_id: Some(snapshot_id),
+                mode,
+                status,
+                plan_json: Some(plan_json),
+                summary_json: Some(summary_json),
+                created_by: Some(caller.to_string()),
+                expires_at,
+            },
             status,
-            plan_json: Some(plan_json),
-            summary_json: Some(summary_json),
-            created_by: Some(caller.to_string()),
-            expires_at,
-        })
+            plan_struct.summary,
+            plan_struct.changes,
+            plan_struct.warnings,
+        )
+    };
+
+    // Persist the snapshot, optional version row, plan row, and audit
+    // evidence in a single transaction. A failure rolls all of them back.
+    ticket.set_resource(Some("architecture"), Some(id.as_str()));
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE;")
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to begin transaction: {e}")))?;
+    snapshot_repo
+        .create_in_tx(&mut tx, snapshot_create_input)
         .await?;
+    if let Some(version_input) = version_create_input {
+        version_repo.create_in_tx(&mut tx, version_input).await?;
+    }
+    let persisted = plan_repo.create_in_tx(&mut tx, plan_create).await?;
+    commit_adopted_mutation(tx, ticket.as_ref()).await?;
 
     tracing::info!(
         target: "architecture.plan",
@@ -1318,9 +1546,9 @@ async fn generate_plan_inner(
         architecture_version_id: version_id_string,
         status,
         mode,
-        summary: plan_struct.summary,
-        changes: plan_struct.changes,
-        warnings: plan_struct.warnings,
+        summary,
+        changes,
+        warnings,
         expires_at: persisted.expires_at,
         created_at: persisted.created_at,
     })
@@ -1370,6 +1598,25 @@ pub async fn check_fleet_architecture(
     BearerToken(claims): BearerToken,
     State(state): State<AppState>,
     Json(req): Json<CheckFleetRequest>,
+) -> Result<Json<CheckFleetResponse>, BffError> {
+    check_fleet_architecture_inner(claims, state, AuditTicket(None), req).await
+}
+
+/// Audited router entry point: snapshot + topology status + evidence commit together.
+pub async fn check_fleet_architecture_audited(
+    BearerToken(claims): BearerToken,
+    State(state): State<AppState>,
+    ticket: AuditTicket,
+    Json(req): Json<CheckFleetRequest>,
+) -> Result<Json<CheckFleetResponse>, BffError> {
+    check_fleet_architecture_inner(claims, state, ticket, req).await
+}
+
+async fn check_fleet_architecture_inner(
+    claims: Claims,
+    state: AppState,
+    ticket: AuditTicket,
+    req: CheckFleetRequest,
 ) -> Result<Json<CheckFleetResponse>, BffError> {
     require_operator_or_admin(&claims)?;
     let id = parse_id(&req.id)?;
@@ -1427,20 +1674,6 @@ pub async fn check_fleet_architecture(
         })
         .to_string(),
     );
-    let persisted = state.topology_repo.pool();
-    // Use the existing snapshot repository so persistence stays
-    // single-source-of-truth.
-    let snapshot_repo = chv_controlplane_store::InventorySnapshotRepository::new(persisted.clone());
-    let saved = snapshot_repo
-        .create(InventorySnapshotCreateInput {
-            id: snapshot_id.clone(),
-            source: snapshot.source.clone(),
-            snapshot_json,
-            summary_json,
-            captured_by: Some(claims.sub.clone()),
-        })
-        .await?;
-
     // Parse the model and run pure-data fleet checks.
     let model = parse_arch_yaml(yaml)
         .map_err(|e| BffError::BadRequest(format!("latest_yaml parse failed: {e}")))?;
@@ -1473,9 +1706,30 @@ pub async fn check_fleet_architecture(
         FleetCheckStatus::Passed
     };
     let scope = caller_visible_scope(&claims)?;
+    ticket.set_resource(Some("architecture"), Some(id.as_str()));
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE;")
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to begin transaction: {e}")))?;
+    let snapshot_repo =
+        chv_controlplane_store::InventorySnapshotRepository::new(state.pool.clone());
+    let saved = snapshot_repo
+        .create_in_tx(
+            &mut tx,
+            InventorySnapshotCreateInput {
+                id: snapshot_id.clone(),
+                source: snapshot.source.clone(),
+                snapshot_json,
+                summary_json,
+                captured_by: Some(claims.sub.clone()),
+            },
+        )
+        .await?;
     let update_result = state
         .topology_repo
-        .update(
+        .update_in_tx(
+            &mut tx,
             TopologyUpdateInput {
                 id: id.clone(),
                 expected_version: topo.version_number,
@@ -1503,6 +1757,7 @@ pub async fn check_fleet_architecture(
         }
         Err(other) => return Err(other.into()),
     }
+    commit_adopted_mutation(tx, ticket.as_ref()).await?;
 
     Ok(Json(CheckFleetResponse {
         status,
@@ -1640,8 +1895,27 @@ pub async fn apply_architecture(
     State(state): State<AppState>,
     Json(req): Json<ApplyArchitectureRequest>,
 ) -> Result<Json<ApplyResponse>, BffError> {
+    apply_architecture_inner(claims, state, AuditTicket(None), req).await
+}
+
+/// Audited router entry point: evidence commits with the apply-run create.
+pub async fn apply_architecture_audited(
+    BearerToken(claims): BearerToken,
+    State(state): State<AppState>,
+    ticket: AuditTicket,
+    Json(req): Json<ApplyArchitectureRequest>,
+) -> Result<Json<ApplyResponse>, BffError> {
+    apply_architecture_inner(claims, state, ticket, req).await
+}
+
+async fn apply_architecture_inner(
+    claims: Claims,
+    state: AppState,
+    ticket: AuditTicket,
+    req: ApplyArchitectureRequest,
+) -> Result<Json<ApplyResponse>, BffError> {
     require_operator_or_admin(&claims)?;
-    apply_inner(&state, &claims, req, /*destroy_mode=*/ false).await
+    apply_inner(&state, &claims, ticket, req, /*destroy_mode=*/ false).await
 }
 
 /// `POST /v1/architectures/destroy` — same shape as `apply_architecture`,
@@ -1653,8 +1927,27 @@ pub async fn destroy_architecture(
     State(state): State<AppState>,
     Json(req): Json<ApplyArchitectureRequest>,
 ) -> Result<Json<ApplyResponse>, BffError> {
+    destroy_architecture_inner(claims, state, AuditTicket(None), req).await
+}
+
+/// Audited router entry point: evidence commits with the destroy-run create.
+pub async fn destroy_architecture_audited(
+    BearerToken(claims): BearerToken,
+    State(state): State<AppState>,
+    ticket: AuditTicket,
+    Json(req): Json<ApplyArchitectureRequest>,
+) -> Result<Json<ApplyResponse>, BffError> {
+    destroy_architecture_inner(claims, state, ticket, req).await
+}
+
+async fn destroy_architecture_inner(
+    claims: Claims,
+    state: AppState,
+    ticket: AuditTicket,
+    req: ApplyArchitectureRequest,
+) -> Result<Json<ApplyResponse>, BffError> {
     require_operator_or_admin(&claims)?;
-    apply_inner(&state, &claims, req, /*destroy_mode=*/ true).await
+    apply_inner(&state, &claims, ticket, req, /*destroy_mode=*/ true).await
 }
 
 /// Shared implementation for `apply` and `destroy`. The only behavioural
@@ -1664,12 +1957,13 @@ pub async fn destroy_architecture(
 async fn apply_inner(
     state: &AppState,
     claims: &crate::auth::Claims,
+    ticket: AuditTicket,
     req: ApplyArchitectureRequest,
     destroy_mode: bool,
 ) -> Result<Json<ApplyResponse>, BffError> {
     record_apply_status(ApplyStatusLabel::Started);
     let timer = ApplyTimer::start();
-    match apply_inner_core(state, claims, req, destroy_mode).await {
+    match apply_inner_core(state, claims, ticket, req, destroy_mode).await {
         Ok(resp) => {
             record_apply_status(ApplyStatusLabel::Enqueued);
             timer.observe();
@@ -1686,6 +1980,7 @@ async fn apply_inner(
 async fn apply_inner_core(
     state: &AppState,
     claims: &crate::auth::Claims,
+    ticket: AuditTicket,
     req: ApplyArchitectureRequest,
     destroy_mode: bool,
 ) -> Result<Json<ApplyResponse>, BffError> {
@@ -1796,7 +2091,9 @@ async fn apply_inner_core(
         topology_version: architecture.version_number,
     };
 
-    let outcome: ApplyOutcome = apply_plan(
+    ticket.set_resource(Some("architecture"), Some(architecture.id.as_str()));
+    let insert = ticket.as_ref().map(|t| t.outbox_insert());
+    let outcome: ApplyOutcome = apply_plan_adopted(
         &plan,
         &plan_record,
         &state.operation_repo,
@@ -1805,6 +2102,7 @@ async fn apply_inner_core(
         &state.topology_repo,
         &ctx,
         state.clock.as_ref(),
+        insert.as_ref(),
     )
     .await
     .map_err(|err: ApplyError| {
@@ -1822,6 +2120,10 @@ async fn apply_inner_core(
         BffError::from(err)
     })?;
 
+    if insert.is_some() {
+        ticket.mark_committed();
+    }
+    ticket.set_operation_id(outcome.run.id.as_str());
     tracing::info!(
         target: "architecture.apply",
         architecture_id = %architecture.id,
@@ -1916,7 +2218,31 @@ pub async fn get_architecture_drift(
     State(state): State<AppState>,
     Json(req): Json<DriftRequest>,
 ) -> Result<Json<DriftResponse>, BffError> {
+    get_architecture_drift_inner(claims, state, AuditTicket(None), req).await
+}
+
+/// Audited router entry point: fresh drift persistence and evidence commit
+/// together; cache hits perform no write and let the middleware record the
+/// direct row.
+pub async fn get_architecture_drift_audited(
+    BearerToken(claims): BearerToken,
+    State(state): State<AppState>,
+    ticket: AuditTicket,
+    Json(req): Json<DriftRequest>,
+) -> Result<Json<DriftResponse>, BffError> {
+    get_architecture_drift_inner(claims, state, ticket, req).await
+}
+
+async fn get_architecture_drift_inner(
+    claims: Claims,
+    state: AppState,
+    ticket: AuditTicket,
+    req: DriftRequest,
+) -> Result<Json<DriftResponse>, BffError> {
     let architecture_id = parse_id(&req.id)?;
+    // Name the body subject up front so even a cached read (no local write,
+    // direct evidence row by the middleware) carries the real architecture id.
+    ticket.set_resource(Some("architecture"), Some(architecture_id.as_str()));
 
     tracing::info!(
         target: "architecture.drift",
@@ -1930,17 +2256,14 @@ pub async fn get_architecture_drift(
     let topo = get_topology_authorized(&state, &claims, &architecture_id).await?;
 
     // 2. Resolve baseline_version_id. The drift_reports row carries a FK
-    //    onto `architecture_versions(id)` so we must persist a real version
-    //    row when the topology has none. Phase-4 plan handler back-fills
-    //    `latest_version_id` whenever it mints a fresh version row, so this
-    //    branch only fires on architectures that were created but never
-    //    planned. Reuse an existing version row if one already matches the
-    //    topology's `version_number` to avoid the UNIQUE(architecture_id,
-    //    version_number) collision on subsequent drift calls.
+    //    onto `architecture_versions(id)` so a fresh computation must
+    //    persist a real version row when the topology has none. Defer the
+    //    write to the same transaction as the report/evidence below; a
+    //    cache hit performs no write at all.
     let version_repo = VersionRepository::new(state.pool.clone());
     let scope = caller_visible_scope(&claims)?;
-    let baseline_version_id = match topo.latest_version_id.as_ref() {
-        Some(v) => v.clone(),
+    let (baseline_version_id, version_create_input) = match topo.latest_version_id.as_ref() {
+        Some(v) => (v.clone(), None),
         None => {
             // Look for an existing version row with this architecture's
             // current version_number first.
@@ -1951,14 +2274,15 @@ pub async fn get_architecture_drift(
                 .into_iter()
                 .find(|v| v.version_number == topo.version_number)
             {
-                matching.id
+                (matching.id, None)
             } else {
                 let new_id = ArchitectureVersionId::new(chv_common::gen_resource_id())
                     .map_err(|e| BffError::Internal(format!("mint baseline version id: {e}")))?;
                 let yaml = topo.latest_yaml.clone().unwrap_or_default();
-                version_repo
-                    .create(VersionCreateInput {
-                        id: new_id.clone(),
+                (
+                    new_id.clone(),
+                    Some(VersionCreateInput {
+                        id: new_id,
                         architecture_id: architecture_id.clone(),
                         version_number: topo.version_number,
                         yaml_content: yaml,
@@ -1966,9 +2290,8 @@ pub async fn get_architecture_drift(
                         normalized_model_json: None,
                         change_summary: Some("auto-created by bff/drift".to_string()),
                         created_by: None,
-                    })
-                    .await?;
-                new_id
+                    }),
+                )
             }
         }
     };
@@ -2071,27 +2394,94 @@ pub async fn get_architecture_drift(
     let drift_report_id = ArchitectureDriftReportId::new(chv_common::gen_resource_id())
         .map_err(|e| BffError::Internal(format!("mint drift_report id: {e}")))?;
 
-    match compute_outcome {
-        Ok(report) => {
-            let summary_json = serde_json::to_string(&report.summary)?;
-            let findings_json = serde_json::to_string(&report.findings)?;
-            let persisted = state
-                .drift_reports
-                .create(DriftReportCreateInput {
-                    id: drift_report_id,
-                    architecture_id: architecture_id.clone(),
-                    baseline_version_id: baseline_version_id.clone(),
-                    inventory_snapshot_id: None,
-                    status: report.status,
-                    summary_json: Some(summary_json),
-                    findings_json: Some(findings_json),
-                })
-                .await
-                .map_err(|e| BffError::DriftCheckFailed {
-                    architecture_id: architecture_id.to_string(),
-                    message: format!("persist drift report: {e}"),
-                })?;
+    let (report_status, summary_json, findings_json, report_for_response, error_message) =
+        match compute_outcome {
+            Ok(report) => {
+                let summary_json = serde_json::to_string(&report.summary)?;
+                let findings_json = serde_json::to_string(&report.findings)?;
+                let status = report.status;
+                (status, summary_json, findings_json, Some(report), None)
+            }
+            Err(message) => {
+                let empty_summary = DriftSummary::default();
+                let summary_json = serde_json::to_string(&empty_summary)?;
+                let findings_json = serde_json::to_string::<Vec<DriftFinding>>(&Vec::new())?;
+                (
+                    DriftStatus::CheckFailed,
+                    summary_json,
+                    findings_json,
+                    None,
+                    Some(message),
+                )
+            }
+        };
 
+    ticket.set_resource(Some("architecture"), Some(architecture_id.as_str()));
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE;")
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to begin transaction: {e}")))?;
+    if let Some(version_input) = version_create_input {
+        version_repo.create_in_tx(&mut tx, version_input).await?;
+    }
+    let persisted = state
+        .drift_reports
+        .create_in_tx(
+            &mut tx,
+            DriftReportCreateInput {
+                id: drift_report_id,
+                architecture_id: architecture_id.clone(),
+                baseline_version_id: baseline_version_id.clone(),
+                inventory_snapshot_id: None,
+                status: report_status,
+                summary_json: Some(summary_json),
+                findings_json: Some(findings_json),
+            },
+        )
+        .await
+        .map_err(|e| BffError::DriftCheckFailed {
+            architecture_id: architecture_id.to_string(),
+            message: format!("persist drift report: {e}"),
+        })?;
+
+    // Transition the topology row's lifecycle badge inside the same
+    // transaction where possible. A concurrent edit losing the CAS remains
+    // non-fatal (the drift report is the durable signal), matching the
+    // previous best-effort behavior.
+    if let Some(target) = drift_status_to_topology_status(report_status) {
+        if topo.status != target {
+            match state
+                .topology_repo
+                .set_lifecycle_status_in_tx(
+                    &mut tx,
+                    &architecture_id,
+                    target,
+                    topo.version_number,
+                    None,
+                )
+                .await
+            {
+                Ok(_) => tracing::info!(
+                    target: "architecture.drift",
+                    architecture_id = %architecture_id,
+                    to_status = target.as_str(),
+                    "topology lifecycle status transitioned from drift result"
+                ),
+                Err(err) => tracing::warn!(
+                    target: "architecture.drift",
+                    architecture_id = %architecture_id,
+                    to_status = target.as_str(),
+                    error = %err,
+                    "failed to transition topology lifecycle status from drift result"
+                ),
+            }
+        }
+    }
+    commit_adopted_mutation(tx, ticket.as_ref()).await?;
+
+    match report_for_response {
+        Some(report) => {
             let label = match report.status {
                 DriftStatus::NoDrift => DriftStatusLabel::NoDrift,
                 DriftStatus::Drifted => DriftStatusLabel::Drifted,
@@ -2099,34 +2489,6 @@ pub async fn get_architecture_drift(
                 DriftStatus::CheckFailed => DriftStatusLabel::CheckFailed,
             };
             record_drift_status(label);
-
-            // Transition the topology row's lifecycle `status` column so
-            // the dashboard badge matches the freshly-persisted drift
-            // result. We only move the column for `NoDrift` (back to
-            // `applied`) and `Drifted` — `Unknown` and `CheckFailed` mean
-            // we genuinely do not know whether the deployed fleet matches
-            // the baseline, so leaving the existing badge alone is more
-            // honest than overwriting it with a guess. Best-effort: a
-            // failure here is logged but does not fail the drift response
-            // because the drift_report is the durable signal.
-            if let Some(target) = drift_status_to_topology_status(report.status) {
-                if let Err(err) = chv_architecture_reconcile::apply::set_topology_terminal_status(
-                    &state.topology_repo,
-                    &architecture_id,
-                    target,
-                )
-                .await
-                {
-                    tracing::warn!(
-                        target: "architecture.drift",
-                        architecture_id = %architecture_id,
-                        to_status = target.as_str(),
-                        error = %err,
-                        "failed to transition topology lifecycle status from drift result"
-                    );
-                }
-            }
-
             tracing::info!(
                 target: "architecture.drift",
                 architecture_id = %architecture_id,
@@ -2147,36 +2509,13 @@ pub async fn get_architecture_drift(
                 error_message: None,
             }))
         }
-        Err(message) => {
-            // Persist a `check_failed` row with no findings so the UI can
-            // render the failure inline. Empty summary + empty findings
-            // keeps the wire shape uniform with the success path.
-            let empty_summary = DriftSummary::default();
-            let summary_json = serde_json::to_string(&empty_summary)?;
-            let findings_json = serde_json::to_string::<Vec<DriftFinding>>(&Vec::new())?;
-            let persisted = state
-                .drift_reports
-                .create(DriftReportCreateInput {
-                    id: drift_report_id,
-                    architecture_id: architecture_id.clone(),
-                    baseline_version_id: baseline_version_id.clone(),
-                    inventory_snapshot_id: None,
-                    status: DriftStatus::CheckFailed,
-                    summary_json: Some(summary_json),
-                    findings_json: Some(findings_json),
-                })
-                .await
-                .map_err(|e| BffError::DriftCheckFailed {
-                    architecture_id: architecture_id.to_string(),
-                    message: format!("persist check_failed report: {e}"),
-                })?;
-
+        None => {
             record_drift_status(DriftStatusLabel::CheckFailed);
             tracing::warn!(
                 target: "architecture.drift",
                 architecture_id = %architecture_id,
                 report_id = %persisted.id,
-                error = %message,
+                error = %error_message.as_deref().unwrap_or("unknown"),
                 "architecture.drift.failed"
             );
 
@@ -2184,11 +2523,11 @@ pub async fn get_architecture_drift(
                 drift_report_id: Some(persisted.id.into_inner()),
                 status: DriftStatus::CheckFailed,
                 findings: Vec::new(),
-                summary: empty_summary,
+                summary: DriftSummary::default(),
                 baseline_version_id: persisted.baseline_version_id.into_inner(),
                 computed_at: chv_common::datetime::format_rfc3339(persisted.created_at),
                 cache_hit: false,
-                error_message: Some(message),
+                error_message,
             }))
         }
     }

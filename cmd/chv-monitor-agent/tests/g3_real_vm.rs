@@ -747,7 +747,7 @@ async fn g3_real_vm_guest_agent_enrolls_collects_and_revokes() {
     // reporting must stop and stay stopped.
     manager
         .repo
-        .revoke_agent(&agent.agent_id, "g3-evidence", now_ms())
+        .revoke_agent(&agent.agent_id, "g3-evidence", now_ms(), None)
         .await
         .expect("revoke the agent");
     checkpoint("agent revoked; waiting for the block to settle");

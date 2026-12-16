@@ -1,13 +1,14 @@
 //! Apply-run repository — CRUD for architecture_apply_runs.
 
 use crate::architectures::{format_ts, parse_ts, parse_ts_opt};
+use crate::audit_outbox::{enqueue_adopted_row, AuditOutboxInsert};
 use crate::{StoreError, StorePool};
 use chv_controlplane_types::architecture::{
     ArchitectureApplyRun, ArchitectureApplyRunId, ArchitectureId, ArchitecturePlanId,
     ArchitectureVersionId, RunStatus,
 };
 use chv_controlplane_types::domain::IdentifierError;
-use sqlx::Row;
+use sqlx::{Row, Sqlite, Transaction};
 use time::OffsetDateTime;
 
 const ENTITY: &str = "architecture_apply_run";
@@ -59,6 +60,40 @@ impl ApplyRunRepository {
         &self,
         input: ApplyRunCreateInput,
     ) -> Result<ArchitectureApplyRun, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let run = self.create_in_tx(&mut tx, input).await?;
+        tx.commit().await?;
+        Ok(run)
+    }
+
+    /// Create the apply run and enqueue adopted audit evidence in one
+    /// transaction. The first durable mutation of an architected apply is
+    /// the run row, so the audit evidence commits with it.
+    pub async fn create_with_audit(
+        &self,
+        input: ApplyRunCreateInput,
+        audit: Option<&AuditOutboxInsert>,
+    ) -> Result<ArchitectureApplyRun, StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
+        let run = self.create_in_tx(&mut tx, input).await?;
+        if let Some(audit) = audit {
+            // The run id is minted by the caller before insert; stamp it on
+            // the pre-minted evidence payload so the committed outbox row
+            // carries the join key even before the handler returns.
+            let mut audit = audit.clone();
+            audit.payload.operation_id = Some(run.id.as_str().to_string());
+            enqueue_adopted_row(&mut tx, &audit).await?;
+        }
+        tx.commit().await?;
+        Ok(run)
+    }
+
+    /// Insert an apply run on an existing transaction.
+    pub async fn create_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        input: ApplyRunCreateInput,
+    ) -> Result<ArchitectureApplyRun, StoreError> {
         let row = sqlx::query(
             r#"
             INSERT INTO architecture_apply_runs (
@@ -83,7 +118,7 @@ impl ApplyRunRepository {
         .bind(input.status.as_str())
         .bind(&input.requested_by)
         .bind(input.started_at.map(format_ts))
-        .fetch_one(&self.pool)
+        .fetch_one(&mut **tx)
         .await
         .map_err(|err| match &err {
             sqlx::Error::Database(db_err) if db_err.is_foreign_key_violation() => {

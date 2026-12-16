@@ -125,6 +125,7 @@ pub async fn import_vm(
     };
 
     let vm_id = chv_common::gen_resource_id();
+    ticket.set_resource(Some("vm"), Some(&vm_id));
     let vm_dir = state.agent_runtime_dir.join("vms").join(&vm_id);
     let disk_path = vm_dir.join("disk.qcow2");
 

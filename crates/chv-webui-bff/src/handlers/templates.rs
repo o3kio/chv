@@ -4,6 +4,7 @@ use axum::{
 };
 use serde_json::{json, Value};
 
+use crate::audit::{commit_adopted_mutation, AuditTicket};
 use crate::router::AppState;
 use crate::BffError;
 use chv_controlplane_store::{PlacementRepository, PlacementRequest};
@@ -87,6 +88,7 @@ pub async fn list_vm_templates(
 pub async fn create_vm_template(
     crate::auth::BearerToken(claims): crate::auth::BearerToken,
     State(state): State<AppState>,
+    ticket: AuditTicket,
     axum::Json(payload): axum::Json<Value>,
 ) -> Result<Json<Value>, BffError> {
     crate::auth::require_operator_or_admin(&claims)?;
@@ -127,6 +129,11 @@ pub async fn create_vm_template(
 
     let template_id = chv_common::gen_resource_id();
 
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE;")
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to begin transaction: {}", e)))?;
     sqlx::query(
         r#"INSERT INTO vm_templates
            (template_id, name, description, cpu_count, memory_bytes, image_id, network_id, cloud_init_userdata,
@@ -143,9 +150,11 @@ pub async fn create_vm_template(
     .bind(image_id)
     .bind(network_id)
     .bind(cloud_init_config)
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await
     .map_err(|e| BffError::Internal(format!("failed to create vm_template: {}", e)))?;
+    ticket.set_resource(Some("vm_template"), Some(&template_id));
+    commit_adopted_mutation(tx, ticket.as_ref()).await?;
     state.cache.invalidate("overview").await;
 
     Ok(Json(json!({
@@ -167,13 +176,19 @@ pub async fn create_vm_template(
 pub async fn delete_vm_template(
     crate::auth::BearerToken(claims): crate::auth::BearerToken,
     State(state): State<AppState>,
+    ticket: AuditTicket,
     Path(template_id): Path<String>,
 ) -> Result<Json<Value>, BffError> {
     crate::auth::require_operator_or_admin(&claims)?;
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE;")
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to begin transaction: {}", e)))?;
     let exists: bool =
         sqlx::query_scalar("SELECT COUNT(*) > 0 FROM vm_templates WHERE template_id = ?")
             .bind(&template_id)
-            .fetch_one(&state.pool)
+            .fetch_one(&mut *tx)
             .await
             .map_err(|e| BffError::Internal(format!("db error: {}", e)))?;
 
@@ -192,7 +207,7 @@ pub async fn delete_vm_template(
            WHERE t.template_id = ?"#,
     )
     .bind(&template_id)
-    .fetch_one(&state.pool)
+    .fetch_one(&mut *tx)
     .await
     .map_err(|e| BffError::Internal(format!("db error: {}", e)))?;
 
@@ -205,9 +220,11 @@ pub async fn delete_vm_template(
 
     sqlx::query("DELETE FROM vm_templates WHERE template_id = ?")
         .bind(&template_id)
-        .execute(&state.pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| BffError::Internal(format!("failed to delete vm_template: {}", e)))?;
+    ticket.set_resource(Some("vm_template"), Some(&template_id));
+    commit_adopted_mutation(tx, ticket.as_ref()).await?;
     state.cache.invalidate("overview").await;
 
     Ok(Json(json!({
@@ -265,6 +282,7 @@ pub async fn preview_vm_template(
 pub async fn clone_vm_template(
     crate::auth::BearerToken(claims): crate::auth::BearerToken,
     State(state): State<AppState>,
+    ticket: AuditTicket,
     Extension(correlation_id): Extension<Option<String>>,
     Path(template_id): Path<String>,
     axum::Json(payload): axum::Json<Value>,
@@ -629,9 +647,9 @@ pub async fn clone_vm_template(
     .await
     .map_err(|e| BffError::Internal(format!("failed to insert operation: {}", e)))?;
 
-    tx.commit()
-        .await
-        .map_err(|e| BffError::Internal(format!("failed to commit transaction: {}", e)))?;
+    ticket.set_resource(Some("vm"), Some(&vm_id));
+    ticket.set_operation_id(&operation_id);
+    commit_adopted_mutation(tx, ticket.as_ref()).await?;
     state.cache.invalidate("vms:").await;
     state.cache.invalidate("volumes:").await;
     state.cache.invalidate("networks:").await;
@@ -700,6 +718,7 @@ pub async fn list_cloud_init_templates(
 pub async fn create_cloud_init_template(
     crate::auth::BearerToken(claims): crate::auth::BearerToken,
     State(state): State<AppState>,
+    ticket: AuditTicket,
     axum::Json(payload): axum::Json<Value>,
 ) -> Result<Json<Value>, BffError> {
     crate::auth::require_operator_or_admin(&claims)?;
@@ -720,6 +739,11 @@ pub async fn create_cloud_init_template(
 
     let template_id = chv_common::gen_resource_id();
 
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE;")
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to begin transaction: {}", e)))?;
     sqlx::query(
         r#"INSERT INTO cloud_init_templates
            (template_id, name, description, content, created_at, updated_at)
@@ -731,9 +755,11 @@ pub async fn create_cloud_init_template(
     .bind(name)
     .bind(description)
     .bind(content)
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await
     .map_err(|e| BffError::Internal(format!("failed to create cloud_init_template: {}", e)))?;
+    ticket.set_resource(Some("cloud_init_template"), Some(&template_id));
+    commit_adopted_mutation(tx, ticket.as_ref()).await?;
 
     let variables = extract_template_variables(content);
     state.cache.invalidate("overview").await;
@@ -751,13 +777,19 @@ pub async fn create_cloud_init_template(
 pub async fn delete_cloud_init_template(
     crate::auth::BearerToken(claims): crate::auth::BearerToken,
     State(state): State<AppState>,
+    ticket: AuditTicket,
     Path(template_id): Path<String>,
 ) -> Result<Json<Value>, BffError> {
     crate::auth::require_operator_or_admin(&claims)?;
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE;")
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to begin transaction: {}", e)))?;
     let exists: bool =
         sqlx::query_scalar("SELECT COUNT(*) > 0 FROM cloud_init_templates WHERE template_id = ?")
             .bind(&template_id)
-            .fetch_one(&state.pool)
+            .fetch_one(&mut *tx)
             .await
             .map_err(|e| BffError::Internal(format!("db error: {}", e)))?;
 
@@ -770,9 +802,11 @@ pub async fn delete_cloud_init_template(
 
     sqlx::query("DELETE FROM cloud_init_templates WHERE template_id = ?")
         .bind(&template_id)
-        .execute(&state.pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| BffError::Internal(format!("failed to delete cloud_init_template: {}", e)))?;
+    ticket.set_resource(Some("cloud_init_template"), Some(&template_id));
+    commit_adopted_mutation(tx, ticket.as_ref()).await?;
     state.cache.invalidate("overview").await;
 
     Ok(Json(json!({

@@ -17,6 +17,7 @@
 //! never-firing trap. The `rule_type` is DERIVED from the spec shape
 //! and returned; clients never send it.
 
+use crate::audit::{commit_adopted_mutation, AuditTicket};
 use crate::auth::BearerToken;
 use crate::router::AppState;
 use crate::BffError;
@@ -430,6 +431,7 @@ pub struct CreateRuleBody {
 pub async fn create_rule(
     State(state): State<AppState>,
     bearer: BearerToken,
+    ticket: AuditTicket,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, BffError> {
     let claims = &bearer.0;
@@ -448,24 +450,32 @@ pub async fn create_rule(
         )));
     }
 
+    let insert = ticket.as_ref().map(|t| t.outbox_insert());
     let rule = state
         .alert_rules
-        .create(&chv_controlplane_store::RuleCreateInput {
-            name: common.name,
-            // Honored: the UI's create-from-template flow relies on
-            // creating DISABLED rules (templates never auto-enable).
-            enabled: common.enabled.unwrap_or(true),
-            target_kind: common.target_kind,
-            target_id: common.target_id,
-            spec,
-            severity: common.severity,
-            for_seconds: common.for_seconds.unwrap_or(300),
-            recovery_seconds: common.recovery_seconds.unwrap_or(120),
-            missing_data,
-            created_by: claims.username.clone(),
-            now_ms: now_ms(),
-        })
+        .create_with_audit(
+            &chv_controlplane_store::RuleCreateInput {
+                name: common.name,
+                // Honored: the UI's create-from-template flow relies on
+                // creating DISABLED rules (templates never auto-enable).
+                enabled: common.enabled.unwrap_or(true),
+                target_kind: common.target_kind,
+                target_id: common.target_id,
+                spec,
+                severity: common.severity,
+                for_seconds: common.for_seconds.unwrap_or(300),
+                recovery_seconds: common.recovery_seconds.unwrap_or(120),
+                missing_data,
+                created_by: claims.username.clone(),
+                now_ms: now_ms(),
+            },
+            insert.as_ref(),
+        )
         .await?;
+    if insert.is_some() {
+        ticket.set_resource(Some("alert_rule"), Some(&rule.rule_id));
+        ticket.mark_committed();
+    }
     audit(
         &state,
         claims,
@@ -500,6 +510,7 @@ pub struct UpdateRuleBody {
 pub async fn update_rule(
     State(state): State<AppState>,
     bearer: BearerToken,
+    ticket: AuditTicket,
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, BffError> {
     let claims = &bearer.0;
@@ -511,34 +522,44 @@ pub async fn update_rule(
     // The pre-update rule: its dedup key identifies the active
     // incident an edit that changes the dimension match would strand.
     let old = state.alert_rules.get(&common.rule_id).await?;
+    ticket.set_resource(Some("alert_rule"), Some(&common.rule_id));
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE;")
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to begin transaction: {e}")))?;
     let rule = state
         .alert_rules
-        .update(&chv_controlplane_store::RuleUpdateInput {
-            rule_id: common.rule_id,
-            expected_revision: common.expected_revision,
-            name: common.name,
-            enabled: common.enabled,
-            spec,
-            severity: common.severity,
-            for_seconds: common.for_seconds.unwrap_or(300),
-            recovery_seconds: common.recovery_seconds.unwrap_or(120),
-            missing_data,
-            updated_by: claims.username.clone(),
-            now_ms: now_ms(),
-        })
+        .update_in_tx(
+            &mut tx,
+            &chv_controlplane_store::RuleUpdateInput {
+                rule_id: common.rule_id,
+                expected_revision: common.expected_revision,
+                name: common.name,
+                enabled: common.enabled,
+                spec,
+                severity: common.severity,
+                for_seconds: common.for_seconds.unwrap_or(300),
+                recovery_seconds: common.recovery_seconds.unwrap_or(120),
+                missing_data,
+                updated_by: claims.username.clone(),
+                now_ms: now_ms(),
+            },
+        )
         .await?;
     // A dimension-match edit changes the incident identity: retire
-    // the old key's active incident (same semantics as delete — a
-    // firing ghost with no recovery path otherwise).
+    // the old key's active incident in the same transaction as the rule
+    // edit and its audit outbox row.
     let mut retired = 0;
     if dedup_key(&old) != dedup_key(&rule) {
         if let Some(incident) = state
             .alert_repo
-            .find_active_incident(&dedup_key(&old))
+            .find_active_incident_in_tx(&mut tx, &dedup_key(&old))
             .await?
         {
-            retired = retire_incident(
+            retired = retire_incident_in_tx(
                 &state,
+                &mut tx,
                 &incident,
                 "rule edited to a different dimension match",
                 now_ms(),
@@ -546,6 +567,7 @@ pub async fn update_rule(
             .await?;
         }
     }
+    commit_adopted_mutation(tx, ticket.as_ref()).await?;
     audit(
         &state,
         claims,
@@ -578,8 +600,9 @@ pub struct DeleteRuleBody {
 /// the transition); a pending one never fired and is deleted like a
 /// pending cleared before its hold. Returns 1 when an incident was
 /// resolved, 0 otherwise.
-async fn retire_incident(
+async fn retire_incident_in_tx(
     state: &AppState,
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     incident: &IncidentRow,
     reason: &str,
     now: i64,
@@ -590,7 +613,8 @@ async fn retire_incident(
         // resolved it: count only what this request actually did.
         let resolved = state
             .alert_repo
-            .resolve_incident(
+            .resolve_incident_in_tx(
+                tx,
                 &incident.alert_id,
                 now,
                 reason,
@@ -600,7 +624,10 @@ async fn retire_incident(
             .await?;
         Ok(usize::from(resolved))
     } else {
-        state.alert_repo.clear_pending(&incident.alert_id).await?;
+        state
+            .alert_repo
+            .clear_pending_in_tx(tx, &incident.alert_id)
+            .await?;
         Ok(0)
     }
 }
@@ -681,33 +708,34 @@ fn resolved_notify_events(
 pub async fn delete_rule(
     State(state): State<AppState>,
     bearer: BearerToken,
+    ticket: AuditTicket,
     Json(body): Json<DeleteRuleBody>,
 ) -> Result<Json<Value>, BffError> {
     let claims = &bearer.0;
+    ticket.set_resource(Some("alert_rule"), Some(&body.rule_id));
+    let now = now_ms();
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE;")
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to begin transaction: {e}")))?;
     state
         .alert_rules
-        .delete(&body.rule_id, body.expected_revision)
+        .delete_in_tx(&mut tx, &body.rule_id, body.expected_revision)
         .await?;
-    // Retire the rule's active incidents: without this they would be
+    // Retire the rule's active incidents in the same transaction as the
+    // delete and its audit outbox row: without this they would be
     // permanent ghosts (firing forever, no recovery path — the rule
     // that could recover them no longer exists).
-    let now = now_ms();
-    let (active, _) = state
+    let active = state
         .alert_repo
-        .list_incidents(
-            &IncidentListFilter {
-                rule_id: Some(body.rule_id.clone()),
-                include_resolved: false,
-                ..Default::default()
-            },
-            MAX_PAGE_SIZE,
-            0,
-        )
+        .list_active_incidents_for_rule_in_tx(&mut tx, &body.rule_id)
         .await?;
     let mut retired = 0;
     for incident in &active {
-        retired += retire_incident(&state, incident, "rule deleted", now).await?;
+        retired += retire_incident_in_tx(&state, &mut tx, incident, "rule deleted", now).await?;
     }
+    commit_adopted_mutation(tx, ticket.as_ref()).await?;
     audit(
         &state,
         claims,
@@ -736,18 +764,29 @@ pub struct AcknowledgeBody {
 pub async fn acknowledge(
     State(state): State<AppState>,
     bearer: BearerToken,
+    ticket: AuditTicket,
     Json(body): Json<AcknowledgeBody>,
 ) -> Result<Json<Value>, BffError> {
     let claims = &bearer.0;
+    ticket.set_resource(Some("incident"), Some(&body.alert_id));
+    let insert = ticket.as_ref().map(|t| t.outbox_insert());
     let acknowledged = state
         .alert_repo
-        .acknowledge_incident(&body.alert_id, &claims.username, now_ms())
+        .acknowledge_incident_with_audit(
+            &body.alert_id,
+            &claims.username,
+            now_ms(),
+            insert.as_ref(),
+        )
         .await?;
     if !acknowledged {
         return Err(BffError::NotFound(format!(
             "no active incident {}",
             body.alert_id
         )));
+    }
+    if insert.is_some() {
+        ticket.mark_committed();
     }
     audit(
         &state,
@@ -777,6 +816,7 @@ pub struct SilenceBody {
 pub async fn silence(
     State(state): State<AppState>,
     bearer: BearerToken,
+    ticket: AuditTicket,
     Json(body): Json<SilenceBody>,
 ) -> Result<Json<Value>, BffError> {
     let claims = &bearer.0;
@@ -814,15 +854,26 @@ pub async fn silence(
             return Err(invalid("send duration_minutes or until_ms".into()));
         }
     };
+    ticket.set_resource(Some("incident"), Some(&body.alert_id));
+    let insert = ticket.as_ref().map(|t| t.outbox_insert());
     let silenced = state
         .alert_repo
-        .silence_incident(&body.alert_id, &claims.username, until_ms, now)
+        .silence_incident_with_audit(
+            &body.alert_id,
+            &claims.username,
+            until_ms,
+            now,
+            insert.as_ref(),
+        )
         .await?;
     if !silenced {
         return Err(BffError::NotFound(format!(
             "no active incident {}",
             body.alert_id
         )));
+    }
+    if insert.is_some() {
+        ticket.mark_committed();
     }
     audit(
         &state,
@@ -850,6 +901,7 @@ pub async fn silence(
 pub async fn test_notification(
     State(state): State<AppState>,
     bearer: BearerToken,
+    ticket: AuditTicket,
 ) -> Result<Json<Value>, BffError> {
     let claims = &bearer.0;
     let Some(channel) = state.notification_channels.test_channel() else {
@@ -873,22 +925,30 @@ pub async fn test_notification(
         now_ms(),
         "/nodes/test",
     );
+    ticket.set_resource(Some("notification"), Some(&event_id));
+    let insert = ticket.as_ref().map(|t| t.outbox_insert());
     state
         .notification_outbox
-        .enqueue(&NotificationEventInput {
-            event_id: event_id.clone(),
-            alert_id: "test".into(),
-            incident_key: "test".into(),
-            event_type: chv_controlplane_store::EVENT_TYPE_TEST.into(),
-            severity: "info".into(),
-            target_kind: "node".into(),
-            target_id: "test".into(),
-            summary,
-            occurred_at_ms: now_ms(),
-            payload,
-            channel: channel.to_string(),
-        })
+        .enqueue_with_audit(
+            &NotificationEventInput {
+                event_id: event_id.clone(),
+                alert_id: "test".into(),
+                incident_key: "test".into(),
+                event_type: chv_controlplane_store::EVENT_TYPE_TEST.into(),
+                severity: "info".into(),
+                target_kind: "node".into(),
+                target_id: "test".into(),
+                summary,
+                occurred_at_ms: now_ms(),
+                payload,
+                channel: channel.to_string(),
+            },
+            insert.as_ref(),
+        )
         .await?;
+    if insert.is_some() {
+        ticket.mark_committed();
+    }
     audit(
         &state,
         claims,

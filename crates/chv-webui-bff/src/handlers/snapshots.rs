@@ -189,6 +189,7 @@ pub async fn create_snapshot(
             .is_some_and(|s| matches!(s, "Running" | "Starting" | "Resuming"));
 
     let snapshot_id = chv_common::gen_resource_id();
+    ticket.set_resource(Some("snapshot"), Some(&snapshot_id));
     let snapshot_path = state
         .agent_runtime_dir
         .join("vms")
@@ -197,6 +198,17 @@ pub async fn create_snapshot(
         .join(&snapshot_id);
     let snapshot_path = snapshot_path.to_string_lossy().to_string();
 
+    // The BFF's tracking row and this request's audit evidence commit in
+    // one transaction before dispatch (#1056). The control-plane operation
+    // acceptance is dispatched without the ticket: the evidence row is
+    // already durable, so a crash at any point after this commit cannot lose
+    // the audit trail, and a definite rejection below deletes the row while
+    // the middleware patches the committed pending row to failed/500.
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE;")
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to begin snapshot create: {e}")))?;
     sqlx::query(
         r#"
         INSERT INTO vm_snapshots
@@ -210,24 +222,26 @@ pub async fn create_snapshot(
     .bind(&description)
     .bind(includes_memory as i64)
     .bind(&snapshot_path)
-    .execute(&state.pool)
+    .execute(&mut *tx)
     .await
     .map_err(|e| BffError::Internal(format!("failed to insert snapshot: {}", e)))?;
+    commit_adopted_mutation(tx, ticket.as_ref()).await?;
 
     // Dispatch snapshot operation through control plane. A failed dispatch must
     // not leave a permanent `creating` zombie (nothing reaps it), but the
     // rollback differs by failure class: only a definite rejection proves the
     // control plane never accepted the mutation. On an ambiguous transport
     // failure (timeout after accept) the agent may still materialize the
-    // artifact, so keep the row — marked `failed` — as the discoverable pointer
-    // to `snapshot_path` for cleanup.
+    // artifact, so keep the row — marked `failed` — along with the committed
+    // outbox row the middleware patches to failed/500 as the discoverable
+    // pointer to `snapshot_path` for cleanup.
     let response = match state
         .mutations
         .snapshot_vm_with_audit(
             vm_id.clone(),
             snapshot_path.clone(),
             claims.sub.clone(),
-            ticket.as_ref(),
+            None,
         )
         .await
     {
@@ -251,13 +265,8 @@ pub async fn create_snapshot(
         }
     };
 
-    // Audit only accepted dispatches. A definite rejection never mutated
-    // anything, so it gets no audit entry. An ambiguous failure may have been
-    // accepted/materialized; its kept `failed` row is the discoverable record
-    // of that attempt instead of an audit entry. (Delete is the mirror image:
-    // it audits after removing the artifact but before deleting the row,
-    // because that removal is a real mutation that must be recorded even if
-    // the row delete then fails.)
+    // Evidence was committed with the row above. Keep the tracing-only
+    // compatibility log; the durable row comes from the outbox.
     crate::audit::log_mutation(&claims.sub, "create_snapshot", "vm", &vm_id);
 
     tracing::info!(
@@ -417,6 +426,7 @@ pub async fn delete_snapshot(
         .and_then(|v| v.as_str())
         .ok_or_else(|| BffError::BadRequest("missing snapshot_id".into()))?
         .to_string();
+    ticket.set_resource(Some("snapshot"), Some(&snapshot_id));
 
     // Fetch the snapshot to get its vm_id and verify it exists before deleting
     let snapshot = sqlx::query_as::<_, SnapshotRow>(
@@ -489,6 +499,7 @@ pub async fn restore_snapshot(
         .and_then(|v| v.as_str())
         .ok_or_else(|| BffError::BadRequest("missing snapshot_id".into()))?
         .to_string();
+    ticket.set_resource(Some("snapshot"), Some(&snapshot_id));
 
     let row = sqlx::query_as::<_, SnapshotRow>(
         r#"

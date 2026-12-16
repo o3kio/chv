@@ -78,6 +78,7 @@ use chv_netbox_adapter::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::audit::{commit_adopted_mutation, AuditTicket};
 use crate::auth::{require_operator_or_admin, BearerToken, Claims, Role};
 use crate::handlers::architectures::{
     enforce_production_guard, get_topology_authorized, parse_id, require_owner_or_admin,
@@ -428,8 +429,28 @@ pub async fn netbox_config_upsert(
     State(state): State<AppState>,
     Json(req): Json<NetboxConfigUpsertRequest>,
 ) -> Result<Json<NetboxConfigResponse>, BffError> {
+    netbox_config_upsert_inner(claims, state, AuditTicket(None), req).await
+}
+
+/// Audited router entry point: config mutation, event, and evidence commit together.
+pub async fn netbox_config_upsert_audited(
+    BearerToken(claims): BearerToken,
+    State(state): State<AppState>,
+    ticket: AuditTicket,
+    Json(req): Json<NetboxConfigUpsertRequest>,
+) -> Result<Json<NetboxConfigResponse>, BffError> {
+    netbox_config_upsert_inner(claims, state, ticket, req).await
+}
+
+async fn netbox_config_upsert_inner(
+    claims: Claims,
+    state: AppState,
+    ticket: AuditTicket,
+    req: NetboxConfigUpsertRequest,
+) -> Result<Json<NetboxConfigResponse>, BffError> {
     require_operator_or_admin(&claims)?;
     let id = parse_id(&req.id)?;
+    ticket.set_resource(Some("netbox_config"), Some(id.as_str()));
     let role = Role::parse(&claims.role).ok_or_else(|| {
         BffError::Internal("operator middleware passed but role string is unparseable".into())
     })?;
@@ -512,19 +533,27 @@ pub async fn netbox_config_upsert(
         .token
         .as_deref()
         .is_some_and(|token| !token.trim().is_empty());
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE;")
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to begin transaction: {e}")))?;
     let config = state
         .netbox_config
-        .upsert(NetboxProjectionConfigUpsertInput {
-            architecture_id: id.clone(),
-            endpoint: req.endpoint.trim().to_string(),
-            // None/empty keeps the existing secret (store normalizes).
-            token: req.token,
-            token_secret_ref: req.token_secret_ref.clone(),
-            retention_policy: retention,
-            enable_post_apply: req.enable_post_apply,
-            custom_field_prefix,
-            site_name: req.site_name.clone(),
-        })
+        .upsert_in_tx(
+            &mut tx,
+            NetboxProjectionConfigUpsertInput {
+                architecture_id: id.clone(),
+                endpoint: req.endpoint.trim().to_string(),
+                // None/empty keeps the existing secret (store normalizes).
+                token: req.token,
+                token_secret_ref: req.token_secret_ref.clone(),
+                retention_policy: retention,
+                enable_post_apply: req.enable_post_apply,
+                custom_field_prefix,
+                site_name: req.site_name.clone(),
+            },
+        )
         .await
         .map_err(|e| match e {
             // Create-without-token: the store refuses because the
@@ -580,8 +609,9 @@ pub async fn netbox_config_upsert(
             changed.push("created");
         }
     }
-    emit_netbox_event(
+    emit_netbox_event_on_tx(
         &state,
+        &mut tx,
         &claims,
         EVENT_NETBOX_CONFIG_UPDATED,
         EventSeverity::Info,
@@ -593,6 +623,8 @@ pub async fn netbox_config_upsert(
         }),
     )
     .await;
+    ticket.set_resource(Some("netbox_config"), Some(id.as_str()));
+    commit_adopted_mutation(tx, ticket.as_ref()).await?;
 
     Ok(Json(NetboxConfigResponse::from(config)))
 }
@@ -612,8 +644,28 @@ pub async fn netbox_config_delete(
     State(state): State<AppState>,
     Json(req): Json<NetboxConfigDeleteRequest>,
 ) -> Result<Json<NetboxConfigDeleteResponse>, BffError> {
+    netbox_config_delete_inner(claims, state, AuditTicket(None), req).await
+}
+
+/// Audited router entry point: delete, event, and evidence commit together.
+pub async fn netbox_config_delete_audited(
+    BearerToken(claims): BearerToken,
+    State(state): State<AppState>,
+    ticket: AuditTicket,
+    Json(req): Json<NetboxConfigDeleteRequest>,
+) -> Result<Json<NetboxConfigDeleteResponse>, BffError> {
+    netbox_config_delete_inner(claims, state, ticket, req).await
+}
+
+async fn netbox_config_delete_inner(
+    claims: Claims,
+    state: AppState,
+    ticket: AuditTicket,
+    req: NetboxConfigDeleteRequest,
+) -> Result<Json<NetboxConfigDeleteResponse>, BffError> {
     require_operator_or_admin(&claims)?;
     let id = parse_id(&req.id)?;
+    ticket.set_resource(Some("netbox_config"), Some(id.as_str()));
     let role = Role::parse(&claims.role).ok_or_else(|| {
         BffError::Internal("operator middleware passed but role string is unparseable".into())
     })?;
@@ -623,14 +675,20 @@ pub async fn netbox_config_delete(
     require_owner_or_admin(&claims, topo.owner_user_id.as_deref())?;
     enforce_production_guard(topo.environment.as_deref(), role)?;
 
-    let deleted = state.netbox_config.delete(&id).await?;
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE;")
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to begin transaction: {e}")))?;
+    let deleted = state.netbox_config.delete_in_tx(&mut tx, &id).await?;
     if !deleted {
         return Err(BffError::NetboxNotConfigured {
             architecture_id: id.to_string(),
         });
     }
-    emit_netbox_event(
+    emit_netbox_event_on_tx(
         &state,
+        &mut tx,
         &claims,
         EVENT_NETBOX_CONFIG_UPDATED,
         EventSeverity::Info,
@@ -640,6 +698,8 @@ pub async fn netbox_config_delete(
         }),
     )
     .await;
+    ticket.set_resource(Some("netbox_config"), Some(id.as_str()));
+    commit_adopted_mutation(tx, ticket.as_ref()).await?;
     Ok(Json(NetboxConfigDeleteResponse { deleted: true }))
 }
 
@@ -670,8 +730,29 @@ pub async fn netbox_dry_run(
     State(state): State<AppState>,
     Json(req): Json<NetboxConfigGetRequest>,
 ) -> Result<Json<NetboxDryRunResponse>, BffError> {
+    netbox_dry_run_inner(claims, state, AuditTicket(None), req).await
+}
+
+/// Audited router entry point: the synchronous dry-run persists only an
+/// audit event row, committed together with its audit outbox evidence.
+pub async fn netbox_dry_run_audited(
+    BearerToken(claims): BearerToken,
+    State(state): State<AppState>,
+    ticket: AuditTicket,
+    Json(req): Json<NetboxConfigGetRequest>,
+) -> Result<Json<NetboxDryRunResponse>, BffError> {
+    netbox_dry_run_inner(claims, state, ticket, req).await
+}
+
+async fn netbox_dry_run_inner(
+    claims: Claims,
+    state: AppState,
+    ticket: AuditTicket,
+    req: NetboxConfigGetRequest,
+) -> Result<Json<NetboxDryRunResponse>, BffError> {
     require_operator_or_admin(&claims)?;
     let id = parse_id(&req.id)?;
+    ticket.set_resource(Some("architecture"), Some(id.as_str()));
     tracing::info!(architecture_id = %id, actor = %claims.sub, "netbox_dry_run");
 
     get_topology_authorized(&state, &claims, &id).await?;
@@ -748,8 +829,15 @@ pub async fn netbox_dry_run(
     // persists no run row (the sync dry-run writes nothing), so
     // run_id is null, and the only way in is the API, hence trigger
     // "manual".
-    emit_netbox_event(
+    let summary_value = serde_json::to_value(plan.summary)?;
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE;")
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to begin transaction: {e}")))?;
+    emit_netbox_event_on_tx(
         &state,
+        &mut tx,
         &claims,
         EVENT_NETBOX_DRY_RUN,
         EventSeverity::Info,
@@ -757,10 +845,12 @@ pub async fn netbox_dry_run(
             "architecture_id": id.as_str(),
             "run_id": serde_json::Value::Null,
             "trigger": "manual",
-            "summary": serde_json::to_value(plan.summary)?,
+            "summary": summary_value,
         }),
     )
     .await;
+    ticket.set_resource(Some("architecture"), Some(id.as_str()));
+    commit_adopted_mutation(tx, ticket.as_ref()).await?;
 
     Ok(Json(NetboxDryRunResponse { plan }))
 }
@@ -789,6 +879,25 @@ pub async fn netbox_export(
     State(state): State<AppState>,
     Json(req): Json<NetboxExportRequest>,
 ) -> Result<Json<NetboxExportResponse>, BffError> {
+    netbox_export_inner(claims, state, AuditTicket(None), req).await
+}
+
+/// Audited router entry point: run creation and evidence commit together.
+pub async fn netbox_export_audited(
+    BearerToken(claims): BearerToken,
+    State(state): State<AppState>,
+    ticket: AuditTicket,
+    Json(req): Json<NetboxExportRequest>,
+) -> Result<Json<NetboxExportResponse>, BffError> {
+    netbox_export_inner(claims, state, ticket, req).await
+}
+
+async fn netbox_export_inner(
+    claims: Claims,
+    state: AppState,
+    ticket: AuditTicket,
+    req: NetboxExportRequest,
+) -> Result<Json<NetboxExportResponse>, BffError> {
     require_operator_or_admin(&claims)?;
     let id = parse_id(&req.id)?;
     let role = Role::parse(&claims.role).ok_or_else(|| {
@@ -813,17 +922,25 @@ pub async fn netbox_export(
 
     let run_id = NetboxProjectionRunId::new(chv_common::gen_resource_id())
         .map_err(|e| BffError::Internal(format!("failed to mint netbox run id: {e}")))?;
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE;")
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to begin transaction: {e}")))?;
     let run = state
         .netbox_runs
-        .create(NetboxProjectionRunCreateInput {
-            id: run_id,
-            architecture_id: id.clone(),
-            architecture_version_id: version_id,
-            trigger_kind: NetboxProjectionTrigger::Manual,
-            mode: NetboxProjectionMode::Export,
-            plan_json: None,
-            requested_by: Some(claims.sub.clone()),
-        })
+        .create_in_tx(
+            &mut tx,
+            NetboxProjectionRunCreateInput {
+                id: run_id.clone(),
+                architecture_id: id.clone(),
+                architecture_version_id: version_id,
+                trigger_kind: NetboxProjectionTrigger::Manual,
+                mode: NetboxProjectionMode::Export,
+                plan_json: None,
+                requested_by: Some(claims.sub.clone()),
+            },
+        )
         .await
         .map_err(|e| match e {
             // The one-active partial unique index: another queued or
@@ -854,6 +971,9 @@ pub async fn netbox_export(
             }
             other => other.into(),
         })?;
+
+    ticket.set_resource(Some("netbox_run"), Some(run.id.as_str()));
+    commit_adopted_mutation(tx, ticket.as_ref()).await?;
 
     tracing::info!(
         architecture_id = %id,
@@ -936,6 +1056,25 @@ pub async fn netbox_runs_retry(
     State(state): State<AppState>,
     Json(req): Json<NetboxRunRetryRequest>,
 ) -> Result<Json<NetboxRunRetryResponse>, BffError> {
+    netbox_runs_retry_inner(claims, state, AuditTicket(None), req).await
+}
+
+/// Audited router entry point: requeue, event, and evidence commit together.
+pub async fn netbox_runs_retry_audited(
+    BearerToken(claims): BearerToken,
+    State(state): State<AppState>,
+    ticket: AuditTicket,
+    Json(req): Json<NetboxRunRetryRequest>,
+) -> Result<Json<NetboxRunRetryResponse>, BffError> {
+    netbox_runs_retry_inner(claims, state, ticket, req).await
+}
+
+async fn netbox_runs_retry_inner(
+    claims: Claims,
+    state: AppState,
+    ticket: AuditTicket,
+    req: NetboxRunRetryRequest,
+) -> Result<Json<NetboxRunRetryResponse>, BffError> {
     require_operator_or_admin(&claims)?;
     let id = parse_id(&req.id)?;
     let role = Role::parse(&claims.role).ok_or_else(|| {
@@ -952,12 +1091,18 @@ pub async fn netbox_runs_retry(
 
     let run_id = NetboxProjectionRunId::new(req.run_id.clone())
         .map_err(|e| BffError::BadRequest(format!("invalid run id: {e}")))?;
+    ticket.set_resource(Some("netbox_run"), Some(run_id.as_str()));
     tracing::info!(architecture_id = %id, run_id = %run_id, actor = %claims.sub, "netbox_runs_retry");
 
     let run = load_run_for_architecture(&state, &id, &run_id).await?;
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE;")
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to begin transaction: {e}")))?;
     let requeued = state
         .netbox_runs
-        .requeue(&run.id)
+        .requeue_in_tx(&mut tx, &run.id)
         .await
         .map_err(|e| match e {
             StoreError::Conflict { reason, .. } => BffError::ProjectionRunNotRetryable {
@@ -967,8 +1112,9 @@ pub async fn netbox_runs_retry(
             other => other.into(),
         })?;
 
-    emit_netbox_event(
+    emit_netbox_event_on_tx(
         &state,
+        &mut tx,
         &claims,
         EVENT_NETBOX_EXPORT_RETRIED,
         EventSeverity::Info,
@@ -979,6 +1125,8 @@ pub async fn netbox_runs_retry(
         }),
     )
     .await;
+    ticket.set_resource(Some("netbox_run"), Some(run_id.as_str()));
+    commit_adopted_mutation(tx, ticket.as_ref()).await?;
     Ok(Json(NetboxRunRetryResponse {
         run_id: requeued.id.into_inner(),
         status: "queued".to_string(),
@@ -1312,12 +1460,12 @@ fn parse_json_or_raw(raw: Option<&str>) -> Option<Value> {
 }
 
 /// Append a NetBox projection audit event (`EventType::Audit`, message
-/// = the event name, details = structured secret-free JSON). Best
-/// effort: the mutated/enqueued state is the source of truth, and a
-/// broken events table must not fail the request — the worker follows
-/// the same swallow-and-log policy.
-async fn emit_netbox_event(
+/// = the event name, details = structured secret-free JSON) on the
+/// mutation transaction. A broken event write is logged but does not
+/// block the core mutation/audit outbox commit (worker-parity).
+async fn emit_netbox_event_on_tx(
     state: &AppState,
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     claims: &Claims,
     event_name: &str,
     severity: EventSeverity,
@@ -1337,7 +1485,7 @@ async fn emit_netbox_event(
         message: event_name.to_string(),
         details: Some(details.to_string()),
     };
-    if let Err(e) = state.event_repo.append(&input).await {
+    if let Err(e) = state.event_repo.append_on_tx(tx, &input).await {
         tracing::warn!(
             event = event_name,
             error = %e,

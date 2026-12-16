@@ -2,7 +2,7 @@ use axum::{extract::State, response::Json};
 use serde_json::{json, Value};
 use std::path::Path;
 
-use crate::audit::AuditTicket;
+use crate::audit::{commit_adopted_mutation, AuditTicket};
 use crate::auth::{require_admin, require_operator_or_admin, BearerToken};
 use crate::router::AppState;
 use crate::BffError;
@@ -457,6 +457,7 @@ pub async fn mutate_node(
         .and_then(|v| v.as_str())
         .ok_or_else(|| BffError::BadRequest("missing node_id".into()))?
         .to_string();
+    ticket.set_resource(Some("node"), Some(&node_id));
 
     let action = payload
         .get("action")
@@ -536,10 +537,29 @@ pub async fn mutate_node(
 pub async fn enroll_node(
     BearerToken(claims): BearerToken,
     State(state): State<AppState>,
+    ticket: AuditTicket,
 ) -> Result<Json<Value>, BffError> {
     require_admin(&claims)?;
     let cache_path = Path::new("/var/lib/chv/cache/agent-cache.json");
     let cache_existed = cache_path.exists();
+
+    // The cache-file removal is a local operational side effect that cannot
+    // join a SQLite transaction. Commit the request's audit evidence first
+    // (with the bootstrap-token readiness check), then perform the removal:
+    // a crash after the commit cannot lose the request's audit row, and a
+    // removal failure is patched onto the pending outbox row by the
+    // middleware as a failed outcome.
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE;")
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to begin enrollment audit tx: {e}")))?;
+    let token_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM bootstrap_tokens WHERE used_at IS NULL")
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| BffError::Internal(format!("failed to check bootstrap tokens: {}", e)))?;
+    commit_adopted_mutation(tx, ticket.as_ref()).await?;
 
     if cache_existed {
         match tokio::fs::remove_file(cache_path).await {
@@ -552,13 +572,6 @@ pub async fn enroll_node(
             }
         }
     }
-
-    // Also ensure a bootstrap token exists in the DB for the agent to consume
-    let token_count: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM bootstrap_tokens WHERE used_at IS NULL")
-            .fetch_one(&state.pool)
-            .await
-            .map_err(|e| BffError::Internal(format!("failed to check bootstrap tokens: {}", e)))?;
 
     let token_ready = token_count > 0;
 
@@ -601,6 +614,7 @@ pub async fn enroll_node(
 pub async fn revoke_node_certificate(
     BearerToken(claims): BearerToken,
     State(state): State<AppState>,
+    ticket: AuditTicket,
     Json(payload): Json<Value>,
 ) -> Result<Json<Value>, BffError> {
     require_admin(&claims)?;
@@ -613,6 +627,7 @@ pub async fn revoke_node_certificate(
         .ok_or_else(|| BffError::BadRequest("node_id is required".into()))?;
     let node_id = NodeId::new(node_id_text.to_string())
         .map_err(|e| BffError::BadRequest(format!("invalid node_id: {e}")))?;
+    ticket.set_resource(Some("node"), Some(node_id.as_str()));
 
     let reason = payload
         .get("reason")
@@ -682,16 +697,23 @@ pub async fn revoke_node_certificate(
             ))
         })?;
 
+        let insert = ticket.as_ref().map(|t| t.outbox_insert());
         let outcome = repo
-            .revoke_node_certificate_serial(&RevokeCertificateInput {
-                certificate_serial: &certificate_serial,
-                node_id: node_id.as_str(),
-                reason,
-                revoked_by: Some(claims.username.as_str()),
-                revoked_at: None,
-                expires_at,
-            })
+            .revoke_node_certificate_serial_with_audit(
+                &RevokeCertificateInput {
+                    certificate_serial: &certificate_serial,
+                    node_id: node_id.as_str(),
+                    reason,
+                    revoked_by: Some(claims.username.as_str()),
+                    revoked_at: None,
+                    expires_at,
+                },
+                insert.as_ref(),
+            )
             .await?;
+        if insert.is_some() {
+            ticket.mark_committed();
+        }
         let newly_revoked: Vec<String> = if outcome.already_revoked {
             Vec::new()
         } else {
@@ -741,15 +763,20 @@ pub async fn revoke_node_certificate(
         )));
     }
 
+    let insert = ticket.as_ref().map(|t| t.outbox_insert());
     let outcome = repo
-        .revoke_node_identities(
+        .revoke_node_identities_with_audit(
             node_id.as_str(),
             reason,
             Some(claims.username.as_str()),
             None,
             expires_at,
+            insert.as_ref(),
         )
         .await?;
+    if insert.is_some() {
+        ticket.mark_committed();
+    }
     let already_revoked = outcome.newly_revoked.is_empty();
 
     // One audit event per newly denied serial: the journal names every
