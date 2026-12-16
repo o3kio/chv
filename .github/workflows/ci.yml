@@ -177,12 +177,14 @@ jobs:
           python3 -c 'import yaml; print("PyYAML", yaml.__version__)'
 
       - name: Release guard script tests
-        # Unit tests for scripts/check-rc-drift.sh, the final-RC drift gate
-        # release.yml enforces on stable tags. Builds throwaway git repos, so
-        # it needs no tags from this checkout. The count assertion stops an
-        # emptied or renamed test module from "passing" with zero tests.
+        # Unit tests for scripts/check-rc-drift.sh (the final-RC drift gate
+        # release.yml enforces on stable tags) and the frozen release-branch
+        # policy (#1046: branch derivation/cut/check, drift containment, and
+        # workflow wiring). Builds throwaway git repos, so it needs no tags
+        # from this checkout. The count assertion stops an emptied or renamed
+        # test module from "passing" with zero tests.
         run: |
-          if ! output="$(python3 -B -m unittest tests/test_check_rc_drift.py 2>&1)"; then
+          if ! output="$(python3 -B -m unittest tests/test_check_rc_drift.py tests/test_release_branch.py 2>&1)"; then
             printf '%s\n' "$output"
             exit 1
           fi

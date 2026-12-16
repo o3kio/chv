@@ -40,6 +40,16 @@
 #   --require-base      Exit 2 when no release-candidate tag can be found.
 #                       The release workflow sets this for stable tags: a
 #                       stable release must be promoted from a qualified RC.
+#   --release-branch <name>
+#                       Require both --head and the RC base tag to be contained
+#                       in the frozen release branch <name> (for example
+#                       release/0.4 for v0.4.0). Resolves refs/heads/<name> or
+#                       refs/remotes/<remote>/<name>.
+#   --require-release-branch
+#                       Derive release/<major>.<minor> from --base-prefix (or
+#                       --base) and apply the same containment check. The
+#                       release workflow and `make check-rc-drift` set this so
+#                       RC/stable gating targets the release branch, not main.
 #   -h, --help          Show this help.
 #
 # Exit codes:
@@ -65,6 +75,8 @@ HEAD_REF="HEAD"
 REPO_ROOT="$PROJECT_ROOT"
 STRICT=0
 REQUIRE_BASE=0
+RELEASE_BRANCH=""
+REQUIRE_RELEASE_BRANCH=0
 EXTRA_ALLOW=()
 
 usage() {
@@ -122,6 +134,16 @@ while [ "$#" -gt 0 ]; do
             REQUIRE_BASE=1
             shift
             ;;
+        --release-branch)
+            [ "$#" -ge 2 ] || die "--release-branch needs a value"
+            [ -n "$2" ] || die "--release-branch needs a non-empty branch name"
+            RELEASE_BRANCH="$2"
+            shift 2
+            ;;
+        --require-release-branch)
+            REQUIRE_RELEASE_BRANCH=1
+            shift
+            ;;
         -h|--help)
             usage
             exit 0
@@ -170,7 +192,7 @@ stable tag may only add documentation and CHANGELOG.md on top of the final RC
 so the tested artifacts and the published artifact share product code.
 
 Cut and qualify an RC first, then promote it. Re-run this gate afterwards:
-  ./scripts/check-rc-drift.sh --base-prefix ${BASE_PREFIX:-vX.Y.Z} --head ${HEAD_REF} --strict
+  ./scripts/check-rc-drift.sh --base-prefix ${BASE_PREFIX:-vX.Y.Z} --head ${HEAD_REF} --require-release-branch --strict
 EOF
         exit 2
     fi
@@ -186,6 +208,25 @@ git -C "$REPO_ROOT" rev-parse --verify --quiet "${BASE}^{commit}" >/dev/null \
     || die "cannot resolve RC tag '${BASE}' (shallow clone? fetch tags with: git fetch --tags --force)"
 
 BASE_SHA="$(git -C "$REPO_ROOT" rev-parse --short "${BASE}^{commit}")"
+
+# A stable candidate must live on the frozen release branch, not main. The
+# check covers both the candidate being tagged and the RC base it is promoted
+# from, so a newer RC cut on main cannot become the comparison point.
+if [ "$REQUIRE_RELEASE_BRANCH" -eq 1 ] && [ -z "$RELEASE_BRANCH" ]; then
+    BRANCH_SOURCE="${BASE_PREFIX:-$BASE}"
+    BRANCH_HELPER="${SCRIPT_DIR}/release/check-release-branch.sh"
+    [ -x "$BRANCH_HELPER" ] || die "missing release-branch helper: ${BRANCH_HELPER}"
+    RELEASE_BRANCH="$("$BRANCH_HELPER" name "$BRANCH_SOURCE")" || exit 2
+fi
+if [ -n "$RELEASE_BRANCH" ]; then
+    BRANCH_SOURCE="${BASE_PREFIX:-$BASE}"
+    BRANCH_HELPER="${SCRIPT_DIR}/release/check-release-branch.sh"
+    [ -x "$BRANCH_HELPER" ] || die "missing release-branch helper: ${BRANCH_HELPER}"
+    "$BRANCH_HELPER" check --version "$BRANCH_SOURCE" --head "$BASE" \
+        --branch "$RELEASE_BRANCH" --repo "$REPO_ROOT" || exit $?
+    "$BRANCH_HELPER" check --version "$BRANCH_SOURCE" --head "$HEAD_REF" \
+        --branch "$RELEASE_BRANCH" --repo "$REPO_ROOT" || exit $?
+fi
 
 # Default allowlist: documentation and the changelog only. Anything else is
 # product or release engineering that the final RC did not exercise.
@@ -234,6 +275,9 @@ print_summary() {
     printf 'RC drift check\n'
     printf '  base:  %s (%s)\n' "$BASE" "$BASE_SHA"
     printf '  head:  %s (%s)\n' "$HEAD_REF" "$HEAD_SHA"
+    if [ -n "$RELEASE_BRANCH" ]; then
+        printf '  release branch: %s\n' "$RELEASE_BRANCH"
+    fi
     printf '  files: %d changed, %d allowlisted, %d non-documentation\n' \
         "$TOTAL" "$ALLOWED" "$DRIFT"
 }
@@ -248,8 +292,8 @@ write_step_summary() {
         printf '| Non-documentation paths | %d |\n\n' "$DRIFT"
         if [ "$DRIFT" -gt 0 ]; then
             printf 'The final-RC delta gate allows only `docs/` and `CHANGELOG.md`.\n'
-            printf 'Cut a new release candidate and re-qualify it, or move this work\n'
-            printf 'off the stable-prep branch.\n\n'
+            printf 'Cut a new release candidate from this tree and re-qualify it,\n'
+            printf 'or keep these changes off the frozen release branch.\n\n'
             printf '<details><summary>Offending paths</summary>\n\n'
             limit=50
             i=0
@@ -298,7 +342,7 @@ no rc lane, post-publication lane, or field day exercised.
 Do one of:
   1. cut a new release candidate from this tree and re-run the qualification
      and field drills, or
-  2. move these changes off the stable-prep branch and tag stable from the
+  2. move these changes off the frozen release branch and tag stable from the
      final-RC product code plus documentation.
 
 See docs/plans/2026-11-05-v0.4.0-field-qualification.md §7 and

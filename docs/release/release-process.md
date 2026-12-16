@@ -9,12 +9,100 @@ This document describes how CHV release candidates and stable releases are built
 | **Stable** | `vX.Y.Z` | `v<version>` | Full release | `stable` |
 | **RC** | `vX.Y.Z-rc.N` | `v<version>-rc.1` | Pre-release | `rc` |
 
+## Frozen release branches
+
+RCs and stable tags are cut from a frozen branch named
+`release/<major>.<minor>` (`v0.4.0` → **`release/0.4`**), never from `main`.
+This keeps an open 21–30 day Stage C field window valid while cluster-1.0 /
+E-epic product work continues on `main`. Only blocker-class fixes and
+explicitly classified lane-only cosmetic/docs changes are backported from
+`main` to the release branch, and every backport records an explicit decision
+on whether it restarts the window. Policy: #1046.
+
+### Cut and maintain the branch
+
+Prepare the candidate on `main` (version bump, changelog, any pre-cut
+screenshots), then cut the release branch once from that candidate commit:
+the next RC or final candidate, not an arbitrary older commit. For the current
+line the cut point is the prepared `v0.4.0-rc.20` candidate commit.
+
+```bash
+# Once per minor line (do not tag main first).
+./scripts/release/cut-release-branch.sh --from <candidate-commit> --push
+
+# Inspect / verify the frozen branch.
+./scripts/release/check-release-branch.sh name v0.4.0-rc.20    # release/0.4
+./scripts/release/check-release-branch.sh check \
+  --version v0.4.0-rc.20 --head v0.4.0-rc.20
+make release-branch-check
+```
+
+The cut script derives the branch from `VERSION` at the cut point and refuses
+to move an existing release branch to another commit. Do not force-push or
+retag the branch; cut a new `rc.N` on the same branch instead. Historical
+per-RC branches (`release/v0.4.0-rc.*`) and pre-policy tags are historical,
+unguarded, and left as they are; they are not targets of this policy.
+
+### Backport rules and window-restart classes
+
+`main` continues product development without restriction. A change enters
+`release/<major>.<minor>` only as a minimal backport (cherry-pick from `main`
+or the smallest equivalent fix), never by merging `main` wholesale. Each
+backport PR/commit must state the fix class, changed paths, lanes re-run, and
+an explicit **Window restart: yes/no** decision with rationale; a backport
+without that decision is not mergeable.
+
+| Fix class | Examples | Backport? | Candidate / lanes | Stage C window |
+|---|---|---|---|---|
+| **Blocker — data loss / integrity** | Clean-install, upgrade, or removal loses/corrupts acknowledged writes, migrations, package/authority state, or identity data | Yes, blocker-only | New `rc.N`; exact-tag real-KVM 6/6 + fresh-host 4/4 on the new tag; update RC support matrix | **Restart** the 21–30 day window from a clean install of the new `rc.N` |
+| **Blocker — lifecycle authority / state truth** | VM lifecycle authority (start/stop/delete vs VMM truth), guest boot/NIC/DHCP path, agent/nwd recovery, upgrade/uninstall safety, shipped security blocker | Yes, blocker-only | New `rc.N`; exact-tag real-KVM 6/6 + fresh-host 4/4 on the new tag; update RC support matrix | **Restart** the window from a clean install of the new `rc.N` |
+| **Installer / packaging cosmetic** | Help/error copy, progress/log wording, package description/metadata that do not change install/removal/upgrade/runtime semantics | Yes, with explicit decision | New `rc.N`; re-run affected exact-tag lane(s): fresh-host for installer/package, KVM too if any runtime path changed | **Explicit decision:** no restart only when runtime/lifecycle/install behavior is unchanged and the rationale is recorded; otherwise restart |
+| **Docs / support matrix / changelog** | `docs/**`, `CHANGELOG.md`, release notes, support matrix | Yes, docs-only | No new RC when applied after the final RC (stable-prep docs-only delta); if a new tag is cut, re-run affected exact-tag lanes | **No restart**; only `docs/**` + `CHANGELOG.md` may differ from the final RC at the stable tag |
+| **Everything else** | Features, refactors, dependency/toolchain churn, cluster-1.0 / E-epic work | **No** — stays on `main` for the next release line | None for this line | Does not move the release branch or invalidate the window |
+
+### Exact-tag lanes and support matrix target
+
+Exact-tag qualification and the support matrix target `release/<major>.<minor>`:
+
+- Dispatch the lanes on the **exact tag** from the release branch
+  (`gh workflow run ... --ref v<version>-rc.N -f lane=full`). Tags cut under
+  this policy carry the release-branch guard in their qualification workflows;
+  each run refreshes `origin/release/<major>.<minor>` and fails closed if the
+  tag is not contained in it. Scheduled `main` nightly runs are not exact-tag
+  evidence.
+- Pre-policy tags are historical and **unguarded**: their tagged qualification
+  workflows predate the guard and are not rewritten, so dispatching
+  `v0.4.0-rc.19` on itself still runs its old unguarded workflow. Such a run
+  is not policy-compliant exact-tag evidence and does not constitute a new
+  qualification. The current `release.yml` itself fails closed when it checks
+  out a pre-policy tag because that tagged tree lacks
+  `scripts/release/check-release-branch.sh` (and pre-gate stable trees also
+  lack `scripts/check-rc-drift.sh`).
+- Write the support matrix on the release branch as
+  `docs/release/v<version>-rc.N-support-matrix.md` (for the current line:
+  `docs/release/v0.4.0-rc.20-support-matrix.md` on `release/0.4`). It may be
+  part of the docs-only stable-prep commit after the final RC.
+- Record evidence against the exact tag; never transfer evidence between
+  candidates. `main` merges do not invalidate the release branch's window.
+
+### Stable-prep docs-only rule
+
+The final-RC drift boundary still applies, now on the release branch: between
+the final qualified `v<version>-rc.N` and the stable tag `v<version>`, only
+`docs/**` and `CHANGELOG.md` may differ. Both the final RC and the stable tag
+must be contained in `release/<major>.<minor>`. `make check-rc-drift` and
+`release.yml` enforce the drift gate and branch containment; there is no skip
+flag. After publication, carry the docs/changelog updates back to `main` as a
+docs-only change (never merge the release branch wholesale).
+
 ## Preparing a release
 
 Everything in this section happens **before** the final release candidate is
-cut. After that tag exists, only `docs/**` and `CHANGELOG.md` may change — the
-version bump and the source edits belong inside the candidate, and the
-final-RC drift gate rejects a stable-prep tree that touches anything else.
+cut, on `main` before the frozen release branch is cut (or as a backport on the
+release branch when a later `rc.N` is needed). After the final RC tag exists,
+only `docs/**` and `CHANGELOG.md` may change — the version bump and source
+edits belong inside the candidate, and the final-RC drift gate rejects a
+stable-prep tree that touches anything else.
 
 ### 1. Version bump
 
@@ -99,6 +187,11 @@ build; include `docs/assets/readme/` in the release commit when it changed.
 
 ### 5. Commit and push
 
+For the first candidate of a release line, commit the prepared candidate on
+`main`, push it, and then cut `release/<major>.<minor>` at that commit using
+the frozen-release-branch procedure above. Later candidates are backports on
+the release branch; do not tag `main`.
+
 ```bash
 git add VERSION Cargo.toml ui/package.json CHANGELOG.md
 # Also stage the screenshots and provenance when step 4 republished them
@@ -113,27 +206,43 @@ Releases are created exclusively from git tags. Pushing a tag triggers `.github/
 
 ### Cut a release candidate
 
-```bash
-# Ensure main is in the desired state
-git checkout main
-git pull origin main
+Release candidates are cut from `release/<major>.<minor>`, never `main`. Cut
+the branch first if this is the first RC of a minor line (see [Frozen release
+branches](#frozen-release-branches)).
 
-# Create and push the annotated, signed RC tag (`protect-main` requires
-# signed commits and the field plan requires a verified signed tag)
+```bash
+# Switch to the frozen release branch (for v0.4.x: release/0.4).
+git fetch origin release/0.4
+git switch release/0.4        # or: git switch --create release/0.4 --track origin/release/0.4
+git pull --ff-only origin release/0.4
+
+# Verify the revision belongs to the release branch, then create and push the
+# annotated, signed RC tag (`protect-main` requires signed commits and the
+# field plan requires a verified signed tag).
+./scripts/release/check-release-branch.sh check --version v<version>-rc.1
 git tag -s -m "CHV v<version>-rc.1" v<version>-rc.1
 git push origin v<version>-rc.1
 ```
 
+For a backport candidate, cherry-pick the approved blocker/cosmetic fix onto
+`release/<major>.<minor>` first (with the recorded window-restart decision),
+then tag the new `rc.N` from that branch.
+
 The workflow performs the following steps:
 1. Verify the checked-out tree is the tag being released
-2. Build release binaries and UI
-3. Build `.deb` and `.rpm` packages
-4. Run package smoke and lifecycle tests
-5. Sign checksums (required for stable; optional for an RC unless
+2. Verify the release tag is contained in the derived frozen release branch
+3. Build release binaries and UI
+4. Build `.deb` and `.rpm` packages
+5. Run package smoke and lifecycle tests
+6. Sign checksums (required for stable; optional for an RC unless
    `CHV_REQUIRE_SIGNING=1`)
-6. Generate SBOM and build provenance attestation
-7. Create a GitHub **pre-release** with `make_latest=false`
-8. Publish to the RC package repository (if configured)
+7. Generate SBOM and build provenance attestation
+8. Create a GitHub **pre-release** with `make_latest=false`
+9. Publish to the RC package repository (if configured)
+
+Qualification lanes are dispatched on this exact tag
+(`--ref v<version>-rc.N`), which must be on the release branch; see
+[Exact-tag lanes and support matrix target](#exact-tag-lanes-and-support-matrix-target).
 
 ### Test the RC
 
@@ -151,35 +260,43 @@ sudo dpkg -i chv-controlplane_<version>.rc.1_amd64.deb ...
 make package-smoke-deb
 ```
 
-If issues are found, fix them on `main`, bump the RC number, and retag:
+If issues are found, fix them on `main`, classify the fix against the
+backport/window-restart table, and backport it to `release/<major>.<minor>`
+only when allowed. Tag the next RC number from the release branch:
 
 ```bash
+git switch release/0.4
+git pull --ff-only origin release/0.4
+# cherry-pick the approved backport here if it is not already on the branch
 git tag -s -m "CHV v<version>-rc.2" v<version>-rc.2
 git push origin v<version>-rc.2
 ```
 
 ### Promote RC to stable
 
-Once the RC is validated, promote it to stable by tagging the same product
-code without the RC suffix. A stable-prep commit may add documentation and the
-changelog; nothing else. Branch from the final qualified RC, not from `main`:
-`main` may have moved during the field window, and the gate will (correctly)
-refuse such a tree.
+Once the RC is validated, promote it to stable on the frozen release branch
+by tagging the same product code without the RC suffix. A stable-prep commit
+may add documentation, the support matrix, and the changelog; nothing else.
+Prepare it on `release/<major>.<minor>` (branch/PR into the release branch if
+review is needed), never from `main`: `main` may have moved during the field
+window, and both the branch check and the gate will (correctly) refuse such a
+tree.
 
 ```bash
-# Cut the stable-prep branch from the final qualified RC tag.
+# Work on the frozen release branch at/after the final qualified RC.
 git fetch --tags origin
-git switch --create stable/v<version> v<version>-rc.N
+git switch release/0.4
+git pull --ff-only origin release/0.4
 
-# Stable-prep commit: docs/** and CHANGELOG.md only. Required in practice:
-# the dated `[<version>]` changelog section lives here, and the workflow
-# refuses a stable tag without it.
-# The gate must pass before the tag is pushed.
+# Stable-prep commit on release/0.4: docs/** and CHANGELOG.md only. Required
+# in practice: the dated `[<version>]` changelog section and support matrix
+# land here, and the workflow refuses a stable tag without the changelog.
+# The gate checks both the candidate and the final RC are on release/0.4.
 make check-rc-drift
 
-# Tag the stable-prep commit. Never tag the RC commit itself: the release
-# workflow requires a `[<version>]` changelog section, which only the
-# stable-prep commit carries.
+# Tag the stable-prep commit on the release branch. Never tag the RC commit
+# itself: the release workflow requires a `[<version>]` changelog section,
+# which only the stable-prep commit carries.
 git tag -s -m "CHV v<version>" v<version>
 git push origin v<version>
 ```
@@ -187,8 +304,10 @@ git push origin v<version>
 > **Do not add product commits between the final RC and the stable tag.** The
 > stable release ships the tested RC's product code byte-for-byte; only
 > `docs/**` and `CHANGELOG.md` may differ (the release notes date and support
-> decision land there). The gate below enforces that boundary. After
-> publication, merge the stable-prep branch back to `main` (docs-only).
+> decision land there). The gate below enforces that boundary and requires the
+> stable tag plus its RC base to be contained in `release/<major>.<minor>`.
+> After publication, carry the stable-prep docs/changelog commit back to
+> `main` as a docs-only change.
 
 **Enforced final-RC drift gate.** The stable tag may add only documentation
 and the changelog on top of the final release candidate, so the published
@@ -196,8 +315,9 @@ artifact contains exactly the product code that the RC lanes, the
 post-publication lane, and the field drills exercised:
 
 ```bash
-# Same invocation as release.yml: default allowlist docs/** and CHANGELOG.md,
-# an rc.N base tag is required, and any non-allowlisted path fails.
+# Same shape as release.yml: default allowlist docs/** and CHANGELOG.md,
+# release/<major>.<minor> containment, an rc.N base tag is required, and any
+# non-allowlisted path fails.
 make check-rc-drift
 
 # Or with explicit refs, for a proposed stable-prep tree before the tag exists.
@@ -206,19 +326,22 @@ make check-rc-drift
 ./scripts/check-rc-drift.sh \
   --base-prefix v<version> \
   --head HEAD \
+  --require-release-branch \
   --require-base \
   --strict
 ```
 
 `release.yml` runs this gate in the build job for every stable tag
-(`--require-base --strict`), after asserting that the checked-out tree is the
-tag being released, and fails the release before packaging when the delta
-contains product or release-engineering paths. A failure is not bypassed by a
-flag: cut a new `rc.N` from the current tree, re-qualify it, and promote that
-candidate instead. There is no `--force` and no skip input. The gate runs the
-script from the tagged tree, so the stable-prep commit is itself part of the
-control: review it, and treat any `.github/` or `scripts/` change there as a
-blocker (it is drift, and it edits the gate's own enforcement).
+(`--release-branch release/X.Y --require-base --strict`), after asserting
+that the checked-out tree is the tag being released and that both the tag and
+its RC base are contained in the derived release branch, and fails the release
+before packaging when the delta contains product or release-engineering paths.
+A failure is not bypassed by a flag: cut a new `rc.N` on the release branch,
+re-qualify it, and promote that candidate instead. There is no `--force` and
+no skip input. The gate runs the script from the tagged tree, so the
+stable-prep commit is itself part of the control: review it, and treat any
+`.github/` or `scripts/` change there as a blocker (it is drift, and it edits
+the gate's own enforcement).
 
 Tags cut before the gate existed (for example `v0.3.0`) do not contain
 `scripts/check-rc-drift.sh`, so the build job fails closed rather than
@@ -231,8 +354,8 @@ computes `require_signing=1` for stable tags is part of the
 `v0.4.0-rc.10` tree (rc.9 was disqualified before promotion, and its tree
 predates the change); `v0.4.0-rc.11` inherits it, and `v0.4.0-rc.12` (published
 2026-12-03 as the stable-base candidate) carried it unchanged. rc.12 was
-superseded on 2026-12-04, and any `v0.4.0-rc.13` cut from `main` will inherit
-the change.
+superseded on 2026-12-04; later candidates inherit the change (from
+`v0.4.0-rc.20` onward they are cut from `release/0.4`, not `main`).
 The `v0.4.0` tag therefore runs the final candidate's `release.yml`, which
 computes `require_signing=1` for the stable tag and fails closed on missing
 signatures; it does not depend on the repository variable. The variable
@@ -439,8 +562,11 @@ two of them). The conditions table in
 
 ### 3. Build
 - Verifies the checked-out tree is the tag being released
+- Verifies the tag is contained in the frozen `release/<major>.<minor>`
+  branch; fails closed when the tagged tree lacks the release-branch helper
+  (including pre-policy tags)
 - Validates the `CHANGELOG.md` section and, for a stable tag, the final-RC
-  drift gate
+  drift gate against the same release branch
 - Compiles Rust workspace in release mode
 - Builds Web UI
 - Assembles release tarball (`chv-<VERSION>-linux-amd64.tar.gz`)
@@ -500,8 +626,11 @@ In dry-run mode:
 - No repository publishing occurs
 
 With a version supplied, the run checks out **that tag** (never the dispatch
-branch) and asserts the checked-out commit is the tag before building. A
-stable tag older than the final-RC drift gate fails closed, as described above.
+branch), asserts the checked-out commit is the tag, and verifies the tag is
+contained in its frozen `release/<major>.<minor>` branch before building.
+For an empty-version dry-run, dispatch from `release/<major>.<minor>` rather
+than `main` when validating a release candidate. A stable tag older than the
+final-RC drift gate fails closed, as described above.
 
 Because the `version` input checks out that tag, dispatching a pre-existing
 old tag runs that tag's checked-out tooling, not `main`. Tags cut before
@@ -615,6 +744,7 @@ make bump-version BUMP_TYPE=patch
 ## Safety rules
 
 - **Only tags create releases.** Branch pushes never trigger the release workflow.
+- **Release tags come from the frozen branch.** `release.yml`, `check-rc-drift`, and the exact-tag lanes verify RC/stable tags are contained in `release/<major>.<minor>`, not `main`; `main` continues product work without invalidating the Stage C window.
 - **Changelog required for stable.** Missing changelog = failed build.
 - **Smoke tests gate publishing.** If container smoke tests fail, no release is created.
 - **Environments gate publishing.** Even if tests pass, a human must approve the release job.
@@ -623,6 +753,7 @@ make bump-version BUMP_TYPE=patch
 ## References
 
 - [Versioning Policy](versioning-policy.md)
+- [Release Pipeline reference](PIPELINE.md) — [Frozen release branches](PIPELINE.md#frozen-release-branches)
 - [Package Contract](package-contract.md)
 - [Nightly Packages](nightly-packages.md)
 - [Local Release Commands](local-release-commands.md)

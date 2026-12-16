@@ -12,7 +12,7 @@
 .PHONY: all build build-debug build-ui build-release release dev-install clean test fmt lint check
 .PHONY: package-deb package-rpm package-local package-smoke package-check bump-version
 .PHONY: integration-kvm integration-kvm-source integration-kvm-packages check-no-println
-.PHONY: check-rc-drift netbox-demo netbox-qualify netbox-qualify-env docs-check adr-check
+.PHONY: check-rc-drift release-branch-check netbox-demo netbox-qualify netbox-qualify-env docs-check adr-check
 
 BUMP_TYPE ?= patch
 
@@ -87,13 +87,20 @@ docs-check:
 	python3 -B scripts/check-docs-links.py
 	python3 -B scripts/check-docs-links.py docs/specs/adr docs/decisions
 
+# Frozen release-branch gate: RCs and stable tags are cut from
+# release/<major>.<minor> (v0.4.0 -> release/0.4), never from main. Verify the
+# current revision belongs to that branch.
+release-branch-check:
+	./scripts/release/check-release-branch.sh check --version "v$(shell cat VERSION)"
+
 # Stable gate: only docs/ and CHANGELOG.md may differ from the highest rc.N
-# tag. Exits non-zero while main carries unqualified product changes — that is
-# the signal to cut a new RC rather than tag stable. This is the same
-# invocation shape as release.yml (`--require-base`, so a missing rc tag fails
-# instead of silently skipping).
+# tag, and both the candidate and its RC base must be contained in the frozen
+# release branch. Exits non-zero while the release branch carries unqualified
+# product changes — that is the signal to cut a new RC rather than tag stable.
+# This mirrors release.yml (`--require-base` and release-branch targeting, so a
+# missing rc tag or a branch mismatch fails instead of silently skipping).
 check-rc-drift:
-	./scripts/check-rc-drift.sh --base-prefix v$(shell cat VERSION) --require-base --strict
+	./scripts/check-rc-drift.sh --base-prefix v$(shell cat VERSION) --require-release-branch --require-base --strict
 
 check:
 	./scripts/check-release-local.sh

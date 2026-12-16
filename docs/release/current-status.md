@@ -1,6 +1,6 @@
 # CHV Release Status
 
-> **Last updated:** 2026-12-15. This page is the single source of release
+> **Last updated:** 2026-12-16. This page is the single source of release
 > truth. Update this page, not the quickstarts, when the candidate, evidence,
 > or qualification window changes.
 
@@ -11,6 +11,7 @@
 | Current stable | **v0.3.0**, served by [`releases/latest`](https://github.com/o3kio/chv/releases/latest). |
 | Latest published candidate | **v0.4.0-rc.19**, published 2026-12-14T15:39:30Z at tag commit `8d7b3a94f4790c0a48318d865cd76097b45871ca` ([release](https://github.com/o3kio/chv/releases/tag/v0.4.0-rc.19)). It is a GitHub pre-release; `releases/latest` still resolves to `v0.3.0`. **rc.19 is superseded as the stable base** by the Phase 1 product merges below; no rc.20 is cut yet. |
 | Candidate qualified? | **No.** rc.19 is cut and published, but the exact-tag real-KVM 6/6 lane has **not run** (no registered self-hosted runner; the local attempt was abandoned as non-evidence) and the fresh-host 4/4 lane passed **locally at the tag**, not in GitHub Actions. The rc.19 Stage C window is invalidated. No qualification is claimed. |
+| Frozen release branch | **Not cut yet.** Policy (#1046) adopted: `release/0.4` will be cut from the prepared `v0.4.0-rc.20` candidate commit. RC/stable tags, `check-rc-drift`, the exact-tag lanes, and the support matrix target `release/0.4`; cluster-1.0 / E-epic work continues on `main` without invalidating the Stage C window. Only blocker-class fixes and explicitly classified lane-only cosmetic/docs changes are backported with an explicit window-restart decision. |
 | Current support matrix | **[v0.4.0-rc.18](v0.4.0-rc.18-support-matrix.md)** (2026-12-12). It describes the rc.18 artifact only; there is **no rc.19 or rc.20 support matrix yet**. The [rc.8 matrix](v0.4.0-rc.8-support-matrix.md) remains the historical record for rc.8. None is a qualification. |
 | Stage C window | rc.12: opened 2026-12-03T12:16:44Z; **closed 2026-12-04 without qualification**. rc.13–rc.16: published 2026-12-05…12-07; **each superseded before any clean install or field day**. rc.17: opened 2026-12-08 with its clean install; **superseded 2026-12-12 without a completed window**. rc.18: opened 2026-12-12 with the clean install; **superseded 2026-12-14 before window completion**. rc.19: opened 2026-12-14T15:54:49Z; **invalidated 2026-12-14** by the first Phase 1 product merge (recorded 2026-12-15), before any completed window. A new 21–30 day window must open on the rc.20 line. |
 | Stable `v0.4.0` | **Not tagged.** It requires a cut rc.20 line, exact-tag real-KVM 6/6 and fresh-host 4/4 on that tag, its support matrix, a completed 21–30 day Stage C window opened by a clean install of that artifact, and the stable promotion gate (including the second-custodian key recovery). |
@@ -288,10 +289,11 @@ capability.
 
 ## What is missing
 
-- **A cut rc.20 line and a completed Stage C window on it.** rc.19 is
-  superseded as the stable base; the rc.19 window is invalidated. A new 21–30
-  day window must open with a clean install of the rc.20 artifact; no stable
-  promotion is claimed.
+- **A cut `release/0.4` branch, the rc.20 line, and a completed Stage C
+  window on it.** rc.19 is superseded as the stable base; the rc.19 window is
+  invalidated. Cut `release/0.4` from the prepared rc.20 candidate commit,
+  cut rc.20 from that branch, and open a new 21–30 day window with a clean
+  install of the rc.20 artifact; no stable promotion is claimed.
 - **The exact-tag real-KVM lane and an rc.20 support matrix.** The exact-tag
   real-KVM 6/6 lane has not run (no registered runner; the local attempt was
   non-evidence), and no support matrix has been produced from the rc.20
@@ -384,6 +386,7 @@ that the current candidate has completed qualification.
 - [Install path router](../install/README.md)
 - [Installer reference](../install/installer-reference.md)
 - [Release process](release-process.md)
+- [Release pipeline reference](PIPELINE.md#frozen-release-branches)
 - [Verify release artifacts](verify-release-artifacts.md)
 - [rc.18 support matrix](v0.4.0-rc.18-support-matrix.md) — published matrix for the rc.18 artifact only; no rc.19 or rc.20 matrix yet
 - [rc.8 support matrix](v0.4.0-rc.8-support-matrix.md) — historical
