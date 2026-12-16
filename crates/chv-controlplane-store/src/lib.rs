@@ -13,6 +13,7 @@ pub use credential_crypto::{
 };
 mod db;
 mod desired_state;
+mod enrollment;
 mod events;
 mod generation;
 mod hypervisor_settings;
@@ -82,6 +83,9 @@ pub use desired_state::{
     NetworkL2Input, NetworkStatusPatchInput, VmDesiredStateInput, VmPowerStatePatchInput,
     VmResourcesPatchInput, VolumeAttachmentPatchInput, VolumeDesiredStateInput,
     VolumeResizePatchInput, VolumeSnapshotPatchInput, VolumeSummaryRow,
+};
+pub use enrollment::{
+    commit_enrollment, EnrollmentCommit, EnrollmentCommitOutcome, FabricIdentityCommit,
 };
 pub use events::{EventAppendInput, EventRepository};
 pub use generation::{allocate_generation, DESIRED_GENERATION_AUTO};

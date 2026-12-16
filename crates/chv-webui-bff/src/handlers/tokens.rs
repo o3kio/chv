@@ -105,6 +105,7 @@ pub async fn create_token(
     validate_scope(scope)?;
 
     let token_id = chv_common::gen_resource_id();
+    ticket.set_resource(Some("api_token"), Some(&token_id));
     let raw_token = format!("chv_{}", hex::encode(rand_bytes_32()));
     let token_hash = chv_common::sha256_hex(&raw_token);
 
@@ -168,6 +169,7 @@ pub async fn revoke_token(
         .and_then(|v| v.as_str())
         .ok_or_else(|| BffError::BadRequest("missing token_id".into()))?
         .to_string();
+    ticket.set_resource(Some("api_token"), Some(&token_id));
 
     // Verify ownership before deleting
     let exists = sqlx::query_scalar::<_, String>(

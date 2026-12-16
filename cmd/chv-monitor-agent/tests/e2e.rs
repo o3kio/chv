@@ -375,7 +375,7 @@ async fn renewal_due_drives_rotation() {
     manager
         .service
         .repo()
-        .set_rotation_pending(&agent_id)
+        .set_rotation_pending(&agent_id, None)
         .await
         .unwrap();
     assert!(matches!(agent.tick().await, TickOutcome::Delivered { .. }));
@@ -592,7 +592,7 @@ async fn revoke_blocks_and_fresh_claim_re_enrolls() {
     manager
         .service
         .repo()
-        .revoke_agent(&agent_id, "e2e-op", now_ms())
+        .revoke_agent(&agent_id, "e2e-op", now_ms(), None)
         .await
         .unwrap();
     assert_eq!(agent.tick().await, TickOutcome::Unauthorized);

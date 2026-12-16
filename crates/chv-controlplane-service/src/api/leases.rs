@@ -31,6 +31,7 @@ use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
 use chv_controlplane_store::VolumeLeaseError;
 use chv_controlplane_store::VolumeLeaseRepository;
 use chv_controlplane_types::domain::{NodeId, ResourceId};
+use chv_webui_bff::audit::AuditTicket;
 use chv_webui_bff::AppState;
 use serde::Deserialize;
 
@@ -60,6 +61,7 @@ pub async fn force_release_volume_lease(
     // gives the audited admin identity rather than a client-supplied
     // "operator" field.
     chv_webui_bff::auth::BearerToken(claims): chv_webui_bff::auth::BearerToken,
+    ticket: AuditTicket,
     axum::extract::Path(volume_id): axum::extract::Path<String>,
     Json(body): Json<ForceReleaseBody>,
 ) -> impl IntoResponse {
@@ -137,27 +139,36 @@ pub async fn force_release_volume_lease(
             Json(serde_json::json!({"error": {"code": code, "message": message}})),
         );
     }
+    ticket.set_resource(Some("volume"), Some(volume.as_str()));
+    ticket.set_final_outcome(chv_controlplane_store::AUDIT_OUTCOME_SUCCESS, 200);
+    let insert = ticket.as_ref().map(|t| t.outbox_insert());
     match repo
-        .force_release(
+        .force_release_with_audit(
             &volume,
             &claims.sub,
             &body.reason,
             &holder,
             body.epoch,
             chv_common::now_unix_ms(),
+            insert.as_ref(),
         )
         .await
     {
-        Ok(cleared) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "volume_id": volume.as_str(),
-                "holder_node_id": holder.as_str(),
-                "epoch": body.epoch,
-                "cleared": cleared,
-                "operator": claims.sub,
-            })),
-        ),
+        Ok(cleared) => {
+            if insert.is_some() {
+                ticket.mark_committed();
+            }
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "volume_id": volume.as_str(),
+                    "holder_node_id": holder.as_str(),
+                    "epoch": body.epoch,
+                    "cleared": cleared,
+                    "operator": claims.sub,
+                })),
+            )
+        }
         Err(error) => {
             let (status, code) = lease_refusal(&error);
             (
@@ -211,9 +222,9 @@ fn lease_refusal(error: &VolumeLeaseError) -> (StatusCode, &'static str) {
         }
         VolumeLeaseError::Invalid { .. } => (StatusCode::BAD_REQUEST, "NFS_LEASE_INVALID"),
         VolumeLeaseError::NotFound { .. } => (StatusCode::NOT_FOUND, "NOT_FOUND"),
-        VolumeLeaseError::Corrupt { .. } | VolumeLeaseError::Database(_) => {
-            (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL")
-        }
+        VolumeLeaseError::Corrupt { .. }
+        | VolumeLeaseError::Database(_)
+        | VolumeLeaseError::Audit(_) => (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL"),
         _ => (StatusCode::CONFLICT, "NFS_LEASE_REFUSED"),
     }
 }

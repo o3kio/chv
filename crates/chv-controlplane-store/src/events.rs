@@ -66,6 +66,31 @@ impl EventRepository {
             .await?;
         Ok(())
     }
+
+    /// Append an event on an existing mutation transaction so auxiliary
+    /// domain audit events commit with the mutation they describe.
+    pub async fn append_on_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        input: &EventAppendInput,
+    ) -> Result<(), StoreError> {
+        sqlx::query(INSERT_EVENT_SQL)
+            .bind(input.occurred_unix_ms)
+            .bind(input.event_type.as_str())
+            .bind(input.severity.as_str())
+            .bind(input.resource_kind.map(ResourceKind::as_str))
+            .bind(input.resource_id.as_ref().map(ResourceId::as_str))
+            .bind(input.node_id.as_ref().map(NodeId::as_str))
+            .bind(input.operation_id.as_ref().map(OperationId::as_str))
+            .bind(input.actor_id.as_ref().map(ActorId::as_str))
+            .bind(&input.requested_by)
+            .bind(&input.correlation_id)
+            .bind(&input.message)
+            .bind(&input.details)
+            .execute(&mut **tx)
+            .await?;
+        Ok(())
+    }
 }
 
 #[derive(Clone)]

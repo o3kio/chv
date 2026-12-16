@@ -15,11 +15,20 @@ use axum::body::{to_bytes, Body};
 use axum::http::{header, Request, StatusCode};
 use chv_common::SystemClock;
 use chv_controlplane_store::{
-    AlertRepository, AlertRuleRepository, ApplyRunRepository, AuditLogFilter, AuditLogInsert,
-    AuditLogRepository, AuditLogRow, AuditOutboxRepository, AuditOutboxRow, BackupRepository,
-    DesiredStateRepository, DriftReportRepository, EventRepository, ImageRepository,
-    NetworkRepository, NodeRepository, NotificationOutboxRepository, ObservedStateRepository,
-    OperationRepository, TopologyRepository, AUDIT_OUTBOX_DISPATCHED, AUDIT_OUTBOX_PENDING,
+    AlertRepository, AlertRuleRepository, ApplyRunCreateInput, ApplyRunRepository, AuditLogFilter,
+    AuditLogInsert, AuditLogRepository, AuditLogRow, AuditOutboxRepository, AuditOutboxRow,
+    BackupRepository, DesiredStateRepository, DriftReportRepository, EventRepository,
+    ImageRepository, IncidentOpenInput, NetboxProjectionConfigRepository,
+    NetboxProjectionConfigUpsertInput, NetboxProjectionRunCreateInput,
+    NetboxProjectionRunRepository, NetworkRepository, NodeRepository, NotificationOutboxRepository,
+    ObservedStateRepository, OperationRepository, PlanRepository, PlanStatusUpdateInput,
+    TopologyCreateInput, TopologyRepository, VersionCreateInput, VersionRepository,
+    AUDIT_OUTBOX_DISPATCHED, AUDIT_OUTBOX_PENDING,
+};
+use chv_controlplane_types::architecture::{
+    ArchitectureApplyRunId, ArchitectureId, ArchitecturePlanId, ArchitectureStatus,
+    ArchitectureVersionId, NetboxProjectionMode, NetboxProjectionRunId, NetboxProjectionTrigger,
+    NetboxRetentionPolicy, PlanStatus, RunStatus,
 };
 use chv_webui_bff::audit::{AuditOutboxTicket, AuditTicket};
 use chv_webui_bff::auth::Claims;
@@ -27,6 +36,8 @@ use chv_webui_bff::mutations::MutationService;
 use chv_webui_bff::{AppState, BffError};
 use sqlx::sqlite::SqlitePoolOptions;
 use tower::ServiceExt;
+use wiremock::matchers::{method, path_regex};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// Fixed minted operation id the #1017 reclaim stub returns; the audit row
 /// must carry it verbatim.
@@ -39,9 +50,10 @@ const RECLAIM_OPERATION_ID: &str = "op-reclaim-audit-1017";
 /// request ticket's outbox row in one transaction, exactly like the lifecycle
 /// service does (#706 PR 6). The audited `*_with_audit` twins used by the
 /// routed lifecycle tests do the same via `commit_stub_ticket`. The #1017
-/// reclaim stub deliberately does **not** adopt the ticket, mirroring the real
-/// reclaim adapter, so its audit row comes from the middleware's direct
-/// fallback; it can also return a conflict or not-found refusal.
+/// reclaim stub mirrors the real reclaim adapter: success pre-mints the
+/// operation id and commits the ticket's outbox row in the mutation
+/// transaction; refusals mint no operation and stay on the middleware's
+/// direct fallback. It can also return a conflict or not-found refusal.
 struct NoopMutations {
     pool: chv_controlplane_store::StorePool,
     /// #1017: selects the reclaim stub's result so the direct fallback is
@@ -198,6 +210,20 @@ impl MutationService for NoopMutations {
         _requested_by: String,
         audit: Option<&AuditOutboxTicket>,
     ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVmResponse, BffError> {
+        // #1056: create_snapshot commits its tracking row and audit outbox
+        // row in one handler transaction before dispatch and passes no
+        // ticket here; prove that pending row already exists at dispatch time.
+        if audit.is_none() {
+            let pending: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM audit_outbox WHERE status = 'pending'")
+                    .fetch_one(&self.pool)
+                    .await
+                    .map_err(|e| BffError::Internal(format!("check snapshot outbox: {e}")))?;
+            assert!(
+                pending >= 1,
+                "snapshot dispatch must observe the pending audit outbox row committed with the snapshot row"
+            );
+        }
         self.commit_stub_ticket(audit).await?;
         Ok(chv_webui_bff_api::chv_webui_bff_v1::MutateVmResponse {
             accepted: true,
@@ -374,6 +400,52 @@ impl MutationService for NoopMutations {
         })
     }
 
+    async fn mutate_network_with_audit(
+        &self,
+        network_id: String,
+        action: String,
+        _force: bool,
+        requested_by: String,
+        audit: Option<&AuditOutboxTicket>,
+    ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateNetworkResponse, BffError> {
+        let desired_status = match action.as_str() {
+            "start" => "Active",
+            "stop" => "Inactive",
+            "restart" => "Restarting",
+            other => return Err(BffError::BadRequest(format!("invalid action: {other}"))),
+        };
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE;")
+            .await
+            .map_err(|e| BffError::Internal(format!("begin: {e}")))?;
+        sqlx::query(
+            "INSERT INTO network_desired_state \
+             (network_id, desired_generation, desired_status, requested_by, updated_by) \
+             VALUES (?, 1, ?, ?, ?) \
+             ON CONFLICT (network_id) DO UPDATE SET \
+                 desired_generation = network_desired_state.desired_generation + 1, \
+                 desired_status = excluded.desired_status, \
+                 requested_by = excluded.requested_by, \
+                 updated_by = excluded.updated_by, \
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')",
+        )
+        .bind(&network_id)
+        .bind(desired_status)
+        .bind(&requested_by)
+        .bind(&requested_by)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| BffError::Internal(format!("network desired write: {e}")))?;
+        chv_webui_bff::audit::commit_adopted_mutation(tx, audit).await?;
+        Ok(chv_webui_bff_api::chv_webui_bff_v1::MutateNetworkResponse {
+            accepted: true,
+            task_id: format!("network-{network_id}-{action}"),
+            network_id,
+            summary: format!("{action} accepted"),
+        })
+    }
+
     async fn clone_volume_with_audit(
         &self,
         _source_volume_id: String,
@@ -390,9 +462,6 @@ impl MutationService for NoopMutations {
         })
     }
 
-    // #1017: intentionally NOT adopted (no `commit_stub_ticket`), mirroring
-    // the real reclaim adapter. The middleware's direct insert must pick up
-    // the ticket patches the handler made before/after this call.
     async fn reclaim_clone_target(
         &self,
         volume_id: String,
@@ -401,13 +470,22 @@ impl MutationService for NoopMutations {
         self.reclaim_stub_response(volume_id)
     }
 
+    // Mirrors the real reclaim adapter: success commits the pending outbox
+    // row in the mutation transaction (with the pre-minted operation id),
+    // while a refusal mints no operation and leaves the fallback row to the
+    // middleware.
     async fn reclaim_clone_target_with_audit(
         &self,
         volume_id: String,
         _requested_by: String,
-        _audit: Option<&AuditOutboxTicket>,
+        audit: Option<&AuditOutboxTicket>,
     ) -> Result<chv_webui_bff::mutations::ReclaimCloneTargetResponse, BffError> {
-        self.reclaim_stub_response(volume_id)
+        let result = self.reclaim_stub_response(volume_id)?;
+        if let Some(ticket) = audit {
+            ticket.set_operation_id(RECLAIM_OPERATION_ID);
+        }
+        self.commit_stub_ticket(audit).await?;
+        Ok(result)
     }
 }
 
@@ -499,9 +577,10 @@ async fn build_state_with_reclaim_outcome(reclaim_outcome: ReclaimStubOutcome) -
         image_repo: ImageRepository::new(pool.clone()),
         apply_runs: Arc::new(ApplyRunRepository::new(pool.clone())),
         drift_reports: Arc::new(DriftReportRepository::new(pool.clone())),
-        netbox_config: Arc::new(
-            chv_controlplane_store::NetboxProjectionConfigRepository::new(pool.clone()),
-        ),
+        netbox_config: Arc::new(NetboxProjectionConfigRepository::with_crypto(
+            pool.clone(),
+            chv_controlplane_store::test_util::test_credential_encryption(),
+        )),
         netbox_runs: Arc::new(chv_controlplane_store::NetboxProjectionRunRepository::new(
             pool.clone(),
         )),
@@ -561,8 +640,17 @@ fn claims(sub: &str, username: &str, role: &str) -> Claims {
 }
 
 fn post_json(path: &str, token: Option<&str>, body: serde_json::Value) -> Request<Body> {
+    request_json("POST", path, token, body)
+}
+
+fn request_json(
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: serde_json::Value,
+) -> Request<Body> {
     let mut builder = Request::builder()
-        .method("POST")
+        .method(method)
         .uri(path)
         .header(header::CONTENT_TYPE, "application/json");
     if let Some(token) = token {
@@ -993,10 +1081,10 @@ async fn routed_volume_create_is_outbox_backed() {
 }
 
 /// #1017: the reclaim route's subject comes from the request body, not the
-/// path, and the route is deliberately NOT an adopted mutation — its audit
-/// row is written by the middleware's direct fallback. This test exercises
-/// that fallback end-to-end through the real router and proves the ticket
-/// patches (subject + minted operation id) are what gets inserted.
+/// path, and the successful mutation commits its audit outbox row in the
+/// same transaction as the target delete + reclaim operation. This test
+/// proves the row is outbox-backed with the pre-minted operation id and the
+/// body volume id as subject, then dispatches exactly once.
 #[tokio::test]
 async fn routed_reclaim_clone_target_audits_the_reclaimed_volume() {
     let state = build_state().await;
@@ -1016,27 +1104,41 @@ async fn routed_reclaim_clone_target_audits_the_reclaimed_volume() {
     let body = body_json(&body_bytes(response).await);
     assert_eq!(body["reclaim_operation_id"], RECLAIM_OPERATION_ID);
 
-    // Not adopted: the stub never commits the ticket, so the middleware's
-    // direct insert is the only emitter.
-    assert!(
-        outbox_rows(&state).await.is_empty(),
-        "the reclaim route is not outbox-adopted"
-    );
-    let rows = rows_for_path(&state, path).await;
-    assert_eq!(rows.len(), 1, "exactly one audit row for the reclaim");
-    let row = &rows[0];
-    assert_eq!(row.action, "volume.reclaim_clone_target");
-    assert_eq!(row.resource_kind.as_deref(), Some("volume"));
+    // Adopted: the happy-path evidence is pending in the outbox (committed
+    // with the mutation), not yet in audit_log and with no direct duplicate.
+    assert!(all_rows(&state).await.is_empty());
+    let outbox = outbox_rows(&state).await;
+    assert_eq!(outbox.len(), 1, "exactly one outbox row for the reclaim");
+    assert_eq!(outbox[0].status, AUDIT_OUTBOX_PENDING);
+    let payload = outbox[0].parse_payload().expect("payload parses");
+    assert_eq!(payload.action, "volume.reclaim_clone_target");
+    assert_eq!(payload.resource_kind.as_deref(), Some("volume"));
     assert_eq!(
-        row.resource_id.as_deref(),
+        payload.resource_id.as_deref(),
         Some("vol-audit-1017"),
         "the body volume id is the audit subject"
     );
     assert_ne!(
-        row.resource_id.as_deref(),
+        payload.resource_id.as_deref(),
         Some("reclaim-clone-target"),
         "the route segment must never be stored as a resource id"
     );
+    assert_eq!(
+        payload.operation_id.as_deref(),
+        Some(RECLAIM_OPERATION_ID),
+        "the outbox row already carries the durable reclaim operation id"
+    );
+    assert_eq!(payload.outcome, "success");
+    assert_eq!(payload.status_code, 200);
+
+    dispatch_audit_outbox(&state).await;
+    let rows = rows_for_path(&state, path).await;
+    assert_eq!(rows.len(), 1, "exactly one audit row for the reclaim");
+    let row = &rows[0];
+    assert_eq!(row.audit_id, outbox[0].audit_id, "dispatcher reuses the id");
+    assert_eq!(row.action, "volume.reclaim_clone_target");
+    assert_eq!(row.resource_kind.as_deref(), Some("volume"));
+    assert_eq!(row.resource_id.as_deref(), Some("vol-audit-1017"));
     assert_eq!(
         row.operation_id.as_deref(),
         Some(RECLAIM_OPERATION_ID),
@@ -1303,7 +1405,9 @@ async fn seed_lifecycle_rows(state: &AppState) {
 /// window for that surface.
 #[tokio::test]
 async fn remaining_lifecycle_routes_are_outbox_backed() {
-    let cases: &[(&str, serde_json::Value, &str)] = &[
+    // (path, body, action, resource_kind, resource_id or None for server-minted
+    // snapshot ids, which are asserted against the response below).
+    let cases: &[(&str, serde_json::Value, &str, &str, Option<&str>)] = &[
         (
             "/v1/volumes/mutate",
             serde_json::json!({
@@ -1312,11 +1416,15 @@ async fn remaining_lifecycle_routes_are_outbox_backed() {
                 "vm_id": "abc123"
             }),
             "volume.mutate",
+            "volume",
+            Some("vol-routed"),
         ),
         (
             "/v1/volumes/mutate",
             serde_json::json!({"volume_id": "vol-routed", "action": "detach"}),
             "volume.mutate",
+            "volume",
+            Some("vol-routed"),
         ),
         (
             "/v1/volumes/mutate",
@@ -1326,21 +1434,29 @@ async fn remaining_lifecycle_routes_are_outbox_backed() {
                 "resize_bytes": 2147483648_u64
             }),
             "volume.mutate",
+            "volume",
+            Some("vol-routed"),
         ),
         (
             "/v1/volumes/snapshot",
             serde_json::json!({"volume_id": "vol-routed", "snapshot_name": "snap-1"}),
             "volume.snapshot",
+            "volume",
+            Some("vol-routed"),
         ),
         (
             "/v1/volumes/restore-snapshot",
             serde_json::json!({"volume_id": "vol-routed", "snapshot_name": "snap-1"}),
             "volume.restore_snapshot",
+            "volume",
+            Some("vol-routed"),
         ),
         (
             "/v1/volumes/delete-snapshot",
             serde_json::json!({"volume_id": "vol-routed", "snapshot_name": "snap-1"}),
             "volume.delete_snapshot",
+            "volume",
+            Some("vol-routed"),
         ),
         (
             "/v1/volumes/clone",
@@ -1349,31 +1465,43 @@ async fn remaining_lifecycle_routes_are_outbox_backed() {
                 "target_volume_id": "vol-clone"
             }),
             "volume.clone",
+            "volume",
+            Some("vol-clone"),
         ),
         (
             "/v1/nodes/mutate",
             serde_json::json!({"node_id": "node-a", "action": "drain"}),
             "node.mutate",
+            "node",
+            Some("node-a"),
         ),
         (
             "/v1/nodes/mutate",
             serde_json::json!({"node_id": "node-a", "action": "pause_scheduling"}),
             "node.mutate",
+            "node",
+            Some("node-a"),
         ),
         (
             "/v1/nodes/mutate",
             serde_json::json!({"node_id": "node-a", "action": "resume_scheduling"}),
             "node.mutate",
+            "node",
+            Some("node-a"),
         ),
         (
             "/v1/nodes/mutate",
             serde_json::json!({"node_id": "node-a", "action": "enter_maintenance"}),
             "node.mutate",
+            "node",
+            Some("node-a"),
         ),
         (
             "/v1/nodes/mutate",
             serde_json::json!({"node_id": "node-a", "action": "remove", "reason": "retired"}),
             "node.mutate",
+            "node",
+            Some("node-a"),
         ),
         (
             "/v1/vms/mutate",
@@ -1384,38 +1512,58 @@ async fn remaining_lifecycle_routes_are_outbox_backed() {
                 "pause_first": true
             }),
             "vm.mutate",
+            "vm",
+            Some("abc123"),
         ),
         (
             "/v1/vms/snapshots/create",
             serde_json::json!({"vm_id": "abc123", "name": "snap-1"}),
             "snapshot.create",
+            "snapshot",
+            None,
         ),
         (
             "/v1/vms/snapshots/restore",
             serde_json::json!({"snapshot_id": "snap-routed"}),
             "snapshot.restore",
+            "snapshot",
+            Some("snap-routed"),
         ),
         (
             "/v1/vms/snapshots/delete",
             serde_json::json!({"snapshot_id": "snap-routed"}),
             "snapshot.delete",
+            "snapshot",
+            Some("snap-routed"),
         ),
     ];
 
-    for (path, body, expected_action) in cases {
+    for (path, body, expected_action, expected_kind, expected_id) in cases {
         let state = build_state().await;
         seed_lifecycle_rows(&state).await;
         let admin = token(&state, "u-admin", "admin", "admin");
 
         let response = send(&state, post_json(path, Some(&admin), body.clone())).await;
         let status = response.status();
+        let bytes = body_bytes(response).await;
         if status != StatusCode::OK {
-            let bytes = body_bytes(response).await;
             panic!(
                 "{path} {body}: {status} {}",
                 String::from_utf8_lossy(&bytes)
             );
         }
+        let response_json: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("lifecycle response is JSON");
+        let resolved_id = expected_id.map(str::to_string).unwrap_or_else(|| {
+            if *expected_action == "snapshot.create" {
+                response_json["snapshot_id"]
+                    .as_str()
+                    .expect("snapshot create returns minted snapshot_id")
+                    .to_string()
+            } else {
+                panic!("missing expected resource id for {expected_action}");
+            }
+        });
         assert!(
             all_rows(&state).await.is_empty(),
             "{path} {body}: no direct row; the ticket must be adopted"
@@ -1427,14 +1575,261 @@ async fn remaining_lifecycle_routes_are_outbox_backed() {
             "{path} {body}: exactly one committed outbox row"
         );
         assert_eq!(outbox[0].status, AUDIT_OUTBOX_PENDING);
+        let payload = outbox[0].parse_payload().expect("payload parses");
+        assert_eq!(payload.action, *expected_action, "{path} {body}");
+        assert_eq!(
+            payload.resource_kind.as_deref(),
+            Some(*expected_kind),
+            "{path} {body}"
+        );
+        assert_eq!(
+            payload.resource_id.as_deref(),
+            Some(resolved_id.as_str()),
+            "{path} {body}: body/minted resource id overrides path action"
+        );
+        assert_eq!(payload.actor_id, "u-admin", "{path} {body}");
+        assert_eq!(payload.actor_username, "admin", "{path} {body}");
+        assert_eq!(payload.actor_role, "admin", "{path} {body}");
+        assert_eq!(payload.outcome, "success", "{path} {body}");
+        assert_eq!(payload.status_code, 200, "{path} {body}");
 
         dispatch_audit_outbox(&state).await;
         let rows = rows_for_path(&state, path).await;
         assert_eq!(rows.len(), 1, "{path} {body}: one evidence row");
         assert_eq!(rows[0].action, *expected_action, "{path} {body}");
+        assert_eq!(
+            rows[0].resource_kind.as_deref(),
+            Some(*expected_kind),
+            "{path} {body}"
+        );
+        assert_eq!(
+            rows[0].resource_id.as_deref(),
+            Some(resolved_id.as_str()),
+            "{path} {body}"
+        );
+        assert_eq!(rows[0].actor_id, "u-admin", "{path} {body}");
         assert_eq!(rows[0].outcome, "success");
+        assert_eq!(rows[0].status_code, 200);
         assert_eq!(outbox_rows(&state).await[0].status, AUDIT_OUTBOX_DISPATCHED);
     }
+}
+
+/// The direct delete routes are part of the adopted set too: their
+/// handler-owned `BEGIN IMMEDIATE` transaction must commit the middleware
+/// ticket rather than relying on the post-hoc direct insert.
+#[tokio::test]
+async fn delete_routes_commit_audit_evidence_with_the_mutation() {
+    let cases: &[(&str, serde_json::Value, &str, bool)] = &[
+        (
+            "/v1/vms/delete",
+            serde_json::json!({ "vm_id": "abc123" }),
+            "vm.delete",
+            true,
+        ),
+        (
+            "/v1/volumes/delete",
+            serde_json::json!({
+                "volume_id": "vol-routed",
+                "expected_generation": 1
+            }),
+            "volume.delete",
+            false,
+        ),
+    ];
+
+    for (path, body, expected_action, is_vm) in cases {
+        let state = build_state().await;
+        seed_lifecycle_rows(&state).await;
+        if *is_vm {
+            sqlx::query(
+                "INSERT INTO vm_desired_state \
+                 (vm_id, desired_generation, desired_status, requested_by) \
+                 VALUES ('abc123', 1, 'Active', 'u-admin')",
+            )
+            .execute(&state.pool)
+            .await
+            .expect("seed vm desired state");
+        } else {
+            sqlx::query("UPDATE volumes SET volume_kind = 'data' WHERE volume_id = 'vol-routed'")
+                .execute(&state.pool)
+                .await
+                .expect("mark volume standalone data");
+            sqlx::query(
+                "INSERT INTO volume_desired_state \
+                 (volume_id, desired_generation, desired_status, requested_by) \
+                 VALUES ('vol-routed', 1, 'Active', 'u-admin')",
+            )
+            .execute(&state.pool)
+            .await
+            .expect("seed volume desired state");
+        }
+
+        let admin = token(&state, "u-admin", "admin", "admin");
+        let response = send(&state, post_json(path, Some(&admin), body.clone())).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "{path}: delete must succeed"
+        );
+
+        // Crash boundary before dispatch: the mutation and its evidence
+        // committed together, with no direct row.
+        assert!(
+            all_rows(&state).await.is_empty(),
+            "{path}: adopted delete must not write a direct audit_log row"
+        );
+        let outbox = outbox_rows(&state).await;
+        assert_eq!(outbox.len(), 1, "{path}: exactly one pending outbox row");
+        assert_eq!(outbox[0].status, AUDIT_OUTBOX_PENDING);
+        let payload = outbox[0].parse_payload().expect("payload parses");
+        assert_eq!(payload.action, *expected_action, "{path}");
+        assert_eq!(payload.outcome, "success", "{path}");
+        assert_eq!(payload.status_code, 200, "{path}");
+
+        dispatch_audit_outbox(&state).await;
+        let rows = rows_for_path(&state, path).await;
+        assert_eq!(rows.len(), 1, "{path}: one evidence row after dispatch");
+        assert_eq!(rows[0].action, *expected_action, "{path}");
+        assert_eq!(rows[0].audit_id, outbox[0].audit_id, "{path}");
+        assert_eq!(
+            outbox_rows(&state).await[0].status,
+            AUDIT_OUTBOX_DISPATCHED,
+            "{path}: dispatched row is not replayed"
+        );
+    }
+}
+
+/// F5: `/v1/networks/mutate` goes through the real router and the adopted
+/// `mutate_network_with_audit` adapter seam. Each lifecycle verb commits the
+/// network desired-state write and the pending outbox row together, with the
+/// handler-overridden network subject (F3) before dispatch; a crash before the
+/// middleware returns leaves the durable pending row, and one dispatch pass
+/// materialises exactly one evidence row that is never replayed.
+#[tokio::test]
+async fn routed_network_mutate_verbs_commit_pending_outbox_before_dispatch() {
+    for (action, expected_status) in [
+        ("start", "Active"),
+        ("stop", "Inactive"),
+        ("restart", "Restarting"),
+    ] {
+        let state = build_state().await;
+        let admin = token(&state, "u-admin", "admin", "admin");
+        sqlx::query(
+            "INSERT INTO networks (network_id, display_name, network_class, owner_id) \
+             VALUES ('net-routed', 'net-routed', 'bridge', 'u-admin')",
+        )
+        .execute(&state.pool)
+        .await
+        .expect("seed network");
+
+        let response = send(
+            &state,
+            post_json(
+                "/v1/networks/mutate",
+                Some(&admin),
+                serde_json::json!({ "network_id": "net-routed", "action": action }),
+            ),
+        )
+        .await;
+        let status = response.status();
+        if status != StatusCode::OK {
+            let bytes = body_bytes(response).await;
+            panic!("{action}: {status} {}", String::from_utf8_lossy(&bytes));
+        }
+
+        let desired: Option<String> = sqlx::query_scalar(
+            "SELECT desired_status FROM network_desired_state WHERE network_id = 'net-routed'",
+        )
+        .fetch_one(&state.pool)
+        .await
+        .expect("network desired state committed");
+        assert_eq!(desired.as_deref(), Some(expected_status), "{action}");
+
+        // Crash boundary before dispatch: no direct row, one pending outbox
+        // row carrying the exact final classification/status.
+        assert!(
+            all_rows(&state).await.is_empty(),
+            "{action}: adopted route must not write a direct row"
+        );
+        let outbox = outbox_rows(&state).await;
+        assert_eq!(outbox.len(), 1, "{action}: one pending outbox row");
+        assert_eq!(outbox[0].status, AUDIT_OUTBOX_PENDING);
+        let payload = outbox[0].parse_payload().expect("payload parses");
+        assert_eq!(payload.action, "network.mutate", "{action}");
+        assert_eq!(
+            payload.resource_kind.as_deref(),
+            Some("network"),
+            "{action}"
+        );
+        assert_eq!(
+            payload.resource_id.as_deref(),
+            Some("net-routed"),
+            "{action}: body network id overrides the path segment"
+        );
+        assert_eq!(payload.outcome, "success", "{action}");
+        assert_eq!(payload.status_code, 200, "{action}");
+
+        dispatch_audit_outbox(&state).await;
+        let rows = rows_for_path(&state, "/v1/networks/mutate").await;
+        assert_eq!(rows.len(), 1, "{action}: one evidence row");
+        assert_eq!(rows[0].action, "network.mutate");
+        assert_eq!(rows[0].resource_kind.as_deref(), Some("network"));
+        assert_eq!(rows[0].resource_id.as_deref(), Some("net-routed"));
+        assert_eq!(rows[0].audit_id, outbox[0].audit_id);
+        assert_eq!(outbox_rows(&state).await[0].status, AUDIT_OUTBOX_DISPATCHED);
+
+        // Replay of the dispatcher must not duplicate the evidence row.
+        dispatch_audit_outbox(&state).await;
+        assert_eq!(rows_for_path(&state, "/v1/networks/mutate").await.len(), 1);
+    }
+}
+
+/// F5: if enqueueing the audit outbox row fails inside the adopted network
+/// mutation transaction, the desired-state mutation rolls back with it and
+/// the middleware records the failed attempt directly.
+#[tokio::test]
+async fn routed_network_mutate_rolls_back_on_outbox_enqueue_failure() {
+    let state = build_state().await;
+    let admin = token(&state, "u-admin", "admin", "admin");
+    sqlx::query(
+        "INSERT INTO networks (network_id, display_name, network_class, owner_id) \
+         VALUES ('net-routed', 'net-routed', 'bridge', 'u-admin')",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed network");
+    sqlx::query("DROP TABLE audit_outbox")
+        .execute(&state.pool)
+        .await
+        .expect("drop audit_outbox");
+
+    let response = send(
+        &state,
+        post_json(
+            "/v1/networks/mutate",
+            Some(&admin),
+            serde_json::json!({ "network_id": "net-routed", "action": "start" }),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+    assert_eq!(
+        scalar_count(
+            &state,
+            "SELECT COUNT(*) FROM network_desired_state WHERE network_id = 'net-routed'"
+        )
+        .await,
+        0,
+        "failed evidence enqueue must roll back the network mutation"
+    );
+    let rows = rows_for_path(&state, "/v1/networks/mutate").await;
+    assert_eq!(rows.len(), 1, "failed attempt audited once directly");
+    assert_eq!(rows[0].action, "network.mutate");
+    assert_eq!(rows[0].resource_kind.as_deref(), Some("network"));
+    assert_eq!(rows[0].resource_id.as_deref(), Some("net-routed"));
+    assert_eq!(rows[0].outcome, "failed");
+    assert_eq!(rows[0].status_code, 500);
 }
 
 #[tokio::test]
@@ -1639,13 +2034,13 @@ async fn commit_failure_after_a_successful_enqueue_rolls_back_mutation_and_outbo
 }
 
 #[tokio::test]
-async fn unadopted_route_keeps_the_direct_row_and_writes_no_outbox_row() {
+async fn adopted_logout_is_outbox_backed_and_denials_stay_direct() {
     let state = build_state().await;
     let admin = token(&state, "u-admin", "admin", "admin");
 
-    // `/v1/auth/logout` is a successful mutation that is deliberately not
-    // adopted (it is a self-service auth action, not one of the pure-DB
-    // admin mutations): today's direct row is the contract.
+    // `/v1/auth/logout` bumps token_version and commits its outbox row in
+    // the same transaction; no direct audit_log row is written before the
+    // dispatcher runs.
     let response = send(
         &state,
         post_json("/v1/auth/logout", Some(&admin), serde_json::json!({})),
@@ -1653,10 +2048,19 @@ async fn unadopted_route_keeps_the_direct_row_and_writes_no_outbox_row() {
     .await;
     assert_eq!(response.status(), StatusCode::OK);
 
+    assert!(all_rows(&state).await.is_empty());
+    let outbox = outbox_rows(&state).await;
+    assert_eq!(outbox.len(), 1, "logout success is outbox-backed");
+    let payload = outbox[0].parse_payload().expect("payload parses");
+    assert_eq!(payload.action, "auth.logout");
+    assert_eq!(payload.resource_kind.as_deref(), Some("user"));
+    assert_eq!(payload.resource_id.as_deref(), Some("u-admin"));
+    assert_eq!(payload.outcome, "success");
+    assert_eq!(payload.status_code, 200);
+    dispatch_audit_outbox(&state).await;
     let rows = rows_for_path(&state, "/v1/auth/logout").await;
-    assert_eq!(rows.len(), 1, "unadopted success writes the direct row");
+    assert_eq!(rows.len(), 1, "dispatched logout writes the evidence row");
     assert_eq!(rows[0].outcome, "success");
-    assert!(outbox_rows(&state).await.is_empty());
 
     // Denials on adopted routes also stay on the direct path: the handler
     // never starts its transaction.
@@ -1679,7 +2083,13 @@ async fn unadopted_route_keeps_the_direct_row_and_writes_no_outbox_row() {
     assert_eq!(denied.len(), 1);
     assert_eq!(denied[0].outcome, "denied");
     assert_eq!(denied[0].status_code, 403);
-    assert!(outbox_rows(&state).await.is_empty());
+    let outbox = outbox_rows(&state).await;
+    assert_eq!(
+        outbox.len(),
+        1,
+        "the denial adds no outbox row beyond the dispatched logout row"
+    );
+    assert_eq!(outbox[0].status, AUDIT_OUTBOX_DISPATCHED);
 }
 
 #[tokio::test]
@@ -2269,6 +2679,7 @@ async fn security_relevant_auth_routes_are_audited_but_login_is_not() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
+    dispatch_audit_outbox(&state).await;
     let rows = rows_for_path(&state, "/v1/auth/logout").await;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].action, "auth.logout");
@@ -2440,25 +2851,43 @@ async fn audit_write_failure_fails_closed_with_correlation_handle() {
     let admin = token(&state, "u-admin", "admin", "admin");
 
     // Break the audit store AFTER startup (an operator could drop the
-    // table, or the volume could fill): the mutation itself succeeds,
-    // but the response must not claim success without its durable
-    // record. The 500 replacement carries the correlation id so the
-    // operator can find what the mutation actually did (review M3).
+    // table, or the volume could fill): the handler succeeds without
+    // adopting, so the middleware's direct insert is the only emitter.
+    // The response must not claim success without its durable record; the
+    // 500 replacement carries the correlation id so the operator can find
+    // what the mutation actually did (review M3).
     //
-    // `/v1/auth/logout` is used because it is an *unadopted* mutation:
-    // the direct insert is still the only emitter for it, so the
-    // fail-closed 500 path is reachable. Adopted routes instead queue
-    // their row in the outbox (covered by the adoption tests above).
+    // Every production mutation route now adopts the outbox (and fails
+    // closed/rolls back when its own enqueue fails); this test mounts a
+    // minimal non-adopting 200 handler under the exact same audit layer to
+    // keep exercising the middleware's defense-in-depth direct-insert
+    // failure path.
     sqlx::query("DROP TABLE audit_log")
         .execute(&state.pool)
         .await
         .expect("drop audit table");
 
-    let response = send(
-        &state,
-        post_json("/v1/auth/logout", Some(&admin), serde_json::json!({})),
-    )
-    .await;
+    let app = axum::Router::new()
+        .route(
+            "/v1/users/create",
+            axum::routing::post(|| async { StatusCode::OK }),
+        )
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            chv_webui_bff::audit::record_privileged_mutation,
+        ))
+        .layer(axum::middleware::from_fn(
+            chv_webui_bff::correlation_middleware::extract_correlation_id,
+        ))
+        .with_state(state.clone());
+    let response = app
+        .oneshot(post_json(
+            "/v1/users/create",
+            Some(&admin),
+            serde_json::json!({}),
+        ))
+        .await
+        .expect("router response");
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     let correlation = response
         .headers()
@@ -2470,4 +2899,2864 @@ async fn audit_write_failure_fails_closed_with_correlation_handle() {
     assert_eq!(body["code"], "AUDIT_LOG_WRITE_FAILED");
     assert_eq!(body["request_id"], correlation.as_str());
     assert!(!correlation.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Architecture Designer, NetBox projection, and alerting route audit tests
+// ---------------------------------------------------------------------------
+
+const ARCH_HAPPY_YAML: &str = r#"apiVersion: chv.kubedo.io/v1alpha1
+kind: CHVArchitecture
+metadata:
+  name: happy
+templates:
+  - name: small
+    image: ubuntu-24.04
+    cpu: 1
+    memory_mb: 1024
+instances:
+  - name: app-a
+    template: small
+    placement:
+      server: host-1
+  - name: app-b
+    template: small
+    placement:
+      server: host-1
+"#;
+
+const ARCH_CLEAN_YAML: &str = r#"apiVersion: chv.kubedo.io/v1alpha1
+kind: CHVArchitecture
+metadata:
+  name: clean
+"#;
+
+const ARCH_MINIMAL_MODEL_JSON: &str = r#"{"apiVersion":"chv.kubedo.io/v1alpha1","kind":"CHVArchitecture","metadata":{"name":"seed"}}"#;
+
+async fn pending_outbox_rows(state: &AppState) -> Vec<AuditOutboxRow> {
+    sqlx::query_as::<_, AuditOutboxRow>(
+        "SELECT * FROM audit_outbox WHERE status = ? ORDER BY created_at_ms ASC, outbox_id ASC",
+    )
+    .bind(AUDIT_OUTBOX_PENDING)
+    .fetch_all(&state.pool)
+    .await
+    .expect("query pending audit outbox rows")
+}
+
+async fn rows_for_audit_id(state: &AppState, audit_id: &str) -> Vec<AuditLogRow> {
+    sqlx::query_as::<_, AuditLogRow>(
+        "SELECT * FROM audit_log WHERE audit_id = ? ORDER BY occurred_at_ms DESC, audit_id DESC",
+    )
+    .bind(audit_id)
+    .fetch_all(&state.pool)
+    .await
+    .expect("query audit rows by audit_id")
+}
+
+/// Assert the adopted route committed exactly one pending outbox row with the
+/// expected classification/resource/actor, that no direct row was written,
+/// that one dispatcher pass materialises exactly one evidence row, and that
+/// replaying the dispatcher does not duplicate it. Returns the committed
+/// outbox row so callers can make extra payload assertions.
+async fn assert_adopted_outbox_committed(
+    state: &AppState,
+    path: &str,
+    action: &str,
+    resource_kind: &str,
+    resource_id: &str,
+    actor: (&str, &str, &str),
+    expected_status: i64,
+) -> AuditOutboxRow {
+    assert_adopted_outbox_committed_full(
+        state,
+        "POST",
+        path,
+        action,
+        resource_kind,
+        Some(resource_id),
+        actor,
+        expected_status,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn assert_adopted_outbox_committed_full(
+    state: &AppState,
+    method: &str,
+    path: &str,
+    action: &str,
+    resource_kind: &str,
+    resource_id: Option<&str>,
+    actor: (&str, &str, &str),
+    expected_status: i64,
+) -> AuditOutboxRow {
+    let pending = pending_outbox_rows(state).await;
+    assert_eq!(
+        pending.len(),
+        1,
+        "{path}: exactly one pending outbox row, got {pending:?}"
+    );
+    let row = pending[0].clone();
+    assert_eq!(row.status, AUDIT_OUTBOX_PENDING);
+    assert!(
+        rows_for_audit_id(state, &row.audit_id).await.is_empty(),
+        "{path}: pending outbox evidence must not also have a direct audit row"
+    );
+    let payload = row.parse_payload().expect("outbox payload parses");
+    assert_eq!(payload.action, action, "{path}");
+    assert_eq!(payload.method, method, "{path}");
+    assert_eq!(payload.path, path, "{path}");
+    assert_eq!(
+        payload.resource_kind.as_deref(),
+        Some(resource_kind),
+        "{path}"
+    );
+    assert_eq!(payload.resource_id.as_deref(), resource_id, "{path}");
+    assert_eq!(payload.actor_id, actor.0, "{path}");
+    assert_eq!(payload.actor_username, actor.1, "{path}");
+    assert_eq!(payload.actor_role, actor.2, "{path}");
+    assert_eq!(payload.outcome, "success", "{path}");
+    assert_eq!(payload.status_code, expected_status, "{path}");
+
+    dispatch_audit_outbox(state).await;
+    let rows = rows_for_audit_id(state, &row.audit_id).await;
+    assert_eq!(rows.len(), 1, "{path}: dispatcher writes exactly one row");
+    assert_eq!(rows[0].action, action, "{path}");
+    assert_eq!(
+        rows[0].resource_kind.as_deref(),
+        Some(resource_kind),
+        "{path}"
+    );
+    assert_eq!(rows[0].resource_id.as_deref(), resource_id, "{path}");
+    assert_eq!(rows[0].actor_id, actor.0, "{path}");
+    assert_eq!(rows[0].outcome, "success", "{path}");
+    assert_eq!(rows[0].status_code, expected_status, "{path}");
+    let after: (String,) = sqlx::query_as("SELECT status FROM audit_outbox WHERE outbox_id = ?")
+        .bind(&row.outbox_id)
+        .fetch_one(&state.pool)
+        .await
+        .expect("query outbox status");
+    assert_eq!(after.0, AUDIT_OUTBOX_DISPATCHED, "{path}");
+
+    dispatch_audit_outbox(state).await;
+    assert_eq!(
+        rows_for_audit_id(state, &row.audit_id).await.len(),
+        1,
+        "{path}: dispatcher replay must not duplicate evidence"
+    );
+    row
+}
+
+async fn seed_capable_host(state: &AppState) {
+    sqlx::query(
+        r#"INSERT INTO nodes (node_id, hostname, display_name)
+           VALUES ('n1', 'host-1', 'host-1')"#,
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed node");
+    sqlx::query(
+        r#"INSERT INTO node_inventory (node_id, architecture, cpu_count, memory_bytes)
+           VALUES ('n1', 'x86_64', 16, ?1)"#,
+    )
+    .bind(64i64 * 1024 * 1024 * 1024)
+    .execute(&state.pool)
+    .await
+    .expect("seed node inventory");
+    sqlx::query(
+        r#"INSERT INTO node_desired_state
+           (node_id, desired_generation, desired_state, scheduling_paused)
+           VALUES ('n1', 1, 'Running', 0)"#,
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed node desired state");
+}
+
+async fn seed_topology_row(
+    state: &AppState,
+    id: &str,
+    name: &str,
+    owner: &str,
+    environment: Option<&str>,
+    yaml: Option<&str>,
+) {
+    state
+        .topology_repo
+        .create(TopologyCreateInput {
+            id: ArchitectureId::new(id).expect("valid architecture id"),
+            name: name.to_string(),
+            display_name: None,
+            description: None,
+            environment: environment.map(str::to_string),
+            status: ArchitectureStatus::Draft,
+            owner_user_id: Some(owner.to_string()),
+            design_graph_json: Some(r#"{"nodes":[],"edges":[]}"#.to_string()),
+            latest_yaml: yaml.map(str::to_string),
+        })
+        .await
+        .expect("seed topology");
+}
+
+async fn seed_applied_version(state: &AppState, arch_id: &str) {
+    let architecture_id = ArchitectureId::new(arch_id).expect("valid architecture id");
+    let version_id = ArchitectureVersionId::new(format!("aver-{arch_id}")).expect("valid id");
+    VersionRepository::new(state.pool.clone())
+        .create(VersionCreateInput {
+            id: version_id.clone(),
+            architecture_id: architecture_id.clone(),
+            version_number: 1,
+            yaml_content: String::new(),
+            design_graph_json: None,
+            normalized_model_json: Some(ARCH_MINIMAL_MODEL_JSON.to_string()),
+            change_summary: Some("seeded by audit route test".to_string()),
+            created_by: None,
+        })
+        .await
+        .expect("seed version row");
+    state
+        .apply_runs
+        .create(ApplyRunCreateInput {
+            id: ArchitectureApplyRunId::new(format!("aprun-{arch_id}")).expect("valid id"),
+            architecture_id,
+            architecture_version_id: version_id,
+            plan_id: None,
+            task_id: None,
+            status: RunStatus::Succeeded,
+            requested_by: None,
+            started_at: None,
+        })
+        .await
+        .expect("seed succeeded apply run");
+}
+
+async fn seed_netbox_config(state: &AppState, arch_id: &str, endpoint: &str) {
+    state
+        .netbox_config
+        .upsert(NetboxProjectionConfigUpsertInput {
+            architecture_id: ArchitectureId::new(arch_id).expect("valid architecture id"),
+            endpoint: endpoint.to_string(),
+            token: Some("seeded-netbox-token".to_string()),
+            token_secret_ref: format!("netbox-{arch_id}"),
+            retention_policy: NetboxRetentionPolicy::MarkStale,
+            enable_post_apply: false,
+            custom_field_prefix: "chv_".to_string(),
+            site_name: None,
+        })
+        .await
+        .expect("seed netbox config");
+}
+
+async fn clear_audit_rows(state: &AppState) {
+    sqlx::query("DELETE FROM audit_outbox")
+        .execute(&state.pool)
+        .await
+        .expect("clear audit outbox");
+    sqlx::query("DELETE FROM audit_log")
+        .execute(&state.pool)
+        .await
+        .expect("clear audit log");
+}
+
+async fn drop_audit_outbox(state: &AppState) {
+    sqlx::query("DROP TABLE audit_outbox")
+        .execute(&state.pool)
+        .await
+        .expect("drop audit_outbox");
+}
+
+#[tokio::test]
+async fn architecture_crud_validation_import_and_fleet_routes_are_outbox_backed() {
+    let admin_actor = ("u-admin", "admin", "admin");
+
+    // create: the server-minted architecture id is the audit subject.
+    {
+        let state = build_state().await;
+        let admin = token(&state, "u-admin", "admin", "admin");
+        let response = send(
+            &state,
+            post_json(
+                "/v1/architectures/create",
+                Some(&admin),
+                serde_json::json!({"name": "created-arch"}),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(&body_bytes(response).await);
+        let id = body["architecture"]["id"]
+            .as_str()
+            .expect("create returns minted id")
+            .to_string();
+        assert_adopted_outbox_committed(
+            &state,
+            "/v1/architectures/create",
+            "architecture.create",
+            "architecture",
+            &id,
+            admin_actor,
+            200,
+        )
+        .await;
+    }
+
+    // update (field change commits outbox with the state write).
+    {
+        let state = build_state().await;
+        seed_topology_row(&state, "arch-update", "update-me", "u-admin", None, None).await;
+        let admin = token(&state, "u-admin", "admin", "admin");
+        let response = send(
+            &state,
+            post_json(
+                "/v1/architectures/update",
+                Some(&admin),
+                serde_json::json!({
+                    "id": "arch-update",
+                    "expected_version": 1,
+                    "display_name": "Updated"
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_adopted_outbox_committed(
+            &state,
+            "/v1/architectures/update",
+            "architecture.update",
+            "architecture",
+            "arch-update",
+            admin_actor,
+            200,
+        )
+        .await;
+    }
+
+    // update with no field changes performs no write: direct evidence row
+    // still carries the exact architecture subject.
+    {
+        let state = build_state().await;
+        seed_topology_row(&state, "arch-noop", "noop", "u-admin", None, None).await;
+        let admin = token(&state, "u-admin", "admin", "admin");
+        let response = send(
+            &state,
+            post_json(
+                "/v1/architectures/update",
+                Some(&admin),
+                serde_json::json!({"id": "arch-noop", "expected_version": 1}),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(outbox_rows(&state).await.is_empty());
+        let rows = rows_for_path(&state, "/v1/architectures/update").await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].action, "architecture.update");
+        assert_eq!(rows[0].resource_kind.as_deref(), Some("architecture"));
+        assert_eq!(rows[0].resource_id.as_deref(), Some("arch-noop"));
+        assert_eq!(rows[0].outcome, "success");
+        assert_eq!(rows[0].status_code, 200);
+    }
+
+    // archive.
+    {
+        let state = build_state().await;
+        seed_topology_row(&state, "arch-archive", "archive-me", "u-admin", None, None).await;
+        let admin = token(&state, "u-admin", "admin", "admin");
+        let response = send(
+            &state,
+            post_json(
+                "/v1/architectures/archive",
+                Some(&admin),
+                serde_json::json!({"id": "arch-archive", "expected_version": 1}),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_adopted_outbox_committed(
+            &state,
+            "/v1/architectures/archive",
+            "architecture.archive",
+            "architecture",
+            "arch-archive",
+            admin_actor,
+            200,
+        )
+        .await;
+    }
+
+    // validate persists last_validation_status with the evidence row.
+    {
+        let state = build_state().await;
+        seed_topology_row(
+            &state,
+            "arch-validate",
+            "validate-me",
+            "u-admin",
+            None,
+            Some(ARCH_HAPPY_YAML),
+        )
+        .await;
+        let admin = token(&state, "u-admin", "admin", "admin");
+        let response = send(
+            &state,
+            post_json(
+                "/v1/architectures/validate",
+                Some(&admin),
+                serde_json::json!({"id": "arch-validate"}),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_adopted_outbox_committed(
+            &state,
+            "/v1/architectures/validate",
+            "architecture.validate",
+            "architecture",
+            "arch-validate",
+            admin_actor,
+            200,
+        )
+        .await;
+    }
+
+    // import-yaml persists the YAML and validation status with the evidence.
+    {
+        let state = build_state().await;
+        seed_topology_row(&state, "arch-import", "import-me", "u-admin", None, None).await;
+        let admin = token(&state, "u-admin", "admin", "admin");
+        let response = send(
+            &state,
+            post_json(
+                "/v1/architectures/import-yaml",
+                Some(&admin),
+                serde_json::json!({"id": "arch-import", "yaml": ARCH_HAPPY_YAML}),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_adopted_outbox_committed(
+            &state,
+            "/v1/architectures/import-yaml",
+            "architecture.import_yaml",
+            "architecture",
+            "arch-import",
+            admin_actor,
+            200,
+        )
+        .await;
+    }
+
+    // check-fleet persists snapshot + topology badge with the evidence row.
+    {
+        let state = build_state().await;
+        seed_capable_host(&state).await;
+        seed_topology_row(
+            &state,
+            "arch-fleet",
+            "fleet-me",
+            "u-admin",
+            None,
+            Some(ARCH_HAPPY_YAML),
+        )
+        .await;
+        let admin = token(&state, "u-admin", "admin", "admin");
+        let response = send(
+            &state,
+            post_json(
+                "/v1/architectures/check-fleet",
+                Some(&admin),
+                serde_json::json!({"id": "arch-fleet"}),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_adopted_outbox_committed(
+            &state,
+            "/v1/architectures/check-fleet",
+            "architecture.check_fleet",
+            "architecture",
+            "arch-fleet",
+            admin_actor,
+            200,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn architecture_plan_destroy_plan_and_discard_routes_are_outbox_backed() {
+    let admin_actor = ("u-admin", "admin", "admin");
+
+    // plan then discard (including idempotent no-write discard).
+    {
+        let state = build_state().await;
+        seed_capable_host(&state).await;
+        seed_topology_row(
+            &state,
+            "arch-plan",
+            "plan-me",
+            "u-admin",
+            None,
+            Some(ARCH_HAPPY_YAML),
+        )
+        .await;
+        let admin = token(&state, "u-admin", "admin", "admin");
+        let response = send(
+            &state,
+            post_json(
+                "/v1/architectures/plan",
+                Some(&admin),
+                serde_json::json!({"id": "arch-plan"}),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(&body_bytes(response).await);
+        let plan_id = body["plan_id"]
+            .as_str()
+            .expect("plan returns plan_id")
+            .to_string();
+        assert_adopted_outbox_committed(
+            &state,
+            "/v1/architectures/plan",
+            "architecture.plan",
+            "architecture",
+            "arch-plan",
+            admin_actor,
+            200,
+        )
+        .await;
+
+        let response = send(
+            &state,
+            post_json(
+                "/v1/architectures/discard-plan",
+                Some(&admin),
+                serde_json::json!({"plan_id": plan_id}),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_adopted_outbox_committed(
+            &state,
+            "/v1/architectures/discard-plan",
+            "architecture.discard_plan",
+            "architecture",
+            "arch-plan",
+            admin_actor,
+            200,
+        )
+        .await;
+
+        // Second discard is idempotent: no new outbox row, direct evidence
+        // row still carries the plan's architecture id.
+        let before_outbox = outbox_rows(&state).await.len();
+        let response = send(
+            &state,
+            post_json(
+                "/v1/architectures/discard-plan",
+                Some(&admin),
+                serde_json::json!({"plan_id": plan_id}),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(outbox_rows(&state).await.len(), before_outbox);
+        let rows = rows_for_path(&state, "/v1/architectures/discard-plan").await;
+        assert_eq!(rows.len(), 2, "second discard writes one direct row");
+        let direct = rows
+            .iter()
+            .find(|r| r.audit_id != rows[0].audit_id || true)
+            .expect("rows");
+        assert_eq!(direct.resource_kind.as_deref(), Some("architecture"));
+        assert_eq!(direct.resource_id.as_deref(), Some("arch-plan"));
+        assert_eq!(direct.status_code, 200);
+    }
+
+    // destroy-plan.
+    {
+        let state = build_state().await;
+        seed_capable_host(&state).await;
+        seed_topology_row(
+            &state,
+            "arch-destroy-plan",
+            "destroy-plan-me",
+            "u-admin",
+            None,
+            Some(ARCH_HAPPY_YAML),
+        )
+        .await;
+        let admin = token(&state, "u-admin", "admin", "admin");
+        let response = send(
+            &state,
+            post_json(
+                "/v1/architectures/destroy-plan",
+                Some(&admin),
+                serde_json::json!({"id": "arch-destroy-plan"}),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_adopted_outbox_committed(
+            &state,
+            "/v1/architectures/destroy-plan",
+            "architecture.destroy_plan",
+            "architecture",
+            "arch-destroy-plan",
+            admin_actor,
+            200,
+        )
+        .await;
+    }
+}
+
+async fn force_plan_ready(state: &AppState, plan_id: &str) {
+    PlanRepository::new(state.pool.clone())
+        .update_status(PlanStatusUpdateInput {
+            id: ArchitecturePlanId::new(plan_id.to_string()).expect("valid plan id"),
+            status: PlanStatus::ReadyToApply,
+            confirmed_by: Some("u-admin".to_string()),
+            mark_confirmed: true,
+            mark_discarded: false,
+            discarded_by: None,
+        })
+        .await
+        .expect("force plan ready");
+}
+
+#[tokio::test]
+async fn architecture_apply_and_destroy_routes_commit_run_outbox_evidence() {
+    let admin_actor = ("u-admin", "admin", "admin");
+
+    // apply: the outbox row carries the run id before dispatch.
+    {
+        let state = build_state().await;
+        seed_capable_host(&state).await;
+        seed_topology_row(
+            &state,
+            "arch-apply",
+            "apply-me",
+            "u-admin",
+            None,
+            Some(ARCH_HAPPY_YAML),
+        )
+        .await;
+        let admin = token(&state, "u-admin", "admin", "admin");
+        let plan_response = send(
+            &state,
+            post_json(
+                "/v1/architectures/plan",
+                Some(&admin),
+                serde_json::json!({"id": "arch-apply"}),
+            ),
+        )
+        .await;
+        assert_eq!(plan_response.status(), StatusCode::OK);
+        let plan_body = body_json(&body_bytes(plan_response).await);
+        let plan_id = plan_body["plan_id"].as_str().expect("plan id").to_string();
+        force_plan_ready(&state, &plan_id).await;
+        dispatch_audit_outbox(&state).await;
+        clear_audit_rows(&state).await;
+
+        let response = send(
+            &state,
+            post_json(
+                "/v1/architectures/apply",
+                Some(&admin),
+                serde_json::json!({
+                    "id": "arch-apply",
+                    "plan_id": plan_id,
+                    "acknowledged_warnings": true
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(&body_bytes(response).await);
+        let run_id = body["run_id"].as_str().expect("run id").to_string();
+        let outbox = assert_adopted_outbox_committed(
+            &state,
+            "/v1/architectures/apply",
+            "architecture.apply",
+            "architecture",
+            "arch-apply",
+            admin_actor,
+            200,
+        )
+        .await;
+        let payload = outbox.parse_payload().expect("payload parses");
+        assert_eq!(
+            payload.operation_id.as_deref(),
+            Some(run_id.as_str()),
+            "apply outbox row joins to the created run before dispatch"
+        );
+        let rows = rows_for_path(&state, "/v1/architectures/apply").await;
+        assert_eq!(rows[0].operation_id.as_deref(), Some(run_id.as_str()));
+    }
+
+    // destroy: destructive plan with typed-name confirmation.
+    {
+        let state = build_state().await;
+        seed_capable_host(&state).await;
+        seed_topology_row(
+            &state,
+            "arch-destroy",
+            "destroy-me",
+            "u-admin",
+            None,
+            Some(ARCH_HAPPY_YAML),
+        )
+        .await;
+        let admin = token(&state, "u-admin", "admin", "admin");
+        let plan_response = send(
+            &state,
+            post_json(
+                "/v1/architectures/destroy-plan",
+                Some(&admin),
+                serde_json::json!({"id": "arch-destroy"}),
+            ),
+        )
+        .await;
+        assert_eq!(plan_response.status(), StatusCode::OK);
+        let plan_body = body_json(&body_bytes(plan_response).await);
+        let plan_id = plan_body["plan_id"].as_str().expect("plan id").to_string();
+        force_plan_ready(&state, &plan_id).await;
+        dispatch_audit_outbox(&state).await;
+        clear_audit_rows(&state).await;
+
+        let response = send(
+            &state,
+            post_json(
+                "/v1/architectures/destroy",
+                Some(&admin),
+                serde_json::json!({
+                    "id": "arch-destroy",
+                    "plan_id": plan_id,
+                    "confirmation": {"typed_name": "destroy-me"},
+                    "acknowledged_warnings": true
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(&body_bytes(response).await);
+        let run_id = body["run_id"].as_str().expect("run id").to_string();
+        let outbox = assert_adopted_outbox_committed(
+            &state,
+            "/v1/architectures/destroy",
+            "architecture.destroy",
+            "architecture",
+            "arch-destroy",
+            admin_actor,
+            200,
+        )
+        .await;
+        let payload = outbox.parse_payload().expect("payload parses");
+        assert_eq!(
+            payload.operation_id.as_deref(),
+            Some(run_id.as_str()),
+            "destroy outbox row joins to the created run before dispatch"
+        );
+    }
+}
+
+#[tokio::test]
+async fn architecture_drift_route_commits_fresh_evidence_and_direct_cache_row() {
+    let state = build_state().await;
+    seed_topology_row(
+        &state,
+        "arch-drift",
+        "drift-me",
+        "u-admin",
+        None,
+        Some(ARCH_CLEAN_YAML),
+    )
+    .await;
+    let admin = token(&state, "u-admin", "admin", "admin");
+    let response = send(
+        &state,
+        post_json(
+            "/v1/architectures/drift",
+            Some(&admin),
+            serde_json::json!({"id": "arch-drift", "force_refresh": true}),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(&body_bytes(response).await);
+    assert_eq!(body["cache_hit"], serde_json::json!(false));
+    let outbox = assert_adopted_outbox_committed(
+        &state,
+        "/v1/architectures/drift",
+        "architecture.drift",
+        "architecture",
+        "arch-drift",
+        ("u-admin", "admin", "admin"),
+        200,
+    )
+    .await;
+
+    // Second call inside TTL hits cache and writes no new outbox row; the
+    // middleware records direct evidence with the same resource subject.
+    let response = send(
+        &state,
+        post_json(
+            "/v1/architectures/drift",
+            Some(&admin),
+            serde_json::json!({"id": "arch-drift", "force_refresh": false}),
+        ),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let cached = body_json(&body_bytes(response).await);
+    assert_eq!(cached["cache_hit"], serde_json::json!(true));
+    assert_eq!(pending_outbox_rows(&state).await.len(), 0);
+    assert_eq!(outbox_rows(&state).await.len(), 1);
+    let all = rows_for_path(&state, "/v1/architectures/drift").await;
+    assert_eq!(all.len(), 2, "fresh outbox row + cache-hit direct row");
+    let direct = all
+        .iter()
+        .find(|r| r.audit_id != outbox.audit_id)
+        .expect("cache hit direct row");
+    assert_eq!(direct.resource_kind.as_deref(), Some("architecture"));
+    assert_eq!(direct.resource_id.as_deref(), Some("arch-drift"));
+    assert_eq!(direct.outcome, "success");
+    assert_eq!(direct.status_code, 200);
+}
+
+#[tokio::test]
+async fn architecture_mutations_roll_back_when_outbox_enqueue_fails() {
+    // create rolls back the topology row.
+    {
+        let state = build_state().await;
+        drop_audit_outbox(&state).await;
+        let admin = token(&state, "u-admin", "admin", "admin");
+        let response = send(
+            &state,
+            post_json(
+                "/v1/architectures/create",
+                Some(&admin),
+                serde_json::json!({"name": "must-rollback"}),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            scalar_count(
+                &state,
+                "SELECT COUNT(*) FROM architecture_topologies WHERE name = 'must-rollback'"
+            )
+            .await,
+            0,
+            "create must roll back when evidence cannot be enqueued"
+        );
+        let rows = rows_for_path(&state, "/v1/architectures/create").await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].outcome, "failed");
+        assert_eq!(rows[0].status_code, 500);
+    }
+
+    // plan rolls back snapshot/version/plan rows.
+    {
+        let state = build_state().await;
+        seed_capable_host(&state).await;
+        seed_topology_row(
+            &state,
+            "arch-plan-rb",
+            "plan-rb",
+            "u-admin",
+            None,
+            Some(ARCH_HAPPY_YAML),
+        )
+        .await;
+        drop_audit_outbox(&state).await;
+        let admin = token(&state, "u-admin", "admin", "admin");
+        let response = send(
+            &state,
+            post_json(
+                "/v1/architectures/plan",
+                Some(&admin),
+                serde_json::json!({"id": "arch-plan-rb"}),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            scalar_count(
+                &state,
+                "SELECT COUNT(*) FROM architecture_plans WHERE architecture_id = 'arch-plan-rb'"
+            )
+            .await,
+            0,
+            "plan must roll back when evidence cannot be enqueued"
+        );
+    }
+
+    // apply rolls back the run row.
+    {
+        let state = build_state().await;
+        seed_capable_host(&state).await;
+        seed_topology_row(
+            &state,
+            "arch-apply-rb",
+            "apply-rb",
+            "u-admin",
+            None,
+            Some(ARCH_HAPPY_YAML),
+        )
+        .await;
+        let admin = token(&state, "u-admin", "admin", "admin");
+        let plan_response = send(
+            &state,
+            post_json(
+                "/v1/architectures/plan",
+                Some(&admin),
+                serde_json::json!({"id": "arch-apply-rb"}),
+            ),
+        )
+        .await;
+        assert_eq!(plan_response.status(), StatusCode::OK);
+        let plan_body = body_json(&body_bytes(plan_response).await);
+        let plan_id = plan_body["plan_id"].as_str().expect("plan id").to_string();
+        force_plan_ready(&state, &plan_id).await;
+        dispatch_audit_outbox(&state).await;
+        drop_audit_outbox(&state).await;
+        let response = send(
+            &state,
+            post_json(
+                "/v1/architectures/apply",
+                Some(&admin),
+                serde_json::json!({
+                    "id": "arch-apply-rb",
+                    "plan_id": plan_id,
+                    "acknowledged_warnings": true
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            scalar_count(
+                &state,
+                "SELECT COUNT(*) FROM architecture_apply_runs WHERE architecture_id = 'arch-apply-rb'"
+            )
+            .await,
+            0,
+            "apply must roll back when evidence cannot be enqueued"
+        );
+    }
+}
+
+#[tokio::test]
+async fn netbox_config_dry_run_export_and_retry_routes_are_outbox_backed() {
+    let admin_actor = ("u-admin", "admin", "admin");
+
+    // config upsert.
+    {
+        let state = build_state().await;
+        seed_topology_row(&state, "arch-netbox-cfg", "cfg", "u-admin", None, None).await;
+        let admin = token(&state, "u-admin", "admin", "admin");
+        let response = send(
+            &state,
+            post_json(
+                "/v1/architectures/netbox/config/upsert",
+                Some(&admin),
+                serde_json::json!({
+                    "id": "arch-netbox-cfg",
+                    "expected_version": 1,
+                    "endpoint": "https://netbox.example.internal",
+                    "token": "netbox-token-do-not-leak-0123456789",
+                    "token_secret_ref": "netbox-cfg",
+                    "retention_policy": "mark_stale",
+                    "enable_post_apply": false
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_adopted_outbox_committed(
+            &state,
+            "/v1/architectures/netbox/config/upsert",
+            "netbox_config.upsert",
+            "netbox_config",
+            "arch-netbox-cfg",
+            admin_actor,
+            200,
+        )
+        .await;
+    }
+
+    // config delete.
+    {
+        let state = build_state().await;
+        seed_topology_row(&state, "arch-netbox-del", "del", "u-admin", None, None).await;
+        seed_netbox_config(&state, "arch-netbox-del", "https://netbox.example.internal").await;
+        let admin = token(&state, "u-admin", "admin", "admin");
+        let response = send(
+            &state,
+            post_json(
+                "/v1/architectures/netbox/config/delete",
+                Some(&admin),
+                serde_json::json!({"id": "arch-netbox-del"}),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_adopted_outbox_committed(
+            &state,
+            "/v1/architectures/netbox/config/delete",
+            "netbox_config.delete",
+            "netbox_config",
+            "arch-netbox-del",
+            admin_actor,
+            200,
+        )
+        .await;
+    }
+
+    // dry-run success against a wiremock NetBox.
+    {
+        let state = build_state().await;
+        seed_topology_row(&state, "arch-netbox-dry", "dry", "u-admin", None, None).await;
+        seed_applied_version(&state, "arch-netbox-dry").await;
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path_regex("^/api/"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "count": 0,
+                "next": null,
+                "results": [],
+            })))
+            .mount(&server)
+            .await;
+        seed_netbox_config(&state, "arch-netbox-dry", &server.uri()).await;
+        let admin = token(&state, "u-admin", "admin", "admin");
+        let response = send(
+            &state,
+            post_json(
+                "/v1/architectures/netbox/export/dry-run",
+                Some(&admin),
+                serde_json::json!({"id": "arch-netbox-dry"}),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_adopted_outbox_committed(
+            &state,
+            "/v1/architectures/netbox/export/dry-run",
+            "netbox.dry_run",
+            "architecture",
+            "arch-netbox-dry",
+            admin_actor,
+            200,
+        )
+        .await;
+        assert_eq!(
+            scalar_count(
+                &state,
+                "SELECT COUNT(*) FROM events WHERE message = 'architecture_netbox_dry_run'"
+            )
+            .await,
+            1,
+            "dry-run event commits on the same transaction"
+        );
+    }
+
+    // dry-run precondition failure before any write: direct failed row only.
+    {
+        let state = build_state().await;
+        seed_topology_row(&state, "arch-netbox-fail", "fail", "u-admin", None, None).await;
+        let admin = token(&state, "u-admin", "admin", "admin");
+        let response = send(
+            &state,
+            post_json(
+                "/v1/architectures/netbox/export/dry-run",
+                Some(&admin),
+                serde_json::json!({"id": "arch-netbox-fail"}),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(outbox_rows(&state).await.is_empty());
+        let rows = rows_for_path(&state, "/v1/architectures/netbox/export/dry-run").await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].resource_kind.as_deref(), Some("architecture"));
+        assert_eq!(rows[0].resource_id.as_deref(), Some("arch-netbox-fail"));
+        assert_eq!(rows[0].outcome, "failed");
+        assert_eq!(rows[0].status_code, 400);
+    }
+
+    // export enqueues run + outbox together; the minted run id is the subject.
+    {
+        let state = build_state().await;
+        seed_topology_row(&state, "arch-netbox-exp", "exp", "u-admin", None, None).await;
+        seed_applied_version(&state, "arch-netbox-exp").await;
+        seed_netbox_config(&state, "arch-netbox-exp", "https://netbox.example.internal").await;
+        let admin = token(&state, "u-admin", "admin", "admin");
+        let response = send(
+            &state,
+            post_json(
+                "/v1/architectures/netbox/export",
+                Some(&admin),
+                serde_json::json!({"id": "arch-netbox-exp"}),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(&body_bytes(response).await);
+        let run_id = body["run_id"].as_str().expect("run id").to_string();
+        assert_adopted_outbox_committed(
+            &state,
+            "/v1/architectures/netbox/export",
+            "netbox.export",
+            "netbox_run",
+            &run_id,
+            admin_actor,
+            200,
+        )
+        .await;
+    }
+
+    // retry requeues a failed run with its evidence row.
+    {
+        let state = build_state().await;
+        seed_topology_row(&state, "arch-netbox-retry", "retry", "u-admin", None, None).await;
+        seed_applied_version(&state, "arch-netbox-retry").await;
+        seed_netbox_config(
+            &state,
+            "arch-netbox-retry",
+            "https://netbox.example.internal",
+        )
+        .await;
+        let run_repo = NetboxProjectionRunRepository::new(state.pool.clone());
+        let run_id = NetboxProjectionRunId::new("netrun-audit-retry-1").expect("valid id");
+        run_repo
+            .create(NetboxProjectionRunCreateInput {
+                id: run_id.clone(),
+                architecture_id: ArchitectureId::new("arch-netbox-retry").expect("valid id"),
+                architecture_version_id: ArchitectureVersionId::new("aver-arch-netbox-retry")
+                    .expect("valid id"),
+                trigger_kind: NetboxProjectionTrigger::Manual,
+                mode: NetboxProjectionMode::Export,
+                plan_json: None,
+                requested_by: Some("u-admin".to_string()),
+            })
+            .await
+            .expect("create run");
+        let claimed = run_repo
+            .claim_next_queued(&ArchitectureId::new("arch-netbox-retry").expect("valid id"))
+            .await
+            .expect("claim")
+            .expect("queued run");
+        assert_eq!(claimed.id, run_id);
+        run_repo
+            .mark_failed(
+                &run_id,
+                Some("netbox unreachable (seeded)".to_string()),
+                None,
+            )
+            .await
+            .expect("mark failed");
+        let admin = token(&state, "u-admin", "admin", "admin");
+        let response = send(
+            &state,
+            post_json(
+                "/v1/architectures/netbox/runs/retry",
+                Some(&admin),
+                serde_json::json!({"id": "arch-netbox-retry", "run_id": run_id.as_str()}),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_adopted_outbox_committed(
+            &state,
+            "/v1/architectures/netbox/runs/retry",
+            "netbox.retry",
+            "netbox_run",
+            run_id.as_str(),
+            admin_actor,
+            200,
+        )
+        .await;
+        assert_eq!(
+            scalar_count(
+                &state,
+                "SELECT COUNT(*) FROM events WHERE message = 'architecture_netbox_export_retried'"
+            )
+            .await,
+            1,
+            "retry event commits on the same transaction"
+        );
+    }
+}
+
+#[tokio::test]
+async fn netbox_mutations_roll_back_when_outbox_enqueue_fails() {
+    // config upsert rollback.
+    {
+        let state = build_state().await;
+        seed_topology_row(&state, "arch-netbox-rb", "rb", "u-admin", None, None).await;
+        drop_audit_outbox(&state).await;
+        let admin = token(&state, "u-admin", "admin", "admin");
+        let response = send(
+            &state,
+            post_json(
+                "/v1/architectures/netbox/config/upsert",
+                Some(&admin),
+                serde_json::json!({
+                    "id": "arch-netbox-rb",
+                    "expected_version": 1,
+                    "endpoint": "https://netbox.example.internal",
+                    "token": "netbox-token-do-not-leak-0123456789",
+                    "token_secret_ref": "netbox-rb",
+                    "retention_policy": "mark_stale",
+                    "enable_post_apply": false
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            scalar_count(
+                &state,
+                "SELECT COUNT(*) FROM netbox_projection_config WHERE architecture_id = 'arch-netbox-rb'"
+            )
+            .await,
+            0
+        );
+    }
+
+    // export run rollback.
+    {
+        let state = build_state().await;
+        seed_topology_row(
+            &state,
+            "arch-netbox-exp-rb",
+            "exp-rb",
+            "u-admin",
+            None,
+            None,
+        )
+        .await;
+        seed_applied_version(&state, "arch-netbox-exp-rb").await;
+        seed_netbox_config(
+            &state,
+            "arch-netbox-exp-rb",
+            "https://netbox.example.internal",
+        )
+        .await;
+        drop_audit_outbox(&state).await;
+        let admin = token(&state, "u-admin", "admin", "admin");
+        let response = send(
+            &state,
+            post_json(
+                "/v1/architectures/netbox/export",
+                Some(&admin),
+                serde_json::json!({"id": "arch-netbox-exp-rb"}),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            scalar_count(
+                &state,
+                "SELECT COUNT(*) FROM netbox_projection_runs WHERE architecture_id = 'arch-netbox-exp-rb'"
+            )
+            .await,
+            0
+        );
+    }
+
+    // retry rollback leaves the failed run failed.
+    {
+        let state = build_state().await;
+        seed_topology_row(
+            &state,
+            "arch-netbox-retry-rb",
+            "retry-rb",
+            "u-admin",
+            None,
+            None,
+        )
+        .await;
+        seed_applied_version(&state, "arch-netbox-retry-rb").await;
+        seed_netbox_config(
+            &state,
+            "arch-netbox-retry-rb",
+            "https://netbox.example.internal",
+        )
+        .await;
+        let run_repo = NetboxProjectionRunRepository::new(state.pool.clone());
+        let run_id = NetboxProjectionRunId::new("netrun-audit-retry-rb").expect("valid id");
+        run_repo
+            .create(NetboxProjectionRunCreateInput {
+                id: run_id.clone(),
+                architecture_id: ArchitectureId::new("arch-netbox-retry-rb").expect("valid id"),
+                architecture_version_id: ArchitectureVersionId::new("aver-arch-netbox-retry-rb")
+                    .expect("valid id"),
+                trigger_kind: NetboxProjectionTrigger::Manual,
+                mode: NetboxProjectionMode::Export,
+                plan_json: None,
+                requested_by: Some("u-admin".to_string()),
+            })
+            .await
+            .expect("create run");
+        let _ = run_repo
+            .claim_next_queued(&ArchitectureId::new("arch-netbox-retry-rb").expect("valid id"))
+            .await
+            .expect("claim")
+            .expect("queued run");
+        run_repo
+            .mark_failed(&run_id, Some("failed".to_string()), None)
+            .await
+            .expect("mark failed");
+        drop_audit_outbox(&state).await;
+        let admin = token(&state, "u-admin", "admin", "admin");
+        let response = send(
+            &state,
+            post_json(
+                "/v1/architectures/netbox/runs/retry",
+                Some(&admin),
+                serde_json::json!({"id": "arch-netbox-retry-rb", "run_id": run_id.as_str()}),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let status: (String,) =
+            sqlx::query_as("SELECT status FROM netbox_projection_runs WHERE id = ?")
+                .bind(run_id.as_str())
+                .fetch_one(&state.pool)
+                .await
+                .expect("query run status");
+        assert_eq!(status.0, "failed", "retry must roll back when audit fails");
+    }
+}
+
+fn alert_threshold_rule_body() -> serde_json::Value {
+    serde_json::json!({
+        "name": "Node CPU pressure",
+        "target_kind": "node",
+        "target_id": "node-1",
+        "metric_id": "node.cpu.capacity_ratio",
+        "operator": "greater_than",
+        "threshold": 0.9,
+        "severity": "warning",
+        "for_seconds": 300,
+        "recovery_seconds": 120,
+        "missing_data": "unknown",
+    })
+}
+
+fn alert_vm_rule_body(dimension: &str) -> serde_json::Value {
+    serde_json::json!({
+        "name": "VM guest storage",
+        "target_kind": "vm",
+        "target_id": "vm-1",
+        "metric_id": "vm.guest.fs.available_bytes",
+        "operator": "less_than",
+        "threshold": 2_147_483_648.0_f64,
+        "severity": "warning",
+        "dimension_match": {"mount_id": dimension},
+    })
+}
+
+#[tokio::test]
+async fn alert_rule_mutation_routes_are_outbox_backed_and_retire_incidents_in_tx() {
+    let operator_actor = ("u-operator", "operator", "operator");
+
+    // create.
+    {
+        let state = build_state().await;
+        let operator = token(&state, "u-operator", "operator", "operator");
+        let response = send(
+            &state,
+            post_json(
+                "/v1/monitoring/alert-rules/create",
+                Some(&operator),
+                alert_threshold_rule_body(),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(&body_bytes(response).await);
+        let rule_id = body["rule"]["rule_id"]
+            .as_str()
+            .expect("created rule id")
+            .to_string();
+        assert_adopted_outbox_committed(
+            &state,
+            "/v1/monitoring/alert-rules/create",
+            "alert_rule.create",
+            "alert_rule",
+            &rule_id,
+            operator_actor,
+            200,
+        )
+        .await;
+    }
+
+    // update changing dimension match: rule edit + incident retirement +
+    // outbox row share one transaction.
+    {
+        let state = build_state().await;
+        let operator = token(&state, "u-operator", "operator", "operator");
+        let create = send(
+            &state,
+            post_json(
+                "/v1/monitoring/alert-rules/create",
+                Some(&operator),
+                alert_vm_rule_body("/"),
+            ),
+        )
+        .await;
+        assert_eq!(create.status(), StatusCode::OK);
+        let create_body = body_json(&body_bytes(create).await);
+        let rule_id = create_body["rule"]["rule_id"]
+            .as_str()
+            .expect("rule id")
+            .to_string();
+        dispatch_audit_outbox(&state).await;
+        clear_audit_rows(&state).await;
+
+        let old_key = format!("{rule_id}:vm:vm-1:{{\"mount_id\":\"/\"}}");
+        let alert_id = state
+            .alert_repo
+            .open_pending(&IncidentOpenInput {
+                rule_id: rule_id.clone(),
+                rule_revision: 1,
+                dedup_key: old_key,
+                severity: "warning".into(),
+                target_kind: "vm".into(),
+                target_id: "vm-1".into(),
+                node_id: None,
+                message: "Guest storage below 2 GiB".into(),
+                now_ms: 1_000,
+                last_observed: Some("1073741824".into()),
+                evidence_from_ms: 0,
+                evidence_to_ms: 1_000,
+            })
+            .await
+            .expect("open incident");
+        state
+            .alert_repo
+            .promote_to_firing(&alert_id, 2_000, None, 0, 2_000, &[])
+            .await
+            .expect("promote incident");
+
+        let response = send(
+            &state,
+            post_json(
+                "/v1/monitoring/alert-rules/update",
+                Some(&operator),
+                serde_json::json!({
+                    "rule_id": rule_id,
+                    "expected_revision": 1,
+                    "name": "VM guest storage",
+                    "target_kind": "vm",
+                    "target_id": "vm-1",
+                    "metric_id": "vm.guest.fs.available_bytes",
+                    "operator": "less_than",
+                    "threshold": 2_147_483_648.0_f64,
+                    "severity": "warning",
+                    "dimension_match": {"mount_id": "/var"}
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let resolved = state
+            .alert_repo
+            .get_incident(&alert_id)
+            .await
+            .expect("incident row");
+        assert_eq!(resolved.status, "resolved");
+        assert_adopted_outbox_committed(
+            &state,
+            "/v1/monitoring/alert-rules/update",
+            "alert_rule.update",
+            "alert_rule",
+            &rule_id,
+            operator_actor,
+            200,
+        )
+        .await;
+    }
+
+    // delete retires the rule's active incident in the same transaction.
+    {
+        let state = build_state().await;
+        let operator = token(&state, "u-operator", "operator", "operator");
+        let create = send(
+            &state,
+            post_json(
+                "/v1/monitoring/alert-rules/create",
+                Some(&operator),
+                alert_vm_rule_body("/"),
+            ),
+        )
+        .await;
+        assert_eq!(create.status(), StatusCode::OK);
+        let create_body = body_json(&body_bytes(create).await);
+        let rule_id = create_body["rule"]["rule_id"]
+            .as_str()
+            .expect("rule id")
+            .to_string();
+        dispatch_audit_outbox(&state).await;
+        clear_audit_rows(&state).await;
+
+        let old_key = format!("{rule_id}:vm:vm-1:{{\"mount_id\":\"/\"}}");
+        let alert_id = state
+            .alert_repo
+            .open_pending(&IncidentOpenInput {
+                rule_id: rule_id.clone(),
+                rule_revision: 1,
+                dedup_key: old_key,
+                severity: "warning".into(),
+                target_kind: "vm".into(),
+                target_id: "vm-1".into(),
+                node_id: None,
+                message: "Guest storage below 2 GiB".into(),
+                now_ms: 1_000,
+                last_observed: Some("1073741824".into()),
+                evidence_from_ms: 0,
+                evidence_to_ms: 1_000,
+            })
+            .await
+            .expect("open incident");
+        state
+            .alert_repo
+            .promote_to_firing(&alert_id, 2_000, None, 0, 2_000, &[])
+            .await
+            .expect("promote incident");
+        let response = send(
+            &state,
+            post_json(
+                "/v1/monitoring/alert-rules/delete",
+                Some(&operator),
+                serde_json::json!({"rule_id": rule_id, "expected_revision": 1}),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let resolved = state
+            .alert_repo
+            .get_incident(&alert_id)
+            .await
+            .expect("incident row");
+        assert_eq!(resolved.status, "resolved");
+        assert_adopted_outbox_committed(
+            &state,
+            "/v1/monitoring/alert-rules/delete",
+            "alert_rule.delete",
+            "alert_rule",
+            &rule_id,
+            operator_actor,
+            200,
+        )
+        .await;
+    }
+}
+
+async fn open_firing_incident(state: &AppState, dedup_key: &str) -> String {
+    let alert_id = state
+        .alert_repo
+        .open_pending(&IncidentOpenInput {
+            rule_id: "rule-1".into(),
+            rule_revision: 1,
+            dedup_key: dedup_key.into(),
+            severity: "warning".into(),
+            target_kind: "node".into(),
+            target_id: "node-1".into(),
+            node_id: None,
+            message: "CPU pressure above 0.90".into(),
+            now_ms: 1_000_000,
+            last_observed: Some("0.94".into()),
+            evidence_from_ms: 900_000,
+            evidence_to_ms: 1_000_000,
+        })
+        .await
+        .expect("open incident");
+    state
+        .alert_repo
+        .promote_to_firing(
+            &alert_id,
+            1_200_000,
+            Some("0.95"),
+            1_100_000,
+            1_200_000,
+            &[],
+        )
+        .await
+        .expect("promote incident");
+    alert_id
+}
+
+#[tokio::test]
+async fn alert_acknowledge_silence_and_notification_test_routes_are_outbox_backed() {
+    let operator_actor = ("u-operator", "operator", "operator");
+
+    // acknowledge.
+    {
+        let state = build_state().await;
+        let alert_id = open_firing_incident(&state, "rule-1:node:node-1:-").await;
+        let operator = token(&state, "u-operator", "operator", "operator");
+        let response = send(
+            &state,
+            post_json(
+                "/v1/monitoring/alerts/acknowledge",
+                Some(&operator),
+                serde_json::json!({"alert_id": alert_id}),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_adopted_outbox_committed(
+            &state,
+            "/v1/monitoring/alerts/acknowledge",
+            "alert.acknowledge",
+            "incident",
+            &alert_id,
+            operator_actor,
+            200,
+        )
+        .await;
+    }
+
+    // silence.
+    {
+        let state = build_state().await;
+        let alert_id = open_firing_incident(&state, "rule-1:node:node-1:-").await;
+        let operator = token(&state, "u-operator", "operator", "operator");
+        let response = send(
+            &state,
+            post_json(
+                "/v1/monitoring/alerts/silence",
+                Some(&operator),
+                serde_json::json!({"alert_id": alert_id, "duration_minutes": 30}),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_adopted_outbox_committed(
+            &state,
+            "/v1/monitoring/alerts/silence",
+            "alert.silence",
+            "incident",
+            &alert_id,
+            operator_actor,
+            200,
+        )
+        .await;
+    }
+
+    // notification test with a configured destination.
+    {
+        let mut state = build_state().await;
+        state.notification_channels.webhook = true;
+        let admin = token(&state, "u-admin", "admin", "admin");
+        let response = send(
+            &state,
+            post_json(
+                "/v1/monitoring/notifications/test",
+                Some(&admin),
+                serde_json::json!({}),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(&body_bytes(response).await);
+        let event_id = body["event_id"]
+            .as_str()
+            .expect("notification test returns event_id")
+            .to_string();
+        assert_adopted_outbox_committed(
+            &state,
+            "/v1/monitoring/notifications/test",
+            "notification.test",
+            "notification",
+            &event_id,
+            ("u-admin", "admin", "admin"),
+            200,
+        )
+        .await;
+        assert_eq!(
+            scalar_count(&state, "SELECT COUNT(*) FROM notification_outbox").await,
+            1,
+            "test notification event is durable"
+        );
+    }
+
+    // no configured channel: honest failure, no outbox, direct failed row.
+    {
+        let state = build_state().await;
+        let admin = token(&state, "u-admin", "admin", "admin");
+        let response = send(
+            &state,
+            post_json(
+                "/v1/monitoring/notifications/test",
+                Some(&admin),
+                serde_json::json!({}),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert!(outbox_rows(&state).await.is_empty());
+        let rows = rows_for_path(&state, "/v1/monitoring/notifications/test").await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].outcome, "failed");
+        assert_eq!(rows[0].status_code, 409);
+    }
+}
+
+#[tokio::test]
+async fn alerting_mutations_roll_back_when_outbox_enqueue_fails() {
+    // create rule rollback.
+    {
+        let state = build_state().await;
+        drop_audit_outbox(&state).await;
+        let operator = token(&state, "u-operator", "operator", "operator");
+        let response = send(
+            &state,
+            post_json(
+                "/v1/monitoring/alert-rules/create",
+                Some(&operator),
+                alert_threshold_rule_body(),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            scalar_count(&state, "SELECT COUNT(*) FROM alert_rules").await,
+            0
+        );
+    }
+
+    // update + delete rollback preserves the rule and its firing incident.
+    {
+        let state = build_state().await;
+        let operator = token(&state, "u-operator", "operator", "operator");
+        let create = send(
+            &state,
+            post_json(
+                "/v1/monitoring/alert-rules/create",
+                Some(&operator),
+                alert_vm_rule_body("/"),
+            ),
+        )
+        .await;
+        assert_eq!(create.status(), StatusCode::OK);
+        let create_body = body_json(&body_bytes(create).await);
+        let rule_id = create_body["rule"]["rule_id"]
+            .as_str()
+            .expect("rule id")
+            .to_string();
+        dispatch_audit_outbox(&state).await;
+        clear_audit_rows(&state).await;
+        let alert_id =
+            open_firing_incident(&state, &format!("{rule_id}:vm:vm-1:{{\"mount_id\":\"/\"}}"))
+                .await;
+        drop_audit_outbox(&state).await;
+
+        let response = send(
+            &state,
+            post_json(
+                "/v1/monitoring/alert-rules/update",
+                Some(&operator),
+                serde_json::json!({
+                    "rule_id": rule_id,
+                    "expected_revision": 1,
+                    "name": "VM guest storage",
+                    "target_kind": "vm",
+                    "target_id": "vm-1",
+                    "metric_id": "vm.guest.fs.available_bytes",
+                    "operator": "less_than",
+                    "threshold": 2_147_483_648.0_f64,
+                    "severity": "warning",
+                    "dimension_match": {"mount_id": "/var"}
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let revision: (i64,) = sqlx::query_as("SELECT revision FROM alert_rules WHERE rule_id = ?")
+            .bind(&rule_id)
+            .fetch_one(&state.pool)
+            .await
+            .expect("query rule revision");
+        assert_eq!(revision.0, 1, "update must roll back");
+        let incident = state
+            .alert_repo
+            .get_incident(&alert_id)
+            .await
+            .expect("incident row");
+        assert_eq!(incident.status, "firing", "retirement must roll back");
+
+        let response = send(
+            &state,
+            post_json(
+                "/v1/monitoring/alert-rules/delete",
+                Some(&operator),
+                serde_json::json!({"rule_id": rule_id, "expected_revision": 1}),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            scalar_count(
+                &state,
+                "SELECT COUNT(*) FROM alert_rules WHERE rule_id = 'unused'"
+            )
+            .await,
+            0
+        );
+        let still_there: (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM alert_rules WHERE rule_id = ?")
+                .bind(&rule_id)
+                .fetch_one(&state.pool)
+                .await
+                .expect("count rule");
+        assert_eq!(still_there.0, 1, "delete must roll back");
+        let incident = state
+            .alert_repo
+            .get_incident(&alert_id)
+            .await
+            .expect("incident row");
+        assert_eq!(
+            incident.status, "firing",
+            "delete retirement must roll back"
+        );
+    }
+
+    // acknowledge and silence roll back.
+    {
+        let state = build_state().await;
+        let alert_id = open_firing_incident(&state, "rule-1:node:node-1:-").await;
+        drop_audit_outbox(&state).await;
+        let operator = token(&state, "u-operator", "operator", "operator");
+        let response = send(
+            &state,
+            post_json(
+                "/v1/monitoring/alerts/acknowledge",
+                Some(&operator),
+                serde_json::json!({"alert_id": alert_id}),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let incident = state
+            .alert_repo
+            .get_incident(&alert_id)
+            .await
+            .expect("incident row");
+        assert!(incident.acknowledged_by.is_none(), "ack must roll back");
+
+        let response = send(
+            &state,
+            post_json(
+                "/v1/monitoring/alerts/silence",
+                Some(&operator),
+                serde_json::json!({"alert_id": alert_id, "duration_minutes": 30}),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let incident = state
+            .alert_repo
+            .get_incident(&alert_id)
+            .await
+            .expect("incident row");
+        assert!(
+            incident.silenced_until_ms.is_none(),
+            "silence must roll back"
+        );
+    }
+
+    // notification test rollback.
+    {
+        let mut state = build_state().await;
+        state.notification_channels.webhook = true;
+        drop_audit_outbox(&state).await;
+        let admin = token(&state, "u-admin", "admin", "admin");
+        let response = send(
+            &state,
+            post_json(
+                "/v1/monitoring/notifications/test",
+                Some(&admin),
+                serde_json::json!({}),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            scalar_count(&state, "SELECT COUNT(*) FROM notification_outbox").await,
+            0
+        );
+    }
+}
+
+#[tokio::test]
+async fn body_derived_and_minted_resource_ids_are_recorded() {
+    let admin_actor = ("u-admin", "admin", "admin");
+
+    // users/update uses the body user_id as the audit subject.
+    {
+        let state = build_state().await;
+        let admin = token(&state, "u-admin", "admin", "admin");
+        let response = send(
+            &state,
+            post_json(
+                "/v1/users/update",
+                Some(&admin),
+                serde_json::json!({"user_id": "u-viewer", "display_name": "Viewer Updated"}),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_adopted_outbox_committed(
+            &state,
+            "/v1/users/update",
+            "user.update",
+            "user",
+            "u-viewer",
+            admin_actor,
+            200,
+        )
+        .await;
+    }
+
+    // users/delete uses the body user_id as the audit subject.
+    {
+        let state = build_state().await;
+        let admin = token(&state, "u-admin", "admin", "admin");
+        let response = send(
+            &state,
+            post_json(
+                "/v1/users/delete",
+                Some(&admin),
+                serde_json::json!({"user_id": "u-viewer"}),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_adopted_outbox_committed(
+            &state,
+            "/v1/users/delete",
+            "user.delete",
+            "user",
+            "u-viewer",
+            admin_actor,
+            200,
+        )
+        .await;
+    }
+
+    // tokens/create uses the server-minted token_id as the audit subject.
+    {
+        let state = build_state().await;
+        let admin = token(&state, "u-admin", "admin", "admin");
+        let response = send(
+            &state,
+            post_json(
+                "/v1/tokens/create",
+                Some(&admin),
+                serde_json::json!({"name": "ci-token"}),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(&body_bytes(response).await);
+        let token_id = body["token_id"]
+            .as_str()
+            .expect("create token returns token_id")
+            .to_string();
+        assert_adopted_outbox_committed(
+            &state,
+            "/v1/tokens/create",
+            "api_token.create",
+            "api_token",
+            &token_id,
+            admin_actor,
+            200,
+        )
+        .await;
+    }
+
+    // tokens/revoke uses the body token_id as the audit subject.
+    {
+        let state = build_state().await;
+        let admin = token(&state, "u-admin", "admin", "admin");
+        let create = send(
+            &state,
+            post_json(
+                "/v1/tokens/create",
+                Some(&admin),
+                serde_json::json!({"name": "revoke-me"}),
+            ),
+        )
+        .await;
+        assert_eq!(create.status(), StatusCode::OK);
+        let created = body_json(&body_bytes(create).await);
+        let token_id = created["token_id"].as_str().expect("token id").to_string();
+        dispatch_audit_outbox(&state).await;
+        clear_audit_rows(&state).await;
+
+        let response = send(
+            &state,
+            post_json(
+                "/v1/tokens/revoke",
+                Some(&admin),
+                serde_json::json!({"token_id": token_id}),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_adopted_outbox_committed(
+            &state,
+            "/v1/tokens/revoke",
+            "api_token.revoke",
+            "api_token",
+            &token_id,
+            admin_actor,
+            200,
+        )
+        .await;
+    }
+
+    // images/import uses the server-minted image_id; images/delete uses the
+    // body image_id.
+    {
+        let state = build_state().await;
+        let admin = token(&state, "u-admin", "admin", "admin");
+        let response = send(
+            &state,
+            post_json(
+                "/v1/images/import",
+                Some(&admin),
+                serde_json::json!({
+                    "name": "ubuntu",
+                    "source_url": "https://images.example.invalid/ubuntu.qcow2"
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(&body_bytes(response).await);
+        let image_id = body["image_id"]
+            .as_str()
+            .expect("import image returns image_id")
+            .to_string();
+        assert_adopted_outbox_committed(
+            &state,
+            "/v1/images/import",
+            "image.import",
+            "image",
+            &image_id,
+            admin_actor,
+            200,
+        )
+        .await;
+
+        dispatch_audit_outbox(&state).await;
+        clear_audit_rows(&state).await;
+        let response = send(
+            &state,
+            post_json(
+                "/v1/images/delete",
+                Some(&admin),
+                serde_json::json!({"image_id": image_id}),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_adopted_outbox_committed(
+            &state,
+            "/v1/images/delete",
+            "image.delete",
+            "image",
+            &image_id,
+            admin_actor,
+            200,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn direct_sql_bff_mutations_roll_back_when_outbox_enqueue_fails() {
+    // users/create rolls back the user row.
+    {
+        let state = build_state().await;
+        drop_audit_outbox(&state).await;
+        let admin = token(&state, "u-admin", "admin", "admin");
+        let response = send(
+            &state,
+            post_json(
+                "/v1/users/create",
+                Some(&admin),
+                serde_json::json!({
+                    "username": "must-rollback-user",
+                    "password": "Sup3rSecretPassw0rd!",
+                    "role": "viewer"
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            scalar_count(
+                &state,
+                "SELECT COUNT(*) FROM users WHERE username = 'must-rollback-user'"
+            )
+            .await,
+            0
+        );
+    }
+
+    // tokens/create rolls back the api_tokens row.
+    {
+        let state = build_state().await;
+        drop_audit_outbox(&state).await;
+        let admin = token(&state, "u-admin", "admin", "admin");
+        let response = send(
+            &state,
+            post_json(
+                "/v1/tokens/create",
+                Some(&admin),
+                serde_json::json!({"name": "must-rollback-token"}),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            scalar_count(
+                &state,
+                "SELECT COUNT(*) FROM api_tokens WHERE name = 'must-rollback-token'"
+            )
+            .await,
+            0
+        );
+    }
+
+    // images/import rolls back the images row.
+    {
+        let state = build_state().await;
+        drop_audit_outbox(&state).await;
+        let admin = token(&state, "u-admin", "admin", "admin");
+        let response = send(
+            &state,
+            post_json(
+                "/v1/images/import",
+                Some(&admin),
+                serde_json::json!({
+                    "name": "must-rollback-image",
+                    "source_url": "https://images.example.invalid/rollback.qcow2"
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            scalar_count(
+                &state,
+                "SELECT COUNT(*) FROM images WHERE display_name = 'must-rollback-image'"
+            )
+            .await,
+            0
+        );
+    }
+}
+
+#[tokio::test]
+async fn template_routes_commit_pending_outbox_evidence_with_the_mutation() {
+    let operator_actor = ("u-op", "operator", "operator");
+
+    // VM template create: the server-minted template id is the subject.
+    let template_id = {
+        let state = build_state().await;
+        let operator = token(&state, "u-op", "operator", "operator");
+        let response = send(
+            &state,
+            post_json(
+                "/v1/vm-templates",
+                Some(&operator),
+                serde_json::json!({
+                    "name": "golden",
+                    "description": "base image",
+                    "vcpu": 2,
+                    "memory_mb": 1024
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(&body_bytes(response).await);
+        let template_id = body["id"]
+            .as_str()
+            .expect("create template returns id")
+            .to_string();
+        assert_adopted_outbox_committed(
+            &state,
+            "/v1/vm-templates",
+            "vm_template.create",
+            "vm_template",
+            &template_id,
+            operator_actor,
+            200,
+        )
+        .await;
+
+        // Delete uses the path id.
+        let delete_path = format!("/v1/vm-templates/{template_id}");
+        let response = send(
+            &state,
+            request_json(
+                "DELETE",
+                &delete_path,
+                Some(&operator),
+                serde_json::Value::Null,
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_adopted_outbox_committed_full(
+            &state,
+            "DELETE",
+            &delete_path,
+            "vm_template.delete",
+            "vm_template",
+            Some(&template_id),
+            operator_actor,
+            200,
+        )
+        .await;
+        template_id
+    };
+
+    // Clone: a VM-create shaped mutation whose subject is the minted vm id and
+    // whose operation_id joins the accepted operation.
+    {
+        let state = build_state().await;
+        seed_node(&state, "node-a").await;
+        sqlx::query(
+            "INSERT INTO vm_templates \
+             (template_id, name, cpu_count, memory_bytes, disk_size_bytes) \
+             VALUES ('tpl-clone', 'tpl-one', 1, 536870912, 1073741824)",
+        )
+        .execute(&state.pool)
+        .await
+        .expect("seed template");
+        let operator = token(&state, "u-op", "operator", "operator");
+        let response = send(
+            &state,
+            post_json(
+                "/v1/vm-templates/tpl-clone/clone",
+                Some(&operator),
+                serde_json::json!({"name": "inst-ok", "node_id": "node-a"}),
+            ),
+        )
+        .await;
+        let status = response.status();
+        let bytes = body_bytes(response).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "clone failed: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("clone JSON");
+        let vm_id = body["vm_id"].as_str().expect("minted vm id").to_string();
+        let operation_id = body["operation_id"]
+            .as_str()
+            .expect("accepted operation id")
+            .to_string();
+        let row = assert_adopted_outbox_committed(
+            &state,
+            "/v1/vm-templates/tpl-clone/clone",
+            "vm_template.clone",
+            "vm",
+            &vm_id,
+            operator_actor,
+            200,
+        )
+        .await;
+        let payload = row.parse_payload().expect("payload parses");
+        assert_eq!(payload.operation_id.as_deref(), Some(operation_id.as_str()));
+    }
+
+    // Cloud-init template create/delete use the minted/path template id.
+    {
+        let state = build_state().await;
+        let operator = token(&state, "u-op", "operator", "operator");
+        let response = send(
+            &state,
+            post_json(
+                "/v1/cloud-init-templates",
+                Some(&operator),
+                serde_json::json!({"name": "ci", "content": "hostname={{name}}"}),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(&body_bytes(response).await);
+        let id = body["id"]
+            .as_str()
+            .expect("cloud-init create returns id")
+            .to_string();
+        assert_adopted_outbox_committed(
+            &state,
+            "/v1/cloud-init-templates",
+            "cloud_init_template.create",
+            "cloud_init_template",
+            &id,
+            operator_actor,
+            200,
+        )
+        .await;
+
+        let delete_path = format!("/v1/cloud-init-templates/{id}");
+        let response = send(
+            &state,
+            request_json(
+                "DELETE",
+                &delete_path,
+                Some(&operator),
+                serde_json::Value::Null,
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_adopted_outbox_committed_full(
+            &state,
+            "DELETE",
+            &delete_path,
+            "cloud_init_template.delete",
+            "cloud_init_template",
+            Some(&id),
+            operator_actor,
+            200,
+        )
+        .await;
+    }
+
+    // Rollback when outbox enqueue fails: template row and evidence vanish.
+    for (seed_sql, path, body, count_sql) in [
+        (
+            "",
+            "/v1/vm-templates",
+            serde_json::json!({"name": "must-rollback-tpl", "vcpu": 1, "memory_mb": 512}),
+            "SELECT COUNT(*) FROM vm_templates WHERE name = 'must-rollback-tpl'",
+        ),
+        (
+            "",
+            "/v1/cloud-init-templates",
+            serde_json::json!({"name": "must-rollback-ci", "content": "x"}),
+            "SELECT COUNT(*) FROM cloud_init_templates WHERE name = 'must-rollback-ci'",
+        ),
+    ] {
+        let state = build_state().await;
+        if !seed_sql.is_empty() {
+            sqlx::query(seed_sql)
+                .execute(&state.pool)
+                .await
+                .expect("seed fixture");
+        }
+        drop_audit_outbox(&state).await;
+        let operator = token(&state, "u-op", "operator", "operator");
+        let response = send(&state, post_json(path, Some(&operator), body)).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{path}"
+        );
+        assert_eq!(scalar_count(&state, count_sql).await, 0, "{path}");
+    }
+    let _ = template_id;
+}
+
+#[tokio::test]
+async fn hypervisor_and_quota_routes_are_outbox_backed() {
+    let admin_actor = ("u-admin", "admin", "admin");
+
+    // PATCH /v1/settings/hypervisor
+    {
+        let state = build_state().await;
+        let admin = token(&state, "u-admin", "admin", "admin");
+        let response = send(
+            &state,
+            request_json(
+                "PATCH",
+                "/v1/settings/hypervisor",
+                Some(&admin),
+                serde_json::json!({"cpu_nested": true}),
+            ),
+        )
+        .await;
+        let status = response.status();
+        let bytes = body_bytes(response).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
+        assert_adopted_outbox_committed_full(
+            &state,
+            "PATCH",
+            "/v1/settings/hypervisor",
+            "hypervisor_settings.update",
+            "hypervisor_settings",
+            Some("1"),
+            admin_actor,
+            200,
+        )
+        .await;
+    }
+
+    // POST /v1/settings/hypervisor/update
+    {
+        let state = build_state().await;
+        let admin = token(&state, "u-admin", "admin", "admin");
+        let response = send(
+            &state,
+            post_json(
+                "/v1/settings/hypervisor/update",
+                Some(&admin),
+                serde_json::json!({"watchdog": true}),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_adopted_outbox_committed(
+            &state,
+            "/v1/settings/hypervisor/update",
+            "hypervisor_settings.update",
+            "hypervisor_settings",
+            "1",
+            admin_actor,
+            200,
+        )
+        .await;
+    }
+
+    // Apply-profile by body and by path.
+    for (path, body, subject) in [
+        (
+            "/v1/settings/hypervisor/apply-profile",
+            serde_json::json!({"profile_id": "balanced"}),
+            "balanced",
+        ),
+        (
+            "/v1/settings/hypervisor/apply-profile/balanced",
+            serde_json::json!({}),
+            "balanced",
+        ),
+    ] {
+        let state = build_state().await;
+        let admin = token(&state, "u-admin", "admin", "admin");
+        let response = send(&state, post_json(path, Some(&admin), body)).await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        assert_adopted_outbox_committed(
+            &state,
+            path,
+            "hypervisor_settings.apply",
+            "hypervisor_settings",
+            subject,
+            admin_actor,
+            200,
+        )
+        .await;
+    }
+
+    // Quota create / update / delete, with exact methods and user_id subject.
+    {
+        let state = build_state().await;
+        let admin = token(&state, "u-admin", "admin", "admin");
+        let response = send(
+            &state,
+            post_json(
+                "/v1/quotas/create",
+                Some(&admin),
+                serde_json::json!({"user_id": "u-viewer", "max_vms": 4}),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_adopted_outbox_committed(
+            &state,
+            "/v1/quotas/create",
+            "quota.create",
+            "quota",
+            "u-viewer",
+            admin_actor,
+            200,
+        )
+        .await;
+
+        let response = send(
+            &state,
+            request_json(
+                "PATCH",
+                "/v1/quotas/u-viewer",
+                Some(&admin),
+                serde_json::json!({"max_vms": 6}),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_adopted_outbox_committed_full(
+            &state,
+            "PATCH",
+            "/v1/quotas/u-viewer",
+            "quota.update",
+            "quota",
+            Some("u-viewer"),
+            admin_actor,
+            200,
+        )
+        .await;
+
+        let response = send(
+            &state,
+            request_json(
+                "DELETE",
+                "/v1/quotas/u-viewer",
+                Some(&admin),
+                serde_json::Value::Null,
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_adopted_outbox_committed_full(
+            &state,
+            "DELETE",
+            "/v1/quotas/u-viewer",
+            "quota.delete",
+            "quota",
+            Some("u-viewer"),
+            admin_actor,
+            200,
+        )
+        .await;
+    }
+
+    // Outbox enqueue failure rolls back hypervisor settings and quota rows.
+    {
+        let state = build_state().await;
+        drop_audit_outbox(&state).await;
+        let admin = token(&state, "u-admin", "admin", "admin");
+        let response = send(
+            &state,
+            post_json(
+                "/v1/settings/hypervisor/update",
+                Some(&admin),
+                serde_json::json!({"watchdog": true}),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let watchdog: bool =
+            sqlx::query_scalar("SELECT watchdog FROM hypervisor_settings WHERE id = 1")
+                .fetch_one(&state.pool)
+                .await
+                .expect("read watchdog");
+        assert!(!watchdog, "settings update must roll back");
+    }
+    {
+        let state = build_state().await;
+        drop_audit_outbox(&state).await;
+        let admin = token(&state, "u-admin", "admin", "admin");
+        let response = send(
+            &state,
+            post_json(
+                "/v1/quotas/create",
+                Some(&admin),
+                serde_json::json!({"user_id": "u-viewer", "max_vms": 4}),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            scalar_count(
+                &state,
+                "SELECT COUNT(*) FROM quotas WHERE user_id = 'u-viewer'"
+            )
+            .await,
+            0
+        );
+    }
+}
+
+#[tokio::test]
+async fn node_enrollment_and_certificate_revocation_routes_are_outbox_backed() {
+    let admin_actor = ("u-admin", "admin", "admin");
+
+    // Manual enrollment recovery has no body-derived subject; its audit row
+    // is still committed before the non-transactional cache-file step.
+    {
+        let state = build_state().await;
+        let admin = token(&state, "u-admin", "admin", "admin");
+        let response = send(
+            &state,
+            post_json("/v1/nodes/enroll", Some(&admin), serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_adopted_outbox_committed_full(
+            &state,
+            "POST",
+            "/v1/nodes/enroll",
+            "node.enroll",
+            "node",
+            None,
+            admin_actor,
+            200,
+        )
+        .await;
+    }
+
+    // Certificate revocation takes its subject from the body node_id.
+    {
+        let state = build_state().await;
+        seed_node(&state, "node-a").await;
+        sqlx::query("UPDATE nodes SET certificate_serial = '0a3f7b2c' WHERE node_id = 'node-a'")
+            .execute(&state.pool)
+            .await
+            .expect("seed certificate serial");
+        let admin = token(&state, "u-admin", "admin", "admin");
+        let response = send(
+            &state,
+            post_json(
+                "/v1/nodes/revoke-certificate",
+                Some(&admin),
+                serde_json::json!({
+                    "node_id": "node-a",
+                    "certificate_serial": "0a3f7b2c",
+                    "reason": "host compromise"
+                }),
+            ),
+        )
+        .await;
+        let status = response.status();
+        let bytes = body_bytes(response).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "revoke failed: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        assert_adopted_outbox_committed(
+            &state,
+            "/v1/nodes/revoke-certificate",
+            "node.revoke_certificate",
+            "node",
+            "node-a",
+            admin_actor,
+            200,
+        )
+        .await;
+    }
+
+    // Revocation rolls back when the outbox enqueue fails.
+    {
+        let state = build_state().await;
+        seed_node(&state, "node-a").await;
+        sqlx::query("UPDATE nodes SET certificate_serial = '0a3f7b2c' WHERE node_id = 'node-a'")
+            .execute(&state.pool)
+            .await
+            .expect("seed certificate serial");
+        drop_audit_outbox(&state).await;
+        let admin = token(&state, "u-admin", "admin", "admin");
+        let response = send(
+            &state,
+            post_json(
+                "/v1/nodes/revoke-certificate",
+                Some(&admin),
+                serde_json::json!({
+                    "node_id": "node-a",
+                    "certificate_serial": "0a3f7b2c",
+                    "reason": "rollback check"
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            scalar_count(
+                &state,
+                "SELECT COUNT(*) FROM node_certificate_revocations WHERE certificate_serial = '0a3f7b2c'"
+            )
+            .await,
+            0
+        );
+    }
+}
+
+async fn seed_export_fixture(state: &mut AppState, agent_dir: &std::path::Path) {
+    state.agent_runtime_dir = agent_dir.to_path_buf();
+    seed_node(state, "node-a").await;
+    sqlx::query(
+        "INSERT INTO vms (vm_id, node_id, display_name, owner_id) \
+         VALUES ('abc123', 'node-a', 'abc123', 'u-admin')",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed export vm");
+    sqlx::query(
+        "INSERT INTO volumes \
+         (volume_id, node_id, display_name, owner_id, capacity_bytes, updated_at) \
+         VALUES ('vol-exp', 'node-a', 'vol-exp', 'u-admin', 1048576, '2026-01-01T00:00:00Z')",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed export volume");
+    sqlx::query(
+        "INSERT INTO volume_desired_state \
+         (volume_id, desired_generation, desired_status, requested_by, attached_vm_id, \
+          device_name, read_only, requested_at, updated_at) \
+         VALUES ('vol-exp', 1, 'Pending', 'u-admin', 'abc123', 'vda', 0, \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now'), strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed export volume desired state");
+    let vm_dir = agent_dir.join("vms").join("abc123");
+    tokio::fs::create_dir_all(&vm_dir)
+        .await
+        .expect("create vm disk dir");
+    tokio::fs::write(vm_dir.join("vol-exp.img"), b"disk-bytes")
+        .await
+        .expect("write vm disk");
+}
+
+#[tokio::test]
+async fn export_route_commits_audit_evidence_and_cleans_up_on_rollback() {
+    let admin_actor = ("u-admin", "admin", "admin");
+
+    // Success: export record + pending outbox committed together.
+    {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut state = build_state().await;
+        seed_export_fixture(&mut state, temp.path()).await;
+        let admin = token(&state, "u-admin", "admin", "admin");
+        let response = send(
+            &state,
+            post_json("/v1/vms/abc123/export", Some(&admin), serde_json::json!({})),
+        )
+        .await;
+        let status = response.status();
+        let bytes = body_bytes(response).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "export failed: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("export JSON");
+        let export_id = body["export_id"].as_str().expect("export_id").to_string();
+        let export_path: String =
+            sqlx::query_scalar("SELECT export_path FROM vm_exports WHERE export_id = ?")
+                .bind(&export_id)
+                .fetch_one(&state.pool)
+                .await
+                .expect("export row committed");
+        assert!(std::path::Path::new(&export_path).exists());
+        assert_adopted_outbox_committed(
+            &state,
+            "/v1/vms/abc123/export",
+            "vm.export",
+            "vm",
+            "abc123",
+            admin_actor,
+            200,
+        )
+        .await;
+    }
+
+    // Outbox failure rolls back the export row and removes the export dir.
+    {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut state = build_state().await;
+        seed_export_fixture(&mut state, temp.path()).await;
+        drop_audit_outbox(&state).await;
+        let admin = token(&state, "u-admin", "admin", "admin");
+        let response = send(
+            &state,
+            post_json("/v1/vms/abc123/export", Some(&admin), serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            scalar_count(&state, "SELECT COUNT(*) FROM vm_exports").await,
+            0
+        );
+        let exports_dir = temp.path().join("exports");
+        let remaining = match tokio::fs::read_dir(&exports_dir).await {
+            Ok(mut entries) => entries.next_entry().await.expect("read dir").is_some(),
+            Err(_) => false,
+        };
+        assert!(!remaining, "failed export must leave no export directory");
+    }
+}
+
+#[tokio::test]
+async fn fenced_and_read_shaped_bff_routes_write_no_outbox_rows() {
+    let operator_actor = ("u-op", "operator", "operator");
+
+    // Hard-fenced backup surface: 501, direct evidence only, no outbox row.
+    {
+        let state = build_state().await;
+        let operator = token(&state, "u-op", "operator", "operator");
+        let response = send(
+            &state,
+            post_json(
+                "/v1/backups/jobs/job-1/execute",
+                Some(&operator),
+                serde_json::json!({}),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+        assert!(outbox_rows(&state).await.is_empty());
+        let rows = rows_for_path(&state, "/v1/backups/jobs/job-1/execute").await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].action, "backup.execute");
+        assert_eq!(rows[0].resource_kind.as_deref(), Some("backup"));
+        assert_eq!(rows[0].resource_id.as_deref(), Some("job-1"));
+        assert_eq!(rows[0].actor_id, operator_actor.0);
+        assert_eq!(rows[0].outcome, "failed");
+        assert_eq!(rows[0].status_code, 501);
+    }
+
+    // Architecture YAML read-shaped POSTs do not write state or audit rows.
+    {
+        let state = build_state().await;
+        let operator = token(&state, "u-op", "operator", "operator");
+        let response = send(
+            &state,
+            post_json(
+                "/v1/architectures/validate-yaml",
+                Some(&operator),
+                serde_json::json!({"yaml": "kind: Architecture\nname: demo\n"}),
+            ),
+        )
+        .await;
+        assert!(
+            response.status().is_success(),
+            "validate-yaml returned {}",
+            response.status()
+        );
+        let response = send(
+            &state,
+            post_json(
+                "/v1/architectures/generate-yaml",
+                Some(&operator),
+                serde_json::json!({"id": "missing-arch"}),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(all_rows(&state).await.is_empty());
+        assert!(outbox_rows(&state).await.is_empty());
+    }
 }

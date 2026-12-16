@@ -20,8 +20,8 @@
 
 use chv_common::Clock;
 use chv_controlplane_store::{
-    ApplyRunCreateInput, ApplyRunRepository, ApplyRunUpdateInput, OperationCreateInput,
-    OperationRepository, PlanRepository, StoreError, TopologyRepository,
+    audit_outbox::AuditOutboxInsert, ApplyRunCreateInput, ApplyRunRepository, ApplyRunUpdateInput,
+    OperationCreateInput, OperationRepository, PlanRepository, StoreError, TopologyRepository,
 };
 use chv_controlplane_types::architecture::{
     ArchitectureApplyRun, ArchitectureApplyRunId, ArchitectureStatus, PlanAction, PlanStatus,
@@ -80,6 +80,61 @@ pub async fn apply_plan(
     topology_repo: &TopologyRepository,
     ctx: &ApplyContext,
     clock: &dyn Clock,
+) -> Result<ApplyOutcome, ApplyError> {
+    apply_plan_core(
+        plan,
+        plan_record,
+        ops_repo,
+        runs_repo,
+        plan_repo,
+        topology_repo,
+        ctx,
+        clock,
+        None,
+    )
+    .await
+}
+
+/// Audited variant of [`apply_plan`]: the audit outbox row is enqueued in
+/// the same transaction that creates the apply-run row (the first durable
+/// mutation), so a crash cannot leave a started apply without evidence.
+#[allow(clippy::too_many_arguments)]
+pub async fn apply_plan_adopted(
+    plan: &Plan,
+    plan_record: &ArchitecturePlan,
+    ops_repo: &OperationRepository,
+    runs_repo: &ApplyRunRepository,
+    plan_repo: &PlanRepository,
+    topology_repo: &TopologyRepository,
+    ctx: &ApplyContext,
+    clock: &dyn Clock,
+    audit: Option<&AuditOutboxInsert>,
+) -> Result<ApplyOutcome, ApplyError> {
+    apply_plan_core(
+        plan,
+        plan_record,
+        ops_repo,
+        runs_repo,
+        plan_repo,
+        topology_repo,
+        ctx,
+        clock,
+        audit,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_plan_core(
+    plan: &Plan,
+    plan_record: &ArchitecturePlan,
+    ops_repo: &OperationRepository,
+    runs_repo: &ApplyRunRepository,
+    plan_repo: &PlanRepository,
+    topology_repo: &TopologyRepository,
+    ctx: &ApplyContext,
+    clock: &dyn Clock,
+    audit: Option<&AuditOutboxInsert>,
 ) -> Result<ApplyOutcome, ApplyError> {
     // ── 1. Plan-state guard ───────────────────────────────────────────
     // Accept ReadyToApply (first apply) AND Applying (retry-after-crash).
@@ -153,16 +208,19 @@ pub async fn apply_plan(
     let run_id = ArchitectureApplyRunId::new(chv_common::gen_resource_id())?;
     let started_at = clock.now();
     let run = runs_repo
-        .create(ApplyRunCreateInput {
-            id: run_id.clone(),
-            architecture_id: ctx.architecture_id.clone(),
-            architecture_version_id: ctx.architecture_version_id.clone(),
-            plan_id: Some(ctx.plan_id.clone()),
-            task_id: None,
-            status: RunStatus::Queued,
-            requested_by: ctx.requested_by.clone(),
-            started_at: Some(started_at),
-        })
+        .create_with_audit(
+            ApplyRunCreateInput {
+                id: run_id.clone(),
+                architecture_id: ctx.architecture_id.clone(),
+                architecture_version_id: ctx.architecture_version_id.clone(),
+                plan_id: Some(ctx.plan_id.clone()),
+                task_id: None,
+                status: RunStatus::Queued,
+                requested_by: ctx.requested_by.clone(),
+                started_at: Some(started_at),
+            },
+            audit,
+        )
         .await?;
 
     tracing::info!(

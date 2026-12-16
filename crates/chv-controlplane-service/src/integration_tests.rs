@@ -2032,6 +2032,7 @@ mod fabric_dispatch {
                 fdb_entries: vec![],
                 fabric: None,
             },
+            None,
         )
         .await
         .expect("journaling UpdateOverlay must succeed");

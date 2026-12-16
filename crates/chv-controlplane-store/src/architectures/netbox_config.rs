@@ -13,7 +13,7 @@ use crate::{StoreError, StorePool};
 use chv_controlplane_types::architecture::{
     ArchitectureId, NetboxProjectionConfig, NetboxRetentionPolicy,
 };
-use sqlx::Row;
+use sqlx::{Row, Sqlite, Transaction};
 use std::path::Path;
 
 /// Input for creating or updating a NetBox projection config.
@@ -103,6 +103,18 @@ impl NetboxProjectionConfigRepository {
         &self,
         input: NetboxProjectionConfigUpsertInput,
     ) -> Result<NetboxProjectionConfig, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let config = self.upsert_in_tx(&mut tx, input).await?;
+        tx.commit().await?;
+        Ok(config)
+    }
+
+    /// Upsert a projection config on an existing transaction.
+    pub async fn upsert_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        input: NetboxProjectionConfigUpsertInput,
+    ) -> Result<NetboxProjectionConfig, StoreError> {
         // An empty/whitespace token is treated as absent (a careless BFF
         // sending "" must not clobber the stored secret); the raw value is
         // encrypted verbatim otherwise.
@@ -154,7 +166,7 @@ impl NetboxProjectionConfigRepository {
                 .bind(input.enable_post_apply)
                 .bind(&input.custom_field_prefix)
                 .bind(&input.site_name)
-                .fetch_one(&self.pool)
+                .fetch_one(&mut **tx)
                 .await
                 .map_err(|err| match &err {
                     sqlx::Error::Database(db_err) if db_err.is_foreign_key_violation() => {
@@ -193,7 +205,7 @@ impl NetboxProjectionConfigRepository {
                 .bind(input.enable_post_apply)
                 .bind(&input.custom_field_prefix)
                 .bind(&input.site_name)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&mut **tx)
                 .await?;
                 match row {
                     Some(row) => row_to_config(&row),
@@ -224,10 +236,22 @@ impl NetboxProjectionConfigRepository {
     /// was removed, `false` when none existed. NetBox is never touched —
     /// deleting the config performs no cleanup on the projection target.
     pub async fn delete(&self, architecture_id: &ArchitectureId) -> Result<bool, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let deleted = self.delete_in_tx(&mut tx, architecture_id).await?;
+        tx.commit().await?;
+        Ok(deleted)
+    }
+
+    /// Delete a projection config on an existing transaction.
+    pub async fn delete_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        architecture_id: &ArchitectureId,
+    ) -> Result<bool, StoreError> {
         let result =
             sqlx::query(r#"DELETE FROM netbox_projection_config WHERE architecture_id = $1"#)
                 .bind(architecture_id.as_str())
-                .execute(&self.pool)
+                .execute(&mut **tx)
                 .await?;
         Ok(result.rows_affected() > 0)
     }

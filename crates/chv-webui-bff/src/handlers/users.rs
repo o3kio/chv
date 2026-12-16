@@ -167,6 +167,9 @@ pub async fn create_user(
         }
     })?;
 
+    // The subject is the server-minted user id, not the action word in
+    // the path (`/v1/users/create`).
+    ticket.set_resource(Some("user"), Some(&user_id));
     commit_adopted_mutation(tx, ticket.as_ref()).await?;
     state.cache.invalidate("overview").await;
 
@@ -190,6 +193,7 @@ pub async fn update_user(
         .and_then(|v| v.as_str())
         .ok_or_else(|| BffError::BadRequest("missing user_id".into()))?
         .to_string();
+    ticket.set_resource(Some("user"), Some(&user_id));
 
     let new_role = payload.get("role").and_then(|v| v.as_str());
     let new_password = payload.get("password").and_then(|v| v.as_str());
@@ -318,6 +322,7 @@ pub async fn delete_user(
         .and_then(|v| v.as_str())
         .ok_or_else(|| BffError::BadRequest("missing user_id".into()))?
         .to_string();
+    ticket.set_resource(Some("user"), Some(&user_id));
 
     // Cannot delete yourself
     if claims.sub == user_id {

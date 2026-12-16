@@ -20,6 +20,7 @@
 //! `revision`; a mismatch is [`StoreError::StaleVersion`] and changes
 //! nothing. Revisions advance monotonically and are never reused.
 
+use crate::audit_outbox::{enqueue_adopted_row, AuditOutboxInsert};
 use crate::{StoreError, StorePool};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -637,6 +638,15 @@ impl AlertRuleRepository {
     /// Create a rule. The row's `rule_type` column is derived from
     /// the spec, so the two can never disagree at birth.
     pub async fn create(&self, input: &RuleCreateInput) -> Result<AlertRule, StoreError> {
+        self.create_with_audit(input, None).await
+    }
+
+    /// Create a rule and enqueue its audit evidence in the same transaction.
+    pub async fn create_with_audit(
+        &self,
+        input: &RuleCreateInput,
+        audit: Option<&AuditOutboxInsert>,
+    ) -> Result<AlertRule, StoreError> {
         validate_common_fields(
             &input.name,
             &input.severity,
@@ -649,6 +659,7 @@ impl AlertRuleRepository {
             serde_json::to_string(&input.spec).map_err(|e| StoreError::InvalidConfiguration {
                 reason: format!("spec serialization failed: {e}"),
             })?;
+        let mut tx = self.pool.begin().await?;
         let row: AlertRuleRow = sqlx::query_as(
             r#"
             INSERT INTO alert_rules (
@@ -672,9 +683,20 @@ impl AlertRuleRepository {
         .bind(input.missing_data.as_str())
         .bind(&input.created_by)
         .bind(input.now_ms)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await?;
-        row.try_into()
+        let rule: AlertRule = row.try_into()?;
+        if let Some(audit) = audit {
+            // The rule id is database-minted by the insert; stamp it onto
+            // the pre-minted audit payload before the row commits so the
+            // evidence carries the real subject instead of a null/path word.
+            let mut audit = audit.clone();
+            audit.payload.resource_kind = Some("alert_rule".to_string());
+            audit.payload.resource_id = Some(rule.rule_id.clone());
+            enqueue_adopted_row(&mut tx, &audit).await?;
+        }
+        tx.commit().await?;
+        Ok(rule)
     }
 
     /// Update a rule under a revision precondition. Zero matching
@@ -683,6 +705,140 @@ impl AlertRuleRepository {
     /// Target identity is immutable: an update never moves a rule
     /// between targets (delete + recreate instead).
     pub async fn update(&self, input: &RuleUpdateInput) -> Result<AlertRule, StoreError> {
+        self.update_with_audit(input, None).await
+    }
+
+    /// Update a rule and enqueue its audit evidence in the same transaction.
+    pub async fn update_with_audit(
+        &self,
+        input: &RuleUpdateInput,
+        audit: Option<&AuditOutboxInsert>,
+    ) -> Result<AlertRule, StoreError> {
+        validate_common_fields(
+            &input.name,
+            &input.severity,
+            input.for_seconds,
+            input.recovery_seconds,
+        )?;
+        input.spec.validate()?;
+        let spec_json =
+            serde_json::to_string(&input.spec).map_err(|e| StoreError::InvalidConfiguration {
+                reason: format!("spec serialization failed: {e}"),
+            })?;
+        let mut tx = self.pool.begin().await?;
+        let row: Option<AlertRuleRow> = sqlx::query_as(
+            r#"
+            UPDATE alert_rules SET
+                name = $1, enabled = COALESCE($2, enabled), rule_type = $3, spec = $4,
+                severity = $5, for_seconds = $6, recovery_seconds = $7,
+                missing_data = $8, revision = revision + 1, updated_at_ms = $9
+            WHERE rule_id = $10 AND revision = $11
+            RETURNING *
+            "#,
+        )
+        .bind(&input.name)
+        .bind(input.enabled)
+        .bind(input.spec.rule_type())
+        .bind(&spec_json)
+        .bind(&input.severity)
+        .bind(input.for_seconds)
+        .bind(input.recovery_seconds)
+        .bind(input.missing_data.as_str())
+        .bind(input.now_ms)
+        .bind(&input.rule_id)
+        .bind(input.expected_revision)
+        .fetch_optional(&mut *tx)
+        .await?;
+        match row {
+            Some(row) => {
+                let rule: AlertRule = row.try_into()?;
+                if let Some(audit) = audit {
+                    enqueue_adopted_row(&mut tx, audit).await?;
+                }
+                tx.commit().await?;
+                Ok(rule)
+            }
+            None => {
+                // Drop the read transaction before consulting the current
+                // revision so the stale/not-found result stays unchanged.
+                drop(tx);
+                let current: Option<(i64,)> =
+                    sqlx::query_as("SELECT revision FROM alert_rules WHERE rule_id = $1")
+                        .bind(&input.rule_id)
+                        .fetch_optional(&self.pool)
+                        .await?;
+                match current {
+                    Some((current,)) => Err(StoreError::StaleVersion {
+                        entity: "alert rule",
+                        id: input.rule_id.clone(),
+                        expected: input.expected_revision,
+                        current,
+                    }),
+                    None => Err(StoreError::NotFound {
+                        entity: "alert rule",
+                        id: input.rule_id.clone(),
+                    }),
+                }
+            }
+        }
+    }
+
+    /// Delete a rule under a revision precondition. Incidents the
+    /// rule produced are NOT deleted — they are historical record;
+    /// new evaluations simply stop.
+    pub async fn delete(&self, rule_id: &str, expected_revision: i64) -> Result<(), StoreError> {
+        self.delete_with_audit(rule_id, expected_revision, None)
+            .await
+    }
+
+    /// Delete a rule and enqueue its audit evidence in the same transaction.
+    pub async fn delete_with_audit(
+        &self,
+        rule_id: &str,
+        expected_revision: i64,
+        audit: Option<&AuditOutboxInsert>,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let result = sqlx::query("DELETE FROM alert_rules WHERE rule_id = $1 AND revision = $2")
+            .bind(rule_id)
+            .bind(expected_revision)
+            .execute(&mut *tx)
+            .await?;
+        if result.rows_affected() == 0 {
+            drop(tx);
+            let current: Option<(i64,)> =
+                sqlx::query_as("SELECT revision FROM alert_rules WHERE rule_id = $1")
+                    .bind(rule_id)
+                    .fetch_optional(&self.pool)
+                    .await?;
+            return match current {
+                Some((current,)) => Err(StoreError::StaleVersion {
+                    entity: "alert rule",
+                    id: rule_id.to_string(),
+                    expected: expected_revision,
+                    current,
+                }),
+                None => Err(StoreError::NotFound {
+                    entity: "alert rule",
+                    id: rule_id.to_string(),
+                }),
+            };
+        }
+        if let Some(audit) = audit {
+            enqueue_adopted_row(&mut tx, audit).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Update a rule on an existing transaction (no audit enqueue here;
+    /// callers commit the audit outbox row through their own transaction
+    /// helper so incident retirement can join the same commit).
+    pub async fn update_in_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        input: &RuleUpdateInput,
+    ) -> Result<AlertRule, StoreError> {
         validate_common_fields(
             &input.name,
             &input.severity,
@@ -715,7 +871,7 @@ impl AlertRuleRepository {
         .bind(input.now_ms)
         .bind(&input.rule_id)
         .bind(input.expected_revision)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut **tx)
         .await?;
         match row {
             Some(row) => row.try_into(),
@@ -723,7 +879,7 @@ impl AlertRuleRepository {
                 let current: Option<(i64,)> =
                     sqlx::query_as("SELECT revision FROM alert_rules WHERE rule_id = $1")
                         .bind(&input.rule_id)
-                        .fetch_optional(&self.pool)
+                        .fetch_optional(&mut **tx)
                         .await?;
                 match current {
                     Some((current,)) => Err(StoreError::StaleVersion {
@@ -741,20 +897,23 @@ impl AlertRuleRepository {
         }
     }
 
-    /// Delete a rule under a revision precondition. Incidents the
-    /// rule produced are NOT deleted — they are historical record;
-    /// new evaluations simply stop.
-    pub async fn delete(&self, rule_id: &str, expected_revision: i64) -> Result<(), StoreError> {
+    /// Delete a rule on an existing transaction.
+    pub async fn delete_in_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        rule_id: &str,
+        expected_revision: i64,
+    ) -> Result<(), StoreError> {
         let result = sqlx::query("DELETE FROM alert_rules WHERE rule_id = $1 AND revision = $2")
             .bind(rule_id)
             .bind(expected_revision)
-            .execute(&self.pool)
+            .execute(&mut **tx)
             .await?;
         if result.rows_affected() == 0 {
             let current: Option<(i64,)> =
                 sqlx::query_as("SELECT revision FROM alert_rules WHERE rule_id = $1")
                     .bind(rule_id)
-                    .fetch_optional(&self.pool)
+                    .fetch_optional(&mut **tx)
                     .await?;
             return match current {
                 Some((current,)) => Err(StoreError::StaleVersion {

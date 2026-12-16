@@ -28,12 +28,14 @@
 //! cross-project isolation clause applies once the BFF grows
 //! multi-tenant authorization; wiring it here must not be forgotten.
 
+use crate::audit_coupling::AdoptedAudit;
 use crate::monitoring_agent::MonitoringAgentService;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Extension, Json, Router};
-use chv_controlplane_store::MonitoringAgentRow;
+use chv_controlplane_store::{MonitoringAgentRow, AUDIT_OUTCOME_SUCCESS};
+use chv_webui_bff::audit::AuditTicket;
 use chv_webui_bff::auth::BearerToken;
 use serde::Deserialize;
 use serde_json::json;
@@ -256,19 +258,35 @@ async fn list_agents(
 }
 
 #[derive(Deserialize)]
-struct ClaimRequest {
-    vm_id: String,
+pub(crate) struct ClaimRequest {
+    pub(crate) vm_id: String,
 }
 
-async fn issue_claim(
+pub(crate) async fn issue_claim(
     Extension(st): Extension<Arc<AgentAdminState>>,
     token: BearerToken,
+    ticket: AuditTicket,
     Json(req): Json<ClaimRequest>,
 ) -> Response {
     let now_ms = chv_common::datetime::unix_timestamp_millis(time::OffsetDateTime::now_utc());
+    // The issued claim belongs to a VM (the claim itself has no separate
+    // public id); name that subject explicitly so the audit row is
+    // queryable by VM rather than the path segment `claim`.
+    ticket.set_resource(Some("monitoring_agent"), Some(&req.vm_id));
+    // Claim issuance deterministically answers 201 Created. Stamp that on
+    // the ticket before enqueueing so the committed outbox row already
+    // carries the final outcome/status even if the dispatcher runs before
+    // the middleware's post-handler check.
+    ticket.set_final_outcome(AUDIT_OUTCOME_SUCCESS, 201);
+    let insert = ticket.as_ref().map(|t| t.outbox_insert());
+    let committed = ticket.as_ref().map(|t| t.committed_flag());
+    let adopted = insert
+        .as_ref()
+        .zip(committed)
+        .map(|(insert, committed)| AdoptedAudit::new(insert, committed));
     match st
         .service
-        .issue_claim(&req.vm_id, &token.0.username, now_ms)
+        .issue_claim_with_audit(&req.vm_id, &token.0.username, now_ms, adopted.as_ref())
         .await
     {
         Ok(claim) => {
@@ -311,13 +329,20 @@ struct AgentActionRequest {
 async fn revoke_agent(
     Extension(st): Extension<Arc<AgentAdminState>>,
     token: BearerToken,
+    ticket: AuditTicket,
     Json(req): Json<AgentActionRequest>,
 ) -> Response {
     let now_ms = chv_common::datetime::unix_timestamp_millis(time::OffsetDateTime::now_utc());
+    ticket.set_resource(Some("monitoring_agent"), Some(&req.agent_id));
+    let insert = ticket.as_ref().map(|t| t.outbox_insert());
+    let committed = ticket.as_ref().map(|t| t.committed_flag());
+    let adopted = insert
+        .as_ref()
+        .zip(committed)
+        .map(|(insert, committed)| AdoptedAudit::new(insert, committed));
     match st
         .service
-        .repo()
-        .revoke_agent(&req.agent_id, &token.0.username, now_ms)
+        .revoke_agent_with_audit(&req.agent_id, &token.0.username, now_ms, adopted.as_ref())
         .await
     {
         Ok(row) => {
@@ -356,10 +381,22 @@ async fn revoke_agent(
 async fn force_rotation(
     Extension(st): Extension<Arc<AgentAdminState>>,
     token: BearerToken,
+    ticket: AuditTicket,
     Json(req): Json<AgentActionRequest>,
 ) -> Response {
     let now_ms = chv_common::datetime::unix_timestamp_millis(time::OffsetDateTime::now_utc());
-    match st.service.repo().set_rotation_pending(&req.agent_id).await {
+    ticket.set_resource(Some("monitoring_agent"), Some(&req.agent_id));
+    let insert = ticket.as_ref().map(|t| t.outbox_insert());
+    let committed = ticket.as_ref().map(|t| t.committed_flag());
+    let adopted = insert
+        .as_ref()
+        .zip(committed)
+        .map(|(insert, committed)| AdoptedAudit::new(insert, committed));
+    match st
+        .service
+        .set_rotation_pending_with_audit(&req.agent_id, adopted.as_ref())
+        .await
+    {
         Ok(()) => {
             st.service
                 .audit(
@@ -399,12 +436,14 @@ async fn force_rotation(
 async fn reset_agent(
     Extension(st): Extension<Arc<AgentAdminState>>,
     token: BearerToken,
+    ticket: AuditTicket,
     Json(req): Json<AgentActionRequest>,
 ) -> Response {
     // An explicit authorized reset: clear the cloned-image conflict
     // flag so the credential may report again. Only meaningful for a
     // flagged agent — resetting a healthy one is a no-op error, not a
     // silent success.
+    ticket.set_resource(Some("monitoring_agent"), Some(&req.agent_id));
     let row = match st.service.repo().find_agent(&req.agent_id).await {
         Ok(Some(row)) => row,
         _ => {
@@ -422,7 +461,17 @@ async fn reset_agent(
             format!("agent {} has no identity conflict to reset", req.agent_id),
         );
     }
-    match st.service.repo().clear_conflict(&req.agent_id).await {
+    let insert = ticket.as_ref().map(|t| t.outbox_insert());
+    let committed = ticket.as_ref().map(|t| t.committed_flag());
+    let adopted = insert
+        .as_ref()
+        .zip(committed)
+        .map(|(insert, committed)| AdoptedAudit::new(insert, committed));
+    match st
+        .service
+        .clear_conflict_with_audit(&req.agent_id, adopted.as_ref())
+        .await
+    {
         Ok(()) => {
             st.service
                 .audit(

@@ -1,6 +1,7 @@
 use axum::{extract::State, response::Json};
 use serde_json::{json, Value};
 
+use crate::audit::{commit_adopted_mutation, AuditTicket};
 use crate::auth::BearerToken;
 use crate::router::AppState;
 use crate::BffError;
@@ -225,6 +226,7 @@ pub async fn get_settings(
 pub async fn update_settings(
     BearerToken(claims): BearerToken,
     State(state): State<AppState>,
+    ticket: AuditTicket,
     axum::Json(payload): axum::Json<Value>,
 ) -> Result<Json<Value>, BffError> {
     crate::auth::require_operator_or_admin(&claims)?;
@@ -271,15 +273,21 @@ pub async fn update_settings(
         return Err(BffError::BadRequest(msg));
     }
 
-    // Build dynamic UPDATE
+    // Build dynamic UPDATE. Bind typed SQLite values (not serde_json::Value:
+    // sqlx encodes JSON booleans/strings as JSON TEXT, corrupting BOOLEAN and
+    // TEXT columns and breaking the subsequent typed read).
+    enum Binding {
+        Bool(bool),
+        Text(String),
+    }
     let mut sets: Vec<&'static str> = Vec::new();
-    let mut params: Vec<Value> = Vec::new();
+    let mut params: Vec<Binding> = Vec::new();
 
     macro_rules! push_bool {
         ($field:ident, $col:literal) => {
             if let Some(v) = input.$field {
                 sets.push(concat!($col, " = ?"));
-                params.push(json!(v));
+                params.push(Binding::Bool(v));
             }
         };
     }
@@ -287,7 +295,7 @@ pub async fn update_settings(
         ($field:ident, $col:literal) => {
             if let Some(ref v) = input.$field {
                 sets.push(concat!($col, " = ?"));
-                params.push(json!(v));
+                params.push(Binding::Text(v.clone()));
             }
         };
     }
@@ -310,6 +318,11 @@ pub async fn update_settings(
     push_string!(tpm_socket_path, "tpm_socket_path");
     push_string!(profile_id, "profile_id");
 
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN IMMEDIATE;")
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to begin transaction: {}", e)))?;
     if !sets.is_empty() {
         sets.push("updated_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')");
         let sql = format!(
@@ -318,12 +331,17 @@ pub async fn update_settings(
         );
         let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
         for p in params {
-            query = query.bind(p);
+            query = match p {
+                Binding::Bool(v) => query.bind(v),
+                Binding::Text(v) => query.bind(v),
+            };
         }
-        query.execute(&state.pool).await.map_err(|e| {
+        query.execute(&mut *tx).await.map_err(|e| {
             BffError::Internal(format!("failed to update hypervisor settings: {}", e))
         })?;
     }
+    ticket.set_resource(Some("hypervisor_settings"), Some("1"));
+    commit_adopted_mutation(tx, ticket.as_ref()).await?;
 
     let result = fetch_settings_and_profiles(&state.pool).await?;
     Ok(Json(result))
@@ -332,14 +350,19 @@ pub async fn update_settings(
 async fn apply_profile_inner(
     claims: &crate::auth::Claims,
     pool: &sqlx::SqlitePool,
+    ticket: &AuditTicket,
     profile_id: &str,
 ) -> Result<Json<Value>, BffError> {
     crate::auth::require_operator_or_admin(claims)?;
 
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE;")
+        .await
+        .map_err(|e| BffError::Internal(format!("failed to begin transaction: {}", e)))?;
     let exists: Option<String> =
         sqlx::query_scalar("SELECT id FROM hypervisor_profiles WHERE id = ?")
             .bind(profile_id)
-            .fetch_optional(pool)
+            .fetch_optional(&mut *tx)
             .await
             .map_err(|e| BffError::Internal(format!("failed to check profile: {}", e)))?;
 
@@ -392,9 +415,11 @@ async fn apply_profile_inner(
     .bind(profile_id)
     .bind(profile_id)
     .bind(profile_id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(|e| BffError::Internal(format!("failed to apply profile: {}", e)))?;
+    ticket.set_resource(Some("hypervisor_settings"), Some(profile_id));
+    commit_adopted_mutation(tx, ticket.as_ref()).await?;
 
     let result = fetch_settings_and_profiles(pool).await?;
     Ok(Json(result))
@@ -403,21 +428,23 @@ async fn apply_profile_inner(
 pub async fn apply_profile(
     BearerToken(claims): BearerToken,
     State(state): State<AppState>,
+    ticket: AuditTicket,
     axum::Json(payload): axum::Json<Value>,
 ) -> Result<Json<Value>, BffError> {
     let profile_id = payload
         .get("profile_id")
         .and_then(|v| v.as_str())
         .ok_or_else(|| BffError::BadRequest("missing profile_id".into()))?;
-    apply_profile_inner(&claims, &state.pool, profile_id).await
+    apply_profile_inner(&claims, &state.pool, &ticket, profile_id).await
 }
 
 pub async fn apply_profile_by_path(
     BearerToken(claims): BearerToken,
     State(state): State<AppState>,
+    ticket: AuditTicket,
     axum::extract::Path(profile_id): axum::extract::Path<String>,
 ) -> Result<Json<Value>, BffError> {
-    apply_profile_inner(&claims, &state.pool, &profile_id).await
+    apply_profile_inner(&claims, &state.pool, &ticket, &profile_id).await
 }
 
 pub async fn list_profiles(

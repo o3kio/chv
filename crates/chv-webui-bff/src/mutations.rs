@@ -32,10 +32,10 @@ pub trait MutationService: Send + Sync {
     /// For `start`/`stop`/`poweroff`/`restart`/`pause`/`resume`/`delete` the
     /// in-process control-plane adapter enqueues that row inside the
     /// power-state intent transaction, so the evidence commits with the state
-    /// change or not at all. `migrate` is not adopted: the handler routes it
-    /// before the ticket path and `migrate_vm` has no audit parameter, so it
-    /// stays direct-write. `None` (unaudited router, direct test call)
-    /// behaves exactly like the pre-adoption path.
+    /// change or not at all. The `migrate` action is routed through
+    /// [`Self::migrate_vm_with_mode_and_audit`], which adopts the same ticket.
+    /// `None` (unaudited router, direct test call) behaves exactly like the
+    /// pre-adoption path.
     async fn mutate_vm(
         &self,
         vm_id: String,
@@ -361,4 +361,17 @@ pub trait MutationService: Send + Sync {
         force: bool,
         requested_by: String,
     ) -> Result<MutateNetworkResponse, BffError>;
+
+    /// `mutate_network` with the request's audit-outbox ticket (#706).
+    async fn mutate_network_with_audit(
+        &self,
+        network_id: String,
+        action: String,
+        force: bool,
+        requested_by: String,
+        _audit: Option<&crate::audit::AuditOutboxTicket>,
+    ) -> Result<MutateNetworkResponse, BffError> {
+        self.mutate_network(network_id, action, force, requested_by)
+            .await
+    }
 }

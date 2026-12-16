@@ -1031,6 +1031,11 @@ pub struct ReclaimCloneTarget<'a> {
     pub desired_generation: i64,
     pub actor: &'a str,
     pub now_unix_ms: i64,
+    /// Optional pre-minted audit operation id. When supplied (the service
+    /// mints it before the transaction so the audit outbox row committed in
+    /// the same transaction can carry the same join key), the store uses it
+    /// instead of generating one after the target delete.
+    pub audit_operation_id: Option<&'a str>,
 }
 
 /// Outcome of [`OperationRepository::complete_reclaimed_clone_target`].
@@ -2086,6 +2091,18 @@ impl OperationRepository {
         &self,
         reclaim: &ReclaimCloneTarget<'_>,
     ) -> Result<ReclaimCloneTargetOutcome, StoreError> {
+        self.complete_reclaimed_clone_target_with_audit(reclaim, None)
+            .await
+    }
+
+    /// [`Self::complete_reclaimed_clone_target`] with the request's audit
+    /// outbox row enqueued in the same transaction as the target delete and
+    /// reclaim audit operation.
+    pub async fn complete_reclaimed_clone_target_with_audit(
+        &self,
+        reclaim: &ReclaimCloneTarget<'_>,
+        audit: Option<&AuditOutboxInsert>,
+    ) -> Result<ReclaimCloneTargetOutcome, StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
 
         let deleted = sqlx::query(RECLAIM_REDISPATCHED_CLONE_TARGET_SQL)
@@ -2139,7 +2156,10 @@ impl OperationRepository {
             return Ok(ReclaimCloneTargetOutcome::Retained(reason));
         }
 
-        let audit_operation_id = format!("op-reclaim-{}", uuid::Uuid::new_v4());
+        let audit_operation_id = match reclaim.audit_operation_id {
+            Some(id) if !id.trim().is_empty() => id.trim().to_string(),
+            _ => format!("op-reclaim-{}", uuid::Uuid::new_v4()),
+        };
         let correlation = format!("reclaim_of={}", reclaim.clone_operation_id);
         sqlx::query(INSERT_OPERATION_SQL)
             .bind(&audit_operation_id)
@@ -2165,6 +2185,9 @@ impl OperationRepository {
             .execute(&mut *tx)
             .await?;
 
+        if let Some(audit) = audit {
+            enqueue_adopted_row(&mut tx, audit).await?;
+        }
         tx.commit().await?;
         Ok(ReclaimCloneTargetOutcome::Reclaimed { audit_operation_id })
     }

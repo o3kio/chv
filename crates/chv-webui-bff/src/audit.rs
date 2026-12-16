@@ -55,8 +55,9 @@
 //! performs **check-or-insert** against the outbox primary key:
 //!
 //! - row present → the evidence row is already durable; the direct
-//!   insert is skipped (`finalize_pending` patches the row if the final
-//!   response is not 2xx/3xx);
+//!   insert is skipped (`finalize_pending` patches the pending row if
+//!   the final outcome or status differs from the commit-time
+//!   prediction, e.g. a `201 Created` success or a post-commit 500);
 //! - row absent → denied, failed, rolled back, or unadopted; the direct
 //!   post-hoc insert runs exactly as before.
 //!
@@ -228,6 +229,29 @@ impl AuditOutboxTicket {
         payload.resource_id = id.map(|id| capped_field(id.to_string()));
     }
 
+    /// Pre-stamp the deterministically known final outcome/status on this
+    /// request's audit row before it is enqueued in the mutation transaction.
+    ///
+    /// The middleware initialises every ticket with `success`/200 because
+    /// most adopted routes answer `200 OK`. A handler whose successful
+    /// response is deterministic and differs (for example `201 Created` on
+    /// monitoring-agent claim issuance) must record that prediction before
+    /// `outbox_insert()`: the row commits with the mutation already carrying
+    /// the final status, so the dispatcher cannot observe or deliver a stale
+    /// `200` in the window between commit and the middleware's post-handler
+    /// finalization. If the actual response still differs (genuinely
+    /// post-commit failure or unexpected status), the middleware's
+    /// check-or-insert/patch path remains the safety net.
+    pub fn set_final_outcome(&self, outcome: &str, status_code: i64) {
+        let mut payload = self
+            .0
+            .payload
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        payload.outcome = capped_field(outcome.to_string());
+        payload.status_code = status_code;
+    }
+
     /// Record the operation the mutation minted. Server-minted ids are
     /// capped against the same client-identifier bound; an empty id leaves
     /// the field unset rather than storing a blank string.
@@ -289,11 +313,29 @@ impl AuditTicket {
         }
     }
 
+    /// Pre-stamp the deterministically known final outcome/status. Infallible
+    /// for the same reason as [`Self::set_resource`].
+    pub fn set_final_outcome(&self, outcome: &str, status_code: i64) {
+        if let Some(ticket) = self.as_ref() {
+            ticket.set_final_outcome(outcome, status_code);
+        }
+    }
+
     /// Patch the request's audit operation id. Infallible for the same
     /// reason as [`Self::set_resource`].
     pub fn set_operation_id(&self, id: &str) {
         if let Some(ticket) = self.as_ref() {
             ticket.set_operation_id(id);
+        }
+    }
+
+    /// Mark this ticket's outbox row as committed after a store-owned
+    /// adopted transaction returns success. This is the equivalent of the
+    /// final step of [`commit_adopted_mutation`] for handlers whose mutation
+    /// runs through a repository method that enqueues the ticket itself.
+    pub fn mark_committed(&self) {
+        if let Some(ticket) = self.as_ref() {
+            ticket.mark_committed();
         }
     }
 }
@@ -459,7 +501,11 @@ pub async fn record_privileged_mutation(
         Ok(Some(_)) => {
             // The handler committed its mutation and the evidence row
             // with it. Never insert a second row.
-            if !status.is_success() && !status.is_redirection() {
+            let predicted = ticket.payload_snapshot();
+            if final_response_differs(&predicted, outcome, status_code) {
+                // The commit-time prediction was success/200; patch any
+                // different final outcome or successful status (e.g. 201
+                // Created) so the evidence row matches the response.
                 patch_final_outcome(&outbox, &ticket, outcome, status_code).await;
             } else {
                 tracing::debug!(
@@ -574,9 +620,16 @@ pub async fn record_privileged_mutation(
     }
 }
 
-/// Patch the already-committed outbox row when the final response is not
-/// a success. The mutation committed, so the evidence row must stay; only
-/// its recorded outcome/status change.
+/// Whether the final response differs from the ticket's commit-time
+/// prediction (typically `success`/200), e.g. an error after commit or a
+/// successful non-200 status such as `201 Created`.
+fn final_response_differs(predicted: &AuditLogInsert, outcome: &str, status_code: i64) -> bool {
+    predicted.outcome != outcome || predicted.status_code != status_code
+}
+
+/// Patch the already-committed outbox row when the final response differs
+/// from its commit-time prediction. The mutation committed, so the evidence
+/// row must stay; only its recorded outcome/status change.
 async fn patch_final_outcome(
     outbox: &AuditOutboxRepository,
     ticket: &AuditOutboxTicket,
@@ -598,8 +651,8 @@ async fn patch_final_outcome(
             audit_id = %ticket.audit_id(),
             status = status_code,
             outcome = outcome,
-            "adopted mutation committed but the final response was not a success; \
-             patched the pending outbox row"
+            "adopted mutation committed but the final response differed from its \
+             commit-time prediction; patched the pending outbox row"
         ),
         Ok(false) => tracing::warn!(
             target: "audit",
@@ -608,7 +661,7 @@ async fn patch_final_outcome(
             status = status_code,
             outcome = outcome,
             "adopted mutation committed but its outbox row was already dispatched; \
-             the evidence row keeps the commit-time success prediction"
+             the evidence row keeps the commit-time prediction"
         ),
         Err(error) => tracing::error!(
             target: "audit",
@@ -616,7 +669,7 @@ async fn patch_final_outcome(
             audit_id = %ticket.audit_id(),
             error = %error,
             "failed to patch the pending audit outbox row; it keeps the \
-             commit-time success prediction"
+             commit-time prediction"
         ),
     }
 }
@@ -790,14 +843,11 @@ fn is_read_shaped_post(method: &Method, path: &str) -> bool {
             | "/v1/audit-log/export"
             | "/v1/architectures/list"
             | "/v1/architectures/get"
-            | "/v1/architectures/validate"
             | "/v1/architectures/versions/list"
-            | "/v1/architectures/check-fleet"
             | "/v1/architectures/generate-yaml"
             | "/v1/architectures/validate-yaml"
             | "/v1/architectures/runs/list"
             | "/v1/architectures/netbox/config/get"
-            | "/v1/architectures/netbox/export/dry-run"
             | "/v1/architectures/netbox/runs/list"
             | "/v1/architectures/netbox/runs/get"
     )
@@ -807,8 +857,14 @@ fn action_and_kind(method: &Method, path: &str) -> (String, &'static str) {
     let (action, kind) = match path {
         "/v1/auth/change-password" => ("auth.change_password", "user"),
         "/v1/auth/logout" => ("auth.logout", "user"),
+        // Installer bootstrap/repair endpoints are legacy status/stub
+        // responses with no local state mutation; they are still audited
+        // as direct best-effort evidence (not outbox-adopted).
+        "/v1/install/bootstrap" => ("install.bootstrap", "install"),
+        "/v1/install/repair" => ("install.repair", "install"),
         "/v1/nodes/mutate" => ("node.mutate", "node"),
         "/v1/nodes/enroll" => ("node.enroll", "node"),
+        "/v1/nodes/revoke-certificate" => ("node.revoke_certificate", "node"),
         "/v1/monitoring/alert-rules/create" => ("alert_rule.create", "alert_rule"),
         "/v1/monitoring/alert-rules/update" => ("alert_rule.update", "alert_rule"),
         "/v1/monitoring/alert-rules/delete" => ("alert_rule.delete", "alert_rule"),
@@ -856,6 +912,8 @@ fn action_and_kind(method: &Method, path: &str) -> (String, &'static str) {
         "/v1/architectures/create" => ("architecture.create", "architecture"),
         "/v1/architectures/update" => ("architecture.update", "architecture"),
         "/v1/architectures/archive" => ("architecture.archive", "architecture"),
+        "/v1/architectures/validate" => ("architecture.validate", "architecture"),
+        "/v1/architectures/check-fleet" => ("architecture.check_fleet", "architecture"),
         "/v1/architectures/import-yaml" => ("architecture.import_yaml", "architecture"),
         "/v1/architectures/plan" => ("architecture.plan", "architecture"),
         "/v1/architectures/destroy-plan" => ("architecture.destroy_plan", "architecture"),
@@ -865,6 +923,7 @@ fn action_and_kind(method: &Method, path: &str) -> (String, &'static str) {
         "/v1/architectures/drift" => ("architecture.drift", "architecture"),
         "/v1/architectures/netbox/config/upsert" => ("netbox_config.upsert", "netbox_config"),
         "/v1/architectures/netbox/config/delete" => ("netbox_config.delete", "netbox_config"),
+        "/v1/architectures/netbox/export/dry-run" => ("netbox.dry_run", "architecture"),
         "/v1/architectures/netbox/export" => ("netbox.export", "netbox_run"),
         "/v1/architectures/netbox/runs/retry" => ("netbox.retry", "netbox_run"),
         "/v1/settings/hypervisor/update" => ("hypervisor_settings.update", "hypervisor_settings"),
@@ -898,6 +957,11 @@ fn action_and_kind(method: &Method, path: &str) -> (String, &'static str) {
             if let Some(rest) = path.strip_prefix("/admin/migrations/") {
                 if rest.ends_with("/cancel") {
                     return ("migration.cancel".to_string(), "migration");
+                }
+            }
+            if let Some(rest) = path.strip_prefix("/admin/volumes/") {
+                if rest.ends_with("/lease/force-release") {
+                    return ("volume.force_release".to_string(), "volume");
                 }
             }
             // Control-plane internal management.
@@ -1048,6 +1112,7 @@ const PATH_ACTION_WORDS: &[&str] = &[
     "create",
     "revoke",
     "enroll",
+    "revoke-certificate",
     "execute",
     "snapshots",
 ];
@@ -1139,6 +1204,14 @@ mod tests {
         let class = classify_mutation(&Method::PATCH, "/v1/quotas/u-1").expect("mutation");
         assert_eq!(class.action, "quota.update");
         assert_eq!(class.resource_id.as_deref(), Some("u-1"));
+
+        // The certificate revocation route takes its subject from the body
+        // (node_id), never the literal path action segment.
+        let class =
+            classify_mutation(&Method::POST, "/v1/nodes/revoke-certificate").expect("mutation");
+        assert_eq!(class.action, "node.revoke_certificate");
+        assert_eq!(class.resource_kind.as_deref(), Some("node"));
+        assert_eq!(class.resource_id, None);
     }
 
     #[test]
@@ -1190,6 +1263,20 @@ mod tests {
             classify_mutation(&Method::POST, "/internal/bootstrap-token").expect("mutation");
         assert_eq!(class.action, "bootstrap_token.seed");
         assert_eq!(class.resource_kind.as_deref(), Some("bootstrap_token"));
+
+        let class =
+            classify_mutation(&Method::POST, "/api/v1/install/bootstrap").expect("mutation");
+        assert_eq!(class.action, "install.bootstrap");
+        assert_eq!(class.resource_kind.as_deref(), Some("install"));
+        let class = classify_mutation(&Method::POST, "/api/v1/install/repair").expect("mutation");
+        assert_eq!(class.action, "install.repair");
+        assert_eq!(class.resource_kind.as_deref(), Some("install"));
+
+        let class = classify_mutation(&Method::POST, "/admin/volumes/vol-1/lease/force-release")
+            .expect("mutation");
+        assert_eq!(class.action, "volume.force_release");
+        assert_eq!(class.resource_kind.as_deref(), Some("volume"));
+        assert_eq!(class.resource_id.as_deref(), Some("vol-1"));
 
         // Legacy /api/v1 backup surface (normalized onto /v1).
         let class =
@@ -1334,6 +1421,51 @@ mod tests {
 
         AuditTicket(None).set_resource(Some("volume"), Some("vol-1019"));
         AuditTicket(None).set_operation_id("op-reclaim-1019");
+        AuditTicket(None).set_final_outcome(AUDIT_OUTCOME_SUCCESS, 201);
+    }
+
+    #[test]
+    fn ticket_final_outcome_prestamp_is_reflected_in_the_outbox_row() {
+        use chv_controlplane_store::AUDIT_OUTCOME_SUCCESS;
+
+        let ticket = AuditOutboxTicket::from_payload(ticket_payload());
+        ticket.set_final_outcome(AUDIT_OUTCOME_SUCCESS, 201);
+        let payload = ticket.outbox_insert().payload;
+        assert_eq!(payload.outcome, AUDIT_OUTCOME_SUCCESS);
+        assert_eq!(payload.status_code, 201);
+        assert!(
+            !final_response_differs(&payload, AUDIT_OUTCOME_SUCCESS, 201),
+            "a matching pre-stamped prediction needs no post-commit patch"
+        );
+        assert!(final_response_differs(&payload, AUDIT_OUTCOME_FAILED, 500));
+
+        let wrapped = AuditTicket(Some(AuditOutboxTicket::from_payload(ticket_payload())));
+        wrapped.set_final_outcome(AUDIT_OUTCOME_SUCCESS, 201);
+        let payload = wrapped.as_ref().expect("ticket").outbox_insert().payload;
+        assert_eq!(payload.status_code, 201);
+    }
+
+    #[test]
+    fn non_200_success_and_failed_final_statuses_trigger_outbox_patch() {
+        let predicted = ticket_payload();
+        assert_eq!(predicted.outcome, AUDIT_OUTCOME_SUCCESS);
+        assert_eq!(predicted.status_code, 200);
+
+        assert!(!final_response_differs(
+            &predicted,
+            AUDIT_OUTCOME_SUCCESS,
+            200
+        ));
+        assert!(final_response_differs(
+            &predicted,
+            AUDIT_OUTCOME_SUCCESS,
+            201
+        ));
+        assert!(final_response_differs(
+            &predicted,
+            AUDIT_OUTCOME_FAILED,
+            500
+        ));
     }
 
     #[test]

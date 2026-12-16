@@ -13,9 +13,10 @@ use axum::{
     response::IntoResponse,
     Json,
 };
+use chv_webui_bff::audit::AuditTicket;
 use chv_webui_bff::AppState;
 
-use crate::migration::{request_migration_cancel, CancelMigrationOutcome};
+use crate::migration::{request_migration_cancel_with_audit, CancelMigrationOutcome};
 
 /// Request a cooperative cancel for an in-flight migration.
 ///
@@ -26,8 +27,9 @@ use crate::migration::{request_migration_cancel, CancelMigrationOutcome};
 pub async fn cancel_migration(
     Path(migration_id): Path<String>,
     State(state): State<AppState>,
+    ticket: AuditTicket,
 ) -> impl IntoResponse {
-    match request_migration_cancel(&state.pool, &migration_id).await {
+    match request_migration_cancel_with_audit(&state.pool, &migration_id, Some(&ticket)).await {
         Ok(CancelMigrationOutcome::Requested) => (
             StatusCode::ACCEPTED,
             Json(serde_json::json!({

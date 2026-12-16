@@ -5,7 +5,7 @@ use crate::{StoreError, StorePool};
 use chv_controlplane_types::architecture::{
     ArchitectureId, ArchitectureVersion, ArchitectureVersionId,
 };
-use sqlx::Row;
+use sqlx::{Row, Sqlite, Transaction};
 
 const ENTITY: &str = "architecture_version";
 
@@ -39,6 +39,18 @@ impl VersionRepository {
         &self,
         input: VersionCreateInput,
     ) -> Result<ArchitectureVersion, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let version = self.create_in_tx(&mut tx, input).await?;
+        tx.commit().await?;
+        Ok(version)
+    }
+
+    /// Insert a version row on an existing transaction.
+    pub async fn create_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        input: VersionCreateInput,
+    ) -> Result<ArchitectureVersion, StoreError> {
         let row = sqlx::query(
             r#"
             INSERT INTO architecture_versions (
@@ -63,7 +75,7 @@ impl VersionRepository {
         .bind(&input.normalized_model_json)
         .bind(&input.change_summary)
         .bind(&input.created_by)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut **tx)
         .await
         .map_err(|err| match &err {
             sqlx::Error::Database(db_err) if db_err.is_foreign_key_violation() => {

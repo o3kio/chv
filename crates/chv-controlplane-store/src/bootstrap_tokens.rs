@@ -46,12 +46,57 @@ impl BootstrapTokenRepository {
         token: &str,
         consuming_node_id: &str,
     ) -> Result<BootstrapTokenValidation, StoreError> {
+        let mut conn = self.pool.acquire().await?;
+        self.validate_and_consume_on(&mut conn, token, consuming_node_id)
+            .await
+    }
+
+    /// Read-only preflight validation of `token`.
+    ///
+    /// This is advisory: it lets `EnrollNode` refuse an unknown, expired, or
+    /// already-used token before asking the certificate issuer to mint key
+    /// material and before opening the enrollment transaction. The
+    /// authoritative check-and-consume still runs inside that transaction
+    /// (`validate_and_consume_on`), so a token consumed by a concurrent
+    /// enrollment between this read and the transaction is still refused.
+    pub async fn validate(&self, token: &str) -> Result<BootstrapTokenValidation, StoreError> {
+        let token_hash = sha256(token);
+        let row = sqlx::query_as::<_, BootstrapTokenRow>(VALIDATE_TOKEN_SQL)
+            .bind(&token_hash)
+            .fetch_optional(&self.pool)
+            .await?;
+        let row = match row {
+            None => return Ok(BootstrapTokenValidation::Invalid),
+            Some(r) => r,
+        };
+        if row.one_time_use && row.used_at.is_some() {
+            return Ok(BootstrapTokenValidation::AlreadyUsed {
+                consumed_by_node_id: row.consumed_by_node_id,
+            });
+        }
+        if let Some(expires_at) = row.expires_at {
+            if expires_at < time::OffsetDateTime::now_utc() {
+                return Ok(BootstrapTokenValidation::Expired);
+            }
+        }
+        Ok(BootstrapTokenValidation::Valid)
+    }
+
+    /// Transaction-participating form of [`Self::validate_and_consume`].
+    /// The caller owns the enclosing transaction; a one-time consumption
+    /// commits or rolls back with it.
+    pub(crate) async fn validate_and_consume_on(
+        &self,
+        conn: &mut sqlx::SqliteConnection,
+        token: &str,
+        consuming_node_id: &str,
+    ) -> Result<BootstrapTokenValidation, StoreError> {
         let token_hash = sha256(token);
 
         // First, look up the token to determine its type and state.
         let row = sqlx::query_as::<_, BootstrapTokenRow>(VALIDATE_TOKEN_SQL)
             .bind(&token_hash)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *conn)
             .await?;
 
         let row = match row {
@@ -75,7 +120,7 @@ impl BootstrapTokenRepository {
         let consumed: Option<(String,)> = sqlx::query_as(ATOMIC_CONSUME_SQL)
             .bind(&token_hash)
             .bind(consuming_node_id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *conn)
             .await?;
 
         match consumed {
@@ -98,7 +143,7 @@ impl BootstrapTokenRepository {
                         "SELECT consumed_by_node_id FROM bootstrap_tokens WHERE token_hash = $1",
                     )
                     .bind(&token_hash)
-                    .fetch_optional(&self.pool)
+                    .fetch_optional(&mut *conn)
                     .await?;
                     match consumer {
                         Some((consumed_by_node_id,)) => Ok(BootstrapTokenValidation::AlreadyUsed {

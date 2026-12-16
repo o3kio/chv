@@ -1,3 +1,4 @@
+use crate::audit_outbox::{enqueue_adopted_row, AuditOutboxInsert};
 use crate::notification_outbox::{enqueue_on_tx, NotificationEventInput};
 use crate::{StoreError, StorePool};
 use chv_controlplane_types::domain::{EventSeverity, NodeId, ResourceKind};
@@ -245,6 +246,110 @@ impl AlertRepository {
         Ok(row)
     }
 
+    /// Find the active incident for a dedup key on an existing
+    /// transaction (used when retiring incidents with a rule mutation).
+    pub async fn find_active_incident_in_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        dedup_key: &str,
+    ) -> Result<Option<IncidentRow>, StoreError> {
+        let row: Option<IncidentRow> = sqlx::query_as(
+            r#"
+            SELECT * FROM alerts
+            WHERE dedup_key = $1 AND status IN ('pending','firing')
+            "#,
+        )
+        .bind(dedup_key)
+        .fetch_optional(&mut **tx)
+        .await?;
+        Ok(row)
+    }
+
+    /// List active incidents for a rule on an existing transaction.
+    pub async fn list_active_incidents_for_rule_in_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        rule_id: &str,
+    ) -> Result<Vec<IncidentRow>, StoreError> {
+        let rows: Vec<IncidentRow> = sqlx::query_as(
+            r#"
+            SELECT * FROM alerts
+            WHERE source = 'monitoring' AND rule_id = $1
+              AND status IN ('pending','firing')
+            ORDER BY last_occurrence_ms DESC, alert_id
+            "#,
+        )
+        .bind(rule_id)
+        .fetch_all(&mut **tx)
+        .await?;
+        Ok(rows)
+    }
+
+    /// Delete a pending incident on an existing transaction.
+    pub async fn clear_pending_in_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        alert_id: &str,
+    ) -> Result<(), StoreError> {
+        sqlx::query("DELETE FROM alerts WHERE alert_id = $1 AND status = 'pending'")
+            .bind(alert_id)
+            .execute(&mut **tx)
+            .await?;
+        Ok(())
+    }
+
+    /// Resolve a firing incident on an existing transaction, enqueueing
+    /// its resolved notifications on the same transaction.
+    pub async fn resolve_incident_in_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        alert_id: &str,
+        now_ms: i64,
+        reason: &str,
+        last_observed: Option<&str>,
+        notify: &[NotificationEventInput],
+    ) -> Result<bool, StoreError> {
+        let resolved: Option<(String,)> = sqlx::query_as(
+            r#"
+            UPDATE alerts SET
+                status = 'resolved', clear_since_ms = NULL,
+                last_occurrence_ms = $2, last_observed = $3,
+                resolved_at = strftime('%Y-%m-%dT%H:%M:%SZ', $2 / 1000.0, 'unixepoch'),
+                updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', $2 / 1000.0, 'unixepoch')
+            WHERE alert_id = $1 AND status = 'firing'
+            RETURNING alert_id
+            "#,
+        )
+        .bind(alert_id)
+        .bind(now_ms)
+        .bind(last_observed)
+        .fetch_optional(&mut **tx)
+        .await?;
+        if resolved.is_none() {
+            return Ok(false);
+        }
+        sqlx::query(
+            r#"
+            INSERT INTO alert_transitions (
+                alert_id, from_state, to_state, occurred_at_ms, reason, measured
+            )
+            VALUES ($1, 'firing', 'resolved', $2, $3, $4)
+            "#,
+        )
+        .bind(alert_id)
+        .bind(now_ms)
+        .bind(reason)
+        .bind(last_observed)
+        .execute(&mut **tx)
+        .await?;
+        if !notify.is_empty() {
+            for event in notify {
+                enqueue_on_tx(tx, event).await?;
+            }
+        }
+        Ok(true)
+    }
+
     /// Open a pending incident. Racy double-opens lose to the partial
     /// unique index (a `Conflict`, which the evaluator treats as
     /// "already open" — idempotent by construction).
@@ -489,11 +594,25 @@ impl AlertRepository {
         actor: &str,
         now_ms: i64,
     ) -> Result<bool, StoreError> {
+        self.acknowledge_incident_with_audit(alert_id, actor, now_ms, None)
+            .await
+    }
+
+    /// Acknowledge an active incident and enqueue its audit evidence in
+    /// the same transaction when the incident changed.
+    pub async fn acknowledge_incident_with_audit(
+        &self,
+        alert_id: &str,
+        actor: &str,
+        now_ms: i64,
+        audit: Option<&AuditOutboxInsert>,
+    ) -> Result<bool, StoreError> {
         if actor.is_empty() || actor.len() > 128 {
             return Err(StoreError::InvalidConfiguration {
                 reason: "acknowledge actor must be 1..=128 bytes".into(),
             });
         }
+        let mut tx = self.pool.begin().await?;
         let result = sqlx::query(
             r#"
             UPDATE alerts SET
@@ -506,9 +625,16 @@ impl AlertRepository {
         .bind(alert_id)
         .bind(now_ms)
         .bind(actor)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
-        Ok(result.rows_affected() > 0)
+        if result.rows_affected() == 0 {
+            return Ok(false);
+        }
+        if let Some(audit) = audit {
+            enqueue_adopted_row(&mut tx, audit).await?;
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// Silence an active incident's notifications until a deadline.
@@ -520,6 +646,20 @@ impl AlertRepository {
         until_ms: i64,
         now_ms: i64,
     ) -> Result<bool, StoreError> {
+        self.silence_incident_with_audit(alert_id, actor, until_ms, now_ms, None)
+            .await
+    }
+
+    /// Silence an active incident and enqueue its audit evidence in the
+    /// same transaction when the incident changed.
+    pub async fn silence_incident_with_audit(
+        &self,
+        alert_id: &str,
+        actor: &str,
+        until_ms: i64,
+        now_ms: i64,
+        audit: Option<&AuditOutboxInsert>,
+    ) -> Result<bool, StoreError> {
         if actor.is_empty() || actor.len() > 128 {
             return Err(StoreError::InvalidConfiguration {
                 reason: "silence actor must be 1..=128 bytes".into(),
@@ -530,6 +670,7 @@ impl AlertRepository {
                 reason: "silence deadline must be in the future".into(),
             });
         }
+        let mut tx = self.pool.begin().await?;
         let result = sqlx::query(
             r#"
             UPDATE alerts SET
@@ -542,9 +683,16 @@ impl AlertRepository {
         .bind(until_ms)
         .bind(actor)
         .bind(now_ms)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
-        Ok(result.rows_affected() > 0)
+        if result.rows_affected() == 0 {
+            return Ok(false);
+        }
+        if let Some(audit) = audit {
+            enqueue_adopted_row(&mut tx, audit).await?;
+        }
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// Paged incident listing for the alert center. With

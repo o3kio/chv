@@ -22,6 +22,7 @@
 //! - `install_id` mismatches flag `identity_conflict` (cloned-image
 //!   detection); recovery requires an authorized reset.
 
+use crate::audit_outbox::{enqueue_adopted_row, AuditOutboxInsert};
 use crate::{StoreError, StorePool};
 use chv_common::sha256_hex;
 use rand::RngExt;
@@ -175,8 +176,36 @@ impl MonitoringAgentRepository {
 
     /// Issue a single-use claim scoped to an existing VM. The plaintext
     /// token is returned once; only its SHA-256 is stored.
+    ///
+    /// `audit` is the request's pre-minted audit-outbox row (#706). When
+    /// present, the claim insert and the outbox enqueue share one
+    /// `BEGIN IMMEDIATE` transaction, so the evidence and the plaintext
+    /// token delivery cannot be separated by a crash.
     pub async fn issue_claim(
         &self,
+        vm_id: &str,
+        issued_by: &str,
+        ttl_ms: i64,
+        now_ms: i64,
+        audit: Option<&AuditOutboxInsert>,
+    ) -> Result<IssuedClaim, StoreError> {
+        match audit {
+            None => {
+                let mut conn = self.pool.acquire().await?;
+                Self::issue_claim_on(&mut conn, vm_id, issued_by, ttl_ms, now_ms).await
+            }
+            Some(audit) => {
+                let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
+                let claim = Self::issue_claim_on(&mut tx, vm_id, issued_by, ttl_ms, now_ms).await?;
+                enqueue_adopted_row(&mut tx, audit).await?;
+                tx.commit().await?;
+                Ok(claim)
+            }
+        }
+    }
+
+    async fn issue_claim_on(
+        conn: &mut sqlx::SqliteConnection,
         vm_id: &str,
         issued_by: &str,
         ttl_ms: i64,
@@ -189,7 +218,7 @@ impl MonitoringAgentRepository {
         let (tenant_id,): (Option<String>,) =
             sqlx::query_as("SELECT tenant_id FROM live_vms WHERE vm_id = $1")
                 .bind(vm_id)
-                .fetch_optional(&self.pool)
+                .fetch_optional(&mut *conn)
                 .await?
                 .ok_or(StoreError::NotFound {
                     entity: "vm",
@@ -210,7 +239,7 @@ impl MonitoringAgentRepository {
         .bind(issued_by)
         .bind(now_ms)
         .bind(expires_at_ms)
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await?;
 
         // Retention: consumed/expired claims are unusable the moment
@@ -224,7 +253,7 @@ impl MonitoringAgentRepository {
              WHERE expires_at_ms < $1 - 86_400_000",
         )
         .bind(now_ms)
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await;
 
         Ok(IssuedClaim {
@@ -565,8 +594,33 @@ impl MonitoringAgentRepository {
 
     /// Revoke an agent's credential. Terminal for this identity; a
     /// replacement enrolls through a fresh claim.
+    ///
+    /// `audit` follows [`Self::issue_claim`]: when present, the revocation
+    /// and the outbox row commit in one transaction.
     pub async fn revoke_agent(
         &self,
+        agent_id: &str,
+        revoked_by: &str,
+        now_ms: i64,
+        audit: Option<&AuditOutboxInsert>,
+    ) -> Result<MonitoringAgentRow, StoreError> {
+        match audit {
+            None => {
+                let mut conn = self.pool.acquire().await?;
+                Self::revoke_agent_on(&mut conn, agent_id, revoked_by, now_ms).await
+            }
+            Some(audit) => {
+                let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
+                let row = Self::revoke_agent_on(&mut tx, agent_id, revoked_by, now_ms).await?;
+                enqueue_adopted_row(&mut tx, audit).await?;
+                tx.commit().await?;
+                Ok(row)
+            }
+        }
+    }
+
+    async fn revoke_agent_on(
+        conn: &mut sqlx::SqliteConnection,
         agent_id: &str,
         revoked_by: &str,
         now_ms: i64,
@@ -585,7 +639,7 @@ impl MonitoringAgentRepository {
         .bind(agent_id)
         .bind(now_ms)
         .bind(revoked_by)
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await?;
         if updated.rows_affected() == 0 {
             return Err(StoreError::NotFound {
@@ -593,7 +647,7 @@ impl MonitoringAgentRepository {
                 id: agent_id.to_string(),
             });
         }
-        self.find_agent(agent_id)
+        Self::find_agent_on(conn, agent_id)
             .await?
             .ok_or(StoreError::NotFound {
                 entity: "monitoring_agent",
@@ -601,10 +655,48 @@ impl MonitoringAgentRepository {
             })
     }
 
+    async fn find_agent_on(
+        conn: &mut sqlx::SqliteConnection,
+        agent_id: &str,
+    ) -> Result<Option<MonitoringAgentRow>, StoreError> {
+        Ok(sqlx::query_as::<_, MonitoringAgentRow>(
+            "SELECT * FROM monitoring_agents WHERE agent_id = $1",
+        )
+        .bind(agent_id)
+        .fetch_optional(&mut *conn)
+        .await?)
+    }
+
     /// Mark an agent for a forced credential rotation (operator
     /// action). The next accepted batch response tells the agent its
     /// credential is `renewal_due`; the rotate call clears the flag.
-    pub async fn set_rotation_pending(&self, agent_id: &str) -> Result<(), StoreError> {
+    ///
+    /// `audit` follows [`Self::issue_claim`]: when present, the flag write
+    /// and the outbox row commit in one transaction.
+    pub async fn set_rotation_pending(
+        &self,
+        agent_id: &str,
+        audit: Option<&AuditOutboxInsert>,
+    ) -> Result<(), StoreError> {
+        match audit {
+            None => {
+                let mut conn = self.pool.acquire().await?;
+                Self::set_rotation_pending_on(&mut conn, agent_id).await
+            }
+            Some(audit) => {
+                let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
+                Self::set_rotation_pending_on(&mut tx, agent_id).await?;
+                enqueue_adopted_row(&mut tx, audit).await?;
+                tx.commit().await?;
+                Ok(())
+            }
+        }
+    }
+
+    async fn set_rotation_pending_on(
+        conn: &mut sqlx::SqliteConnection,
+        agent_id: &str,
+    ) -> Result<(), StoreError> {
         let updated = sqlx::query(
             "UPDATE monitoring_agents SET
                  rotation_pending = 1,
@@ -612,7 +704,7 @@ impl MonitoringAgentRepository {
              WHERE agent_id = $1 AND status = 'active'",
         )
         .bind(agent_id)
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await?;
         if updated.rows_affected() == 0 {
             return Err(StoreError::NotFound {
@@ -626,7 +718,33 @@ impl MonitoringAgentRepository {
     /// Clear a cloned-image identity conflict so the agent may report
     /// again (explicit authorized recovery; the credential itself was
     /// never the thing in doubt — the install identity was).
-    pub async fn clear_conflict(&self, agent_id: &str) -> Result<(), StoreError> {
+    ///
+    /// `audit` follows [`Self::issue_claim`]: when present, the reset and
+    /// the outbox row commit in one transaction.
+    pub async fn clear_conflict(
+        &self,
+        agent_id: &str,
+        audit: Option<&AuditOutboxInsert>,
+    ) -> Result<(), StoreError> {
+        match audit {
+            None => {
+                let mut conn = self.pool.acquire().await?;
+                Self::clear_conflict_on(&mut conn, agent_id).await
+            }
+            Some(audit) => {
+                let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
+                Self::clear_conflict_on(&mut tx, agent_id).await?;
+                enqueue_adopted_row(&mut tx, audit).await?;
+                tx.commit().await?;
+                Ok(())
+            }
+        }
+    }
+
+    async fn clear_conflict_on(
+        conn: &mut sqlx::SqliteConnection,
+        agent_id: &str,
+    ) -> Result<(), StoreError> {
         let updated = sqlx::query(
             "UPDATE monitoring_agents SET
                  identity_conflict = 0,
@@ -635,7 +753,7 @@ impl MonitoringAgentRepository {
              WHERE agent_id = $1",
         )
         .bind(agent_id)
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await?;
         if updated.rows_affected() == 0 {
             return Err(StoreError::NotFound {
@@ -694,7 +812,7 @@ mod tests {
         seed_vm(&pool, "vm-a", Some("tenant-1")).await;
 
         let claim = repo
-            .issue_claim("vm-a", "op-user", 600_000, 1_000_000)
+            .issue_claim("vm-a", "op-user", 600_000, 1_000_000, None)
             .await
             .expect("issue");
         assert!(claim.token.starts_with(CLAIM_PREFIX));
@@ -727,7 +845,7 @@ mod tests {
 
         // Expired claim is never consumable.
         let expiring = repo
-            .issue_claim("vm-a", "op-user", 10_000, 2_000_000)
+            .issue_claim("vm-a", "op-user", 10_000, 2_000_000, None)
             .await
             .expect("issue");
         assert_eq!(
@@ -743,7 +861,7 @@ mod tests {
         let pool = create_test_pool().await;
         let repo = MonitoringAgentRepository::new(pool);
         let err = repo
-            .issue_claim("vm-missing", "op-user", 600_000, 1)
+            .issue_claim("vm-missing", "op-user", 600_000, 1, None)
             .await
             .unwrap_err();
         assert!(matches!(err, StoreError::NotFound { .. }));
@@ -773,7 +891,7 @@ mod tests {
         .expect("seed tombstone operation");
 
         let claim_err = repo
-            .issue_claim("vm-tomb", "op-user", 600_000, 1_000_000)
+            .issue_claim("vm-tomb", "op-user", 600_000, 1_000_000, None)
             .await
             .unwrap_err();
         assert!(
@@ -820,7 +938,7 @@ mod tests {
         assert!(matches!(err, StoreError::Conflict { .. }));
 
         // After revocation, a replacement may enroll.
-        repo.revoke_agent("agent-1", "op", 300).await.unwrap();
+        repo.revoke_agent("agent-1", "op", 300, None).await.unwrap();
         repo.enroll_agent("agent-2", "vm-b", "install-2", &credential("s2"), "op", 400)
             .await
             .expect("replacement enrolls after revoke");
@@ -917,7 +1035,7 @@ mod tests {
         );
 
         // Revoked.
-        repo.revoke_agent("agent-1", "op", 5).await.unwrap();
+        repo.revoke_agent("agent-1", "op", 5, None).await.unwrap();
         assert_eq!(
             repo.authenticate_agent("agent-1", "fp-1", 1, 60_000)
                 .await
@@ -964,7 +1082,7 @@ mod tests {
 
         // Operator-forced rotation sets the renewal flag; a completed
         // rotation clears it.
-        repo.set_rotation_pending("agent-1").await.unwrap();
+        repo.set_rotation_pending("agent-1", None).await.unwrap();
         assert!(
             repo.find_agent("agent-1")
                 .await
@@ -1032,7 +1150,7 @@ mod tests {
                 .unwrap(),
             Err(AgentAuthError::IdentityConflict)
         );
-        repo.clear_conflict("agent-1").await.unwrap();
+        repo.clear_conflict("agent-1", None).await.unwrap();
         assert!(repo
             .authenticate_agent("agent-1", "fp-s1", 900, 60_000)
             .await
@@ -1046,7 +1164,7 @@ mod tests {
         let repo = MonitoringAgentRepository::new(pool.clone());
         seed_vm(&pool, "vm-f", None).await;
         let claim = repo
-            .issue_claim("vm-f", "op", 600_000, 1)
+            .issue_claim("vm-f", "op", 600_000, 1, None)
             .await
             .expect("issue");
 

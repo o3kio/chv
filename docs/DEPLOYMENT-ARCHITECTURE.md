@@ -717,35 +717,60 @@ found it.
   socket/volume permission contract are specified in
   [service-user-isolation.md](specs/ops/service-user-isolation.md) and remain
   a disclosed residual.
-- **#706 — audit crash window (partly closed).** The remaining window is the
-  post-hoc direct insert: the audit row is written after the mutation's
-  handler returns, so a crash between commit and insert can leave a mutation
-  unrecorded. The transactional outbox (migration `0071`, dispatcher in
-  `chv-controlplane`) closes it for the adopted paths, where the evidence row
-  commits in the mutation's own transaction and is dispatched afterwards:
-  the nine adopted BFF routes (users create/update/delete, tokens
-  create/revoke, networks create/update/delete, and the final transaction of
-  `vm.import`), the three gRPC enrollment RPCs, all five reconcile RPCs, the
-  five gRPC node-lifecycle transitions (pause/resume scheduling, drain,
-  enter/exit maintenance), and the three volume snapshot-family RPCs. On those
-  paths a crash leaves a `pending` row — evidence is delayed, not lost.
-  `EnrollNode` couples the row only to its final write; the earlier
-  bootstrap-token consumption and node/inventory commits are not covered. The
-  window still applies to every other audited path, notably the rest of the
-  gRPC `LifecycleService` (`StartVm`, `CreateVm`, `StopVm`, `RebootVm`,
-  `DeleteVm`, `ResizeVm`, `PauseVm`, `ResumeVm`, `PowerButtonVm`, volume
-  attach/resize/clone, network lifecycle, `MigrateVm`, `UpdateOverlay`, and the
-  `Unimplemented` shims), the BFF twins of the adopted gRPC intents
-  (`POST /v1/nodes/mutate` and the three `/v1/volumes/*snapshot*` routes),
-  `vm.delete`, `volume.delete`, the guest-agent browser routes, and the denial
-  writer's queued rows on shutdown. mTLS-interceptor denials
-  (missing, unparseable, or revoked certificate) now write a durable anonymous
-  `audit_log` row (`action=interceptor_denied`, `outcome=denied`,
-  `status_code=401`, `path=<gRPC service>`, 60s
-  per-`(service, reason, peer)` dedupe) instead of only metrics/logs.
-  See [audit-log.md](specs/component/audit-log.md) and the
-  [audit-outbox runbook](runbooks/audit-outbox.md). Tracked in #706 for the
-  remaining outbox slices.
+- **#706 — audit crash window (state-mutating paths closed; bounded residuals
+  disclosed).** The transactional outbox (migration `0071`, dispatcher in
+  `chv-controlplane`) writes the evidence row in the mutation's own transaction
+  for every audited state-mutating route/RPC: all mutating BFF/operator routes
+  (users/tokens, networks create/update/delete/mutate, VMs create/delete/resize/
+  mutate including migrate, imports final transaction, exports final
+  `vm_exports` transaction, snapshots create/restore/delete, volumes
+  create/delete/mutate/clone/snapshot/restore-snapshot/delete-snapshot/
+  reclaim-clone-target, nodes mutate/enroll/revoke-certificate, the four
+  monitoring-agent operator actions claim/revoke/rotate/reset, auth
+  change-password/logout, images import/delete, VM/cloud-init templates,
+  quotas, hypervisor settings, alert rules/alerts/notification test, all
+  architecture mutations and validation/plan/apply/destroy/drift/check-fleet,
+  and NetBox config/dry-run/export/retry); all mutating control-plane
+  admin/internal/legacy routes
+  (`/admin/volumes/:id/lease/force-release`, `/admin/migrations/:id/cancel`,
+  `/internal/bootstrap-token`, legacy `/api/v1/auth/logout`); and **43 gRPC
+  RPCs** (all 3 enrollment RPCs, all 5 reconcile RPCs, and all 35 non-shim
+  lifecycle RPCs). On those paths a crash after commit leaves a `pending` row
+  — evidence is delayed, not lost. `EnrollNode` commits bootstrap-token
+  consumption, node/inventory/version writes, optional VTEP/fabric
+  registration, and the outbox row in one transaction; only certificate
+  issuance and per-node credential preparation (`prepare_node_credential`)
+  precede it (minted/prepared-but-uncommitted material can be discarded and
+  is never trusted). Deterministic final outcomes are pre-stamped on the
+  ticket before enqueue where known (monitoring-agent claim `success`/201,
+  force-release `success`/200, migration-cancel outcomes, bootstrap/logout
+  `success`/200); the middleware patches a pending row if the final response
+  differs. A clean denial-writer shutdown drains every queued denial
+  losslessly; a hard kill or aborted 5 s drain still loses the queued
+  remainder uncounted (≤1024 plus one in-flight row).
+
+  Direct inserts remain only where no local state mutation exists to lose:
+  denials and failed-before-commit requests, read-shaped POSTs (unrecorded),
+  no-op/idempotent branches (already-accepted replay, no-change architecture
+  update, idempotent discard, cached drift, absent/deleted-user logout), hard
+  backup fences (501), install stubs, unknown-path 404 fallbacks, the three
+  `Unimplemented` lifecycle shims (`CreateVolume`, `DeleteVolume`,
+  `ApplyNetworkPolicy`), and the `ResolveInspectRequiredOperation` relay.
+  `/monitoring/v1/*` guest enroll/ingest/rotate and the excluded/read-only gRPC
+  services (`InventoryService`, `TelemetryService`, `MonitoringService`,
+  `VolumeLeaseServer` with its durable lease table, and the not-served probes)
+  are machine/read-only transport outside the operator audit surface. Disclosed
+  multi-commit residuals remain: pre-transaction filesystem work for
+  import/export/images and node-enroll cache removal, monitoring-agent/
+  revocation/NetBox/alerting auxiliary `events` journal rows (best-effort, not
+  `audit_log`), and architecture apply/destroy plan-status/topology/operation
+  commits after the run+outbox transaction. mTLS-interceptor denials (missing,
+  unparseable, or revoked certificate) write a durable anonymous `audit_log`
+  row (`action=interceptor_denied`, `outcome=denied`, `status_code=401`,
+  `path=<gRPC service>`, 60s per-`(service, reason, peer)` dedupe) instead of
+  only metrics/logs. See [audit-log.md](specs/component/audit-log.md) and the
+  [audit-outbox runbook](runbooks/audit-outbox.md). `log_mutation` remains a
+  tracing-only shim, not durable evidence.
 - **#709 — fixed in the rc.2 build.** In the `e82d49a1` candidate the
   first-enrollment `ReportBootstrapResult` was sent on the pre-enrollment
   certificate and rejected by the peer-node-id check, so a fresh install did

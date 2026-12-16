@@ -80,6 +80,18 @@ impl VtepRepository {
         vtep_ip: &str,
         vtep_port: i32,
     ) -> Result<(), StoreError> {
+        let mut conn = self.pool.acquire().await?;
+        self.register_vtep_on(&mut conn, node_id, vtep_ip, vtep_port)
+            .await
+    }
+
+    pub(crate) async fn register_vtep_on(
+        &self,
+        conn: &mut sqlx::SqliteConnection,
+        node_id: &str,
+        vtep_ip: &str,
+        vtep_port: i32,
+    ) -> Result<(), StoreError> {
         sqlx::query(
             r#"INSERT INTO vtep_registry (node_id, vtep_ip, vtep_port, updated_at)
                VALUES (?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
@@ -91,7 +103,7 @@ impl VtepRepository {
         .bind(node_id)
         .bind(vtep_ip)
         .bind(vtep_port)
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await?;
         Ok(())
     }
@@ -265,13 +277,45 @@ impl VtepRepository {
         underlay_endpoint: Option<&str>,
         audit: Option<&AuditOutboxInsert>,
     ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin().await?;
+        self.register_fabric_identity_on(
+            &mut tx,
+            node_id,
+            public_key,
+            underlay_mtu,
+            underlay_endpoint,
+        )
+        .await?;
+
+        // #706: the caller's pre-minted audit-outbox row commits with the
+        // fabric identity, so enrollment evidence cannot be lost between
+        // this commit and the post-hoc audit insert. A failed attempt
+        // (including a lost fabric-IP race) rolls the enqueue back with the
+        // mutation and the retry enqueues again.
+        if let Some(audit) = audit {
+            enqueue_adopted_row(&mut tx, audit).await?;
+        }
+
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Transaction-participating fabric-identity write. Does not enqueue
+    /// audit evidence itself; the caller owns the transaction and enqueues
+    /// its row last.
+    pub(crate) async fn register_fabric_identity_on(
+        &self,
+        conn: &mut sqlx::SqliteConnection,
+        node_id: &str,
+        public_key: &str,
+        underlay_mtu: u32,
+        underlay_endpoint: Option<&str>,
+    ) -> Result<(), StoreError> {
         let underlay_mtu = if underlay_mtu == 0 {
             None
         } else {
             Some(i64::from(underlay_mtu))
         };
-
-        let mut tx = self.pool.begin().await?;
 
         // A node without a legacy VTEP row still gets a registry row so the
         // identity is durable; vtep_ip keeps the empty-string sentinel the
@@ -294,34 +338,23 @@ impl VtepRepository {
         .bind(public_key)
         .bind(underlay_mtu)
         .bind(underlay_endpoint)
-        .execute(&mut *tx)
+        .execute(&mut *conn)
         .await?;
 
         // Allocate the fabric transport IP exactly once per node.
         let existing: Option<Option<String>> =
             sqlx::query_scalar("SELECT fabric_ip FROM vtep_registry WHERE node_id = ?")
                 .bind(node_id)
-                .fetch_optional(&mut *tx)
+                .fetch_optional(&mut *conn)
                 .await?;
         if existing.flatten().is_none() {
-            let fabric_ip = Self::next_free_fabric_ip(&mut tx).await?;
+            let fabric_ip = Self::next_free_fabric_ip(conn).await?;
             sqlx::query("UPDATE vtep_registry SET fabric_ip = ? WHERE node_id = ?")
                 .bind(&fabric_ip)
                 .bind(node_id)
-                .execute(&mut *tx)
+                .execute(&mut *conn)
                 .await?;
         }
-
-        // #706: the caller's pre-minted audit-outbox row commits with the
-        // fabric identity, so enrollment evidence cannot be lost between
-        // this commit and the post-hoc audit insert. A failed attempt
-        // (including a lost fabric-IP race) rolls the enqueue back with the
-        // mutation and the retry enqueues again.
-        if let Some(audit) = audit {
-            enqueue_adopted_row(&mut tx, audit).await?;
-        }
-
-        tx.commit().await?;
         Ok(())
     }
 
@@ -332,12 +365,10 @@ impl VtepRepository {
     /// arbiter — a loser aborts and the retry wrapper in
     /// [`VtepRepository::register_fabric_identity`] re-runs with a fresh
     /// view of the used set.
-    async fn next_free_fabric_ip(
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    ) -> Result<String, StoreError> {
+    async fn next_free_fabric_ip(conn: &mut sqlx::SqliteConnection) -> Result<String, StoreError> {
         let used: Vec<Option<String>> =
             sqlx::query_scalar("SELECT fabric_ip FROM vtep_registry WHERE fabric_ip IS NOT NULL")
-                .fetch_all(&mut **tx)
+                .fetch_all(&mut *conn)
                 .await?;
         let mut used_set = std::collections::HashSet::new();
         for ip in used.into_iter().flatten() {

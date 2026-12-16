@@ -844,22 +844,42 @@ impl ControlPlaneMutationService {
         &self,
         volume_id: String,
         requested_by: String,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
     ) -> Result<chv_webui_bff::mutations::ReclaimCloneTargetResponse, BffError> {
-        let report = self
+        // Pre-mint the reclaim journal operation id *before* building the
+        // outbox insert so the mutation transaction can enqueue an audit row
+        // already carrying the same join key as the durable operation. Clear
+        // it again on any refusal so the middleware's direct row for a
+        // non-mutating refusal names no operation that was never minted.
+        let pre_minted_operation_id = format!("op-reclaim-{}", uuid::Uuid::new_v4());
+        if let Some(ticket) = audit {
+            ticket.set_operation_id(&pre_minted_operation_id);
+        }
+        let mut insert = None;
+        let coupling = build_coupling(audit, &mut insert);
+        let report = match self
             .lifecycle_service
-            .reclaim_clone_target(&volume_id, &requested_by)
+            .reclaim_clone_target(&volume_id, &requested_by, coupling.as_ref())
             .await
-            .map_err(|e| match e {
-                ControlPlaneServiceError::NotFound(msg) => BffError::NotFound(msg),
-                ControlPlaneServiceError::InvalidArgument(msg) => BffError::BadRequest(msg),
-                ControlPlaneServiceError::Conflict(msg) => BffError::Conflict(msg),
-                ControlPlaneServiceError::NodeUnavailable(msg) => BffError::ClusterApi {
-                    status: 503,
-                    code: "NODE_UNAVAILABLE".to_string(),
-                    message: msg,
-                },
-                other => BffError::Internal(other.to_string()),
-            })?;
+        {
+            Ok(report) => report,
+            Err(e) => {
+                if let Some(ticket) = audit {
+                    ticket.set_operation_id("");
+                }
+                return Err(match e {
+                    ControlPlaneServiceError::NotFound(msg) => BffError::NotFound(msg),
+                    ControlPlaneServiceError::InvalidArgument(msg) => BffError::BadRequest(msg),
+                    ControlPlaneServiceError::Conflict(msg) => BffError::Conflict(msg),
+                    ControlPlaneServiceError::NodeUnavailable(msg) => BffError::ClusterApi {
+                        status: 503,
+                        code: "NODE_UNAVAILABLE".to_string(),
+                        message: msg,
+                    },
+                    other => BffError::Internal(other.to_string()),
+                });
+            }
+        };
         Ok(chv_webui_bff::mutations::ReclaimCloneTargetResponse {
             summary: format!(
                 "Reclaimed retained clone target {volume_id} after a clean artifact probe \
@@ -1454,7 +1474,7 @@ impl MutationService for ControlPlaneMutationService {
         volume_id: String,
         requested_by: String,
     ) -> Result<chv_webui_bff::mutations::ReclaimCloneTargetResponse, BffError> {
-        self.reclaim_clone_target_inner(volume_id, requested_by)
+        self.reclaim_clone_target_inner(volume_id, requested_by, None)
             .await
     }
 
@@ -1462,13 +1482,9 @@ impl MutationService for ControlPlaneMutationService {
         &self,
         volume_id: String,
         requested_by: String,
-        _audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
     ) -> Result<chv_webui_bff::mutations::ReclaimCloneTargetResponse, BffError> {
-        // The reclaim journals its own `ReclaimCloneTarget` operation in the
-        // same transaction as the delete. The request's outbox ticket is
-        // committed by the existing post-hoc audit middleware (the ticket is
-        // not adopted into the store transaction).
-        self.reclaim_clone_target_inner(volume_id, requested_by)
+        self.reclaim_clone_target_inner(volume_id, requested_by, audit)
             .await
     }
 
@@ -1478,6 +1494,32 @@ impl MutationService for ControlPlaneMutationService {
         action: String,
         force: bool,
         requested_by: String,
+    ) -> Result<MutateNetworkResponse, BffError> {
+        self.mutate_network_inner(network_id, action, force, requested_by, None)
+            .await
+    }
+
+    async fn mutate_network_with_audit(
+        &self,
+        network_id: String,
+        action: String,
+        force: bool,
+        requested_by: String,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
+    ) -> Result<MutateNetworkResponse, BffError> {
+        self.mutate_network_inner(network_id, action, force, requested_by, audit)
+            .await
+    }
+}
+
+impl ControlPlaneMutationService {
+    async fn mutate_network_inner(
+        &self,
+        network_id: String,
+        action: String,
+        force: bool,
+        requested_by: String,
+        audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
     ) -> Result<MutateNetworkResponse, BffError> {
         // #499: a tombstoned (deleted) network is NotFound here (the
         // NULL-safe DP9 predicate) — the mutation verbs (start/stop/
@@ -1504,33 +1546,44 @@ impl MutationService for ControlPlaneMutationService {
 
         let meta = Some(self.build_meta(node_id.clone(), requested_by).await?);
 
+        let mut audit_insert = None;
+        let coupling = build_coupling(audit, &mut audit_insert);
         let ack = match action.as_str() {
             "start" => {
                 self.lifecycle_service
-                    .start_network(proto::StartNetworkRequest {
-                        meta,
-                        node_id: node_id.clone(),
-                        network_id: network_id.clone(),
-                    })
+                    .start_network(
+                        proto::StartNetworkRequest {
+                            meta,
+                            node_id: node_id.clone(),
+                            network_id: network_id.clone(),
+                        },
+                        coupling.as_ref(),
+                    )
                     .await
             }
             "stop" => {
                 self.lifecycle_service
-                    .stop_network(proto::StopNetworkRequest {
-                        meta,
-                        node_id: node_id.clone(),
-                        network_id: network_id.clone(),
-                        force,
-                    })
+                    .stop_network(
+                        proto::StopNetworkRequest {
+                            meta,
+                            node_id: node_id.clone(),
+                            network_id: network_id.clone(),
+                            force,
+                        },
+                        coupling.as_ref(),
+                    )
                     .await
             }
             "restart" => {
                 self.lifecycle_service
-                    .restart_network(proto::RestartNetworkRequest {
-                        meta,
-                        node_id: node_id.clone(),
-                        network_id: network_id.clone(),
-                    })
+                    .restart_network(
+                        proto::RestartNetworkRequest {
+                            meta,
+                            node_id: node_id.clone(),
+                            network_id: network_id.clone(),
+                        },
+                        coupling.as_ref(),
+                    )
                     .await
             }
             _ => return Err(BffError::BadRequest(format!("invalid action: {}", action))),
@@ -1639,6 +1692,7 @@ mod tests {
         async fn create_vm(
             &self,
             _request: proto::CreateVmRequest,
+            _audit: Option<&crate::audit_coupling::AdoptedAudit<'_>>,
         ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
             unreachable!("no create_vm in the A9 tests")
         }
@@ -1673,6 +1727,7 @@ mod tests {
         async fn resize_vm(
             &self,
             _request: proto::ResizeVmRequest,
+            _audit: Option<&crate::audit_coupling::AdoptedAudit<'_>>,
         ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
             unreachable!("no resize_vm in the A9 tests")
         }
@@ -1796,30 +1851,35 @@ mod tests {
         async fn power_button_vm(
             &self,
             _request: proto::PowerButtonVmRequest,
+            _audit: Option<&crate::audit_coupling::AdoptedAudit<'_>>,
         ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
             unreachable!("no power_button_vm in the A9 tests")
         }
         async fn add_disk(
             &self,
             _request: proto::AddDiskRequest,
+            _audit: Option<&crate::audit_coupling::AdoptedAudit<'_>>,
         ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
             unreachable!("no add_disk in the A9 tests")
         }
         async fn remove_device(
             &self,
             _request: proto::RemoveDeviceRequest,
+            _audit: Option<&crate::audit_coupling::AdoptedAudit<'_>>,
         ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
             unreachable!("no remove_device in the A9 tests")
         }
         async fn add_net(
             &self,
             _request: proto::AddNetRequest,
+            _audit: Option<&crate::audit_coupling::AdoptedAudit<'_>>,
         ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
             unreachable!("no add_net in the A9 tests")
         }
         async fn resize_disk(
             &self,
             _request: proto::ResizeDiskRequest,
+            _audit: Option<&crate::audit_coupling::AdoptedAudit<'_>>,
         ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
             unreachable!("no resize_disk in the A9 tests")
         }
@@ -1840,24 +1900,28 @@ mod tests {
         async fn coredump_vm(
             &self,
             _request: proto::CoredumpVmRequest,
+            _audit: Option<&crate::audit_coupling::AdoptedAudit<'_>>,
         ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
             unreachable!("no coredump_vm in the A9 tests")
         }
         async fn start_network(
             &self,
             _request: proto::StartNetworkRequest,
+            _audit: Option<&crate::audit_coupling::AdoptedAudit<'_>>,
         ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
             unreachable!("no start_network in the A9 tests")
         }
         async fn stop_network(
             &self,
             _request: proto::StopNetworkRequest,
+            _audit: Option<&crate::audit_coupling::AdoptedAudit<'_>>,
         ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
             unreachable!("no stop_network in the A9 tests")
         }
         async fn restart_network(
             &self,
             _request: proto::RestartNetworkRequest,
+            _audit: Option<&crate::audit_coupling::AdoptedAudit<'_>>,
         ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
             unreachable!("no restart_network in the A9 tests")
         }
@@ -1877,12 +1941,14 @@ mod tests {
         async fn update_overlay(
             &self,
             _request: proto::UpdateOverlayRequest,
+            _audit: Option<&crate::audit_coupling::AdoptedAudit<'_>>,
         ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
             unreachable!("no update_overlay in the A9 tests")
         }
         async fn send_gratuitous_arp(
             &self,
             _request: proto::SendGratuitousArpRequest,
+            _audit: Option<&crate::audit_coupling::AdoptedAudit<'_>>,
         ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
             unreachable!("no send_gratuitous_arp in the A9 tests")
         }
@@ -1896,6 +1962,7 @@ mod tests {
             &self,
             _volume_id: &str,
             _requested_by: &str,
+            _audit: Option<&crate::audit_coupling::AdoptedAudit<'_>>,
         ) -> Result<crate::lifecycle::ReclaimCloneTargetReport, ControlPlaneServiceError> {
             unreachable!("no reclaim_clone_target in the A9 tests")
         }

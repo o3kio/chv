@@ -152,6 +152,7 @@ macro_rules! mock_lifecycle_impl {
                 &self,
                 _volume_id: &str,
                 _requested_by: &str,
+                _audit: Option<&crate::audit_coupling::AdoptedAudit<'_>>,
             ) -> Result<ReclaimCloneTargetReport, ControlPlaneServiceError> {
                 Err(ControlPlaneServiceError::Unsupported(
                     "unused in audit tests".into(),
@@ -162,6 +163,8 @@ macro_rules! mock_lifecycle_impl {
 }
 
 mock_lifecycle_impl! {
+    resolve_inspect_required_operation(proto::ResolveInspectRequiredOperationRequest),
+    ; adopted:
     create_vm(proto::CreateVmRequest),
     resize_vm(proto::ResizeVmRequest),
     power_button_vm(proto::PowerButtonVmRequest),
@@ -175,8 +178,6 @@ mock_lifecycle_impl! {
     restart_network(proto::RestartNetworkRequest),
     update_overlay(proto::UpdateOverlayRequest),
     send_gratuitous_arp(proto::SendGratuitousArpRequest),
-    resolve_inspect_required_operation(proto::ResolveInspectRequiredOperationRequest),
-    ; adopted:
     attach_volume(proto::AttachVolumeRequest),
     detach_volume(proto::DetachVolumeRequest),
     resize_volume(proto::ResizeVolumeRequest),
@@ -1096,6 +1097,44 @@ impl CertificateIssuer for FixedSerialIssuer {
     }
 }
 
+/// Certificate issuer that counts issuance attempts, to prove refused
+/// enrollments never mint key material.
+#[derive(Default)]
+struct CountingEnrollmentIssuer {
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl CountingEnrollmentIssuer {
+    fn calls(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl CertificateIssuer for CountingEnrollmentIssuer {
+    async fn issue_node_identities(
+        &self,
+        _node_id: &NodeId,
+        _advertise_addr: Option<std::net::IpAddr>,
+    ) -> Result<IssuedNodeIdentities, ControlPlaneServiceError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(IssuedNodeIdentities {
+            client: IssuedCertificate {
+                certificate_pem: vec![],
+                private_key_pem: vec![],
+                ca_pem: vec![],
+                serial: "counting-client-serial".into(),
+            },
+            server: IssuedCertificate {
+                certificate_pem: vec![],
+                private_key_pem: vec![],
+                ca_pem: vec![],
+                serial: "counting-server-serial".into(),
+            },
+        })
+    }
+}
+
 fn adopted_service(db: &TestDb) -> EnrollmentServiceImplementation {
     EnrollmentServiceImplementation::new(
         NodeRepository::new(db.pool.clone()),
@@ -1137,6 +1176,35 @@ async fn seed_node(db: &TestDb, node_id: &str, serial: Option<&str>) {
         })
         .await
         .expect("seed node");
+}
+
+async fn row_count_for_node(pool: &StorePool, table: &str, node_id: &str) -> i64 {
+    let sql = match table {
+        "nodes" => "SELECT COUNT(*) FROM nodes WHERE node_id = ?",
+        "node_inventory" => "SELECT COUNT(*) FROM node_inventory WHERE node_id = ?",
+        "node_versions" => "SELECT COUNT(*) FROM node_versions WHERE node_id = ?",
+        "vtep_registry" => "SELECT COUNT(*) FROM vtep_registry WHERE node_id = ?",
+        other => panic!("unknown table {other}"),
+    };
+    sqlx::query_scalar(sql)
+        .bind(node_id)
+        .fetch_one(pool)
+        .await
+        .unwrap_or_else(|e| panic!("count {table}: {e}"))
+}
+
+async fn table_row_count(pool: &StorePool, table: &str) -> i64 {
+    let sql = match table {
+        "nodes" => "SELECT COUNT(*) FROM nodes",
+        "node_inventory" => "SELECT COUNT(*) FROM node_inventory",
+        "node_versions" => "SELECT COUNT(*) FROM node_versions",
+        "vtep_registry" => "SELECT COUNT(*) FROM vtep_registry",
+        other => panic!("unknown table {other}"),
+    };
+    sqlx::query_scalar(sql)
+        .fetch_one(pool)
+        .await
+        .unwrap_or_else(|e| panic!("count {table}: {e}"))
 }
 
 async fn outbox_rows(pool: &StorePool) -> Vec<AuditOutboxRow> {
@@ -1277,6 +1345,354 @@ async fn server_audit_enroll_node_without_fabric_identity_couples_version_append
     let dispatched = dispatch_one(&db, rows[0].created_at_ms).await;
     assert_eq!(dispatched[0].action, "EnrollNode");
     assert_eq!(dispatched[0].resource_id.as_deref(), Some("node-no-fabric"));
+}
+
+#[tokio::test]
+async fn server_audit_enroll_node_keeps_legacy_vtep_best_effort_inside_tx() {
+    let db = TestDb::new().await;
+    seed_bootstrap_token(&db.pool).await;
+    // The legacy VTEP write is best-effort (historical behavior): a failure
+    // is warned, not fatal to enrollment, and must not block the transaction
+    // from committing the node state and its outbox evidence.
+    sqlx::query("DROP TABLE vtep_registry")
+        .execute(&db.pool)
+        .await
+        .expect("drop vtep registry");
+    let server = adopted_server(&db);
+
+    let mut request = enrollment_request("node-legacy-vtep", "");
+    request.inventory.as_mut().expect("inventory").vtep_ip = "10.9.9.11".into();
+    server
+        .enroll_node(peer_request(request, "node-legacy-vtep"))
+        .await
+        .expect("legacy VTEP failure remains non-fatal");
+
+    for table in ["nodes", "node_inventory", "node_versions"] {
+        assert_eq!(
+            row_count_for_node(&db.pool, table, "node-legacy-vtep").await,
+            1,
+            "{table} committed despite VTEP failure"
+        );
+    }
+    assert!(audit_rows(&db.pool).await.is_empty());
+    let rows = outbox_rows(&db.pool).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].status, AUDIT_OUTBOX_PENDING);
+    let dispatched = dispatch_one(&db, rows[0].created_at_ms).await;
+    assert_eq!(
+        dispatched[0].resource_id.as_deref(),
+        Some("node-legacy-vtep")
+    );
+}
+
+#[tokio::test]
+async fn server_audit_enroll_node_commits_all_state_and_outbox_before_crash() {
+    let db = TestDb::new().await;
+    // One-time token: consumption must be part of the same atomic commit.
+    sqlx::query("INSERT INTO bootstrap_tokens (token_hash, one_time_use) VALUES (?, true)")
+        .bind(TEST_TOKEN_HASH)
+        .execute(&db.pool)
+        .await
+        .expect("seed one-time bootstrap token");
+    let service = adopted_service(&db);
+
+    let mut request = enrollment_request("node-atomic", "cHViLWF0b21pYw==");
+    request.inventory.as_mut().expect("inventory").vtep_ip = "10.9.9.9".into();
+
+    let now = chv_common::now_unix_ms();
+    let insert = AuditOutboxInsert {
+        outbox_id: "ob-enroll-crash".into(),
+        audit_id: "audit-enroll-crash".into(),
+        payload: AuditLogInsert {
+            occurred_at_ms: now,
+            actor_id: "anonymous".into(),
+            actor_username: "anonymous".into(),
+            actor_role: "anonymous".into(),
+            action: "EnrollNode".into(),
+            method: "gRPC".into(),
+            path: "chv.controlplane.node.v1.EnrollmentService/EnrollNode".into(),
+            resource_kind: Some("node".into()),
+            resource_id: Some("node-atomic".into()),
+            outcome: "success".into(),
+            status_code: 200,
+            correlation_id: None,
+            operation_id: None,
+            source_ip: None,
+            metadata: r#"{"transport":"grpc","auth_source":"bootstrap_token"}"#.into(),
+        },
+        created_at_ms: now,
+    };
+    let committed = std::sync::atomic::AtomicBool::new(false);
+    let coupling = AdoptedAudit::new(&insert, &committed);
+
+    // Deterministic crash: the service commits every enrollment write plus
+    // the outbox row, then the adapter's `finish_audited` never runs.
+    service
+        .enroll_node(
+            request,
+            Some("192.0.2.40:50000".parse().expect("peer addr")),
+            Some(&coupling),
+        )
+        .await
+        .expect("enrollment commits atomically");
+    assert!(coupling.was_committed());
+
+    let (used_at, consumed_by): (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT used_at, consumed_by_node_id FROM bootstrap_tokens WHERE token_hash = ?",
+    )
+    .bind(TEST_TOKEN_HASH)
+    .fetch_one(&db.pool)
+    .await
+    .expect("read bootstrap token");
+    assert!(used_at.is_some(), "one-time token consumed in the tx");
+    assert_eq!(consumed_by.as_deref(), Some("node-atomic"));
+
+    for table in ["nodes", "node_inventory", "node_versions", "vtep_registry"] {
+        assert_eq!(
+            row_count_for_node(&db.pool, table, "node-atomic").await,
+            1,
+            "{table} row committed"
+        );
+    }
+    let (vtep_ip, public_key): (String, Option<String>) = sqlx::query_as(
+        "SELECT vtep_ip, public_key FROM vtep_registry WHERE node_id = 'node-atomic'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("read vtep identity");
+    assert_eq!(vtep_ip, "10.9.9.9", "legacy VTEP write kept");
+    assert_eq!(
+        public_key.as_deref(),
+        Some("cHViLWF0b21pYw=="),
+        "fabric identity write kept"
+    );
+
+    assert!(
+        audit_rows(&db.pool).await.is_empty(),
+        "no post-hoc row before dispatch"
+    );
+    let pending = outbox_rows(&db.pool).await;
+    assert_eq!(pending.len(), 1, "pending evidence survives the crash");
+    assert_eq!(pending[0].status, AUDIT_OUTBOX_PENDING);
+    assert_eq!(pending[0].audit_id, "audit-enroll-crash");
+
+    let rows = dispatch_one(&db, pending[0].created_at_ms).await;
+    assert_eq!(rows[0].audit_id, "audit-enroll-crash");
+    assert_eq!(rows[0].action, "EnrollNode");
+    assert_eq!(rows[0].resource_id.as_deref(), Some("node-atomic"));
+
+    let again = dispatcher(&db.pool)
+        .dispatch_pass(pending[0].created_at_ms + 60_000)
+        .await
+        .expect("second dispatch pass");
+    assert_eq!(again, 0, "the dispatched row is never replayed");
+    assert_eq!(audit_rows(&db.pool).await.len(), 1);
+}
+
+#[tokio::test]
+async fn server_audit_enroll_node_outbox_failure_rolls_back_token_and_state() {
+    let db = TestDb::new().await;
+    sqlx::query("INSERT INTO bootstrap_tokens (token_hash, one_time_use) VALUES (?, true)")
+        .bind(TEST_TOKEN_HASH)
+        .execute(&db.pool)
+        .await
+        .expect("seed one-time bootstrap token");
+    let server = adopted_server(&db);
+
+    // Only the outbox is unavailable; every enrollment write would succeed
+    // on its own, so only the shared transaction can roll them all back.
+    sqlx::query("DROP TABLE audit_outbox")
+        .execute(&db.pool)
+        .await
+        .expect("drop outbox table");
+
+    let mut request = enrollment_request("node-rollback", "cHViLXJvbGxiYWNr");
+    request.inventory.as_mut().expect("inventory").vtep_ip = "10.9.9.10".into();
+    let status = server
+        .enroll_node(peer_request(request, "node-rollback"))
+        .await
+        .expect_err("a failed evidence enqueue must fail enrollment closed");
+    assert_eq!(status.code(), Code::Internal, "{status}");
+
+    let (used_at, consumed_by): (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT used_at, consumed_by_node_id FROM bootstrap_tokens WHERE token_hash = ?",
+    )
+    .bind(TEST_TOKEN_HASH)
+    .fetch_one(&db.pool)
+    .await
+    .expect("read bootstrap token");
+    assert_eq!(used_at, None, "token consumption rolled back");
+    assert_eq!(consumed_by, None, "consumer attribution rolled back");
+
+    for table in ["nodes", "node_inventory", "node_versions", "vtep_registry"] {
+        assert_eq!(
+            table_row_count(&db.pool, table).await,
+            0,
+            "{table} must roll back with the failed enqueue"
+        );
+    }
+
+    let rows = audit_rows(&db.pool).await;
+    assert_eq!(rows.len(), 1, "failed enrollment audited once directly");
+    assert_eq!(rows[0].action, "EnrollNode");
+    assert_eq!(rows[0].outcome, "failed");
+    assert_eq!(rows[0].status_code, 500);
+    assert_eq!(rows[0].resource_id.as_deref(), Some("node-rollback"));
+}
+
+#[tokio::test]
+async fn server_audit_enroll_node_reused_token_is_refused_before_issuance() {
+    let db = TestDb::new().await;
+    sqlx::query("INSERT INTO bootstrap_tokens (token_hash, one_time_use) VALUES (?, true)")
+        .bind(TEST_TOKEN_HASH)
+        .execute(&db.pool)
+        .await
+        .expect("seed one-time bootstrap token");
+    let issuer = Arc::new(CountingEnrollmentIssuer::default());
+    let service = EnrollmentServiceImplementation::new(
+        NodeRepository::new(db.pool.clone()),
+        BootstrapTokenRepository::new(db.pool.clone()),
+        Some(issuer.clone()),
+        VtepRepository::new(db.pool.clone()),
+    );
+    let server = EnrollmentServer::new(Arc::new(service))
+        .with_audit(AuditLogRepository::new(db.pool.clone()));
+
+    server
+        .enroll_node(peer_request(
+            enrollment_request("node-first", "cHViLWZpcnN0"),
+            "node-first",
+        ))
+        .await
+        .expect("the first consumer enrolls");
+    assert_eq!(issuer.calls(), 1, "first enrollment mints one identity");
+
+    let status = server
+        .enroll_node(peer_request(
+            enrollment_request("node-second", "cHViLXNlY29uZA=="),
+            "node-second",
+        ))
+        .await
+        .expect_err("a different node identity may not reuse the token");
+    assert_eq!(status.code(), Code::PermissionDenied, "{status}");
+    assert!(
+        status.message().starts_with("ENROLLMENT_TOKEN_REUSED:"),
+        "got: {}",
+        status.message()
+    );
+    assert_eq!(
+        issuer.calls(),
+        1,
+        "a refused reuse must not mint certificates"
+    );
+
+    for table in ["nodes", "node_inventory", "node_versions", "vtep_registry"] {
+        assert_eq!(
+            row_count_for_node(&db.pool, table, "node-second").await,
+            0,
+            "{table} must not be written for refused reuse"
+        );
+    }
+
+    assert!(
+        outbox_rows(&db.pool).await.iter().all(|row| row
+            .parse_payload()
+            .expect("payload")
+            .resource_id
+            .as_deref()
+            == Some("node-first")),
+        "only the successful enrollment has outbox evidence"
+    );
+    let rows = audit_rows(&db.pool).await;
+    assert_eq!(
+        rows.len(),
+        1,
+        "the refused reuse writes one direct denied row"
+    );
+    assert_eq!(rows[0].action, "EnrollNode");
+    assert_eq!(rows[0].outcome, "denied");
+    assert_eq!(rows[0].status_code, 403);
+    assert_eq!(rows[0].resource_id.as_deref(), Some("node-second"));
+}
+
+#[tokio::test]
+async fn server_audit_enroll_node_invalid_and_expired_tokens_refused_before_issuance() {
+    // (label, seed SQL, expected status detail). `None` seed means no token
+    // row exists at all.
+    let cases: [(&str, Option<&str>, &str); 3] = [
+        ("unknown", None, "ENROLLMENT_TOKEN_INVALID:"),
+        (
+            "expired",
+            Some(
+                "INSERT INTO bootstrap_tokens (token_hash, one_time_use, expires_at) \
+                 VALUES ('a665a45920422f9d417e4867efdc4fb8a04a1f3fff1fa07e998e86f7f7a27ae3', \
+                         true, strftime('%Y-%m-%dT%H:%M:%SZ', strftime('%s','now') - 3600, \
+                                         'unixepoch'))",
+            ),
+            "ENROLLMENT_TOKEN_INVALID:",
+        ),
+        (
+            "consumed-same-identity",
+            Some(
+                "INSERT INTO bootstrap_tokens (token_hash, one_time_use, used_at, consumed_by_node_id) \
+                 VALUES ('a665a45920422f9d417e4867efdc4fb8a04a1f3fff1fa07e998e86f7f7a27ae3', \
+                         true, strftime('%Y-%m-%dT%H:%M:%SZ','now'), 'node-denied')",
+            ),
+            "ENROLLMENT_TOKEN_INVALID:",
+        ),
+    ];
+
+    for (label, seed_sql, expected) in cases {
+        let db = TestDb::new().await;
+        if let Some(sql) = seed_sql {
+            sqlx::query(sql)
+                .execute(&db.pool)
+                .await
+                .unwrap_or_else(|e| panic!("{label}: seed token: {e}"));
+        }
+        let issuer = Arc::new(CountingEnrollmentIssuer::default());
+        let service = EnrollmentServiceImplementation::new(
+            NodeRepository::new(db.pool.clone()),
+            BootstrapTokenRepository::new(db.pool.clone()),
+            Some(issuer.clone()),
+            VtepRepository::new(db.pool.clone()),
+        );
+        let server = EnrollmentServer::new(Arc::new(service))
+            .with_audit(AuditLogRepository::new(db.pool.clone()));
+
+        let status = server
+            .enroll_node(peer_request(
+                enrollment_request("node-denied", "cHViLWRlbmllZA=="),
+                "node-denied",
+            ))
+            .await
+            .expect_err("invalid token must be refused");
+        assert_eq!(status.code(), Code::PermissionDenied, "{label}: {status}");
+        assert!(
+            status.message().starts_with(expected),
+            "{label}: got {}",
+            status.message()
+        );
+        assert_eq!(
+            issuer.calls(),
+            0,
+            "{label}: preflight must refuse before certificate issuance"
+        );
+        let node_rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM nodes WHERE node_id = 'node-denied'")
+                .fetch_one(&db.pool)
+                .await
+                .expect("count nodes");
+        assert_eq!(node_rows, 0, "{label}: no node state written");
+        assert!(
+            outbox_rows(&db.pool).await.is_empty(),
+            "{label}: no outbox row written"
+        );
+        let rows = audit_rows(&db.pool).await;
+        assert_eq!(rows.len(), 1, "{label}: one direct denied row");
+        assert_eq!(rows[0].outcome, "denied");
+        assert_eq!(rows[0].status_code, 403);
+    }
 }
 
 #[tokio::test]
@@ -2347,6 +2763,228 @@ async fn server_audit_snapshot_vm_replay_records_direct_row_only() {
     assert_eq!(direct[0].action, "SnapshotVm");
 }
 
+/// F2: a MigrateVm replay whose operation is still `Pending` performs a
+/// real `Pending -> Accepted` transition. It must go through the same
+/// atomic accept + outbox transaction as a fresh accept, so a crash before
+/// dispatch leaves a durable pending audit row that replays exactly once.
+#[tokio::test]
+async fn server_audit_migrate_vm_pending_replay_commits_outbox_and_survives_crash() {
+    let db = TestDb::new().await;
+    seed_adopted_lifecycle_rpc_fixture(&db, AdoptedLifecycleRpc::MigrateVm).await;
+    sqlx::query(
+        r#"INSERT INTO operations
+               (operation_id, idempotency_key, resource_kind, resource_id,
+                operation_type, status, correlation_id, requested_at)
+           VALUES ('MigrateVm-replay-pending', 'request:op-replay-pending', 'vm', 'vm-a',
+                   'MigrateVm', 'Pending',
+                   'source=node-a:dest=node-b:pause_first=true',
+                   strftime('%Y-%m-%dT%H:%M:%SZ','now'))"#,
+    )
+    .execute(&db.pool)
+    .await
+    .expect("seed pending migration operation");
+    let service = lifecycle_impl(&db);
+    let now = chv_common::now_unix_ms();
+    let insert = adopted_lifecycle_audit_insert(
+        "ob-migrate-replay-pending",
+        "audit-migrate-replay-pending",
+        "MigrateVm",
+        "vm",
+        "vm-a",
+        "MigrateVm-replay-pending",
+        now,
+    );
+    let committed = std::sync::atomic::AtomicBool::new(false);
+    let coupling = AdoptedAudit::new(&insert, &committed);
+    let ack = service
+        .migrate_vm(
+            proto::MigrateVmRequest {
+                meta: Some(node_transition_meta("node-a", "op-replay-pending")),
+                node_id: "node-a".into(),
+                vm_id: "vm-a".into(),
+                source_node_id: "node-a".into(),
+                destination_node_id: "node-b".into(),
+                config: Some(proto::MigrationConfig {
+                    pause_first: true,
+                    ..Default::default()
+                }),
+            },
+            Some(&coupling),
+        )
+        .await
+        .expect("pending replay is accepted");
+    assert_eq!(
+        ack.result.as_ref().map(|r| r.operation_id.as_str()),
+        Some("MigrateVm-replay-pending")
+    );
+    assert!(
+        coupling.was_committed(),
+        "pending replay must mark its evidence committed"
+    );
+    let status: String = sqlx::query_scalar(
+        "SELECT status FROM operations WHERE operation_id = 'MigrateVm-replay-pending'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("operation row");
+    assert_eq!(status, "Accepted");
+
+    assert!(
+        audit_rows(&db.pool).await.is_empty(),
+        "no direct row: evidence committed with the transition"
+    );
+    let pending = outbox_rows(&db.pool).await;
+    assert_eq!(pending.len(), 1, "one pending outbox row survives crash");
+    assert_eq!(pending[0].status, AUDIT_OUTBOX_PENDING);
+    let payload = pending[0].parse_payload().expect("payload parses");
+    assert_eq!(payload.action, "MigrateVm");
+    assert_eq!(payload.resource_kind.as_deref(), Some("vm"));
+    assert_eq!(payload.resource_id.as_deref(), Some("vm-a"));
+    assert_eq!(
+        payload.operation_id.as_deref(),
+        Some("MigrateVm-replay-pending")
+    );
+
+    let rows = dispatch_one(&db, pending[0].created_at_ms).await;
+    assert_eq!(rows[0].audit_id, "audit-migrate-replay-pending");
+    assert_eq!(rows[0].action, "MigrateVm");
+    let again = dispatcher(&db.pool)
+        .dispatch_pass(pending[0].created_at_ms + 60_000)
+        .await
+        .expect("second dispatch pass");
+    assert_eq!(again, 0, "a dispatched row is never replayed");
+    assert_eq!(audit_rows(&db.pool).await.len(), 1);
+}
+
+/// F2: if the outbox enqueue fails during a Pending MigrateVm replay, the
+/// guarded `Pending -> Accepted` update rolls back with it: the operation
+/// remains Pending, no outbox row exists, and the coupling is uncommitted.
+#[tokio::test]
+async fn server_audit_migrate_vm_pending_replay_rolls_back_status_when_enqueue_fails() {
+    let db = TestDb::new().await;
+    seed_adopted_lifecycle_rpc_fixture(&db, AdoptedLifecycleRpc::MigrateVm).await;
+    sqlx::query(
+        r#"INSERT INTO operations
+               (operation_id, idempotency_key, resource_kind, resource_id,
+                operation_type, status, correlation_id, requested_at)
+           VALUES ('MigrateVm-replay-rollback', 'request:op-replay-rollback', 'vm', 'vm-a',
+                   'MigrateVm', 'Pending',
+                   'source=node-a:dest=node-b:pause_first=true',
+                   strftime('%Y-%m-%dT%H:%M:%SZ','now'))"#,
+    )
+    .execute(&db.pool)
+    .await
+    .expect("seed pending migration operation");
+    sqlx::query("DROP TABLE audit_outbox")
+        .execute(&db.pool)
+        .await
+        .expect("drop outbox table");
+    let service = lifecycle_impl(&db);
+    let insert = adopted_lifecycle_audit_insert(
+        "ob-migrate-replay-rollback",
+        "audit-migrate-replay-rollback",
+        "MigrateVm",
+        "vm",
+        "vm-a",
+        "MigrateVm-replay-rollback",
+        chv_common::now_unix_ms(),
+    );
+    let committed = std::sync::atomic::AtomicBool::new(false);
+    let coupling = AdoptedAudit::new(&insert, &committed);
+    let error = service
+        .migrate_vm(
+            proto::MigrateVmRequest {
+                meta: Some(node_transition_meta("node-a", "op-replay-rollback")),
+                node_id: "node-a".into(),
+                vm_id: "vm-a".into(),
+                source_node_id: "node-a".into(),
+                destination_node_id: "node-b".into(),
+                config: Some(proto::MigrationConfig {
+                    pause_first: true,
+                    ..Default::default()
+                }),
+            },
+            Some(&coupling),
+        )
+        .await
+        .expect_err("failed evidence enqueue must fail the replay closed");
+    assert!(
+        matches!(&error, ControlPlaneServiceError::Internal(message)
+            if message.contains("failed to update operation status")),
+        "expected the store failure, got {error:?}"
+    );
+    assert!(!coupling.was_committed());
+    let status: String = sqlx::query_scalar(
+        "SELECT status FROM operations WHERE operation_id = 'MigrateVm-replay-rollback'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("operation row");
+    assert_eq!(
+        status, "Pending",
+        "enqueue failure must roll back the Accepted transition"
+    );
+    assert!(audit_rows(&db.pool).await.is_empty());
+}
+
+/// F2: replaying an already-`Accepted` MigrateVm is a pure no-op. It must
+/// not enqueue a second outbox row; the request's evidence comes from the
+/// adapter's direct path (the coupling stays uncommitted).
+#[tokio::test]
+async fn server_audit_migrate_vm_accepted_replay_records_direct_row_only() {
+    let db = TestDb::new().await;
+    seed_adopted_lifecycle_rpc_fixture(&db, AdoptedLifecycleRpc::MigrateVm).await;
+    let server = adopted_lifecycle_server(&db);
+    let call = || {
+        node_transition_request(
+            proto::MigrateVmRequest {
+                meta: Some(node_transition_meta("node-a", "req-migrate-replay")),
+                node_id: "node-a".into(),
+                vm_id: "vm-a".into(),
+                source_node_id: "node-a".into(),
+                destination_node_id: "node-b".into(),
+                config: Some(proto::MigrationConfig {
+                    pause_first: true,
+                    ..Default::default()
+                }),
+            },
+            "node-a",
+            "req-migrate-replay",
+        )
+    };
+    server
+        .migrate_vm(call())
+        .await
+        .expect("fresh migration accepted");
+    let first_outbox = outbox_rows(&db.pool).await;
+    assert_eq!(first_outbox.len(), 1);
+
+    server
+        .migrate_vm(call())
+        .await
+        .expect("already-accepted replay succeeds without state change");
+    let outbox = outbox_rows(&db.pool).await;
+    assert_eq!(
+        outbox.len(),
+        1,
+        "an already-Accepted replay must not enqueue a second row"
+    );
+    let direct = audit_rows(&db.pool).await;
+    assert_eq!(
+        direct.len(),
+        1,
+        "the already-Accepted replay is recorded on the direct path"
+    );
+    assert_eq!(direct[0].action, "MigrateVm");
+    let status: String = sqlx::query_scalar(
+        "SELECT status FROM operations WHERE idempotency_key = 'request:req-migrate-replay'",
+    )
+    .fetch_one(&db.pool)
+    .await
+    .expect("operation row");
+    assert_eq!(status, "Accepted");
+}
+
 /// The VM power/lifecycle RPCs whose intent write is outbox-coupled:
 /// start/stop/reboot from #706 PR 6, and pause/resume/delete from the
 /// follow-up that adopted the rest of the VM power family.
@@ -3252,8 +3890,844 @@ async fn server_audit_volume_snapshot_oversized_payload_rolls_back_the_intent() 
     assert!(!coupling.was_committed());
 }
 
+// ---------------------------------------------------------------------------
+// #1056 — remaining adopted lifecycle RPCs coupled to the audit outbox.
+//
+// `CreateVm`, `ResizeVm`, `PowerButtonVm`, `AddDisk`, `RemoveDevice`,
+// `AddNet`, `ResizeDisk`, `CoredumpVm`, the network lifecycle family,
+// `UpdateOverlay`, `SendGratuitousArp` and `MigrateVm` all mint an audit
+// ticket in the adapter and commit it inside the service's own mutation
+// transaction. These tests pin that coupling through the real service and
+// adapter against `TestDb`.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+enum AdoptedLifecycleRpc {
+    CreateVm,
+    ResizeVm,
+    PowerButtonVm,
+    AddDisk,
+    RemoveDevice,
+    AddNet,
+    ResizeDisk,
+    CoredumpVm,
+    StartNetwork,
+    StopNetwork,
+    RestartNetwork,
+    UpdateOverlay,
+    SendGratuitousArp,
+    MigrateVm,
+}
+
+impl AdoptedLifecycleRpc {
+    const ALL: [Self; 14] = [
+        Self::CreateVm,
+        Self::ResizeVm,
+        Self::PowerButtonVm,
+        Self::AddDisk,
+        Self::RemoveDevice,
+        Self::AddNet,
+        Self::ResizeDisk,
+        Self::CoredumpVm,
+        Self::StartNetwork,
+        Self::StopNetwork,
+        Self::RestartNetwork,
+        Self::UpdateOverlay,
+        Self::SendGratuitousArp,
+        Self::MigrateVm,
+    ];
+
+    fn action(self) -> &'static str {
+        match self {
+            Self::CreateVm => "CreateVm",
+            Self::ResizeVm => "ResizeVm",
+            Self::PowerButtonVm => "PowerButtonVm",
+            Self::AddDisk => "AddDisk",
+            Self::RemoveDevice => "RemoveDevice",
+            Self::AddNet => "AddNet",
+            Self::ResizeDisk => "ResizeDisk",
+            Self::CoredumpVm => "CoredumpVm",
+            Self::StartNetwork => "StartNetwork",
+            Self::StopNetwork => "StopNetwork",
+            Self::RestartNetwork => "RestartNetwork",
+            Self::UpdateOverlay => "UpdateOverlay",
+            Self::SendGratuitousArp => "SendGratuitousArp",
+            Self::MigrateVm => "MigrateVm",
+        }
+    }
+
+    fn resource_kind(self) -> &'static str {
+        match self {
+            Self::StartNetwork
+            | Self::StopNetwork
+            | Self::RestartNetwork
+            | Self::UpdateOverlay
+            | Self::SendGratuitousArp => "network",
+            _ => "vm",
+        }
+    }
+
+    fn resource_id(self) -> &'static str {
+        if self.resource_kind() == "network" {
+            "network-a"
+        } else {
+            "vm-a"
+        }
+    }
+}
+
+async fn seed_network(pool: &StorePool, network_id: &str, node_id: &str) {
+    sqlx::query("INSERT INTO networks (network_id, node_id, display_name) VALUES (?, ?, ?)")
+        .bind(network_id)
+        .bind(node_id)
+        .bind(network_id)
+        .execute(pool)
+        .await
+        .expect("seed network");
+}
+
+async fn seed_adopted_lifecycle_rpc_fixture(db: &TestDb, rpc: AdoptedLifecycleRpc) {
+    seed_node(db, "node-a", None).await;
+    if rpc.action() == "MigrateVm" {
+        seed_node(db, "node-b", None).await;
+    }
+    match rpc {
+        AdoptedLifecycleRpc::CreateVm => {}
+        AdoptedLifecycleRpc::ResizeVm => {
+            seed_vm(&db.pool, "vm-a", "node-a").await;
+            sqlx::query(
+                "INSERT INTO vm_desired_state \
+                 (vm_id, desired_generation, cpu_count, memory_bytes) \
+                 VALUES ('vm-a', 1, 1, 1024)",
+            )
+            .execute(&db.pool)
+            .await
+            .expect("seed vm desired state");
+        }
+        AdoptedLifecycleRpc::StartNetwork
+        | AdoptedLifecycleRpc::StopNetwork
+        | AdoptedLifecycleRpc::RestartNetwork
+        | AdoptedLifecycleRpc::UpdateOverlay
+        | AdoptedLifecycleRpc::SendGratuitousArp => {
+            seed_network(&db.pool, "network-a", "node-a").await;
+        }
+        _ => {
+            seed_vm(&db.pool, "vm-a", "node-a").await;
+        }
+    }
+}
+
+fn adopted_lifecycle_audit_insert(
+    outbox_id: &str,
+    audit_id: &str,
+    action: &str,
+    resource_kind: &str,
+    resource_id: &str,
+    operation_id: &str,
+    created_at_ms: i64,
+) -> AuditOutboxInsert {
+    AuditOutboxInsert {
+        outbox_id: outbox_id.into(),
+        audit_id: audit_id.into(),
+        payload: AuditLogInsert {
+            occurred_at_ms: created_at_ms,
+            actor_id: "node-a".into(),
+            actor_username: "node-a".into(),
+            actor_role: "node".into(),
+            action: action.into(),
+            method: "gRPC".into(),
+            path: format!("chv.controlplane.node.v1.LifecycleService/{action}"),
+            resource_kind: Some(resource_kind.into()),
+            resource_id: Some(resource_id.into()),
+            outcome: "success".into(),
+            status_code: 200,
+            correlation_id: None,
+            operation_id: Some(operation_id.into()),
+            source_ip: None,
+            metadata: r#"{"transport":"grpc","auth_source":"mtls"}"#.into(),
+        },
+        created_at_ms,
+    }
+}
+
+async fn call_adopted_lifecycle_rpc(
+    server: &LifecycleServer,
+    rpc: AdoptedLifecycleRpc,
+    operation_id: &str,
+) -> Result<Response<proto::AckResponse>, Status> {
+    let meta = Some(node_transition_meta("node-a", operation_id));
+    match rpc {
+        AdoptedLifecycleRpc::CreateVm => {
+            server
+                .create_vm(node_transition_request(
+                    proto::CreateVmRequest {
+                        meta,
+                        node_id: "node-a".into(),
+                        vm: Some(proto::VmMutationSpec {
+                            vm_id: "vm-a".into(),
+                            vm_spec_json: Vec::new(),
+                        }),
+                    },
+                    "node-a",
+                    operation_id,
+                ))
+                .await
+        }
+        AdoptedLifecycleRpc::ResizeVm => {
+            server
+                .resize_vm(node_transition_request(
+                    proto::ResizeVmRequest {
+                        meta,
+                        node_id: "node-a".into(),
+                        vm_id: "vm-a".into(),
+                        desired_vcpus: Some(4),
+                        desired_memory_bytes: Some(8 * 1024 * 1024 * 1024),
+                    },
+                    "node-a",
+                    operation_id,
+                ))
+                .await
+        }
+        AdoptedLifecycleRpc::PowerButtonVm => {
+            server
+                .power_button_vm(node_transition_request(
+                    proto::PowerButtonVmRequest {
+                        meta,
+                        node_id: "node-a".into(),
+                        vm_id: "vm-a".into(),
+                    },
+                    "node-a",
+                    operation_id,
+                ))
+                .await
+        }
+        AdoptedLifecycleRpc::AddDisk => {
+            server
+                .add_disk(node_transition_request(
+                    proto::AddDiskRequest {
+                        meta,
+                        node_id: "node-a".into(),
+                        vm_id: "vm-a".into(),
+                        disk_path: "/var/lib/chv/disks/data.raw".into(),
+                        read_only: false,
+                        disk_id: "disk-1".into(),
+                        image_type: Some("raw".into()),
+                    },
+                    "node-a",
+                    operation_id,
+                ))
+                .await
+        }
+        AdoptedLifecycleRpc::RemoveDevice => {
+            server
+                .remove_device(node_transition_request(
+                    proto::RemoveDeviceRequest {
+                        meta,
+                        node_id: "node-a".into(),
+                        vm_id: "vm-a".into(),
+                        device_id: "dev-1".into(),
+                    },
+                    "node-a",
+                    operation_id,
+                ))
+                .await
+        }
+        AdoptedLifecycleRpc::AddNet => {
+            server
+                .add_net(node_transition_request(
+                    proto::AddNetRequest {
+                        meta,
+                        node_id: "node-a".into(),
+                        vm_id: "vm-a".into(),
+                        tap_name: "tap0".into(),
+                        mac_address: "02:00:00:00:00:01".into(),
+                        net_id: "net-1".into(),
+                    },
+                    "node-a",
+                    operation_id,
+                ))
+                .await
+        }
+        AdoptedLifecycleRpc::ResizeDisk => {
+            server
+                .resize_disk(node_transition_request(
+                    proto::ResizeDiskRequest {
+                        meta,
+                        node_id: "node-a".into(),
+                        vm_id: "vm-a".into(),
+                        disk_id: "disk-1".into(),
+                        new_size_bytes: 2 * 1024 * 1024 * 1024,
+                    },
+                    "node-a",
+                    operation_id,
+                ))
+                .await
+        }
+        AdoptedLifecycleRpc::CoredumpVm => {
+            server
+                .coredump_vm(node_transition_request(
+                    proto::CoredumpVmRequest {
+                        meta,
+                        node_id: "node-a".into(),
+                        vm_id: "vm-a".into(),
+                        destination: "/var/crash/vm-a.dump".into(),
+                    },
+                    "node-a",
+                    operation_id,
+                ))
+                .await
+        }
+        AdoptedLifecycleRpc::StartNetwork => {
+            server
+                .start_network(node_transition_request(
+                    proto::StartNetworkRequest {
+                        meta,
+                        node_id: "node-a".into(),
+                        network_id: "network-a".into(),
+                    },
+                    "node-a",
+                    operation_id,
+                ))
+                .await
+        }
+        AdoptedLifecycleRpc::StopNetwork => {
+            server
+                .stop_network(node_transition_request(
+                    proto::StopNetworkRequest {
+                        meta,
+                        node_id: "node-a".into(),
+                        network_id: "network-a".into(),
+                        force: false,
+                    },
+                    "node-a",
+                    operation_id,
+                ))
+                .await
+        }
+        AdoptedLifecycleRpc::RestartNetwork => {
+            server
+                .restart_network(node_transition_request(
+                    proto::RestartNetworkRequest {
+                        meta,
+                        node_id: "node-a".into(),
+                        network_id: "network-a".into(),
+                    },
+                    "node-a",
+                    operation_id,
+                ))
+                .await
+        }
+        AdoptedLifecycleRpc::UpdateOverlay => {
+            server
+                .update_overlay(node_transition_request(
+                    proto::UpdateOverlayRequest {
+                        meta,
+                        node_id: "node-a".into(),
+                        network_id: "network-a".into(),
+                        vni: 42,
+                        ..Default::default()
+                    },
+                    "node-a",
+                    operation_id,
+                ))
+                .await
+        }
+        AdoptedLifecycleRpc::SendGratuitousArp => {
+            server
+                .send_gratuitous_arp(node_transition_request(
+                    proto::SendGratuitousArpRequest {
+                        meta,
+                        node_id: "node-a".into(),
+                        network_id: "network-a".into(),
+                        vm_ip: "10.0.0.5".into(),
+                        bridge_name: "br0".into(),
+                    },
+                    "node-a",
+                    operation_id,
+                ))
+                .await
+        }
+        AdoptedLifecycleRpc::MigrateVm => {
+            server
+                .migrate_vm(node_transition_request(
+                    proto::MigrateVmRequest {
+                        meta,
+                        node_id: "node-a".into(),
+                        vm_id: "vm-a".into(),
+                        source_node_id: "node-a".into(),
+                        destination_node_id: "node-b".into(),
+                        config: Some(proto::MigrationConfig {
+                            pause_first: true,
+                            ..Default::default()
+                        }),
+                    },
+                    "node-a",
+                    operation_id,
+                ))
+                .await
+        }
+    }
+}
+
+async fn call_adopted_lifecycle_rpc_service(
+    service: &crate::lifecycle::LifecycleServiceImplementation,
+    rpc: AdoptedLifecycleRpc,
+    operation_id: &str,
+    audit: Option<&AdoptedAudit<'_>>,
+) -> Result<proto::AckResponse, ControlPlaneServiceError> {
+    let meta = Some(node_transition_meta("node-a", operation_id));
+    match rpc {
+        AdoptedLifecycleRpc::CreateVm => {
+            service
+                .create_vm(
+                    proto::CreateVmRequest {
+                        meta,
+                        node_id: "node-a".into(),
+                        vm: Some(proto::VmMutationSpec {
+                            vm_id: "vm-a".into(),
+                            vm_spec_json: Vec::new(),
+                        }),
+                    },
+                    audit,
+                )
+                .await
+        }
+        AdoptedLifecycleRpc::ResizeVm => {
+            service
+                .resize_vm(
+                    proto::ResizeVmRequest {
+                        meta,
+                        node_id: "node-a".into(),
+                        vm_id: "vm-a".into(),
+                        desired_vcpus: Some(4),
+                        desired_memory_bytes: Some(8 * 1024 * 1024 * 1024),
+                    },
+                    audit,
+                )
+                .await
+        }
+        AdoptedLifecycleRpc::PowerButtonVm => {
+            service
+                .power_button_vm(
+                    proto::PowerButtonVmRequest {
+                        meta,
+                        node_id: "node-a".into(),
+                        vm_id: "vm-a".into(),
+                    },
+                    audit,
+                )
+                .await
+        }
+        AdoptedLifecycleRpc::AddDisk => {
+            service
+                .add_disk(
+                    proto::AddDiskRequest {
+                        meta,
+                        node_id: "node-a".into(),
+                        vm_id: "vm-a".into(),
+                        disk_path: "/var/lib/chv/disks/data.raw".into(),
+                        read_only: false,
+                        disk_id: "disk-1".into(),
+                        image_type: Some("raw".into()),
+                    },
+                    audit,
+                )
+                .await
+        }
+        AdoptedLifecycleRpc::RemoveDevice => {
+            service
+                .remove_device(
+                    proto::RemoveDeviceRequest {
+                        meta,
+                        node_id: "node-a".into(),
+                        vm_id: "vm-a".into(),
+                        device_id: "dev-1".into(),
+                    },
+                    audit,
+                )
+                .await
+        }
+        AdoptedLifecycleRpc::AddNet => {
+            service
+                .add_net(
+                    proto::AddNetRequest {
+                        meta,
+                        node_id: "node-a".into(),
+                        vm_id: "vm-a".into(),
+                        tap_name: "tap0".into(),
+                        mac_address: "02:00:00:00:00:01".into(),
+                        net_id: "net-1".into(),
+                    },
+                    audit,
+                )
+                .await
+        }
+        AdoptedLifecycleRpc::ResizeDisk => {
+            service
+                .resize_disk(
+                    proto::ResizeDiskRequest {
+                        meta,
+                        node_id: "node-a".into(),
+                        vm_id: "vm-a".into(),
+                        disk_id: "disk-1".into(),
+                        new_size_bytes: 2 * 1024 * 1024 * 1024,
+                    },
+                    audit,
+                )
+                .await
+        }
+        AdoptedLifecycleRpc::CoredumpVm => {
+            service
+                .coredump_vm(
+                    proto::CoredumpVmRequest {
+                        meta,
+                        node_id: "node-a".into(),
+                        vm_id: "vm-a".into(),
+                        destination: "/var/crash/vm-a.dump".into(),
+                    },
+                    audit,
+                )
+                .await
+        }
+        AdoptedLifecycleRpc::StartNetwork => {
+            service
+                .start_network(
+                    proto::StartNetworkRequest {
+                        meta,
+                        node_id: "node-a".into(),
+                        network_id: "network-a".into(),
+                    },
+                    audit,
+                )
+                .await
+        }
+        AdoptedLifecycleRpc::StopNetwork => {
+            service
+                .stop_network(
+                    proto::StopNetworkRequest {
+                        meta,
+                        node_id: "node-a".into(),
+                        network_id: "network-a".into(),
+                        force: false,
+                    },
+                    audit,
+                )
+                .await
+        }
+        AdoptedLifecycleRpc::RestartNetwork => {
+            service
+                .restart_network(
+                    proto::RestartNetworkRequest {
+                        meta,
+                        node_id: "node-a".into(),
+                        network_id: "network-a".into(),
+                    },
+                    audit,
+                )
+                .await
+        }
+        AdoptedLifecycleRpc::UpdateOverlay => {
+            service
+                .update_overlay(
+                    proto::UpdateOverlayRequest {
+                        meta,
+                        node_id: "node-a".into(),
+                        network_id: "network-a".into(),
+                        vni: 42,
+                        ..Default::default()
+                    },
+                    audit,
+                )
+                .await
+        }
+        AdoptedLifecycleRpc::SendGratuitousArp => {
+            service
+                .send_gratuitous_arp(
+                    proto::SendGratuitousArpRequest {
+                        meta,
+                        node_id: "node-a".into(),
+                        network_id: "network-a".into(),
+                        vm_ip: "10.0.0.5".into(),
+                        bridge_name: "br0".into(),
+                    },
+                    audit,
+                )
+                .await
+        }
+        AdoptedLifecycleRpc::MigrateVm => {
+            service
+                .migrate_vm(
+                    proto::MigrateVmRequest {
+                        meta,
+                        node_id: "node-a".into(),
+                        vm_id: "vm-a".into(),
+                        source_node_id: "node-a".into(),
+                        destination_node_id: "node-b".into(),
+                        config: Some(proto::MigrationConfig {
+                            pause_first: true,
+                            ..Default::default()
+                        }),
+                    },
+                    audit,
+                )
+                .await
+        }
+    }
+}
+
+async fn assert_adopted_lifecycle_rpc_state(
+    db: &TestDb,
+    rpc: AdoptedLifecycleRpc,
+    operation_id: &str,
+) {
+    let (operation_type, status): (String, String) =
+        sqlx::query_as("SELECT operation_type, status FROM operations WHERE idempotency_key = ?")
+            .bind(format!("request:{operation_id}"))
+            .fetch_one(&db.pool)
+            .await
+            .expect("read journaled operation");
+    assert_eq!(operation_type, rpc.action(), "{rpc:?}: operation type");
+    assert_eq!(status, "Accepted", "{rpc:?}: operation accepted");
+
+    match rpc {
+        AdoptedLifecycleRpc::CreateVm => {
+            let power: Option<String> = sqlx::query_scalar(
+                "SELECT desired_power_state FROM vm_desired_state WHERE vm_id = 'vm-a'",
+            )
+            .fetch_one(&db.pool)
+            .await
+            .expect("create vm desired state");
+            assert_eq!(power.as_deref(), Some("Created"));
+        }
+        AdoptedLifecycleRpc::ResizeVm => {
+            let (cpu, memory): (Option<i64>, Option<i64>) = sqlx::query_as(
+                "SELECT cpu_count, memory_bytes FROM vm_desired_state WHERE vm_id = 'vm-a'",
+            )
+            .fetch_one(&db.pool)
+            .await
+            .expect("resize vm desired state");
+            assert_eq!(cpu, Some(4));
+            assert_eq!(memory, Some(8 * 1024 * 1024 * 1024));
+        }
+        AdoptedLifecycleRpc::PowerButtonVm => {
+            let power: Option<String> = sqlx::query_scalar(
+                "SELECT desired_power_state FROM vm_desired_state WHERE vm_id = 'vm-a'",
+            )
+            .fetch_one(&db.pool)
+            .await
+            .expect("power button desired state");
+            assert_eq!(power.as_deref(), Some("Stopped"));
+        }
+        AdoptedLifecycleRpc::StartNetwork
+        | AdoptedLifecycleRpc::StopNetwork
+        | AdoptedLifecycleRpc::RestartNetwork => {
+            let status: Option<String> = sqlx::query_scalar(
+                "SELECT desired_status FROM network_desired_state WHERE network_id = 'network-a'",
+            )
+            .fetch_one(&db.pool)
+            .await
+            .expect("network desired state");
+            let expected = match rpc {
+                AdoptedLifecycleRpc::StartNetwork => "Active",
+                AdoptedLifecycleRpc::StopNetwork => "Inactive",
+                AdoptedLifecycleRpc::RestartNetwork => "Restarting",
+                _ => unreachable!(),
+            };
+            assert_eq!(status.as_deref(), Some(expected));
+        }
+        _ => {}
+    }
+}
+
 #[tokio::test]
-async fn server_audit_unadopted_create_vm_writes_one_direct_row_and_no_outbox() {
+async fn server_audit_adopted_lifecycle_rpcs_adopt_outbox_per_rpc() {
+    for rpc in AdoptedLifecycleRpc::ALL {
+        let db = TestDb::new().await;
+        seed_adopted_lifecycle_rpc_fixture(&db, rpc).await;
+        let server = adopted_lifecycle_server(&db);
+        let operation_id = format!("op-{rpc:?}");
+
+        call_adopted_lifecycle_rpc(&server, rpc, &operation_id)
+            .await
+            .expect("the adopted lifecycle RPC succeeds");
+
+        assert_adopted_lifecycle_rpc_state(&db, rpc, &operation_id).await;
+
+        assert!(
+            audit_rows(&db.pool).await.is_empty(),
+            "{rpc:?}: adopted success skips the post-hoc direct insert"
+        );
+        let rows = outbox_rows(&db.pool).await;
+        assert_eq!(rows.len(), 1, "{rpc:?}: exactly one outbox row");
+        let row = &rows[0];
+        assert_eq!(row.status, AUDIT_OUTBOX_PENDING);
+        let payload = row.parse_payload().expect("payload parses");
+        assert_eq!(payload.action, rpc.action());
+        assert_eq!(
+            payload.path,
+            format!("chv.controlplane.node.v1.LifecycleService/{}", rpc.action())
+        );
+        assert_eq!(payload.resource_kind.as_deref(), Some(rpc.resource_kind()));
+        assert_eq!(payload.resource_id.as_deref(), Some(rpc.resource_id()));
+        assert_eq!(payload.operation_id.as_deref(), Some(operation_id.as_str()));
+        assert_eq!(payload.outcome, "success");
+        assert_eq!(payload.status_code, 200);
+        assert_metadata_is_allowlisted(&payload.metadata, "mtls");
+
+        let dispatched = dispatch_one(&db, row.created_at_ms).await;
+        assert_eq!(dispatched[0].audit_id, row.audit_id);
+        assert_eq!(dispatched[0].action, rpc.action());
+        let again = dispatcher(&db.pool)
+            .dispatch_pass(row.created_at_ms + 60_000)
+            .await
+            .expect("second pass");
+        assert_eq!(again, 0, "{rpc:?}: a dispatched row is never replayed");
+        assert_eq!(
+            audit_rows(&db.pool).await.len(),
+            1,
+            "{rpc:?}: no double write"
+        );
+    }
+}
+
+#[tokio::test]
+async fn server_audit_adopted_lifecycle_crash_replay_writes_exactly_one_row() {
+    for rpc in AdoptedLifecycleRpc::ALL {
+        let db = TestDb::new().await;
+        seed_adopted_lifecycle_rpc_fixture(&db, rpc).await;
+        let service = lifecycle_impl(&db);
+
+        // Deterministic crash: commit the mutation + outbox row, then never
+        // run the adapter's `finish_audited` (the process died before it).
+        let now = chv_common::now_unix_ms();
+        let outbox_id = format!("ob-lifecycle-crash-{rpc:?}");
+        let audit_id = format!("audit-lifecycle-crash-{rpc:?}");
+        let insert = adopted_lifecycle_audit_insert(
+            &outbox_id,
+            &audit_id,
+            rpc.action(),
+            rpc.resource_kind(),
+            rpc.resource_id(),
+            "op-lifecycle-crash",
+            now,
+        );
+        let committed = std::sync::atomic::AtomicBool::new(false);
+        let coupling = AdoptedAudit::new(&insert, &committed);
+        call_adopted_lifecycle_rpc_service(&service, rpc, "op-lifecycle-crash", Some(&coupling))
+            .await
+            .expect("mutation commits with its outbox row");
+        assert!(
+            coupling.was_committed(),
+            "{rpc:?}: the service marks the enqueue committed"
+        );
+        assert_adopted_lifecycle_rpc_state(&db, rpc, "op-lifecycle-crash").await;
+
+        assert!(
+            audit_rows(&db.pool).await.is_empty(),
+            "{rpc:?}: no post-hoc row yet"
+        );
+        let pending = outbox_rows(&db.pool).await;
+        assert_eq!(pending.len(), 1, "{rpc:?}: pending row survives crash");
+
+        let rows = dispatch_one(&db, pending[0].created_at_ms).await;
+        assert_eq!(rows[0].audit_id, audit_id);
+        assert_eq!(rows[0].action, rpc.action());
+        assert_eq!(rows[0].operation_id.as_deref(), Some("op-lifecycle-crash"));
+
+        let again = dispatcher(&db.pool)
+            .dispatch_pass(pending[0].created_at_ms + 60_000)
+            .await
+            .expect("second pass");
+        assert_eq!(again, 0, "{rpc:?}: a dispatched row is never replayed");
+        assert_eq!(audit_rows(&db.pool).await.len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn server_audit_adopted_lifecycle_rpc_rolls_back_mutation_when_outbox_enqueue_fails() {
+    for rpc in AdoptedLifecycleRpc::ALL {
+        let db = TestDb::new().await;
+        seed_adopted_lifecycle_rpc_fixture(&db, rpc).await;
+        // Make only the outbox unavailable: every mutation below would still
+        // apply on its own, so only the shared transaction can roll it back.
+        sqlx::query("DROP TABLE audit_outbox")
+            .execute(&db.pool)
+            .await
+            .expect("drop outbox table");
+        let server = adopted_lifecycle_server(&db);
+        let operation_id = format!("op-rollback-{rpc:?}");
+
+        let status = call_adopted_lifecycle_rpc(&server, rpc, &operation_id)
+            .await
+            .expect_err("a failed evidence enqueue must fail the RPC");
+        assert_eq!(status.code(), Code::Internal, "{rpc:?}");
+
+        match rpc {
+            AdoptedLifecycleRpc::CreateVm => {
+                let vms: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM vms WHERE vm_id = 'vm-a'")
+                    .fetch_one(&db.pool)
+                    .await
+                    .expect("count vms");
+                assert_eq!(vms, 0, "{rpc:?}: created VM must roll back");
+            }
+            AdoptedLifecycleRpc::ResizeVm => {
+                let (cpu, memory): (Option<i64>, Option<i64>) = sqlx::query_as(
+                    "SELECT cpu_count, memory_bytes FROM vm_desired_state WHERE vm_id = 'vm-a'",
+                )
+                .fetch_one(&db.pool)
+                .await
+                .expect("read vm desired state");
+                assert_eq!(cpu, Some(1), "{rpc:?}: resize must roll back");
+                assert_eq!(memory, Some(1024), "{rpc:?}: resize must roll back");
+            }
+            AdoptedLifecycleRpc::PowerButtonVm => {
+                let rows: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM vm_desired_state WHERE vm_id = 'vm-a'",
+                )
+                .fetch_one(&db.pool)
+                .await
+                .expect("count vm desired state");
+                assert_eq!(rows, 0, "{rpc:?}: power-button intent must roll back");
+            }
+            AdoptedLifecycleRpc::StartNetwork
+            | AdoptedLifecycleRpc::StopNetwork
+            | AdoptedLifecycleRpc::RestartNetwork => {
+                let rows: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM network_desired_state WHERE network_id = 'network-a'",
+                )
+                .fetch_one(&db.pool)
+                .await
+                .expect("count network desired state");
+                assert_eq!(rows, 0, "{rpc:?}: network intent must roll back");
+            }
+            _ => {
+                let status: String =
+                    sqlx::query_scalar("SELECT status FROM operations WHERE idempotency_key = ?")
+                        .bind(format!("request:{operation_id}"))
+                        .fetch_one(&db.pool)
+                        .await
+                        .expect("read operation status");
+                assert_eq!(
+                    status, "Pending",
+                    "{rpc:?}: operation acceptance must roll back"
+                );
+            }
+        }
+
+        let rows = audit_rows(&db.pool).await;
+        assert_eq!(
+            rows.len(),
+            1,
+            "{rpc:?}: the failed request is still recorded exactly once"
+        );
+        assert_eq!(rows[0].action, rpc.action());
+        assert_eq!(rows[0].outcome, "failed");
+        assert_eq!(rows[0].status_code, 500);
+    }
+}
+
+#[tokio::test]
+async fn server_audit_adopted_mock_create_vm_without_enqueue_writes_one_direct_row_and_no_outbox() {
     let db = TestDb::new().await;
     let server = LifecycleServer::new(Arc::new(MockLifecycle::default()))
         .with_audit(AuditLogRepository::new(db.pool.clone()));
@@ -3266,10 +4740,8 @@ async fn server_audit_unadopted_create_vm_writes_one_direct_row_and_no_outbox() 
         },
         "node-a",
     );
-    // `CreateVm` stays post-hoc: the mock returns Unsupported, and the
-    // adapter records that one direct row without touching the outbox.
-    // (The clone/attach/snapshot/migrate family is adopted; its coupling
-    // is pinned at the store tier and by the routed BFF test.)
+    // A service that ignores the ticket still composes safely: the adapter
+    // records one direct row and never touches the outbox.
     server
         .create_vm(request)
         .await
@@ -3277,7 +4749,7 @@ async fn server_audit_unadopted_create_vm_writes_one_direct_row_and_no_outbox() 
 
     assert!(
         outbox_rows(&db.pool).await.is_empty(),
-        "unadopted RPCs never touch the outbox"
+        "a mock that ignores the ticket enqueues nothing"
     );
     let rows = audit_rows(&db.pool).await;
     assert_eq!(rows.len(), 1, "exactly one direct row, as before");
@@ -3285,6 +4757,130 @@ async fn server_audit_unadopted_create_vm_writes_one_direct_row_and_no_outbox() 
     assert_eq!(rows[0].outcome, "failed");
     assert_eq!(rows[0].status_code, 501);
     assert_eq!(rows[0].resource_kind.as_deref(), Some("vm"));
+}
+
+#[tokio::test]
+async fn server_audit_unadopted_shims_and_relays_write_direct_rows_without_outbox() {
+    let db = TestDb::new().await;
+    let server = LifecycleServer::new(Arc::new(MockLifecycle::default()))
+        .with_audit(AuditLogRepository::new(db.pool.clone()));
+
+    let create_volume = server
+        .create_volume(peer_request(
+            proto::CreateVolumeRequest {
+                meta: Some(meta("op-create-volume-shim")),
+                node_id: "node-a".into(),
+                volume: Some(proto::VolumeMutationSpec {
+                    volume_id: "vol-shim".into(),
+                    ..Default::default()
+                }),
+            },
+            "node-a",
+        ))
+        .await
+        .expect_err("CreateVolume is a no-mutation shim");
+    assert_eq!(create_volume.code(), Code::Unimplemented);
+
+    let delete_volume = server
+        .delete_volume(peer_request(
+            proto::DeleteVolumeRequest {
+                meta: Some(meta("op-delete-volume-shim")),
+                node_id: "node-a".into(),
+                volume_id: "vol-shim".into(),
+                ..Default::default()
+            },
+            "node-a",
+        ))
+        .await
+        .expect_err("DeleteVolume is a no-mutation shim");
+    assert_eq!(delete_volume.code(), Code::Unimplemented);
+
+    let apply_policy = server
+        .apply_network_policy(peer_request(
+            proto::ApplyNetworkPolicyRequest {
+                meta: Some(meta("op-apply-policy-shim")),
+                node_id: "node-a".into(),
+                network_id: "network-a".into(),
+                policy_json: Vec::new(),
+            },
+            "node-a",
+        ))
+        .await
+        .expect_err("ApplyNetworkPolicy is a no-mutation shim");
+    assert_eq!(apply_policy.code(), Code::Unimplemented);
+
+    let resolve = server
+        .resolve_inspect_required_operation(node_transition_request(
+            proto::ResolveInspectRequiredOperationRequest {
+                meta: Some(proto::RequestMeta {
+                    target_node_id: "node-a".into(),
+                    ..node_transition_meta("node-a", "op-resolve-relay")
+                }),
+                vm_id: "vm-a".into(),
+                operation_id: "agent-op-1".into(),
+                disposition: "succeeded".into(),
+                note: "inspected".into(),
+            },
+            "node-a",
+            "op-resolve-relay",
+        ))
+        .await
+        .expect_err("the relay has no node egress in this fixture");
+    assert_eq!(resolve.code(), Code::Unimplemented);
+
+    let ping = server
+        .ping_vmm(Request::new(proto::PingVmmRequest {
+            node_id: "node-a".into(),
+            vm_id: "vm-a".into(),
+        }))
+        .await
+        .expect_err("ping_vmm is not served");
+    assert_eq!(ping.code(), Code::Unimplemented);
+
+    let probe = server
+        .probe_volume_artifact(Request::new(proto::ProbeVolumeArtifactRequest {
+            meta: Some(meta("op-probe")),
+            node_id: "node-a".into(),
+            volume_id: "vol-a".into(),
+            locator: "vol-a.img".into(),
+            backend_class: String::new(),
+        }))
+        .await
+        .expect_err("probe_volume_artifact is not served");
+    assert_eq!(probe.code(), Code::Unimplemented);
+
+    let status = server
+        .get_operation_status(Request::new(proto::GetOperationStatusRequest::default()))
+        .await
+        .expect_err("get_operation_status is not served");
+    assert_eq!(status.code(), Code::Unimplemented);
+
+    assert!(
+        outbox_rows(&db.pool).await.is_empty(),
+        "non-mutating shims and relays never touch the outbox"
+    );
+    let rows = audit_rows(&db.pool).await;
+    assert_eq!(
+        rows.len(),
+        4,
+        "the three audited shims and the relay each record one direct row"
+    );
+    let actions: Vec<&str> = rows.iter().map(|row| row.action.as_str()).collect();
+    for expected in [
+        "CreateVolume",
+        "DeleteVolume",
+        "ApplyNetworkPolicy",
+        "ResolveInspectRequiredOperation",
+    ] {
+        assert!(
+            actions.contains(&expected),
+            "missing {expected}: {actions:?}"
+        );
+    }
+    for row in rows {
+        assert_eq!(row.outcome, "failed");
+        assert_eq!(row.status_code, 501);
+    }
 }
 
 // ---------------------------------------------------------------------------

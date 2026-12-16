@@ -48,7 +48,9 @@ Excluded:
   limiting, not by this trail;
 - `/monitoring/v1/*` — the machine-to-machine guest ingest transport
   (TLS-certificate authenticated, high frequency, not a privileged
-  human mutation);
+  human mutation). Its enroll, ingest, and rotate handlers are agent
+  transport endpoints, not the browser-authenticated
+  `/v1/monitoring/agents/*` operator routes;
 - reads, including filter POSTs such as `POST /v1/vms`, `/v1/tasks`,
   `/v1/audit-log`, `/v1/audit-log/export`,
   `POST /v1/cloud-init-templates/:id/render` (pure substitution, no
@@ -62,10 +64,10 @@ below (listener `chv.controlplane.node.v1.*`). The wrapper is applied to
 the server adapters, not the service traits, so in-process BFF calls into
 `LifecycleService` are not double-audited: only the wire surface emits.
 
-- `LifecycleService` — all RPCs except `PingVmm`, including the three
-  `Unimplemented` shims (`CreateVolume`, `DeleteVolume`,
-  `ApplyNetworkPolicy`) so probing an unsupported mutation leaves a
-  trace;
+- `LifecycleService` — every served RPC, including the operator relay
+  `ResolveInspectRequiredOperation` and the three `Unimplemented`
+  shims (`CreateVolume`, `DeleteVolume`, `ApplyNetworkPolicy`) so
+  probing an unsupported mutation leaves a trace;
 - `EnrollmentService` — `EnrollNode`, `RotateNodeCertificate`, and
   `ReportBootstrapResult`;
 - `ReconcileService` — `ApplyNodeDesiredState`, `ApplyVmDesiredState`,
@@ -76,20 +78,28 @@ the server adapters, not the service traits, so in-process BFF calls into
 
 Excluded:
 
-- `PingVmm` — unconditional read-shaped probe that returns
-  `Unimplemented` without reading node state;
+- `PingVmm`, `ProbeVolumeArtifact`, `GetOperationStatus`, and
+  `ObserveVolumeGeneration` — read-only, not-served, or backfill-only
+  probes that return `Unimplemented` without reading or mutating node
+  state;
 - the agent-side `LifecycleService` (a different process and trust
   boundary);
 - the read-shaped `InventoryService` and `TelemetryService` (high-rate
   machine reporting, not privileged mutations);
 - `MonitoringService` (`IngestNodeMetricBatch`) — machine-to-machine
   metric ingest on the same listener, high-rate and not a privileged
-  mutation.
+  mutation;
+- `VolumeLeaseServer` (`VolumeLeaseService`) — the agent's high-frequency
+  lease authority path; it has no operator-audit wrapper by design, and
+  every acquire/renew/release/violation decision is durably recorded in
+  the control-plane lease table (`volume_leases`), which is the sole
+  write authority. The operator-facing override
+  `POST /admin/volumes/:id/lease/force-release` is audited and
+  outbox-adopted.
 
 Those services remain excluded at the **handler** level only:
-interceptor-level rejections on `InventoryService`, `TelemetryService`,
-and `MonitoringService` still write durable denial rows (see the denial
-boundary below).
+interceptor-level rejections on the excluded node-facing services still
+write durable denial rows (see the denial boundary below).
 
 **Denial boundary.** The steady-state mTLS interceptor rejects requests
 *before* the handler runs. Those rejections now produce a durable
@@ -124,22 +134,35 @@ later. Successful and failed writes are counted by
 `chv_grpc_denial_audit_written_total{reason="..."}` and
 `chv_grpc_denial_audit_write_failures_total{reason="..."}`.
 
-At shutdown the writer flushes at most 64 already-queued events; anything
-still queued is counted in
-`chv_grpc_denial_audit_dropped_total{cause="shutdown"}`. A hard process
-kill loses whatever is still queued — the same direct-write crash-window
-family as the residual sites in #706. If the listener fails or the 5s
-drain budget is exceeded, the writer is aborted and queued events are
-lost **uncounted** (the same crash-window family), bounded at ≤1024
-events.
+At a clean shutdown the writer closes its receiver and drains **every**
+already-queued event until the channel is empty, logging the `drained`
+count; there is no fixed 64-row cap. Events that race with shutdown
+after the receiver closes are rejected by `emit` and counted in
+`chv_grpc_denial_audit_dropped_total{cause="closed"}`. Write failures
+during the flush are counted and logged without panicking. The
+control-plane container waits up to 5 s for this drain on a clean
+shutdown and aborts the writer if the budget is exceeded or the
+listener failed. A hard process kill, or that aborted 5 s drain, still
+loses the queued events **uncounted** — bounded at ≤1024 plus at most one
+in-flight row. Denials are not mutation evidence and have no mutation
+transaction to couple to; this bounded loss is separate from the mutation
+outbox guarantee.
 
-The crash window (a mutation commits before its audit row is written)
-remains open for the denial writer and for every mutation site not
-coupled to the audit outbox. The outbox closes it **only for the paths
-listed in [Adoption and residual status](#adoption-and-residual-status-706)**
-— 24 BFF routes and 30 gRPC RPCs. Every other audited path keeps the
-post-hoc insert and its crash window under #706. Nothing here claims the
-audit surface as a whole is crash-safe, and no claim is made for HA or
+Every audited **state-mutating** request route/RPC is coupled to the
+audit outbox: its evidence row commits in the mutation transaction. A
+path that changes no state is normally recorded by one direct row
+(no-op/idempotent branches, failed-before-commit requests, and denials),
+**except** `POST /admin/migrations/:id/cancel`, which commits a
+pre-stamped outbox row for every outcome (including `NotFound`,
+`AlreadyRequested`, and `AlreadyTerminal`), and `POST
+/admin/volumes/:id/lease/force-release`, whose idempotent replay commits
+a fresh pending outbox row (see the CP admin/internal/legacy row in the
+table below). The remaining direct inserts are denials, failed requests
+that rolled back, read-shaped/unknown/fenced/stub paths that perform no
+local state mutation, and the inferential relay/unimplemented gRPC
+paths. See
+[Adoption and residual status](#adoption-and-residual-status-706) for the
+complete path→transaction classification. No claim is made for HA or
 multi-host operation.
 
 ## Mounting
@@ -221,13 +244,11 @@ that user's privileged actions.
 A request is classified once, executed once, and then the middleware
 attempts one insert. Under a healthy database this is exactly one row
 per mutating request, including failed and denied attempts. Adopted BFF
-routes and the adopted gRPC RPCs (enrollment, reconcile, the
-node-lifecycle transitions, the volume snapshot-family transitions, and
-the three VM power RPCs) keep the same exactly-one-row guarantee
-through a different emitter: the handler
-commits the row into `audit_outbox` with the mutation and the emitter's
-check-or-insert skips the direct insert (see the transactional-outbox
-section below).
+routes and the adopted gRPC RPCs (enrollment, reconcile, and every
+non-shim Lifecycle RPC) keep the same exactly-one-row guarantee through
+a different emitter: the handler commits the row into `audit_outbox`
+with the mutation and the emitter's check-or-insert skips the direct
+insert (see the transactional-outbox section below).
 
 For the direct (post-hoc) path, the insert happens **after** the handler
 returns. If the insert fails:
@@ -255,135 +276,247 @@ returns. If the insert fails:
 - a successful mutation whose row cannot be written returns gRPC
   `INTERNAL` with a greppable `AUDIT_LOG_WRITE_FAILED` message; a
   handler failure keeps its original status;
-- `EnrollNode` fails closed the same way. Because its bootstrap token is
-  single-use and already consumed, a retry after an
-  `AUDIT_LOG_WRITE_FAILED` cannot succeed: the operator must issue a new
-  one-time token (or remove the half-enrolled node) before the node can
-  re-enroll. This is the deliberate fail-closed tradeoff, not automatic
-  recovery.
+- `EnrollNode` is outbox-adopted: token consumption, node/inventory/
+  version writes, optional VTEP/fabric registration, and the outbox
+  enqueue commit in one transaction. If the evidence enqueue fails,
+  that whole transaction rolls back (including token consumption), so
+  the adapter records the failed request once on the direct path and
+  the operator can retry with the same token unless the token itself
+  was refused.
 
-**Adopted gRPC RPCs.** The three enrollment RPCs, the five reconcile
-RPCs, the five node-lifecycle transitions, the three volume
-snapshot-family RPCs, and the six VM power/lifecycle RPCs
-(`StartVm`/`StopVm`/`RebootVm`/`PauseVm`/`ResumeVm`/`DeleteVm`) commit
-their evidence row
-with the mutation's transaction (see the transactional-outbox section),
-so the post-hoc insert above is skipped on success. The failure modes
-are narrower but not gone: an enqueue failure fails the mutation
-transaction (the adapter then records the failed request once on the
-direct path), and a crash before the coupled transaction commits is not
-covered for any earlier writes the RPC makes. The `EnrollNode` token
-caveat stands — the token is consumed in an earlier commit, so a
-rolled-back enrollment still burns it and the operator must issue a new
-one. The reconcile residual is smaller: only the convergence-event
-append (and, for `AcknowledgeDesiredStateVersion`, the operation-status
-update) follows the coupled write.
+**Adopted gRPC RPCs.** All 35 non-shim `LifecycleService` RPCs, the
+three enrollment RPCs, and the five reconcile RPCs (43 total) commit
+their evidence row with the mutation's coupled transaction (see the
+transactional-outbox section), so the post-hoc insert above is skipped
+on success. The failure modes are narrower but not gone: an enqueue
+failure fails the mutation transaction (the adapter then records the
+failed request once on the direct path), and earlier/later commits
+outside the coupled transaction keep the multi-commit residuals
+documented below. `EnrollNode` is atomic across its database writes; a
+concurrent token loser or a rolled-back commit can still leave
+minted-but-uncommitted certificate material because issuance happens
+before the transaction. The reconcile residual is smaller: only the
+convergence-event append (and, for `AcknowledgeDesiredStateVersion`,
+the operation-status update) follows the coupled write.
 
-Residual risk: the mutation has already happened when the insert is
-attempted. A 500 `AUDIT_LOG_WRITE_FAILED` therefore does not roll the
-mutation back; it tells the caller the audit trail is incomplete.
+Residual risk for direct-insert requests (denials, failed-before-commit,
+and non-mutating direct-evidence paths; excludes the migration-cancel
+outcomes and force-release idempotent replay, which commit outbox rows):
+the direct insert happens after
+the response is known, so a live insert failure cannot retract a
+mutation (there normally is none on those paths); a 500
+`AUDIT_LOG_WRITE_FAILED` tells the caller the trail is incomplete. For an
+adopted mutation, enqueue failure rolls the mutation back before commit.
 
-### Adoption and residual status (#706)
+### Adoption and residual status (#706, #1056)
 
-The outbox is adopted **per write**, not per surface. This section is the
-authoritative status; the runbook
+The outbox is adopted **per mutation transaction**, not per surface. This
+section is the authoritative status; the runbook
 ([`docs/runbooks/audit-outbox.md`](../../runbooks/audit-outbox.md#adoption-and-residual-status-706))
 carries the operational view. The table and its indexes are
 `cmd/chv-controlplane/migrations/0071_audit_outbox.sql`; the dispatcher is
 `AuditOutboxDispatcher` in
 `crates/chv-controlplane-service/src/audit_outbox_dispatcher.rs`.
 
-**Adopted today (outbox-backed).** Each listed path enqueues the
-pre-minted evidence row with `enqueue_on_tx` inside the transaction that
-commits the mutation, so the mutation and its evidence commit together or
-not at all.
+**Adopted today (outbox-backed).** Every audited state-mutating route/RPC
+enqueues the pre-minted evidence row inside the transaction that commits
+the mutation, so the mutation and its evidence commit together or not at
+all. The transaction is the first durable mutation that changes state. A
+request that turns out to be a pure no-op/replay normally writes no state,
+enqueues nothing, and is recorded by one direct row instead (no state
+change to lose). **Exceptions:** `POST /admin/migrations/:id/cancel`
+commits a pre-stamped outbox row for every outcome (including `NotFound`,
+`AlreadyRequested`, and `AlreadyTerminal`), and `POST
+/admin/volumes/:id/lease/force-release` commits a fresh pending outbox row
+on its idempotent replay/no-live-lease path; see the CP
+admin/internal/legacy row in the table below. The complete route/RPC
+groups are:
 
 | Surface | Adopted path(s) | Coupled write / enqueue anchor |
 |---|---|---|
-| HTTP/BFF | `POST /v1/users/create`, `/v1/users/update`, `/v1/users/delete` | `create_user`, `update_user`, `delete_user` in `crates/chv-webui-bff/src/handlers/users.rs` call `commit_adopted_mutation` |
-| HTTP/BFF | `POST /v1/tokens/create`, `/v1/tokens/revoke` | `create_token`, `revoke_token` in `crates/chv-webui-bff/src/handlers/tokens.rs` |
-| HTTP/BFF | `POST /v1/networks/create`, `/v1/networks/update`, `/v1/networks/delete` | `create_network`, `update_network`, `delete_network` in `crates/chv-webui-bff/src/handlers/networks.rs` |
-| HTTP/BFF | `POST /v1/vms/create`, `/v1/vms/delete`, `/v1/vms/resize` | `create_vm`, `delete_vm`, `resize_vm` in `crates/chv-webui-bff/src/handlers/vms.rs` call `commit_adopted_mutation` on the handler's own VM/volume/desired-state/operation transaction |
-| HTTP/BFF | `POST /v1/volumes/create`, `/v1/volumes/delete` | `create_volume`, `delete_volume` in `crates/chv-webui-bff/src/handlers/volumes.rs` call `commit_adopted_mutation` on the handler's own volume/desired-state/operation transaction |
-| HTTP/BFF | `POST /v1/vms/import` | `import_vm` in `crates/chv-webui-bff/src/handlers/imports.rs`: the **final** VM/volume/desired-state/operation transaction only; filesystem work precedes it |
-| gRPC `EnrollmentService` | `EnrollNode` | **final fail-closed write only**: `VtepRepository::register_fabric_identity` (`crates/chv-controlplane-store/src/vtep.rs`) when the node reports a fabric key, otherwise `append_version` (`nodes.rs`). Token consumption, node, and inventory rows commit earlier |
-| gRPC `EnrollmentService` | `RotateNodeCertificate`, `ReportBootstrapResult` | `rotate_certificate_serial` (or `update_certificate_serial` in insecure dev mode) / `upsert_bootstrap_result` in `crates/chv-controlplane-store/src/nodes.rs` |
-| gRPC `ReconcileService` | `ApplyNodeDesiredState`, `ApplyVmDesiredState`, `ApplyVolumeDesiredState`, `ApplyNetworkDesiredState`, `AcknowledgeDesiredStateVersion` | `set_state_preserving_policy` (`nodes.rs`); `upsert_vm`, `upsert_volume`, `upsert_network_with_exposures` (`desired_state.rs`); `acknowledge_{node,vm,volume,network}_generation` (`observed_state.rs`) |
-| gRPC `LifecycleService` | `PauseNodeScheduling`, `ResumeNodeScheduling`, `DrainNode`, `EnterMaintenance`, `ExitMaintenance`, `RemoveNode` | `set_scheduling_paused`, `set_drain_intent`, `set_state_preserving_policy` in `crates/chv-controlplane-store/src/nodes.rs` |
-| HTTP/BFF | `POST /v1/nodes/mutate` (`node.mutate`) for the same five transitions | `ControlPlaneMutationService::mutate_node`/`remove_node`/`drain_node`/`enter_maintenance` call those lifecycle methods in-process with the request's ticket; the intent write and the enqueue share one transaction |
-| gRPC `LifecycleService` | `SnapshotVolume`, `RestoreVolume`, `DeleteVolumeSnapshot` | `set_volume_snapshot` in `crates/chv-controlplane-store/src/desired_state.rs`; writes `snapshot_op`, `snapshot_name`, and the owning `snapshot_operation_id` |
-| HTTP/BFF | `POST /v1/volumes/snapshot`, `/v1/volumes/restore-snapshot`, `/v1/volumes/delete-snapshot` | the same three lifecycle methods, called in-process with the request's ticket; the `volume_desired_state.snapshot_op` / `snapshot_name` / `snapshot_operation_id` write and the enqueue share one transaction |
-| gRPC `LifecycleService` | `AttachVolume`, `DetachVolume`, `ResizeVolume` | `set_volume_attachment` / `set_volume_resize` in `crates/chv-controlplane-store/src/desired_state.rs` |
-| HTTP/BFF | `POST /v1/volumes/mutate` (`attach`, `detach`, `resize`) | `ControlPlaneMutationService::mutate_volume` threads the ticket into those lifecycle methods; the attachment/resize intent write and the enqueue share one transaction |
-| gRPC `LifecycleService` | `CloneVolume` | `materialize_clone_target` in `crates/chv-controlplane-store/src/desired_state.rs`; a pure no-op replay writes no state and enqueues nothing; a replay that materializes a crashed attempt's target commits its row |
-| HTTP/BFF | `POST /v1/volumes/clone` | `ControlPlaneMutationService::clone_volume` threads the ticket into `CloneVolume`; a fresh target and the enqueue share one transaction; only a pure no-op replay stays on the direct path |
-| gRPC `LifecycleService` | `SnapshotVm`, `RestoreSnapshot` | `OperationRepository::accept_if_pending_adopted` in `crates/chv-controlplane-store/src/operations.rs`; the acceptance transition and the enqueue share one transaction |
-| HTTP/BFF | `POST /v1/vms/snapshots/create`, `/v1/vms/snapshots/restore` | `ControlPlaneMutationService::snapshot_vm`/`restore_snapshot` thread the ticket into those lifecycle RPCs; the operation acceptance and the enqueue share one transaction |
-| HTTP/BFF | `POST /v1/vms/snapshots/delete` | `delete_snapshot` couples the `vm_snapshots` row DELETE and the outbox row in one `BEGIN IMMEDIATE` transaction; artifact removal precedes it |
-| HTTP/BFF | `POST /v1/vms/mutate` for the `start`, `stop`, `poweroff`, `restart`, `pause`, `resume`, and `delete` actions | `ControlPlaneMutationService::mutate_vm` threads the request's `AuditOutboxTicket` into the lifecycle service's `start_vm`/`stop_vm`/`reboot_vm`/`pause_vm`/`resume_vm`/`delete_vm`; the power-state intent write and the enqueue share one transaction (`set_vm_power_state`) |
-| HTTP/BFF | `POST /v1/vms/mutate` for the `migrate` action | `ControlPlaneMutationService::migrate_vm_with_mode_and_audit` threads the ticket into `MigrateVm`; the operation acceptance and the enqueue share one transaction |
-| gRPC `LifecycleService` | `StartVm`, `StopVm`, `RebootVm`, `PauseVm`, `ResumeVm`, `DeleteVm` | `set_vm_power_state` in `crates/chv-controlplane-store/src/desired_state.rs` |
-| gRPC `LifecycleService` | `MigrateVm` | `accept_if_pending_adopted` in `crates/chv-controlplane-store/src/operations.rs` |
+| HTTP/BFF | `POST /v1/users/create`, `/v1/users/update`, `/v1/users/delete`, `/v1/tokens/create`, `/v1/tokens/revoke` | `create_user`/`update_user`/`delete_user` (`handlers/users.rs`) and `create_token`/`revoke_token` (`handlers/tokens.rs`) call `commit_adopted_mutation`; body-derived/minted subject ids are stamped on the ticket |
+| HTTP/BFF | `POST /v1/networks/create`, `/v1/networks/update`, `/v1/networks/delete`, `/v1/networks/mutate` (`start`, `stop`, `restart`) | `handlers/networks.rs` couples the network row change via `commit_adopted_mutation`; `mutate` threads the ticket into `ControlPlaneMutationService::mutate_network_with_audit` and sets subject `network`/`network_id` |
+| HTTP/BFF | `POST /v1/vms/create`, `/v1/vms/delete`, `/v1/vms/resize`, `/v1/vms/mutate` (all actions, including `migrate`), `/v1/vms/import` | `handlers/vms.rs` and `handlers/imports.rs` commit the VM/volume/desired-state/operation rows with `commit_adopted_mutation`; `mutate` threads the ticket into lifecycle methods or `migrate_vm_with_mode_and_audit`; `import` couples its final database transaction after filesystem work |
+| HTTP/BFF | `POST /v1/vms/snapshots/create`, `/v1/vms/snapshots/restore`, `/v1/vms/snapshots/delete` | create inserts the `vm_snapshots` tracking row and evidence together before dispatch (then calls the lifecycle method with no second ticket); restore threads the ticket into `accept_if_pending_adopted`; delete couples the `vm_snapshots` DELETE and evidence in one `BEGIN IMMEDIATE` transaction (artifact removal precedes it) |
+| HTTP/BFF | `POST /v1/vms/:vm_id/export` | `handlers/exports.rs` performs filesystem copy/tar first, then inserts the `vm_exports` row and evidence in one `BEGIN IMMEDIATE` transaction; a transaction/enqueue failure removes the export directory |
+| HTTP/BFF | `POST /v1/volumes/create`, `/v1/volumes/delete`, `/v1/volumes/mutate` (`attach`, `detach`, `resize`), `/v1/volumes/clone`, `/v1/volumes/snapshot`, `/v1/volumes/restore-snapshot`, `/v1/volumes/delete-snapshot`, `/v1/volumes/reclaim-clone-target` | `handlers/volumes.rs` couples create/delete with `commit_adopted_mutation`; mutate/clone/snapshot/restore/delete thread the ticket into the lifecycle methods (`set_volume_*`, `materialize_clone_target`, `set_volume_snapshot`); reclaim threads the ticket into `reclaim_clone_target_with_audit`, which enqueues inside the reclaim transaction and stamps the operation id |
+| HTTP/BFF | `POST /v1/nodes/mutate` (`pause`, `resume`, `drain`, `enter_maintenance`, `exit_maintenance`, `remove` and other node transitions), `POST /v1/nodes/enroll`, `POST /v1/nodes/revoke-certificate` | mutate threads the ticket into node lifecycle methods; enroll commits the request evidence in its `BEGIN IMMEDIATE` transaction before the filesystem cache step; revoke couples the revocation/identity updates and evidence in one transaction (auxiliary `events` append is best-effort) |
+| HTTP/BFF | `POST /v1/monitoring/agents/claim`, `/revoke`, `/rotate`, `/reset` | `crates/chv-controlplane-service/src/api/agent_admin.rs` passes the ticket into `MonitoringAgentService` (`issue_claim_with_audit`, `revoke_agent_with_audit`, `set_rotation_pending_with_audit`, `clear_conflict_with_audit`); the store methods commit the mutation and enqueue in one `BEGIN IMMEDIATE` transaction; the claim sets `monitoring_agent`/`vm_id` and pre-stamps `success`/`201` before enqueue |
+| HTTP/BFF | `POST /v1/auth/change-password`, `/v1/auth/logout` | handlers commit the credential/session change with `commit_adopted_mutation`; logout of an existing user bumps `token_version` and commits evidence in one transaction; absent/deleted-user or invalid-token logout changes no state and uses the direct row |
+| HTTP/BFF | `POST /v1/images/import`, `/v1/images/delete` | `handlers/images.rs` commits the database mutation and evidence together (filesystem/worker setup outside the final transaction as noted below) |
+| HTTP/BFF | `POST /v1/vm-templates`, `DELETE /v1/vm-templates/:id`, `POST /v1/vm-templates/:id/clone`, `POST /v1/cloud-init-templates`, `DELETE /v1/cloud-init-templates/:id` | `handlers/templates.rs` calls `commit_adopted_mutation`; clone mints the VM id and stamps subject `vm`/`vm_id` plus `operation_id`; render is read-shaped and unrecorded |
+| HTTP/BFF | `POST /v1/quotas/create`, `PATCH /v1/quotas/:user_id`, `DELETE /v1/quotas/:user_id`, `PATCH /v1/settings/hypervisor`, `POST /v1/settings/hypervisor/update`, `POST /v1/settings/hypervisor/apply-profile`, `POST /v1/settings/hypervisor/apply-profile/:id` | `handlers/quotas.rs` and `handlers/hypervisor_settings.rs` commit the row update and evidence together; subjects are `quota`/`user_id` and `hypervisor_settings`/`"1"` or applied profile id |
+| HTTP/BFF | `POST /v1/monitoring/alert-rules/create`, `/update`, `/delete`, `POST /v1/monitoring/alerts/acknowledge`, `/silence`, `POST /v1/monitoring/notifications/test` | `handlers/alerts.rs` commits the rule/incident/notification-outbox change and evidence in one transaction; rule update/delete fold active-incident retirement/notification side effects into that same transaction; notification enqueue uses `enqueue_with_audit`. Separate `EventType::Audit` journal rows are best-effort and not `audit_log` evidence |
+| HTTP/BFF | `POST /v1/architectures/create`, `/update`, `/archive`, `/validate`, `/check-fleet`, `/import-yaml`, `/plan`, `/destroy-plan`, `/discard-plan`, `/apply`, `/destroy`, `/drift` | audited wrappers (`*_audited`) commit the architecture snapshot/version/plan/validation/topology/drift/run write and evidence in one `BEGIN IMMEDIATE` transaction (or the apply-run transaction for apply/destroy); cached/no-change branches write no state and use the direct row with the real subject stamped |
+| HTTP/BFF | `POST /v1/architectures/netbox/config/upsert`, `/config/delete`, `/export/dry-run`, `/export`, `/runs/retry` | audited wrappers commit config/dry-run/run/event rows and evidence together via `*_in_tx` store methods; `emit_netbox_event_on_tx` is best-effort on the same transaction and never drops the outbox evidence |
+| CP admin/internal/legacy | `POST /admin/volumes/:id/lease/force-release`, `POST /admin/migrations/:id/cancel`, `POST /internal/bootstrap-token`, `POST /api/v1/auth/logout` | handlers use `commit_adopted_mutation` or an adopted store transaction: force-release couples lease clear/replay and enqueue (`volume`/id, success 200 pre-stamped; the idempotent replay commits a fresh pending outbox row); migration cancel couples phase lookup/cancel flag/agent-cancel marker/enqueue with deterministic outcome/status pre-stamped for every outcome (including `NotFound`, `AlreadyRequested`, and `AlreadyTerminal`); bootstrap-token seed couples the token row and evidence (subject is the token hash, never plaintext, success 200); valid-token legacy logout couples `token_version` bump and evidence (subject `user`/sub, success 200) |
+| gRPC `EnrollmentService` | `EnrollNode`, `RotateNodeCertificate`, `ReportBootstrapResult` (3) | `commit_enrollment` (`crates/chv-controlplane-store/src/enrollment.rs`) runs one `BEGIN IMMEDIATE` transaction consuming the bootstrap token, upserting node/inventory/version, writing optional legacy VTEP (best-effort, failure logged) and fabric identity, and enqueuing the outbox row last; rotate/upsert couple their compare-and-swap/upsert with enqueue |
+| gRPC `ReconcileService` | `ApplyNodeDesiredState`, `ApplyVmDesiredState`, `ApplyVolumeDesiredState`, `ApplyNetworkDesiredState`, `AcknowledgeDesiredStateVersion` (5) | `set_state_preserving_policy` (`nodes.rs`); `upsert_vm`, `upsert_volume`, `upsert_network_with_exposures` (`desired_state.rs`); `acknowledge_{node,vm,volume,network}_generation` (`observed_state.rs`) |
+| gRPC `LifecycleService` | All 35 non-shim RPCs: `CreateVm`, `ResizeVm`, `PowerButtonVm`, `StartVm`/`StopVm`/`RebootVm`/`PauseVm`/`ResumeVm`/`DeleteVm`, `PauseNodeScheduling`/`ResumeNodeScheduling`/`DrainNode`/`EnterMaintenance`/`ExitMaintenance`/`RemoveNode`, `AttachVolume`/`DetachVolume`/`ResizeVolume`/`CloneVolume`, `SnapshotVolume`/`RestoreVolume`/`DeleteVolumeSnapshot`, `SnapshotVm`/`RestoreSnapshot`/`MigrateVm`, `AddDisk`/`RemoveDevice`/`AddNet`/`ResizeDisk`/`CoredumpVm`, `StartNetwork`/`StopNetwork`/`RestartNetwork`, `UpdateOverlay`/`SendGratuitousArp` | Intent-anchored RPCs couple the desired-state write (`persist_intent_and_accept_adopted` / `set_vm_power_state` / `set_volume_attachment` / `set_volume_resize` / `set_volume_snapshot` / `set_network_status`); acceptance-anchored RPCs use `accept_operation_adopted` or `accept_if_pending_adopted` (guarded `Pending`→`Accepted` transition plus enqueue in one `BEGIN IMMEDIATE` transaction; `MigrateVm` replay uses the same helper, and an already-`Accepted` replay is a no-state-change no-enqueue direct row); clone uses `materialize_clone_target` |
 
-The adapter-side check-or-insert for the gRPC paths lives in
-`finish_audited` (`crates/chv-controlplane-service/src/server.rs`); the
-BFF side lives in `record_privileged_mutation`
-(`crates/chv-webui-bff/src/audit.rs`).
+For the intent-anchored lifecycle RPCs (`CreateVm`, `ResizeVm`,
+`PowerButtonVm`, network start/stop/restart, VM power, volume intent,
+node transitions, snapshot transitions), the operation row and
+`OperationStarted` event commit before the intent; after the intent +
+outbox commit the later `Accepted` transition is a separate commit with
+the audit-correct/journal-incomplete residual described below. A
+non-crash failure of that later transition patches the committed row to
+`failed` and terminalises the active operation. For the
+acceptance-anchored RPCs (`AddDisk`, `RemoveDevice`, `AddNet`,
+`ResizeDisk`, `CoredumpVm`, `UpdateOverlay`, `SendGratuitousArp`,
+`SnapshotVm`, `RestoreSnapshot`, `MigrateVm`), the journal INSERT and
+`OperationStarted` event commit before the guarded acceptance; an
+already-accepted replay enqueues nothing and is recorded by the direct
+path. `CoredumpVm` may backfill its dispatch payload before acceptance,
+the same pre-existing shape as snapshots. On `MigrateVm`, a `Pending`
+replay now runs the same transactional `accept_if_pending_adopted`
+guarded transition and enqueues evidence in that transaction; a crash
+after commit cannot lose evidence, and enqueue failure rolls the status
+back. A pure already-`Accepted` replay transitions nothing, enqueues
+nothing, and is recorded once on the direct path.
 
-**Still direct-write (crash window open).** These paths write the
-`audit_log` row after the handler/RPC returns, through the middleware or
-adapter emitter, with no retry. They are not outbox-coupled today. The
-outbox-backed BFF routes are the 24 listed above; every other audited
-BFF mutation is direct-write. Notable groups:
+For monitoring-agent routes, the four operator mutations set explicit
+subject `monitoring_agent`/`vm_id` (claim) or alert/agent ids, commit the
+mutation and outbox row together; a `NotFound`/validation refusal rolls
+back and leaves one direct failed row. The service's separate
+`EventType::Audit` journal rows (`monitoring_agent.claim_issued` etc.)
+are appended after the commit on a best-effort basis and are **not**
+`audit_log` evidence or part of the transaction; a failure there does not
+undo or fail the adopted route. The claim response is `201 Created`; the
+claim handler pre-stamps `success`/`201` on the ticket before enqueue so a
+dispatcher that runs immediately after commit writes the correct status,
+and the middleware still patches any later outcome/status mismatch on a
+pending row. The inventory list `POST /v1/monitoring/agents` remains
+read-shaped and unrecorded, and `/monitoring/v1/*` guest
+enroll/ingest/rotate remains the machine-to-machine transport outside the
+browser audit surface.
 
-- BFF VM lifecycle: `/v1/vms/:vm_id/export` (the filesystem copy and
-  `vm_exports` writes are not one pure-database transaction; every
-  `POST /v1/vms/mutate` action, including `migrate`, is adopted).
-- BFF images/templates: `POST /v1/images/import`, `/v1/images/delete`,
-  template create/delete/clone (`/v1/vm-templates*`), and cloud-init
-  template create/delete (`/v1/cloud-init-templates*`; `.../render` is
-  read-shaped and unrecorded).
-- BFF alerting: `POST /v1/monitoring/alert-rules/{create,update,delete}`,
-  `/v1/monitoring/alerts/{acknowledge,silence}`. Their separate `events`
-  rows (`EventType::Audit`) are journal entries, not `audit_log` rows.
-- BFF auth: `POST /v1/auth/change-password`, `/v1/auth/logout`.
-- BFF guest-agent browser routes: `/v1/monitoring/agents/*`.
-- BFF backup fence: `/v1/backups/*` (answers 501).
-- All remaining `/v1/*` mutations, for example `/v1/networks/mutate`,
-  `/v1/architectures/*`, and `/v1/nodes/revoke-certificate` (the last also
-  appends an `events` row).
-- Every other audited HTTP mutation: `/admin/*`, `/api/v1/*`,
-  `/internal/*`, and the unknown-path fail-closed arm.
-- gRPC `LifecycleService` RPCs not listed as adopted: `CreateVm`,
-  `ResizeVm`, `PowerButtonVm`, the network lifecycle RPCs,
-  `AddDisk`, `RemoveDevice`, `AddNet`, `ResizeDisk`, `CoredumpVm`,
-  `UpdateOverlay`, `SendGratuitousArp`,
-  `ResolveInspectRequiredOperation`, and the `CreateVolume`,
-  `DeleteVolume`, `ApplyNetworkPolicy` `Unimplemented` shims.
-- Interceptor-denial rows (`crates/chv-controlplane-service/src/denial_audit.rs`):
-  direct writer on a bounded queue. There is no mutation transaction to
-  couple to; queued denials are lost on a hard kill (see the denial
-  boundary above).
+For `EnrollNode`, `commit_enrollment` performs the authoritative
+single-use token validation and consumption inside the same
+`BEGIN IMMEDIATE` transaction as the node/inventory/version writes,
+optional VTEP/fabric registration, and outbox enqueue (enqueue last). A
+token refusal rolls back before any state change; an outbox enqueue or
+commit failure rolls back the token consumption and all enrollment
+state, so the adapter records one direct failed row and the operator may
+retry with the same token (unless it was refused). Certificate minting
+and per-node credential preparation (`prepare_node_credential`) still
+happen before the transaction: a concurrent token loser or rolled-back
+commit can leave minted-but-uncommitted certificate material or
+prepared-but-uncommitted credential material that is discarded and is
+never trusted, which is a disclosed residual.
 
-`EventType::Audit` rows appended to the `events` journal (alerting,
-certificate revocation, NetBox projection, notification delivery, and
-monitoring-agent paths) are **not** `audit_log` rows. They are outside
-this contract: they neither make a direct-write path crash-safe nor
-substitute for a missing audit row.
+For the BFF `POST /v1/nodes/enroll` manual-recovery route, the request's
+database evidence commits in its `BEGIN IMMEDIATE` transaction before the
+cache-file removal outside SQLite; if that removal fails, the middleware
+patches the pending row to `failed`/500 while the route fails closed.
+For `nodes/revoke-certificate`, the core revocation/identity updates and
+outbox row commit together; the legacy `events` journal append is a
+best-effort post-commit boundary. For `POST /v1/vms/snapshots/create`,
+the handler inserts the `vm_snapshots` tracking row and the outbox row
+together before dispatch; a definite dispatch rejection deletes the row
+and patches the committed pending row to `failed`/500, while an
+ambiguous dispatch failure keeps the failed tracking row as a retryable
+pointer (never a committed tracking row without durable evidence).
+
+For `POST /v1/vms/:vm_id/export`, the filesystem copy/tar runs before the
+final database transaction; a crash during that pre-commit work can
+leave an unreferenced export directory, but never a committed `vm_exports`
+row without durable evidence. A transaction/enqueue failure removes the
+directory.
+
+For architecture apply/destroy, the apply-run row and its outbox row
+commit together in `create_with_audit`; plan status/topology/operation
+enqueues follow as later commits with the same audit-correct/journal-
+incomplete residual as the lifecycle intent paths. Architecture
+plan/check-fleet/drift/validation mutations are consolidated with their
+evidence in one transaction. NetBox config/dry-run/export/retry mutations
+commit their state and evidence together; the optional `EventType::Audit`
+journal append on the same transaction is best-effort and logged if it
+fails. Alert rule update/delete fold incident retirement and notification
+outbox side effects into the same transaction as the rule change and
+evidence. `test_notification` commits the notification outbox row and
+audit evidence together. Auxiliary `EventType::Audit` rows in `events`
+(alerting, certificate revocation, NetBox projection, notification
+delivery, monitoring-agent paths) are **not** `audit_log` rows and are
+best-effort/outside this contract.
+
+**Direct-evidence-only classification (no local state mutation).** These
+audited request paths do not change durable local state, so there is no
+mutation transaction to couple to; the middleware/adapter writes one
+direct row (or the path is read-shaped and unrecorded). They are not an
+"unclosed audited mutation" residual:
+
+- **Read-shaped requests (not recorded at all):** HTTP reads and
+  read-shaped POSTs including `/v1/vms`, `/v1/tasks`, `/v1/audit-log`,
+  `/v1/audit-log/export`, `/v1/vms/console`, `/v1/cloud-init-templates/:id/render`,
+  `/v1/quotas/check`, `/v1/quotas/:id/usage`,
+  `/v1/architectures/validate-yaml`, `/v1/architectures/generate-yaml`,
+  `/v1/architectures/list|get|versions/list|runs/list`, NetBox
+  `config/get`/`runs/list`/`runs/get`, and the guest-agent inventory list
+  `POST /v1/monitoring/agents`. The classifier's read-shaped list is
+  authoritative; these paths write no local state.
+- **BFF/CP hard fences and stubs:** `/v1/backups/*` and legacy
+  `/api/v1/backup-jobs*` return 501 without mutating state; legacy
+  `/api/v1/backup-jobs*`/`/api/v1/install/bootstrap`/
+  `/api/v1/install/repair` stubs return status-only responses with no
+  state write. Their direct audit row is best-effort probe/failure
+  evidence.
+- **Unknown non-safe fallback:** an unmatched non-safe path on `/v1/*`,
+  `/api/v1/*`, `/admin/*`, or `/internal/*` fails closed into a direct
+  row (404) so probing leaves a trace; no route or state mutation ran.
+- **gRPC `LifecycleService` shims/relay:** `CreateVolume`,
+  `DeleteVolume`, and `ApplyNetworkPolicy` are unconditional
+  `Unimplemented` no-mutation shims; `ResolveInspectRequiredOperation`
+  is an operator relay through `node_egress` with no local CP database
+  mutation. The adapter writes one direct row for each call.
+- **gRPC excluded/read-only services:** `InventoryService`,
+  `TelemetryService`, `MonitoringService` (`IngestNodeMetricBatch`),
+  `VolumeLeaseServer` (durable lease table), `PingVmm`,
+  `ProbeVolumeArtifact`, `GetOperationStatus`, and
+  `ObserveVolumeGeneration` are outside the audited mutation surface;
+  `/monitoring/v1/*` guest enroll/ingest/rotate is excluded in the HTTP
+  classifier and is machine-to-machine transport, not a browser audit
+  mutation.
+- **Login:** `POST /v1/auth/login` and `POST /api/v1/auth/login` are
+  excluded by design (credential entry/anonymous brute-force accounting).
+- **No-op/idempotent branches of adopted routes:** a pure no-op clone
+  replay, an already-`Accepted` snapshot/migrate replay, a no-field-change
+  architecture update, an idempotent discarded-plan call, a cached drift
+  response with no write, and the absent/deleted-user logout branch write
+  no state and therefore use one direct row (with the handler-stamped
+  subject where applicable) instead of an outbox row. **Exceptions:**
+  migration cancel (all outcomes, including `NotFound`/`AlreadyRequested`/
+  `AlreadyTerminal`) and force-release idempotent replay still commit a
+  pre-stamped/new pending outbox row despite making no state change (see
+  the CP admin/internal/legacy table row).
+- **Denials and failed-before-commit requests:** auth/interceptor denials
+  and requests that fail or roll back before commit leave no state change
+  and use one direct row; the denial writer's hard-kill/aborted-drain loss
+  bound is ≤1024 queued events plus one in-flight row and is documented
+  in the denial boundary above. Handler-level migration-cancel outcomes
+  (including `NotFound`, `AlreadyRequested`, and `AlreadyTerminal`) are
+  **not** direct-row cases: they commit a pre-stamped outbox row for every
+  outcome.
+
+`log_mutation` in `crates/chv-webui-bff/src/audit.rs` is a tracing-only
+legacy shim with no database access and is not durable evidence.
 
 **Crash consequence, by class.**
 
 | Class | Crash after the mutation commits, before evidence | Crash at/before the commit |
 |---|---|---|
-| Outbox-backed | the evidence row is already in `audit_outbox`; the dispatcher replays it exactly once after restart | neither the mutation nor the row exists |
-| Direct-write | the mutation is durable and the row is **never written**; there is no retry and no replay source | no mutation; a real crash leaves no row, while a returned failure writes one failed row |
-| No emitter | the mutation is durable and **no row exists at any point** | no mutation; no row in either case |
+| Outbox-backed mutation | the evidence row is already in `audit_outbox`; the dispatcher replays it exactly once after restart | neither the mutation nor the row exists |
+| Direct no-op/failed/denial/non-mutating evidence (except the migration-cancel and force-release replay exceptions, which are outbox-backed) | no state mutation exists to lose; at worst the direct row is missing after a hard crash | no mutation; no row (a returned failure writes one failed row) |
+| No-emitter writer | the mutation is durable and **no row exists at any point** | no mutation; no row in either case |
 
 A live insert failure (process still running) is not silent: a successful
-BFF mutation is replaced with 500 `AUDIT_LOG_WRITE_FAILED`, a successful
-gRPC mutation returns `INTERNAL`, and both increment their
-`*_audit_write_failures_total` counter. That converts "lost row" into a
-visible failure, but it does not retract or replay anything.
+BFF direct-insert mutation is replaced with 500
+`AUDIT_LOG_WRITE_FAILED`, a successful gRPC direct-insert mutation
+returns `INTERNAL`, and both increment their
+`*_audit_write_failures_total` counter. For adopted paths an enqueue
+failure rolls the mutation back and the failed request gets one direct
+row; a post-commit final-status patch failure (or dispatch winning the
+patch race) keeps the commit-time prediction and logs the mismatch.
 
 **Not covered.**
 
@@ -396,12 +529,19 @@ visible failure, but it does not retract or replay anything.
   unsupported. ADR-029 P1 transport is implemented and lab-exercised, but
   unqualified and unsupported.
 - **Multi-commit residuals.** A path can be adopted and still have
-  earlier or later commits outside the coupled transaction: `EnrollNode`
-  token/node/inventory writes, the lifecycle `operations` +
-  `OperationStarted` commits, and the reconcile convergence-event /
-  operation-status commits. A crash between those commits and the
-  coupled one leaves a partial mutation with no row (or a stale journal
-  with the correct row). The per-PR detail below enumerates each shape.
+  earlier or later commits outside the coupled transaction: the
+  lifecycle `operations` + `OperationStarted` commits (and the
+  post-intent operation acceptance for intent-anchored RPCs), the
+  reconcile convergence-event / operation-status commits, architecture
+  apply/destroy plan-status/topology/operation commits after the run+outbox
+  transaction, auxiliary `events` journal appends, `EnrollNode`'s
+  pre-transaction certificate issuance and per-node credential preparation,
+  the BFF node-enroll cache-file
+  step, and the pre-transaction filesystem work of import/export/images.
+  A crash between those commits and the coupled one leaves a partial
+  mutation with no row (or a stale journal with the correct row), never a
+  committed coupled mutation without its outbox row. The per-slice detail
+  below enumerates each shape.
 - **No-emitter writers.** The migration reaper and node-local daemons
   (`chv-stord`, `chv-nwd`) perform privileged mutations with no
   `audit_log`/`audit_outbox` reference at all. Their only record is the
@@ -417,11 +557,14 @@ visible failure, but it does not retract or replay anything.
 ### Transactional outbox (BFF and gRPC adopted)
 
 The control plane ships an `audit_outbox` table (migration `0071`) and a
-bounded dispatcher for it (#706). The contract below holds for every path
-listed as adopted above; everything else keeps the post-hoc insert above
-byte-for-byte, including its crash window. The per-PR sections below are
-the adoption detail behind the status table — they record how each surface
-was migrated, not a claim that only those PRs are done.
+bounded dispatcher for it (#706). The contract below holds for every
+state-mutating path listed as adopted above; direct inserts remain only
+for denied/failed-before-commit/no-op/non-mutating paths where no state
+change exists to lose, **except** migration cancel (all outcomes) and
+force-release idempotent replay, which commit outbox rows even when no
+state changes. The per-PR sections below are the adoption detail behind the
+status table — they record how each surface was migrated, not a claim
+that only those PRs are done.
 
 **Adopted in PR 2 (HTTP/BFF).** These are pure-database,
 single-transaction mutations:
@@ -444,7 +587,7 @@ final mutation transaction:
 
 | RPC | Action | Shape |
 |---|---|---|
-| `EnrollNode` | `EnrollNode` | the **final** fail-closed write carries the row: `register_fabric_identity` when the node reports a fabric key, otherwise the version-history append. Token consumption, the node row, and the inventory row commit earlier and are **not** coupled (residual risk below) |
+| `EnrollNode` | `EnrollNode` | originally the **final** fail-closed write carried the row; #1056 moved token consumption, node/inventory/version writes, optional VTEP/fabric registration, and the enqueue into one `commit_enrollment` transaction (see the #1056 slice below) |
 | `RotateNodeCertificate` | `RotateNodeCertificate` | the compare-and-swap that records the new serial and the outbox row are one transaction; a lost race enqueues neither and the adapter records the conflict on the direct path |
 | `ReportBootstrapResult` | `ReportBootstrapResult` | the bootstrap-result upsert and the outbox row are one transaction |
 
@@ -516,9 +659,10 @@ INSERT. Everything else in these five handlers is outside it, by design:
   row itself is left `Pending`, the same stale state as the crash case.
 - Adoption is **per-RPC**. At the time of PR 3c, the other lifecycle
   RPCs (for example `PowerButtonVm` and `MigrateVm`) remained post-hoc
-  with their original crash window; a later slice adopts `MigrateVm`
-  and the volume attach/resize/clone/snapshot family. `PowerButtonVm`
-  and the disk/device/network device RPCs remain post-hoc.
+  with their original crash window; later slices adopt `MigrateVm`,
+  the volume attach/resize/clone/snapshot family, and (in #1056)
+  `PowerButtonVm`, the disk/device/network lifecycle RPCs, the
+  remaining VM mutations, and the overlay/ARP actions.
 
 **Adopted in PR 4 (gRPC lifecycle — volume snapshots).** Same
 intent-anchored shape as PR 3c: the snapshot-family intent write and its
@@ -605,9 +749,10 @@ exactly one statement pair: the intent upsert (with its
   409/`ALREADY_EXISTS` reason), not left `Pending`.
 - Adoption is **per-RPC**. At the time of PR 4, the BFF twin routes and
   every other lifecycle RPC (including `CloneVolume`) remained post-hoc;
-  a later slice adopts both. `PowerButtonVm` and the disk/device/network
-  device RPCs remain post-hoc, so the lifecycle surface is still not
-  globally closed.
+  later slices adopt both, and #1056 adopts `PowerButtonVm` and the
+  disk/device/network lifecycle RPCs. The three `Unimplemented` shims
+  and the `ResolveInspectRequiredOperation` relay remain direct-evidence
+  only because they perform no local state mutation.
 
 **Adopted in PR 5 (HTTP/BFF — VM and volume lifecycle).** These
 handlers already ran the whole mutation in one `BEGIN IMMEDIATE`
@@ -670,9 +815,10 @@ residual shape as PR 3c and PR 4).
   intent and its evidence stay; the operation row is left `Pending`.
 - Adoption is **per-action and per-RPC**. A later slice adopts the
   `migrate` action of the BFF `mutate` route and the `MigrateVm` RPC;
-  `export`, `CreateVm`, `ResizeVm`, `PowerButtonVm`, and the disk/device/
-  network device RPCs remain post-hoc, so this PR makes **no claim that
-  the VM lifecycle surface is globally closed**.
+  #1056 also adopts `CreateVm`, `ResizeVm`, `PowerButtonVm`, the
+  disk/device/network lifecycle RPCs, and the BFF export route (whose
+  filesystem work runs before the final `vm_exports` + evidence
+  transaction).
 
 **Adopted in PR 7 (remaining BFF lifecycle and the last volume/VM
 gRPC RPCs).** This slice closes the BFF in-process gaps and the
@@ -686,7 +832,7 @@ operation-acceptance-anchored for VM snapshot/restore and migrate:
 | gRPC + BFF | `ResizeVolume` | `set_volume_resize`: the resize intent and the outbox row are one `BEGIN IMMEDIATE` transaction |
 | gRPC + BFF | `CloneVolume` | `materialize_clone_target`: a fresh target's `volumes` row, source re-read, `volume_desired_state` intent, and the outbox row are one transaction. A pure no-op replay writes no state and enqueues nothing, so the direct path records that request; a replay that finds the target absent (crash between journal INSERT and materialization) writes it and enqueues inside the same transaction |
 | gRPC + BFF | `SnapshotVm`, `RestoreSnapshot` | `accept_if_pending_adopted`: the guarded `operations` acceptance and the outbox row are one transaction. The `operations` INSERT and `OperationStarted` event are earlier commits |
-| gRPC + BFF | `MigrateVm` (including the BFF `migrate` action) | `accept_if_pending_adopted` for the fresh path; the replay branch is a guarded `UPDATE` on `operations` (`Pending`→`Accepted`, or an `Accepted` re-accept that rewrites `updated_at`) and is recorded by the direct path, not the outbox |
+| gRPC + BFF | `MigrateVm` (including the BFF `migrate` action) | `accept_if_pending_adopted`: both fresh acceptance and a `Pending` replay perform the guarded `operations` acceptance and enqueue in one `BEGIN IMMEDIATE` transaction. A pure already-`Accepted` replay writes no state/enqueues nothing and is recorded once on the direct path (no state changed) |
 | BFF | node `mutate` (all five transitions) | the same node intent writes listed under PR 3c, now called in-process with the request's ticket |
 | BFF | volume snapshot create/restore/delete | the same `set_volume_snapshot` writes listed under PR 4, now called in-process with the request's ticket |
 | BFF | VM snapshot delete | `delete_snapshot` deletes the `vm_snapshots` row and enqueues the outbox row in one `BEGIN IMMEDIATE` transaction; artifact removal runs first |
@@ -704,54 +850,171 @@ the evidence in the same transaction.
 
 For VM snapshot/restore, an already-accepted operation replay performs
 no guarded UPDATE, so `accept_if_pending_adopted` does not enqueue and
-the direct path records the replay. The `MigrateVm` replay branch runs
-its own guarded re-accept directly (not through the adopted enqueue), so
-it is likewise recorded on the direct path. A fresh operation acceptance
-commits the state transition and the evidence together.
+the direct path records the replay. For `MigrateVm`, a `Pending` replay
+uses the same `accept_if_pending_adopted` transaction (guarded
+`Pending`→`Accepted` transition plus enqueue), so its state change and
+evidence commit together; only a pure already-`Accepted` replay is a
+no-state-change direct row. A fresh operation acceptance commits the
+state transition and the evidence together.
 
 **Residual window (PR 7).** The coupled unit is exactly the intent or
 acceptance write plus the outbox INSERT. The `operations` INSERT and
-`OperationStarted` event for the snapshot/migrate paths, and the
-handler-side pre-insert of the `vm_snapshots` row for `create_snapshot`,
-are earlier commits. A crash between an earlier commit and the coupled
-one leaves the original partial-mutation shape: no state change and no
-audit row, or (for the snapshot `creating` row) a retryable row with no
-evidence. That is the pre-existing window, unchanged. After the coupled
-commit, the evidence is durable and replays exactly once. Denied and
-failed requests still write one direct row and no outbox row.
+`OperationStarted` event for the snapshot/migrate paths are earlier
+commits; a crash between them and the coupled acceptance leaves the
+original journal-without-evidence window (no state change and no audit
+row). The BFF `create_snapshot` handler now inserts the `vm_snapshots`
+tracking row and its outbox row in one transaction before dispatch, so
+there is no committed `creating` row without durable evidence; a
+definite dispatch rejection deletes the row and patches the pending row
+to failed/500, while an ambiguous dispatch failure keeps the failed row
+as a retryable pointer. After the coupled commit, the evidence is durable
+and replays exactly once. Denied and pre-commit failed snapshot/migrate
+requests still write one direct row and no outbox row.
+
+**Adopted in #1056 (remaining lifecycle, network, monitoring-agent,
+enrollment, and denial-flush slices).** This slice closes the remaining
+listed mutation paths on both surfaces:
+
+| Surface | Action(s) | Coupled write / anchor |
+|---|---|---|
+| gRPC `CreateVm` | `CreateVm` | `upsert_vm` via `persist_intent_and_accept_adopted`: the `vm_desired_state` row (`desired_power_state = Created`) and the outbox row share one transaction |
+| gRPC `ResizeVm` | `ResizeVm` | `set_vm_resources` via the same helper: the CPU/memory intent and outbox row share one transaction |
+| gRPC `PowerButtonVm` | `PowerButtonVm` | `set_vm_power_state` via the same helper: the power intent and outbox row share one transaction |
+| gRPC `StartNetwork`, `StopNetwork`, `RestartNetwork` | same names / `ForceStopNetwork` | `set_network_status` via the same helper: the `network_desired_state` status intent and outbox row share one transaction |
+| BFF `POST /v1/networks/mutate` (`start`, `stop`, `restart`) | `network.mutate` | `mutate_network_with_audit` passes the request ticket in-process to the same three lifecycle methods |
+| gRPC `AddDisk`, `RemoveDevice`, `AddNet`, `ResizeDisk`, `CoredumpVm`, `UpdateOverlay`, `SendGratuitousArp` | same names | `accept_operation_adopted`: the guarded `operations` acceptance transition (`Pending`→`Accepted`) and outbox row share one `BEGIN IMMEDIATE` transaction |
+| BFF `POST /v1/monitoring/agents/claim` | `agent.issue_claim` | `MonitoringAgentService::issue_claim_with_audit` → `MonitoringAgentRepository::issue_claim`: the claim insert and outbox row share one `BEGIN IMMEDIATE` transaction; the plaintext claim is returned only after commit |
+| BFF `POST /v1/monitoring/agents/revoke` | `agent.revoke` | `revoke_agent` / `revoke_agent_with_audit`: the agent status update and outbox row share one `BEGIN IMMEDIATE` transaction |
+| BFF `POST /v1/monitoring/agents/rotate` | `agent.rotate` | `set_rotation_pending` / `set_rotation_pending_with_audit`: the `rotation_pending` flag update and outbox row share one `BEGIN IMMEDIATE` transaction |
+| BFF `POST /v1/monitoring/agents/reset` | `agent.reset` | `clear_conflict` / `clear_conflict_with_audit`: the conflict clear and outbox row share one `BEGIN IMMEDIATE` transaction |
+| gRPC `EnrollNode` | `EnrollNode` | `commit_enrollment` (`crates/chv-controlplane-store/src/enrollment.rs`): one `BEGIN IMMEDIATE` transaction consumes the bootstrap token, upserts node/inventory/version, writes the optional legacy VTEP (best-effort) and fabric identity, and enqueues the outbox row last |
+
+In addition, #1056 adopts every remaining audited mutating route that is
+transactional in the control-plane SQLite database: BFF users/tokens,
+networks create/update/delete/mutate, VM/volume lifecycle and
+snapshots/exports/import final transactions, images, VM/cloud-init
+templates, quotas, hypervisor settings, auth change-password/logout,
+node mutate/enroll/revoke-certificate, alert rules/alerts/notification
+test, architectures CRUD/validate/check-fleet/import/plan/discard/apply/
+destroy/drift, NetBox config/dry-run/export/retry, and the CP admin
+force-release and migration-cancel, internal bootstrap-token seed, and
+legacy logout handlers. Each is listed with its transaction/ticket anchor
+in the authoritative table above. Remaining direct-insert paths are only
+read-shaped, fenced/stub, unknown-fallback, unimplemented-shim/relay,
+machine-transport, denied/failed-before-commit, and no-op/idempotent
+branches that change no local state; migration cancel (all outcomes) and
+force-release idempotent replay are deliberate outbox-committing
+exceptions that still enqueue evidence without a state change. See
+[Adoption and residual status](#adoption-and-residual-status-706).
+
+For the intent-anchored lifecycle RPCs (`CreateVm`, `ResizeVm`,
+`PowerButtonVm`, network start/stop/restart), the operation row and
+`OperationStarted` event commit before the intent; after the intent +
+outbox commit the later `Accepted` transition is a separate commit with
+the same audit-correct/journal-incomplete residual as PR 3c/PR 4. A
+non-crash failure of that later transition patches the committed row to
+`failed` and terminalises the active operation. For the
+acceptance-anchored RPCs (`AddDisk`, `RemoveDevice`, `AddNet`,
+`ResizeDisk`, `CoredumpVm`, `UpdateOverlay`, `SendGratuitousArp`), the
+journal INSERT and `OperationStarted` event commit before the guarded
+acceptance; an already-accepted replay enqueues nothing and is recorded
+by the direct path. `CoredumpVm` may backfill its dispatch payload
+before acceptance, the same pre-existing shape as snapshots.
+
+For monitoring-agent routes, the four operator mutations set their
+explicit subject (`monitoring_agent`/`vm_id` for claim, agent/alert ids
+otherwise), commit their mutation and outbox row together; a
+`NotFound`/validation refusal rolls back and leaves one direct failed
+row. The service's separate `EventType::Audit` journal rows
+(`monitoring_agent.claim_issued` etc.) are appended after the commit on
+a best-effort basis and are **not** `audit_log` evidence or part of the
+transaction; a failure there does not undo or fail the adopted route.
+The claim response is `201 Created`; the handler pre-stamps the ticket's
+`success`/`201` before enqueue so the pending row already carries the
+correct status before dispatch, and the middleware still patches any
+later mismatch on a pending row. The inventory list
+`POST /v1/monitoring/agents` remains read-shaped and unrecorded, and
+`/monitoring/v1/*` guest enroll/ingest/rotate remains the
+machine-to-machine transport outside the browser audit surface.
+
+For `EnrollNode`, `commit_enrollment` performs the authoritative
+single-use token validation and consumption inside the same
+`BEGIN IMMEDIATE` transaction as the node/inventory/version writes,
+optional VTEP/fabric registration, and outbox enqueue (enqueue last). A
+token refusal rolls back before any state change; an outbox enqueue or
+commit failure rolls back the token consumption and all enrollment
+state, so the adapter records one direct failed row and the operator
+may retry with the same token (unless it was refused). Certificate
+minting still happens before the transaction: a concurrent token loser
+or rolled-back commit can leave minted-but-uncommitted certificate
+material that is discarded and never trusted, which is a disclosed
+residual.
+
+**Residual window (#1056).** The coupled unit is exactly the listed
+intent, guarded acceptance, agent mutation, or enrollment transaction
+plus the outbox INSERT. The pre-existing operation journal commits
+before the intent/acceptance remain outside it (no state change and no
+audit row on a crash between; stale `Pending` operation status on a
+crash after the coupled commit but before the later `Accepted` update).
+The monitoring-agent and certification/NetBox/alert `events` rows are
+best-effort journal commits outside the durable audit contract. Denied,
+failed-before-commit, and no-op replay/no-change requests still write one
+direct row and no outbox row, **except** `POST
+/admin/migrations/:id/cancel` (pre-stamped outbox row for every outcome,
+including `NotFound`/`AlreadyRequested`/`AlreadyTerminal`) and the `POST
+/admin/volumes/:id/lease/force-release` idempotent replay (fresh pending
+outbox row). `EnrollNode` is atomic across its database
+writes; only pre-transaction certificate issuance and per-node credential
+preparation are outside it. The
+denial writer shutdown drains all queued events losslessly on a clean
+shutdown; the hard-kill/aborted-drain window below remains.
 
 **Denial writer loss window (#762).** Interceptor denials have no
 mutation transaction to couple to and intentionally stay on the direct
 writer. The bounded channel accepts at most 1024 queued events; a full
-or closed channel drops new events and increments
-`chv_grpc_denial_audit_dropped_total{cause="full"|"closed"}`. A clean
-shutdown flushes 64 queued events and counts the remainder as
-`cause="shutdown"`. A hard kill, or an aborted writer after the 5 s
-drain budget, loses the queued events **uncounted**, bounded at ≤1024
-plus at most one in-flight row. This residual is accepted: making
-denials durable would require a second outbox/spool on the
-pre-authentication listener path, while the request was already refused
-and no mutation occurred. Operators must treat
-`chv_grpc_denial_audit_dropped_total` and
+channel drops new events and increments
+`chv_grpc_denial_audit_dropped_total{cause="full"}`. On a clean
+shutdown the writer closes its receiver and drains **every** already-
+queued event until empty, logging the `drained` count (no fixed
+64-event cap); a write failure during the drain is counted and logged
+without panicking. Events racing with shutdown after the receiver closes
+are rejected by `emit` with
+`chv_grpc_denial_audit_dropped_total{cause="closed"}`. The
+control-plane container waits up to 5 s for this drain on a clean
+shutdown and aborts the writer if the budget is exceeded or the
+listener failed. A hard kill, or that aborted 5 s drain, loses the
+queued events **uncounted**, bounded at ≤1024 plus at most one
+in-flight row. This residual is accepted: making denials durable would
+require a second outbox/spool on the pre-authentication listener path,
+while the request was already refused and no mutation occurred.
+Operators must treat `chv_grpc_denial_audit_dropped_total` and
 `chv_grpc_denial_audit_write_failures_total` as evidence gaps, not as
 proof of a quiet boundary.
 
-**Not adopted (still post-hoc).** Every request-path not listed as
-adopted in
-[Adoption and residual status](#adoption-and-residual-status-706) keeps
-today's direct insert and its narrow crash window; the direct-write list
-there is complete. The reasons are per-path: the rest of the gRPC
-`LifecycleService` surface performs agent-ack fan-out or filesystem work
-inside the handler, `vm.export` performs a filesystem copy, and HTTP
-paths such as image/template writes, alerting, and auth self-service
-either dispatch through a service with no ticket or mutate outside one
-pure-database transaction. Denied and failed requests also stay
-post-hoc: there is no state change to lose.
-
-Adoption is per-RPC, not per-surface. The reconcile surface has no
-read-shaped or agent-fan-out RPC, so all five of its RPCs are adopted;
-the lifecycle surface is not, and this document makes **no claim that
-the lifecycle or HTTP surface is globally closed**.
+**Non-mutating direct-only paths (excluding the two admin exceptions
+below).** The direct insert is preserved where
+it is exact: auth/interceptor denials and requests that fail or roll back
+before commit (no state changed), no-op/idempotent branches (no state
+changed), read-shaped requests (not recorded), hard-fenced backup routes,
+install stubs, unknown-path fallbacks, the three `Unimplemented`
+lifecycle shims (`CreateVolume`, `DeleteVolume`,
+`ApplyNetworkPolicy`), and the `ResolveInspectRequiredOperation` relay,
+which performs no local CP state write. The two admin exceptions —
+migration cancel (all outcomes, including `NotFound`/`AlreadyRequested`/
+`AlreadyTerminal`) and force-release idempotent replay — commit outbox rows
+despite no state change and are listed in the authoritative table above.
+`vm.export`, reclaim-clone-target, images/templates, alerting,
+auth, architectures, NetBox, certificate revocation, quotas/hypervisor
+settings, and the `/admin/*`, `/api/v1/*`, `/internal/*` mutation routes
+are all outbox-coupled (see the authoritative table above); there is no
+remaining audited state-mutating route/RPC on a post-hoc direct insert.
+On gRPC, all 35 non-shim `LifecycleService` RPCs, all five reconcile
+RPCs, and all three enrollment RPCs are adopted; only the non-mutating
+shims and relay are direct-evidence-only. `/monitoring/v1/*` guest
+ingest (`enroll`, `ingest`, `rotate`) is machine-to-machine transport
+outside the browser audit middleware, and the excluded read-only/machine
+gRPC services listed in Scope have no operator audit wrapper.
+`log_mutation` is tracing-only, not durable evidence.
 
 **Check-or-insert (HTTP).** For every classified HTTP mutation the
 middleware mints (server-side, UUIDv4, never read from a request header
@@ -762,23 +1025,28 @@ immediately before the commit. After the handler returns the middleware
 checks the outbox by primary key:
 
 - **row present** → the evidence row is durable; no second row is
-  written. If the final status is not 2xx/3xx, `finalize_pending` patches
-  the pending row's outcome/status. If the dispatcher already won the
-  race, the mismatch is logged with the `outbox_id` and the row keeps its
-  commit-time `success` prediction.
-- **row absent** → denied, failed before commit, rolled back, or
-  unadopted. The middleware inserts directly, exactly as before.
+  written. If the final outcome/status differs from the commit-time
+  prediction (for example `201 Created`, or a post-commit non-2xx),
+  `finalize_pending` patches the pending row via
+  `patch_final_outcome`. Deterministic outcomes are pre-stamped on the
+  ticket handler-side before enqueue where known (monitoring-agent claim
+  `success`/201, force-release `success`/200, migration-cancel outcomes,
+  bootstrap-token/logout `success`/200). If the dispatcher already won
+  the race, the mismatch is logged with the `outbox_id` and the
+  evidence row keeps its commit-time prediction.
+- **row absent** → denied, failed before commit/rolled back, or a
+  direct-recorded no-state-change/no-op branch. The migration-cancel and
+  force-release idempotent-replay exceptions always commit an outbox row,
+  so they do not take this branch. The middleware inserts directly,
+  exactly as before.
 - **check fails** → never a double write: when the ticket was committed
   (the handler enqueued and committed), the middleware trusts the
   durable outbox row and skips the direct insert; otherwise it falls back
   to the direct insert.
 
-**Check-or-insert (gRPC).** The adopted gRPC RPCs (the three enrollment
-RPCs, the five reconcile RPCs, the five node-lifecycle transitions, the
-three volume snapshot-family RPCs, `AttachVolume`/`DetachVolume`/
-`ResizeVolume`/`CloneVolume`, `SnapshotVm`/`RestoreSnapshot`/`MigrateVm`,
-and `StartVm`/`StopVm`/`RebootVm`/`PauseVm`/`ResumeVm`/`DeleteVm`)
-use the same composition in
+**Check-or-insert (gRPC).** All 43 adopted gRPC RPCs (all 35 non-shim
+`LifecycleService` RPCs, the five reconcile RPCs, and the three
+enrollment RPCs) use the same composition in
 `finish_audited`: the adapter mints an `outbox_id`/`audit_id` pair
 (UUIDv4, never from the wire), hands the `AuditOutboxInsert` to the
 service, and after the RPC returns:
@@ -804,8 +1072,8 @@ Both transports stamp `occurred_at_ms` (and the outbox row's
 `created_at_ms`, its initial due time) at **enqueue**, not request
 start: the BFF ticket does it when it builds the insert, and the adopted
 `chv-controlplane-store` methods clone the pre-minted row and re-stamp it
-immediately before `enqueue_on_tx`. The unadopted direct path keeps its
-post-handler stamp.
+immediately before `enqueue_on_tx`. The direct no-state-change path keeps
+its post-handler stamp.
 
 The composition assumes **enqueue is the last fallible operation** of an
 adopted mutation; that is true for every current adopted site. The
@@ -825,8 +1093,9 @@ the `server_audit_*` adoption tests in
 dispatched row per adopted RPC, the post-commit-failure patch path — a
 service that enqueues and then fails keeps exactly one row whose
 outcome/status are patched; removing `finalize_pending` fails that test —
-rollback/denial with no outbox row, crash replay, unadopted lifecycle RPC
-still direct, oversized payload rolls back).
+rollback/denial with no outbox row, crash replay, a mock service that
+ignores the ticket writing one direct row and no outbox row, oversized
+payload rolls back).
 
 The contract adoption relies on:
 
@@ -849,29 +1118,32 @@ The contract adoption relies on:
 - **Bounded staleness.** An adopted path's row becomes visible to the
   admin API at most one dispatch interval plus one backoff step after
   commit (default ≈ 2 s), including a replay pass immediately after
-  restart. Unadopted routes keep the immediate visibility above.
+  restart. Direct no-op/denied/failed rows keep the immediate visibility
+  above.
 - **Adopted success paths fail closed at commit.** If the enqueue
   itself fails, the mutation transaction fails, so the post-hoc 500
   `AUDIT_LOG_WRITE_FAILED` cannot happen for an adopted route. The
   caller instead gets a 500 saying the mutation was not performed, and
   the middleware records that failed request once on the direct path.
-  Denied/failed/unadopted paths keep the direct post-hoc insert above.
+  Denied/failed-before-commit/no-op/no-state-change paths (other than the
+  migration-cancel and force-release replay exceptions) keep the direct
+  post-hoc insert above.
 - **The crash window closes only where mutation and outbox share a
   commit.** Every adopted store method enqueues inside the transaction
   that already commits the mutation, so a crash after that commit and
   before the adapter's post-hoc insert loses nothing: the dispatcher
   replays the row. Coverage is per-write, not per-RPC, where an RPC
   performs more than one commit:
-  - the three enrollment RPCs carry the row on their **final**
-    transaction (details above). `EnrollNode` remains multi-statement:
-    its one-time token consumption is a separate, earlier commit, as are
-    the node and inventory rows. A crash between those commits and the
-    final one leaves a partially applied enrollment with **no** outbox
-    row — the token can be consumed with no enrollment evidence. That is
-    a residual risk, not a covered case; folding enrollment into one
-    transaction is follow-up work. `vms/import` has the same shape: its
-    temporary-directory setup and file move precede the final
-    transaction.
+  - `RotateNodeCertificate` and `ReportBootstrapResult` carry the row
+    on their single mutation transaction. `EnrollNode` commits token
+    consumption, node/inventory/version writes, optional VTEP/fabric
+    registration, and the outbox row in one `BEGIN IMMEDIATE`
+    transaction via `commit_enrollment`; a token refusal or enqueue
+    failure rolls everything back. Only certificate issuance and per-node
+    credential preparation precede the transaction (minted/prepared-but-
+    uncommitted material can be discarded on a refusal or rollback).
+    `vms/import` still has its temporary-directory setup and file move before
+    the final transaction.
   - the four reconcile `Apply*DesiredState` RPCs couple their **primary**
     desired-state write (the one that changes the resource). The
     convergence event appended afterwards is a separate commit: a crash
@@ -924,22 +1196,63 @@ The contract adoption relies on:
     `OperationStarted` event are earlier commits; a crash between them and
     acceptance leaves the original journal-without-evidence window. An
     already-accepted replay performs no guarded UPDATE and is recorded by
-    the direct path.
-  - `MigrateVm` (and the BFF `vm.mutate` `migrate` action) also couples
-    the **operation acceptance**, but its replay branch runs an inline
-    guarded `UPDATE` (`status IN ('Pending','Accepted')`) that rewrites
-    `updated_at` and can transition `Pending`→`Accepted`. It enqueues no
-    outbox row on that path, so the direct record is the only evidence;
-    unlike snapshot/restore, the replay is not a pure read.
+    the direct path. The BFF `create_snapshot` handler instead inserts the
+    `vm_snapshots` tracking row and its outbox row in one transaction
+    before dispatch (then calls the lifecycle method without a second
+    ticket); a definite dispatch rejection deletes the row and the
+    middleware patches the pending evidence to failed/500, while an
+    ambiguous dispatch failure keeps the failed row as a retryable pointer.
+  - `MigrateVm` (and the BFF `vm.mutate` `migrate` action) couples the
+    **operation acceptance** via `accept_if_pending_adopted`. Both a fresh
+    acceptance and a `Pending` replay run the guarded transition and
+    enqueue in one `BEGIN IMMEDIATE` transaction; a pure already-`Accepted`
+    replay performs no state write and no enqueue, and is recorded by the
+    direct path. The journal INSERT and `OperationStarted` event remain
+    earlier commits.
+  - `CreateVm`, `ResizeVm`, `PowerButtonVm`, `StartNetwork`,
+    `StopNetwork`, `RestartNetwork`, and the BFF `POST
+    /v1/networks/mutate` twins couple the **desired-state intent** write
+    (`upsert_vm`, `set_vm_resources`, `set_vm_power_state`,
+    `set_network_status`) via `persist_intent_and_accept_adopted`. Their
+    operation row and `OperationStarted` event are earlier commits; the
+    later `Accepted` update is a separate commit with the same
+    audit-correct/journal-incomplete residual.
+  - `AddDisk`, `RemoveDevice`, `AddNet`, `ResizeDisk`, `CoredumpVm`,
+    `UpdateOverlay`, and `SendGratuitousArp` couple the **guarded
+    operation acceptance** via `accept_operation_adopted`; their journal
+    INSERT and `OperationStarted` event are earlier commits, and
+    `CoredumpVm` may backfill its dispatch payload before acceptance.
+    An already-accepted replay enqueues nothing and is recorded by the
+    direct path.
+  - The four BFF monitoring-agent operator routes
+    (`/v1/monitoring/agents/{claim,revoke,rotate,reset}`) couple the
+    claim insert / agent update / rotation flag / conflict clear with
+    the outbox row in one `BEGIN IMMEDIATE` transaction; the service's
+    separate `events` journal rows are best-effort commits after the
+    mutation.
   - The BFF `vms/snapshots/delete` handler couples the `vm_snapshots`
     row DELETE; artifact removal precedes the transaction, so a crash
     between them leaves the row (and its pointer) intact and retryable.
+  - The BFF `vms/export` handler couples the final `vm_exports` insert
+    and evidence; filesystem copy/tar precedes it, so a crash before the
+    transaction can leave an unreferenced export directory but never a
+    committed export row without evidence.
+  - The BFF `volumes/reclaim-clone-target` handler passes its ticket into
+    `reclaim_clone_target_with_audit`, which enqueues inside the reclaim
+    transaction; a refusal that changes no state writes one direct row.
+  - BFF images/templates/quotas/hypervisor/auth/nodes-enroll/revoke,
+    alerting, architectures, NetBox, and the CP admin/internal/legacy
+    mutation routes couple their database mutation and evidence in one
+    transaction (see the authoritative table above); auxiliary `events`
+    appends, node-enroll cache-file removal, and architecture apply/destroy
+    later plan/topology/operation commits are outside the coupled unit
+    and documented above.
   - `RotateNodeCertificate`, `ReportBootstrapResult`, and the reconcile
     RPCs have no earlier mutation commit on their adopted path.
 
-  This is a per-path guarantee only. It does not cover any direct-write
-  path or no-emitter writer, and it assumes the single control-plane
-  database survives a crash — there is no HA or replication (see
+  This is a per-path guarantee only. It does not cover no-emitter
+  writers, and it assumes the single control-plane database survives a
+  crash — there is no HA or replication (see
   [Adoption and residual status](#adoption-and-residual-status-706)).
 
 **Lock scope.** Wrapping the formerly autocommit `users`/`tokens`
@@ -958,14 +1271,21 @@ lock upgrade (busier under contention). `networks/update`,
 `networks/delete`, and `vms/import` already held a transaction, so only
 the extra INSERT is new there.
 
-On gRPC the adopted store methods take an optional outbox row; most open
+On gRPC the adopted store methods take an optional outbox row; many open
 a transaction only when one is present (otherwise they keep the original
-autocommit statement), while `register_fabric_identity` and the three
-desired-state upserts already held one unconditionally. Enrollment adds
-only the INSERT to `register_fabric_identity`; the rotation
-compare-and-swap and the bootstrap-result upsert gain a transaction
-around the mutation statement plus the outbox INSERT on the adopted
-path. On the reconcile path
+autocommit statement), while `register_fabric_identity` and the desired-
+state upserts already held one unconditionally. #1056 enrollment uses
+`commit_enrollment` with an unconditional `BEGIN IMMEDIATE` covering
+token consumption, node/inventory/version writes, optional VTEP/fabric
+registration, and the enqueue last; `set_vm_resources` and
+`set_network_status` wrap the intent plus outbox INSERT in
+`BEGIN IMMEDIATE` on the adopted branch; the monitoring-agent
+`issue_claim`/`revoke_agent`/`set_rotation_pending`/`clear_conflict`
+methods use `BEGIN IMMEDIATE` when a row is present; and the guarded
+`accept_if_pending_adopted` acceptance plus enqueue is one transaction.
+The rotation compare-and-swap and bootstrap-result upsert gain a
+transaction around the mutation statement plus the outbox INSERT on the
+adopted path. On the reconcile path
 `set_state_preserving_policy` and the four observed-state
 acknowledgements gain a transaction around the mutation statement plus
 the outbox INSERT on the adopted path. For the PR 3c node transitions
@@ -1038,8 +1358,9 @@ test, using a deferred foreign key that SQLite only checks at `COMMIT`)
 leaves neither the mutation nor the outbox row — which a pool/autocommit
 enqueue could not satisfy. The gRPC tests additionally cover each
 adopted RPC's dispatched row, the failed/denied direct row with no
-outbox row, crash replay, an unadopted lifecycle RPC, and the oversized
-payload rollback (`oversized_audit_payload_rolls_back_the_adopted_rotation`
+outbox row, crash replay, a mock service that ignores the ticket and
+writes one direct row/no outbox row, and the oversized payload rollback
+(`oversized_audit_payload_rolls_back_the_adopted_rotation`
 in `enrollment.rs`, and
 `server_audit_reconcile_oversized_payload_rolls_back_the_adopted_write`
 for reconcile). The reconcile slice adds, per adopted RPC, one
@@ -1077,8 +1398,52 @@ The PR 7 lifecycle RPCs (`AttachVolume`, `DetachVolume`,
 `ResizeVolume`, `CloneVolume`, `SnapshotVm`, `RestoreSnapshot`,
 `MigrateVm`) are adopted by the same wire macro; their enqueue atomicity
 is pinned at the store tier (section above) and their BFF wiring by the
-routed test, while a genuinely unadopted RPC (`CreateVm`) keeps the one
-direct row / no outbox row proof.
+routed test. The #1056 slice adds per-RPC success/outbox/dispatch/no-replay
+coverage for all fourteen newly exercised lifecycle RPCs
+(`server_audit_adopted_lifecycle_rpcs_adopt_outbox_per_rpc`), a
+deterministic crash-replay exactly-one-row test
+(`server_audit_adopted_lifecycle_crash_replay_writes_exactly_one_row`),
+and an enqueue-failure rollback test for each
+(`server_audit_adopted_lifecycle_rpc_rolls_back_mutation_when_outbox_enqueue_fails`);
+the three `Unimplemented` shims and the `ResolveInspectRequiredOperation`
+relay are pinned to write one direct row with no outbox row
+(`server_audit_unadopted_shims_and_relays_write_direct_rows_without_outbox`).
+Enrollment adds atomic commit/crash-survival, outbox-failure rollback of
+token and state, reused/invalid/expired token refusal before issuance,
+and best-effort legacy VTEP coverage (`server_audit_enroll_node_*` in
+`server_audit_tests.rs` plus store `validate` tests). The monitoring-agent
+operator routes add pending-outbox commit, crash survival before
+dispatch, no replay, `201 Created` status patching, direct `404` failure,
+enqueue-failure rollback for all four routes, best-effort `events`
+failure, and no plaintext claim before commit
+(`monitoring_agent_operator_*` in `tests.rs`). The denial writer adds
+lossless drain of 200 queued events (>64), post-close rejection, dedupe
+preservation, and write-failure logging
+(`denial_audit::tests`), plus the container clean-shutdown 5 s
+wait/abort path. BFF routed delete and lifecycle tests cover
+`/v1/vms/delete` (`vm.delete`), `/v1/volumes/delete` (`volume.delete`),
+and the remaining lifecycle routes including `/v1/networks/mutate`; the
+BFF audit unit test pins non-200 success/failed final-status patch
+selection (`final_response_differs`). The #1056 review additions cover:
+BFF template/cloud-init create-delete-clone (minted/path subjects,
+rollback), hypervisor settings update/apply-profile and quota
+create/update/delete (exact methods/subjects, rollback), node
+enroll/revoke-certificate (subject, rollback, cache step boundary),
+`vm.export` (success + rollback removing the export directory), fenced
+backup and read-shaped architecture POSTs (no outbox row), direct-SQL
+rollback for users/tokens/images, body-derived/minted resource id
+assertions, architecture CRUD/validate/check-fleet/import/plan/discard/
+apply/destroy/drift (fresh + cached), NetBox config/dry-run/export/retry,
+alerting rule/incident/notification mutations with in-transaction
+incident retirement and rollback, and the exact
+`monitoring_agent`/`network` subjects. CP route tests pin force-release
+(replay/dispatch once/rollback), migration-cancel deterministic
+outcome/status pre-stamping and rollback, bootstrap seed rollback, legacy
+logout success/rollback, non-mutating CP surfaces direct-only, and
+monitoring-agent operator route pending/crash/no-replay/201-prestamp/
+404/rollback/events-failure behavior. gRPC tests pin `MigrateVm`
+`Pending` replay commit/crash/rollback and already-`Accepted` no-op
+direct row (`server_audit_migrate_vm_*`).
 The store suite pins the rotation transaction's atomicity directly
 (`test_rotate_certificate_serial_audit_is_atomic_with_the_compare_and_swap`:
 a lost compare-and-swap commits neither the serial nor the outbox row)
@@ -1112,10 +1477,12 @@ The PR 7 slice adds:
   in-transaction rejection enqueues nothing, the `None` branch commits
   with no outbox row, and a *pure no-op* clone replay writes no state and
   enqueues nothing (an `Accepted` accept replay also enqueues nothing)
-  (`crates/chv-controlplane-store/src/tests.rs`). The `MigrateVm` replay's
-  guarded `updated_at` rewrite is service code (see
-  `crates/chv-controlplane-service/src/lifecycle.rs`), not pinned by these
-  store tests;
+  (`crates/chv-controlplane-store/src/tests.rs`). The `MigrateVm`
+  `Pending` replay transaction and already-`Accepted` no-op are pinned by
+  `server_audit_migrate_vm_pending_replay_commits_outbox_and_survives_crash`,
+  `server_audit_migrate_vm_pending_replay_rolls_back_status_when_enqueue_fails`,
+  and `server_audit_migrate_vm_accepted_replay_records_direct_row_only` in
+  `server_audit_tests.rs`;
 - routed BFF coverage in `crates/chv-webui-bff/tests/audit_log.rs` for
   volume attach/detach/resize, clone, the volume snapshot twins, VM
   snapshot create/restore/delete, all five node transitions, and the
@@ -1135,9 +1502,11 @@ The PR 7 slice adds:
 A stuck outbox (dispatcher wedged, database errors) delays evidence
 rather than losing it; see
 [`docs/runbooks/audit-outbox.md`](../../runbooks/audit-outbox.md) for
-the metrics and triage. The interceptor-denial writer (#762) inserts
-directly into `audit_log` and is unaffected: denial events have no
-mutation transaction to couple to.
+the metrics and triage. The interceptor-denial writer (#762) still
+inserts directly into `audit_log` because denial events have no mutation
+transaction to couple to; #1056 makes its clean shutdown flush every
+queued event losslessly instead of capping the drain at 64, while a hard
+kill or aborted 5 s drain remains an accepted uncounted residual.
 
 ### Background and node-local writes
 

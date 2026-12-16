@@ -16,7 +16,7 @@ use chv_controlplane_types::architecture::{
     ArchitectureId, ArchitectureVersionId, NetboxProjectionMode, NetboxProjectionRun,
     NetboxProjectionRunId, NetboxProjectionRunStatus, NetboxProjectionTrigger,
 };
-use sqlx::Row;
+use sqlx::{Row, Sqlite, Transaction};
 use time::OffsetDateTime;
 
 const ENTITY: &str = "netbox_projection_run";
@@ -84,6 +84,18 @@ impl NetboxProjectionRunRepository {
         &self,
         input: NetboxProjectionRunCreateInput,
     ) -> Result<NetboxProjectionRun, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let run = self.create_in_tx(&mut tx, input).await?;
+        tx.commit().await?;
+        Ok(run)
+    }
+
+    /// Insert a projection run on an existing transaction.
+    pub async fn create_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        input: NetboxProjectionRunCreateInput,
+    ) -> Result<NetboxProjectionRun, StoreError> {
         let row = sqlx::query(
             r#"
             INSERT INTO netbox_projection_runs (
@@ -107,7 +119,7 @@ impl NetboxProjectionRunRepository {
         .bind(input.mode.as_str())
         .bind(&input.plan_json)
         .bind(&input.requested_by)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut **tx)
         .await
         .map_err(|err| map_create_error(err, &input))?;
 
@@ -284,10 +296,26 @@ impl NetboxProjectionRunRepository {
         &self,
         run_id: &NetboxProjectionRunId,
     ) -> Result<NetboxProjectionRun, StoreError> {
+        let mut tx = self.pool.begin().await?;
+        let run = self.requeue_in_tx(&mut tx, run_id).await?;
+        tx.commit().await?;
+        Ok(run)
+    }
+
+    /// Requeue a failed run on an existing transaction.
+    pub async fn requeue_in_tx(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        run_id: &NetboxProjectionRunId,
+    ) -> Result<NetboxProjectionRun, StoreError> {
         // The backoff is derived from the attempt count the failure
         // consumed, so read it before the (state-guarded) update; the
         // CAS guards make the count immutable between the two reads.
-        let current = self.get(run_id).await?;
+        let current_row = sqlx::query(r#"SELECT * FROM netbox_projection_runs WHERE id = $1"#)
+            .bind(run_id.as_str())
+            .fetch_optional(&mut **tx)
+            .await?;
+        let current = current_row.as_ref().map(row_to_run).transpose()?;
         let attempt_count = current.as_ref().map(|run| run.attempt_count).unwrap_or(0);
         let next_attempt_at = time::OffsetDateTime::now_utc() + retry_backoff(attempt_count);
 
@@ -304,7 +332,7 @@ impl NetboxProjectionRunRepository {
         .bind(run_id.as_str())
         .bind(MAX_ATTEMPTS)
         .bind(format_ts(next_attempt_at))
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut **tx)
         .await
         .map_err(|err| map_requeue_error(err, run_id))?;
 

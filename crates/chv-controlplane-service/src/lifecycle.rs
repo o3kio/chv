@@ -30,6 +30,7 @@ pub trait LifecycleService: Send + Sync {
     async fn create_vm(
         &self,
         request: proto::CreateVmRequest,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError>;
 
     /// `audit` is the request's pre-minted audit-outbox row (#706 PR 6).
@@ -70,6 +71,7 @@ pub trait LifecycleService: Send + Sync {
     async fn resize_vm(
         &self,
         request: proto::ResizeVmRequest,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError>;
 
     /// `audit` is the request's pre-minted audit-outbox row (#706). When
@@ -209,26 +211,31 @@ pub trait LifecycleService: Send + Sync {
     async fn power_button_vm(
         &self,
         request: proto::PowerButtonVmRequest,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError>;
 
     async fn add_disk(
         &self,
         request: proto::AddDiskRequest,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError>;
 
     async fn remove_device(
         &self,
         request: proto::RemoveDeviceRequest,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError>;
 
     async fn add_net(
         &self,
         request: proto::AddNetRequest,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError>;
 
     async fn resize_disk(
         &self,
         request: proto::ResizeDiskRequest,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError>;
 
     /// `audit` is the request's pre-minted audit-outbox row (#706). When
@@ -251,21 +258,25 @@ pub trait LifecycleService: Send + Sync {
     async fn coredump_vm(
         &self,
         request: proto::CoredumpVmRequest,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError>;
 
     async fn start_network(
         &self,
         request: proto::StartNetworkRequest,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError>;
 
     async fn stop_network(
         &self,
         request: proto::StopNetworkRequest,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError>;
 
     async fn restart_network(
         &self,
         request: proto::RestartNetworkRequest,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError>;
 
     /// Fail-closed stop-the-world gate: `pause_first` must be explicit and
@@ -284,11 +295,13 @@ pub trait LifecycleService: Send + Sync {
     async fn update_overlay(
         &self,
         request: proto::UpdateOverlayRequest,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError>;
 
     async fn send_gratuitous_arp(
         &self,
         request: proto::SendGratuitousArpRequest,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError>;
 
     /// Node-scoped operator action for restart-interrupted
@@ -313,6 +326,7 @@ pub trait LifecycleService: Send + Sync {
         &self,
         volume_id: &str,
         requested_by: &str,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<ReclaimCloneTargetReport, ControlPlaneServiceError>;
 }
 
@@ -1881,21 +1895,7 @@ impl LifecycleServiceImplementation {
         Ok(())
     }
 
-    async fn persist_intent_and_accept<F, Fut, E>(
-        &self,
-        operation_id: &OperationId,
-        persist: F,
-    ) -> Result<(), ControlPlaneServiceError>
-    where
-        F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = Result<(), E>>,
-        E: Into<ControlPlaneServiceError>,
-    {
-        self.persist_intent_and_accept_adopted(operation_id, None, persist)
-            .await
-    }
-
-    /// [`Self::persist_intent_and_accept`] for an adopted intent write
+    /// Persist an intent write for an adopted request
     /// (#706): the coupling's committed flag is flipped as soon as the
     /// store call returns `Ok` — i.e. the intent and its outbox row
     /// committed — and *before* the separate `Accepted` status update, so
@@ -2244,6 +2244,7 @@ impl LifecycleService for LifecycleServiceImplementation {
     async fn create_vm(
         &self,
         request: proto::CreateVmRequest,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
         let meta = self.meta_from_request(request.meta)?;
         let node_id = Self::parse_node_id(request.node_id)?;
@@ -2296,7 +2297,7 @@ impl LifecycleService for LifecycleServiceImplementation {
             )
             .await?;
 
-        self.persist_intent_and_accept(&operation_id, || async {
+        self.persist_intent_and_accept_adopted(&operation_id, audit, || async {
             self.desired_state_repo
                 .upsert_vm(
                     &VmDesiredStateInput {
@@ -2318,7 +2319,7 @@ impl LifecycleService for LifecycleServiceImplementation {
                         vsock_enabled: None,
                         requested_unix_ms: Self::now_ms(),
                     },
-                    None,
+                    audit.map(AdoptedAudit::insert),
                 )
                 .await
         })
@@ -2622,6 +2623,7 @@ impl LifecycleService for LifecycleServiceImplementation {
     async fn resize_vm(
         &self,
         request: proto::ResizeVmRequest,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
         let meta = self.meta_from_request(request.meta)?;
         let node_id = Self::parse_node_id(request.node_id)?;
@@ -2641,17 +2643,20 @@ impl LifecycleService for LifecycleServiceImplementation {
             )
             .await?;
 
-        self.persist_intent_and_accept(&operation_id, || async {
+        self.persist_intent_and_accept_adopted(&operation_id, audit, || async {
             self.desired_state_repo
-                .set_vm_resources(&VmResourcesPatchInput {
-                    vm_id: vm_id.clone(),
-                    cpu_count: request.desired_vcpus.map(|v| v as i32),
-                    memory_bytes: request.desired_memory_bytes.map(|v| v as i64),
-                    desired_generation,
-                    requested_by: Self::normalize_requested_by(&meta),
-                    target_node_id: Some(node_id.clone()),
-                    requested_unix_ms: Self::now_ms(),
-                })
+                .set_vm_resources(
+                    &VmResourcesPatchInput {
+                        vm_id: vm_id.clone(),
+                        cpu_count: request.desired_vcpus.map(|v| v as i32),
+                        memory_bytes: request.desired_memory_bytes.map(|v| v as i64),
+                        desired_generation,
+                        requested_by: Self::normalize_requested_by(&meta),
+                        target_node_id: Some(node_id.clone()),
+                        requested_unix_ms: Self::now_ms(),
+                    },
+                    audit.map(AdoptedAudit::insert),
+                )
                 .await
         })
         .await?;
@@ -4329,6 +4334,7 @@ impl LifecycleService for LifecycleServiceImplementation {
     async fn power_button_vm(
         &self,
         request: proto::PowerButtonVmRequest,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
         let meta = self.meta_from_request(request.meta)?;
         let node_id = Self::parse_node_id(request.node_id)?;
@@ -4345,7 +4351,7 @@ impl LifecycleService for LifecycleServiceImplementation {
             )
             .await?;
 
-        self.persist_intent_and_accept(&operation_id, || async {
+        self.persist_intent_and_accept_adopted(&operation_id, audit, || async {
             self.desired_state_repo
                 .set_vm_power_state(
                     &VmPowerStatePatchInput {
@@ -4358,7 +4364,7 @@ impl LifecycleService for LifecycleServiceImplementation {
                         desired_power_state: Some("Stopped".into()),
                         requested_unix_ms: Self::now_ms(),
                     },
-                    None,
+                    audit.map(AdoptedAudit::insert),
                 )
                 .await
         })
@@ -4370,6 +4376,7 @@ impl LifecycleService for LifecycleServiceImplementation {
     async fn add_disk(
         &self,
         request: proto::AddDiskRequest,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
         let meta = self.meta_from_request(request.meta)?;
         let node_id = Self::parse_node_id(request.node_id)?;
@@ -4386,7 +4393,7 @@ impl LifecycleService for LifecycleServiceImplementation {
             )
             .await?;
 
-        self.accept_operation(&operation_id).await?;
+        self.accept_operation_adopted(&operation_id, audit).await?;
 
         Ok(Self::ok_ack(&operation_id, "add disk accepted"))
     }
@@ -4394,6 +4401,7 @@ impl LifecycleService for LifecycleServiceImplementation {
     async fn remove_device(
         &self,
         request: proto::RemoveDeviceRequest,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
         let meta = self.meta_from_request(request.meta)?;
         let node_id = Self::parse_node_id(request.node_id)?;
@@ -4410,7 +4418,7 @@ impl LifecycleService for LifecycleServiceImplementation {
             )
             .await?;
 
-        self.accept_operation(&operation_id).await?;
+        self.accept_operation_adopted(&operation_id, audit).await?;
 
         Ok(Self::ok_ack(&operation_id, "remove device accepted"))
     }
@@ -4418,6 +4426,7 @@ impl LifecycleService for LifecycleServiceImplementation {
     async fn add_net(
         &self,
         request: proto::AddNetRequest,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
         let meta = self.meta_from_request(request.meta)?;
         let node_id = Self::parse_node_id(request.node_id)?;
@@ -4434,7 +4443,7 @@ impl LifecycleService for LifecycleServiceImplementation {
             )
             .await?;
 
-        self.accept_operation(&operation_id).await?;
+        self.accept_operation_adopted(&operation_id, audit).await?;
 
         Ok(Self::ok_ack(&operation_id, "add net accepted"))
     }
@@ -4442,6 +4451,7 @@ impl LifecycleService for LifecycleServiceImplementation {
     async fn resize_disk(
         &self,
         request: proto::ResizeDiskRequest,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
         let meta = self.meta_from_request(request.meta)?;
         let node_id = Self::parse_node_id(request.node_id)?;
@@ -4461,7 +4471,7 @@ impl LifecycleService for LifecycleServiceImplementation {
             )
             .await?;
 
-        self.accept_operation(&operation_id).await?;
+        self.accept_operation_adopted(&operation_id, audit).await?;
 
         Ok(Self::ok_ack(&operation_id, "resize disk accepted"))
     }
@@ -4529,6 +4539,7 @@ impl LifecycleService for LifecycleServiceImplementation {
     async fn coredump_vm(
         &self,
         request: proto::CoredumpVmRequest,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
         let meta = self.meta_from_request(request.meta)?;
         let node_id = Self::parse_node_id(request.node_id)?;
@@ -4584,7 +4595,7 @@ impl LifecycleService for LifecycleServiceImplementation {
         self.backfill_dispatch_payload(&operation_id, operation_created, &request.destination)
             .await?;
 
-        self.accept_operation(&operation_id).await?;
+        self.accept_operation_adopted(&operation_id, audit).await?;
 
         Ok(Self::ok_ack(&operation_id, "coredump vm accepted"))
     }
@@ -4592,6 +4603,7 @@ impl LifecycleService for LifecycleServiceImplementation {
     async fn start_network(
         &self,
         request: proto::StartNetworkRequest,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
         let meta = self.meta_from_request(request.meta)?;
         let node_id = Self::parse_node_id(request.node_id)?;
@@ -4608,16 +4620,19 @@ impl LifecycleService for LifecycleServiceImplementation {
             )
             .await?;
 
-        self.persist_intent_and_accept(&operation_id, || async {
+        self.persist_intent_and_accept_adopted(&operation_id, audit, || async {
             self.desired_state_repo
-                .set_network_status(&NetworkStatusPatchInput {
-                    network_id: network_id.clone(),
-                    desired_generation,
-                    desired_status: Some("Active".into()),
-                    requested_by: Self::normalize_requested_by(&meta),
-                    updated_by: None,
-                    requested_unix_ms: Self::now_ms(),
-                })
+                .set_network_status(
+                    &NetworkStatusPatchInput {
+                        network_id: network_id.clone(),
+                        desired_generation,
+                        desired_status: Some("Active".into()),
+                        requested_by: Self::normalize_requested_by(&meta),
+                        updated_by: None,
+                        requested_unix_ms: Self::now_ms(),
+                    },
+                    audit.map(AdoptedAudit::insert),
+                )
                 .await
         })
         .await?;
@@ -4628,6 +4643,7 @@ impl LifecycleService for LifecycleServiceImplementation {
     async fn stop_network(
         &self,
         request: proto::StopNetworkRequest,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
         let meta = self.meta_from_request(request.meta)?;
         let node_id = Self::parse_node_id(request.node_id)?;
@@ -4649,16 +4665,19 @@ impl LifecycleService for LifecycleServiceImplementation {
             )
             .await?;
 
-        self.persist_intent_and_accept(&operation_id, || async {
+        self.persist_intent_and_accept_adopted(&operation_id, audit, || async {
             self.desired_state_repo
-                .set_network_status(&NetworkStatusPatchInput {
-                    network_id: network_id.clone(),
-                    desired_generation,
-                    desired_status: Some("Inactive".into()),
-                    requested_by: Self::normalize_requested_by(&meta),
-                    updated_by: None,
-                    requested_unix_ms: Self::now_ms(),
-                })
+                .set_network_status(
+                    &NetworkStatusPatchInput {
+                        network_id: network_id.clone(),
+                        desired_generation,
+                        desired_status: Some("Inactive".into()),
+                        requested_by: Self::normalize_requested_by(&meta),
+                        updated_by: None,
+                        requested_unix_ms: Self::now_ms(),
+                    },
+                    audit.map(AdoptedAudit::insert),
+                )
                 .await
         })
         .await?;
@@ -4669,6 +4688,7 @@ impl LifecycleService for LifecycleServiceImplementation {
     async fn restart_network(
         &self,
         request: proto::RestartNetworkRequest,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
         let meta = self.meta_from_request(request.meta)?;
         let node_id = Self::parse_node_id(request.node_id)?;
@@ -4685,16 +4705,19 @@ impl LifecycleService for LifecycleServiceImplementation {
             )
             .await?;
 
-        self.persist_intent_and_accept(&operation_id, || async {
+        self.persist_intent_and_accept_adopted(&operation_id, audit, || async {
             self.desired_state_repo
-                .set_network_status(&NetworkStatusPatchInput {
-                    network_id: network_id.clone(),
-                    desired_generation,
-                    desired_status: Some("Restarting".into()),
-                    requested_by: Self::normalize_requested_by(&meta),
-                    updated_by: None,
-                    requested_unix_ms: Self::now_ms(),
-                })
+                .set_network_status(
+                    &NetworkStatusPatchInput {
+                        network_id: network_id.clone(),
+                        desired_generation,
+                        desired_status: Some("Restarting".into()),
+                        requested_by: Self::normalize_requested_by(&meta),
+                        updated_by: None,
+                        requested_unix_ms: Self::now_ms(),
+                    },
+                    audit.map(AdoptedAudit::insert),
+                )
                 .await
         })
         .await?;
@@ -4978,28 +5001,18 @@ impl LifecycleService for LifecycleServiceImplementation {
                 )));
             }
 
-            // `accept_operation` has no status predicate. On the replay path
-            // the orchestrator may claim the row between the guard read and
-            // the write, so condition the update on the states we just
-            // validated; otherwise a Failed/Running row could be resurrected
-            // into Accepted and re-dispatched.
-            let updated = sqlx::query(
-                "UPDATE operations \
-                 SET status = 'Accepted', \
-                     updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', ? / 1000.0, 'unixepoch') \
-                 WHERE operation_id = ? AND status IN ('Pending', 'Accepted')",
-            )
-            .bind(Self::now_ms())
-            .bind(operation_id.as_str())
-            .execute(self.operation_repo.pool())
-            .await
-            .map_err(|e| {
-                ControlPlaneServiceError::Internal(format!(
-                    "failed to re-accept replayed MigrateVm operation {}: {}",
-                    operation_id, e
-                ))
-            })?;
-            if updated.rows_affected() == 0 {
+            // #706: a replay whose operation is still `Pending` performs a
+            // real Pending -> Accepted transition. Route it through the same
+            // atomic accept-if-pending + outbox transaction as a fresh
+            // accept, so a crash after the transition cannot leave an
+            // accepted operation without audit evidence. An already-Accepted
+            // replay is a pure no-op (accepted=true, enqueued=false):
+            // `accept_if_pending_adopted` pre-reads the status inside its
+            // transaction and the middleware records that request directly
+            // without claiming a second outbox row. A row that changed to a
+            // terminal/running state after our validation reports false.
+            let accepted = self.accept_operation_adopted(&operation_id, audit).await?;
+            if !accepted {
                 return Err(ControlPlaneServiceError::Conflict(format!(
                     "operation {} changed state while being replayed",
                     operation_id
@@ -5007,10 +5020,7 @@ impl LifecycleService for LifecycleServiceImplementation {
             }
         } else {
             // #706: a fresh migration accepts its operation and enqueues the
-            // evidence row in one transaction. The replay branch above is a
-            // guarded re-accept of an already-journaled operation; it writes
-            // no new audit-coupled state, so the middleware records the
-            // replay request directly.
+            // evidence row in one transaction.
             self.accept_operation_adopted(&operation_id, audit).await?;
         }
 
@@ -5020,6 +5030,7 @@ impl LifecycleService for LifecycleServiceImplementation {
     async fn update_overlay(
         &self,
         request: proto::UpdateOverlayRequest,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
         let meta = self.meta_from_request(request.meta)?;
         let node_id = Self::parse_node_id(request.node_id)?;
@@ -5037,7 +5048,7 @@ impl LifecycleService for LifecycleServiceImplementation {
             )
             .await?;
 
-        self.accept_operation(&operation_id).await?;
+        self.accept_operation_adopted(&operation_id, audit).await?;
 
         Ok(Self::ok_ack(&operation_id, "update overlay accepted"))
     }
@@ -5045,6 +5056,7 @@ impl LifecycleService for LifecycleServiceImplementation {
     async fn send_gratuitous_arp(
         &self,
         request: proto::SendGratuitousArpRequest,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
         let meta = self.meta_from_request(request.meta)?;
         let node_id = Self::parse_node_id(request.node_id)?;
@@ -5062,7 +5074,7 @@ impl LifecycleService for LifecycleServiceImplementation {
             )
             .await?;
 
-        self.accept_operation(&operation_id).await?;
+        self.accept_operation_adopted(&operation_id, audit).await?;
 
         Ok(Self::ok_ack(&operation_id, "send gratuitous arp accepted"))
     }
@@ -5178,6 +5190,7 @@ impl LifecycleService for LifecycleServiceImplementation {
         &self,
         volume_id: &str,
         requested_by: &str,
+        audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<ReclaimCloneTargetReport, ControlPlaneServiceError> {
         if volume_id.trim().is_empty() {
             return Err(ControlPlaneServiceError::InvalidArgument(
@@ -5268,21 +5281,36 @@ impl LifecycleService for LifecycleServiceImplementation {
         } else {
             requested_by
         };
+        // The adapter pre-stamps this operation id on the audit ticket before
+        // the outbox insert is built, so the durability journal row and the
+        // audit outbox row share one transaction and one join key. Direct
+        // service calls without an audit handle still mint their own id.
+        let pre_minted_operation_id = audit
+            .and_then(|a| a.insert().payload.operation_id.clone())
+            .filter(|id| !id.trim().is_empty());
         let outcome = self
             .operation_repo
-            .complete_reclaimed_clone_target(&ReclaimCloneTarget {
-                volume_id,
-                source_volume_id: &candidate.source_volume_id,
-                clone_operation_id: &candidate.clone_operation_id,
-                desired_generation,
-                actor,
-                now_unix_ms: Self::now_ms(),
-            })
+            .complete_reclaimed_clone_target_with_audit(
+                &ReclaimCloneTarget {
+                    volume_id,
+                    source_volume_id: &candidate.source_volume_id,
+                    clone_operation_id: &candidate.clone_operation_id,
+                    desired_generation,
+                    actor,
+                    now_unix_ms: Self::now_ms(),
+                    audit_operation_id: pre_minted_operation_id.as_deref(),
+                },
+                audit.map(|a| a.insert()),
+            )
             .await?;
         match outcome {
             ReclaimCloneTargetOutcome::Reclaimed {
                 audit_operation_id,
-            } => Ok(ReclaimCloneTargetReport {
+            } => {
+                if let Some(audit) = audit {
+                    audit.mark_committed();
+                }
+                Ok(ReclaimCloneTargetReport {
                 volume_id: volume_id.to_string(),
                 node_id,
                 backend_class,
@@ -5291,7 +5319,8 @@ impl LifecycleService for LifecycleServiceImplementation {
                 part_in_flight: probe.part_in_flight,
                 size_bytes: probe.size_bytes,
                 reclaim_operation_id: audit_operation_id,
-            }),
+                })
+            }
             ReclaimCloneTargetOutcome::Retained(reason) => {
                 Err(ControlPlaneServiceError::Conflict(format!(
                     "refusing to reclaim clone target {volume_id}: store guard retained it ({reason:?})"

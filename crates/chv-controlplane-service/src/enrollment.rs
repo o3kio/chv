@@ -403,6 +403,53 @@ impl EnrollmentServiceImplementation {
     }
 }
 
+fn enrollment_token_refusal(
+    node_id: &NodeId,
+    validation: BootstrapTokenValidation,
+) -> ControlPlaneServiceError {
+    match validation {
+        BootstrapTokenValidation::Invalid | BootstrapTokenValidation::Expired => {
+            ControlPlaneServiceError::PermissionDenied(format!(
+                "ENROLLMENT_TOKEN_INVALID: bootstrap token is unknown, expired, or already \
+                 used; nothing was enrolled for node {node_id}"
+            ))
+        }
+        BootstrapTokenValidation::AlreadyUsed {
+            consumed_by_node_id,
+        } => {
+            // A different (bound) identity presenting someone else's
+            // consumed token is a reuse attempt, not a typo. A NULL
+            // consumer cannot prove a different identity (pre-0090 row),
+            // so it stays INVALID rather than making an unprovable claim.
+            let reused = consumed_by_node_id
+                .as_deref()
+                .is_some_and(|consumer| consumer != node_id.as_str());
+            if reused {
+                tracing::warn!(
+                    node_id = %node_id,
+                    consumed_by = consumed_by_node_id.as_deref().unwrap_or("unknown"),
+                    "bootstrap token reused by a different node identity"
+                );
+                return ControlPlaneServiceError::PermissionDenied(format!(
+                    "ENROLLMENT_TOKEN_REUSED: bootstrap token was already consumed by a \
+                     different node identity; nothing was enrolled for node {node_id}"
+                ));
+            }
+            ControlPlaneServiceError::PermissionDenied(format!(
+                "ENROLLMENT_TOKEN_INVALID: bootstrap token is unknown, expired, or already \
+                 used; nothing was enrolled for node {node_id}"
+            ))
+        }
+        BootstrapTokenValidation::Valid => {
+            // The store returns `Committed` for a valid token; reaching this
+            // arm is an internal invariant violation, never a silent success.
+            ControlPlaneServiceError::Internal(
+                "enrollment token validation returned Valid without committing".into(),
+            )
+        }
+    }
+}
+
 use chv_controlplane_types::constants::{
     COMPONENT_AGENT, SOURCE_ENROLLMENT, STATUS_OK, SUMMARY_BOOTSTRAP_REPORTED,
     SUMMARY_CERT_ROTATED, SUMMARY_NODE_ENROLLED,
@@ -447,55 +494,18 @@ impl EnrollmentService for EnrollmentServiceImplementation {
         let endpoint = reported_endpoint(&inventory, &node_id)?;
         self.ensure_multi_host_tcp_advertisement(&node_id, &endpoint)?;
 
-        // Prepare the per-node credential before consuming the one-time token:
-        // an unavailable encryption key must fail closed without burning the
-        // token or minting certificates (#1054).
+        // Prepare the per-node credential before consuming the one-time token
+        // or minting certificates: an unavailable encryption key must fail
+        // closed without burning the token or minting certificates (#1054).
         let prepared_credential = self.prepare_node_credential(&node_id)?;
 
-        // One-time bootstrap tokens are consumed here, before any certificate
-        // is minted. The store records the consumer so the §8 error table can
-        // distinguish a generic invalid/expired/consumed token from a consumed
-        // token presented by *another* node identity. The inventory node id is
-        // the identity the server shim already bound to the mTLS peer (or the
-        // asserted id in insecure/dev mode).
-        match self
-            .token_repo
-            .validate_and_consume(&request.bootstrap_token, node_id.as_str())
-            .await?
-        {
+        // Preflight the bootstrap token before minting key material. This
+        // read is advisory only: the authoritative validate-and-consume runs
+        // inside the enrollment transaction below, so a concurrent consumer
+        // still wins the race and nothing is left behind.
+        match self.token_repo.validate(&request.bootstrap_token).await? {
             BootstrapTokenValidation::Valid => {}
-            BootstrapTokenValidation::Invalid | BootstrapTokenValidation::Expired => {
-                return Err(ControlPlaneServiceError::PermissionDenied(format!(
-                    "ENROLLMENT_TOKEN_INVALID: bootstrap token is unknown, expired, or already \
-                     used; nothing was enrolled for node {node_id}"
-                )));
-            }
-            BootstrapTokenValidation::AlreadyUsed {
-                consumed_by_node_id,
-            } => {
-                // A different (bound) identity presenting someone else's
-                // consumed token is a reuse attempt, not a typo. A NULL
-                // consumer cannot prove a different identity (pre-0090 row),
-                // so it stays INVALID rather than making an unprovable claim.
-                let reused = consumed_by_node_id
-                    .as_deref()
-                    .is_some_and(|consumer| consumer != node_id.as_str());
-                if reused {
-                    tracing::warn!(
-                        node_id = %node_id,
-                        consumed_by = consumed_by_node_id.as_deref().unwrap_or("unknown"),
-                        "bootstrap token reused by a different node identity"
-                    );
-                    return Err(ControlPlaneServiceError::PermissionDenied(format!(
-                        "ENROLLMENT_TOKEN_REUSED: bootstrap token was already consumed by a \
-                         different node identity; nothing was enrolled for node {node_id}"
-                    )));
-                }
-                return Err(ControlPlaneServiceError::PermissionDenied(format!(
-                    "ENROLLMENT_TOKEN_INVALID: bootstrap token is unknown, expired, or already \
-                     used; nothing was enrolled for node {node_id}"
-                )));
-            }
+            rejected => return Err(enrollment_token_refusal(&node_id, rejected)),
         }
 
         let advertise_addr = enrollment_advertise_addr(&endpoint)?;
@@ -515,189 +525,154 @@ impl EnrollmentService for EnrollmentServiceImplementation {
 
         let now = self.now_ms();
 
-        // Persist node and, atomically with it, the per-node agent credential.
-        let issued_credential = self
-            .node_repo
-            .upsert_node_with_credential(
-                &NodeUpsertInput {
-                    node_id: node_id.clone(),
-                    hostname: inventory.hostname.clone(),
-                    display_name: inventory.hostname.clone(),
-                    certificate_serial: Some(identities.client.serial.clone()),
-                    server_certificate_serial: Some(identities.server.serial.clone()),
-                    agent_version: Some(versions.chv_agent_version.clone()),
-                    control_plane_version: Some(env!("CARGO_PKG_VERSION").to_string()),
-                    agent_transport: endpoint.transport,
-                    agent_grpc_address: endpoint.address.clone(),
-                    agent_grpc_port: endpoint.port,
-                    agent_advertise_addr: endpoint.advertise_addr.clone(),
-                    enrolled_unix_ms: now,
-                    last_seen_unix_ms: now,
-                },
-                prepared_credential.as_ref(),
-            )
-            .await?;
+        let node_input = NodeUpsertInput {
+            node_id: node_id.clone(),
+            hostname: inventory.hostname.clone(),
+            display_name: inventory.hostname.clone(),
+            certificate_serial: Some(identities.client.serial.clone()),
+            server_certificate_serial: Some(identities.server.serial.clone()),
+            agent_version: Some(versions.chv_agent_version.clone()),
+            control_plane_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+            agent_transport: endpoint.transport,
+            agent_grpc_address: endpoint.address.clone(),
+            agent_grpc_port: endpoint.port,
+            agent_advertise_addr: endpoint.advertise_addr.clone(),
+            enrolled_unix_ms: now,
+            last_seen_unix_ms: now,
+        };
 
-        // Persist inventory
-        self.node_repo
-            .upsert_inventory(&NodeInventoryInput {
-                node_id: node_id.clone(),
-                architecture: inventory.architecture.clone(),
-                kernel_version: None,
-                os_release: None,
-                cpu_count: inventory.cpu_threads as i32,
-                memory_bytes: inventory.memory_bytes as i64,
-                disk_bytes: None,
-                cloud_hypervisor_version: Some(versions.cloud_hypervisor_version.clone()),
-                chv_agent_version: Some(versions.chv_agent_version.clone()),
-                chv_stord_version: Some(versions.chv_stord_version.clone()),
-                chv_nwd_version: Some(versions.chv_nwd_version.clone()),
-                host_bundle_version: Some(versions.host_bundle_version.clone()),
-                inventory_status: Some(SOURCE_ENROLLMENT.into()),
-                storage_classes: if inventory.storage_classes.is_empty() {
-                    None
-                } else {
-                    Some(
-                        serde_json::to_value(&inventory.storage_classes).map_err(|e| {
-                            ControlPlaneServiceError::Internal(format!(
-                                "failed to serialize storage_classes: {}",
-                                e
-                            ))
-                        })?,
-                    )
-                },
-                network_capabilities: if inventory.network_capabilities.is_empty() {
-                    None
-                } else {
-                    Some(
-                        serde_json::to_value(&inventory.network_capabilities).map_err(|e| {
-                            ControlPlaneServiceError::Internal(format!(
-                                "failed to serialize network_capabilities: {}",
-                                e
-                            ))
-                        })?,
-                    )
-                },
-                labels: if inventory.labels.is_empty() {
-                    None
-                } else {
-                    Some(serde_json::to_value(&inventory.labels).map_err(|e| {
-                        ControlPlaneServiceError::Internal(format!(
-                            "failed to serialize labels: {}",
-                            e
-                        ))
-                    })?)
-                },
-                hypervisor_capabilities: if inventory.hypervisor_capabilities.is_empty() {
-                    None
-                } else {
-                    Some(
-                        serde_json::to_value(&inventory.hypervisor_capabilities).map_err(|e| {
-                            ControlPlaneServiceError::Internal(format!(
-                                "failed to serialize hypervisor_capabilities: {}",
-                                e
-                            ))
-                        })?,
-                    )
-                },
-                // #378: the authority mode rides the enrollment inventory
-                // (first contact) and is re-reported on every periodic
-                // inventory cycle.
-                authority_mode: crate::inventory::authority_mode_text(inventory.authority_mode),
-                legacy_copy_replay_v1: inventory.legacy_copy_replay_v1,
-                agent_transport: endpoint.transport,
-                agent_grpc_address: endpoint.address,
-                agent_grpc_port: endpoint.port,
-                agent_advertise_addr: endpoint.advertise_addr,
-                reported_unix_ms: now,
+        let storage_classes = if inventory.storage_classes.is_empty() {
+            None
+        } else {
+            Some(
+                serde_json::to_value(&inventory.storage_classes).map_err(|e| {
+                    ControlPlaneServiceError::Internal(format!(
+                        "failed to serialize storage_classes: {}",
+                        e
+                    ))
+                })?,
+            )
+        };
+        let network_capabilities = if inventory.network_capabilities.is_empty() {
+            None
+        } else {
+            Some(
+                serde_json::to_value(&inventory.network_capabilities).map_err(|e| {
+                    ControlPlaneServiceError::Internal(format!(
+                        "failed to serialize network_capabilities: {}",
+                        e
+                    ))
+                })?,
+            )
+        };
+        let labels = if inventory.labels.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_value(&inventory.labels).map_err(|e| {
+                ControlPlaneServiceError::Internal(format!("failed to serialize labels: {}", e))
+            })?)
+        };
+        let hypervisor_capabilities = if inventory.hypervisor_capabilities.is_empty() {
+            None
+        } else {
+            Some(
+                serde_json::to_value(&inventory.hypervisor_capabilities).map_err(|e| {
+                    ControlPlaneServiceError::Internal(format!(
+                        "failed to serialize hypervisor_capabilities: {}",
+                        e
+                    ))
+                })?,
+            )
+        };
+
+        let inventory_input = NodeInventoryInput {
+            node_id: node_id.clone(),
+            architecture: inventory.architecture.clone(),
+            kernel_version: None,
+            os_release: None,
+            cpu_count: inventory.cpu_threads as i32,
+            memory_bytes: inventory.memory_bytes as i64,
+            disk_bytes: None,
+            cloud_hypervisor_version: Some(versions.cloud_hypervisor_version.clone()),
+            chv_agent_version: Some(versions.chv_agent_version.clone()),
+            chv_stord_version: Some(versions.chv_stord_version.clone()),
+            chv_nwd_version: Some(versions.chv_nwd_version.clone()),
+            host_bundle_version: Some(versions.host_bundle_version.clone()),
+            inventory_status: Some(SOURCE_ENROLLMENT.into()),
+            storage_classes,
+            network_capabilities,
+            labels,
+            hypervisor_capabilities,
+            // #378: the authority mode rides the enrollment inventory
+            // (first contact) and is re-reported on every periodic
+            // inventory cycle.
+            authority_mode: crate::inventory::authority_mode_text(inventory.authority_mode),
+            legacy_copy_replay_v1: inventory.legacy_copy_replay_v1,
+            agent_transport: endpoint.transport,
+            agent_grpc_address: endpoint.address.clone(),
+            agent_grpc_port: endpoint.port,
+            agent_advertise_addr: endpoint.advertise_addr.clone(),
+            reported_unix_ms: now,
+        };
+
+        let version_input = NodeVersionInput {
+            node_id: node_id.clone(),
+            component_name: COMPONENT_AGENT.into(),
+            version: versions.chv_agent_version,
+            source: Some(SOURCE_ENROLLMENT.into()),
+            reported_unix_ms: now,
+        };
+
+        let underlay_endpoint = peer_addr.map(derive_underlay_endpoint);
+        let fabric_identity = if inventory.wireguard_public_key.is_empty() {
+            None
+        } else {
+            Some(chv_controlplane_store::FabricIdentityCommit {
+                public_key: &inventory.wireguard_public_key,
+                underlay_mtu: inventory.underlay_mtu,
+                underlay_endpoint: underlay_endpoint.as_deref(),
             })
-            .await?;
+        };
 
-        // Register versions as history
-        //
-        // #706: the audit-outbox row rides the **final** fail-closed write
-        // of the enrollment sequence so evidence and mutation share one
-        // commit. A node that reports a fabric identity finishes on
-        // `register_fabric_identity`; a node that does not finishes here
-        // (the legacy VTEP upsert that follows is best-effort and can never
-        // fail the RPC). Everything earlier — token consumption, the node
-        // row, the inventory row — commits separately: a crash mid-sequence
-        // still leaves a partially applied enrollment with no outbox row.
-        // That is the documented residual risk for this RPC (see
-        // `docs/specs/component/audit-log.md`); folding enrollment into one
-        // transaction is a follow-up, not part of this change.
-        let reports_fabric_identity = !inventory.wireguard_public_key.is_empty();
-        let version_audit = if reports_fabric_identity { None } else { audit };
-        let fabric_audit = if reports_fabric_identity { audit } else { None };
+        let commit = chv_controlplane_store::EnrollmentCommit {
+            token: &request.bootstrap_token,
+            node_id: node_id.as_str(),
+            node: &node_input,
+            prepared_credential: prepared_credential.as_ref(),
+            inventory: &inventory_input,
+            version: &version_input,
+            vtep_ip: if inventory.vtep_ip.is_empty() {
+                None
+            } else {
+                Some(inventory.vtep_ip.as_str())
+            },
+            fabric_identity,
+        };
 
-        self.node_repo
-            .append_version(
-                &NodeVersionInput {
-                    node_id: node_id.clone(),
-                    component_name: COMPONENT_AGENT.into(),
-                    version: versions.chv_agent_version,
-                    source: Some(SOURCE_ENROLLMENT.into()),
-                    reported_unix_ms: now,
-                },
-                version_audit.map(AdoptedAudit::insert),
-            )
-            .await?;
-        if let Some(audit) = version_audit {
-            audit.mark_committed();
-        }
-
-        // Register VTEP for overlay networking
-        if !inventory.vtep_ip.is_empty() {
-            if let Err(e) = self
-                .vtep_repo
-                .register_vtep(
-                    node_id.as_str(),
-                    &inventory.vtep_ip,
-                    4789, // default VXLAN port
-                )
-                .await
-            {
-                tracing::warn!(node_id = %node_id, error = %e, "failed to register VTEP during enrollment");
+        // #706 / #1056: token consumption, node + inventory + version +
+        // optional VTEP/fabric writes, and the audit-outbox row commit in one
+        // transaction. The outbox enqueue is the last fallible statement, so
+        // a crash before the dispatcher still leaves pending evidence and
+        // every state write rolls back if the evidence cannot be recorded.
+        let issued_credential = match chv_controlplane_store::commit_enrollment(
+            &self.node_repo,
+            &self.token_repo,
+            &self.vtep_repo,
+            &commit,
+            audit.map(AdoptedAudit::insert),
+        )
+        .await?
+        {
+            chv_controlplane_store::EnrollmentCommitOutcome::Committed { node_credential } => {
+                if let Some(audit) = audit {
+                    audit.mark_committed();
+                }
+                node_credential
             }
-        }
-
-        // Register the node's fabric identity (ADR-021 §5). Unlike the
-        // legacy VTEP registration above, this fails closed: a node whose
-        // reported identity cannot be persisted must not be treated as
-        // enrolled, or the fabric plan compiler would later fail on a node
-        // the control plane believes it knows. Only the public key is
-        // transported (never private key material).
-        if !inventory.wireguard_public_key.is_empty() {
-            self.vtep_repo
-                .register_fabric_identity(
-                    node_id.as_str(),
-                    &inventory.wireguard_public_key,
-                    inventory.underlay_mtu,
-                    // The enrollment request carries no explicit underlay
-                    // endpoint, so derive one from the transport-level peer
-                    // address the control plane actually observed, pinned to
-                    // the fabric WireGuard port. First registration wins at
-                    // the store layer, so a re-enrollment through a
-                    // different address does not rotate the endpoint. NAT /
-                    // LB / proxy caveat: behind NAT this is the NAT's
-                    // mapped address — usually exactly what remote peers
-                    // must dial — but a NAT, load balancer, or proxy that
-                    // maps the gRPC connection differently from the node's
-                    // WireGuard listener yields an unreachable endpoint; in
-                    // particular, nodes enrolled through one shared
-                    // LB/proxy all appear behind the proxy's address, which
-                    // then gets pinned at first registration (every node
-                    // behind it would dial the proxy). The fabric plan
-                    // compiler surfaces unreachable peers (fail closed)
-                    // instead of guessing.
-                    peer_addr.map(derive_underlay_endpoint).as_deref(),
-                    fabric_audit.map(AdoptedAudit::insert),
-                )
-                .await?;
-            if let Some(audit) = fabric_audit {
-                audit.mark_committed();
+            chv_controlplane_store::EnrollmentCommitOutcome::TokenRejected(validation) => {
+                return Err(enrollment_token_refusal(&node_id, validation));
             }
-        }
+        };
 
         Ok(proto::EnrollmentResponse {
             result: Some(proto::ResultMeta {

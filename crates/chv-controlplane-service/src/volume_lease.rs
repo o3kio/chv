@@ -273,9 +273,9 @@ impl From<VolumeLeaseError> for ControlPlaneServiceError {
             }
             // Corruption and database failures log through the Status mapping
             // and never leak SQL details to the caller.
-            VolumeLeaseError::Corrupt { .. } | VolumeLeaseError::Database(_) => {
-                ControlPlaneServiceError::Internal(error.to_string())
-            }
+            VolumeLeaseError::Corrupt { .. }
+            | VolumeLeaseError::Database(_)
+            | VolumeLeaseError::Audit(_) => ControlPlaneServiceError::Internal(error.to_string()),
         }
     }
 }
