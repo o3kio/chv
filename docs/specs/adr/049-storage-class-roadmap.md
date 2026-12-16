@@ -81,9 +81,11 @@ identified separately rather than transferred into rc.18 evidence:
 | `ceph` | `legacy-stord` | **[CODE-SUPPORTED, UNQUALIFIED]**. Adapter code exists; `destroy()` refuses rather than reclaiming nothing (`crates/chv-stord-backends/src/ceph.rs:487-500`). Not a supported tenant class. |
 | Volvisor classes | `volvisor` | **[DESIGN-ONLY]**. ADR-028 selects the authority; runtime integration is pending and no Volvisor-backed class is production-supported. |
 
-`docs/release/current-status.md` remains the release-status source of truth.
-A newer artifact does not inherit rc.18's evidence, and this ADR does not
-transfer evidence between candidates.
+[`docs/release/status.yaml`](../../release/status.yaml) is the
+machine-readable release-status source of truth; the
+[`docs/release/current-status.md`](../../release/current-status.md) page carries
+the human evidence narrative. A newer artifact does not inherit rc.18's
+evidence, and this ADR does not transfer evidence between candidates.
 
 ## Decision
 

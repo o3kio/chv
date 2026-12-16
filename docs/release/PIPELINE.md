@@ -144,6 +144,7 @@ change (never merge the release branch wholesale).
 | Changelog | `CHANGELOG.md` | Keep a Changelog format |
 | Git tag | `vX.Y.Z` or `vX.Y.Z-rc.N` | Must match `VERSION`; must be cut from the frozen release branch |
 | Release branch | `release/<major>.<minor>` (e.g. `release/0.4`) | Frozen source for RC/stable tags; product work stays on `main` |
+| Current release/capability status | `docs/release/status.yaml` | Controlled YAML; rendered/checked by `scripts/check-release-status.py` |
 
 **Rule:** All 5 binary crates (`chv-controlplane`, `chv-agent`, `chv-stord`, `chv-nwd`, `chvctl`) share the same version. CI validates this.
 

@@ -1,0 +1,302 @@
+# CHV release and capability status — machine-readable source of truth (#1048).
+#
+# This file owns the current release facts and per-capability tiers. Long
+# per-RC history belongs in docs/release/history.md, not here or in §7.
+#
+# Generated blocks in the consumer documents below are checked by
+# `python3 -B scripts/check-release-status.py --check` (CI docs job and
+# `make docs-check`). After editing this file, refresh the blocks with
+# `python3 -B scripts/check-release-status.py --write`.
+#
+# Schema summary:
+#   schema             integer schema version (currently 1)
+#   last_updated       ISO date of this status snapshot
+#   consumers          repo-relative docs and the generated block names they contain
+#   release            stable, latest candidate (+ tag commit), stable target
+#   frozen_release_branch  #1046 frozen branch name, cut state, cut point, policy note
+#   stage_c_window     current Stage C window state and date facts
+#   support_matrix     current artifact-specific matrix and historical links
+#   tier_legend        definitions for every allowed capability tier
+#   capabilities       §7 supported-envelope rows: dimension, tier, statement, source
+#   readme_status      summary rows rendered into the README status table
+#
+# Capability `source` and capability `statement` links are relative to
+# docs/DEPLOYMENT-ARCHITECTURE.md (the §7 consumer). The checker also resolves
+# the support-matrix paths against the repository root.
+
+schema: 1
+last_updated: "2026-12-16"
+
+consumers:
+  - path: README.md
+    blocks:
+      - readme-install-pin
+      - readme-pin-note
+      - readme-status-table
+  - path: docs/release/current-status.md
+    blocks:
+      - current-status-at-a-glance
+      - current-status-install
+  - path: docs/DEPLOYMENT-ARCHITECTURE.md
+    blocks:
+      - deployment-supported-envelope
+      - deployment-current-status
+
+release:
+  stable:
+    version: "v0.3.0"
+    released_on: "2026-10-04"
+    latest_url: "https://github.com/o3kio/chv/releases/latest"
+    install_note: >-
+      it predates the binary-served Web UI and the proxy-only nginx shape
+  candidate:
+    version: "v0.4.0-rc.19"
+    published_at: "2026-12-14T15:39:30Z"
+    published_date: "2026-12-14"
+    tag_commit: "8d7b3a94f4790c0a48318d865cd76097b45871ca"
+    tag_commit_short: "8d7b3a94"
+    release_url: "https://github.com/o3kio/chv/releases/tag/v0.4.0-rc.19"
+    prerelease: true
+    superseded_as_stable_base: true
+    supersede_note: >-
+      by the Phase 1 product merges below
+    install_caveat: >-
+      It also has the disclosed create-path defect
+      [#1036](https://github.com/o3kio/chv/issues/1036).
+    qualification:
+      qualified: false
+      exact_tag_real_kvm_6_of_6: not-run
+      fresh_host_4_of_4: passed-locally-at-tag
+  stable_target:
+    version: "v0.4.0"
+    tagged: false
+    next_candidate: "v0.4.0-rc.20"
+    next_candidate_cut: false
+    requirements: >-
+      a cut stable-base candidate line, exact-tag real-KVM 6/6 and fresh-host
+      4/4 on that tag, its support matrix, a completed 21–30 day Stage C window
+      opened by a clean install of that artifact, and the stable promotion gate
+      (including the second-custodian key recovery)
+
+frozen_release_branch:
+  name: "release/0.4"
+  cut: false
+  cut_from: "prepared `v0.4.0-rc.20` candidate commit"
+  note: >-
+    RC/stable tags, `check-rc-drift`, the exact-tag lanes, and the support
+    matrix target `release/0.4`; cluster-1.0 / E-epic work continues on
+    `main` without invalidating the Stage C window. Only blocker-class fixes
+    and explicitly classified lane-only cosmetic/docs changes are backported
+    with an explicit window-restart decision.
+
+stage_c_window:
+  candidate: "v0.4.0-rc.19"
+  state: invalidated
+  opened_at: "2026-12-14T15:54:49Z"
+  ended_on: "2026-12-14"
+  reason: >-
+    The first Phase 1 product merge invalidated the window before completion
+    (recorded 2026-12-15).
+  next: >-
+    A new 21–30 day window must open on the rc.20 line with a clean install of
+    that artifact.
+
+support_matrix:
+  current:
+    path: docs/release/v0.4.0-rc.18-support-matrix.md
+    title: "v0.4.0-rc.18"
+    published_on: "2026-12-12"
+    covers_candidate: "v0.4.0-rc.18"
+    covers_latest_candidate: false
+    is_qualification: false
+    note: >-
+      It describes the rc.18 artifact only; there is **no rc.19 or rc.20
+      support matrix yet**.
+  historical:
+    - path: docs/release/v0.4.0-rc.8-support-matrix.md
+      title: "v0.4.0-rc.8"
+      note: "Historical record for the rc.8 artifact."
+
+tier_legend:
+  CODE-SUPPORTED:
+    label: "[CODE-SUPPORTED, UNQUALIFIED]"
+    meaning: >-
+      Code exists and is wired, but no qualified path exercises it. Lab
+      evidence does not promote the tier or create a supported profile.
+  CI-VERIFIED:
+    label: "[CI-VERIFIED]"
+    meaning: >-
+      Repository CI proves the contract at non-privileged tiers (package
+      build, smoke, and lifecycle tests).
+  CONTAINER-VERIFIED:
+    label: "[CONTAINER-VERIFIED]"
+    meaning: >-
+      A clean-container/nspawn leg proves the packaging/systemd/installer
+      contract, not host-level behavior. Not KVM or bare-metal evidence.
+  KVM-VERIFIED:
+    label: "[QUALIFIED — KVM-VERIFIED]"
+    meaning: >-
+      Behavior proven on the real KVM host, in-stack, with forbidden-outcome
+      assertions; single host only. Does not by itself complete field
+      qualification.
+  MULTI-HOST-VERIFIED:
+    label: "[MULTI-HOST-VERIFIED]"
+    meaning: >-
+      Reserved for multi-host qualification evidence; unprovable on the
+      current single-host qualification infrastructure and not claimed by any
+      current capability.
+  DESIGN-ONLY:
+    label: "[DESIGN-ONLY]"
+    meaning: >-
+      An accepted design (ADR) defines the capability; it is not qualified or
+      supported and may not be implemented end-to-end.
+  UNSUPPORTED:
+    label: "[UNSUPPORTED/ABSENT]"
+    meaning: >-
+      No support exists or the capability is explicitly fenced; stated as an
+      explicit non-claim.
+
+capabilities:
+  - id: host-count
+    dimension: Host count
+    tier: KVM-VERIFIED
+    statement: >-
+      **Single host for the qualified/supported envelope.** All qualification
+      evidence is single-host (nested KVM on the shared qualification host).
+      Multi-host transport is lab-exercised only and is not qualified or
+      supported (see Multi-host).
+    source: >-
+      Declaration §5; m4.9 §3; [nightly note](evidence/production-readiness/v0.3.0-rc1/04-real-host-qualification/nightly-kvm-2026-11-04.md) §2
+  - id: vmm
+    dimension: VMM
+    tier: KVM-VERIFIED
+    statement: >-
+      Cloud Hypervisor only, pinned **v53.0** (installer digest-verifies the
+      qualified assets). The upstream silent serial-manager thread-death defect
+      is contained, not cured; re-verify at every Cloud Hypervisor upgrade.
+    source: >-
+      Declaration §3; m4.9 §3; [v53.0 campaign](evidence/vmm-requalification/v53.0/README.md); #448 leg 02
+  - id: architecture-os
+    dimension: Architecture / OS
+    tier: KVM-VERIFIED
+    statement: >-
+      Linux x86_64; `.deb` packages are qualified on Ubuntu noble amd64.
+      `.rpm` packages are built and lifecycle-tested but not exercised
+      end-to-end on a real host. arm64 is not supported.
+    source: >-
+      Declaration §3; m4.2; declaration §10
+  - id: network-profile
+    dimension: Network profile
+    tier: KVM-VERIFIED
+    statement: >-
+      Single-host CHV-owned bridge overlay (local bridge + taps) with the nwd
+      host-safety gate. Firewall policy materializes at attach and update;
+      empty rulesets use the DP4 baseline. Multi-host VXLAN fabric is
+      design-only and unproven.
+    source: >-
+      Declaration §3; m4.4; [ADR-021](specs/adr/021-stretched-l2-vxlan-her-wireguard-fabric.md); run 41938443045
+  - id: storage-profiles
+    dimension: Storage profiles
+    tier: KVM-VERIFIED
+    statement: >-
+      **Local file + LVM**, both VM-integrated through per-volume
+      `storage_class` (#379). Ceph RBD and iSCSI are coded but unqualified;
+      `nfs` is interim, single-export, lab-only, and unqualified (ADR-049
+      remains **Proposed — 2026-12-15**, proposed-unratified).
+    source: >-
+      m4.5 §9; [run 41938443045](https://github.com/o3kio/chv/actions/runs/41938443045); [ADR-049](specs/adr/049-storage-class-roadmap.md)
+  - id: migration
+    dimension: Migration
+    tier: KVM-VERIFIED
+    statement: >-
+      **Pause-first stop-the-world is the only operator-facing mode**
+      (#656/#683); live/concurrent-write is rejected. The quiescent-source
+      stord↔stord disk transfer over mTLS is qualified (m4.6); pause-first
+      orchestration is CI-verified but not separately real-KVM-qualified.
+      Multi-host migration is unproven.
+    source: >-
+      m4.6; [live-migration spec](specs/component/live-migration-spec.md); #578/#582
+  - id: lifecycle-authority
+    dimension: Lifecycle authority
+    tier: KVM-VERIFIED
+    statement: >-
+      Exactly one durable CellHV Core authority per node; legacy and
+      control-plane paths are compatibility adapters only.
+    source: >-
+      Declaration §3; prompt-02
+  - id: backup-restore
+    dimension: Backup/restore
+    tier: UNSUPPORTED
+    statement: >-
+      **Hard-fenced (`501 NOT_IMPLEMENTED`).** No execution engine or restore
+      validation exists; tenant-data backup is the operator's responsibility.
+    source: >-
+      Declaration §3; this document §5 UC-9
+  - id: upgrade
+    dimension: Upgrade
+    tier: CI-VERIFIED
+    statement: >-
+      Package upgrade (deb/rpm) is CI-verified; migrations are forward-only
+      and **downgrade is unsupported**. Rolling node upgrade is absent
+      (ADR-007 is not implemented). Fresh-host install/upgrade/uninstall is
+      container-verified, not bare-metal. Per-RC history is in the
+      [release history](release/history.md).
+    source: >-
+      §6; `scripts/package/lifecycle-{deb,rpm}.sh`; [package contract](release/package-contract.md); [rc history](release/history.md)
+  - id: scale
+    dimension: Scale
+    tier: UNSUPPORTED
+    statement: >-
+      **No concurrency, density, throughput, or requests-per-second claim.**
+      M4.8 numbers are baselines on the qualification host only.
+    source: >-
+      m4.8; m4.9 §3
+  - id: multi-host
+    dimension: Multi-host
+    tier: CODE-SUPPORTED
+    statement: >-
+      **Not a supported deployment profile.** ADR-029 P1 TCP/mTLS transport
+      is implemented and lab-exercised (E01, including a package-installed
+      three-node lane), but it is not `MULTI-HOST-VERIFIED`, field-qualified,
+      or a support claim.
+    source: >-
+      §3.3, §5 UC-6; [ADR-029](specs/adr/029-multi-host-dispatch.md); [E01 three-node lane](evidence/cluster-1.0/2026-12-15-e01-three-node-transport.md)
+  - id: volvisor
+    dimension: Volvisor
+    tier: DESIGN-ONLY
+    statement: >-
+      ADR-028 selects Volvisor as the future storage authority; runtime
+      integration is pending. The qualified storage path remains `chv-stord`.
+    source: >-
+      [ADR-028](specs/adr/028-volvisor-storage-orchestration.md)
+  - id: hardware-minimums
+    dimension: Hardware minimums
+    tier: UNSUPPORTED
+    statement: >-
+      **No qualified minimum.** [DEPLOYMENT.md](DEPLOYMENT.md)'s "Minimum 4
+      cores, 8 GB RAM, 50 GB disk" is an unevidenced recommendation. ADR-011's
+      "approximately 20 nodes" is a design target, not a qualified scale claim.
+    source: >-
+      This document; [DEPLOYMENT.md](DEPLOYMENT.md) Prerequisites; ADR-011
+
+readme_status:
+  deployment: >-
+    Qualified path: one Linux host. Ubuntu 24.04 x86_64/amd64 is qualified;
+    Ubuntu 22.04 amd64 is build-supported. arm64 is not supported.
+  hypervisor: >-
+    Cloud Hypervisor v53.0, with KVM and `/dev/kvm`.
+  networking: >-
+    One seeded network on `10.200.0.0/24` by default, on the single-host
+    CHV-owned bridge/tap profile. `chv-nwd` owns topology; the agent reports
+    network runtime/health into `network_observed_state`
+    ([#794](https://github.com/o3kio/chv/issues/794), fixed by
+    [#829](https://github.com/o3kio/chv/pull/829)). Core-managed generation
+    acknowledgement remains a separate convergence boundary; VLAN and
+    multi-host fabric are outside the qualified profile.
+  unsupported: >-
+    Multi-host transport is **code-supported and lab-exercised**, but
+    multi-host operation is **not qualified or supported**; HA,
+    live/concurrent-write migration, and tenant-data backup/restore are not
+    implemented. Pause-first stop-the-world maintenance migration is the only
+    operator-facing mode; backup/restore is hard-fenced with
+    `501 NOT_IMPLEMENTED`.
