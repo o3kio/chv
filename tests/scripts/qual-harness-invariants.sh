@@ -236,10 +236,10 @@ grep -q 'synchronous refusal' "${QUAL}/m4.6-migration.sh" \
 grep -q 'backend_type\.\*"lvm"' "${QUAL}/m4.5-storage.sh" \
     && pass "m4.5 matches the quoted backend_type log field" \
     || fail "m4.5 greps a log form tracing never emits"
-# A graceful stop of an adopted VMM can fall back to force-kill (#345).
-grep -q 'force-kill fallback' "${QUAL}/m4.3-lifecycle.sh" \
-    && pass "m4.3 records the adopted-VMM force-kill fallback as a warning" \
-    || fail "m4.3 treats the known #345 force-kill fallback as a hard failure"
+# Explicit stop must reap an adopted VMM and assert process absence (#1079).
+grep -q 'assert_no_ch_process "Leg F after explicit stop"' "${QUAL}/m4.3-lifecycle.sh" \
+    && pass "m4.3 requires explicit stop to reap the adopted VMM" \
+    || fail "m4.3 accepts an adopted VMM left alive after explicit stop"
 # m4.4 tap residue must be scoped to this deployment's taps, not the host.
 grep -q 'TAPS_UNDER_TEST' "${QUAL}/m4.4-network.sh" \
     && pass "m4.4 scopes tap residue to the scenario's own taps" \
