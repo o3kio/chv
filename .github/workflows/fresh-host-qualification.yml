@@ -94,6 +94,32 @@ jobs:
 
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7 (pinned 2026-09-30)
+        with:
+          # Full history so the release-branch containment check can prove the
+          # exact tag is on release/<major>.<minor>.
+          fetch-depth: 0
+
+      - name: Verify qualification tag is on frozen release branch
+        # Exact-tag qualification dispatches (--ref vX.Y.Z-rc.N) must name a
+        # tag cut from release/<major>.<minor>, not main. Scheduled/non-tag
+        # runs are unaffected.
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          if [ ! -x ./scripts/release/check-release-branch.sh ]; then
+            echo "::error::${GITHUB_REF_NAME} does not contain scripts/release/check-release-branch.sh (pre-policy tag). Exact-tag qualification must run on a tag cut from release/X.Y."
+            exit 1
+          fi
+          release_branch="$(./scripts/release/check-release-branch.sh name "${GITHUB_REF_NAME}")"
+          # Refresh origin/<release branch> on every run: persistent
+          # self-hosted runners can retain a stale remote-tracking ref, and
+          # containment must use the current remote branch.
+          git fetch --no-tags origin \
+            "+refs/heads/${release_branch}:refs/remotes/origin/${release_branch}"
+          ./scripts/release/check-release-branch.sh check \
+            --version "${GITHUB_REF_NAME}" \
+            --head "${GITHUB_REF_NAME}" \
+            --remote origin
 
       - name: Record runner cargo/rustup homes
         # Root staging through sudo -E must use the runner-owned homes.

@@ -10,8 +10,17 @@ name: Release
 #   - push tags matching v*.*.* or v*.*.*-rc.*
 #   - workflow_dispatch for dry-run builds
 #
+# Release-branch policy (#1046):
+#   - RCs and stable tags are cut from `release/<major>.<minor>`
+#     (v0.4.0 -> `release/0.4`), never from `main`. Product work continues
+#     on `main` without invalidating an open Stage C field window.
+#   - The build job verifies the released tag is contained in that release
+#     branch before packaging/publishing, and the stable drift gate checks
+#     both the tag and its RC base against the same branch.
+#
 # Safety:
 #   - Only tags create releases. Branch pushes do not trigger this workflow.
+#   - Release tags must belong to the frozen release branch for their version.
 #   - Publication requires the full CI quality gate (ci.yml via
 #     workflow_call) plus cargo audit/cargo deny preflight (#650).
 #   - Signing runs in a protected environment with a read-only token and
@@ -157,7 +166,8 @@ jobs:
       # stable tag against the highest rc.N tag for the same version.
       # `ref` pins the build to the tag being released. On a tag push that is
       # the tag itself; a `workflow_dispatch` run that names a version would
-      # otherwise check out and publish the dispatch branch (typically main).
+      # otherwise check out and publish the dispatch branch (a release dry-run
+      # should dispatch from release/<major>.<minor>, not main).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7 (pinned 2026-09-30)
         with:
           ref: ${{ inputs.version || github.ref }}
@@ -245,6 +255,30 @@ jobs:
             exit 1
           fi
 
+      - name: Verify release tag is on frozen release branch
+        # RCs and stable tags are cut from release/<major>.<minor>, never
+        # main. The branch check uses the tagged tree's helper (fail closed if
+        # absent) and only inspects ancestry; it never changes the checked-out
+        # tag or the supply-chain boundary above.
+        if: steps.version.outputs.should_release == 'true'
+        run: |
+          if [ ! -x ./scripts/release/check-release-branch.sh ]; then
+            echo "::error::${VERSION} does not contain scripts/release/check-release-branch.sh (pre-policy tag, or the release-branch check was deleted). Release tags must be cut from release/X.Y; pre-policy tags cannot be re-dispatched through this workflow."
+            exit 1
+          fi
+          release_branch="$(./scripts/release/check-release-branch.sh name "${VERSION}")"
+          # Always refresh origin/<release branch> so a stale remote-tracking
+          # ref cannot satisfy or fail the ancestry check, and pass
+          # --remote origin so the helper prefers the refreshed ref over any
+          # local branch left in the workspace.
+          git fetch --no-tags origin \
+            "+refs/heads/${release_branch}:refs/remotes/origin/${release_branch}"
+          ./scripts/release/check-release-branch.sh check \
+            --version "${VERSION}" \
+            --head "${VERSION}" \
+            --remote origin
+          echo "RELEASE_BRANCH=${release_branch}" >> "$GITHUB_ENV"
+
       - name: Validate changelog
         if: |
           steps.version.outputs.should_release == 'true' &&
@@ -261,7 +295,9 @@ jobs:
         # release candidate, so the published artifact contains exactly the
         # product code every rc lane, post-publication lane, and field day
         # exercised. Product or release-engineering drift means the stable
-        # artifact is unqualified: cut a new rc.N instead of tagging stable.
+        # artifact is unqualified: cut a new rc.N on the frozen release branch
+        # instead of tagging stable. Both the stable tag and the RC base must
+        # be contained in release/<major>.<minor>, not main.
         # See docs/plans/2026-11-05-v0.4.0-field-qualification.md §7 and
         # docs/release/release-process.md ("Promote RC to stable").
         if: |
@@ -276,9 +312,14 @@ jobs:
             echo "::error::${VERSION} has no scripts/check-rc-drift.sh in its tree (it predates the final-RC drift gate, or the gate was deleted in the stable-prep commit). Re-releases of pre-gate stable tags are unsupported; repair assets on the existing release (gh release upload --clobber), or cut and qualify a new rc.N."
             exit 1
           fi
+          if [ -z "${RELEASE_BRANCH:-}" ]; then
+            echo "::error::RELEASE_BRANCH is unset; refusing to run the drift gate without the frozen release-branch target"
+            exit 1
+          fi
           ./scripts/check-rc-drift.sh \
             --base-prefix "v${PKG_VERSION}" \
             --head "${VERSION}" \
+            --release-branch "${RELEASE_BRANCH}" \
             --require-base \
             --strict
 
