@@ -401,33 +401,128 @@ message BlockChunk {
 - A CRC mismatch is **fail-closed, not repaired**: the receiver answers `Ack{ACK_CRC_MISMATCH}` and fails the stream; the sender treats that Ack as `data_loss` and fails the migration. There is no NACK/retransmit protocol (`crates/chv-stord-core/src/migration/receiver.rs`, `migration/sender.rs`)
 - At finalize the sender always carries the versioned full-volume SHA-256 digest (no size cutoff, no per-round checksums), and `verified = false` fails the migration with `data_loss` (issue #392) — per-chunk CRC32 catches corruption *in flight*, the digest catches corruption of the *assembled* volume
 
-## Resumability
+## Resumability and restart recovery
 
-There is none, by design. Migration task state is in-memory only; a stream
-break (peer death, transport error) fails the source task — surfaced as a
-h2/transport error or the 30 s ack timeout, not a hang. A restarted
-destination knows nothing of the killed task, and a re-trigger of the same
-volume hits the `create_new` refusal on the partial receiving volume
-("refusing to truncate"). Recovery is the documented operator step: remove
-the partial destination volume and re-trigger
-(`crates/chv-stord-core/src/migration/task.rs`,
-`crates/chv-stord-backends/src/trait.rs`; demonstrated end-to-end as leg N9
-of the M4.6 qualification).
+**There is no stream or chunk/bitmap resumption**, by design: a retried
+migration is a fresh full protocol pass ending in finalize digest verification.
+What #1057 adds is a durable metadata journal under
+`<runtime_dir>/migrations/` (source records `source-<migration_id>.json`,
+destination records `destination-<volume_id>.json`) written with an atomic
+short target-independent temp sibling + `sync_all` + rename + directory sync
+and an explicit schema version. Journal ids are validated against the actual
+record filename length before any filesystem call — including before the
+destination pre-stat/canonicalize and at the gRPC boundary (clean
+`invalid_argument`, never `ENAMETOOLONG`; `create_destination_intent`
+journal-id validation errors also map to `invalid_argument`). Records hold
+role, peer/volume/handle identity, phase,
+dirty-round/bitmap progress, bytes/digest, destination ownership state, and a
+monotonically increasing generation; they never contain volume bytes or
+authorization tokens. A missing journal directory is the normal
+fresh/pre-journal state; an existing journal directory must be a real
+directory (symlink/non-directory refused) and its `0700` mode is enforced
+(failure to establish it is fatal). Only regular `*.json` entries participate:
+interrupted `.tmp` siblings, non-`.json` files, and non-UTF-8 filenames are
+ignored as strays. A `*.json` entry that is a symlink/non-regular file,
+corrupt, misnamed (filename does not match its embedded id), ambiguous, or
+has an unsupported schema version is a hard startup error rather than
+silently dropped recovery ownership. Journal write failures are surfaced, not
+ignored: failure to persist the initial trigger checkpoint refuses the
+migration; a failed sender checkpoint fails the migration; failure to persist
+`Receiving` aborts and cleans up the attempt; failure to persist `Finalized`
+aborts before sending the verified ack and cleans up; a failed terminal
+source-failure write leaves the last durable checkpoint, which restart
+recovery converts from active to `Failed`; failed cleanup/removal is logged
+and idempotent recovery retries it (including a failed removal of the
+initial trigger record after its checkpoint write failed). Terminal source records (`Completed`/
+`Failed`) are retained (not automatically pruned) so a post-restart status
+poll still reports the outcome; this is a known journal-growth residual (an
+operator may remove an old terminal record once its status is no longer
+needed).
+
+- **Source stord restart mid-transfer**: startup converts every active
+  pre-restart source record to terminal `Failed` with a restart explanation
+  (`needs_vm_pause = false`), persists the next generation, and rehydrates it
+  into the task table. `GetDiskMigrationStatus` therefore reports `Failed`
+  immediately; the agent poll resumes the paused source VM without waiting for
+  the control-plane reaper (terminal records rehydrate as-is so a post-restart
+  status poll still reports the recorded outcome). A restarted source does not
+  pretend a sender is still alive and does not duplicate transfer work.
+- **Destination stord restart mid-receive**: the destination record is
+  written as `Preparing` before `create_receiving_volume` and advanced to
+  `Receiving` only after creation succeeds. On startup, a `Receiving` record
+  (stord provably created the carrier) or `Preparing` record whose pre-create
+  artifact stat proved absence (`preexisting_artifact = Some(false)`) has its
+  partial volume destroyed idempotently and its record removed. `Some(true)`
+  (a pre-existing artifact) is never destroyed. For local-class records the
+  persisted locator must be exactly `{volume_id}.img`, canonically contained
+  under `runtime_dir`, and a regular file if present; absolute, `..`,
+  unexpected, or symlink-escaping locators fail closed before `destroy`.
+  `Finalized` (verified digest persisted before the verified `FinalizeAck`)
+  keeps the volume; the record is removed only after the verified
+  `FinalizeAck` is queued, so a crash before removal leaves a `Finalized`
+  record that recovery clears while keeping the volume, and a crash after
+  removal leaves no record while the volume stays. `Retained` (an explicit
+  CRC/out-of-bounds/finalize-digest fail-closed failure deliberately kept for
+  inspection) keeps both volume and record. An in-doubt `Preparing` intent
+  (`preexisting_artifact = None`, e.g. a backend with no artifact stat or a
+  create-failure race), or a backend whose `destroy` refuses loudly
+  (Ceph/iSCSI), fails startup closed with the record retained and names the
+  manual cleanup step.
+  When a create failure must downgrade `Preparing(Some(false))` to the
+  ambiguous `preexisting_artifact = None` shape and that persistence fails,
+  the stale destructive record is neutralized by removal, or (if removal
+  fails) quarantined by renaming out of the `*.json` recovery set to a
+  non-`.json` `.migration-quarantine-*.stale` stray, with a severe outcome
+  surfaced. If persistence, removal, and quarantine all fail, the stream
+  fails closed with `DESTINATION_CREATE_FAILURE_JOURNAL_UNSAFE` naming the
+  artifact/journal record that must be resolved before restarting stord.
+- **Transport/premature stream abort**: the destination receiver closes the
+  stream and destroys the stord-owned partial receiving volume and journal
+  record, so a killed source does not leave an orphan. Explicit
+  integrity/protocol rejections (CRC mismatch, out-of-bounds chunk, non-verified
+  finalize digest) retain the partial for operator inspection and persist the
+  `Retained` phase so restart does not erase that evidence; the pre-existing
+  retry refusal (`create_new` / pre-create stat) remains the guard against
+  silently truncating it. Ordering is explicit: `Retained` is persisted (or
+  the stale active record is removed) **before** the receiver sends the
+  explicit rejection response (`Ack{ACK_CRC_MISMATCH}` or
+  `FinalizeAck{verified:false}`), and out-of-bounds chunks likewise persist
+  `Retained` (or remove the stale record) before the receiver stream fails
+  (out-of-bounds sends no Ack). A crash immediately after the peer observes a
+  rejection therefore cannot make restart recovery delete the retained
+  partial. If a rejection channel closes after retention, the receiver still
+  keeps the retained (cleanup-off) outcome. `Retained` persistence is attempted
+  with bounded retries; if the write still fails, the receiver removes the
+  stale `Receiving` record as a fail-closed fallback so restart recovery will
+  not destroy the retained partial, surfaces a severe outcome (and appends it
+  to the rejection `FinalizeAck` error message when one is being sent) without
+  claiming retention was persisted, and loses durable `Retained` metadata; if
+  that removal also fails, the severe outcome explicitly states restart
+  recovery may delete the partial and the operator must preserve it before
+  restarting.
+- **Operator recovery for retained/ambiguous/unsupported records**: inspect the
+  named journal record and destination artifact, remove them manually once
+  verified safe, then re-trigger; the new run is a full protocol pass. The
+  CP-side view (reaper, rollback, source-VM resume) is specified in
+  `live-migration-spec.md`. Local detached snapshot/clone/restore/delete
+  resolution after restart is covered in `docs/OPERATIONS.md` (#1003/#1057);
+  non-local or unknown classes retain the #376 cross-restart caveat.
 
 ## Error Handling
 
 | Error | Source Action | Dest Action |
 |---|---|---|
-| Stream disconnect | Task Failed (transport error or 30 s ack timeout) | Releases its backend handle when the stream ends; partial receiving volume is **retained**, not deleted |
-| CRC mismatch | Fails with `data_loss` | Sends `Ack{ACK_CRC_MISMATCH}`, fails the stream |
+| Stream disconnect / premature close | Task Failed (transport error or 30 s ack timeout) | Releases its backend handle, destroys the stord-owned partial receiving volume and journal record (no orphan) |
+| Explicit integrity/protocol rejection (CRC mismatch, out-of-bounds chunk, non-verified finalize) | Fails (fail-closed) | Persists `Retained` (bounded retries; if the write still fails, removes the stale `Receiving` record and surfaces a severe outcome without claiming retention persisted) BEFORE sending any rejection response (out-of-bounds sends no Ack and persists before failing the stream); releases its backend handle and keeps the partial receiving volume for operator inspection |
+| CRC mismatch | Fails with `data_loss` | Persists `Retained` (or removes the stale active record) before sending `Ack{ACK_CRC_MISMATCH}`, then fails/retains the stream |
 | Write error at dest | Fails (stream error) | Fails the stream with an internal error |
-| Receiving volume creation fails (incl. existing partial file) | Handshake fails | Error before `MigrationReady` |
-| Chunk past end of receiving volume | — | `invalid_argument` |
+| Receiving volume creation fails (incl. existing pre-existing file) | Handshake fails | Existing artifact is refused before any intent/create (`create_new`, never truncate); a post-create failure removes stord's own half-created carrier, while an externally appeared or unobservable artifact downgrades the journal intent to fail-closed ambiguous state; if that downgrade write fails, the stale `Preparing(Some(false))` record is removed/quarantined with a severe outcome (fail-closed precondition if neutralization also fails) |
+| Chunk past end of receiving volume | — | Persists `Retained` (or removes the stale active record) before failing with `invalid_argument`; no Ack is sent and the partial is kept |
 | Timeout (no Ack in 30 s) | `deadline_exceeded`, task Failed | — |
 | Timeout waiting for `FinalizeAck` (default 30 s, #656) | `deadline_exceeded`, task Failed | — |
 | Live (`pause_first=false`) request at the user-facing API (BFF/chvctl/UI, #656) | `400 Bad Request` before dispatch (CLI fails locally) | — |
-| Finalize digest mismatch / unknown format / unreadable destination | `data_loss`, task Failed | `FinalizeAck{verified: false}` with a content-free error message |
-| Oversized InitMigration (> 16 TiB) or unsafe volume_id | Handshake fails | `invalid_argument` |
+| Finalize digest mismatch / unknown format / unreadable destination | `data_loss`, task Failed | Persists `Retained` (or removes the stale active record) before sending `FinalizeAck{verified: false}` with a content-free error message (plus severe retention warning if retention metadata could not be persisted) |
+| Oversized InitMigration (> 16 TiB), unsafe volume_id, or destination journal filename > 255 bytes | Handshake fails before pre-stat/journal/artifact side effects | `invalid_argument` (clean validation, never `ENAMETOOLONG` I/O) |
 | Missing migration authorization | Handshake fails before volume creation | `unauthenticated` |
 | Malformed/expired/not-yet-valid/bad-signature/wrong-destination/wrong-volume/wrong-size/replayed token | Handshake fails before volume creation | `permission_denied` |
 | Receiver has no authorization verifier configured (`DenyAll`) | Handshake fails before volume creation | `failed_precondition` |
@@ -616,7 +711,7 @@ not under `[migration]`): the destination endpoint host of every
 - Multi-volume parallel streams (one stream per volume in v1)
 - Bandwidth throttling via the wire (`Backpressure` is never sent by the receiver; use OS-level tc/qdisc if needed)
 - Retransmission of failed chunks (fail-closed instead — see Integrity)
-- Resumption of interrupted transfers (see Resumability)
+- Stream/chunk/bitmap resumption of interrupted transfers (see Resumability and restart recovery; #1057 provides fast-fail + cleanup only)
 - Concurrent-write ("live") disk migration — not claimed; see *Claimed mode / not claimed* (issue #394)
 
 ## Security requirements
@@ -625,12 +720,15 @@ not under `[migration]`): the destination endpoint host of every
 - The sender validates the destination against the configured CA bundle and expected server name (`migration.ca_cert_path`, `migration.dest_server_name`)
 - Destination endpoints are constrained by `migration_dest_allowlist` (`crates/chv-stord-core/src/handlers.rs`)
 - Volume data never written to intermediate storage (direct stream between peers); the receiving volume path is contained inside the destination's `runtime_dir` with unsafe ids rejected (`crates/chv-stord-core/src/migration/service.rs`)
-- A failed migration leaves a partial receiving volume in place (no auto-delete); a re-trigger refuses to truncate it, so a blind retry fails loudly instead of silently destroying data — removal is the documented operator step
+- Fail-closed validation never truncates an existing destination carrier (`create_new` + pre-create artifact stat). Transport/premature aborts and stord restart recovery destroy only a provably stord-owned partial receiving volume; local-class persisted locators must be exactly `{volume_id}.img` and canonically contained under `runtime_dir` before `destroy` (absolute/`..`/unexpected/symlink-escaping locators fail closed); explicit CRC/out-of-bounds/finalize-digest rejections persist `Retained` (or fail-closed remove the stale `Receiving` record and surface severe failure if persistence is impossible) before sending their rejection response and keep the partial for operator inspection, and ambiguous/non-local-unsupported cleanup fails closed with the journal record retained — removal is the documented operator step
 
 ## Recovery model
-- Stream break at any phase: the source task ends Failed; there is no resume (in-memory task state)
-- Destination restart mid-transfer: the restarted stord knows nothing of the killed task; re-triggering the same volume hits the `create_new` refusal on the partial receiving volume
-- Documented operator recovery: remove the partial destination volume, re-trigger — the new run is a full protocol pass ending in digest verification
+- Stream break at any phase: the source task ends Failed (no stream resume); destination transport/premature abort destroys its stord-owned partial, while explicit integrity/protocol failures durably retain it as `Retained` (or remove the stale `Receiving` record and surface severe failure if `Retained` persistence is impossible) BEFORE the rejection Ack/FinalizeAck is sent
+- Source stord restart mid-transfer: durable source records recover as terminal `Failed` immediately (restart message, `needs_vm_pause = false`) so status polling resumes the source VM; a retry starts a fresh transfer; terminal source records are retained rather than auto-pruned (known journal-growth residual)
+- Destination stord restart mid-transfer: durable destination records recover idempotently — destroy provably stord-created `Preparing(Some(false))`/`Receiving` partials after validating local locator canonical containment, keep `Finalized`/pre-existing/`Retained` (with `Finalized` record removal after the verified ack is queued), fail closed on ambiguous, invalid-locator, or unsupported-cleanup records; a failed ambiguous-downgrade persist removes or quarantines the stale `Preparing(Some(false))` record (or fails closed with `DESTINATION_CREATE_FAILURE_JOURNAL_UNSAFE` if neutralization also fails)
+- Regular `.json` journal entries that are symlink/non-regular, corrupt, misnamed, or unsupported-version fail stord startup loudly; non-`.json`/non-UTF-8 stray files (including `.migration-quarantine-*.stale`) and `.tmp` siblings are ignored; journal writes/removals are atomic/versioned and write failures are surfaced (initial/checkpoint failure fails the migration and a failed initial-record cleanup is logged, terminal failure leaves the last durable checkpoint for restart recovery, and `0700` setup failure is fatal); absent journal dir is empty state
+- Documented operator recovery for `Retained`, ambiguous, invalid-locator, or unsupported-cleanup records: remove the named partial destination volume and journal record, re-trigger — the new run is a full protocol pass ending in digest verification
+- Snapshot-handle boundary after restart: detached local carriers resolve canonically (#1003/#1057); non-local/unknown classes keep the #376 caveat
 - The CP-side view (reaper, rollback, source-VM resume) is specified in `live-migration-spec.md`
 
 ## Implementation Status
@@ -649,6 +747,7 @@ not under `[migration]`): the destination endpoint host of every
 | Phase 5: Finalize digest | volume_digest.rs, sender.rs | DONE — versioned SHA-256 over the full source, sent in `FinalizeComplete.volume_checksum` (issue #392) |
 | Phase 5: Bounded `FinalizeAck` wait | sender.rs `finalize_ack_timeout` | DONE — 30 s default, 5–300 s production bounds; timeout marks task Failed and returns `deadline_exceeded` (issue #656) |
 | Phase 5: Destination verification | receiver.rs `verify_destination()` | DONE — re-computes the digest over the destination; `verified=false` ⇒ sender fails with `Status::data_loss`, task Failed |
+| Durable restart journal / fast-fail / ownership cleanup (#1057) | migration/journal.rs, task.rs, sender.rs, receiver.rs, service.rs, handlers.rs, server.rs | DONE — versioned atomic source/destination journal with symlink/non-regular rejection, 0700 enforcement, filename-bounded ids validated before side effects/short temp names, canonical local-locator validation; active source recover→Failed status (resume VM) with terminal record retention residual; rejection `Retained` persisted (or stale record removed) strictly before AckCrcMismatch/FinalizeAck verified=false; destination partial cleanup (`Preparing(Some(false))`/`Receiving`) with `Finalized`/`Retained`/pre-existing preservation, Retained-write fallback/severe outcome, ambiguous-downgrade remove/quarantine fail-closed, and fail-closed ambiguity/corruption; no stream resume |
 | Flow control (SendWindow, Ack) | flow_control.rs | DONE — window 128, ack interval 64, 30 s timeout |
 | gRPC message size limit (8 MiB, both serving paths) | migration/mod.rs, server.rs | DONE |
 | mTLS on migration channel (client half) | sender.rs, tls_config.rs | DONE — sender refuses to run without `MigrationTlsConfig`; identity loaded and validated at startup |
@@ -657,7 +756,40 @@ not under `[migration]`): the destination endpoint host of every
 
 ### Known constraints
 
-1. **Concurrent-write migration is not claimed** — see *Claimed mode / not
+1. **Durable restart recovery is fast-fail plus ownership cleanup, not stream
+   resumption** — source records are rehydrated as terminal `Failed` (the agent
+   poll resumes the source VM) and destination records prove/clean or fail
+   closed; a retry is a fresh full transfer. One narrow commit-ack window
+   remains by distributed-commit necessity: if the destination persists
+   `Finalized` (verified digest committed) and crashes before the sender
+   observes the verified `FinalizeAck`, restart recovery keeps the committed
+   volume and clears the record while the source task fails; a retry then
+   refuses to truncate the existing carrier and requires operator inspection
+   (deleting the verified destination volume is deliberately not automatic).
+   The `Finalized` record is removed only after the verified `FinalizeAck` is
+   queued, so a crash either side of that removal leaves the same committed
+   volume (record retained then cleared, or already absent). Explicit
+   rejection retention is ordered before the rejection Ack/FinalizeAck, so a
+   crash after the peer observes `AckCrcMismatch`/`FinalizeAck{verified:false}`
+   cannot race a still-`Receiving` record into destructive cleanup; a crash
+   before the response leaves the normal interrupted-`Receiving` cleanup path
+   (the peer never observed a rejection). Regular `.json`
+   journal entries that are symlink/non-regular, corrupt, misnamed, or
+   unsupported-version fail stord startup loudly; non-`.json`/non-UTF-8 stray
+   files and `.tmp` siblings are ignored; ambiguous ownership, failed
+   ambiguous-downgrade neutralization (`DESTINATION_CREATE_FAILURE_JOURNAL_UNSAFE`),
+   invalid local locators, and non-local backends that refuse `destroy` keep
+   the record and require manual cleanup (see *Recovery model*). Terminal
+   source records are retained rather than auto-pruned so post-restart status
+   remains readable (known journal-growth residual). Journal-write failure
+   semantics are explicit rather than silently durable: required
+   trigger/checkpoint writes fail the migration closed (including logging a
+   failed cleanup of the initial trigger record), a failed terminal
+   source-failure write leaves the last active checkpoint for restart
+   recovery, and a failed ambiguous create-failure downgrade removes or
+   quarantines the stale destructive record before returning a severe error.
+
+2. **Concurrent-write migration is not claimed** — see *Claimed mode / not
    claimed*; issue #394 is the durable record. The dirty bitmap only observes
    stord's own `write_block` (its only product caller is the migration
    receiver), and the sender performs no post-pause final sweep.

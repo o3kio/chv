@@ -1,4 +1,5 @@
 use crate::lease_witness::{self, LeaseGrant, LeaseWitness};
+use crate::migration::journal::{JournalRecord, MigrationJournal};
 use crate::migration::sender::{start_migration_to_peer, MigrationTlsConfig};
 use crate::migration::task::{MigrationPhase, MigrationTask, MigrationTaskTable};
 use crate::session::{Session, SessionTable};
@@ -124,6 +125,7 @@ pub struct StorageServiceImpl<B: StorageBackend> {
     device_allowlist: Vec<String>,
     store: Option<Arc<crate::store::SessionStore>>,
     migration_tasks: Arc<MigrationTaskTable>,
+    migration_journal: Arc<MigrationJournal>,
     migration_dest_allowlist: Vec<String>,
     migration_tls: Option<MigrationTlsConfig>,
     /// Bound on awaiting the destination's initial handshake inside
@@ -146,6 +148,7 @@ impl<B: StorageBackend> StorageServiceImpl<B> {
         migration_dest_allowlist: Vec<String>,
         migration_tls: Option<MigrationTlsConfig>,
     ) -> Self {
+        let migration_journal = Arc::new(MigrationJournal::for_runtime_dir(&runtime_dir));
         Self {
             backend,
             sessions,
@@ -156,10 +159,18 @@ impl<B: StorageBackend> StorageServiceImpl<B> {
             device_allowlist,
             store: None,
             migration_tasks: Arc::new(MigrationTaskTable::new()),
+            migration_journal,
             migration_dest_allowlist,
             migration_tls,
             trigger_handshake_timeout: TRIGGER_HANDSHAKE_TIMEOUT,
         }
+    }
+
+    /// Share one journal instance with the destination migration service and
+    /// server startup recovery (tests keep the constructor default).
+    pub fn with_migration_journal(mut self, journal: Arc<MigrationJournal>) -> Self {
+        self.migration_journal = journal;
+        self
     }
 
     /// Override the bounded wait for the destination's initial
@@ -184,6 +195,62 @@ impl<B: StorageBackend> StorageServiceImpl<B> {
 
     pub fn set_store(&mut self, store: crate::store::SessionStore) {
         self.store = Some(Arc::new(store));
+    }
+
+    /// Rehydrate source migration tasks from the durable journal and fail
+    /// active pre-restart transfers fast (issue #1057).
+    ///
+    /// - Absent journal directory: empty state, not an error.
+    /// - Corrupt / unsupported-version / misnamed entry: error propagates so
+    ///   startup fails loudly instead of silently dropping recovery ownership.
+    /// - Active phase: converted to terminal `Failed` with a restart
+    ///   explanation, persisted as the next generation, and inserted into the
+    ///   task table so the agent's status poll observes `Failed` immediately
+    ///   and resumes the paused source VM without waiting for the CP reaper.
+    /// - Terminal phase: rehydrated as-is so status polling after a restart
+    ///   still reports the recorded outcome (not `NotFound`).
+    pub async fn recover_migrations(&self) -> Result<usize, ChvError> {
+        let records = self.migration_journal.load_all().await?;
+        let mut recovered = 0usize;
+        for record in records {
+            let JournalRecord::Source(record) = record else {
+                continue;
+            };
+            let migration_id = record.migration_id.clone();
+            if self.migration_tasks.get(&migration_id).is_some() {
+                continue;
+            }
+            let was_active = !record.phase.is_terminal();
+            let previous_phase = record.phase;
+            let previous_generation = record.generation;
+            let task = MigrationTask::from_source_record(record, self.migration_journal.clone());
+            if was_active {
+                let message = format!(
+                    "stord restarted during disk migration (interrupted in phase \
+                     {previous_phase:?} at generation {previous_generation}); migration \
+                     aborted so the source VM can be resumed and the transfer retried"
+                );
+                task.fail(message).await.map_err(|e| ChvError::Internal {
+                    reason: format!(
+                        "failed to persist restart recovery for migration {migration_id}: {e}"
+                    ),
+                })?;
+                tracing::warn!(
+                    migration_id = %migration_id,
+                    previous_phase = ?previous_phase,
+                    "recovered interrupted disk migration as Failed after stord restart"
+                );
+            } else {
+                tracing::info!(
+                    migration_id = %migration_id,
+                    previous_phase = ?previous_phase,
+                    "rehydrated terminal disk migration state after stord restart"
+                );
+            }
+            self.migration_tasks.insert(migration_id, task);
+            recovered += 1;
+        }
+        Ok(recovered)
     }
 
     async fn persist_upsert(&self, session: &crate::session::Session) {
@@ -1742,10 +1809,13 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
         // the marking and leaves the pre-fix behavior: a loud resume
         // error) — and `resume_disk_migration` treats a failed send on
         // a terminal task as a benign no-op (#582).
-        let (task, pause_rx) = MigrationTask::new(
+        let (task, pause_rx) = MigrationTask::new_with_journal(
             req.volume_id.clone(),
             req.attachment_handle.clone(),
             req.dest_endpoint.clone(),
+            migration_id.clone(),
+            req.pause_first,
+            self.migration_journal.clone(),
         );
 
         // Update initial total_bytes from volume size
@@ -1764,11 +1834,6 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
                 }));
             }
         };
-        {
-            let mut state = task.state.write().await;
-            state.total_bytes = volume_size;
-        }
-
         // Issue #663 MEDIUM-2: best-effort source-side cross-check. The
         // destination is the authority (it verifies the HMAC), but decoding
         // the already-minted token here catches a size mismatch before we
@@ -1823,6 +1888,34 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             }
         }
 
+        if let Err(e) = task
+            .checkpoint(|state| {
+                state.total_bytes = volume_size;
+            })
+            .await
+        {
+            tracing::error!(
+                migration_id = %migration_id,
+                volume_id = %req.volume_id,
+                error = %e,
+                "failed to persist initial disk migration task state; refusing to start"
+            );
+            task.disable_journal();
+            if let Err(remove_error) = self.migration_journal.remove_source(&migration_id).await {
+                tracing::error!(
+                    migration_id = %migration_id,
+                    volume_id = %req.volume_id,
+                    error = %remove_error,
+                    "failed to remove initial disk migration journal record after checkpoint failure; startup recovery will handle any stale active record"
+                );
+            }
+            return Ok(Response::new(proto::TriggerDiskMigrationResponse {
+                result: Some(e.to_proto_result()),
+                migration_id: String::new(),
+                pause_first: false,
+            }));
+        }
+
         // Ensure dirty tracking is enabled before the sender reads the
         // bitmap. This also covers sessions hydrated from the SQLite store
         // after a stord restart (their trackers are not recreated by open).
@@ -1858,6 +1951,7 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
         // admission never consumes the token, so the agent can retry the
         // same trigger after capacity frees.
         let (handshake_tx, handshake_rx) = tokio::sync::oneshot::channel();
+        let task_for_spawn = task.clone();
 
         tokio::spawn(async move {
             // Keep the pause channel open for this migration's lifetime
@@ -1874,7 +1968,7 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
                 "starting disk migration background task"
             );
 
-            let task_clone = task.clone();
+            let task_clone = task_for_spawn.clone();
             let result = start_migration_to_peer(
                 endpoint,
                 volume_id.clone(),
@@ -1898,7 +1992,14 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
                     error = %e,
                     "disk migration background task failed"
                 );
-                task.mark_failed(e.to_string());
+                if let Err(persist_error) = task_for_spawn.fail(e.to_string()).await {
+                    tracing::error!(
+                        migration_id = %mig_id,
+                        volume_id = %volume_id,
+                        error = %persist_error,
+                        "failed to persist terminal disk migration failure"
+                    );
+                }
             } else {
                 tracing::info!(
                     migration_id = %mig_id,
@@ -1930,8 +2031,18 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
                      status synchronously so the agent can retry when appropriate"
                 );
                 // The agent never saw this migration id; do not leave a
-                // phantom task behind for status queries.
+                // phantom task/journal record behind for status queries or
+                // restart recovery. Disable journal writes before removal so a
+                // racing sender persist cannot resurrect the record.
+                task.disable_journal();
                 self.migration_tasks.remove(&migration_id);
+                if let Err(e) = self.migration_journal.remove_source(&migration_id).await {
+                    tracing::error!(
+                        migration_id = %migration_id,
+                        error = %e,
+                        "failed to remove rejected migration journal record"
+                    );
+                }
                 return Err(status);
             }
             Ok(Err(_)) => {
@@ -1940,7 +2051,15 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
                     volume_id = %req.volume_id,
                     "migration task ended before reporting the destination handshake result"
                 );
+                task.disable_journal();
                 self.migration_tasks.remove(&migration_id);
+                if let Err(e) = self.migration_journal.remove_source(&migration_id).await {
+                    tracing::error!(
+                        migration_id = %migration_id,
+                        error = %e,
+                        "failed to remove rejected migration journal record"
+                    );
+                }
                 return Err(Status::internal(
                     "migration task ended before reporting the destination handshake result",
                 ));
@@ -2827,6 +2946,80 @@ mod tests {
             snap.exists(),
             "restore keeps the snapshot artifact for a later restore/delete"
         );
+    }
+
+    /// #1057 snapshot-handle restart boundary: a detached local carrier's
+    /// snapshot/clone/restore/delete lifecycle is resolved from the canonical
+    /// runtime-dir artifact, not from a pre-restart in-memory handle, so all
+    /// four verbs work after a stord restart with a fresh session table.
+    #[tokio::test]
+    async fn detached_local_snapshot_lifecycle_survives_service_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let carrier = dir.path().join("vol-restart-snap.img");
+        std::fs::write(&carrier, b"before-snapshot").unwrap();
+
+        let before_restart = make_service(dir.path(), vec![dir.path().to_path_buf()]);
+        let resp = proto::storage_service_server::StorageService::prepare_snapshot(
+            &before_restart,
+            Request::new(prepare_snapshot_request("vol-restart-snap", "snap1")),
+        )
+        .await
+        .unwrap();
+        let (status, code, summary) = result_fields(&resp.into_inner());
+        assert!(
+            status.eq_ignore_ascii_case("ok"),
+            "pre-restart snapshot must succeed: {status} {code} {summary}"
+        );
+        let snap = dir.path().join("vol-restart-snap-snap1.img");
+        assert!(snap.exists());
+        drop(before_restart);
+
+        // Simulated restart: fresh service/backend/session table over the
+        // same runtime_dir; no pre-restart handles exist in memory.
+        let after_restart = make_service(dir.path(), vec![dir.path().to_path_buf()]);
+
+        let clone_resp = proto::storage_service_server::StorageService::prepare_clone(
+            &after_restart,
+            Request::new(prepare_clone_request("vol-restart-snap", "vol-clone")),
+        )
+        .await
+        .unwrap();
+        let (status, code, summary) = result_fields(&clone_resp.into_inner());
+        assert!(
+            status.eq_ignore_ascii_case("ok"),
+            "post-restart clone must succeed: {status} {code} {summary}"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("vol-clone.img")).unwrap(),
+            b"before-snapshot"
+        );
+
+        std::fs::write(&carrier, b"modified-after-restart").unwrap();
+        let restore_resp = proto::storage_service_server::StorageService::restore_snapshot(
+            &after_restart,
+            Request::new(restore_snapshot_request("vol-restart-snap", "snap1")),
+        )
+        .await
+        .unwrap();
+        let (status, code, summary) = result_fields(&restore_resp.into_inner());
+        assert!(
+            status.eq_ignore_ascii_case("ok"),
+            "post-restart restore must succeed: {status} {code} {summary}"
+        );
+        assert_eq!(std::fs::read(&carrier).unwrap(), b"before-snapshot");
+
+        let delete_resp = proto::storage_service_server::StorageService::delete_snapshot(
+            &after_restart,
+            Request::new(delete_snapshot_request("vol-restart-snap", "snap1")),
+        )
+        .await
+        .unwrap();
+        let (status, code, summary) = result_fields(&delete_resp.into_inner());
+        assert!(
+            status.eq_ignore_ascii_case("ok"),
+            "post-restart delete-snapshot must succeed: {status} {code} {summary}"
+        );
+        assert!(!snap.exists());
     }
 
     /// #1003: deleting a detached local volume's snapshot needs no session

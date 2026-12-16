@@ -399,6 +399,11 @@ async fn replayed_token_is_rejected() {
     let (first, first_tx) = begin(&mut client, init(volume_id, BLOCK, authorization.clone())).await;
     let mut first_inbound = first.expect("first use must succeed").into_inner();
     expect_ready(&mut first_inbound, volume_id).await;
+    let path = dir.path().join(format!("{volume_id}.img"));
+    assert!(
+        path.exists(),
+        "the first, legitimate use must have created the volume"
+    );
     drop(first_tx);
     drop(first_inbound);
 
@@ -410,9 +415,16 @@ async fn replayed_token_is_rejected() {
         "replay must be named in the error: {}",
         status.message()
     );
+    // #1057: closing a non-finalized stream destroys the stord-owned partial
+    // receiving volume and clears its journal record, so an interrupted
+    // transfer cannot leave an orphan that blocks the retry.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while path.exists() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert!(
-        dir.path().join(format!("{volume_id}.img")).exists(),
-        "the first, legitimate use must have created the volume"
+        !path.exists(),
+        "premature stream close must remove the stord-owned partial volume"
     );
 }
 

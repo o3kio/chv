@@ -1,6 +1,7 @@
 use crate::migration::flow_control::SendWindow;
 use crate::migration::task::{MigrationPhase, MigrationTask};
 use crate::migration::volume_digest;
+use chv_errors::ChvError;
 use chv_stord_api::chv_stord_api::{
     migration_message, storage_migration_service_client::StorageMigrationServiceClient, AckStatus,
     BlockChunk, FinalSync, FinalizeComplete, InitMigration, MigrationMessage, RoundComplete,
@@ -254,7 +255,23 @@ impl<B: StorageBackend> MigrationSender<B> {
         let result = self.start_migration_inner(endpoint, &mut handshake).await;
         match &result {
             Ok(()) => handshake.success(),
-            Err(status) => handshake.fail(status),
+            Err(status) => {
+                handshake.fail(status);
+                // Issue #1057: every non-panicking sender failure exits here,
+                // including paths whose `mark_failed` ran inside synchronous
+                // error closures. Persist the terminal checkpoint so a
+                // direct sender user (and the handler spawn wrapper) leaves
+                // the durable journal terminal, not active.
+                if let Some(ref task) = self.task {
+                    if let Err(e) = task.fail(status.message().to_string()).await {
+                        warn!(
+                            volume_id = %self.volume_id,
+                            error = %e,
+                            "failed to persist terminal migration failure"
+                        );
+                    }
+                }
+            }
         }
         result
     }
@@ -446,11 +463,12 @@ impl<B: StorageBackend> MigrationSender<B> {
                      task is attached",
                 ));
             };
-            {
-                let mut state = task.state.write().await;
+            task.checkpoint(|state| {
                 state.phase = MigrationPhase::PausedPreCopy;
                 state.needs_vm_pause = true;
-            }
+            })
+            .await
+            .map_err(checkpoint_status)?;
             info!(
                 volume_id = %self.volume_id,
                 "pause-first: requesting VM pause before any source read"
@@ -458,10 +476,16 @@ impl<B: StorageBackend> MigrationSender<B> {
             let mut pause_rx = task.pause_tx.subscribe();
             while !*pause_rx.borrow() {
                 if pause_rx.changed().await.is_err() {
-                    let mut state = task.state.write().await;
-                    state.phase = MigrationPhase::Failed;
-                    state.error_message = "pause channel closed".to_string();
-                    state.needs_vm_pause = false;
+                    if let Err(e) = task
+                        .checkpoint(|state| {
+                            state.phase = MigrationPhase::Failed;
+                            state.error_message = "pause channel closed".to_string();
+                            state.needs_vm_pause = false;
+                        })
+                        .await
+                    {
+                        warn!(volume_id = %self.volume_id, error = %e, "failed to persist migration failure");
+                    }
                     return Err(tonic::Status::cancelled("pause channel closed"));
                 }
             }
@@ -518,8 +542,11 @@ impl<B: StorageBackend> MigrationSender<B> {
 
         // Bulk copy phase
         if let Some(ref task) = self.task {
-            let mut state = task.state.write().await;
-            state.phase = MigrationPhase::BulkCopy;
+            task.checkpoint(|state| {
+                state.phase = MigrationPhase::BulkCopy;
+            })
+            .await
+            .map_err(checkpoint_status)?;
         }
         info!(volume_id = %self.volume_id, "starting bulk copy phase");
         let mut sequence_num = self.bulk_copy(&tx, &mut inbound, volume_size).await?;
@@ -532,8 +559,11 @@ impl<B: StorageBackend> MigrationSender<B> {
 
         // Iterative dirty sync rounds: re-send blocks that were written during bulk copy
         if let Some(ref task) = self.task {
-            let mut state = task.state.write().await;
-            state.phase = MigrationPhase::DirtySync;
+            task.checkpoint(|state| {
+                state.phase = MigrationPhase::DirtySync;
+            })
+            .await
+            .map_err(checkpoint_status)?;
         }
         info!(volume_id = %self.volume_id, "starting iterative dirty sync rounds");
         let dirty_chunks = self
@@ -560,11 +590,12 @@ impl<B: StorageBackend> MigrationSender<B> {
         // since before bulk copy (the handshake already completed) — only the
         // phase transition runs; the wait would be an immediate no-op.
         if let Some(ref task) = self.task {
-            {
-                let mut state = task.state.write().await;
+            task.checkpoint(|state| {
                 state.phase = MigrationPhase::PausedFinalSync;
                 state.needs_vm_pause = true;
-            }
+            })
+            .await
+            .map_err(checkpoint_status)?;
 
             if self.pause_first {
                 info!(
@@ -581,10 +612,16 @@ impl<B: StorageBackend> MigrationSender<B> {
                 let mut pause_rx = task.pause_tx.subscribe();
                 while !*pause_rx.borrow() {
                     if pause_rx.changed().await.is_err() {
-                        let mut state = task.state.write().await;
-                        state.phase = MigrationPhase::Failed;
-                        state.error_message = "pause channel closed".to_string();
-                        state.needs_vm_pause = false;
+                        if let Err(e) = task
+                            .checkpoint(|state| {
+                                state.phase = MigrationPhase::Failed;
+                                state.error_message = "pause channel closed".to_string();
+                                state.needs_vm_pause = false;
+                            })
+                            .await
+                        {
+                            warn!(volume_id = %self.volume_id, error = %e, "failed to persist migration failure");
+                        }
                         return Err(tonic::Status::cancelled("pause channel closed"));
                     }
                 }
@@ -641,8 +678,12 @@ impl<B: StorageBackend> MigrationSender<B> {
             status
         })?;
         if let Some(ref task) = self.task {
-            let mut state = task.state.write().await;
-            state.finalize_volume_digest = source_digest.display();
+            let digest = source_digest.display();
+            task.checkpoint(|state| {
+                state.finalize_volume_digest = digest.clone();
+            })
+            .await
+            .map_err(checkpoint_status)?;
         }
         info!(
             volume_id = %self.volume_id,
@@ -699,10 +740,16 @@ impl<B: StorageBackend> MigrationSender<B> {
                     )
                     .increment(1);
                     if let Some(ref task) = self.task {
-                        let mut state = task.state.write().await;
-                        state.phase = MigrationPhase::Failed;
-                        state.error_message = message.clone();
-                        state.needs_vm_pause = false;
+                        if let Err(e) = task
+                            .checkpoint(|state| {
+                                state.phase = MigrationPhase::Failed;
+                                state.error_message = message.clone();
+                                state.needs_vm_pause = false;
+                            })
+                            .await
+                        {
+                            warn!(volume_id = %self.volume_id, error = %e, "failed to persist migration timeout");
+                        }
                     }
                     return Err(tonic::Status::deadline_exceeded(message));
                 }
@@ -712,15 +759,18 @@ impl<B: StorageBackend> MigrationSender<B> {
                 Some(migration_message::Payload::FinalizeAck(ref ack)) => {
                     if ack.verified {
                         if let Some(ref task) = self.task {
-                            let mut state = task.state.write().await;
-                            state.phase = MigrationPhase::Completed;
-                            // No pause wait is pending anymore (the VM is
-                            // paused and stays paused until the agent's
-                            // memory-migration flow resumes it on the
-                            // destination) — leaving the flag set made a
-                            // finished task report `needs_vm_pause=true`
-                            // forever (#582 review residue).
-                            state.needs_vm_pause = false;
+                            task.checkpoint(|state| {
+                                state.phase = MigrationPhase::Completed;
+                                // No pause wait is pending anymore (the VM is
+                                // paused and stays paused until the agent's
+                                // memory-migration flow resumes it on the
+                                // destination) — leaving the flag set made a
+                                // finished task report `needs_vm_pause=true`
+                                // forever (#582 review residue).
+                                state.needs_vm_pause = false;
+                            })
+                            .await
+                            .map_err(checkpoint_status)?;
                         }
                         info!(volume_id = %self.volume_id, "migration finalized successfully");
                         return Ok(());
@@ -743,10 +793,16 @@ impl<B: StorageBackend> MigrationSender<B> {
                             ack.error_message
                         ));
                         if let Some(ref task) = self.task {
-                            let mut state = task.state.write().await;
-                            state.phase = MigrationPhase::Failed;
-                            state.error_message = status.message().to_string();
-                            state.needs_vm_pause = false;
+                            if let Err(e) = task
+                                .checkpoint(|state| {
+                                    state.phase = MigrationPhase::Failed;
+                                    state.error_message = status.message().to_string();
+                                    state.needs_vm_pause = false;
+                                })
+                                .await
+                            {
+                                warn!(volume_id = %self.volume_id, error = %e, "failed to persist finalization failure");
+                            }
                         }
                         return Err(status);
                     }
@@ -881,8 +937,11 @@ impl<B: StorageBackend> MigrationSender<B> {
             self.verify_source_canary().await?;
 
             if let Some(ref task) = self.task {
-                let mut state = task.state.write().await;
-                state.convergence_round = round;
+                task.checkpoint(|state| {
+                    state.convergence_round = round;
+                })
+                .await
+                .map_err(checkpoint_status)?;
             }
             // Step 1: Atomically snapshot and clear the dirty bitmap.
             // This ensures no writes are lost between reading the bitmap and clearing it.
@@ -906,8 +965,11 @@ impl<B: StorageBackend> MigrationSender<B> {
             );
 
             if let Some(ref task) = self.task {
-                let mut state = task.state.write().await;
-                state.dirty_blocks_remaining = dirty_block_count;
+                task.checkpoint(|state| {
+                    state.dirty_blocks_remaining = dirty_block_count;
+                })
+                .await
+                .map_err(checkpoint_status)?;
             }
 
             // Check termination condition: if below threshold, we're done
@@ -1025,8 +1087,11 @@ impl<B: StorageBackend> MigrationSender<B> {
             total_dirty_chunks += blocks_sent as u32;
 
             if let Some(ref task) = self.task {
-                let mut state = task.state.write().await;
-                state.bytes_transferred = state.bytes_transferred.saturating_add(bytes_sent);
+                task.checkpoint(|state| {
+                    state.bytes_transferred = state.bytes_transferred.saturating_add(bytes_sent);
+                })
+                .await
+                .map_err(checkpoint_status)?;
             }
 
             info!(
@@ -1092,13 +1157,19 @@ impl<B: StorageBackend> MigrationSender<B> {
             "source modified during migration; failing fast"
         );
         if let Some(ref task) = self.task {
-            let mut state = task.state.write().await;
-            state.phase = MigrationPhase::Failed;
-            state.error_message = status.message().to_string();
-            // Terminal: no pause wait is pending (#582) — uniform with
-            // the other terminal transitions even though the canary
-            // trips before the flag is ever set in the default flow.
-            state.needs_vm_pause = false;
+            if let Err(e) = task
+                .checkpoint(|state| {
+                    state.phase = MigrationPhase::Failed;
+                    state.error_message = status.message().to_string();
+                    // Terminal: no pause wait is pending (#582) — uniform with
+                    // the other terminal transitions even though the canary
+                    // trips before the flag is ever set in the default flow.
+                    state.needs_vm_pause = false;
+                })
+                .await
+            {
+                warn!(volume_id = %self.volume_id, error = %e, "failed to persist canary failure");
+            }
         }
         Err(status)
     }
@@ -1193,6 +1264,10 @@ impl<B: StorageBackend> MigrationSender<B> {
             }
         }
     }
+}
+
+fn checkpoint_status(error: ChvError) -> tonic::Status {
+    tonic::Status::internal(format!("failed to persist migration checkpoint: {error}"))
 }
 
 /// Start a storage migration to a remote peer.

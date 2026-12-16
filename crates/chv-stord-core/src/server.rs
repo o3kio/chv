@@ -1,5 +1,6 @@
 use crate::handlers::StorageServiceImpl;
 use crate::migration::auth::{MigrationLimits, MigrationReceiverAuthorization};
+use crate::migration::journal::MigrationJournal;
 use crate::migration::sender::MigrationTlsConfig;
 use crate::migration::service::StorageMigrationServiceImpl;
 use crate::migration::tls_config::MigrationServerTls;
@@ -53,6 +54,7 @@ impl<B: StorageBackend> StorageServer<B> {
     ) -> Self {
         let backend = Arc::new(backend);
         let sessions = Arc::new(SessionTable::new());
+        let migration_journal = Arc::new(MigrationJournal::for_runtime_dir(&runtime_dir));
         let mut inner = StorageServiceImpl::new(
             backend.clone(),
             sessions,
@@ -63,7 +65,8 @@ impl<B: StorageBackend> StorageServer<B> {
             device_allowlist,
             migration_dest_allowlist,
             migration_tls,
-        );
+        )
+        .with_migration_journal(migration_journal.clone());
         if let Some(store) = store {
             inner.set_store(store);
         }
@@ -72,7 +75,8 @@ impl<B: StorageBackend> StorageServer<B> {
             runtime_dir,
             migration_authorization,
             migration_limits,
-        );
+        )
+        .with_migration_journal(migration_journal);
         Self {
             inner,
             migration_service,
@@ -110,6 +114,24 @@ impl<B: StorageBackend> StorageServer<B> {
                     tracing::warn!(error = %e, "failed to open SQLite store; continuing with empty session table")
                 }
             }
+        }
+
+        // Issue #1057: recover durable migration journal state before serving
+        // any RPC. Corrupt/unsupported/version/ambiguous entries fail startup
+        // loudly (load_all error); an absent journal directory is normal.
+        let recovered_tasks = self.inner.recover_migrations().await?;
+        if recovered_tasks > 0 {
+            info!(
+                count = recovered_tasks,
+                "recovered migration source task state from durable journal"
+            );
+        }
+        let recovered_destinations = self.migration_service.recover_destinations().await?;
+        if recovered_destinations > 0 {
+            info!(
+                count = recovered_destinations,
+                "recovered destination migration ownership from durable journal"
+            );
         }
 
         if let Some(parent) = socket_path.parent() {

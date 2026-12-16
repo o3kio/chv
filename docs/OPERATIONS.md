@@ -603,7 +603,12 @@ artifact (`{volume_id}-{snapshot_name}.img`), never the live carrier.
   not `local`.
 
 Operators no longer need to attach a local volume to a stopped VM just to
-restore or delete a snapshot. Re-verify the end-to-end lifecycle after the
+restore or delete a snapshot. This local-carrier resolution does not depend on
+pre-restart in-memory handles: after a stord restart with a fresh session
+table, detached local snapshot, clone, restore, and delete-snapshot still work
+on the canonical carrier (pinned by a #1057 restart test). Non-local classes
+that require a session or export identity keep the refusals above and the
+#376 cross-restart handle caveat. Re-verify the end-to-end lifecycle after the
 upgrade with a detached local volume: snapshot → restore (carrier holds the
 snapshot bytes) → delete-snapshot (artifact gone, carrier intact).
 
@@ -1227,6 +1232,7 @@ curl -X POST http://127.0.0.1:8080/v1/nodes/mutate \
 | `FAILED_PRECONDITION: this stord has no migration authorization verifier configured` | Destination stord has no secret (`DenyAll`) | Set `migration.node_id` and `migration.signing_secret_file` (or `CHV_MIGRATION_SIGNING_SECRET`) on the destination and restart stord |
 | CP logs `disk migration requires a dedicated migration signing secret` | Control plane has attached volumes to migrate but no secret | Set `[migration].signing_secret_file` on the control plane (same secret as destination stords), or explicitly set the development-only `allow_insecure_unauthenticated` on the CP, the source agent (`allow_insecure_migration_dispatch = true`), and the destination stord |
 | `RESOURCE_EXHAUSTED: migration admission rejected: ...` | Destination hit its per-node aggregate `max_inflight_receiving` (default 16) or `max_inflight_receiving_bytes` (default 64 TiB) ceiling | Wait for active migrations to finish (capacity is released on stream close or after the 300 s receiver idle timeout), reduce migration concurrency, or raise the limits on the destination. Rejected attempts do not consume the token, so retry after capacity frees. The source agent retries this automatically a few times with exponential backoff before failing |
+| `stord restarted during disk migration` / recovered source task reports `Failed` | Source stord restarted (upgrade/OOM/crash) mid-transfer | Expected #1057 fast-fail: the durable source journal rehydrated the task as terminal `Failed` with `needs_vm_pause = false`, so the agent poll resumes the paused source VM without waiting for the reaper. Confirm the VM is running on the source, then retry as a fresh full migration. There is no stream/bitmap resume |
 
 **Check active migrations:**
 ```bash
@@ -1234,6 +1240,88 @@ sqlite3 "file:/var/lib/chv/controlplane.db?mode=ro" \
   "SELECT migration_id, vm_id, phase, started_at FROM migrations \
    WHERE phase NOT IN ('Completed', 'Failed', 'RolledBack');"
 ```
+
+### Migration Interrupted by a stord Restart (#1057)
+
+Source and destination stord durably journal in-flight migration ownership under
+`<runtime_dir>/migrations/` (`source-<migration_id>.json`,
+`destination-<volume_id>.json`). The journal is metadata only (no volume bytes
+or authorization tokens), written atomically and schema-versioned; the
+`migrations/` directory is required to be a real directory with mode `0700`
+(failure to establish `0700` is fatal). Journal write failures are not silent:
+a failed initial trigger checkpoint refuses the migration, a failed sender
+checkpoint fails it, a failed terminal source-failure write leaves the last
+active checkpoint for restart recovery to convert to `Failed`, failed
+initial-record cleanup is logged, and failed record cleanup is
+logged/retried idempotently on restart.
+
+- **Source stord restart:** an active source record is rehydrated as terminal
+  `Failed` with a restart explanation and `needs_vm_pause = false`, and
+  `GetDiskMigrationStatus` reports that immediately. The agent poll resumes the
+  paused source VM without waiting for the control-plane reaper. A restarted
+  source does not resume the byte stream; retrying starts a fresh full
+  transfer. Terminal (`Completed`/`Failed`) source records rehydrate as-is so
+  status remains readable. These terminal source records are retained and not
+  automatically pruned — a known journal-growth residual; an operator may
+  remove an old `source-*.json` record once its terminal status is no longer
+  needed.
+- **Destination stord restart:** a provably stord-created partial receiving
+  volume (`Receiving`, or `Preparing` after a pre-create artifact stat proved
+  absence) is destroyed idempotently and its record removed. A pre-existing
+  carrier is never touched. For local-class records, recovery requires the
+  persisted locator to be exactly `{volume_id}.img`, canonically contained
+  under `runtime_dir`, and a regular file if present; absolute, `..`,
+  unexpected, or symlink-escaping locators fail closed before `destroy`. A
+  `Finalized` record (verified digest persisted before the verified
+  `FinalizeAck`) keeps the volume; its record is removed only after the
+  verified ack is queued, so a crash before removal leaves a `Finalized`
+  record that recovery clears while keeping the volume, and a crash after
+  removal leaves no record while the volume stays. A `Retained` record
+  (explicit CRC/out-of-bounds/finalize-digest fail-closed failure kept for
+  inspection) keeps both volume and record. Explicit rejection retention is
+  persisted (or the stale active record removed) with bounded retries
+  **before** the receiver sends `AckCrcMismatch` or
+  `FinalizeAck{verified:false}` (out-of-bounds persists/removes before the
+  stream fails, with no Ack), so a crash right
+  after the peer observes a rejection cannot let restart recovery delete the
+  retained partial. If persisting `Retained` fails, the receiver removes the
+  stale `Receiving` record as a fail-closed fallback so restart will not
+  destroy the retained partial; it logs a severe outcome and does not claim
+  durable `Retained` metadata was persisted, and if removal also fails the log
+  explicitly says restart recovery may delete the partial so you must preserve
+  it before restarting. An ambiguous intent (`preexisting_artifact = None`), a
+  create-failure race with an externally appeared artifact, an invalid local
+  locator, or a backend that refuses `destroy` (Ceph/iSCSI) fails startup
+  closed and names the manual cleanup step. If a create failure must downgrade
+  `Preparing(Some(false))` to the ambiguous shape and that journal write
+  fails, stord removes the stale destructive record (or quarantines it as a
+  non-`.json` `.migration-quarantine-*.stale` file if removal fails) and
+  surfaces a severe error instead of leaving a record that could destroy a
+  possibly external artifact on restart; if neutralization also fails, the
+  operation fails closed with `DESTINATION_CREATE_FAILURE_JOURNAL_UNSAFE` and
+  requires manual journal cleanup before restarting.
+- **Corrupt/old journal state:** only regular `*.json` entries are considered;
+  interrupted `.tmp` siblings, non-`.json` files, and non-UTF-8 filenames are
+  ignored as strays. A `*.json` entry that is a symlink/non-regular file,
+  corrupt, misnamed (filename does not match its embedded id), ambiguous, or
+  has an unsupported schema version fails stord startup loudly rather than
+  silently dropping ownership; a missing `migrations/` directory is the
+  normal empty state.
+
+Inspect the journal and artifacts after a restart failure or retained record:
+
+```bash
+sudo ls -la /var/lib/chv/storage/localdisk/migrations/  # or the configured runtime_dir/migrations
+# Read a named record to see role/phase/peer/volume/locator and the error:
+sudo cat /var/lib/chv/storage/localdisk/migrations/destination-<VOLUME_ID>.json
+```
+
+For `Retained`, ambiguous, or unsupported-cleanup records, verify the named
+destination artifact is the partial transfer (not a live volume), remove that
+volume and its journal record, then re-trigger the migration as a fresh full
+pass. Local detached snapshot, clone, restore, and delete-snapshot need no
+pre-restart session on the local-carrier path documented below; non-local or
+unknown classes keep the #376 caveat.
 
 ### Migration Interrupted by a Control-Plane Restart
 
@@ -1272,7 +1360,7 @@ The interruption fields (`interrupted_from_phase`, `interrupted_at`,
 | Recovered `phase` | Interrupted `interrupted_from_phase` | Automatic action | Operator action |
 |-------------------|--------------------------------------|------------------|-----------------|
 | `RolledBack` | `Pending`, `PreCopyDisk`, `ConvergingDisk` | None — no source resume is queued | The source is presumed authoritative. Confirm the VM's actual state on both nodes and check that no agent-side migration task is still writing. Under pause-first the source is normally paused; resume it explicitly if you decide to abandon the migration on the source. The migration is not retried automatically |
-| `Failed` | `MemoryMigration`, `Paused`, or an unrecognized phase | None — recovery does not guess a rollback | Inspect `vm_desired_state.target_node_id` and the VM's actual state on both nodes. Resume on the source only if the source still owns the VM state; otherwise finish/clean the destination. Partial destination volumes are not deleted automatically |
+| `Failed` | `MemoryMigration`, `Paused`, or an unrecognized phase | None — recovery does not guess a rollback | Inspect `vm_desired_state.target_node_id` and the VM's actual state on both nodes. Resume on the source only if the source still owns the VM state; otherwise finish/clean the destination. The destination stord cleans stord-owned partial receiving volumes on transport abort/restart recovery; explicit `Retained` or ambiguous/unsupported-cleanup records still need manual removal |
 | — | `Completed`, `Failed`, `RolledBack` | None | No action; terminal rows are left exactly as found |
 
 Do **not** mark an interrupted row `Completed` to make it disappear: `Completed`
