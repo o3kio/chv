@@ -1,7 +1,7 @@
-use crate::node_client::{node_identity_revoked, CircuitBreaker, NodeClient};
+use crate::node_client::{node_identity_revoked, CircuitBreaker, DispatchAuth, NodeClient};
 use crate::node_endpoint::ResolvedNodeEndpoint;
-use chv_config::AgentTransportTlsConfig;
-use chv_controlplane_store::CertificateRevocationRepository;
+use chv_config::{AgentTransportTlsConfig, DeploymentTopology};
+use chv_controlplane_store::{CertificateRevocationRepository, NodeAgentCredentialRepository};
 use chv_controlplane_types::NodeEndpoint;
 use chv_errors::ChvError;
 use dashmap::DashMap;
@@ -18,6 +18,9 @@ struct CachedClient {
     client: NodeClient,
     created_at: Instant,
     presented_serial: Option<String>,
+    /// Per-node credential id this channel was built with (#1054); `None` is
+    /// the single-host legacy shared-token compatibility path.
+    credential_id: Option<String>,
 }
 
 #[derive(Clone)]
@@ -43,6 +46,14 @@ pub struct NodeClientPool {
     /// `dispatch_tls` is installed; its absence fails closed instead of
     /// connecting unchecked.
     revocation: Option<CertificateRevocationRepository>,
+    /// Per-node agent credential repository (#1054). When installed the pool
+    /// resolves the active node-bound credential on connect and on every reuse,
+    /// failing closed on missing/wrong-audience/decrypt failure and evicting a
+    /// channel whose credential was rotated or revoked.
+    node_credentials: Option<NodeAgentCredentialRepository>,
+    /// Deployment shape gates the legacy shared-token fallback: multi-host
+    /// dispatches only ever carry the per-node credential.
+    deployment_topology: DeploymentTopology,
 }
 
 impl Default for NodeClientPool {
@@ -60,6 +71,8 @@ impl NodeClientPool {
             auth_token: None,
             dispatch_tls: None,
             revocation: None,
+            node_credentials: None,
+            deployment_topology: DeploymentTopology::SingleHost,
         }
     }
 
@@ -91,12 +104,146 @@ impl NodeClientPool {
         self
     }
 
+    /// Install the per-node agent credential repository (#1054, ADR-029 §6).
+    pub fn with_node_agent_credentials(
+        mut self,
+        credentials: Option<NodeAgentCredentialRepository>,
+    ) -> Self {
+        self.node_credentials = credentials;
+        self
+    }
+
+    /// Declare the fleet shape. Multi-host refuses the legacy shared-token
+    /// fallback and requires a per-node credential for every dispatch.
+    pub fn with_deployment_topology(mut self, topology: DeploymentTopology) -> Self {
+        self.deployment_topology = topology;
+        self
+    }
+
+    /// Resolve the authentication material for one dispatch.
+    ///
+    /// Returns `(auth, credential_id)`. A node with an active credential uses
+    /// it (plus the legacy token only as single-host old-agent compatibility).
+    /// Missing credentials fall back to the legacy shared token only in
+    /// single-host deployments; multi-host and any decrypt/audience failure
+    /// fails closed.
+    async fn resolve_dispatch_auth(
+        &self,
+        node_id: &str,
+    ) -> Result<(DispatchAuth, Option<String>), ChvError> {
+        let legacy_token = self.auth_token.as_deref();
+        match self.node_credentials.as_ref() {
+            Some(repo) => match repo.get_active(node_id).await {
+                Ok(Some(issued)) => {
+                    let credential = issued.credential;
+                    let expected_audience = chv_common::node_agent_audience(node_id);
+                    if credential.node_id != node_id || credential.audience != expected_audience {
+                        return Err(ChvError::AccessDenied {
+                            resource: "node".to_string(),
+                            reason: format!(
+                                "NODE_CREDENTIAL_INVALID: active credential {} for node {node_id} \
+                                 is bound to node {} / audience {}; refusing dispatch \
+                                 (fail-closed)",
+                                credential.credential_id, credential.node_id, credential.audience
+                            ),
+                        });
+                    }
+                    if credential.secret.trim().is_empty() || credential.epoch == 0 {
+                        return Err(ChvError::AccessDenied {
+                            resource: "node".to_string(),
+                            reason: format!(
+                                "NODE_CREDENTIAL_INVALID: active credential {} for node {node_id} \
+                                 is malformed; refusing dispatch (fail-closed)",
+                                credential.credential_id
+                            ),
+                        });
+                    }
+                    let credential_id = credential.credential_id.clone();
+                    // Multi-host sends only the per-node credential; the legacy
+                    // shared token is retained solely for single-host old-agent
+                    // compatibility.
+                    let compat_token = (self.deployment_topology == DeploymentTopology::SingleHost)
+                        .then_some(legacy_token)
+                        .flatten();
+                    Ok((
+                        DispatchAuth::node_credential(credential, compat_token),
+                        Some(credential_id),
+                    ))
+                }
+                Ok(None) => {
+                    // A node with credential history and no active row was
+                    // revoked and must fail closed in every topology (never
+                    // fall back to the shared token). Only a node that never
+                    // had a credential may use single-host legacy
+                    // compatibility; multi-host refuses missing credentials.
+                    match repo.has_any_for_node(node_id).await {
+                        Ok(true) => Err(ChvError::AccessDenied {
+                            resource: "node".to_string(),
+                            reason: format!(
+                                "NODE_CREDENTIAL_REVOKED: node {node_id} has no active per-node \
+                                 agent credential and its credential history shows it was \
+                                 revoked; refusing dispatch (ADR-029 §6)"
+                            ),
+                        }),
+                        Ok(false) if self.deployment_topology == DeploymentTopology::MultiHost => {
+                            Err(ChvError::AccessDenied {
+                                resource: "node".to_string(),
+                                reason: format!(
+                                    "NODE_CREDENTIAL_MISSING: node {node_id} has no active \
+                                     per-node agent credential; multi-host dispatch refuses \
+                                     the legacy shared token (ADR-029 §6). Re-enroll or rotate \
+                                     the node to issue a credential."
+                                ),
+                            })
+                        }
+                        Ok(false) => Ok((DispatchAuth::legacy(legacy_token), None)),
+                        Err(error) => Err(ChvError::Internal {
+                            reason: format!(
+                                "cannot inspect per-node agent credential history for node \
+                                 {node_id}; refusing dispatch (fail-closed): {error}"
+                            ),
+                        }),
+                    }
+                }
+                Err(error) => Err(ChvError::Internal {
+                    reason: format!(
+                        "cannot resolve the per-node agent credential for node {node_id}; \
+                         refusing dispatch (fail-closed): {error}"
+                    ),
+                }),
+            },
+            None => {
+                if self.deployment_topology == DeploymentTopology::MultiHost {
+                    return Err(ChvError::Internal {
+                        reason: format!(
+                            "multi-host dispatch to node {node_id} has no per-node agent \
+                             credential repository installed; refusing to fall back to the \
+                             legacy shared token (ADR-029 §6)"
+                        ),
+                    });
+                }
+                Ok((DispatchAuth::legacy(legacy_token), None))
+            }
+        }
+    }
+
     pub async fn get_or_connect(
         &self,
         node_id: &str,
         resolved: &ResolvedNodeEndpoint,
     ) -> Result<NodeClient, ChvError> {
         let key = (node_id.to_string(), resolved.endpoint_generation);
+        let (auth, resolved_credential_id) = match self.resolve_dispatch_auth(node_id).await {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                // A node whose credential cannot be resolved (revoked, wrong
+                // audience, decrypt failure, missing in multi-host) must not
+                // keep a pooled channel that was authenticated with the old
+                // credential.
+                self.evict(node_id);
+                return Err(error);
+            }
+        };
 
         // Atomically remove an expired entry using remove_if to avoid TOCTOU
         // race. TTL is per cached channel, independent of the generation key.
@@ -109,37 +256,55 @@ impl NodeClientPool {
         if let Some(hit) = self.clients.get(&key) {
             let client = hit.client.clone();
             let presented_serial = hit.presented_serial.clone();
+            let cached_credential_id = hit.credential_id.clone();
             drop(hit);
 
-            if let Some(serial) = presented_serial {
-                match self.revocation.as_ref() {
-                    Some(revocation) => match revocation.get(&serial).await {
-                        Ok(None) => {}
-                        Ok(Some(revoked)) => {
-                            self.evict(node_id);
-                            return Err(node_identity_revoked(&revoked.node_id));
-                        }
-                        Err(e) => {
-                            return Err(ChvError::Internal {
-                                reason: format!(
+            if cached_credential_id != resolved_credential_id {
+                self.evict(node_id);
+                if cached_credential_id.is_some() && resolved_credential_id.is_none() {
+                    return Err(ChvError::AccessDenied {
+                        resource: "node".to_string(),
+                        reason: format!(
+                            "NODE_CREDENTIAL_REVOKED: the active per-node credential for node \
+                             {node_id} was revoked; refusing to reuse the pooled channel \
+                             (ADR-029 §6)"
+                        ),
+                    });
+                }
+                // A credential was newly issued (for example rotation or a
+                // legacy->per-node upgrade): fall through to connect with the
+                // new material.
+            } else {
+                if let Some(serial) = presented_serial {
+                    match self.revocation.as_ref() {
+                        Some(revocation) => match revocation.get(&serial).await {
+                            Ok(None) => {}
+                            Ok(Some(revoked)) => {
+                                self.evict(node_id);
+                                return Err(node_identity_revoked(&revoked.node_id));
+                            }
+                            Err(e) => {
+                                return Err(ChvError::Internal {
+                                    reason: format!(
                                     "cannot read the certificate denylist while re-checking the \
                                      pooled channel to node {node_id}; refusing reuse: {e}"
                                 ),
-                            });
-                        }
-                    },
-                    None => {
-                        return Err(ChvError::Internal {
-                            reason: format!(
-                                "node {node_id} has a pooled TCP channel but the pool has no \
+                                });
+                            }
+                        },
+                        None => {
+                            return Err(ChvError::Internal {
+                                reason: format!(
+                                    "node {node_id} has a pooled TCP channel but the pool has no \
                                  certificate denylist repository; refusing to reuse an \
                                  unchecked identity (ADR-029 §3)"
-                            ),
-                        });
+                                ),
+                            });
+                        }
                     }
                 }
+                return Ok(client);
             }
-            return Ok(client);
         }
 
         let breaker = self
@@ -152,12 +317,7 @@ impl NodeClientPool {
             NodeEndpoint::Unix { path } => {
                 // Unix dispatch is local and has no presented peer
                 // certificate to denylist-check.
-                NodeClient::connect_with_breaker_and_token(
-                    path,
-                    breaker,
-                    self.auth_token.as_deref(),
-                )
-                .await?
+                NodeClient::connect_with_breaker_and_auth(path, breaker, auth).await?
             }
             NodeEndpoint::Tcp {
                 host,
@@ -186,7 +346,7 @@ impl NodeClientPool {
                                  without checking the presented node-server leaf (ADR-029 §3)"
                             ),
                         })?;
-                NodeClient::connect_tcp(
+                NodeClient::connect_tcp_with_auth(
                     host,
                     *port,
                     server_name,
@@ -195,7 +355,7 @@ impl NodeClientPool {
                     &tls.ca_cert_path,
                     revocation,
                     breaker,
-                    self.auth_token.as_deref(),
+                    auth,
                 )
                 .await?
             }
@@ -208,6 +368,7 @@ impl NodeClientPool {
                 client,
                 created_at: Instant::now(),
                 presented_serial,
+                credential_id: resolved_credential_id,
             },
         );
         // Only the newest generation for a node stays cached (the breaker is
@@ -300,6 +461,241 @@ mod tests {
             "expected {expected} accepted connections, saw {}",
             accepted.load(Ordering::SeqCst)
         );
+    }
+
+    async fn seed_pool_node(db: &TestDb, node_id: &str) {
+        use chv_controlplane_store::{NodeRepository, NodeUpsertInput};
+        use chv_controlplane_types::domain::NodeId;
+        NodeRepository::new(db.pool.clone())
+            .upsert_node(&NodeUpsertInput {
+                node_id: NodeId::new(node_id.to_string()).unwrap(),
+                hostname: "host".into(),
+                display_name: node_id.into(),
+                certificate_serial: Some("0a3f7b2c".into()),
+                server_certificate_serial: Some("0b4c8d3e".into()),
+                agent_version: None,
+                control_plane_version: None,
+                agent_transport: Some(chv_controlplane_types::transport::NodeTransport::Tcp),
+                agent_grpc_address: Some("192.0.2.10".into()),
+                agent_grpc_port: Some(9443),
+                agent_advertise_addr: None,
+                enrolled_unix_ms: 1_000,
+                last_seen_unix_ms: 1_000,
+            })
+            .await
+            .unwrap();
+    }
+
+    fn keyed_credential_repo(db: &TestDb) -> NodeAgentCredentialRepository {
+        NodeAgentCredentialRepository::with_crypto(
+            db.pool.clone(),
+            chv_controlplane_store::test_util::test_credential_encryption(),
+        )
+    }
+
+    #[tokio::test]
+    async fn dispatch_auth_binds_per_node_credential_and_fails_closed_without_one() {
+        let db = TestDb::new().await;
+        seed_pool_node(&db, "node-a").await;
+        seed_pool_node(&db, "node-b").await;
+        let repo = keyed_credential_repo(&db);
+        let issued_a = repo
+            .issue_or_rotate("node-a", Some("enrollment"))
+            .await
+            .unwrap();
+
+        // Multi-host sends only the per-node credential, never the shared token.
+        let multi = NodeClientPool::new()
+            .with_auth_token("legacy-shared-token")
+            .with_node_agent_credentials(Some(repo.clone()))
+            .with_deployment_topology(DeploymentTopology::MultiHost);
+        let (auth, credential_id) = multi.resolve_dispatch_auth("node-a").await.unwrap();
+        assert_eq!(
+            credential_id.as_deref(),
+            Some(issued_a.credential.credential_id.as_str())
+        );
+        assert_eq!(
+            auth.test_node_credential(),
+            Some(&issued_a.credential),
+            "the active node-bound credential must be attached"
+        );
+        assert_eq!(
+            auth.test_legacy_token(),
+            None,
+            "multi-host dispatch must never attach the legacy shared token"
+        );
+
+        // Single-host keeps the legacy token only for old-agent compatibility.
+        let single = NodeClientPool::new()
+            .with_auth_token("legacy-shared-token")
+            .with_node_agent_credentials(Some(repo.clone()))
+            .with_deployment_topology(DeploymentTopology::SingleHost);
+        let (auth, credential_id) = single.resolve_dispatch_auth("node-a").await.unwrap();
+        assert_eq!(
+            credential_id.as_deref(),
+            Some(issued_a.credential.credential_id.as_str())
+        );
+        assert_eq!(auth.test_legacy_token(), Some("legacy-shared-token"));
+
+        // A node that never had a per-node credential may still use the legacy
+        // shared token in single-host, but multi-host fails closed.
+        let (auth, credential_id) = single.resolve_dispatch_auth("node-b").await.unwrap();
+        assert!(credential_id.is_none());
+        assert!(auth.test_node_credential().is_none());
+        assert_eq!(auth.test_legacy_token(), Some("legacy-shared-token"));
+        let err = match multi.resolve_dispatch_auth("node-b").await {
+            Ok(_) => panic!("multi-host must refuse a node with no credential"),
+            Err(error) => error,
+        };
+        assert!(matches!(err, ChvError::AccessDenied { .. }));
+        assert!(err.to_string().contains("NODE_CREDENTIAL_MISSING"));
+
+        let no_repo = NodeClientPool::new()
+            .with_auth_token("legacy-shared-token")
+            .with_deployment_topology(DeploymentTopology::MultiHost);
+        let err = match no_repo.resolve_dispatch_auth("node-a").await {
+            Ok(_) => panic!("multi-host without a credential repository must fail closed"),
+            Err(error) => error,
+        };
+        assert!(matches!(err, ChvError::Internal { .. }));
+        assert!(err.to_string().contains("credential repository"));
+
+        // Revocation is terminal even in single-host: credential history
+        // disqualifies silent fallback to the shared token.
+        repo.revoke_node_credentials("node-a", "compromise", Some("admin"))
+            .await
+            .unwrap();
+        let err = match single.resolve_dispatch_auth("node-a").await {
+            Ok(_) => panic!("revoked node must not fall back to the legacy token"),
+            Err(error) => error,
+        };
+        assert!(matches!(err, ChvError::AccessDenied { .. }));
+        assert!(err.to_string().contains("NODE_CREDENTIAL_REVOKED"));
+
+        // Wrong audience and decrypt failure fail closed as well.
+        seed_pool_node(&db, "node-c").await;
+        let issued_c = repo
+            .issue_or_rotate("node-c", Some("enrollment"))
+            .await
+            .unwrap();
+        sqlx::query("UPDATE node_agent_credentials SET audience = 'chv:agent:node-other' WHERE node_id = 'node-c'")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let err = match multi.resolve_dispatch_auth("node-c").await {
+            Ok(_) => panic!("wrong audience must fail closed"),
+            Err(error) => error,
+        };
+        assert!(matches!(err, ChvError::Internal { .. }));
+        assert!(err.to_string().contains("cannot resolve"));
+
+        sqlx::query("UPDATE node_agent_credentials SET audience = 'chv:agent:node-c' WHERE node_id = 'node-c'")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        let wrong_key = NodeAgentCredentialRepository::with_crypto(
+            db.pool.clone(),
+            chv_controlplane_store::CredentialEncryption::from_key("another-wrong-key"),
+        );
+        let broken = NodeClientPool::new()
+            .with_node_agent_credentials(Some(wrong_key))
+            .with_deployment_topology(DeploymentTopology::MultiHost);
+        let err = match broken.resolve_dispatch_auth("node-c").await {
+            Ok(_) => panic!("decrypt failure must fail closed"),
+            Err(error) => error,
+        };
+        assert!(matches!(err, ChvError::Internal { .. }));
+        assert!(err.to_string().contains("fail-closed"));
+        let _ = issued_c;
+    }
+
+    #[tokio::test]
+    async fn credential_rotation_and_revocation_evict_only_the_affected_node() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("agent.sock");
+        let listener = UnixListener::bind(&path).expect("bind unix listener");
+        let (accepted, handle) = spawn_unix_acceptor(listener);
+
+        let db = TestDb::new().await;
+        seed_pool_node(&db, "node-a").await;
+        seed_pool_node(&db, "node-b").await;
+        let repo = keyed_credential_repo(&db);
+        let a1 = repo
+            .issue_or_rotate("node-a", Some("enrollment"))
+            .await
+            .unwrap();
+        let b1 = repo
+            .issue_or_rotate("node-b", Some("enrollment"))
+            .await
+            .unwrap();
+        let pool = NodeClientPool::new()
+            .with_node_agent_credentials(Some(repo.clone()))
+            .with_deployment_topology(DeploymentTopology::MultiHost);
+
+        pool.get_or_connect("node-a", &unix_endpoint(&path, 1))
+            .await
+            .expect("connect node A");
+        pool.get_or_connect("node-b", &unix_endpoint(&path, 1))
+            .await
+            .expect("connect node B");
+        wait_for_accepts(&accepted, 2).await;
+        assert_eq!(pool.clients.len(), 2);
+
+        // Rotating node A changes its credential id, evicting only node A's
+        // pooled channel; node B's cached channel keeps its credential binding.
+        let a2 = repo
+            .issue_or_rotate("node-a", Some("rotation"))
+            .await
+            .unwrap();
+        assert_ne!(a2.credential.credential_id, a1.credential.credential_id);
+        pool.get_or_connect("node-a", &unix_endpoint(&path, 1))
+            .await
+            .expect("reconnect node A after rotation");
+        wait_for_accepts(&accepted, 3).await;
+        assert_eq!(pool.clients.len(), 2);
+        assert_eq!(
+            pool.clients
+                .get(&("node-a".to_string(), 1))
+                .unwrap()
+                .credential_id
+                .as_deref(),
+            Some(a2.credential.credential_id.as_str())
+        );
+        assert_eq!(
+            pool.clients
+                .get(&("node-b".to_string(), 1))
+                .unwrap()
+                .credential_id
+                .as_deref(),
+            Some(b1.credential.credential_id.as_str()),
+            "rotating node A must not evict or rebind node B"
+        );
+
+        // Revoking node A fails closed and removes only node A's pool entry.
+        repo.revoke_node_credentials("node-a", "compromise", Some("admin"))
+            .await
+            .unwrap();
+        let err = match pool
+            .get_or_connect("node-a", &unix_endpoint(&path, 1))
+            .await
+        {
+            Ok(_) => panic!("revoked node A must be refused"),
+            Err(error) => error,
+        };
+        assert!(matches!(err, ChvError::AccessDenied { .. }));
+        assert!(err.to_string().contains("NODE_CREDENTIAL_REVOKED"));
+        assert!(!pool.clients.contains_key(&("node-a".to_string(), 1)));
+        assert!(pool.clients.contains_key(&("node-b".to_string(), 1)));
+        pool.get_or_connect("node-b", &unix_endpoint(&path, 1))
+            .await
+            .expect("node B remains dispatchable after node A revocation");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            3,
+            "node B's cached channel is still reused without dialling"
+        );
+        handle.abort();
     }
 
     #[tokio::test]

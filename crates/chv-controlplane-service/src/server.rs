@@ -9,8 +9,9 @@ use crate::telemetry::TelemetryService;
 use crate::volume_lease::VolumeLeaseService;
 use chv_controlplane_store::{
     AuditLogInsert, AuditLogRepository, AuditOutboxInsert, AuditOutboxRepository,
-    AUDIT_ANONYMOUS_ACTOR_ID, AUDIT_ANONYMOUS_ROLE, AUDIT_ANONYMOUS_USERNAME, AUDIT_OUTCOME_DENIED,
-    AUDIT_OUTCOME_FAILED, AUDIT_OUTCOME_SUCCESS, DESIRED_GENERATION_AUTO,
+    NodeAgentCredentialRepository, AUDIT_ANONYMOUS_ACTOR_ID, AUDIT_ANONYMOUS_ROLE,
+    AUDIT_ANONYMOUS_USERNAME, AUDIT_OUTCOME_DENIED, AUDIT_OUTCOME_FAILED, AUDIT_OUTCOME_SUCCESS,
+    DESIRED_GENERATION_AUTO,
 };
 use chv_controlplane_types::domain::{NodeId, ResourceKind};
 use control_plane_node_api::control_plane_node_api as proto;
@@ -69,11 +70,12 @@ struct GrpcAuditContext {
     actor_role: &'static str,
     operation_id: Option<String>,
     source_ip: Option<String>,
-    metadata: String,
+    metadata: serde_json::Map<String, serde_json::Value>,
 }
 
 impl GrpcAuditContext {
-    fn new<T>(
+    async fn new<T>(
+        audit: Option<&AuditLogRepository>,
         request: &Request<T>,
         action: &'static str,
         service: &'static str,
@@ -109,6 +111,83 @@ impl GrpcAuditContext {
             },
         };
 
+        // Explicit allowlist only: never bodies, tokens, certificates, or
+        // handler error details. Node/certificate evidence comes from the
+        // transport-verified extensions. Per-node credential evidence is
+        // derived server-side from the active credential row keyed by the
+        // mTLS-verified `PeerNodeId`; client-supplied credential headers are
+        // never trusted as evidence. The secret column is never read.
+        let mut metadata = serde_json::Map::new();
+        metadata.insert("transport".to_string(), json!("grpc"));
+        metadata.insert("auth_source".to_string(), json!(auth_source));
+        if let Some(peer) = peer {
+            let peer_node_id = peer.as_node_id().as_str();
+            metadata.insert(
+                "peer_node_id".to_string(),
+                json!(capped_audit_field(peer_node_id.to_string())),
+            );
+            // Only certificate-authenticated node traffic can be attributed
+            // to an active per-node credential. Enrollment is bootstrap-token
+            // authenticated even if a peer extension happens to be present.
+            if anonymous_auth_source.is_none() {
+                if let Some(audit) = audit {
+                    let repository = NodeAgentCredentialRepository::new(audit.pool().clone());
+                    match repository.get_active_metadata(peer_node_id).await {
+                        Ok(Some(row))
+                            if row.node_id == peer_node_id
+                                && row.audience
+                                    == chv_common::node_agent_audience(peer_node_id)
+                                && row.epoch > 0
+                                && row.revoked_at.is_none() =>
+                        {
+                            metadata.insert(
+                                "node_credential_id".to_string(),
+                                json!(capped_audit_field(row.credential_id)),
+                            );
+                            metadata.insert(
+                                "node_credential_node".to_string(),
+                                json!(capped_audit_field(row.node_id)),
+                            );
+                            metadata.insert(
+                                "node_credential_audience".to_string(),
+                                json!(capped_audit_field(row.audience)),
+                            );
+                            metadata.insert(
+                                "node_credential_epoch".to_string(),
+                                json!(row.epoch.to_string()),
+                            );
+                        }
+                        Ok(Some(row)) => tracing::warn!(
+                            target: "audit",
+                            peer_node_id = %peer_node_id,
+                            credential_id = %row.credential_id,
+                            "ignoring inconsistent active node credential metadata for audit evidence"
+                        ),
+                        Ok(None) => {}
+                        Err(error) => tracing::warn!(
+                            target: "audit",
+                            peer_node_id = %peer_node_id,
+                            error = %error,
+                            "failed to derive active node credential evidence for audit row; \
+                             omitting credential metadata"
+                        ),
+                    }
+                }
+            }
+        }
+        if let Some(serial) = request
+            .extensions()
+            .get::<PeerCertificateSerial>()
+            .and_then(|serial| serial.0.as_deref())
+            .map(str::trim)
+            .filter(|serial| !serial.is_empty())
+        {
+            metadata.insert(
+                "certificate_serial".to_string(),
+                json!(capped_audit_field(serial.to_string())),
+            );
+        }
+
         Self {
             action,
             service,
@@ -121,13 +200,7 @@ impl GrpcAuditContext {
                 .map(capped_client_id)
                 .filter(|value| !value.is_empty()),
             source_ip: request.remote_addr().map(|addr| addr.ip().to_string()),
-            // Explicit allowlist only: never bodies, tokens, certificates,
-            // or handler error details.
-            metadata: json!({
-                "transport": "grpc",
-                "auth_source": auth_source,
-            })
-            .to_string(),
+            metadata,
         }
     }
 
@@ -156,7 +229,7 @@ impl GrpcAuditContext {
             correlation_id: None,
             operation_id: self.operation_id.clone(),
             source_ip: self.source_ip.clone(),
-            metadata: self.metadata.clone(),
+            metadata: serde_json::Value::Object(self.metadata.clone()).to_string(),
         }
     }
 }
@@ -451,13 +524,15 @@ async fn patch_final_outcome(
 macro_rules! audited_service_call {
     ($self:ident, $request:ident, $action:literal, $service_path:expr, $span:literal, $method:ident, $kind:expr, $resource_id:expr) => {{
         let context = GrpcAuditContext::new(
+            $self.audit.as_ref(),
             &$request,
             $action,
             $service_path,
             $kind,
             $resource_id,
             None,
-        );
+        )
+        .await;
         let op_id = extract_op_id(&$request).unwrap_or_default();
         let result = async {
             reject_reserved_generation($request.get_ref().meta.as_ref(), $span)?;
@@ -500,13 +575,15 @@ macro_rules! audited_lifecycle_call {
 macro_rules! audited_adopted_lifecycle_call {
     ($self:ident, $request:ident, $action:literal, $span:literal, $method:ident, $kind:expr, $resource_id:expr) => {{
         let context = GrpcAuditContext::new(
+            $self.audit.as_ref(),
             &$request,
             $action,
             LIFECYCLE_SERVICE_PATH,
             $kind,
             $resource_id,
             None,
-        );
+        )
+        .await;
         // #706: mint this request's audit ticket before the call so the
         // service can commit its outbox row with the intent write.
         let ticket = $self.audit.as_ref().map(|_| GrpcAuditTicket::mint());
@@ -546,13 +623,15 @@ macro_rules! audited_adopted_lifecycle_call {
 macro_rules! audited_reconcile_call {
     ($self:ident, $request:ident, $action:literal, $span:literal, $method:ident, $kind:expr, $resource_id:expr) => {{
         let context = GrpcAuditContext::new(
+            $self.audit.as_ref(),
             &$request,
             $action,
             RECONCILE_SERVICE_PATH,
             $kind,
             $resource_id,
             None,
-        );
+        )
+        .await;
         // #706: mint this request's audit ticket before the call so the
         // service can commit its outbox row with the desired-state write.
         let ticket = $self.audit.as_ref().map(|_| GrpcAuditTicket::mint());
@@ -762,13 +841,15 @@ impl proto::enrollment_service_server::EnrollmentService for EnrollmentServer {
                 .map_err(Status::from)?;
         }
         let mut context = GrpcAuditContext::new(
+            self.audit.as_ref(),
             &request,
             "EnrollNode",
             ENROLLMENT_SERVICE_PATH,
             Some("node"),
             inventory_node_id,
             Some("bootstrap_token"),
-        );
+        )
+        .await;
         let op_id = extract_op_id(&request).unwrap_or_default();
         let _span = tracing::info_span!("enroll_node", %op_id);
         // #706: mint this request's audit ticket before the call so the
@@ -812,13 +893,15 @@ impl proto::enrollment_service_server::EnrollmentService for EnrollmentServer {
         request: Request<proto::RotateNodeCertificateRequest>,
     ) -> Result<Response<proto::RotateNodeCertificateResponse>, Status> {
         let context = GrpcAuditContext::new(
+            self.audit.as_ref(),
             &request,
             "RotateNodeCertificate",
             ENROLLMENT_SERVICE_PATH,
             Some("node"),
             non_empty(&request.get_ref().node_id),
             None,
-        );
+        )
+        .await;
         let op_id = extract_op_id(&request).unwrap_or_default();
         // #706: the outbox row commits with the compare-and-swap that
         // records the new serial.
@@ -878,13 +961,15 @@ impl proto::enrollment_service_server::EnrollmentService for EnrollmentServer {
         request: Request<proto::ReportBootstrapResultRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
         let context = GrpcAuditContext::new(
+            self.audit.as_ref(),
             &request,
             "ReportBootstrapResult",
             ENROLLMENT_SERVICE_PATH,
             Some("node"),
             non_empty(&request.get_ref().node_id),
             None,
-        );
+        )
+        .await;
         let op_id = extract_op_id(&request).unwrap_or_default();
         // #706: the outbox row commits with the bootstrap-result upsert.
         let ticket = self.audit.as_ref().map(|_| GrpcAuditTicket::mint());
@@ -1310,6 +1395,7 @@ impl proto::lifecycle_service_server::LifecycleService for LifecycleServer {
         request: Request<proto::CreateVolumeRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
         let context = GrpcAuditContext::new(
+            self.audit.as_ref(),
             &request,
             "CreateVolume",
             LIFECYCLE_SERVICE_PATH,
@@ -1320,7 +1406,8 @@ impl proto::lifecycle_service_server::LifecycleService for LifecycleServer {
                 .as_ref()
                 .and_then(|volume| non_empty(&volume.volume_id)),
             None,
-        );
+        )
+        .await;
         let result: Result<Response<proto::AckResponse>, Status> = Err(Status::unimplemented(
             "create_volume is not served by the control plane lifecycle; the standalone volume \
                  create journals via the BFF (#513)",
@@ -1343,13 +1430,15 @@ impl proto::lifecycle_service_server::LifecycleService for LifecycleServer {
         request: Request<proto::DeleteVolumeRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
         let context = GrpcAuditContext::new(
+            self.audit.as_ref(),
             &request,
             "DeleteVolume",
             LIFECYCLE_SERVICE_PATH,
             Some("volume"),
             non_empty(&request.get_ref().volume_id),
             None,
-        );
+        )
+        .await;
         let result: Result<Response<proto::AckResponse>, Status> = Err(Status::unimplemented(
             "delete_volume is not served by the control plane lifecycle; the volume delete \
                  journals via the BFF (#522)",
@@ -1372,13 +1461,15 @@ impl proto::lifecycle_service_server::LifecycleService for LifecycleServer {
         request: Request<proto::ApplyNetworkPolicyRequest>,
     ) -> Result<Response<proto::AckResponse>, Status> {
         let context = GrpcAuditContext::new(
+            self.audit.as_ref(),
             &request,
             "ApplyNetworkPolicy",
             LIFECYCLE_SERVICE_PATH,
             Some("network"),
             non_empty(&request.get_ref().network_id),
             None,
-        );
+        )
+        .await;
         let result: Result<Response<proto::AckResponse>, Status> = Err(Status::unimplemented(
             "apply_network_policy is not served by the control plane lifecycle; the network \
                  policy update journals via the BFF (#355)",
@@ -1944,13 +2035,15 @@ impl proto::lifecycle_service_server::LifecycleService for LifecycleServer {
             .map(|meta| meta.target_node_id.clone())
             .unwrap_or_default();
         let context = GrpcAuditContext::new(
+            self.audit.as_ref(),
             &request,
             "ResolveInspectRequiredOperation",
             LIFECYCLE_SERVICE_PATH,
             Some("vm"),
             non_empty(&request.get_ref().vm_id),
             None,
-        );
+        )
+        .await;
         let op_id = extract_op_id(&request).unwrap_or_default();
         let result = async {
             enforce_peer_node_id(
@@ -2103,13 +2196,15 @@ impl proto::reconcile_service_server::ReconcileService for ReconcileServer {
             .map(ResourceKind::as_str);
         let resource_id = non_empty(&fragment.fragment_id).or_else(|| non_empty(&fragment.node_id));
         let context = GrpcAuditContext::new(
+            self.audit.as_ref(),
             &request,
             "AcknowledgeDesiredStateVersion",
             RECONCILE_SERVICE_PATH,
             kind,
             resource_id,
             None,
-        );
+        )
+        .await;
         // #706: the outbox row commits with the observed-state
         // acknowledgement; the operation-status update and the
         // convergence event that follow are separate commits.

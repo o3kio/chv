@@ -29,12 +29,16 @@ jwt_secret = "<replace-me>"
 [secrets]
 # user_jwt = "<openssl rand -hex 32>"
 # console_jwt = "<same as agent.toml [secrets] console_jwt>"
-# agent_auth_token is one shared value sent to every agent this control
-# plane serves, so all of their agent.toml files must match it. Per-node
-# tokens are future ADR-029 work; rotating one agent alone requires re-keying
-# the control plane or a maintenance window.
+# agent_auth_token is the LEGACY shared bearer token retained for single-host
+# compatibility with nodes/agents that have no per-node credential. Since
+# #1054 the control plane mints a per-node credential at enrollment and rotates
+# it atomically with node certificates (stored encrypted via the
+# credential-encryption key); new/multi-host dispatch sends only that
+# per-node credential. Rotating one node's credential does not require changing
+# this shared value. Keep it matching during upgrades; multi-host fleets should
+# set it explicitly for mixed-version compatibility.
 # agent_auth_token = "<same as every served agent.toml [secrets] agent_auth_token>"
-# credential_encryption = "<dedicated at-rest key; overrides credential_encryption_file>"
+# credential_encryption = "<dedicated at-rest key for backup/NetBox secrets + per-node agent credentials; overrides credential_encryption_file>"
 # credential_encryption_file = "/etc/chv/encryption.key"  # preferred; 64-hex key, mode 0600
 
 [security]

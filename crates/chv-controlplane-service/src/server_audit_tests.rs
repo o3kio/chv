@@ -15,10 +15,12 @@ use crate::reconcile::{ReconcileService, ReconcileServiceImplementation};
 use crate::revocation::RevocationSnapshot;
 use crate::server::{EnrollmentServer, LifecycleServer, ReconcileServer};
 use chv_controlplane_store::{
-    test_util::TestDb, AuditLogInsert, AuditLogRepository, AuditLogRow, AuditOutboxInsert,
-    AuditOutboxRepository, AuditOutboxRow, BootstrapTokenRepository, DesiredStateRepository,
-    EventRepository, NodeRepository, NodeUpsertInput, ObservedStateRepository, OperationRepository,
-    StoreError, StorePool, VtepRepository, AUDIT_OUTBOX_DISPATCHED, AUDIT_OUTBOX_PENDING,
+    test_util::{test_credential_encryption, TestDb},
+    AuditLogInsert, AuditLogRepository, AuditLogRow, AuditOutboxInsert, AuditOutboxRepository,
+    AuditOutboxRow, BootstrapTokenRepository, DesiredStateRepository, EventRepository,
+    NodeAgentCredentialRepository, NodeRepository, NodeUpsertInput, ObservedStateRepository,
+    OperationRepository, StoreError, StorePool, VtepRepository, AUDIT_OUTBOX_DISPATCHED,
+    AUDIT_OUTBOX_PENDING,
 };
 use chv_controlplane_types::domain::NodeId;
 use control_plane_node_api::control_plane_node_api as proto;
@@ -390,9 +392,30 @@ async fn audit_rows(pool: &StorePool) -> Vec<AuditLogRow> {
 fn assert_metadata_is_allowlisted(metadata: &str, auth_source: &str) {
     let value: serde_json::Value = serde_json::from_str(metadata).expect("metadata json");
     let object = value.as_object().expect("metadata object");
-    assert_eq!(object.len(), 2, "metadata must only carry the allowlist");
+    const ALLOWED: &[&str] = &[
+        "transport",
+        "auth_source",
+        "peer_node_id",
+        "certificate_serial",
+        "node_credential_id",
+        "node_credential_node",
+        "node_credential_audience",
+        "node_credential_epoch",
+    ];
+    for key in object.keys() {
+        assert!(
+            ALLOWED.contains(&key.as_str()),
+            "metadata key {key:?} is not on the audit allowlist"
+        );
+    }
+    assert!(!metadata.contains("credential_secret"));
+    assert!(!metadata.contains("x-chv-node-credential-secret"));
     assert_eq!(value["transport"], "grpc");
     assert_eq!(value["auth_source"], auth_source);
+    assert!(
+        object.len() >= 2,
+        "metadata must always carry transport and auth_source"
+    );
 }
 
 #[tokio::test]
@@ -435,6 +458,156 @@ async fn server_audit_lifecycle_success_writes_one_row() {
     assert_eq!(row.correlation_id, None);
     assert!(row.source_ip.is_none());
     assert_metadata_is_allowlisted(&row.metadata, "mtls");
+}
+
+async fn upsert_audit_test_node(pool: &StorePool, node_id: &str) {
+    NodeRepository::new(pool.clone())
+        .upsert_node(&NodeUpsertInput {
+            node_id: NodeId::new(node_id.to_string()).expect("valid node id"),
+            hostname: "host".into(),
+            display_name: node_id.to_string(),
+            certificate_serial: Some("0a3f7b2c".into()),
+            server_certificate_serial: None,
+            agent_version: None,
+            control_plane_version: None,
+            agent_transport: None,
+            agent_grpc_address: None,
+            agent_grpc_port: None,
+            agent_advertise_addr: None,
+            enrolled_unix_ms: 1_000,
+            last_seen_unix_ms: 1_000,
+        })
+        .await
+        .expect("upsert audit test node");
+}
+
+fn set_spoofed_credential_headers<T>(request: &mut Request<T>, secret: &str) {
+    for (key, value) in [
+        (
+            chv_common::NODE_CREDENTIAL_ID_METADATA_KEY,
+            "chv-cred-forged",
+        ),
+        (chv_common::NODE_CREDENTIAL_SECRET_METADATA_KEY, secret),
+        (chv_common::NODE_CREDENTIAL_NODE_METADATA_KEY, "node-a"),
+        (
+            chv_common::NODE_CREDENTIAL_AUDIENCE_METADATA_KEY,
+            "chv:agent:node-a",
+        ),
+        (chv_common::NODE_CREDENTIAL_EPOCH_METADATA_KEY, "999"),
+    ] {
+        request
+            .metadata_mut()
+            .insert(key, value.parse().expect("metadata value"));
+    }
+}
+
+#[tokio::test]
+async fn server_audit_records_node_certificate_and_server_derived_credential_evidence_without_secret(
+) {
+    let db = TestDb::new().await;
+    upsert_audit_test_node(&db.pool, "node-a").await;
+    let repo =
+        NodeAgentCredentialRepository::with_crypto(db.pool.clone(), test_credential_encryption());
+    let active = repo
+        .issue_or_rotate("node-a", Some("test"))
+        .await
+        .expect("issue active credential");
+    let server = LifecycleServer::new(Arc::new(MockLifecycle::default()))
+        .with_audit(AuditLogRepository::new(db.pool.clone()));
+
+    let mut request = peer_request(
+        proto::StartVmRequest {
+            meta: Some(meta("op-start-evidence")),
+            node_id: "node-a".into(),
+            vm_id: "vm-evidence".into(),
+        },
+        "node-a",
+    );
+    request
+        .extensions_mut()
+        .insert(PeerCertificateSerial(Some("0a3f7b2c".into())));
+    // Client-supplied credential metadata is untrusted and must neither
+    // override nor forge the server-derived evidence.
+    let forged_secret = "secret-credential-value-must-never-be-audited";
+    set_spoofed_credential_headers(&mut request, forged_secret);
+    server
+        .start_vm(request)
+        .await
+        .expect("start vm succeeds with credential evidence");
+
+    let rows = audit_rows(&db.pool).await;
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_metadata_is_allowlisted(&row.metadata, "mtls");
+    let metadata: serde_json::Value = serde_json::from_str(&row.metadata).expect("metadata json");
+    assert_eq!(metadata["peer_node_id"], "node-a");
+    assert_eq!(metadata["certificate_serial"], "0a3f7b2c");
+    assert_eq!(
+        metadata["node_credential_id"],
+        active.credential.credential_id
+    );
+    assert_eq!(metadata["node_credential_node"], "node-a");
+    assert_eq!(metadata["node_credential_audience"], "chv:agent:node-a");
+    assert_eq!(metadata["node_credential_epoch"], "1");
+    assert_ne!(metadata["node_credential_id"], "chv-cred-forged");
+    assert_ne!(metadata["node_credential_epoch"], "999");
+    assert!(
+        !row.metadata.contains(&active.credential.secret),
+        "active credential secret must never appear in an audit row: {}",
+        row.metadata
+    );
+    assert!(
+        !row.metadata.contains(forged_secret),
+        "spoofed credential secret must never appear in an audit row: {}",
+        row.metadata
+    );
+    assert!(
+        metadata.get("node_credential_secret").is_none(),
+        "the secret has no audit metadata key"
+    );
+}
+
+#[tokio::test]
+async fn client_credential_headers_cannot_fabricate_verified_audit_evidence() {
+    let db = TestDb::new().await;
+    // Node has never been issued a credential: spoofed client headers must
+    // not create node_credential_* metadata in the durable audit row.
+    upsert_audit_test_node(&db.pool, "node-a").await;
+    let server = LifecycleServer::new(Arc::new(MockLifecycle::default()))
+        .with_audit(AuditLogRepository::new(db.pool.clone()));
+
+    let mut request = peer_request(
+        proto::StartVmRequest {
+            meta: Some(meta("op-forged-evidence")),
+            node_id: "node-a".into(),
+            vm_id: "vm-forged".into(),
+        },
+        "node-a",
+    );
+    let forged_secret = "forged-secret-must-never-be-audited";
+    set_spoofed_credential_headers(&mut request, forged_secret);
+    server.start_vm(request).await.expect("start vm succeeds");
+
+    let rows = audit_rows(&db.pool).await;
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_metadata_is_allowlisted(&row.metadata, "mtls");
+    let metadata: serde_json::Value = serde_json::from_str(&row.metadata).expect("metadata json");
+    assert_eq!(metadata["peer_node_id"], "node-a");
+    for key in [
+        "node_credential_id",
+        "node_credential_node",
+        "node_credential_audience",
+        "node_credential_epoch",
+    ] {
+        assert!(
+            metadata.get(key).is_none(),
+            "spoofed client headers must not fabricate {key}: {}",
+            row.metadata
+        );
+    }
+    assert!(!row.metadata.contains(forged_secret));
+    assert!(!row.metadata.contains("chv-cred-forged"));
 }
 
 #[tokio::test]

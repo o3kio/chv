@@ -1105,6 +1105,7 @@ dependencies = [
  "chv-monitoring-store",
  "chv-observability",
  "control-plane-node-api",
+ "libc",
  "rcgen",
  "rustls",
  "serde",

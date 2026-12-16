@@ -327,8 +327,17 @@ Startup integrity check fails closed (ADR-011). Recovery is restore from backup
 ## 10. Security
 
 Transport, identity, CA separation, revocation, and console tokens are ADR-029's
-and MUST NOT be restated or weakened here. Per-node agent tokens replace the
-shared bearer token for remote dispatch (brief §D1); the CP stores hashes only.
+and MUST NOT be restated or weakened here. Per-node agent credentials (#1054,
+ADR-029 §6.2) replace the shared bearer token for new and remote dispatch: they
+are bound to one node id/audience, minted at enrollment and rotated atomically
+with node certificates, and revoked per node. The CP stores the secret encrypted
+at rest with the credential-encryption key (not a one-way hash, because it must
+present the credential to the agent on dispatch); the agent persists it as
+mode-0600 `node-credential.json` in its identity generation. Neither side logs
+it or writes it to audit rows/cache.json; audit rows record only non-secret
+credential binding evidence. The legacy shared bearer token remains a
+single-host compatibility fallback only. Multi-host remains code-supported and
+unqualified.
 Placement/membership mutations require an operator role and are audit-logged;
 removal and revocation are admin-only. Inventory is untrusted input: sizes,
 labels, and capability claims are bounded and validated, and a node cannot

@@ -1,3 +1,4 @@
+use crate::node_agent_credentials::revoke_node_agent_credentials_on;
 use crate::{StoreError, StorePool};
 use std::collections::HashSet;
 
@@ -58,7 +59,19 @@ pub struct RevokeCertificateInput<'a> {
 pub struct RevokeCertificateOutcome {
     pub revocation: NodeCertificateRevocation,
     pub already_revoked: bool,
+    /// Per-node agent credential ids retired in the same transaction (#1054).
+    /// Empty for a stale/previous/nonexistent explicit serial, or when the
+    /// node had no active credential.
+    pub revoked_credential_ids: Vec<String>,
 }
+
+/// Current certificate serials read inside the explicit-revocation
+/// transaction.
+const SELECT_LIVE_NODE_SERIALS_SQL: &str = r#"
+SELECT certificate_serial, server_certificate_serial
+FROM nodes
+WHERE node_id = ? AND removed_at IS NULL
+"#;
 
 /// Result of revoking both node identities in one transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,6 +85,8 @@ pub struct RevokedNodeIdentities {
     pub newly_revoked: Vec<String>,
     /// Serials already present in the denylist before this call.
     pub already_revoked: Vec<String>,
+    /// Per-node agent credential ids revoked in the same transaction (#1054).
+    pub revoked_credential_ids: Vec<String>,
 }
 
 const INSERT_REVOCATION_SQL: &str = r#"
@@ -206,6 +221,125 @@ impl CertificateRevocationRepository {
         Ok(RevokeCertificateOutcome {
             revocation,
             already_revoked,
+            revoked_credential_ids: Vec::new(),
+        })
+    }
+
+    /// Atomically revoke one explicit certificate serial for a live node
+    /// (#1054).
+    ///
+    /// The denylist insert and any active per-node agent credential
+    /// retirement happen in one store transaction:
+    ///
+    /// - A serial equal to the node's current client or current server serial
+    ///   retires the active credential in the same transaction as the denylist
+    ///   row, so a compromise cannot leave the old credential usable if either
+    ///   write fails.
+    /// - A stale/previous/nonexistent serial only inserts the denylist row;
+    ///   it never kills the healthy active credential (which is bound to the
+    ///   node's current identity, not to one retired leaf).
+    /// - A serial already revoked for a different node is
+    ///   [`StoreError::Conflict`] and rolls back everything.
+    /// - An unknown or tombstoned node is [`StoreError::NotFound`] and
+    ///   commits nothing.
+    ///
+    /// Idempotent: repeating the same revocation keeps the first
+    /// authoritative row and, if the serial is still the current identity and
+    /// an active credential somehow remains, retires it.
+    pub async fn revoke_node_certificate_serial(
+        &self,
+        input: &RevokeCertificateInput<'_>,
+    ) -> Result<RevokeCertificateOutcome, StoreError> {
+        if input.certificate_serial.trim().is_empty() {
+            return Err(StoreError::InvalidConfiguration {
+                reason: "certificate serial must not be empty".into(),
+            });
+        }
+        if input.node_id.trim().is_empty() {
+            return Err(StoreError::InvalidConfiguration {
+                reason: "node_id must not be empty".into(),
+            });
+        }
+        if input.reason.trim().is_empty() {
+            return Err(StoreError::InvalidConfiguration {
+                reason: "revocation reason must not be empty".into(),
+            });
+        }
+
+        let mut tx = self.pool.begin().await?;
+        let serials: Option<(Option<String>, Option<String>)> =
+            sqlx::query_as(SELECT_LIVE_NODE_SERIALS_SQL)
+                .bind(input.node_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some((client_serial, server_serial)) = serials else {
+            tx.rollback().await?;
+            return Err(StoreError::NotFound {
+                entity: "node",
+                id: input.node_id.to_string(),
+            });
+        };
+
+        let inserted = sqlx::query(INSERT_REVOCATION_SQL)
+            .bind(input.certificate_serial)
+            .bind(input.node_id)
+            .bind(input.reason)
+            .bind(input.revoked_at)
+            .bind(input.revoked_by)
+            .bind(input.expires_at)
+            .execute(&mut *tx)
+            .await?;
+        let already_revoked = inserted.rows_affected() == 0;
+
+        let revocation = sqlx::query_as::<_, NodeCertificateRevocation>(sqlx::AssertSqlSafe(
+            format!("{SELECT_REVOCATION_SQL} WHERE certificate_serial = ?"),
+        ))
+        .bind(input.certificate_serial)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| StoreError::Conflict {
+            entity: "node_certificate_revocation",
+            id: input.certificate_serial.to_string(),
+            reason: "revocation row vanished between insert and read".into(),
+        })?;
+        if revocation.node_id != input.node_id {
+            tx.rollback().await?;
+            return Err(StoreError::Conflict {
+                entity: "node_certificate_revocation",
+                id: input.certificate_serial.to_string(),
+                reason: "certificate serial is already revoked for a different node".into(),
+            });
+        }
+
+        let target = input.certificate_serial.trim();
+        let is_current_identity = client_serial
+            .as_deref()
+            .map(str::trim)
+            .filter(|serial| !serial.is_empty())
+            .is_some_and(|serial| serial == target)
+            || server_serial
+                .as_deref()
+                .map(str::trim)
+                .filter(|serial| !serial.is_empty())
+                .is_some_and(|serial| serial == target);
+        let revoked_credential_ids = if is_current_identity {
+            revoke_node_agent_credentials_on(
+                &mut tx,
+                input.node_id,
+                input.reason,
+                input.revoked_by,
+                input.revoked_at,
+            )
+            .await?
+        } else {
+            Vec::new()
+        };
+        tx.commit().await?;
+
+        Ok(RevokeCertificateOutcome {
+            revocation,
+            already_revoked,
+            revoked_credential_ids,
         })
     }
 
@@ -223,7 +357,9 @@ impl CertificateRevocationRepository {
     /// that predates whole-lineage revocation; the tombstone does not delete
     /// the recorded serials or issuance history. An unknown node id is
     /// [`StoreError::NotFound`] and commits nothing. Explicit-serial
-    /// revocation uses [`Self::revoke`] and keeps single-serial semantics.
+    /// revocation uses [`Self::revoke_node_certificate_serial`] and keeps
+    /// single-serial denylist semantics; only a current-identity serial also
+    /// retires the active per-node credential in the same transaction.
     ///
     /// `expires_at` is optional pruning metadata copied onto each inserted row;
     /// it never weakens the denial.
@@ -315,6 +451,11 @@ impl CertificateRevocationRepository {
                 already_revoked.push(serial.clone());
             }
         }
+        // #1054: whole-node containment retires the per-node agent credential
+        // lineage in the same transaction. Other nodes are unaffected.
+        let revoked_credential_ids =
+            revoke_node_agent_credentials_on(&mut tx, node_id, reason, revoked_by, revoked_at)
+                .await?;
         tx.commit().await?;
 
         Ok(RevokedNodeIdentities {
@@ -322,6 +463,7 @@ impl CertificateRevocationRepository {
             targeted_serials,
             newly_revoked,
             already_revoked,
+            revoked_credential_ids,
         })
     }
 

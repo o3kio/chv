@@ -8,6 +8,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
+- **Per-node control-plane → agent credentials (#1054).** Enrollment and
+  certificate rotation now mint an opaque 256-bit agent credential bound to one
+  node id and audience `chv:agent:<node_id>` with a monotonic per-node epoch,
+  committed atomically with the node row/certificate serials and returned once
+  in additive `EnrollmentResponse`/`RotateNodeCertificateResponse` fields. The
+  control plane stores encrypted ciphertext in the new
+  `node_agent_credentials` table (migration `0100`, protected by the existing
+  credential-encryption key; unavailable-key failure happens before bootstrap
+  token consumption or certificate minting) and resolves/decrypts the active
+  credential for each dispatch and pooled-channel reuse. The agent persists it
+  as `node-credential.json` (mode `0600`) inside the enrolled identity
+  generation, never in `cache.json`, validates mode/node/audience binding, and
+  rejects node A's credential on node B. Rotation replaces the credential id
+  and evicts only that node's pooled channel; revocation (including whole-node
+  certificate containment in the same transaction) retires only that node's
+  active credentials, records revoked credential ids in BFF responses/audit
+  events, and fails closed without falling back to the shared token. Multi-host
+  enrollment/dispatch requires the per-node credential and never sends the
+  legacy shared `x-chv-agent-token`; the legacy token remains only a single-host
+  compatibility fallback for nodes/agents without a per-node credential. Audit
+  metadata records non-secret `peer_node_id`/`certificate_serial`/
+  `node_credential_*` binding evidence derived server-side from the active
+  credential row keyed by the transport-verified peer (client headers cannot
+  fabricate it) and never the secret; explicit-serial revocation retires the
+  active credential atomically only for the current client/server serial.
+  Multi-host remains `[CODE-SUPPORTED, UNQUALIFIED]`; no qualification tier
+  changes.
 - **Firmware overrides are explicit and recorded (#1032).** `scripts/install.sh`
   no longer picks up `/root/CLOUDHV.fd` merely because it exists; that path is
   now ignored with a warning unless the operator opts in with

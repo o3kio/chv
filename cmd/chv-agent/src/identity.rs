@@ -22,8 +22,11 @@
 
 use chv_agent_core::agent_server::TcpListenerConfig;
 use serde::{Deserialize, Serialize};
-use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::ffi::CString;
+use std::io::{self, Read};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use tokio::io::AsyncWriteExt;
 use tracing::warn;
@@ -38,6 +41,11 @@ const CLIENT_PRIVATE_KEY: &str = "client.key";
 const CA_CERTIFICATE: &str = "ca.crt";
 const SERVER_CERTIFICATE: &str = "server.crt";
 const SERVER_PRIVATE_KEY: &str = "server.key";
+/// Per-node control-plane -> agent credential (#1054, ADR-029 §6),
+/// persisted with mode 0600 inside the identity generation so it is
+/// committed/rolled back with the certificates it was issued with. The
+/// secret is never written to `cache.json`; only this path is.
+pub const NODE_CREDENTIAL: &str = "node-credential.json";
 
 /// Durable enrollment metadata written *inside* an enrollment generation.
 ///
@@ -136,11 +144,23 @@ pub struct IdentityPaths {
     pub ca_certificate: PathBuf,
     pub server_certificate: Option<PathBuf>,
     pub server_private_key: Option<PathBuf>,
+    pub node_credential: Option<PathBuf>,
 }
 
 impl IdentityPaths {
     fn for_generation(identity_dir: &Path, generation: &str) -> Self {
         let dir = identity_dir.join(generation);
+        // A legacy generation published by a pre-#1054 control plane has no
+        // credential file at all. Distinguish that from a recorded credential
+        // whose file was removed (the strict loader rejects the missing file);
+        // any other metadata error still produces a path candidate so the
+        // loader reports the failure instead of silently treating it as legacy.
+        let credential_path = dir.join(NODE_CREDENTIAL);
+        let node_credential = match std::fs::symlink_metadata(&credential_path) {
+            Ok(_) => Some(credential_path),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(_) => Some(credential_path),
+        };
         Self {
             generation: Some(generation.to_string()),
             client_certificate: dir.join(CLIENT_CERTIFICATE),
@@ -148,6 +168,7 @@ impl IdentityPaths {
             ca_certificate: dir.join(CA_CERTIFICATE),
             server_certificate: Some(dir.join(SERVER_CERTIFICATE)),
             server_private_key: Some(dir.join(SERVER_PRIVATE_KEY)),
+            node_credential,
         }
     }
 
@@ -162,6 +183,7 @@ impl IdentityPaths {
             ca_certificate: runtime_dir.join("ca.crt"),
             server_certificate: Some(runtime_dir.join("agent-server.crt")),
             server_private_key: Some(runtime_dir.join("agent-server.key")),
+            node_credential: None,
         }
     }
 }
@@ -177,6 +199,51 @@ pub struct GenerationMaterial<'a> {
     /// Enrollment metadata, written as [`ENROLLMENT_METADATA`] inside the
     /// generation. `None` for rotations, which are not an enrollment.
     pub enrollment: Option<&'a EnrollmentMetadata>,
+    /// Per-node agent credential (#1054), written as [`NODE_CREDENTIAL`]
+    /// inside the generation with mode 0600. `None` for legacy control
+    /// planes that do not issue one.
+    pub node_credential: Option<&'a chv_common::NodeAgentCredential>,
+}
+
+/// On-disk representation of one per-node agent credential inside an
+/// identity generation. The secret lives only in this 0600 file (and the
+/// in-memory `AgentAuth` state); `Debug` redacts it.
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NodeCredentialRecord {
+    pub schema: u32,
+    pub credential_id: String,
+    pub secret: String,
+    pub node_id: String,
+    pub audience: String,
+    pub epoch: u64,
+}
+
+impl std::fmt::Debug for NodeCredentialRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NodeCredentialRecord")
+            .field("schema", &self.schema)
+            .field("credential_id", &self.credential_id)
+            .field("secret", &"<redacted>")
+            .field("node_id", &self.node_id)
+            .field("audience", &self.audience)
+            .field("epoch", &self.epoch)
+            .finish()
+    }
+}
+
+impl NodeCredentialRecord {
+    pub const SCHEMA: u32 = 1;
+
+    pub fn from_credential(credential: &chv_common::NodeAgentCredential) -> Self {
+        Self {
+            schema: Self::SCHEMA,
+            credential_id: credential.credential_id.clone(),
+            secret: credential.secret.clone(),
+            node_id: credential.node_id.clone(),
+            audience: credential.audience.clone(),
+            epoch: credential.epoch,
+        }
+    }
 }
 
 /// Enrollment metadata persisted in a published generation.
@@ -705,6 +772,334 @@ fn validate_client_identity_material(
     Ok(())
 }
 
+const MAX_NODE_CREDENTIAL_BYTES: usize = 64 * 1024;
+
+fn check_node_credential_metadata(
+    path: &Path,
+    metadata: &std::fs::Metadata,
+) -> Result<(), IdentityError> {
+    if !metadata.file_type().is_file() {
+        return Err(IdentityError::invalid(
+            path,
+            "node credential must be a regular file, not a symlink or special file",
+        ));
+    }
+    let mode = metadata.permissions().mode() & 0o777;
+    if mode != 0o600 {
+        return Err(IdentityError::invalid(
+            path,
+            format!("node credential must have mode 0600, found {mode:04o}"),
+        ));
+    }
+    // SAFETY: geteuid() has no preconditions and never fails.
+    let effective_uid = unsafe { libc::geteuid() };
+    if metadata.uid() != effective_uid {
+        return Err(IdentityError::invalid(
+            path,
+            format!(
+                "node credential must be owned by the agent's effective uid {effective_uid}, \
+                 found {}",
+                metadata.uid()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn read_credential_bytes(mut file: std::fs::File, path: &Path) -> Result<Vec<u8>, IdentityError> {
+    let metadata = file
+        .metadata()
+        .map_err(|error| IdentityError::io("inspect node credential", path, error))?;
+    check_node_credential_metadata(path, &metadata)?;
+    let mut contents = Vec::new();
+    let mut limited = file.by_ref().take((MAX_NODE_CREDENTIAL_BYTES + 1) as u64);
+    limited
+        .read_to_end(&mut contents)
+        .map_err(|error| IdentityError::io("read node credential", path, error))?;
+    if contents.len() > MAX_NODE_CREDENTIAL_BYTES {
+        return Err(IdentityError::invalid(
+            path,
+            "node credential is unexpectedly large",
+        ));
+    }
+    Ok(contents)
+}
+
+/// Open a credential path once with `O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`,
+/// validate the same open file descriptor (regular file, mode 0600, owner),
+/// and read only that descriptor so a path swap cannot redirect the read.
+fn read_credential_bytes_at_path(path: &Path) -> Result<Vec<u8>, IdentityError> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|error| {
+            if error.raw_os_error() == Some(libc::ELOOP) {
+                IdentityError::invalid(
+                    path,
+                    "node credential must be a regular file, not a symlink or special file",
+                )
+            } else {
+                IdentityError::io("open node credential", path, error)
+            }
+        })?;
+    read_credential_bytes(file, path)
+}
+
+fn c_path_component(path: &Path, component: &str) -> Result<CString, IdentityError> {
+    CString::new(component.as_bytes()).map_err(|_| {
+        IdentityError::invalid(
+            path,
+            "identity path component contains an interior NUL byte",
+        )
+    })
+}
+
+fn open_directory(path: &Path, flags: libc::c_int) -> Result<OwnedFd, IdentityError> {
+    let cpath = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| IdentityError::invalid(path, "identity path contains an interior NUL byte"))?;
+    // SAFETY: cpath is a valid NUL-terminated path; the returned fd is owned
+    // immediately by the OwnedFd wrapper.
+    let fd = unsafe { libc::open(cpath.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(IdentityError::io(
+            "open identity directory",
+            path,
+            io::Error::last_os_error(),
+        ));
+    }
+    // SAFETY: fd was just returned as a valid, owned descriptor.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn open_child_directory(
+    parent: &OwnedFd,
+    name: &str,
+    path: &Path,
+    action: &'static str,
+) -> Result<OwnedFd, IdentityError> {
+    let cname = c_path_component(path, name)?;
+    // SAFETY: parent is a valid directory fd, cname is NUL-terminated, and the
+    // returned fd is owned immediately.
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            cname.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let error = io::Error::last_os_error();
+        if matches!(
+            error.raw_os_error(),
+            Some(libc::ELOOP) | Some(libc::ENOTDIR)
+        ) {
+            return Err(IdentityError::invalid(
+                path,
+                "identity path component must be a real directory, not a symlink or special file",
+            ));
+        }
+        return Err(IdentityError::io(action, path, error));
+    }
+    // SAFETY: fd was just returned as a valid, owned descriptor.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn open_child_credential(parent: &OwnedFd, path: &Path) -> Result<std::fs::File, IdentityError> {
+    let cname = c_path_component(path, NODE_CREDENTIAL)?;
+    // SAFETY: parent is a valid directory fd, cname is NUL-terminated, and the
+    // returned fd is owned immediately.
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            cname.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if fd < 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ELOOP) {
+            return Err(IdentityError::invalid(
+                path,
+                "node credential must be a regular file, not a symlink or special file",
+            ));
+        }
+        return Err(IdentityError::io("open node credential", path, error));
+    }
+    // SAFETY: fd was just returned as a valid, owned descriptor.
+    Ok(std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) }))
+}
+
+/// Validate that `recorded` is exactly
+/// `<runtime_dir>/identity/<generation>/node-credential.json`, then open it
+/// through `O_NOFOLLOW` directory/file descriptors so no path component under
+/// `identity/` can redirect the read through a symlink.
+fn read_runtime_credential_bytes(
+    runtime_dir: &Path,
+    recorded: &Path,
+) -> Result<Vec<u8>, IdentityError> {
+    let identity = identity_dir(runtime_dir);
+    let Some(file_name) = recorded.file_name().and_then(|name| name.to_str()) else {
+        return Err(IdentityError::invalid(
+            recorded,
+            "recorded node credential path has no valid file name",
+        ));
+    };
+    if file_name != NODE_CREDENTIAL {
+        return Err(IdentityError::invalid(
+            recorded,
+            format!(
+                "recorded node credential path must end in {NODE_CREDENTIAL:?}; refusing the \
+                 unexpected path"
+            ),
+        ));
+    }
+    let Some(generation_dir) = recorded.parent() else {
+        return Err(IdentityError::invalid(
+            recorded,
+            "recorded node credential path has no parent directory",
+        ));
+    };
+    let Some(generation) = generation_dir.file_name().and_then(|name| name.to_str()) else {
+        return Err(IdentityError::invalid(
+            recorded,
+            "recorded node credential path has no valid generation directory",
+        ));
+    };
+    if !is_generation_name(generation)
+        || generation_dir.parent() != Some(identity.as_path())
+        || recorded != identity.join(generation).join(NODE_CREDENTIAL)
+    {
+        return Err(IdentityError::invalid(
+            recorded,
+            format!(
+                "recorded node credential path must be inside {}; refusing the path",
+                identity.display()
+            ),
+        ));
+    }
+
+    let root = open_directory(
+        runtime_dir,
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+    )?;
+    let identity_fd =
+        open_child_directory(&root, IDENTITY_DIR, &identity, "open identity directory")?;
+    let generation_fd = open_child_directory(
+        &identity_fd,
+        generation,
+        generation_dir,
+        "open identity generation directory",
+    )?;
+    let file = open_child_credential(&generation_fd, recorded)?;
+    read_credential_bytes(file, recorded)
+}
+
+fn parse_node_credential(
+    path: &Path,
+    contents: &[u8],
+    expected_node_id: &str,
+) -> Result<chv_common::NodeAgentCredential, IdentityError> {
+    let record: NodeCredentialRecord = serde_json::from_slice(contents)
+        .map_err(|e| IdentityError::invalid(path, format!("cannot parse node credential: {e}")))?;
+    if record.schema != NodeCredentialRecord::SCHEMA {
+        return Err(IdentityError::invalid(
+            path,
+            format!(
+                "unsupported node credential schema {} (expected {})",
+                record.schema,
+                NodeCredentialRecord::SCHEMA
+            ),
+        ));
+    }
+    if expected_node_id.trim().is_empty() {
+        return Err(IdentityError::invalid(
+            path,
+            "node credential cannot be bound: no configured or cached node id is known",
+        ));
+    }
+    if record.credential_id.trim().is_empty()
+        || record.secret.trim().is_empty()
+        || record.epoch == 0
+    {
+        return Err(IdentityError::invalid(
+            path,
+            "node credential is missing its id, secret, or positive epoch",
+        ));
+    }
+    if record.node_id != expected_node_id {
+        return Err(IdentityError::invalid(
+            path,
+            format!(
+                "node credential is bound to node {:?}, not the expected node id {:?}; \
+                 refusing to adopt it",
+                record.node_id, expected_node_id
+            ),
+        ));
+    }
+    let expected_audience = chv_common::node_agent_audience(expected_node_id);
+    if record.audience != expected_audience {
+        return Err(IdentityError::invalid(
+            path,
+            format!(
+                "node credential audience {:?} does not match expected {:?}; refusing to adopt it",
+                record.audience, expected_audience
+            ),
+        ));
+    }
+    Ok(chv_common::NodeAgentCredential {
+        credential_id: record.credential_id,
+        secret: record.secret,
+        node_id: record.node_id,
+        audience: record.audience,
+        epoch: record.epoch,
+    })
+}
+
+/// Read and validate one persisted per-node agent credential at an explicit
+/// path (staged-generation validation/tests).
+///
+/// The file is opened once with `O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`; the
+/// same descriptor must be a regular file owned by this user with mode 0600.
+/// The record must be bound to `expected_node_id` and its audience
+/// (`chv:agent:<node_id>`). Any malformed/mismatched record fails closed;
+/// error text never includes the secret.
+#[cfg_attr(not(test), allow(dead_code))]
+pub async fn read_node_credential(
+    path: &Path,
+    expected_node_id: &str,
+) -> Result<chv_common::NodeAgentCredential, IdentityError> {
+    let contents = read_credential_bytes_at_path(path)?;
+    parse_node_credential(path, &contents, expected_node_id)
+}
+
+/// Read the recorded per-node credential from a managed identity generation.
+///
+/// The path is constrained to
+/// `<runtime_dir>/identity/<generation>/node-credential.json` and traversed
+/// with `O_NOFOLLOW` directory descriptors so a symlinked component cannot
+/// escape the identity directory. A recorded path whose file is missing is an
+/// error, never a legacy fallback.
+pub async fn read_runtime_node_credential(
+    runtime_dir: &Path,
+    path: &Path,
+    expected_node_id: &str,
+) -> Result<chv_common::NodeAgentCredential, IdentityError> {
+    let contents = read_runtime_credential_bytes(runtime_dir, path)?;
+    parse_node_credential(path, &contents, expected_node_id)
+}
+
+async fn validate_node_credential_path(
+    paths: &IdentityPaths,
+    runtime_dir: &Path,
+    expected_node_id: &str,
+) -> Result<(), IdentityError> {
+    if let Some(path) = paths.node_credential.as_deref() {
+        let _ = read_runtime_node_credential(runtime_dir, path, expected_node_id).await?;
+    }
+    Ok(())
+}
+
 async fn validate_client_paths(paths: &IdentityPaths) -> Result<(), IdentityError> {
     let certificate = tokio::fs::read(&paths.client_certificate)
         .await
@@ -745,6 +1140,7 @@ async fn validate_server_paths(
 
 async fn candidate_is_valid(
     paths: &IdentityPaths,
+    runtime_dir: &Path,
     expected_node_id: &str,
     server_validation: Option<ServerValidation<'_>>,
     require_server: bool,
@@ -756,6 +1152,7 @@ async fn candidate_is_valid(
         "node client certificate",
     )
     .await?;
+    validate_node_credential_path(paths, runtime_dir, expected_node_id).await?;
     if require_server {
         let validation = server_validation.ok_or_else(|| {
             IdentityError::invalid(
@@ -892,12 +1289,25 @@ pub async fn publish_generation(
             )
             .await?;
         }
-        Ok(wrote_server)
+        let wrote_credential = if let Some(credential) = material.node_credential {
+            let record = NodeCredentialRecord::from_credential(credential);
+            let bytes = serde_json::to_vec(&record).map_err(|error| {
+                IdentityError::invalid(
+                    staging.join(NODE_CREDENTIAL),
+                    format!("cannot serialize node credential: {error}"),
+                )
+            })?;
+            write_staged_file(&staging.join(NODE_CREDENTIAL), &bytes, 0o600, 6, hooks).await?;
+            true
+        } else {
+            false
+        };
+        Ok((wrote_server, wrote_credential))
     }
     .await;
 
-    let wrote_server = match staged {
-        Ok(wrote_server) => wrote_server,
+    let (wrote_server, wrote_credential) = match staged {
+        Ok(staged) => staged,
         Err(error) => {
             let _ = remove_dir_all_durable(&identity_dir, &staging).await;
             return Err(error);
@@ -918,6 +1328,7 @@ pub async fn publish_generation(
         ca_certificate: staging.join(CA_CERTIFICATE),
         server_certificate: wrote_server.then(|| staging.join(SERVER_CERTIFICATE)),
         server_private_key: wrote_server.then(|| staging.join(SERVER_PRIVATE_KEY)),
+        node_credential: wrote_credential.then(|| staging.join(NODE_CREDENTIAL)),
     };
     let validation = async {
         validate_client_paths(&staged_paths).await?;
@@ -928,6 +1339,33 @@ pub async fn publish_generation(
             // build the server config with.
             if let Some(validation) = server_validation {
                 validate_server_paths(&staged_paths, validation).await?;
+            }
+        }
+        if wrote_credential {
+            // Validate the serialized credential record (mode 0600, binding
+            // fields, node == audience suffix) before the generation becomes
+            // selectable, so a malformed record can never commit.
+            let path = staged_paths.node_credential.as_deref().ok_or_else(|| {
+                IdentityError::invalid(
+                    Path::new(NODE_CREDENTIAL),
+                    "staged node credential path is missing after writing it",
+                )
+            })?;
+            let contents = read_credential_bytes_at_path(path)?;
+            let record: NodeCredentialRecord = serde_json::from_slice(&contents).map_err(|e| {
+                IdentityError::invalid(path, format!("cannot parse staged node credential: {e}"))
+            })?;
+            if record.schema != NodeCredentialRecord::SCHEMA
+                || record.credential_id.trim().is_empty()
+                || record.secret.trim().is_empty()
+                || record.node_id.trim().is_empty()
+                || record.epoch == 0
+                || record.audience != chv_common::node_agent_audience(&record.node_id)
+            {
+                return Err(IdentityError::invalid(
+                    path,
+                    "staged node credential record is malformed or not bound to its node/audience",
+                ));
             }
         }
         Ok::<(), IdentityError>(())
@@ -1008,7 +1446,10 @@ pub async fn publish_generation(
         return Err(error);
     }
 
-    let paths = IdentityPaths::for_generation(&identity_dir, &generation);
+    let mut paths = IdentityPaths::for_generation(&identity_dir, &generation);
+    if !wrote_credential {
+        paths.node_credential = None;
+    }
     Ok(PublishedGeneration { generation, paths })
 }
 
@@ -1041,9 +1482,28 @@ pub async fn resolve_identity(
         }
     }
 
+    let recorded_credential = cached.and_then(|paths| paths.node_credential.as_ref());
     for generation in candidates {
         let paths = IdentityPaths::for_generation(&identity_dir, &generation);
-        match candidate_is_valid(&paths, expected_node_id, server_validation, require_server).await
+        if paths.node_credential.is_none() && recorded_credential.is_some() {
+            warn!(
+                generation,
+                recorded_credential = %recorded_credential
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_default(),
+                "generation has no per-node credential but the cache records one; refusing to \
+                 downgrade to a legacy-compatible identity"
+            );
+            continue;
+        }
+        match candidate_is_valid(
+            &paths,
+            runtime_dir,
+            expected_node_id,
+            server_validation,
+            require_server,
+        )
+        .await
         {
             Ok(()) => {
                 return Some(ResolvedIdentity {
@@ -1062,7 +1522,15 @@ pub async fn resolve_identity(
     }
 
     if let Some(paths) = cached {
-        match candidate_is_valid(paths, expected_node_id, server_validation, require_server).await {
+        match candidate_is_valid(
+            paths,
+            runtime_dir,
+            expected_node_id,
+            server_validation,
+            require_server,
+        )
+        .await
+        {
             Ok(()) => {
                 return Some(ResolvedIdentity {
                     paths: paths.clone(),
@@ -1078,11 +1546,30 @@ pub async fn resolve_identity(
         }
     }
 
+    // Once a per-node credential is recorded, never fall back to the flat
+    // legacy layout: that layout has no credential path and would silently
+    // clear the record (reopening single-host shared-token compatibility).
+    if recorded_credential.is_some() {
+        warn!(
+            "recorded per-node credential is missing or unusable and no valid identity \
+             generation carries it; refusing the credential-less legacy fallback"
+        );
+        return None;
+    }
+
     // Last resort: the flat files enrollment wrote before the generation
     // layout existed. They are never overwritten by a rotation, so they are
     // still the last-known-good pair when the only generation is damaged.
     let legacy = IdentityPaths::legacy(runtime_dir);
-    match candidate_is_valid(&legacy, expected_node_id, server_validation, require_server).await {
+    match candidate_is_valid(
+        &legacy,
+        runtime_dir,
+        expected_node_id,
+        server_validation,
+        require_server,
+    )
+    .await
+    {
         Ok(()) => Some(ResolvedIdentity {
             paths: legacy,
             generation: None,
@@ -1135,7 +1622,14 @@ pub async fn resolve_enrollment_generation(
             continue;
         }
         let paths = IdentityPaths::for_generation(&identity_dir, &generation);
-        match candidate_is_valid(&paths, &metadata.node_id, server_validation, require_server).await
+        match candidate_is_valid(
+            &paths,
+            runtime_dir,
+            &metadata.node_id,
+            server_validation,
+            require_server,
+        )
+        .await
         {
             Ok(()) => {
                 return Some(EnrollmentGeneration {

@@ -110,7 +110,12 @@ pre-#336 `CHV_ENCRYPTION_KEY=...` env file they migrate that value verbatim
 into the key file. On a replacement host the key file is **not** part of the DB
 restore — copy it from the old host (or your secret backup) together with the
 database, because a restored DB without the matching key has unreadable
-credentials. If the key is lost, mint a fresh one and re-enter the credentials:
+credentials. The same key encrypts per-node agent credentials in
+`node_agent_credentials`; without it, control-plane → agent dispatch fails
+closed (`cannot resolve the per-node agent credential … fail-closed`) for every
+node with an active credential row and never falls back to the shared legacy
+token. If the key is lost, mint a fresh one and re-enter/reissue the
+credentials:
 
 ```bash
 sudo sh -c 'umask 077; printf "%s\n" "$(openssl rand -hex 32)" > /etc/chv/encryption.key'
@@ -120,6 +125,18 @@ sudo sh -c 'umask 077; printf "CHV_ENCRYPTION_KEY_FILE=/etc/chv/encryption.key\n
 sudo chmod 0600 /etc/chv/encryption.env
 sudo systemctl restart chv-controlplane
 ```
+
+After the control plane restarts with the new key, re-enter S3/NetBox
+credentials (guest-backup S3 re-entry remains fenced) and reissue per-node
+agent credentials under the active key by rotating each node's certificate
+(`RotateNodeCertificate`, normally automatic every 12 h) or re-enrolling it
+with a fresh bootstrap token. Rotation atomically replaces the active
+credential and restores dispatch without replacing the node identity; confirm
+each node has one active `node_agent_credentials` epoch (metadata query in
+[`agent-auth-and-secret-rotation.md`](agent-auth-and-secret-rotation.md) §5),
+and never delete rows to force a legacy fallback. If a node was already
+reissued under a newer key, keep the key that wrote its active credential or
+reissue it again under the final key.
 
 **JWT fallback removed (#336).** The control plane no longer falls back to
 `CHV_JWT_SECRET` when no dedicated key is configured. That fallback made
@@ -306,6 +323,7 @@ curl -s "http://localhost:8080/v1/operations?status=Failed" \
 | Backup schedules missing | Restored from old DB | Recreate schedules via API or UI |
 | `chvctl` returns `connection refused` | Control plane not listening | Check `controlplane.toml` bind addresses; check firewall |
 | S3 backups fail with auth errors after a DB restore | Restored credentials don't match the encryption key: the DB was encrypted with a different `/etc/chv/encryption.key`, or on the old host under the removed `CHV_JWT_SECRET` fallback | Restore the matching `/etc/chv/encryption.key` and restart `chv-controlplane`; if the original key is unrecoverable, re-enter the S3/NetBox credentials (fail-closed `AuthFailed`, never silently corrupted). For pre-#336 fallback ciphertext, set the key to the old `CHV_JWT_SECRET` value first |
+| Node dispatch fails with `cannot resolve the per-node agent credential … fail-closed` / `cannot decrypt node agent credential` after a DB restore | Restored `node_agent_credentials` ciphertext does not match `/etc/chv/encryption.key` | Restore the matching key with the DB and restart; otherwise install a usable key and rotate or re-enroll each affected node to reissue its credential under the active key (never fall back to `agent_auth_token` or delete rows) |
 | SQLite `database is locked` | Another process holds the lock | `fuser /var/lib/chv/controlplane.db`; kill stale processes |
 
 ## What Happens Under the Hood

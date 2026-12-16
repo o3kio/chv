@@ -237,40 +237,99 @@ sqlite3 "file:/var/lib/chv/controlplane.db?mode=ro" ".backup '/backup/chv-$(date
 
 #### Credential encryption key (back it up with the database)
 
-S3 backup credentials are encrypted at rest (AES-256-GCM). The key material
-lives in `/etc/chv/encryption.key` (64 hex characters, mode 0600, owned by the
-service user), minted once at install time by the package postinst or
-`install.sh`. `/etc/chv/encryption.env` is a compatibility shim containing only
-`CHV_ENCRYPTION_KEY_FILE=/etc/chv/encryption.key`, loaded by
-`chv-controlplane.service` via `EnvironmentFile`. The key is never regenerated
-on upgrade; a legacy `CHV_ENCRYPTION_KEY=...` env file is migrated verbatim.
+S3 backup credentials, NetBox API tokens, and per-node control-plane → agent
+credentials (`node_agent_credentials`) are encrypted at rest with AES-256-GCM.
+The key material lives in `/etc/chv/encryption.key` (64 hex characters, mode
+0600, owned by the service user), minted once at install time by the package
+postinst or `install.sh`. `/etc/chv/encryption.env` is a compatibility shim
+containing only `CHV_ENCRYPTION_KEY_FILE=/etc/chv/encryption.key`, loaded by
+`chv-controlplane.service` via `EnvironmentFile`. Resolution precedence is
+`[secrets] credential_encryption` > `[secrets] credential_encryption_file` >
+`CHV_ENCRYPTION_KEY_FILE` > `CHV_ENCRYPTION_KEY` (deprecated). The key is
+never regenerated on upgrade; a legacy `CHV_ENCRYPTION_KEY=...` env file is
+migrated verbatim.
 
 - **Back it up together with the database.** A database restore without the
-  matching key leaves stored S3 credentials unreadable (they are treated as
-  missing). While backup/restore is hard-fenced there is no supported UI or
-  API path to re-enter them: the removed backup pages cannot be used, and the
-  fence rejects schedule/job mutation with `501`. Treat any restored
-  ciphertext as unrecoverable and keep the key file with the database backup.
-- **Rotation** is manual: write a new key to `/etc/chv/encryption.key`
-  (0600, owned by the service user) and `systemctl restart chv-controlplane`.
-  Values encrypted under the old key read as missing, not corrupted.
-  Re-entering guest-backup S3 credentials requires a backup implementation; it
-  is not an operator action in this release.
-- If no usable key is configured (no `[secrets] credential_encryption` /
-  `credential_encryption_file` in `controlplane.toml`, and neither
-  `CHV_ENCRYPTION_KEY_FILE` nor a non-empty `CHV_ENCRYPTION_KEY` is present),
-  the control plane logs a warning and rejects credential writes
-  (fail-closed): backup S3 and NetBox credentials are never stored in
-  **plaintext**. The `CHV_JWT_SECRET` fallback was removed in #336, so a host
-  that used to rely on it now fails closed. The explicit config value takes
-  precedence over the file/environment (DEPLOYMENT.md §8). A backup schedule
-  that carries S3 credentials cannot be created or updated until a key is
-  configured. Existing plaintext rows remain readable; previously encrypted
-  rows still require the original key.
+  matching key leaves stored S3 credentials unreadable (treated as missing)
+  and active per-node agent credentials undecryptable. While backup/restore is
+  hard-fenced there is no supported UI or API path to re-enter guest-backup S3
+  credentials: the removed backup pages cannot be used, and the fence rejects
+  schedule/job mutation with `501`. Treat restored ciphertext under a missing
+  key as unrecoverable and keep the key file with the database backup.
+- **Fail-closed behavior.**
+  - If no usable key is configured (no `[secrets] credential_encryption` /
+    `credential_encryption_file` in `controlplane.toml`, and neither
+    `CHV_ENCRYPTION_KEY_FILE` nor a non-empty `CHV_ENCRYPTION_KEY` is present),
+    the control plane logs a warning and rejects credential writes
+    (fail-closed): backup S3, NetBox, and per-node agent credentials are never
+    stored in **plaintext**. The `CHV_JWT_SECRET` fallback was removed in #336,
+    so a host that used to rely on it now fails closed. A backup schedule that
+    carries S3 credentials cannot be created or updated until a key is
+    configured. Existing plaintext rows remain readable; previously encrypted
+    rows still require the original key.
+  - Enrollment and certificate rotation encrypt the fresh per-node agent
+    credential **before** consuming the one-time bootstrap token or minting
+    certificates, so an unavailable key leaves the token usable and writes
+    nothing.
+  - Every control-plane → agent dispatch resolves and decrypts the target
+    node's active per-node credential before dialing or reusing a pooled
+    channel. A missing/wrong/corrupted key, tampered ciphertext, revoked or
+    missing active credential for a node with credential history, or
+    node/audience mismatch fails the dispatch closed (`NODE_CREDENTIAL_*` or
+    an internal fail-closed error); no request is sent. Such a node never falls
+    back to the fleet-wide legacy `agent_auth_token`, even on single-host.
+    Only a single-host node with no credential history (pre-#1054 upgrade) may
+    still use the legacy shared token.
+- **Key loss / key change / reissue recovery.** There is no online
+  re-encryption tool: ciphertext is only readable with the key that wrote it.
+  1. **If the original key is available**, restore `/etc/chv/encryption.key`
+     with the database (mode `0600`, owned by the service user), restart
+     `chv-controlplane`, and verify a node dispatch works again. If a node was
+     already reissued under a newer key, its active credential needs that newer
+     key; keep the key that wrote each active credential or reissue under the
+     final key.
+  2. **If the key is lost or you are deliberately rotating it**, install a
+     usable key and `systemctl restart chv-controlplane`:
+     ```bash
+     sudo sh -c 'umask 077; printf "%s\n" "$(openssl rand -hex 32)" > /etc/chv/encryption.key'
+     sudo chown chv:chv /etc/chv/encryption.key
+     sudo chmod 0600 /etc/chv/encryption.key
+     sudo sh -c 'umask 077; printf "CHV_ENCRYPTION_KEY_FILE=/etc/chv/encryption.key\n" > /etc/chv/encryption.env'
+     sudo chmod 0600 /etc/chv/encryption.env
+     sudo systemctl restart chv-controlplane
+     ```
+     S3/NetBox values encrypted under the old key read as missing, not
+     corrupted; re-enter them (guest-backup S3 re-entry requires a backup
+     implementation and remains fenced in this release).
+  3. **Reissue per-node agent credentials under the active key.** Old active
+     rows cannot be decrypted, so control-plane → agent dispatch fails closed
+     until each affected node gets a fresh credential. Trigger each node's
+     certificate rotation (`RotateNodeCertificate`, normally automatic every
+     12 h) or re-enroll it with a fresh one-time bootstrap token. Rotation is
+     preferred: it atomically mints the fresh credential within the same
+     transaction that rotates the node certificate serials, revokes the prior
+     active epoch (`revoked_reason = "rotated"`), returns the new secret once,
+     and the agent persists it in the new identity generation and switches live
+     auth immediately. Re-enrollment issues a fresh credential while replacing
+     the node identity. Confirm each node has one active epoch:
+     ```bash
+     sqlite3 "file:/var/lib/chv/controlplane.db?mode=ro" \
+       "SELECT credential_id, node_id, audience, epoch, issued_at, revoked_at, revoked_reason
+          FROM node_agent_credentials WHERE node_id = '<NODE_ID>' ORDER BY epoch;"
+     ```
+     Prior rows remain as revoked/undecryptable metadata. Never delete rows to
+     force legacy fallback, never hand-edit `node-credential.json`, and never
+     copy credential files between nodes or generations.
 - **Upgrading a pre-#335 host:** the postinst mints the key, but a
   *running* control plane does not re-read `EnvironmentFile` until
   restarted — `systemctl restart chv-controlplane` after the upgrade to
   activate encryption.
+- **Related procedures:** exact agent-side rotation/refresh behavior (including
+  fail-closed shutdown on a failed credential refresh, regular mode-0600 file
+  checks, symlink rejection, and no downgrade after adoption) is in
+  [`runbooks/agent-auth-and-secret-rotation.md`](runbooks/agent-auth-and-secret-rotation.md)
+  §5–6; DR restoration steps are in
+  [`runbooks/control-plane-dr.md`](runbooks/control-plane-dr.md).
 
 ## Live Database Access
 

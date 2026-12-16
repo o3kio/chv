@@ -156,8 +156,14 @@ the three-CA PKI in `/etc/chv/pki` on a fresh host (later runs reuse it), writes
 `[agent_transport] mode = "tcp"` plus `[agent_transport.tls]`; applies the
 database migrations; seeds the `admin` user exactly as the all-in-one path does;
 and leaves the control plane healthy. It also writes the shared
-`/etc/chv/jwt.secret` (`root:chv 0640`) that every node needs. It does not
-install Cloud Hypervisor, base images, or a default network.
+`/etc/chv/jwt.secret` (`root:chv 0640`) that nodes use for the remaining
+shared keys (such as `console_jwt` and the legacy single-host compatibility
+`agent_auth_token`). Per-node control-plane → agent credentials are not
+configured in this file: the control plane mints them automatically at
+enrollment/rotation, stores them encrypted in `node_agent_credentials`, and the
+agent persists its own in the mode-0600 identity-generation file
+`node-credential.json`. It does not install Cloud Hypervisor, base images, or a
+default network.
 
 The role host also gets the default D7 TLS edge: nginx on `:443` (`:80`
 redirects to HTTPS, HSTS is emitted, and `CHV_COOKIE_SECURE=1` is written to
@@ -617,11 +623,14 @@ jwt_secret = "<generate with: openssl rand -base64 32>"
 
 # Per-purpose secrets (#662): >=32 chars each and distinct from one another.
 # user_jwt signs end-user sessions; console_jwt signs serial-console JWTs;
-# agent_auth_token authenticates every control-plane → agent RPC.
-# The control plane sends ONE agent_auth_token to every agent it serves, so
-# all of those agents must use this same value. Per-node tokens are future
-# ADR-029 work; rotating one agent's token alone requires re-keying the
-# control plane or a maintenance window.
+# agent_auth_token is the LEGACY shared control-plane → agent bearer token.
+# Since #1054 the control plane instead mints a per-node credential at
+# enrollment and rotates it atomically with the node certificate; new/multi-host
+# dispatch sends only that per-node credential. agent_auth_token is retained
+# for single-host compatibility with nodes/agents that have no per-node
+# credential yet, so keep it configured/matching during upgrades. Rotating a
+# single node's credential does not require changing this shared value: rotate
+# the node certificate or re-enroll the node.
 [secrets]
 user_jwt = "<generate with: openssl rand -hex 32>"
 console_jwt = "<generate once; use the SAME value in agent.toml>"
@@ -675,9 +684,13 @@ ca_cert_path = "/etc/chv/certs/ca.crt"
 # Per-purpose secrets (#662). These MUST match the control plane's values.
 # On a single-host upgrade you may omit [secrets] entirely: both sides
 # derive the same keys from a matching legacy jwt_secret. Configure them
-# explicitly to rotate a purpose independently. agent_auth_token is shared:
-# every agent served by one control plane uses that control plane's single
-# token (per-node tokens are future ADR-029 work).
+# explicitly to rotate a purpose independently. agent_auth_token is the
+# LEGACY shared bearer token, used only as single-host compatibility when this
+# agent has no persisted per-node credential. Once an agent has adopted a
+# per-node credential it requires it and rejects legacy-only requests; the
+# legacy token is never a downgrade path. The per-node credential issued at
+# enrollment is persisted automatically as node-credential.json (0600) in the
+# identity generation; multi-host refuses startup without it.
 [secrets]
 console_jwt = "<same as controlplane.toml [secrets] console_jwt>"
 agent_auth_token = "<same as controlplane.toml [secrets] agent_auth_token>"
@@ -733,8 +746,9 @@ install; see [`runbooks/multi-host-pki.md`](runbooks/multi-host-pki.md) §4. The
 listener always serves the managed node-server identity issued at enrollment.
 `cert_path` and `key_path` are deprecated: the agent refuses to start when
 either is set, because an operator-supplied pair cannot be rotated or revoked by
-the control plane. Enrollment publishes the issued client/server/CA set as a
-complete validated generation under `{runtime_dir}/identity/` and commits it by
+the control plane. Enrollment publishes the issued client/server/CA set and the per-node agent
+credential (`node-credential.json`, mode `0600`, schema 1) as a complete
+validated generation under `{runtime_dir}/identity/` and commits it by
 atomically replacing `identity/current`; a fresh enrollment therefore supersedes
 any older generation (which is retained only as `identity/previous`). An older
 pre-generation flat layout is read only as a last-resort fallback and is never
@@ -748,21 +762,29 @@ enrollment without consuming a second bootstrap token; a reset for re-enrollment
 must remove the whole identity directory, not just the cache, so a leftover
 markerless generation is never adopted.
 
-The control-plane → agent hop is a local Unix-domain socket (`0600`), not
-mTLS. Every RPC carries the `x-chv-agent-token` metadata credential; the
-agent compares it in constant time and also verifies the connecting UID via
-`SO_PEERCRED` before accepting the HTTP/2 connection. A missing or wrong
-token is rejected with `UNAUTHENTICATED`, and the agent logs those token
-rejections at `warn` (rate-limited to one per 60 seconds with a suppressed
-count; token material is never logged). The control plane holds one
-`agent_auth_token` and sends it to every agent it serves, so all of those
-agents must share it; this is not per-node isolation. On the agent,
+The single-host control-plane → agent hop is a local Unix-domain socket
+(`0600`), not mTLS. Since #1054 (ADR-029 §6.2), each RPC carries a per-node
+credential bound to the target node id and audience `chv:agent:<node_id>`
+(`x-chv-node-credential-*` metadata). The control plane resolves the active
+credential from encrypted storage before connecting/reusing a pooled channel;
+the agent compares id, secret, node, audience, and epoch in constant time
+before any handler runs and also verifies the connecting UID via `SO_PEERCRED`.
+Missing, stale, revoked, wrong-node, wrong-audience, malformed, or
+undecryptable credentials are rejected with `UNAUTHENTICATED` (fail-closed);
+rejections are logged at `warn`, rate-limited to one per 60 seconds with a
+suppressed count, and credential material is never logged. Rotation replaces
+the credential in the same commit as the node certificates and evicts only that
+node's pooled channel; revocation retires that node's active credential without
+affecting other nodes. A node with no per-node credential (pre-#1054 upgrade)
+may still use the legacy shared `x-chv-agent-token` on the single-host path
+only; an agent with a configured per-node credential never accepts the legacy
+header, and multi-host never sends it. On the agent,
 `allow_insecure_agent_auth = true` is accepted only with
 `production = false`, logs a loud warning, and is for local development only; the agent
 also requires a `dev`-feature build (`cargo build --features dev`) or it
 refuses to start with the bypass enabled. On the control plane the same key
 only relaxes config validation. `agent_auth_allowed_peer_uids` is an
-agent-only setting. Rotation and migration from the legacy shared
+agent-only setting. Rotation, revocation, and migration from the legacy shared
 `jwt_secret` are documented in
 [`runbooks/agent-auth-and-secret-rotation.md`](runbooks/agent-auth-and-secret-rotation.md).
 
@@ -789,14 +811,15 @@ metrics_bind = "127.0.0.1:9101"
 
 ### 8. Credential Encryption Key
 
-The control plane encrypts S3 backup credentials and NetBox API tokens at
-rest (AES-256-GCM). The preferred key source is a dedicated file,
+The control plane encrypts S3 backup credentials, NetBox API tokens, and
+per-node control-plane → agent credentials (`node_agent_credentials`) at rest
+with AES-256-GCM. The preferred key source is a dedicated file,
 `/etc/chv/encryption.key` (exactly 64 hex characters, mode `0600`, owned by
 the service user). Resolution order is: `[secrets] credential_encryption`
 (explicit key) > `[secrets] credential_encryption_file` >
 `CHV_ENCRYPTION_KEY_FILE` > `CHV_ENCRYPTION_KEY` (deprecated). Generate the
-key once and never regenerate it — a database restored without the matching
-key cannot read stored credentials:
+key once and **back it up with the database**: ciphertext can only be read
+with the key that wrote it, and there is no online re-encryption.
 
 ```bash
 sudo sh -c 'umask 077; printf "%s\n" "$(openssl rand -hex 32)" > /etc/chv/encryption.key'
@@ -811,11 +834,73 @@ contains only the key-file path. If no usable key is configured (no explicit
 config key/file, no `CHV_ENCRYPTION_KEY_FILE`, and `CHV_ENCRYPTION_KEY` unset
 or empty), the control plane logs a warning at startup and **rejects
 credential writes** (fail-closed): S3 backup and NetBox credentials are never
-stored in plaintext. The `CHV_JWT_SECRET` fallback was removed (#336): a host
-that previously encrypted under the JWT signing secret must set the key file to
-that old secret value to keep existing ciphertexts readable, or re-enter the
-credentials. See OPERATIONS.md "Credential encryption key" for backup and
-rotation semantics.
+stored in plaintext, and enrollment/certificate rotation fail closed **before
+consuming a bootstrap token or minting certificates** because the new per-node
+agent credential is encrypted first. The `CHV_JWT_SECRET` fallback was removed
+(#336): a host that previously encrypted under the JWT signing secret must set
+the key file to that old secret value to keep existing ciphertexts readable, or
+re-enter/reissue the credentials.
+
+**Fail-closed dispatch.** Every control-plane → agent dispatch resolves and
+decrypts the target node's active per-node credential before dialing or reusing
+a pooled channel. Missing, wrong, or corrupted key material, a tampered
+ciphertext, a revoked/missing active credential for a node with credential
+history, or a node/audience mismatch fails the dispatch closed (no request is
+sent, `NODE_CREDENTIAL_*` or an internal fail-closed error is surfaced). It
+never falls back to the shared `agent_auth_token` for a node that has
+credential history, even on the single-host path. Only a single-host node that
+has never had a per-node credential (pre-#1054 compatibility) may still use the
+legacy shared token.
+
+**Key loss, key change, and recovery.** Treat the key as part of the database
+backup. A database restored without the matching key cannot read stored S3 or
+NetBox credentials, and its active per-node agent credentials are undecryptable
+until reissued. The exact recovery paths are:
+
+- **Original key available:** restore `/etc/chv/encryption.key` together with
+  the database (0600, owned by the service user), restart `chv-controlplane`,
+  and confirm a node dispatch uses its active credential again. Do not mix keys
+  across hosts or backups.
+- **Key lost or deliberately rotated:** install a usable key (mint a new one
+  with the command above) and restart `chv-controlplane`. S3/NetBox ciphertext
+  written under the old key reads as missing/unrecoverable and must be
+  re-entered (guest-backup S3 re-entry remains blocked by the backup fence; see
+  OPERATIONS.md). For each node, the old active per-node credential cannot be
+  decrypted, so dispatch fails closed until a fresh credential is issued under
+  the active key: trigger that node's certificate rotation
+  (`RotateNodeCertificate`, normally automatic every 12 h) or re-enroll it
+  with a fresh one-time bootstrap token. Rotation is preferred: it mints and
+  commits a fresh node/audience-bound credential atomically with the rotated
+  certificates, revokes the previous active row (`revoked_reason = "rotated"`),
+  returns the new secret once to the agent, and the agent publishes it in the
+  new identity generation and switches its live auth state immediately.
+  Re-enrollment does the same while replacing the node identity. Repeat for
+  every affected node, and confirm each node has a current active epoch:
+  ```bash
+  sqlite3 "file:/var/lib/chv/controlplane.db?mode=ro" \
+    "SELECT credential_id, epoch, issued_at, revoked_at, revoked_reason
+       FROM node_agent_credentials WHERE node_id = '<NODE_ID>' ORDER BY epoch;"
+  ```
+  Old rows stay revoked/undecryptable metadata under the retired key. Do not
+  delete rows to force legacy fallback and do not copy `node-credential.json`
+  between nodes or generations.
+- **Key changed back after partial recovery:** a node reissued under the newer
+  key is active under that newer key. Either keep the key that wrote each
+  active credential or reissue under the final key; a mismatched key always
+  fails closed rather than downgrading.
+
+On the agent, `node-credential.json` must be a regular mode-`0600` file owned
+by the agent's effective UID at exactly
+`{runtime_dir}/identity/<generation>/node-credential.json` (symlinked path
+components are rejected). A recorded credential whose file is missing,
+unreadable, or invalid fails startup, enrollment finalization, and rotation
+closed; once a node has adopted a per-node credential it is never downgraded
+back to legacy-compatible state. If refreshing the live auth state after a
+rotation fails, the agent fails closed (retiring both the old credential and
+the legacy token) and exits for supervisor restart. See
+OPERATIONS.md "Credential encryption key" and
+[`runbooks/agent-auth-and-secret-rotation.md`](runbooks/agent-auth-and-secret-rotation.md)
+§5–6 for backup, loss, reissue, and rotation procedures.
 
 ### 9. systemd Services
 

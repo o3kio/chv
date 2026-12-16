@@ -187,7 +187,7 @@ Layer order (outermost first) and why:
 | `correlation_id` | Correlation id assigned by the correlation middleware (HTTP), capped at 128 chars. gRPC rows leave it NULL; `operation_id` is the join key for agent traffic. |
 | `operation_id` | Inbound `x-operation-id` when supplied (HTTP or gRPC metadata), capped at 128 chars. |
 | `source_ip` | Transport peer address (see below), or a validated forwarding hop. On gRPC this is always the direct TCP peer, never a metadata header. |
-| `metadata` | Allowlisted redacted JSON object. HTTP: `auth_source`. gRPC: `transport: "grpc"` and `auth_source` ∈ `mtls` \| `insecure` \| `bootstrap_token`. Interceptor denials use `auth_source: "mtls_rejected"`, `reason` ∈ `missing_certificate` \| `unusable_serial` \| `revoked_serial`, and — only when the serial matched the operator-controlled revocation denylist, so the value is bounded by operator data rather than arbitrary client bytes — `certificate_serial` (capped at 256 chars). |
+| `metadata` | Allowlisted redacted JSON object. HTTP: `auth_source`. gRPC: `transport: "grpc"` and `auth_source` ∈ `mtls` \| `insecure` \| `bootstrap_token`, plus non-secret binding evidence when present: `peer_node_id` (verified mTLS identity), `certificate_serial`, and per-node credential `node_credential_id`, `node_credential_node`, `node_credential_audience`, `node_credential_epoch` derived server-side from the node's active `node_agent_credentials` row keyed by the transport-verified `PeerNodeId` (never copied from client `x-chv-node-credential-*` headers and never including the secret). Interceptor denials use `auth_source: "mtls_rejected"`, `reason` ∈ `missing_certificate` \| `unusable_serial` \| `revoked_serial`, and — only when the serial matched the operator-controlled revocation denylist, so the value is bounded by operator data rather than arbitrary client bytes — `certificate_serial` (capped at 256 chars). |
 
 Client-controlled identifier strings (`operation_id`,
 `correlation_id`) are capped at 128 characters so a hostile or buggy
@@ -1229,14 +1229,29 @@ The audit row never stores:
 | Emitter | Allowlisted `metadata` keys |
 |---|---|
 | HTTP (`crates/chv-webui-bff/src/audit.rs`) | `auth_source` |
-| gRPC handlers (`crates/chv-controlplane-service/src/server.rs`) | `transport`, `auth_source` |
+| gRPC handlers (`crates/chv-controlplane-service/src/server.rs`) | `transport`, `auth_source`, optional `peer_node_id`, optional `certificate_serial`, optional `node_credential_id`, `node_credential_node`, `node_credential_audience`, `node_credential_epoch` |
 | gRPC interceptor denials (`crates/chv-controlplane-service/src/denial_audit.rs`) | `transport`, `auth_source`, `reason`, optional `certificate_serial` |
+
+`peer_node_id` and `certificate_serial` come from the transport-verified peer
+extensions. The `node_credential_*` fields are derived server-side from the
+active, non-revoked `node_agent_credentials` row for that verified peer node
+(metadata only; the secret is never read or decrypted for audit) for
+certificate-authenticated mTLS handlers (`auth_source: "mtls"`). Client-supplied
+`x-chv-node-credential-*` headers are not an audit source and cannot fabricate
+credential evidence; `EnrollNode` (anonymous bootstrap-token auth) and insecure
+dev requests emit no credential evidence. The credential secret is never on the
+allowlist and is never recorded. BFF certificate revocation also records the
+credential ids retired by that request in its durable audit event details as
+`revoked_node_credential_ids` (and returns `revoked_credential_ids`), never the
+secret: whole-node containment retires the active credential, while an
+explicit-serial revocation retires it only when the serial equals the node's
+current client or server serial.
 
 A future field must be added deliberately to the relevant allowlist and
 must be safe to retain for the full retention period. No repository path
 exposes free-form metadata from request data. The gRPC emitters also cap
 every request-derived string before insert and never record a bootstrap
-token, certificate, or handler error detail.
+token, credential secret, certificate, or handler error detail.
 
 ## Admin API
 

@@ -169,6 +169,13 @@ message EnrollmentResponse {
   // with this leaf. Additive; older agents ignore it.
   bytes server_certificate_pem = 6;
   bytes server_private_key_pem = 7;
+  // Per-node control-plane -> agent credential (#1054, ADR-029 §6).
+  // Returned once; the control plane keeps only encrypted ciphertext at rest.
+  // The secret must never be logged or placed in argv/audit rows.
+  string node_credential_id = 8;
+  string node_credential_secret = 9;
+  string node_credential_audience = 10;
+  uint64 node_credential_epoch = 11;
 }
 
 message RotateNodeCertificateRequest {
@@ -184,6 +191,12 @@ message RotateNodeCertificateResponse {
   // node-server identity (EKU serverAuth), rotated in the same commit.
   bytes server_certificate_pem = 5;
   bytes server_private_key_pem = 6;
+  // Fresh per-node agent credential issued atomically with the rotated
+  // certificate serials (#1054, ADR-029 §6). Additive; older agents ignore.
+  string node_credential_id = 7;
+  string node_credential_secret = 8;
+  string node_credential_audience = 9;
+  uint64 node_credential_epoch = 10;
 }
 
 message ReportBootstrapResultRequest {

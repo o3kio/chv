@@ -278,6 +278,90 @@ where
     with_deadline(future, backend, method, ADMINISTRATIVE_RPC_TIMEOUT).await
 }
 
+/// Per-dispatch agent authentication material.
+///
+/// The per-node credential (#1054) is bound to the node id/audience and is the
+/// only credential the new/multi-host path accepts. The legacy shared bearer
+/// token is carried only for single-host backward compatibility with agents or
+/// control planes that predate per-node credentials; it is never attached in
+/// multi-host mode.
+#[derive(Clone, Default)]
+pub struct DispatchAuth {
+    legacy_token: Option<Arc<str>>,
+    node_credential: Option<Arc<chv_common::NodeAgentCredential>>,
+}
+
+impl DispatchAuth {
+    pub fn legacy(token: Option<&str>) -> Self {
+        Self {
+            legacy_token: token
+                .map(str::trim)
+                .filter(|token| !token.is_empty())
+                .map(Arc::<str>::from),
+            node_credential: None,
+        }
+    }
+
+    pub fn node_credential(
+        credential: chv_common::NodeAgentCredential,
+        legacy_token: Option<&str>,
+    ) -> Self {
+        Self {
+            legacy_token: legacy_token
+                .map(str::trim)
+                .filter(|token| !token.is_empty())
+                .map(Arc::<str>::from),
+            node_credential: Some(Arc::new(credential)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_legacy_token(&self) -> Option<&str> {
+        self.legacy_token.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_node_credential(&self) -> Option<&chv_common::NodeAgentCredential> {
+        self.node_credential.as_deref()
+    }
+
+    fn apply(&self, metadata: &mut tonic::metadata::MetadataMap) {
+        if let Some(token) = &self.legacy_token {
+            if let Ok(val) = tonic::metadata::MetadataValue::try_from(token.as_ref()) {
+                metadata.insert(chv_common::NODE_AUTH_METADATA_KEY, val);
+            }
+        }
+        let Some(credential) = &self.node_credential else {
+            return;
+        };
+        let mut insert = |key: &'static str, value: &str| {
+            if let Ok(val) = tonic::metadata::MetadataValue::try_from(value) {
+                metadata.insert(key, val);
+            }
+        };
+        insert(
+            chv_common::NODE_CREDENTIAL_ID_METADATA_KEY,
+            &credential.credential_id,
+        );
+        insert(
+            chv_common::NODE_CREDENTIAL_SECRET_METADATA_KEY,
+            &credential.secret,
+        );
+        insert(
+            chv_common::NODE_CREDENTIAL_NODE_METADATA_KEY,
+            &credential.node_id,
+        );
+        insert(
+            chv_common::NODE_CREDENTIAL_AUDIENCE_METADATA_KEY,
+            &credential.audience,
+        );
+        insert(
+            chv_common::NODE_CREDENTIAL_EPOCH_METADATA_KEY,
+            &credential.epoch.to_string(),
+        );
+    }
+}
+
 #[derive(Clone)]
 pub struct NodeClient {
     reconcile: proto::reconcile_service_client::ReconcileServiceClient<Channel>,
@@ -285,11 +369,10 @@ pub struct NodeClient {
     migration_control:
         proto::migration_control_service_client::MigrationControlServiceClient<Channel>,
     circuit_breaker: Arc<CircuitBreaker>,
-    /// Control-plane agent bearer token attached to every RPC (#662). One
-    /// value is shared by every agent this control plane serves. `None` is
-    /// only used by transport-health probes and tests that do not issue
-    /// RPCs; a real dispatch client always carries the configured token.
-    auth_token: Option<Arc<str>>,
+    /// Per-dispatch agent authentication material: the node-bound credential
+    /// (#1054) and, only on the single-host compatibility path, the legacy
+    /// shared bearer token (#662).
+    auth: DispatchAuth,
     /// Serial of the leaf certificate the agent presented during the TLS
     /// handshake (`None` for Unix sockets). The pool records it and re-checks
     /// the denylist on every cache hit, so a channel pooled before a
@@ -324,6 +407,20 @@ impl NodeClient {
         circuit_breaker: Arc<CircuitBreaker>,
         token: Option<&str>,
     ) -> Result<Self, ChvError> {
+        Self::connect_with_breaker_and_auth(
+            socket_path,
+            circuit_breaker,
+            DispatchAuth::legacy(token),
+        )
+        .await
+    }
+
+    /// Connect with explicit per-node/legacy authentication material.
+    pub async fn connect_with_breaker_and_auth(
+        socket_path: &Path,
+        circuit_breaker: Arc<CircuitBreaker>,
+        auth: DispatchAuth,
+    ) -> Result<Self, ChvError> {
         let path = socket_path.to_path_buf();
         let channel = Endpoint::try_from("http://[::]:50051")
             .map_err(|e| ChvError::InvalidArgument {
@@ -342,7 +439,7 @@ impl NodeClient {
                 backend: "agent".to_string(),
                 reason: e.to_string(),
             })?;
-        Ok(Self::from_channel(channel, circuit_breaker, token))
+        Ok(Self::from_channel_with_auth(channel, circuit_breaker, auth))
     }
 
     /// Connect to a node agent over mTLS (ADR-029 §1/§3).
@@ -375,6 +472,33 @@ impl NodeClient {
         revocation: &CertificateRevocationRepository,
         circuit_breaker: Arc<CircuitBreaker>,
         token: Option<&str>,
+    ) -> Result<Self, ChvError> {
+        Self::connect_tcp_with_auth(
+            host,
+            port,
+            server_name,
+            client_cert_path,
+            client_key_path,
+            ca_cert_path,
+            revocation,
+            circuit_breaker,
+            DispatchAuth::legacy(token),
+        )
+        .await
+    }
+
+    /// Connect over mTLS with explicit per-node/legacy authentication material.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect_tcp_with_auth(
+        host: &str,
+        port: u16,
+        server_name: &str,
+        client_cert_path: &Path,
+        client_key_path: &Path,
+        ca_cert_path: &Path,
+        revocation: &CertificateRevocationRepository,
+        circuit_breaker: Arc<CircuitBreaker>,
+        auth: DispatchAuth,
     ) -> Result<Self, ChvError> {
         let server_name = server_name.trim();
         if server_name.is_empty() {
@@ -512,7 +636,7 @@ impl NodeClient {
             });
         };
 
-        let mut client = Self::from_channel(channel, circuit_breaker, token);
+        let mut client = Self::from_channel_with_auth(channel, circuit_breaker, auth);
         client.presented_server_serial = Some(presented);
         Ok(client)
     }
@@ -524,10 +648,10 @@ impl NodeClient {
         self.presented_server_serial.as_deref()
     }
 
-    fn from_channel(
+    fn from_channel_with_auth(
         channel: Channel,
         circuit_breaker: Arc<CircuitBreaker>,
-        token: Option<&str>,
+        auth: DispatchAuth,
     ) -> Self {
         Self {
             reconcile: proto::reconcile_service_client::ReconcileServiceClient::new(
@@ -539,10 +663,7 @@ impl NodeClient {
             migration_control:
                 proto::migration_control_service_client::MigrationControlServiceClient::new(channel),
             circuit_breaker,
-            auth_token: token
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-                .map(Arc::<str>::from),
+            auth,
             presented_server_serial: None,
         }
     }
@@ -581,11 +702,7 @@ impl NodeClient {
         self.circuit_breaker.check(method)?;
         let result = with_timeout(
             self.reconcile
-                .apply_vm_desired_state(with_operation_id_metadata(
-                    req,
-                    operation_id,
-                    &self.auth_token,
-                ))
+                .apply_vm_desired_state(with_operation_id_metadata(req, operation_id, &self.auth))
                 .instrument(span),
             "agent",
             method,
@@ -636,7 +753,7 @@ impl NodeClient {
                 .apply_volume_desired_state(with_operation_id_metadata(
                     req,
                     operation_id,
-                    &self.auth_token,
+                    &self.auth,
                 ))
                 .instrument(span),
             "agent",
@@ -688,7 +805,7 @@ impl NodeClient {
                 .observe_volume_generation(with_operation_id_metadata(
                     req,
                     operation_id,
-                    &self.auth_token,
+                    &self.auth,
                 ))
                 .instrument(span),
             "agent",
@@ -740,7 +857,7 @@ impl NodeClient {
                 .apply_network_desired_state(with_operation_id_metadata(
                     req,
                     operation_id,
-                    &self.auth_token,
+                    &self.auth,
                 ))
                 .instrument(span),
             "agent",
@@ -783,11 +900,7 @@ impl NodeClient {
         self.circuit_breaker.check(method)?;
         let result = with_timeout(
             self.lifecycle
-                .create_vm(with_operation_id_metadata(
-                    req,
-                    operation_id,
-                    &self.auth_token,
-                ))
+                .create_vm(with_operation_id_metadata(req, operation_id, &self.auth))
                 .instrument(span),
             "agent",
             method,
@@ -825,11 +938,7 @@ impl NodeClient {
         self.circuit_breaker.check(method)?;
         let result = with_deadline(
             self.lifecycle
-                .start_vm(with_operation_id_metadata(
-                    req,
-                    operation_id,
-                    &self.auth_token,
-                ))
+                .start_vm(with_operation_id_metadata(req, operation_id, &self.auth))
                 .instrument(span),
             "agent",
             method,
@@ -870,11 +979,7 @@ impl NodeClient {
         self.circuit_breaker.check(method)?;
         let result = with_deadline(
             self.lifecycle
-                .stop_vm(with_operation_id_metadata(
-                    req,
-                    operation_id,
-                    &self.auth_token,
-                ))
+                .stop_vm(with_operation_id_metadata(req, operation_id, &self.auth))
                 .instrument(span),
             "agent",
             method,
@@ -915,11 +1020,7 @@ impl NodeClient {
         self.circuit_breaker.check(method)?;
         let result = with_deadline(
             self.lifecycle
-                .reboot_vm(with_operation_id_metadata(
-                    req,
-                    operation_id,
-                    &self.auth_token,
-                ))
+                .reboot_vm(with_operation_id_metadata(req, operation_id, &self.auth))
                 .instrument(span),
             "agent",
             method,
@@ -960,11 +1061,7 @@ impl NodeClient {
         self.circuit_breaker.check(method)?;
         let result = with_timeout(
             self.lifecycle
-                .delete_vm(with_operation_id_metadata(
-                    req,
-                    operation_id,
-                    &self.auth_token,
-                ))
+                .delete_vm(with_operation_id_metadata(req, operation_id, &self.auth))
                 .instrument(span),
             "agent",
             method,
@@ -1004,11 +1101,7 @@ impl NodeClient {
         self.circuit_breaker.check(method)?;
         let result = with_timeout(
             self.lifecycle
-                .snapshot_vm(with_operation_id_metadata(
-                    req,
-                    operation_id,
-                    &self.auth_token,
-                ))
+                .snapshot_vm(with_operation_id_metadata(req, operation_id, &self.auth))
                 .instrument(span),
             "agent",
             method,
@@ -1048,11 +1141,7 @@ impl NodeClient {
         self.circuit_breaker.check(method)?;
         let result = with_timeout(
             self.lifecycle
-                .restore_snapshot(with_operation_id_metadata(
-                    req,
-                    operation_id,
-                    &self.auth_token,
-                ))
+                .restore_snapshot(with_operation_id_metadata(req, operation_id, &self.auth))
                 .instrument(span),
             "agent",
             method,
@@ -1111,11 +1200,7 @@ impl NodeClient {
         self.circuit_breaker.check(method)?;
         let result = with_timeout(
             self.lifecycle
-                .attach_volume(with_operation_id_metadata(
-                    req,
-                    operation_id,
-                    &self.auth_token,
-                ))
+                .attach_volume(with_operation_id_metadata(req, operation_id, &self.auth))
                 .instrument(span),
             "agent",
             method,
@@ -1179,11 +1264,7 @@ impl NodeClient {
         self.circuit_breaker.check(method)?;
         let result = with_timeout(
             self.lifecycle
-                .create_volume(with_operation_id_metadata(
-                    req,
-                    operation_id,
-                    &self.auth_token,
-                ))
+                .create_volume(with_operation_id_metadata(req, operation_id, &self.auth))
                 .instrument(span),
             "agent",
             method,
@@ -1242,11 +1323,7 @@ impl NodeClient {
         self.circuit_breaker.check(method)?;
         let result = with_timeout(
             self.lifecycle
-                .delete_volume(with_operation_id_metadata(
-                    req,
-                    operation_id,
-                    &self.auth_token,
-                ))
+                .delete_volume(with_operation_id_metadata(req, operation_id, &self.auth))
                 .instrument(span),
             "agent",
             method,
@@ -1292,11 +1369,7 @@ impl NodeClient {
         self.circuit_breaker.check(method)?;
         let result = with_timeout(
             self.lifecycle
-                .apply_network_policy(with_operation_id_metadata(
-                    req,
-                    operation_id,
-                    &self.auth_token,
-                ))
+                .apply_network_policy(with_operation_id_metadata(req, operation_id, &self.auth))
                 .instrument(span),
             "agent",
             method,
@@ -1345,7 +1418,7 @@ impl NodeClient {
                 .resolve_inspect_required_operation(with_operation_id_metadata(
                     req,
                     operation_id,
-                    &self.auth_token,
+                    &self.auth,
                 ))
                 .instrument(span),
             "agent",
@@ -1390,11 +1463,7 @@ impl NodeClient {
         self.circuit_breaker.check(method)?;
         let result = with_timeout(
             self.lifecycle
-                .probe_volume_artifact(with_operation_id_metadata(
-                    req,
-                    operation_id,
-                    &self.auth_token,
-                ))
+                .probe_volume_artifact(with_operation_id_metadata(req, operation_id, &self.auth))
                 .instrument(span),
             "agent",
             method,
@@ -1445,11 +1514,7 @@ impl NodeClient {
         self.circuit_breaker.check(method)?;
         let result = with_timeout(
             self.lifecycle
-                .get_operation_status(with_operation_id_metadata(
-                    req,
-                    operation_id,
-                    &self.auth_token,
-                ))
+                .get_operation_status(with_operation_id_metadata(req, operation_id, &self.auth))
                 .instrument(span),
             "agent",
             method,
@@ -1492,11 +1557,7 @@ impl NodeClient {
         self.circuit_breaker.check(method)?;
         let result = with_timeout(
             self.lifecycle
-                .detach_volume(with_operation_id_metadata(
-                    req,
-                    operation_id,
-                    &self.auth_token,
-                ))
+                .detach_volume(with_operation_id_metadata(req, operation_id, &self.auth))
                 .instrument(span),
             "agent",
             method,
@@ -1536,11 +1597,7 @@ impl NodeClient {
         self.circuit_breaker.check(method)?;
         let result = with_timeout(
             self.lifecycle
-                .resize_volume(with_operation_id_metadata(
-                    req,
-                    operation_id,
-                    &self.auth_token,
-                ))
+                .resize_volume(with_operation_id_metadata(req, operation_id, &self.auth))
                 .instrument(span),
             "agent",
             method,
@@ -1670,7 +1727,7 @@ impl NodeClient {
                 .snapshot_volume(with_legacy_copy_metadata(
                     req,
                     operation_id,
-                    &self.auth_token,
+                    &self.auth,
                     legacy_copy_replay,
                 ))
                 .instrument(span),
@@ -1801,7 +1858,7 @@ impl NodeClient {
                 .restore_volume(with_legacy_copy_metadata(
                     req,
                     operation_id,
-                    &self.auth_token,
+                    &self.auth,
                     legacy_copy_replay,
                 ))
                 .instrument(span),
@@ -1844,11 +1901,7 @@ impl NodeClient {
         self.circuit_breaker.check(method)?;
         let result = with_timeout(
             self.lifecycle
-                .delete_volume_snapshot(with_operation_id_metadata(
-                    req,
-                    operation_id,
-                    &self.auth_token,
-                ))
+                .delete_volume_snapshot(with_operation_id_metadata(req, operation_id, &self.auth))
                 .instrument(span),
             "agent",
             method,
@@ -1974,7 +2027,7 @@ impl NodeClient {
                 .clone_volume(with_legacy_copy_metadata(
                     req,
                     operation_id,
-                    &self.auth_token,
+                    &self.auth,
                     legacy_copy_replay,
                 ))
                 .instrument(span),
@@ -2015,11 +2068,7 @@ impl NodeClient {
         self.circuit_breaker.check(method)?;
         let result = with_timeout(
             self.lifecycle
-                .start_network(with_operation_id_metadata(
-                    req,
-                    operation_id,
-                    &self.auth_token,
-                ))
+                .start_network(with_operation_id_metadata(req, operation_id, &self.auth))
                 .instrument(span),
             "agent",
             method,
@@ -2059,11 +2108,7 @@ impl NodeClient {
         self.circuit_breaker.check(method)?;
         let result = with_timeout(
             self.lifecycle
-                .stop_network(with_operation_id_metadata(
-                    req,
-                    operation_id,
-                    &self.auth_token,
-                ))
+                .stop_network(with_operation_id_metadata(req, operation_id, &self.auth))
                 .instrument(span),
             "agent",
             method,
@@ -2101,11 +2146,7 @@ impl NodeClient {
         self.circuit_breaker.check(method)?;
         let result = with_timeout(
             self.lifecycle
-                .restart_network(with_operation_id_metadata(
-                    req,
-                    operation_id,
-                    &self.auth_token,
-                ))
+                .restart_network(with_operation_id_metadata(req, operation_id, &self.auth))
                 .instrument(span),
             "agent",
             method,
@@ -2143,11 +2184,7 @@ impl NodeClient {
         self.circuit_breaker.check(method)?;
         let result = with_timeout(
             self.lifecycle
-                .pause_vm(with_operation_id_metadata(
-                    req,
-                    operation_id,
-                    &self.auth_token,
-                ))
+                .pause_vm(with_operation_id_metadata(req, operation_id, &self.auth))
                 .instrument(span),
             "agent",
             method,
@@ -2184,11 +2221,7 @@ impl NodeClient {
         self.circuit_breaker.check(method)?;
         let result = with_timeout(
             self.lifecycle
-                .ping_vmm(with_operation_id_metadata(
-                    req,
-                    operation_id,
-                    &self.auth_token,
-                ))
+                .ping_vmm(with_operation_id_metadata(req, operation_id, &self.auth))
                 .instrument(span),
             "agent",
             method,
@@ -2226,11 +2259,7 @@ impl NodeClient {
         self.circuit_breaker.check(method)?;
         let result = with_timeout(
             self.lifecycle
-                .resume_vm(with_operation_id_metadata(
-                    req,
-                    operation_id,
-                    &self.auth_token,
-                ))
+                .resume_vm(with_operation_id_metadata(req, operation_id, &self.auth))
                 .instrument(span),
             "agent",
             method,
@@ -2268,11 +2297,7 @@ impl NodeClient {
         self.circuit_breaker.check(method)?;
         let result = with_timeout(
             self.lifecycle
-                .power_button_vm(with_operation_id_metadata(
-                    req,
-                    operation_id,
-                    &self.auth_token,
-                ))
+                .power_button_vm(with_operation_id_metadata(req, operation_id, &self.auth))
                 .instrument(span),
             "agent",
             method,
@@ -2312,11 +2337,7 @@ impl NodeClient {
         self.circuit_breaker.check(method)?;
         let result = with_timeout(
             self.lifecycle
-                .coredump_vm(with_operation_id_metadata(
-                    req,
-                    operation_id,
-                    &self.auth_token,
-                ))
+                .coredump_vm(with_operation_id_metadata(req, operation_id, &self.auth))
                 .instrument(span),
             "agent",
             method,
@@ -2361,11 +2382,7 @@ impl NodeClient {
         self.circuit_breaker.check(method)?;
         let result = with_timeout(
             self.lifecycle
-                .migrate_vm(with_operation_id_metadata(
-                    req,
-                    operation_id,
-                    &self.auth_token,
-                ))
+                .migrate_vm(with_operation_id_metadata(req, operation_id, &self.auth))
                 .instrument(span),
             "agent",
             method,
@@ -2408,11 +2425,7 @@ impl NodeClient {
         self.circuit_breaker.check(method)?;
         let result = with_timeout(
             self.migration_control
-                .cancel_migration(with_operation_id_metadata(
-                    req,
-                    operation_id,
-                    &self.auth_token,
-                ))
+                .cancel_migration(with_operation_id_metadata(req, operation_id, &self.auth))
                 .instrument(span),
             "agent",
             method,
@@ -2462,11 +2475,7 @@ impl NodeClient {
         self.circuit_breaker.check(method)?;
         let result = with_timeout(
             self.lifecycle
-                .update_overlay(with_operation_id_metadata(
-                    req,
-                    operation_id,
-                    &self.auth_token,
-                ))
+                .update_overlay(with_operation_id_metadata(req, operation_id, &self.auth))
                 .instrument(span),
             "agent",
             method,
@@ -2507,11 +2516,7 @@ impl NodeClient {
         self.circuit_breaker.check(method)?;
         let result = with_timeout(
             self.lifecycle
-                .send_gratuitous_arp(with_operation_id_metadata(
-                    req,
-                    operation_id,
-                    &self.auth_token,
-                ))
+                .send_gratuitous_arp(with_operation_id_metadata(req, operation_id, &self.auth))
                 .instrument(span),
             "agent",
             method,
@@ -2725,9 +2730,9 @@ pub(crate) fn node_identity_revoked(node_id: &str) -> ChvError {
 fn with_operation_id_metadata<T>(
     req: T,
     operation_id: &str,
-    auth_token: &Option<Arc<str>>,
+    auth: &DispatchAuth,
 ) -> tonic::Request<T> {
-    with_legacy_copy_metadata(req, operation_id, auth_token, false)
+    with_legacy_copy_metadata(req, operation_id, auth, false)
 }
 
 /// Build the common dispatch metadata and, for a supervised legacy-copy
@@ -2739,7 +2744,7 @@ fn with_operation_id_metadata<T>(
 fn with_legacy_copy_metadata<T>(
     req: T,
     operation_id: &str,
-    auth_token: &Option<Arc<str>>,
+    auth: &DispatchAuth,
     legacy_copy_replay: bool,
 ) -> tonic::Request<T> {
     let mut grpc_req = tonic::Request::new(req);
@@ -2748,13 +2753,7 @@ fn with_legacy_copy_metadata<T>(
             .metadata_mut()
             .insert(chv_common::OPERATION_ID_METADATA_KEY, val);
     }
-    if let Some(token) = auth_token {
-        if let Ok(val) = tonic::metadata::MetadataValue::try_from(token.as_ref()) {
-            grpc_req
-                .metadata_mut()
-                .insert(chv_common::NODE_AUTH_METADATA_KEY, val);
-        }
-    }
+    auth.apply(grpc_req.metadata_mut());
     if legacy_copy_replay {
         if let Ok(val) = tonic::metadata::MetadataValue::try_from("1") {
             grpc_req
@@ -2978,8 +2977,8 @@ fn now_iso() -> String {
 mod tests {
     use super::{
         ensure_serial_not_revoked, volume_attach_spec_json, volume_create_spec_json,
-        volume_delete_spec_json, with_deadline, with_operation_id_metadata, with_timeout, NfsSpec,
-        NodeClient, ADMINISTRATIVE_RPC_TIMEOUT, LIFECYCLE_BOOT_RPC_TIMEOUT,
+        volume_delete_spec_json, with_deadline, with_operation_id_metadata, with_timeout,
+        DispatchAuth, NfsSpec, NodeClient, ADMINISTRATIVE_RPC_TIMEOUT, LIFECYCLE_BOOT_RPC_TIMEOUT,
     };
     use chv_controlplane_store::{
         test_util::TestDb, CertificateRevocationRepository, NodeRepository, NodeUpsertInput,
@@ -3279,7 +3278,8 @@ mod tests {
     #[test]
     fn dispatch_metadata_carries_operation_id_and_agent_token() {
         let token: Option<Arc<str>> = Some(Arc::from("agent-token-0123456789abcdef"));
-        let request = with_operation_id_metadata((), "op-42", &token);
+        let auth = DispatchAuth::legacy(token.as_deref());
+        let request = with_operation_id_metadata((), "op-42", &auth);
         let metadata = request.metadata();
         assert_eq!(
             metadata
@@ -3304,11 +3304,89 @@ mod tests {
     /// empty value would look like a malformed credential.
     #[test]
     fn dispatch_metadata_omits_absent_token() {
-        let request = with_operation_id_metadata((), "op-42", &None);
+        let request = with_operation_id_metadata((), "op-42", &DispatchAuth::default());
         assert!(request
             .metadata()
             .get(chv_common::NODE_AUTH_METADATA_KEY)
             .is_none());
+    }
+
+    #[test]
+    fn dispatch_metadata_carries_per_node_credential_binding_without_requiring_legacy_token() {
+        let credential = chv_common::NodeAgentCredential {
+            credential_id: "chv-cred-node-a".into(),
+            secret: "0123456789abcdef0123456789abcdef".into(),
+            node_id: "node-a".into(),
+            audience: chv_common::node_agent_audience("node-a"),
+            epoch: 4,
+        };
+        let request = with_operation_id_metadata(
+            (),
+            "op-43",
+            &DispatchAuth::node_credential(credential.clone(), None),
+        );
+        let metadata = request.metadata();
+        assert_eq!(
+            metadata
+                .get(chv_common::NODE_CREDENTIAL_ID_METADATA_KEY)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            credential.credential_id
+        );
+        assert_eq!(
+            metadata
+                .get(chv_common::NODE_CREDENTIAL_SECRET_METADATA_KEY)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            credential.secret
+        );
+        assert_eq!(
+            metadata
+                .get(chv_common::NODE_CREDENTIAL_NODE_METADATA_KEY)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "node-a"
+        );
+        assert_eq!(
+            metadata
+                .get(chv_common::NODE_CREDENTIAL_AUDIENCE_METADATA_KEY)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "chv:agent:node-a"
+        );
+        assert_eq!(
+            metadata
+                .get(chv_common::NODE_CREDENTIAL_EPOCH_METADATA_KEY)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "4"
+        );
+        assert!(
+            metadata.get(chv_common::NODE_AUTH_METADATA_KEY).is_none(),
+            "multi-host/new path must not carry the legacy shared token"
+        );
+
+        // Single-host old-agent compatibility may additionally carry the
+        // legacy token; the per-node credential remains present.
+        let compat = with_operation_id_metadata(
+            (),
+            "op-44",
+            &DispatchAuth::node_credential(credential, Some("legacy-shared-token")),
+        );
+        assert_eq!(
+            compat
+                .metadata()
+                .get(chv_common::NODE_AUTH_METADATA_KEY)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "legacy-shared-token"
+        );
     }
 
     /// #801: a generation-fence refusal arrives as `FAILED_PRECONDITION`

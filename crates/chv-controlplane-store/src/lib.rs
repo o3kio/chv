@@ -23,6 +23,7 @@ mod monitoring_agents;
 mod network_exposures;
 mod networks;
 mod nfs_mounts;
+mod node_agent_credentials;
 mod nodes;
 mod notification_outbox;
 mod observed_state;
@@ -104,13 +105,17 @@ pub use nfs_mounts::{
     NfsMountInput, NfsMountRecord, NfsMountRepository, NfsMountStatus, UnknownNfsMountStatus,
     NFS_MOUNT_FUTURE_SKEW_MS, NFS_MOUNT_STALE_AFTER_MS,
 };
+pub use node_agent_credentials::{
+    IssuedNodeAgentCredential, NodeAgentCredentialRepository, NodeAgentCredentialRow,
+    PreparedNodeAgentCredential,
+};
 pub use nodes::{
     IssuedNodeCertificateSerial, NodeBootstrapResultInput, NodeCertificateSerials,
-    NodeDrainIntentInput, NodeIdentityRevocationState, NodeInventoryInput, NodeLifecycleRow,
-    NodeRemovalInput, NodeRemovalOutcome, NodeRepository, NodeSchedulingPatchInput,
-    NodeStatePatchInput, NodeTransportRecord, NodeUpsertInput, NodeVersionInput, NodeWorkloadRow,
-    AUTHORITY_MODE_CORE_MANAGED, AUTHORITY_MODE_CORE_NATIVE, AUTHORITY_MODE_LEGACY,
-    PREVIOUS_CERTIFICATE_PROOF_WINDOW_SECS,
+    NodeCredentialRotationOutcome, NodeDrainIntentInput, NodeIdentityRevocationState,
+    NodeInventoryInput, NodeLifecycleRow, NodeRemovalInput, NodeRemovalOutcome, NodeRepository,
+    NodeSchedulingPatchInput, NodeStatePatchInput, NodeTransportRecord, NodeUpsertInput,
+    NodeVersionInput, NodeWorkloadRow, AUTHORITY_MODE_CORE_MANAGED, AUTHORITY_MODE_CORE_NATIVE,
+    AUTHORITY_MODE_LEGACY, PREVIOUS_CERTIFICATE_PROOF_WINDOW_SECS,
 };
 pub use notification_outbox::{
     enqueue_on_tx, NotificationEventInput, NotificationOutboxRepository, OutboxEventRow,

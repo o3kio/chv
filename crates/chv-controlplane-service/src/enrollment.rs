@@ -3,9 +3,9 @@ use crate::inventory::{reported_endpoint, ReportedEndpoint};
 use async_trait::async_trait;
 use chv_config::DeploymentTopology;
 use chv_controlplane_store::{
-    BootstrapTokenRepository, BootstrapTokenValidation, NodeBootstrapResultInput,
-    NodeInventoryInput, NodeRepository, NodeTransportRecord, NodeUpsertInput, NodeVersionInput,
-    VtepRepository,
+    BootstrapTokenRepository, BootstrapTokenValidation, IssuedNodeAgentCredential,
+    NodeAgentCredentialRepository, NodeBootstrapResultInput, NodeInventoryInput, NodeRepository,
+    NodeTransportRecord, NodeUpsertInput, NodeVersionInput, VtepRepository,
 };
 use chv_controlplane_types::domain::NodeId;
 use chv_controlplane_types::transport::NodeTransport;
@@ -291,6 +291,10 @@ pub struct EnrollmentServiceImplementation {
     /// to enroll or rotate a node whose persisted/advertised transport is not
     /// TCP (ADR-029 §1, §5).
     deployment_topology: DeploymentTopology,
+    /// Per-node agent credential repository (#1054, ADR-029 §6). When
+    /// installed, enrollment/rotation issues a fresh credential atomically
+    /// with the node row/serials and returns it once in the response.
+    node_agent_credentials: Option<NodeAgentCredentialRepository>,
 }
 
 impl EnrollmentServiceImplementation {
@@ -307,6 +311,7 @@ impl EnrollmentServiceImplementation {
             vtep_repo,
             revocation_repo: None,
             deployment_topology: DeploymentTopology::SingleHost,
+            node_agent_credentials: None,
         }
     }
 
@@ -326,6 +331,42 @@ impl EnrollmentServiceImplementation {
     ) -> Self {
         self.revocation_repo = Some(revocation_repo);
         self
+    }
+
+    /// Install the per-node agent credential repository (#1054, ADR-029 §6).
+    /// Enrollment and rotation issue/rotate a node-bound credential in the
+    /// same transaction as the node identity and return it once.
+    pub fn with_node_agent_credentials(
+        mut self,
+        node_agent_credentials: NodeAgentCredentialRepository,
+    ) -> Self {
+        self.node_agent_credentials = Some(node_agent_credentials);
+        self
+    }
+
+    fn require_node_credentials_for_topology(&self) -> Result<(), ControlPlaneServiceError> {
+        if self.deployment_topology == DeploymentTopology::MultiHost
+            && self.node_agent_credentials.is_none()
+        {
+            return Err(ControlPlaneServiceError::Internal(
+                "multi-host control plane has no per-node agent credential repository configured; \
+                 refusing to issue identities without a node-bound credential (ADR-029 §6)"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn prepare_node_credential(
+        &self,
+        node_id: &NodeId,
+    ) -> Result<Option<chv_controlplane_store::PreparedNodeAgentCredential>, ControlPlaneServiceError>
+    {
+        self.require_node_credentials_for_topology()?;
+        match &self.node_agent_credentials {
+            Some(repo) => Ok(Some(repo.prepare(node_id.as_str())?)),
+            None => Ok(None),
+        }
     }
 
     fn now_ms(&self) -> i64 {
@@ -406,6 +447,11 @@ impl EnrollmentService for EnrollmentServiceImplementation {
         let endpoint = reported_endpoint(&inventory, &node_id)?;
         self.ensure_multi_host_tcp_advertisement(&node_id, &endpoint)?;
 
+        // Prepare the per-node credential before consuming the one-time token:
+        // an unavailable encryption key must fail closed without burning the
+        // token or minting certificates (#1054).
+        let prepared_credential = self.prepare_node_credential(&node_id)?;
+
         // One-time bootstrap tokens are consumed here, before any certificate
         // is minted. The store records the consumer so the §8 error table can
         // distinguish a generic invalid/expired/consumed token from a consumed
@@ -469,23 +515,27 @@ impl EnrollmentService for EnrollmentServiceImplementation {
 
         let now = self.now_ms();
 
-        // Persist node
-        self.node_repo
-            .upsert_node(&NodeUpsertInput {
-                node_id: node_id.clone(),
-                hostname: inventory.hostname.clone(),
-                display_name: inventory.hostname.clone(),
-                certificate_serial: Some(identities.client.serial.clone()),
-                server_certificate_serial: Some(identities.server.serial.clone()),
-                agent_version: Some(versions.chv_agent_version.clone()),
-                control_plane_version: Some(env!("CARGO_PKG_VERSION").to_string()),
-                agent_transport: endpoint.transport,
-                agent_grpc_address: endpoint.address.clone(),
-                agent_grpc_port: endpoint.port,
-                agent_advertise_addr: endpoint.advertise_addr.clone(),
-                enrolled_unix_ms: now,
-                last_seen_unix_ms: now,
-            })
+        // Persist node and, atomically with it, the per-node agent credential.
+        let issued_credential = self
+            .node_repo
+            .upsert_node_with_credential(
+                &NodeUpsertInput {
+                    node_id: node_id.clone(),
+                    hostname: inventory.hostname.clone(),
+                    display_name: inventory.hostname.clone(),
+                    certificate_serial: Some(identities.client.serial.clone()),
+                    server_certificate_serial: Some(identities.server.serial.clone()),
+                    agent_version: Some(versions.chv_agent_version.clone()),
+                    control_plane_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                    agent_transport: endpoint.transport,
+                    agent_grpc_address: endpoint.address.clone(),
+                    agent_grpc_port: endpoint.port,
+                    agent_advertise_addr: endpoint.advertise_addr.clone(),
+                    enrolled_unix_ms: now,
+                    last_seen_unix_ms: now,
+                },
+                prepared_credential.as_ref(),
+            )
             .await?;
 
         // Persist inventory
@@ -664,6 +714,22 @@ impl EnrollmentService for EnrollmentServiceImplementation {
             ca_pem: identities.client.ca_pem,
             server_certificate_pem: identities.server.certificate_pem,
             server_private_key_pem: identities.server.private_key_pem,
+            node_credential_id: issued_credential
+                .as_ref()
+                .map(|c| c.credential.credential_id.clone())
+                .unwrap_or_default(),
+            node_credential_secret: issued_credential
+                .as_ref()
+                .map(|c| c.credential.secret.clone())
+                .unwrap_or_default(),
+            node_credential_audience: issued_credential
+                .as_ref()
+                .map(|c| c.credential.audience.clone())
+                .unwrap_or_default(),
+            node_credential_epoch: issued_credential
+                .as_ref()
+                .map(|c| c.credential.epoch)
+                .unwrap_or(0),
         })
     }
 
@@ -776,6 +842,10 @@ impl EnrollmentService for EnrollmentServiceImplementation {
             proof_serial = Some(presented.to_string());
         }
 
+        // Prepare the rotated per-node credential before minting certificates:
+        // encryption failure must not produce a half-applied identity.
+        let prepared_credential = self.prepare_node_credential(&node_id)?;
+
         // Only now, after the proof-of-possession check, mint the new certs.
         let cert_issuer = self
             .cert_issuer
@@ -794,26 +864,28 @@ impl EnrollmentService for EnrollmentServiceImplementation {
 
         // Commit with a compare-and-swap against the serial we validated. If a
         // concurrent rotation won the race, do not hand out this key material.
-        match stored_serial.as_deref() {
+        let issued_credential: Option<IssuedNodeAgentCredential> = match stored_serial.as_deref() {
             Some(expected) => {
                 let proof = proof_serial.as_deref().unwrap_or(expected);
-                let rotated = self
+                let outcome = self
                     .node_repo
-                    .rotate_certificate_serials_with_proof(
+                    .rotate_certificate_serials_with_proof_and_credential(
                         &node_id,
                         expected,
                         proof,
                         &identities.client.serial,
                         Some(&identities.server.serial),
+                        prepared_credential.as_ref(),
                         audit.map(AdoptedAudit::insert),
                     )
                     .await?;
-                if !rotated {
+                if !outcome.rotated {
                     return Err(ControlPlaneServiceError::Conflict(format!(
                         "certificate rotation for node {node_id} lost a concurrent rotation \
-                         race; retry with the current certificate"
+                             race; retry with the current certificate"
                     )));
                 }
+                outcome.node_credential
             }
             // Insecure/dev mode only: no stored serial to compare against
             // (legacy row). Preserve the existing unconditional client-serial
@@ -825,14 +897,15 @@ impl EnrollmentService for EnrollmentServiceImplementation {
             // record both through `rotate_certificate_serials`.
             None => {
                 self.node_repo
-                    .update_certificate_serial(
+                    .update_certificate_serial_with_credential(
                         &node_id,
                         &identities.client.serial,
+                        prepared_credential.as_ref(),
                         audit.map(AdoptedAudit::insert),
                     )
-                    .await?;
+                    .await?
             }
-        }
+        };
         if let Some(audit) = audit {
             audit.mark_committed();
         }
@@ -851,6 +924,22 @@ impl EnrollmentService for EnrollmentServiceImplementation {
             ca_pem: identities.client.ca_pem,
             server_certificate_pem: identities.server.certificate_pem,
             server_private_key_pem: identities.server.private_key_pem,
+            node_credential_id: issued_credential
+                .as_ref()
+                .map(|c| c.credential.credential_id.clone())
+                .unwrap_or_default(),
+            node_credential_secret: issued_credential
+                .as_ref()
+                .map(|c| c.credential.secret.clone())
+                .unwrap_or_default(),
+            node_credential_audience: issued_credential
+                .as_ref()
+                .map(|c| c.credential.audience.clone())
+                .unwrap_or_default(),
+            node_credential_epoch: issued_credential
+                .as_ref()
+                .map(|c| c.credential.epoch)
+                .unwrap_or(0),
         })
     }
 
