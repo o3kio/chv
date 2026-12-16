@@ -735,7 +735,7 @@ impl LifecycleServiceImplementation {
     /// operations.resource_id)` in the claim queries — never from the
     /// request, so this resolves `volumes.node_id` for the volume the
     /// request names; the request's own `node_id` field is advisory for
-    /// this check on the snapshot/restore/delete-snapshot surfaces (the
+    /// this check on the restore/delete-snapshot surfaces (the
     /// BFF always sends the volume's node anyway). Fails OPEN when the
     /// volume's node is unknown (no `volumes` row yet, a NULL
     /// `volumes.node_id` — the column is `ON DELETE SET NULL` — or an
@@ -759,10 +759,10 @@ impl LifecycleServiceImplementation {
         }
     }
 
-    /// The mode check itself, on an already-resolved node. Clone calls
-    /// this directly with its placement node (the source volume's node —
-    /// the node the clone journals, materializes the target on, and the
-    /// orchestrator therefore dispatches to).
+    /// The mode check itself, on an already-resolved node. It is called only
+    /// via `ensure_volume_snapshot_family_supported` by `restore_volume` and
+    /// `delete_volume_snapshot`; E04 routed snapshot-create and clone to
+    /// Core, so `clone_volume` no longer calls it.
     async fn ensure_node_not_core_managed(
         &self,
         node_id: &NodeId,

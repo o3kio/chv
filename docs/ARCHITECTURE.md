@@ -129,7 +129,11 @@ requests (the control plane, not the agent, owns re-homing), and blocks the
 `Draining` → `Maintenance` transition while any desired-Running or
 undecodable fragment remains. A blocked drain raises a `drain_blocked`
 control-plane alert on change; the control plane must re-home the VMs before
-the node can reach `Maintenance`.
+the node can reach `Maintenance`. **Truthful status:** that control-plane
+re-home path is not implemented yet, so core-managed drain remains
+fail-closed/blocked and is tracked as an open parity gap in
+[ADR-050](./specs/adr/050-retire-legacy-authority.md) /
+[`legacy-authority-retirement.md`](./specs/ops/legacy-authority-retirement.md).
 
 See ADR-003: [Node State Machine](./specs/adr/003-node-state-machine.md)
 
@@ -284,7 +288,7 @@ Status values: `healthy` (all pass), `degraded` (DB pass but agent issues), `unh
 - Circuit breaker on node communication
 - Deep health checks (database, agent socket, agent connectivity)
 - Migration reaper (auto-fails stuck migrations after 2h)
-- Drain evacuation on node drain (code-supported, unqualified; agent-driven in legacy mode, control-plane-driven in core-managed mode)
+- Drain evacuation on node drain (code-supported, unqualified in legacy mode; core-managed mode is fail-closed/blocked pending a control-plane-driven re-home path tracked in ADR-050)
 - Partition reconnect flush (pending messages delivered on reconnect)
 - eBPF policy scope defined for policy/rate limiting; kernel VXLAN remains the overlay datapath
 - FDB cleanup on VM detach

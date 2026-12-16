@@ -1,7 +1,11 @@
 # Authority-Mode Feature Matrix
 
-Status: current behavior plus a maintainer removal target. This document does
-not claim that legacy mode has been removed.
+Status: current behavior plus a maintainer removal target and the
+[ADR-050](../adr/050-retire-legacy-authority.md) deprecation/freeze decision.
+This document does not claim that legacy mode has been removed, and the
+parity-gap checklist in
+[`legacy-authority-retirement.md`](legacy-authority-retirement.md) is the
+tracking source for the remaining removal work.
 
 `chv-agent` accepts `authority_mode = "legacy" | "core-managed" |
 "core-native"` ([`crates/chv-config/src/lib.rs`](../../../crates/chv-config/src/lib.rs),
@@ -12,10 +16,32 @@ key fails closed), and every shipped configuration also selects it explicitly:
 composition; it is not the shipped default.
 
 > **Legacy removal target: 2027-06-30.** This is a maintainer decision
-> recorded here, not a claim that removal has happened or a guarantee that
-> legacy will remain until that date. Legacy is still selectable in the
-> current release. Removal requires the exit criteria in §"Legacy exit
-> criteria" to be met and recorded.
+> recorded here and in [ADR-050](../adr/050-retire-legacy-authority.md), not a
+> claim that removal has happened or a guarantee that legacy will remain until
+> that date. Legacy is still selectable in the current release for single-host
+> compatibility. Removal requires the exit criteria in §"Legacy exit
+> criteria" to be met and recorded; the current go/no-go verdict is **NO-GO**
+> because the tracked parity gaps are open.
+
+## Feature freeze and legacy fence
+
+New features are `core-managed` only (or `core-native` where explicitly
+decided). `AgentConfig::validate_authority_mode_features()` in
+[`crates/chv-config/src/lib.rs`](../../../crates/chv-config/src/lib.rs) is
+called by `load_agent_config()` and refuses `authority_mode = "legacy"` at
+config load when any cluster-1.0 feature gate is enabled:
+`cluster.enabled`, `migration.live.enabled`, `storage.nfs.enabled`,
+`network.vlan.enabled`, `ha.enabled`, `backup.enabled`, or
+`deployment.topology = "multi-host"`. The error names the offending key(s) and
+the `core-managed` remediation.
+
+Single-host `legacy` with those gates off remains a compatibility path for
+existing nodes; it still logs the explicit opt-in warning and keeps the
+checksum-bound NodeCache import/cutover route in
+[`cellhv-core-startup-authority.md`](../cellhv-core-startup-authority.md).
+Existing legacy multi-host/live-migration lab configurations are no longer
+runnable as written until those capabilities land on the Core path (see the
+parity checklist, rows 5–6).
 
 ## Matrix
 
@@ -60,11 +86,18 @@ of performing its legacy side effect.
   and the executor can perform them. The distinction from `core-managed` is
   the absence of the legacy Controller/`AgentServer`/reconciler/console/
   metrics/supervisor stack, not the absence of execution.
-- **`UpdateVm` is the documented execution gap.** The Core executor returns
-  `Unsupported` for `UpdateVm`, `AttachVolume`, `DetachVolume`, `AttachNetwork`,
-  and `DetachNetwork`
+- **Remaining Core executor gaps.** The Core executor supports
+  `AttachVolume` and `DetachVolume` (E07 durable journal + lease/device
+  hot-plug) as well as create/delete/start/stop/reboot, snapshot/clone/delete
+  volume, and VM snapshot. It still returns `Unsupported` for `UpdateVm`,
+  `AttachNetwork`, and `DetachNetwork`
   ([`crates/chv-agent-runtime-ch/src/core_runtime.rs`](../../../crates/chv-agent-runtime-ch/src/core_runtime.rs)).
-  Resize-through-Core is deferred.
+  Resize-through-Core and network hot-plug are deferred; standalone volume
+  create, standalone volume resize (`mutate_volume` `action = "resize"` is
+  accepted by the BFF/control plane and journaled, then refused by the agent),
+  volume restore/delete-snapshot, VM snapshot restore, and live migration also
+  fail closed in `core-managed` and are tracked as open parity gaps in
+  [`legacy-authority-retirement.md`](legacy-authority-retirement.md).
 - **`core-native` refuses a legacy cache.** Activation fails closed before
   migration/creation when a legacy `NodeCache` is present; this prevents a
   silent second source of truth
@@ -104,6 +137,9 @@ This is an operator note; no code change is implied.
 | Claim | Evidence |
 |---|---|
 | Mode enum and default | `crates/chv-config/src/lib.rs` (`AgentAuthorityMode`) |
+| Legacy deprecation, freeze, target, and go/no-go boundary | [`docs/specs/adr/050-retire-legacy-authority.md`](../adr/050-retire-legacy-authority.md) |
+| Legacy-only inventory and parity-gap closure tracking | [`docs/specs/ops/legacy-authority-retirement.md`](legacy-authority-retirement.md) |
+| Legacy config fence (cluster-1.0 gates/multi-host refused) | `crates/chv-config/src/lib.rs` (`AgentConfig::validate_authority_mode_features`, `load_agent_config`, `legacy_authority_*` tests) |
 | Shipped configs select `core-managed` | `packaging/config/chv.yaml`, `docs/examples/agent.toml`, `scripts/install.sh`, `scripts/quick-install.sh` |
 | `core-native` returns before the legacy stack | `cmd/chv-agent/src/main.rs` (`run_core_native`, early return in `main`) |
 | `core-managed` composition | `cmd/chv-agent/src/main.rs` (`start_core_managed`, `CoreManaged` reconciler arm) |
@@ -128,7 +164,10 @@ evidence is recorded (in this document or a linked decision record):
 3. The compatibility adapter paths that still route legacy lifecycle RPCs to
    Core have a replacement that covers the supported lifecycle, or are
    documented as intentionally unsupported.
-4. The remaining Core executor gaps (`UpdateVm`, attach/detach) are either
+4. The remaining Core executor gaps (`UpdateVm`, network attach/detach) and
+   the other open core-managed lifecycle parity gaps (standalone volume create,
+   standalone volume resize, volume restore/delete-snapshot, VM snapshot
+   restore, live migration and control-plane-driven re-homing) are either
    implemented or explicitly out of scope for the supported lifecycle.
 5. A deprecation announcement and migration guidance have shipped in the
    CHANGELOG and release notes for at least one published minor release before
@@ -138,6 +177,7 @@ evidence is recorded (in this document or a linked decision record):
 7. A maintainer records the removal decision and date; this target may slip,
    but it must not be silently treated as already complete.
 
-Until then, `legacy` remains a selectable compatibility mode and the shipped
-warning (`authority_mode=legacy: ... requires an explicit opt-in`) continues
-to identify it.
+Until then, single-host `legacy` remains a selectable compatibility mode and
+the shipped warning (`authority_mode=legacy: ... requires an explicit opt-in`)
+continues to identify it. Cluster-1.0 feature gates on `legacy` fail closed at
+config load per ADR-050.

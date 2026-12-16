@@ -1859,9 +1859,14 @@ curl -X POST http://127.0.0.1:8080/v1/nodes/mutate \
    migration requests — the control plane must re-home the VMs. While any
    desired-Running VM (or an undecodable fragment) remains, the agent blocks
    the `Maintenance` transition and raises a `drain_blocked` control-plane
-   alert (on change, not per tick).
+   alert (on change, not per tick). The control-plane-driven re-home path is
+   not implemented yet, so a core-managed node stays blocked in `Draining`
+   until VMs are stopped/removed or the node returns to service; see
+   [`legacy-authority-retirement.md`](specs/ops/legacy-authority-retirement.md)
+   (open parity gap).
 3. VMs are migrated to other `TenantReady` nodes (legacy mode; stop-the-world
-   until #394 is proven), or re-homed by the control plane (core-managed mode)
+   until #394 is proven). Core-managed control-plane-driven re-homing is not
+   yet implemented.
 4. When all VMs are evacuated, node transitions to `Maintenance` automatically
 5. Perform maintenance (kernel update, hardware swap, etc.)
 6. Restart agent: `sudo systemctl start chv-agent`

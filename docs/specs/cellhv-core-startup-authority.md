@@ -15,7 +15,9 @@ through `cellhv-nodecache-migration`.
 `cmd/chv-agent` calls this boundary when the operator selects the
 `core-native` or `core-managed` authority mode. A config that omits the key now
 selects the core-managed boundary (fail-closed); the legacy launch/reconcile
-path remains available as an explicit `legacy` opt-in and is unchanged. This
+path remains available as an explicit single-host `legacy` compatibility opt-in
+for existing nodes, with cluster-1.0 feature gates/multi-host refused at config
+load by the [ADR-050](adr/050-retire-legacy-authority.md) fence. This
 boundary never launches, inspects, recovers, or manages a VM process.
 
 `StartupTransaction::begin` is the activation boundary intended for that
