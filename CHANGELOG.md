@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0-rc.20] - 2026-12-17
+
+> Pre-cut cumulative release-prep record from `v0.4.0-rc.19`;
+> `v0.4.0-rc.20` is not cut or tagged, and `v0.4.0-rc.19` remains the latest
+> published candidate. No qualification is claimed. Exact-tag lane results and
+> the artifact-specific support matrix are release evidence, not claims
+> inherited from earlier candidates.
+
 ### Security
 - **Per-node control-plane → agent credentials (#1054).** Enrollment and
   certificate rotation now mint an opaque 256-bit agent credential bound to one
@@ -302,6 +310,94 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that batch are rolled back. Repeated permanent-drop warnings are now WARN once
   per `(kind, error_code, subject)` and DEBUG thereafter, cleared on acceptance
   or when the subject leaves the cache.
+- **Agent-only nodes no longer pull in or restart-loop the control plane
+  (#1066).** `chv-agent.service` keeps
+  `After=chv-controlplane.service` for ordering but now `Wants=` only
+  `chv-stord.service` and `chv-nwd.service`; the single-host installer already
+  enables and starts the control plane itself. The packaged and example
+  `chv-controlplane.service` units also carry
+  `ConditionPathExists=/etc/chv/controlplane.toml`, so an explicit start on a
+  role-installed agent-only host without that config is skipped as
+  inactive/dead rather than failed, and `Restart=on-failure` does not loop it.
+  The condition is defense in depth, not the primary guard: the
+  `chv-controlplane` package ships the config as `config|noreplace`, so a host
+  with every package installed can satisfy it. Removing the agent's `Wants=`
+  is what keeps that control plane stopped. Packaging tests pin the agent's
+  ordering/wants, the condition in both unit copies, and byte-identical
+  packaged/example control-plane units; the upgrade guide is role-specific.
+  The three-node lab verified the no-config, config-present, and
+  control-plane-host shapes, including `NRestarts=0`.
+- **The default NoCloud seed no longer fails cloud-init schema validation
+  (#1071).** The built-in `user-data` used to include
+  `ssh_authorized_keys: []`; cloud-init requires `minItems: 1` for that key, so
+  the whole document was rejected with
+  `users.0.ssh_authorized_keys: [] is too short`. The key is now omitted, which
+  has the same meaning (the `ubuntu` user has no authorized keys) without the
+  schema failure. Caller-supplied `user-data` is still written byte-for-byte;
+  only the `None` path uses the built-in default. Unit tests pin the default's
+  YAML shape, omission of empty key lists, and caller-byte preservation. In
+  the partial lab lane a normal-path guest reached cloud-init completion and a
+  login prompt with no `schema.py`, schema-validation, or
+  `ssh_authorized_keys` console output.
+- **Tarball installs no longer shadow package-owned systemd units (#1078).**
+  `scripts/install.sh` and `scripts/quick-install.sh` now install the four
+  canonical `chv-*.service` units into the vendor directory
+  (`/usr/lib/systemd/system`), matching the packages, instead of
+  `/etc/systemd/system`, whose higher precedence previously kept stale tarball
+  units active across package upgrades. Tarball-owned copies are staged under
+  `/usr/local/share/chv/systemd`. A shared shell helper removes a legacy
+  `/etc/systemd/system` unit only when its SHA-256 exactly matches the frozen
+  allowlist of unit bodies CHV is known to have shipped; an
+  operator-modified unit, symlink, or package-owned path is preserved with a
+  warning. Package postinstall invokes the same cleanup, and package
+  postremove restores a staged tarball unit only into an absent vendor path,
+  so tarball/package transitions do not overwrite each other's files. The
+  regression suite covers historical unit bodies, tarball-to-package and
+  package-to-tarball transitions, postinstall cleanup, fallbacks, and paths
+  with spaces. This is an install/upgrade fix, not a qualification claim.
+- **An explicit VM stop now terminates and reaps the VMM (#1079).** Previously
+  `StopVm` could report `Stopped` while the `cloud-hypervisor --no-shutdown`
+  process was still alive, and the next start depended on a manual kill. An
+  explicit stop now presses the ACPI power button, waits the bounded graceful
+  window, removes the runtime entry, asks Cloud Hypervisor for an orderly
+  `vmm.shutdown`, verifies process death, and falls back to an
+  identity-checked `SIGKILL`; owned children are reaped, adopted PIDs must be
+  proven gone, and the runtime entry stays removed.
+  The teardown is cancellation-safe: a guard keeps ownership and the
+  per-VM lifecycle lock until death is proven, restores the entry if the kill
+  is refused or ineffective, and otherwise finishes console/relay cleanup
+  even if the RPC future is cancelled. Explicit stop rotates
+  `console.log` to `console.log.last`, stops the vsock relay, and a later
+  start re-derives the VM and spawns a fresh VMM from the persisted payload.
+  A repeated stop is idempotent only when the on-disk VM config exists and a
+  completed `/proc` scan proves no live VMM owns the API socket; a live
+  untracked VMM or an unreadable scan fails closed instead of reporting
+  `Stopped`. Guest-initiated shutdown is unchanged: the VMM remains under
+  `--no-shutdown` and the next start boots it in place. Tests cover graceful
+  shutdown, kill fallback and refusal, adopted-VMM reaping, cancellation after
+  runtime-map removal, console rotation, idempotent retry, and
+  start-after-stop; the qualification harness now asserts process absence
+  after explicit stop.
+- **Cross-node volume attach/detach now follows VM placement or refuses before
+  any write (#1081).** The accept path resolves the VM's authoritative node
+  through `COALESCE(vm_desired_state.target_node_id, vms.node_id)` and treats
+  only the exact `nfs` storage class as shareable. A node-local or unknown
+  class offered to a VM on another node is refused synchronously with HTTP
+  409 / `VOLUME_NODE_MISMATCH`, naming both nodes, before an operation or
+  optimistic attachment is written; the old behavior accepted it and failed
+  later at dispatch. A cross-node `nfs` attach persists the VM's node as the
+  operation's durable `dispatch_node_id`, so the attachment is dispatched to
+  the node that runs the VM, and a dispatch-time recheck terminalizes the
+  operation before any agent RPC if placement changed after accept. The
+  `migratable` data-format hint does not make a local volume shareable.
+  Detach uses the recorded VM node, including the physical `vms` row retained
+  after a delete tombstone, so a cross-node NFS attachment can still be
+  released; a non-shareable cross-node detach is refused and an unknown VM
+  node fails closed. Unknown VM placement on attach keeps the pre-existing
+  fail-open compatibility behavior, while same-node attach/detach keeps
+  claim-time dispatch resolution. BFF, lifecycle, store, and orchestrator
+  tests cover the typed body, no-write refusals, class/placement decisions,
+  durable dispatch, tombstone detach, and stale-placement rechecks.
 - **Firmware boot rejects raw images without an EFI system partition (#1032).**
   Before creating the VMM or its API socket, the agent inspects the declared
   boot disks' partition tables; the transient runtime dir and prepared

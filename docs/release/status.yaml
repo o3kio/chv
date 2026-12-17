@@ -25,7 +25,7 @@
 # the support-matrix paths against the repository root.
 
 schema: 1
-last_updated: "2026-12-16"
+last_updated: "2026-12-17"
 
 consumers:
   - path: README.md
@@ -59,7 +59,7 @@ release:
     prerelease: true
     superseded_as_stable_base: true
     supersede_note: >-
-      by the Phase 1 product merges below
+      by the Phase 1 and Phase 2 product merges below
     install_caveat: >-
       It also has the disclosed create-path defect
       [#1036](https://github.com/o3kio/chv/issues/1036).
