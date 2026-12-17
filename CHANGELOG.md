@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0-rc.21] - 2026-12-17
+
+> Blocker backport on the frozen `release/0.4` branch. `v0.4.0-rc.20` remains
+> published but is **not qualified and is not the stable base**: its
+> Core-managed agent cannot start after per-node credential enrollment. The
+> rc.20 tag is immutable and is not moved. **Window restart: yes** — a new
+> 21–30 day Stage C window must open from a clean install of rc.21.
+
+### Fixed
+- **Core-managed agent startup after per-node credential enrollment
+  (#1054 follow-up).** Enrollment records the node-local
+  `node_credential_path` in `cache.json`. The Core startup importer mirrors
+  the cache with `deny_unknown_fields`, so a cache written by a
+  post-enrollment agent was rejected with
+  `Migration(Malformed("unknown field node_credential_path"))` before the
+  node could report observed state. The importer now accepts and validates
+  the path while continuing to keep the credential itself outside Core.
+
+### Release engineering
+- **Qualification harness provisions credential encryption.** `deploy.sh`
+  now generates a per-deployment root-only `0600` 64-hex key, writes
+  `[secrets] credential_encryption_file` into the control-plane config, and
+  fails closed unless the control plane logs the dedicated key-file source.
+  This matches the installer/postinst contract after #1054 made enrollment
+  require encrypted per-node credential storage; it does not change product
+  behavior or qualification claims.
+
 ## [0.4.0-rc.20] - 2026-12-17
 
 > Pre-cut cumulative release-prep record from `v0.4.0-rc.19`;
