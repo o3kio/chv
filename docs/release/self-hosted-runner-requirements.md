@@ -259,8 +259,17 @@ from the preflight log.
 `--binary-dir`, `--test-dir`, `--evidence-dir`, `--dump`, and
 `QUAL_ARTIFACT_ROOT` still work when they point at a root-owned path. An
 override under a writable ancestor (for example `/tmp`) is refused because root
-writes or executes from it; the only `/tmp` exception is the unique `0700`
-directory created atomically by `mktemp` for the default deploy test dir.
+writes or executes from it. Default deployment test dirs are created
+atomically as root-owned `0700` directories under
+`${CHV_QUAL_ROOT}/deployments`, and failed-run post-mortem trees are preserved
+in that same validated root-owned tree; the nightly lane discovers them only
+there. No legacy `/tmp/chv-qual-failed-*` discovery or preservation is
+retained. For root-run deployment/test state, the only remaining `/tmp`
+exception is the unique root-only `0700` firmware staging directory created
+atomically by `mktemp`. Preflight separately keeps its short-lived, root-only
+`mktemp` download staging for the cloud-hypervisor binary, firmware temp, and
+guest image; those artifacts are digest-verified before root use and are not
+deployment or failed-run state.
 
 ## Test User Expectations
 

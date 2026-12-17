@@ -1312,8 +1312,9 @@ assert_process_alive "deployed stack stord untouched by the scenario" "$QUAL_STO
 
 # File residue: on success everything scenario-owned is removed (deploy
 # removes TEST_DIR itself; this makes the scenario's own contribution
-# explicit). On failure the dir is deliberately KEPT for post-mortem (the
-# deploy preserves it as /tmp/chv-qual-failed-*).
+# explicit). On failure the dir is deliberately KEPT for post-mortem (deploy
+# preserves it as chv-qual-failed-* under the root-owned
+# ${CHV_QUAL_ROOT}/deployments tree).
 if [ "$QUAL_ERRORS" -eq 0 ]; then
     rm -rf "$M46_DIR"
     [ ! -e "$M46_DIR" ] \
