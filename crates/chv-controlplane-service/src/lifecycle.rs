@@ -4056,7 +4056,7 @@ impl LifecycleService for LifecycleServiceImplementation {
                             // genuinely new delete must present a fresh
                             // operation id and observation.
                             return Err(ControlPlaneServiceError::Conflict(format!(
-                                "operation {} is already terminal with status {}; a new \\
+                                "operation {} is already terminal with status {}; a new \
                                  snapshot delete requires a new operation id and observation",
                                 replay.operation_id,
                                 status.as_str()

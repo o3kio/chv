@@ -1279,6 +1279,9 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             .map(|m| operation_span(&m.operation_id))
             .unwrap_or_else(|| operation_span(""));
 
+        // Serialize snapshot artifact publication with Core-managed verified
+        // deletion and session mutation on the shared critical section.
+        let _mutation_guard = self.sessions.mutation_guard().await;
         let sessions = self.sessions.list();
         let session = sessions.into_iter().find(|s| s.volume_id == req.volume_id);
         let (source_volume_id, source_handle, source_vm_id) = match session {
@@ -1334,6 +1337,9 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             .map(|m| operation_span(&m.operation_id))
             .unwrap_or_else(|| operation_span(""));
 
+        // Serialize snapshot artifact publication with Core-managed verified
+        // deletion and session mutation on the shared critical section.
+        let _mutation_guard = self.sessions.mutation_guard().await;
         let sessions = self.sessions.list();
         let session = sessions.into_iter().find(|s| s.volume_id == req.volume_id);
         let (source_volume_id, source_handle, source_vm_id) = match session {
@@ -1390,6 +1396,9 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             .map(|m| operation_span(&m.operation_id))
             .unwrap_or_else(|| operation_span(""));
 
+        // Serialize restore's snapshot read with Core-managed deletion and
+        // session mutation on the shared critical section.
+        let _mutation_guard = self.sessions.mutation_guard().await;
         let sessions = self.sessions.list();
         let session = sessions.into_iter().find(|s| s.volume_id == req.volume_id);
 
@@ -1441,6 +1450,12 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             return Ok(Response::new(e.to_proto_result()));
         }
 
+        // Hold the shared session-mutation gate across both the legacy and
+        // Core destructive paths: open, close, attach, detach, and snapshot
+        // publication take the same gate, so a session cannot appear or a
+        // same-name snapshot be republished mid-delete.
+        let _mutation_guard = self.sessions.mutation_guard().await;
+
         if !req.require_detached && !req.require_exists {
             // Explicitly legacy path: preserve the historical idempotent
             // session-or-detached resolution byte-for-byte. Core-only
@@ -1469,10 +1484,8 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             return Ok(Response::new(Self::ok_result()));
         }
 
-        // Core-managed deletion. Hold the shared session-mutation gate from
-        // detached resolution through the backend side effect: open, close,
-        // attach, and detach take the same gate, so a session cannot appear
-        // between the check and the delete.
+        // Core-managed deletion runs under the shared mutation gate acquired
+        // above, from detached resolution through the backend side effect.
         let operation_id = req
             .meta
             .as_ref()
@@ -1497,7 +1510,6 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
                 "Core snapshot deletion requires durable stord operation storage",
             )
         })?;
-        let _mutation_guard = self.sessions.mutation_guard().await;
 
         // Replay must not depend on mutable attach state. A committed
         // same-operation retry is already authoritative success even if the
@@ -2968,19 +2980,30 @@ mod tests {
 
     const CORE_SNAPSHOT_DELETE_GENERATION: u64 = 7;
 
-    fn local_snapshot_identity(path: &std::path::Path) -> String {
-        use std::os::unix::fs::MetadataExt;
-        let metadata = std::fs::symlink_metadata(path).expect("stat test snapshot");
-        format!(
-            "dev={}:ino={}:size={}:mtime={}.{}:ctime={}.{}",
-            metadata.dev(),
-            metadata.ino(),
-            metadata.len(),
-            metadata.mtime(),
-            metadata.mtime_nsec(),
-            metadata.ctime(),
-            metadata.ctime_nsec()
-        )
+    fn write_snapshot_artifact(path: &std::path::Path, bytes: &[u8]) -> String {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        let mut file = std::fs::File::create(path).expect("create test snapshot");
+        file.write_all(bytes).expect("write test snapshot");
+        let identity = format!("v1:{}", uuid::Uuid::new_v4().simple());
+        let value = identity.as_bytes();
+        // SAFETY: live descriptor plus valid name/value buffers for this call.
+        let rc = unsafe {
+            libc::fsetxattr(
+                file.as_raw_fd(),
+                c"user.chv.snapshot.identity".as_ptr(),
+                value.as_ptr().cast(),
+                value.len(),
+                0,
+            )
+        };
+        assert_eq!(
+            rc,
+            0,
+            "attach snapshot identity xattr: {}",
+            std::io::Error::last_os_error()
+        );
+        identity
     }
 
     fn core_delete_snapshot_request_with_generation(
@@ -3423,7 +3446,7 @@ mod tests {
         let carrier = dir.path().join("vol-core.img");
         let snap = dir.path().join("vol-core-snap1.img");
         std::fs::write(&carrier, b"live-content").unwrap();
-        std::fs::write(&snap, b"snapshot-content").unwrap();
+        write_snapshot_artifact(&snap, b"snapshot-content");
         let request = core_delete_snapshot_request("op-core-replay", "vol-core", "snap1");
 
         let first = call_delete_snapshot(&svc, request.clone()).await;
@@ -3511,11 +3534,10 @@ mod tests {
 
         // Once the snapshot actually exists, the same operation can proceed:
         // there was no prior intent to resurrect.
-        std::fs::write(
-            dir.path().join("vol-core-missing-absent.img"),
+        write_snapshot_artifact(
+            &dir.path().join("vol-core-missing-absent.img"),
             b"now-created",
-        )
-        .unwrap();
+        );
         let created = call_delete_snapshot(
             &svc,
             core_delete_snapshot_request("op-core-missing", "vol-core-missing", "absent"),
@@ -3579,8 +3601,7 @@ mod tests {
         let (svc, store) = stored_core_service(dir.path());
         std::fs::write(dir.path().join("vol-core-pending-live.img"), b"live").unwrap();
         let snap = dir.path().join("vol-core-pending-live-snap1.img");
-        std::fs::write(&snap, b"snapshot").unwrap();
-        let pending_identity = local_snapshot_identity(&snap);
+        let pending_identity = write_snapshot_artifact(&snap, b"snapshot");
         store
             .begin_snapshot_delete(
                 "op-core-pending-live",
@@ -3624,8 +3645,7 @@ mod tests {
         let (svc, store) = stored_core_service(dir.path());
         std::fs::write(dir.path().join("vol-core-recreated.img"), b"live").unwrap();
         let snap = dir.path().join("vol-core-recreated-snap1.img");
-        std::fs::write(&snap, b"original-snapshot-bytes").unwrap();
-        let original_identity = local_snapshot_identity(&snap);
+        let original_identity = write_snapshot_artifact(&snap, b"same-size-snapshot");
         store
             .begin_snapshot_delete(
                 "op-core-recreated",
@@ -3637,11 +3657,12 @@ mod tests {
             .await
             .unwrap();
 
-        // A different object now occupies the same namespaced snapshot path.
-        // Pending replay must fail closed instead of deleting the replacement.
+        // A same-size object recreated immediately at the same path can
+        // reuse the inode and filesystem timestamp granularity; only the
+        // per-creation identity token distinguishes it. Pending replay must
+        // fail closed instead of deleting the replacement.
         std::fs::remove_file(&snap).unwrap();
-        std::fs::write(&snap, b"recreated-snapshot-with-new-identity").unwrap();
-        let replacement_identity = local_snapshot_identity(&snap);
+        let replacement_identity = write_snapshot_artifact(&snap, b"same-size-snapshot");
         assert_ne!(original_identity, replacement_identity);
 
         let replay = call_delete_snapshot(
@@ -3657,7 +3678,7 @@ mod tests {
         assert_eq!(code, "CONFLICT", "{summary}");
         assert_eq!(
             std::fs::read(&snap).unwrap(),
-            b"recreated-snapshot-with-new-identity",
+            b"same-size-snapshot",
             "the recreated snapshot must not be touched"
         );
         assert_eq!(
@@ -3677,13 +3698,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn core_delete_snapshot_rejects_artifact_without_identity_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, store) = stored_core_service(dir.path());
+        std::fs::write(dir.path().join("vol-core-no-token.img"), b"live").unwrap();
+        let snap = dir.path().join("vol-core-no-token-snap1.img");
+        // A snapshot created outside prepare_snapshot has no per-creation
+        // identity token; Core deletion must fail closed and preserve it.
+        std::fs::write(&snap, b"snapshot-without-token").unwrap();
+
+        let replay = call_delete_snapshot(
+            &svc,
+            core_delete_snapshot_request("op-core-no-token", "vol-core-no-token", "snap1"),
+        )
+        .await;
+        let (status, code, summary) = result_fields(&replay);
+        assert!(
+            !status.eq_ignore_ascii_case("ok"),
+            "{status} {code} {summary}"
+        );
+        assert_eq!(code, "CONFLICT", "{summary}");
+        assert_eq!(
+            std::fs::read(&snap).unwrap(),
+            b"snapshot-without-token",
+            "an unproven artifact must not be unlinked"
+        );
+        assert_eq!(
+            store
+                .probe_snapshot_delete(
+                    "op-core-no-token",
+                    "vol-core-no-token",
+                    "snap1",
+                    CORE_SNAPSHOT_DELETE_GENERATION,
+                )
+                .await
+                .unwrap()
+                .map(|claim| claim.state),
+            None,
+            "an identity refusal happens before the durable pending claim"
+        );
+    }
+
+    #[tokio::test]
     async fn core_delete_snapshot_rejects_mismatched_expected_generation() {
         let dir = tempfile::tempdir().unwrap();
         let (svc, store) = stored_core_service(dir.path());
         std::fs::write(dir.path().join("vol-core-gen.img"), b"live").unwrap();
         let snap = dir.path().join("vol-core-gen-snap1.img");
-        std::fs::write(&snap, b"snapshot").unwrap();
-        let identity = local_snapshot_identity(&snap);
+        let identity = write_snapshot_artifact(&snap, b"snapshot");
         store
             .begin_snapshot_delete(
                 "op-core-gen",
@@ -3723,7 +3785,7 @@ mod tests {
         let (svc, _store) = stored_core_service(dir.path());
         std::fs::write(dir.path().join("vol-core-zero.img"), b"live").unwrap();
         let snap = dir.path().join("vol-core-zero-snap1.img");
-        std::fs::write(&snap, b"snapshot").unwrap();
+        write_snapshot_artifact(&snap, b"snapshot");
 
         let replay = call_delete_snapshot(
             &svc,
@@ -3751,7 +3813,7 @@ mod tests {
         let carrier = dir.path().join("vol-core-attached.img");
         let snap = dir.path().join("vol-core-attached-snap1.img");
         std::fs::write(&carrier, b"live").unwrap();
-        std::fs::write(&snap, b"snapshot").unwrap();
+        write_snapshot_artifact(&snap, b"snapshot");
         svc.sessions().upsert(Session {
             volume_id: "vol-core-attached".to_string(),
             vm_id: None,
@@ -3810,8 +3872,7 @@ mod tests {
         let carrier = dir.path().join("vol-core-pending-attached.img");
         std::fs::write(&carrier, b"live").unwrap();
         let pending_snap = dir.path().join("vol-core-pending-attached-snap1.img");
-        std::fs::write(&pending_snap, b"snapshot").unwrap();
-        let pending_identity = local_snapshot_identity(&pending_snap);
+        let pending_identity = write_snapshot_artifact(&pending_snap, b"snapshot");
         store
             .begin_snapshot_delete(
                 "op-core-pending-attached",
@@ -3869,7 +3930,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (svc, _store) = stored_core_service(dir.path());
         std::fs::write(dir.path().join("vol-core-gate.img"), b"live").unwrap();
-        std::fs::write(dir.path().join("vol-core-gate-snap1.img"), b"snapshot").unwrap();
+        write_snapshot_artifact(&dir.path().join("vol-core-gate-snap1.img"), b"snapshot");
         let sessions = svc.sessions();
         let gate = sessions.mutation_guard().await;
         let request = core_delete_snapshot_request("op-core-gate", "vol-core-gate", "snap1");

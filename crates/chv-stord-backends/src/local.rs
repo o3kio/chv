@@ -7,9 +7,11 @@ use async_trait::async_trait;
 use chv_common::types::{BackendLocator, DevicePolicy};
 use chv_errors::ChvError;
 use std::collections::HashMap;
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -18,21 +20,97 @@ use tracing::{info, warn};
 
 const DEFAULT_SPARSE_SIZE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 
-/// Identity of a local snapshot artifact used to fence Core-managed deletion
-/// against a same-name replacement. Device + inode + size + mtime/ctime make
-/// a recreated file distinguishably different even when its name is reused.
-fn local_snapshot_identity(metadata: &std::fs::Metadata) -> String {
-    use std::os::unix::fs::MetadataExt;
+/// Per-creation identity stored on every local snapshot artifact.
+///
+/// A metadata tuple (dev/inode/size/mtime/ctime) is not unique: inodes are
+/// reused immediately after unlink and timestamp granularity collapses
+/// same-size recreate cycles. This extended attribute is generated randomly
+/// when the snapshot temporary is written, before the atomic publish rename,
+/// and travels with the inode. Core-managed deletion records it durably and
+/// fails closed when it is absent or different, so a same-name replacement is
+/// never deleted by an operation that observed an earlier artifact.
+const SNAPSHOT_IDENTITY_XATTR: &CStr = c"user.chv.snapshot.identity";
+const SNAPSHOT_IDENTITY_PREFIX: &str = "v1:";
+
+fn new_snapshot_identity() -> String {
     format!(
-        "dev={}:ino={}:size={}:mtime={}.{}:ctime={}.{}",
-        metadata.dev(),
-        metadata.ino(),
-        metadata.len(),
-        metadata.mtime(),
-        metadata.mtime_nsec(),
-        metadata.ctime(),
-        metadata.ctime_nsec()
+        "{SNAPSHOT_IDENTITY_PREFIX}{}",
+        uuid::Uuid::new_v4().simple()
     )
+}
+
+/// Attach a fresh per-creation identity to the open snapshot temporary.
+fn bind_snapshot_identity_fd(fd: RawFd) -> std::io::Result<String> {
+    let identity = new_snapshot_identity();
+    let value = identity.as_bytes();
+    // SAFETY: `fd` is a live descriptor for the temporary we own and both
+    // pointers/lengths describe valid buffers for the duration of the call.
+    let rc = unsafe {
+        libc::fsetxattr(
+            fd,
+            SNAPSHOT_IDENTITY_XATTR.as_ptr(),
+            value.as_ptr().cast(),
+            value.len(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(identity)
+}
+
+/// Read the per-creation identity from an open snapshot descriptor. Missing,
+/// empty, or malformed values yield `None` so the caller fails closed instead
+/// of licensing a name-only delete.
+fn read_snapshot_identity_fd(fd: RawFd) -> std::io::Result<Option<String>> {
+    // SAFETY: a null buffer with size 0 asks Linux for the required length.
+    let len = unsafe {
+        libc::fgetxattr(
+            fd,
+            SNAPSHOT_IDENTITY_XATTR.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if len < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ENODATA) {
+            return Ok(None);
+        }
+        return Err(error);
+    }
+    if len == 0 {
+        return Ok(None);
+    }
+    let mut buffer = vec![0u8; len as usize];
+    // SAFETY: `buffer` is writable for exactly `len` bytes and `fd` is live.
+    let read = unsafe {
+        libc::fgetxattr(
+            fd,
+            SNAPSHOT_IDENTITY_XATTR.as_ptr(),
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+        )
+    };
+    if read < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ENODATA) {
+            return Ok(None);
+        }
+        return Err(error);
+    }
+    buffer.truncate(read as usize);
+    let Ok(text) = String::from_utf8(buffer) else {
+        return Ok(None);
+    };
+    let Some(token) = text.strip_prefix(SNAPSHOT_IDENTITY_PREFIX) else {
+        return Ok(None);
+    };
+    if token.len() != 32 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Ok(None);
+    }
+    Ok(Some(text))
 }
 
 fn local_snapshot_path(
@@ -43,33 +121,66 @@ fn local_snapshot_path(
     runtime_dir.join(format!("{volume_id}-{snapshot_name}.img"))
 }
 
+/// Open the canonical snapshot path without following a final-component
+/// symlink and without blocking on a FIFO planted at that name.
+fn open_local_snapshot(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)
+}
+
 fn observe_local_snapshot(
     runtime_dir: &std::path::Path,
     volume_id: &str,
     snapshot_name: &str,
 ) -> Result<SnapshotObservation, ChvError> {
     let snap = local_snapshot_path(runtime_dir, volume_id, snapshot_name);
-    match std::fs::symlink_metadata(&snap) {
-        Ok(meta) if meta.file_type().is_file() => Ok(SnapshotObservation {
-            exists: true,
-            identity: Some(local_snapshot_identity(&meta)),
-        }),
-        // A symlink, directory, or device at the canonical snapshot path is
-        // not a safe deletion target. Surface it as an ambiguous observation
-        // so the Core path refuses instead of unlinking an unexpected object.
-        Ok(_) => Err(ChvError::Conflict {
+    let file = match open_local_snapshot(&snap) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(SnapshotObservation {
+                exists: false,
+                identity: None,
+            })
+        }
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(ChvError::Conflict {
+                resource: "snapshot".to_string(),
+                id: snap.to_string_lossy().into_owned(),
+            })
+        }
+        Err(e) => {
+            return Err(ChvError::BackendUnavailable {
+                backend: "local".to_string(),
+                reason: format!("failed to open snapshot {}: {e}", snap.display()),
+            })
+        }
+    };
+    let metadata = file.metadata().map_err(|e| ChvError::BackendUnavailable {
+        backend: "local".to_string(),
+        reason: format!("failed to stat snapshot {}: {e}", snap.display()),
+    })?;
+    if !metadata.file_type().is_file() {
+        // A directory, FIFO, or device at the canonical snapshot path is not
+        // a safe deletion target. Surface it as ambiguous so Core refuses.
+        return Err(ChvError::Conflict {
             resource: "snapshot".to_string(),
             id: snap.to_string_lossy().into_owned(),
-        }),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SnapshotObservation {
-            exists: false,
-            identity: None,
-        }),
-        Err(e) => Err(ChvError::BackendUnavailable {
-            backend: "local".to_string(),
-            reason: format!("failed to stat snapshot {}: {e}", snap.display()),
-        }),
+        });
     }
+    let identity =
+        read_snapshot_identity_fd(file.as_raw_fd()).map_err(|e| ChvError::BackendUnavailable {
+            backend: "local".to_string(),
+            reason: format!(
+                "failed to read snapshot identity for {}: {e}",
+                snap.display()
+            ),
+        })?;
+    Ok(SnapshotObservation {
+        exists: true,
+        identity,
+    })
 }
 
 /// Chunk size for the snapshot/clone copy loop. Each awaited read/write is
@@ -778,6 +889,14 @@ async fn copy_file_cancellation_safe(
         .set_permissions(source_permissions)
         .await
         .map_err(|e| LocalFileBackend::copy_error(ctx, "failed to set copy permissions", &e))?;
+    // Snapshots publish a per-creation identity before the rename commit point
+    // so every canonical snapshot artifact carries an immutable, unique token
+    // for Core-managed deletion fencing.
+    if matches!(ctx.op, CopyOp::Snapshot) {
+        bind_snapshot_identity_fd(temp_file.as_raw_fd()).map_err(|e| {
+            LocalFileBackend::copy_error(ctx, "failed to bind snapshot identity", &e)
+        })?;
+    }
     temp_file
         .sync_all()
         .await
@@ -2340,27 +2459,50 @@ impl StorageBackend for LocalFileBackend {
         let expected_identity = expected_identity.to_string();
         tokio::task::spawn_blocking(move || {
             let snap = local_snapshot_path(&runtime_dir, &volume_id, &snapshot_name);
-            let meta = std::fs::symlink_metadata(&snap).map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    ChvError::NotFound {
+            // Hold the opened object across the quarantine rename and unlink.
+            // Comparing the quarantined path's dev/ino with this still-open
+            // descriptor proves the renamed entry is the exact verified
+            // inode; inode reuse cannot occur while the descriptor is open.
+            let file = match open_local_snapshot(&snap) {
+                Ok(file) => file,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(ChvError::NotFound {
                         resource: "snapshot".to_string(),
                         id: snap.to_string_lossy().into_owned(),
-                    }
-                } else {
-                    ChvError::BackendUnavailable {
-                        backend: "local".to_string(),
-                        reason: format!("failed to stat snapshot {}: {e}", snap.display()),
-                    }
+                    })
                 }
+                Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                    return Err(ChvError::Conflict {
+                        resource: "snapshot".to_string(),
+                        id: snap.to_string_lossy().into_owned(),
+                    })
+                }
+                Err(e) => {
+                    return Err(ChvError::BackendUnavailable {
+                        backend: "local".to_string(),
+                        reason: format!("failed to open snapshot {}: {e}", snap.display()),
+                    })
+                }
+            };
+            let fd_meta = file.metadata().map_err(|e| ChvError::BackendUnavailable {
+                backend: "local".to_string(),
+                reason: format!("failed to stat snapshot {}: {e}", snap.display()),
             })?;
-            if !meta.file_type().is_file() {
+            if !fd_meta.file_type().is_file() {
                 return Err(ChvError::Conflict {
                     resource: "snapshot".to_string(),
                     id: snap.to_string_lossy().into_owned(),
                 });
             }
-            let current_identity = local_snapshot_identity(&meta);
-            if current_identity != expected_identity {
+            let current_identity = read_snapshot_identity_fd(file.as_raw_fd())
+                .map_err(|e| ChvError::BackendUnavailable {
+                    backend: "local".to_string(),
+                    reason: format!(
+                        "failed to read snapshot identity for {}: {e}",
+                        snap.display()
+                    ),
+                })?;
+            if current_identity.as_deref() != Some(expected_identity.as_str()) {
                 return Err(ChvError::Conflict {
                     resource: "snapshot".to_string(),
                     id: format!(
@@ -2368,7 +2510,17 @@ impl StorageBackend for LocalFileBackend {
                     ),
                 });
             }
-            std::fs::remove_file(&snap).map_err(|e| {
+
+            // Atomically move the entry out of the canonical name, verify the
+            // moved inode is the opened artifact, and only then unlink the
+            // private quarantine path. A replacement published before the
+            // rename is displaced rather than deleted and is restored when the
+            // canonical name is still free.
+            let quarantine = runtime_dir.join(format!(
+                ".chv-snapshot-delete-{}.tmp",
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::rename(&snap, &quarantine).map_err(|e| {
                 if e.kind() == std::io::ErrorKind::NotFound {
                     ChvError::NotFound {
                         resource: "snapshot".to_string(),
@@ -2377,10 +2529,48 @@ impl StorageBackend for LocalFileBackend {
                 } else {
                     ChvError::BackendUnavailable {
                         backend: "local".to_string(),
-                        reason: format!("failed to delete snapshot: {e}"),
+                        reason: format!("failed to quarantine snapshot {}: {e}", snap.display()),
                     }
                 }
             })?;
+            let moved_meta = std::fs::symlink_metadata(&quarantine).map_err(|e| {
+                ChvError::BackendUnavailable {
+                    backend: "local".to_string(),
+                    reason: format!(
+                        "failed to stat quarantined snapshot {}: {e}",
+                        quarantine.display()
+                    ),
+                }
+            })?;
+            if !moved_meta.file_type().is_file()
+                || moved_meta.dev() != fd_meta.dev()
+                || moved_meta.ino() != fd_meta.ino()
+            {
+                let restored = if std::fs::symlink_metadata(&snap).is_err() {
+                    std::fs::rename(&quarantine, &snap).is_ok()
+                } else {
+                    false
+                };
+                return Err(ChvError::Conflict {
+                    resource: "snapshot".to_string(),
+                    id: format!(
+                        "{volume_id}/{snapshot_name} artifact changed during delete (quarantine {} {})",
+                        quarantine.display(),
+                        if restored { "restored" } else { "retained" }
+                    ),
+                });
+            }
+            if let Err(e) = std::fs::remove_file(&quarantine) {
+                let _ = if std::fs::symlink_metadata(&snap).is_err() {
+                    std::fs::rename(&quarantine, &snap)
+                } else {
+                    Ok(())
+                };
+                return Err(ChvError::BackendUnavailable {
+                    backend: "local".to_string(),
+                    reason: format!("failed to delete snapshot: {e}"),
+                });
+            }
             info!(
                 volume_id,
                 snapshot_name,
@@ -6014,5 +6204,115 @@ mod tests {
         );
         verify_nfs_export_with(&path, &format!("{fsid:016x}"), statfs_export)
             .expect("real export must pass its own identity fence");
+    }
+    #[tokio::test]
+    async fn local_backend_snapshot_identity_is_unique_and_fences_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("vol.img");
+        std::fs::write(&source, b"same-size-snapshot-bytes").unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        let handle = format!("local-vol-1-{}", source.display());
+        let ownership = chv_common::AttachmentOwnership {
+            vm_id: "vm-1".to_string(),
+            operation_id: Some("op-snapshot".to_string()),
+            requester: None,
+        };
+
+        backend
+            .prepare_snapshot("vol-1", &handle, ownership.clone(), "snap1")
+            .await
+            .unwrap();
+        let first = backend
+            .observe_snapshot("vol-1", &handle, "snap1")
+            .await
+            .unwrap();
+        assert!(first.exists);
+        let first_identity = first
+            .identity
+            .clone()
+            .expect("prepared snapshot must carry a per-creation identity");
+        assert!(first_identity.starts_with("v1:"));
+
+        // Republish the same name with identical bytes: the per-creation token
+        // must change even if inode/size/timestamp metadata collides.
+        backend
+            .prepare_snapshot("vol-1", &handle, ownership, "snap1")
+            .await
+            .unwrap();
+        let second = backend
+            .observe_snapshot("vol-1", &handle, "snap1")
+            .await
+            .unwrap();
+        let second_identity = second
+            .identity
+            .expect("republished snapshot must carry a new identity");
+        assert_ne!(
+            first_identity, second_identity,
+            "a same-name publication must not reuse the prior creation identity"
+        );
+
+        let stale_delete = backend
+            .delete_snapshot_verified("vol-1", &handle, "snap1", &first_identity)
+            .await;
+        assert!(
+            matches!(stale_delete, Err(ChvError::Conflict { .. })),
+            "a stale identity must fail closed without deleting: {stale_delete:?}"
+        );
+        let snap = dir.path().join("vol-1-snap1.img");
+        assert_eq!(
+            std::fs::read(&snap).unwrap(),
+            b"same-size-snapshot-bytes",
+            "the replacement artifact must survive a stale-identity delete"
+        );
+
+        backend
+            .delete_snapshot_verified("vol-1", &handle, "snap1", &second_identity)
+            .await
+            .expect("matching identity must delete the verified artifact");
+        assert!(!snap.exists());
+        let quarantine_residue: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".chv-snapshot-delete-")
+            })
+            .collect();
+        assert!(
+            quarantine_residue.is_empty(),
+            "verified delete must not leave quarantine files behind"
+        );
+    }
+
+    #[tokio::test]
+    async fn local_backend_snapshot_without_identity_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let snap = dir.path().join("vol-1-snap1.img");
+        std::fs::write(&snap, b"legacy-snapshot-without-token").unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        let handle = "local-vol-1-vol.img";
+
+        let observation = backend
+            .observe_snapshot("vol-1", handle, "snap1")
+            .await
+            .unwrap();
+        assert!(observation.exists);
+        assert_eq!(
+            observation.identity, None,
+            "an artifact without a per-creation token cannot prove identity"
+        );
+        let refused = backend
+            .delete_snapshot_verified("vol-1", handle, "snap1", "v1:whatever")
+            .await;
+        assert!(
+            matches!(refused, Err(ChvError::Conflict { .. })),
+            "verified delete must fail closed without a token: {refused:?}"
+        );
+        assert_eq!(
+            std::fs::read(&snap).unwrap(),
+            b"legacy-snapshot-without-token"
+        );
     }
 }

@@ -738,4 +738,56 @@ mod tests {
             "pending claims are never pruned because they are unresolved crash evidence"
         );
     }
+    #[tokio::test]
+    async fn snapshot_delete_store_upgrades_pre_identity_schema_and_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("old-stord.db");
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute(
+                "CREATE TABLE snapshot_deletions (
+                    operation_id TEXT PRIMARY KEY NOT NULL,
+                    volume_id TEXT NOT NULL,
+                    snapshot_name TEXT NOT NULL,
+                    state TEXT NOT NULL CHECK (state IN ('pending', 'committed')),
+                    created_unix_ms INTEGER NOT NULL,
+                    updated_unix_ms INTEGER NOT NULL
+                )",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO snapshot_deletions                  (operation_id, volume_id, snapshot_name, state, created_unix_ms, updated_unix_ms)                  VALUES ('op-legacy', 'vol-1', 'snap-a', 'pending', 1, 1)",
+                [],
+            )
+            .unwrap();
+        }
+
+        let store = SessionStore::new(&db).unwrap();
+        // The upgraded row has generation 0 / empty identity. Replaying or
+        // re-observing it under a real generation/identity must fail closed
+        // rather than authorize a name-only destructive delete.
+        let probe = store
+            .probe_snapshot_delete("op-legacy", "vol-1", "snap-a", 3)
+            .await;
+        assert!(
+            matches!(probe, Err(ChvError::Conflict { .. })),
+            "legacy row with default generation must not authorize replay: {probe:?}"
+        );
+        let begin = store
+            .begin_snapshot_delete("op-legacy", "vol-1", "snap-a", 3, "v1:fresh-identity")
+            .await;
+        assert!(
+            matches!(begin, Err(ChvError::Conflict { .. })),
+            "legacy row with default identity must not authorize delete: {begin:?}"
+        );
+        // New claims insert and replay normally after the in-place upgrade.
+        assert_eq!(
+            store
+                .begin_snapshot_delete("op-new", "vol-1", "snap-b", 3, "v1:fresh-identity")
+                .await
+                .unwrap(),
+            SnapshotDeleteBegin::Started
+        );
+    }
 }

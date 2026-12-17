@@ -156,6 +156,13 @@ message DeleteSnapshotRequest {
   // Core operation. The durable deletion claim records and re-verifies it so
   // an operation id cannot be replayed under another observation generation.
   // Legacy callers leave it zero.
+  //
+  // The durable claim is also bound to the snapshot artifact's per-creation
+  // identity token; an absent or changed identity fails closed without
+  // unlinking. Committed replay tombstones are retained for 7 days and then
+  // pruned while pending crash evidence is retained indefinitely; a replay
+  // presented after its committed tombstone expired is a new operation and
+  // requires fresh observation.
   uint64 expected_generation = 6;
 }
 

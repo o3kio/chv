@@ -6927,6 +6927,66 @@ mod tests {
         assert_eq!(count, 1);
     }
 
+    #[tokio::test]
+    async fn snapshot_delete_natural_key_duplicate_journal_rows_fail_closed() {
+        let pool = create_test_pool().await;
+        seed_snapshot_delete_natural_key_case(
+            &pool,
+            "vol-natural-ambiguous",
+            "node-natural-ambiguous",
+        )
+        .await;
+        for (operation_id, idempotency_key, requested_at) in [
+            ("op-ambiguous-a", "key-ambiguous-a", 1_700_000_000_000_i64),
+            ("op-ambiguous-b", "key-ambiguous-b", 1_700_000_000_001_i64),
+        ] {
+            sqlx::query(
+                r#"INSERT INTO operations
+                   (operation_id, idempotency_key, resource_kind, resource_id,
+                    operation_type, status, requested_by, desired_generation,
+                    expected_generation, correlation_id, dispatch_node_id,
+                    requested_at, updated_at)
+                   VALUES ($1, $2, 'volume', 'vol-natural-ambiguous',
+                           'DeleteVolumeSnapshot', 'Pending', 'tester', 5,
+                           1, 'snap-1', 'node-natural-ambiguous',
+                           strftime('%Y-%m-%dT%H:%M:%SZ', $3 / 1000.0, 'unixepoch'),
+                           strftime('%Y-%m-%dT%H:%M:%SZ', $3 / 1000.0, 'unixepoch'))"#,
+            )
+            .bind(operation_id)
+            .bind(idempotency_key)
+            .bind(requested_at)
+            .execute(&pool)
+            .await
+            .expect("seed duplicate journal row");
+        }
+
+        let repo = OperationRepository::new(pool.clone());
+        let volume_id = ResourceId::new("vol-natural-ambiguous").unwrap();
+        let mut input =
+            snapshot_delete_operation_input("op-ambiguous-third", "request:op-ambiguous-third", 5);
+        input.resource_id = Some(volume_id.clone());
+        let conflict = match repo
+            .create_or_get_for_delete_volume_snapshot(
+                &input,
+                "node-natural-ambiguous",
+                &volume_id,
+                Generation::new(1),
+            )
+            .await
+        {
+            Ok(receipt) => panic!(
+                "duplicate natural-key rows must conflict, got operation {}",
+                receipt.operation_id
+            ),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(conflict, StoreError::Conflict { ref reason, .. }
+                if reason.contains("multiple DeleteVolumeSnapshot")),
+            "duplicate natural-key rows must fail closed: {conflict:?}"
+        );
+    }
+
     fn completion_input_with(operation_id: &str) -> OperationStatusUpdateInput {
         OperationStatusUpdateInput {
             operation_id: OperationId::new(operation_id.to_string()).expect("operation id"),
