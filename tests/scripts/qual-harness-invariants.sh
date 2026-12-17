@@ -268,6 +268,201 @@ grep -q 'QUAL_SCENARIOS' .github/workflows/nightly-kvm-qualification.yml \
     || fail "a lane can fail checkout on root-owned residue"
 
 # ---------------------------------------------------------------------------
+# 4b. rc.22 exact-tag harness corrections (#1036 create-time boot / #1057)
+# ---------------------------------------------------------------------------
+# m4.5 Leg G must serialize the asynchronous create-time boot, explicit stop,
+# OFD lock-free proof, and only then the out-of-band seed. The rc.22 failure
+# was a qemu-img/CH lock race, not a storage-data-path result.
+m45="${QUAL}/m4.5-storage.sh"
+m46="${QUAL}/m4.6-migration.sh"
+m47="${QUAL}/m4.7-faults.sh"
+line_of() {
+    grep -n -F -- "$2" "$1" 2>/dev/null | head -1 | cut -d: -f1
+}
+create_line="$(line_of "$m45" 'VM3_ID="$(create_vm_lvm qual-stor-lvm')"
+task_line="$(line_of "$m45" 'qual_chvctl task watch "$VM3_CREATE_TASK"')"
+stop_line="$(line_of "$m45" 'wait_vm_guest_stopped "$VM3_ID" "$STOP_TIMEOUT"')"
+lock_line="$(line_of "$m45" '"$DISPATCH_TIMEOUT" path_ofd_write_lock_free "$VOL3_LV"')"
+seed_line="$(line_of "$m45" 'qemu-img convert -O raw "$GUEST_IMAGE_PATH" "$VOL3_LV"')"
+start_line="$(line_of "$m45" 'qual_chvctl vm start "$VM3_ID"')"
+if [ -n "$create_line" ] && [ -n "$task_line" ] && [ -n "$stop_line" ] \
+    && [ -n "$lock_line" ] && [ -n "$seed_line" ] && [ -n "$start_line" ] \
+    && [ "$create_line" -lt "$task_line" ] && [ "$task_line" -lt "$stop_line" ] \
+    && [ "$stop_line" -lt "$lock_line" ] && [ "$lock_line" -lt "$seed_line" ] \
+    && [ "$seed_line" -lt "$start_line" ]; then
+    pass "m4.5 Leg G settles create, stops the VMM, proves OFD lock-free, then seeds"
+else
+    fail "m4.5 Leg G lost the create-task/stop/lock-free/seed ordering (create=${create_line} task=${task_line} stop=${stop_line} lock=${lock_line} seed=${seed_line} start=${start_line})"
+fi
+# The blank LV cannot produce a kernel banner, so #1036's expected terminal
+# create task is Failed/BOOT_DID_NOT_EXECUTE. `task watch` exits non-zero on
+# every non-Succeeded terminal status; accepting any other failure would hide
+# a create-path regression, while requiring Succeeded can never work here.
+grep -qF 'Status: Failed' "$m45" \
+    && grep -q 'Cause:.*BOOT_DID_NOT_EXECUTE' "$m45" \
+    && pass "m4.5 Leg G accepts only the expected blank-LV boot verdict" \
+    || fail "m4.5 Leg G does not distinguish the expected blank-LV boot verdict from other task failures"
+
+# The lock probe must use the same OFD namespace as Cloud Hypervisor, and it
+# must fail closed when a write or shared-read lock is present.
+grep -q '^path_ofd_write_lock_free()' "${QUAL}/lib.sh" \
+    && pass "lib.sh provides the Cloud-Hypervisor-compatible OFD lock probe" \
+    || fail "lib.sh lost path_ofd_write_lock_free"
+if command -v python3 >/dev/null 2>&1; then
+    # shellcheck source=/dev/null
+    source "${QUAL}/lib.sh"
+    lock_tmp="$(mktemp -d)"
+    lock_file="${lock_tmp}/disk.raw"
+    truncate -s 1M "$lock_file"
+    for lock_kind in write read; do
+        ready="${lock_tmp}/${lock_kind}.ready"
+        timeout 15s python3 - "$lock_file" "$ready" "$lock_kind" <<'PYEOF' &
+import fcntl
+import os
+import struct
+import sys
+import time
+
+path, ready, kind = sys.argv[1:4]
+F_OFD_SETLK = 37
+lock_type = 1 if kind == "write" else 0
+fd = os.open(path, os.O_RDWR | os.O_CLOEXEC)
+try:
+    fcntl.fcntl(fd, F_OFD_SETLK, struct.pack("hhqqi4x", lock_type, os.SEEK_SET, 0, 0, 0))
+    with open(ready, "w") as f:
+        f.write("ready")
+    time.sleep(10)
+finally:
+    os.close(fd)
+PYEOF
+        holder=$!
+        for _ in $(seq 1 50); do
+            [ -e "$ready" ] && break
+            sleep 0.1
+        done
+        if [ ! -e "$ready" ]; then
+            fail "OFD lock probe test could not acquire its ${lock_kind} lock"
+        elif path_ofd_write_lock_free "$lock_file"; then
+            fail "OFD lock probe missed a held ${lock_kind} lock"
+        else
+            pass "OFD lock probe rejects a held ${lock_kind} lock"
+        fi
+        kill "$holder" 2>/dev/null || true
+        wait "$holder" 2>/dev/null || true
+        if path_ofd_write_lock_free "$lock_file"; then
+            pass "OFD lock probe accepts the unlocked file after ${lock_kind}-lock release"
+        else
+            fail "OFD lock probe still reports ${lock_kind} lock after release"
+        fi
+    done
+    rm -rf -- "$lock_tmp"
+else
+    fail "python3 is required for the OFD lock-probe behavior test"
+fi
+
+# m4.6 N9 must follow #1057: restart recovery removes the stord-created
+# Receiving partial and its journal; the harness must retry without the old
+# refusing-to-truncate expectation or an operator rm of a retry artifact.
+grep -qF 'restart recovery: destroyed interrupted destination volume and cleared journal record' "$m46" \
+    && pass "m4.6 N9 asserts #1057 restart-recovery behavior" \
+    || fail "m4.6 N9 does not assert the #1057 recovery outcome"
+grep -qF 'N9_DST_JOURNAL="${DST_DIR}/migrations/destination-${VOL9_ID}.json"' "$m46" \
+    && pass "m4.6 N9 checks the destination journal was cleared" \
+    || fail "m4.6 N9 lost the destination-journal recovery assertion"
+grep -qF 'refusing to truncate' "$m46" \
+    && fail "m4.6 N9 still expects the pre-#1057 refusing-to-truncate behavior" \
+    || pass "m4.6 N9 no longer expects the obsolete create_new refusal"
+grep -qF 'rm -f "${DST_DIR}/${VOL9_ID}.img"' "$m46" \
+    && fail "m4.6 N9 still deletes a retry-created destination artifact" \
+    || pass "m4.6 N9 leaves post-recovery retry artifacts to stord"
+# A connectable stord UDS does not prove the TCP receiver has bound. Wait on
+# the daemon log evidence instead of racing it (rc.22 m4.6).
+grep -qF 'wait_for "DST logged the receiver listener bound (mTLS, client auth required)" 20' "$m46" \
+    && grep -qF 'storage migration receiver listening on 127.0.0.1:${DST_PORT} (mTLS, client auth required)' "$m46" \
+    && pass "m4.6 waits for the receiver listener instead of racing its log" \
+    || fail "m4.6 can still race the receiver-listener log"
+grep -qF 'wait_for "F5/F6: DST receiver listener bound (mTLS, client auth required)" 20' "$m47" \
+    && pass "m4.7 F5/F6 waits for the receiver listener instead of racing its log" \
+    || fail "m4.7 F5/F6 can still race the receiver-listener log"
+
+# m4.7 F2 must resolve the durable InspectRequired start before retrying it.
+# rc.22's blind retry was accepted by the CP but correctly quarantined by
+# Core, leaving a non-terminal start and a wedged serial console.
+grep -q '^core_inspect_required_op()' "$m47" \
+    && grep -q 'operation_recovery_assessments' "$m47" \
+    && pass "m4.7 F2 discovers InspectRequired through the recovery-assessment journal" \
+    || fail "m4.7 F2 does not distinguish InspectRequired from an in-flight operation"
+grep -q 'chv.controlplane.node.v1.LifecycleService/ResolveInspectRequiredOperation' "$m47" \
+    && grep -q -- '-proto control-plane-node.proto' "$m47" \
+    && grep -q 'unix://${QUAL_AGENT_DIR}/api.sock' "$m47" \
+    && pass "m4.7 F2 uses the documented node-local resolution RPC over unix://" \
+    || fail "m4.7 F2 lost the working node-local resolution transport"
+start_line="$(line_of "$m47" 'start_agent')"
+resolve_line="$(line_of "$m47" '"$F2_VM" "$F2_INSPECT_OP" "$F2_DISPOSITION" "$F2_RESOLUTION_NOTE"')"
+retry_line="$(line_of "$m47" 'F2_RETRY_OUT="$(qual_chvctl vm start "$F2_VM"')"
+logind_line="$(line_of "$m47" 'count_logind_gt "$F2_VM" "$F2_LOGIND_BASE"')"
+if [ -n "$start_line" ] && [ -n "$resolve_line" ] && [ -n "$retry_line" ] \
+    && [ -n "$logind_line" ] \
+    && [ "$start_line" -lt "$resolve_line" ] \
+    && [ "$resolve_line" -lt "$retry_line" ] \
+    && [ "$retry_line" -lt "$logind_line" ]; then
+    pass "m4.7 F2 resolves InspectRequired before retry and gates on advancing userspace"
+else
+    fail "m4.7 F2 lost resolution/retry/boot-gate ordering (start=${start_line} resolve=${resolve_line} retry=${retry_line} logind=${logind_line})"
+fi
+grep -q 'F2_DISPOSITION="succeeded"' "$m47" \
+    && grep -q 'F2_DISPOSITION="failed"' "$m47" \
+    && pass "m4.7 F2 derives the resolution disposition from observed state" \
+    || fail "m4.7 F2 hardcodes a resolution disposition"
+grep -q '^f2_start_effect_present()' "$m47" \
+    && grep -q '\[ "$(vm_state "$vm")" = "Running" \]' "$m47" \
+    && grep -q 'api/v1/vm.info' "$m47" \
+    && pass "m4.7 F2 verifies VMM/API/CP state before recording the inspection" \
+    || fail "m4.7 F2 resolves InspectRequired without a health inspection"
+grep -q 'F2_OBSERVED_CP_STATE=' "$m47" \
+    && grep -q 'F2_OBSERVED_LOGIND=' "$m47" \
+    && grep -q 'the interrupted start effect is present' "$m47" \
+    && pass "m4.7 F2 records factual health evidence in the resolution note" \
+    || fail "m4.7 F2 lost the factual resolution evidence"
+grep -q 'F2_LOGIND_BASE=' "$m47" \
+    && ! grep -q 'wait_for "F2: guest logind (boot complete)".*console_has' "$m47" \
+    && pass "m4.7 F2 cannot pass on pre-crash console bytes" \
+    || fail "m4.7 F2 still accepts stale console evidence"
+
+# m4.7 F5 follows the same #1057 contract from the source-death direction:
+# the surviving destination cleans a transport-aborted partial, the source
+# rehydrates the interrupted task as terminal Failed, and retry needs no
+# operator deletion.
+grep -qF 'recovered interrupted disk migration as Failed after stord restart' "$m47" \
+    && grep -q 'phase_is "$SRC_SOCK" "$F5_MID" "FAILED"' "$m47" \
+    && pass "m4.7 F5 asserts durable source-task FAILED rehydration" \
+    || fail "m4.7 F5 still expects the pre-#1057 in-memory/not-found behavior"
+grep -q 'F5_ZOMBIE' "$m47" \
+    && fail "m4.7 F5 still keys on the obsolete migration-not-found zombie check" \
+    || pass "m4.7 F5 accepts the durable terminal task record"
+grep -qF 'destroyed local volume file' "$m47" \
+    && grep -q 'F5_DST_JOURNAL=' "$m47" \
+    && pass "m4.7 F5 asserts destination transport-abort cleanup and journal clearing" \
+    || fail "m4.7 F5 lost destination cleanup assertions"
+grep -qF 'refusing to truncate' "$m47" \
+    && fail "m4.7 F5 still expects the obsolete create_new refusal" \
+    || pass "m4.7 F5 no longer expects the create_new refusal"
+grep -qF 'rm -f "${DST_DIR}/${F5_VOL}.img"' "$m47" \
+    && fail "m4.7 F5 still deletes a retry-created destination artifact" \
+    || pass "m4.7 F5 leaves destination cleanup to stord"
+cleanup_line="$(line_of "$m47" 'F5_DST_JOURNAL=')"
+source_recovery_line="$(line_of "$m47" 'F5: interrupted source task rehydrated FAILED')"
+retry_line="$(line_of "$m47" 'F5_MIDC="$(try_trigger_migration')"
+if [ -n "$cleanup_line" ] && [ -n "$source_recovery_line" ] \
+    && [ -n "$retry_line" ] \
+    && [ "$cleanup_line" -lt "$source_recovery_line" ] \
+    && [ "$source_recovery_line" -lt "$retry_line" ]; then
+    pass "m4.7 F5 proves destination cleanup and source rehydration before retry"
+else
+    fail "m4.7 F5 lost cleanup/rehydration/retry ordering (cleanup=${cleanup_line} source=${source_recovery_line} retry=${retry_line})"
+fi
+
+# ---------------------------------------------------------------------------
 # 5. second-round full-lane lessons (run 41926076717)
 # ---------------------------------------------------------------------------
 # m4.6's negative TLS legs now fail synchronously at TriggerDiskMigration
