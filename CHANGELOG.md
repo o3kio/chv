@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.4.0-rc.22] - 2026-12-17
 
+> **Post-publication qualification result:** exact-tag run
+> [50099726769](https://github.com/o3kio/chv/actions/runs/50099726769)
+> completed `failure`: m4.3, m4.4, and m4.8 passed; m4.5, m4.6, and m4.7
+> failed. rc.22 is therefore **non-qualifying**, fresh-host was withheld, and
+> no Stage C window may open on it. The statement below that a window must
+> open from a clean rc.22 install is superseded: qualification-harness
+> corrections require a successor RC and cannot rewrite this immutable tag's
+> result.
+>
 > Corrective blocker backport on the frozen `release/0.4` branch.
 > `v0.4.0-rc.21` is published but **blocked and unqualified**: its tag contains
 > only the changelog text and the m4.3 VMM-wait harness change, not the
