@@ -1473,6 +1473,12 @@ if [ "$F2_BOOT_WINDOW" = "hit" ]; then
 else
     qual_warn "F2: boot window not observed within 60s (console: $(wc -c < "$(vm_console_log "$F2_VM")" 2>/dev/null || echo 0) bytes) — killing the agent anyway; recovery assertions unchanged"
 fi
+# Capture the console baselines at the crash boundary, before the agent dies.
+# A clean continuation can legitimately print logind while the agent is down
+# or before the retry; capturing after restart would either demand a second
+# logind line (false failure) or let pre-retry lines satisfy a stale baseline.
+F2_LOGIND_BASE="$(count_logind "$F2_VM")"
+F2_BOOTS_BASE="$(count_boots "$F2_VM")"
 kill -9 "$AGENT_PID" 2>/dev/null || true
 wait_gone "$AGENT_PID" \
     && qual_pass "F2: agent SIGKILLed and gone" \
@@ -1591,8 +1597,9 @@ fi
 # RETRY start → Running (idempotent if it already converged, and now
 # unquarantined). On an adopted VM whose serial-manager thread died with the
 # agent, this idempotent already-running path is also the #410 heal trigger.
-F2_LOGIND_BASE="$(count_logind "$F2_VM")"
-F2_BOOTS_BASE="$(count_boots "$F2_VM")"
+# Baselines were captured immediately before the agent SIGKILL above, so the
+# logind gate measures guest userspace advancement across the whole
+# crash/recovery boundary rather than only after this retry.
 F2_RETRY_OUT="$(qual_chvctl vm start "$F2_VM" 2>&1)"; F2_RETRY_RC=$?
 classify_bff_result "F2 retry: second vm start" "$F2_RETRY_OUT" "$F2_RETRY_RC"
 if [ "$F2_RUNNING" = "0" ]; then CH_EXPECTED=$((CH_EXPECTED + 1)); fi
@@ -1986,6 +1993,9 @@ PYEOF
 qual_info "--- F5: SIGKILL SRC during BULK_COPY → destination cleans transport-aborted partial → source rehydrates FAILED → retry → COMPLETED"
 
 F5_VOL="m47vol5"
+F5_DST_JOURNAL="${DST_DIR}/migrations/destination-${F5_VOL}.json"
+F5_DST_PARTIAL="${DST_DIR}/${F5_VOL}.img"
+F5_CLEANUP_PRECONDITION=false
 F5_HANDLE="$(open_volume "$SRC_SOCK" "$F5_VOL" "vol5.img" "$VOL_SIZE_BYTES" "$SEED_FILE")" \
     || qual_die "aborting (F5)"
 qual_pass "F5: OpenVolume on SRC: ${F5_VOL} seeded (handle ${F5_HANDLE})"
@@ -1999,6 +2009,17 @@ qual_pass "F5: TriggerDiskMigration accepted → ${F5_MID}"
 
 if wait_phase "$SRC_SOCK" "$F5_MID" BULK_COPY "$MIG_RPC_TIMEOUT"; then
     qual_pass "F5: BULK_COPY observed — SIGKILLing the SOURCE stord mid-copy"
+    # Prove the destination cleanup assertions are non-vacuous: both the
+    # durable Receiving journal and stord-created partial must exist before
+    # the source dies. "Absent afterwards" is not evidence if neither was
+    # ever materialized.
+    if [ -f "$F5_DST_JOURNAL" ] && [ -s "$F5_DST_JOURNAL" ] \
+        && [ -f "$F5_DST_PARTIAL" ]; then
+        F5_CLEANUP_PRECONDITION=true
+        qual_pass "F5: destination journal and receiving partial exist before the source kill"
+    else
+        qual_error "F5: BULK_COPY observed without both destination cleanup inputs (journal=${F5_DST_JOURNAL}, partial=${F5_DST_PARTIAL})"
+    fi
 else
     qual_error "F5: BULK_COPY never observed (phase: $(migration_field "$SRC_SOCK" "$F5_MID" phase)) — kill window missed"
 fi
@@ -2017,19 +2038,22 @@ fi
 # #1057: a transport/premature-close abort is not an integrity rejection.
 # The surviving destination destroys the stord-created Receiving partial and
 # clears its journal automatically; there is no operator `rm` step here.
-F5_DST_JOURNAL="${DST_DIR}/migrations/destination-${F5_VOL}.json"
-wait_for "F5: destination observed the transport-aborted receiver" 30 \
-    grep -qF "migration receiver failed" "$DST_LOG" \
-    || qual_error "F5: destination did not log the transport-aborted receiver"
-wait_for "F5: destination destroyed its stord-created partial" 30 \
-    grep -qF "destroyed local volume file" "$DST_LOG" \
-    || qual_error "F5: destination did not destroy the transport-aborted partial"
-wait_for "F5: destination partial volume removed by stord" 30 \
-    test ! -e "${DST_DIR}/${F5_VOL}.img" \
-    || qual_error "F5: transport-aborted destination partial still exists: ${DST_DIR}/${F5_VOL}.img"
-wait_for "F5: destination journal cleared by stord" 30 \
-    test ! -e "$F5_DST_JOURNAL" \
-    || qual_error "F5: destination journal still unresolved: ${F5_DST_JOURNAL}"
+if [ "$F5_CLEANUP_PRECONDITION" = true ]; then
+    wait_for "F5: destination observed the transport-aborted receiver" 30 \
+        grep -qF "migration receiver failed" "$DST_LOG" \
+        || qual_error "F5: destination did not log the transport-aborted receiver"
+    wait_for "F5: destination destroyed its stord-created partial" 30 \
+        grep -qF "destroyed local volume file" "$DST_LOG" \
+        || qual_error "F5: destination did not destroy the transport-aborted partial"
+    wait_for "F5: destination partial volume removed by stord" 30 \
+        test ! -e "$F5_DST_PARTIAL" \
+        || qual_error "F5: transport-aborted destination partial still exists: ${F5_DST_PARTIAL}"
+    wait_for "F5: destination journal cleared by stord" 30 \
+        test ! -e "$F5_DST_JOURNAL" \
+        || qual_error "F5: destination journal still unresolved: ${F5_DST_JOURNAL}"
+else
+    qual_error "F5: cannot prove destination cleanup — the journal and receiving partial were not both observed before the source kill"
+fi
 
 # Recovery: restart the source (same identity/config; fresh log so the
 # recovery assert is unambiguous).
@@ -2055,20 +2079,38 @@ F5_ERR="$(migration_field "$SRC_SOCK" "$F5_MID" errorMessage)"
 assert_contains "F5: rehydrated failure explains the source restart interruption" \
     "$F5_ERR" "stord restarted during disk migration"
 
+# The local backend's handle is deterministic, so a fresh OpenVolume after a
+# hydration regression would recreate the same handle and make the retry pass
+# for the wrong reason. Prove the durable session row survived the restart and
+# that the restarted daemon hydrated its session table before using the old
+# handle. A fallback re-open below remains useful for data-path diagnosis, but
+# is explicitly non-proving and records an error.
+f5_source_session_durable() {
+    [ "$(sqlite_query "${SRC_DIR}/stord.db" \
+        "SELECT COUNT(*) FROM sessions WHERE volume_id='${F5_VOL}' AND attachment_handle='${F5_HANDLE}'" \
+        2>/dev/null | head -1)" = "1" ]
+}
+wait_for "F5: pre-kill source session is durable in SQLite" 30 \
+    f5_source_session_durable \
+    || qual_error "F5: source session row did not survive the restart"
+wait_for "F5: restarted SRC hydrated its durable session table" 30 \
+    grep -qF "hydrated sessions from SQLite" "$F5_SRC_RESTART_LOG" \
+    || qual_error "F5: restarted SRC did not hydrate sessions from SQLite"
+
 # Deterministic recovery needs no operator deletion: the destination cleaned
 # its own transport-aborted partial above. Re-trigger once with the hydrated
-# session handle (or re-open if the backend requires it) and run the full
-# protocol to COMPLETED.
+# session handle. If that fails, re-open only to continue the data-path check;
+# the hydration failure above/fallback error keeps the scenario red.
 F5_MIDC="$(try_trigger_migration "$SRC_SOCK" "$F5_VOL" "$F5_HANDLE" "https://127.0.0.1:${DST_PORT}")"
 if [ -n "$F5_MIDC" ]; then
     qual_pass "F5: recovery re-trigger accepted with the hydrated session handle (session store survived the source restart)"
 else
-    qual_warn "F5: the hydrated handle was refused after restart — re-opening the volume for a fresh handle"
+    qual_error "F5: hydrated session handle was refused after restart — session-survival proof failed; re-opening only to continue the data-path check"
     F5_HANDLE="$(open_volume "$SRC_SOCK" "$F5_VOL" "vol5.img" "$VOL_SIZE_BYTES")" \
         || qual_die "aborting (F5 recovery re-open)"
     F5_MIDC="$(trigger_migration "$SRC_SOCK" "$F5_VOL" "$F5_HANDLE" "https://127.0.0.1:${DST_PORT}")" \
         || qual_die "aborting (F5 recovery re-trigger)"
-    qual_pass "F5: recovery re-trigger accepted with a fresh handle after re-open"
+    qual_pass "F5: recovery re-trigger accepted after explicit re-open (non-proving for session hydration)"
 fi
 wait_for "F5: recovery migration reached PAUSED_FINAL_SYNC" "$MIG_RPC_TIMEOUT" \
     phase_is "$SRC_SOCK" "$F5_MIDC" "PAUSED_FINAL_SYNC" \

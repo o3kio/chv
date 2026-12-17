@@ -280,28 +280,39 @@ line_of() {
     grep -n -F -- "$2" "$1" 2>/dev/null | head -1 | cut -d: -f1
 }
 create_line="$(line_of "$m45" 'VM3_ID="$(create_vm_lvm qual-stor-lvm')"
-task_line="$(line_of "$m45" 'qual_chvctl task watch "$VM3_CREATE_TASK"')"
+effect_wait_line="$(line_of "$m45" 'VM3_CREATE_DEADLINE=')"
+task_line="$(line_of "$m45" 'qual_chvctl task watch "$VM3_CREATE_TASK" --timeout "$CREATE_TASK_TIMEOUT"')"
 stop_line="$(line_of "$m45" 'wait_vm_guest_stopped "$VM3_ID" "$STOP_TIMEOUT"')"
 lock_line="$(line_of "$m45" '"$DISPATCH_TIMEOUT" path_ofd_write_lock_free "$VOL3_LV"')"
 seed_line="$(line_of "$m45" 'qemu-img convert -O raw "$GUEST_IMAGE_PATH" "$VOL3_LV"')"
 start_line="$(line_of "$m45" 'qual_chvctl vm start "$VM3_ID"')"
-if [ -n "$create_line" ] && [ -n "$task_line" ] && [ -n "$stop_line" ] \
-    && [ -n "$lock_line" ] && [ -n "$seed_line" ] && [ -n "$start_line" ] \
-    && [ "$create_line" -lt "$task_line" ] && [ "$task_line" -lt "$stop_line" ] \
+if [ -n "$create_line" ] && [ -n "$effect_wait_line" ] && [ -n "$task_line" ] \
+    && [ -n "$stop_line" ] && [ -n "$lock_line" ] && [ -n "$seed_line" ] \
+    && [ -n "$start_line" ] \
+    && [ "$create_line" -lt "$effect_wait_line" ] \
+    && [ "$effect_wait_line" -lt "$task_line" ] \
+    && [ "$task_line" -lt "$stop_line" ] \
     && [ "$stop_line" -lt "$lock_line" ] && [ "$lock_line" -lt "$seed_line" ] \
     && [ "$seed_line" -lt "$start_line" ]; then
-    pass "m4.5 Leg G settles create, stops the VMM, proves OFD lock-free, then seeds"
+    pass "m4.5 Leg G waits for the corrected create effect, stops the VMM, proves OFD lock-free, then seeds"
 else
-    fail "m4.5 Leg G lost the create-task/stop/lock-free/seed ordering (create=${create_line} task=${task_line} stop=${stop_line} lock=${lock_line} seed=${seed_line} start=${start_line})"
+    fail "m4.5 Leg G lost the corrected-create/stop/lock-free/seed ordering (create=${create_line} effect_wait=${effect_wait_line} task=${task_line} stop=${stop_line} lock=${lock_line} seed=${seed_line} start=${start_line})"
 fi
-# The blank LV cannot produce a kernel banner, so #1036's expected terminal
-# create task is Failed/BOOT_DID_NOT_EXECUTE. `task watch` exits non-zero on
-# every non-Succeeded terminal status; accepting any other failure would hide
-# a create-path regression, while requiring Succeeded can never work here.
-grep -qF 'Status: Failed' "$m45" \
-    && grep -q 'Cause:.*BOOT_DID_NOT_EXECUTE' "$m45" \
-    && pass "m4.5 Leg G accepts only the expected blank-LV boot verdict" \
-    || fail "m4.5 Leg G does not distinguish the expected blank-LV boot verdict from other task failures"
+# CreateVm is marked Succeeded at submit-level ack before the Core effect.
+# `task watch` exits on that first terminal status, so accepting it would let
+# the harness seed while create is still running. The blank-LV gate must poll
+# the corrected durable row and accept only Failed/BOOT_DID_NOT_EXECUTE.
+grep -qF 'VM3_CREATE_DEADLINE=' "$m45" \
+    && grep -qF 'Failed\|*) break' "$m45" \
+    && ! grep -qF 'if qual_chvctl task watch "$VM3_CREATE_TASK"' "$m45" \
+    && ! grep -qF 'qual_pass "lvm-class create task settled Succeeded' "$m45" \
+    && pass "m4.5 Leg G cannot pass on submit-level Succeeded" \
+    || fail "m4.5 Leg G still accepts the submit-level create acknowledgement"
+grep -qF 'Status:[[:space:]]+Failed' "$m45" \
+    && grep -qF 'Cause:[[:space:]]+BOOT_DID_NOT_EXECUTE([[:space:]]|$)' "$m45" \
+    && ! grep -qF 'Cause:.*BOOT_DID_NOT_EXECUTE' "$m45" \
+    && pass "m4.5 Leg G accepts only the exact blank-LV boot verdict" \
+    || fail "m4.5 Leg G does not pin the exact blank-LV boot verdict"
 
 # The lock probe must use the same OFD namespace as Cloud Hypervisor, and it
 # must fail closed when a write or shared-read lock is present.
@@ -375,12 +386,23 @@ grep -qF 'refusing to truncate' "$m46" \
 grep -qF 'rm -f "${DST_DIR}/${VOL9_ID}.img"' "$m46" \
     && fail "m4.6 N9 still deletes a retry-created destination artifact" \
     || pass "m4.6 N9 leaves post-recovery retry artifacts to stord"
+grep -qF 'N9_RECOVERY_PRECONDITION=true' "$m46" \
+    && grep -qF '[ -f "$N9_DST_JOURNAL" ] && [ -s "$N9_DST_JOURNAL" ]' "$m46" \
+    && grep -qF 'if [ "$N9_RECOVERY_PRECONDITION" = true ]; then' "$m46" \
+    && pass "m4.6 N9 proves the journal and partial existed before asserting cleanup" \
+    || fail "m4.6 N9 cleanup assertions can pass vacuously"
 # A connectable stord UDS does not prove the TCP receiver has bound. Wait on
-# the daemon log evidence instead of racing it (rc.22 m4.6).
+# the daemon log evidence instead of racing it (rc.22 m4.6), including the
+# post-SIGKILL restart path.
 grep -qF 'wait_for "DST logged the receiver listener bound (mTLS, client auth required)" 20' "$m46" \
     && grep -qF 'storage migration receiver listening on 127.0.0.1:${DST_PORT} (mTLS, client auth required)' "$m46" \
     && pass "m4.6 waits for the receiver listener instead of racing its log" \
     || fail "m4.6 can still race the receiver-listener log"
+grep -qF 'wait_for "N9: restarted DST re-bound the receiver listener"' "$m46" \
+    && grep -qF 'grep -qF "storage migration receiver listening on 127.0.0.1:${DST_PORT} (mTLS, client auth required)" "$N9_DST_LOG"' "$m46" \
+    && ! grep -qF 'assert_file_contains "N9: restarted DST re-bound the receiver listener"' "$m46" \
+    && pass "m4.6 N9 restart waits for the receiver listener instead of racing its log" \
+    || fail "m4.6 N9 restart still races the receiver-listener log"
 grep -qF 'wait_for "F5/F6: DST receiver listener bound (mTLS, client auth required)" 20' "$m47" \
     && pass "m4.7 F5/F6 waits for the receiver listener instead of racing its log" \
     || fail "m4.7 F5/F6 can still race the receiver-listener log"
@@ -428,6 +450,18 @@ grep -q 'F2_LOGIND_BASE=' "$m47" \
     && ! grep -q 'wait_for "F2: guest logind (boot complete)".*console_has' "$m47" \
     && pass "m4.7 F2 cannot pass on pre-crash console bytes" \
     || fail "m4.7 F2 still accepts stale console evidence"
+f2_baseline_line="$(line_of "$m47" 'F2_LOGIND_BASE="$(count_logind "$F2_VM")"')"
+f2_kill_line="$(line_of "$m47" 'kill -9 "$AGENT_PID"')"
+f2_boot_window_line="$(line_of "$m47" 'F2_BOOT_WINDOW=missed')"
+if [ "$(grep -cF 'F2_LOGIND_BASE="$(count_logind "$F2_VM")"' "$m47")" -eq 1 ] \
+    && [ -n "$f2_boot_window_line" ] && [ -n "$f2_baseline_line" ] \
+    && [ -n "$f2_kill_line" ] \
+    && [ "$f2_boot_window_line" -lt "$f2_baseline_line" ] \
+    && [ "$f2_baseline_line" -lt "$f2_kill_line" ]; then
+    pass "m4.7 F2 captures its logind baseline at the agent-crash boundary"
+else
+    fail "m4.7 F2 logind baseline is not captured before the crash (boot_window=${f2_boot_window_line} baseline=${f2_baseline_line} kill=${f2_kill_line})"
+fi
 
 # m4.7 F5 follows the same #1057 contract from the source-death direction:
 # the surviving destination cleans a transport-aborted partial, the source
@@ -444,13 +478,27 @@ grep -qF 'destroyed local volume file' "$m47" \
     && grep -q 'F5_DST_JOURNAL=' "$m47" \
     && pass "m4.7 F5 asserts destination transport-abort cleanup and journal clearing" \
     || fail "m4.7 F5 lost destination cleanup assertions"
+grep -qF 'F5_CLEANUP_PRECONDITION=true' "$m47" \
+    && grep -qF '[ -f "$F5_DST_JOURNAL" ] && [ -s "$F5_DST_JOURNAL" ]' "$m47" \
+    && grep -qF 'if [ "$F5_CLEANUP_PRECONDITION" = true ]; then' "$m47" \
+    && pass "m4.7 F5 proves the journal and partial existed before asserting cleanup" \
+    || fail "m4.7 F5 cleanup assertions can pass vacuously"
 grep -qF 'refusing to truncate' "$m47" \
     && fail "m4.7 F5 still expects the obsolete create_new refusal" \
     || pass "m4.7 F5 no longer expects the create_new refusal"
 grep -qF 'rm -f "${DST_DIR}/${F5_VOL}.img"' "$m47" \
     && fail "m4.7 F5 still deletes a retry-created destination artifact" \
     || pass "m4.7 F5 leaves destination cleanup to stord"
-cleanup_line="$(line_of "$m47" 'F5_DST_JOURNAL=')"
+grep -qF 'f5_source_session_durable()' "$m47" \
+    && grep -qF 'hydrated sessions from SQLite' "$m47" \
+    && grep -qF 'F5: recovery re-trigger accepted with the hydrated session handle' "$m47" \
+    && pass "m4.7 F5 requires the pre-restart session handle to survive" \
+    || fail "m4.7 F5 can pass after losing session hydration"
+grep -qF 'qual_error "F5: hydrated session handle was refused after restart' "$m47" \
+    && ! grep -qF 'qual_warn "F5: the hydrated handle was refused' "$m47" \
+    && pass "m4.7 F5 fallback re-open cannot hide a hydration regression" \
+    || fail "m4.7 F5 fallback re-open can mask a hydration failure"
+cleanup_line="$(line_of "$m47" 'if [ "$F5_CLEANUP_PRECONDITION" = true ]; then')"
 source_recovery_line="$(line_of "$m47" 'F5: interrupted source task rehydrated FAILED')"
 retry_line="$(line_of "$m47" 'F5_MIDC="$(try_trigger_migration')"
 if [ -n "$cleanup_line" ] && [ -n "$source_recovery_line" ] \
