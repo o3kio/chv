@@ -2508,6 +2508,11 @@ mod tests {
 
         let mut cache = NodeCache::new("node-1");
         cache.project_vm(&def, "1700000000000".to_string(), "requester".to_string());
+        // #1054: enrollment writes this node-local path into the cache. The
+        // rebuild → re-import reader must accept it even though Core has no
+        // representation for the credential itself.
+        cache.node_credential_path =
+            Some("/var/lib/chv/agent/identity/g1/node-credential.json".to_string());
 
         // Reader 1: the in-node legacy spec parser (reconcile readers).
         let frag = cache.get_fragment("vm", "vm-a").unwrap();

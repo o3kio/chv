@@ -81,6 +81,10 @@ pub fn plan(source: &[u8]) -> Result<ImportPlan> {
     validate_optional_path("certificate_path", cache.certificate_path.as_deref())?;
     validate_optional_path("private_key_path", cache.private_key_path.as_deref())?;
     validate_optional_path("ca_path", cache.ca_path.as_deref())?;
+    validate_optional_path(
+        "node_credential_path",
+        cache.node_credential_path.as_deref(),
+    )?;
     if cache
         .last_certificate_rotation_unix_ms
         .is_some_and(|value| value < 0)
@@ -94,6 +98,7 @@ pub fn plan(source: &[u8]) -> Result<ImportPlan> {
         cache.last_error.as_deref(),
         cache.server_certificate_path.as_deref(),
         cache.server_private_key_path.as_deref(),
+        cache.node_credential_path.as_deref(),
         cache.volume_leases.len(),
     );
     if !cache.volume_handles.is_empty() {
@@ -516,6 +521,12 @@ struct NodeCacheV1 {
     server_certificate_path: Option<String>,
     #[serde(default)]
     server_private_key_path: Option<String>,
+    /// #1054: path to the per-node agent credential inside the live identity
+    /// generation. The credential is node-local authority material and has no
+    /// Core representation, but `deny_unknown_fields` must accept the path a
+    /// post-enrollment agent writes or the Core migration cannot start.
+    #[serde(default)]
+    node_credential_path: Option<String>,
     #[serde(default)]
     last_certificate_rotation_unix_ms: Option<i64>,
     vm_generations: BTreeMap<String, String>,
@@ -778,6 +789,19 @@ mod tests {
         assert_eq!(first.host().id.as_str(), "node-a");
         assert_eq!(first.definitions()[0].id.as_str(), "vm-a");
         assert_eq!(first.definitions()[0].resource_version.get(), 9);
+    }
+
+    #[test]
+    fn node_credential_path_is_accepted_and_ignored_by_the_migration() {
+        // #1054: a post-enrollment agent records the path (never the secret)
+        // in its cache. The Core importer has no credential representation,
+        // but must still accept the cache so core-managed startup can proceed.
+        let mut value: serde_json::Value = serde_json::from_slice(&source("3")).unwrap();
+        value["node_credential_path"] =
+            json!("/var/lib/chv/agent/identity/g1797516357552-a70233471890/node-credential.json");
+        let plan = plan(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(plan.definitions()[0].id.as_str(), "vm-a");
+        assert_eq!(plan.definitions()[0].resource_version.get(), 3);
     }
 
     #[test]
