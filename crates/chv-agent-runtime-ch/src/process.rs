@@ -6425,26 +6425,30 @@ impl ProcessCloudHypervisorAdapter {
         mode: ConsoleLogMode,
         current_generation: Arc<AtomicU64>,
     ) {
-        let vm_id_log = vm_id.to_string();
-        tokio::spawn(async move {
-            let mut options = tokio::fs::OpenOptions::new();
-            options.create(true);
-            match mode {
-                ConsoleLogMode::Fresh => {
-                    options.truncate(true).write(true);
-                }
-                ConsoleLogMode::Append => {
-                    options.append(true);
-                }
+        // Open synchronously before spawning: adopting a tracked entry must
+        // materialize console.log before `adopt_running_vms` returns. If the
+        // open ran in the spawned task it could create the file after startup
+        // captured its start timestamp, bump the VM directory's mtime, and make
+        // the projection-less orphan pass mistake an adopted directory for a
+        // post-start create.
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true);
+        match mode {
+            ConsoleLogMode::Fresh => {
+                options.truncate(true).write(true);
             }
-            let log_file = options.open(&log_path).await;
-            let mut writer = match log_file {
-                Ok(f) => f,
-                Err(e) => {
-                    tracing::debug!(vm_id = %vm_id_log, error = %e, "failed to open console.log");
-                    return;
-                }
-            };
+            ConsoleLogMode::Append => {
+                options.append(true);
+            }
+        }
+        let mut writer = match options.open(&log_path) {
+            Ok(file) => tokio::fs::File::from_std(file),
+            Err(e) => {
+                tracing::debug!(vm_id = %vm_id, error = %e, "failed to open console.log");
+                return;
+            }
+        };
+        tokio::spawn(async move {
             let mut written: u64 = 0;
             // `None` = every fan-out clone dropped (entry replaced or
             // removed): the capture is over, exit.
@@ -16152,6 +16156,31 @@ mod tests {
         assert!(
             adapter.vms.read().await.contains_key("vm-live"),
             "releasing the dead entry must not touch the live control"
+        );
+    }
+
+    /// Adoption must materialize `console.log` synchronously before returning:
+    /// the startup projection-less reclamation captures its start timestamp
+    /// immediately after adoption, and a deferred async open would bump the
+    /// adopted directory's mtime past that timestamp (making the orphan pass
+    /// skip it as a post-start create).
+    #[tokio::test]
+    async fn adoption_opens_console_log_before_returning() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let runtime_root = dir.path().join("runtime");
+        let dead_dir = runtime_root.join("vms").join("vm-dead-log");
+        std::fs::create_dir_all(&dead_dir).unwrap();
+        let mut dead_child = std::process::Command::new("true").spawn().unwrap();
+        let dead_pid = dead_child.id();
+        dead_child.wait().unwrap();
+        std::fs::write(dead_dir.join("ch.pid"), dead_pid.to_string()).unwrap();
+
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv-missing"));
+        adapter.adopt_running_vms(&runtime_root).await.unwrap();
+
+        assert!(
+            dead_dir.join("console.log").is_file(),
+            "adoption must open console.log before returning so startup mtime checks cannot race the writer task"
         );
     }
 

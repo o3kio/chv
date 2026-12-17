@@ -66,6 +66,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > 21–30 day Stage C window must open from a clean install of rc.21.
 
 ### Fixed
+- **Agent startup orphan reclamation race.** Adoption now opens each tracked
+  VM's `console.log` synchronously before `adopt_running_vms` returns. A
+  deferred async open could bump an adopted runtime directory's mtime past the
+  startup timestamp and make the projection-less orphan pass skip it as a
+  post-start create. This also removes the intermittent CI failure in
+  `core_managed_dead_adopted_pid_is_released_and_reclaimed`.
 - **Core-managed agent startup after per-node credential enrollment
   (#1054 follow-up).** Enrollment records the node-local
   `node_credential_path` in `cache.json`. The Core startup importer mirrors
