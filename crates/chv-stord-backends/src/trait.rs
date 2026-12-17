@@ -349,6 +349,22 @@ pub trait StorageBackend: Send + Sync + 'static {
         })
     }
 
+    /// Remove any verified quarantine orphan left by an interrupted delete of
+    /// `volume_id`/`snapshot_name` whose per-creation identity matches
+    /// `expected_identity`. Core pending-replay calls this after observing the
+    /// canonical artifact missing so a crash between quarantine rename and
+    /// unlink does not retain snapshot bytes forever. Default no-op for
+    /// backends that do not use quarantine.
+    async fn cleanup_snapshot_quarantine(
+        &self,
+        _volume_id: &str,
+        _handle: &str,
+        _snapshot_name: &str,
+        _expected_identity: &str,
+    ) -> Result<(), ChvError> {
+        Ok(())
+    }
+
     /// #522 (DP3): physically destroy a volume's backing store.
     ///
     /// The first data-destroying primitive in the backend trait — the
@@ -629,6 +645,18 @@ impl StorageBackend for Box<dyn StorageBackend> {
     ) -> Result<(), ChvError> {
         (**self)
             .delete_snapshot_verified(volume_id, handle, snapshot_name, expected_identity)
+            .await
+    }
+
+    async fn cleanup_snapshot_quarantine(
+        &self,
+        volume_id: &str,
+        handle: &str,
+        snapshot_name: &str,
+        expected_identity: &str,
+    ) -> Result<(), ChvError> {
+        (**self)
+            .cleanup_snapshot_quarantine(volume_id, handle, snapshot_name, expected_identity)
             .await
     }
 

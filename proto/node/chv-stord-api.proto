@@ -158,11 +158,14 @@ message DeleteSnapshotRequest {
   // Legacy callers leave it zero.
   //
   // The durable claim is also bound to the snapshot artifact's per-creation
-  // identity token; an absent or changed identity fails closed without
-  // unlinking. Committed replay tombstones are retained for 7 days and then
-  // pruned while pending crash evidence is retained indefinitely; a replay
-  // presented after its committed tombstone expired is a new operation and
-  // requires fresh observation.
+  // identity token (a `user.*` extended attribute on the local runtime
+  // filesystem); an absent or changed identity fails closed without
+  // unlinking. A pending replay whose canonical artifact is absent sweeps any
+  // matching-identity quarantine orphan left by an interrupted delete.
+  // Committed replay tombstones are retained for 7 days and then pruned while
+  // pending crash evidence is retained indefinitely; a replay presented after
+  // its committed tombstone expired is a new operation and requires fresh
+  // observation.
   uint64 expected_generation = 6;
 }
 

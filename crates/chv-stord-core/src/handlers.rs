@@ -650,8 +650,9 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             .map(|m| operation_span(&m.operation_id))
             .unwrap_or_else(|| operation_span(""));
         // Serialize session creation/removal/retargeting with Core-managed
-        // destructive snapshot deletion's detached check-and-delete window.
-        let _mutation_guard = self.sessions.mutation_guard().await;
+        // destructive snapshot deletion's detached check-and-delete window
+        // for this volume only.
+        let _mutation_guard = self.sessions.mutation_guard(&req.volume_id).await;
 
         if req.volume_id.is_empty() {
             return Ok(Response::new(proto::OpenVolumeResponse {
@@ -873,8 +874,9 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             .map(|m| operation_span(&m.operation_id))
             .unwrap_or_else(|| operation_span(""));
         // Serialize session creation/removal/retargeting with Core-managed
-        // destructive snapshot deletion's detached check-and-delete window.
-        let _mutation_guard = self.sessions.mutation_guard().await;
+        // destructive snapshot deletion's detached check-and-delete window
+        // for this volume only.
+        let _mutation_guard = self.sessions.mutation_guard(&req.volume_id).await;
 
         if let Some(s) = self.sessions.get(&req.volume_id, &req.attachment_handle) {
             // Refuse while the session is still attached to a VM. The
@@ -1055,8 +1057,9 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             .map(|m| operation_span(&m.operation_id))
             .unwrap_or_else(|| operation_span(""));
         // Serialize session creation/removal/retargeting with Core-managed
-        // destructive snapshot deletion's detached check-and-delete window.
-        let _mutation_guard = self.sessions.mutation_guard().await;
+        // destructive snapshot deletion's detached check-and-delete window
+        // for this volume only.
+        let _mutation_guard = self.sessions.mutation_guard(&req.volume_id).await;
 
         if self
             .sessions
@@ -1161,8 +1164,9 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             .map(|m| operation_span(&m.operation_id))
             .unwrap_or_else(|| operation_span(""));
         // Serialize session creation/removal/retargeting with Core-managed
-        // destructive snapshot deletion's detached check-and-delete window.
-        let _mutation_guard = self.sessions.mutation_guard().await;
+        // destructive snapshot deletion's detached check-and-delete window
+        // for this volume only.
+        let _mutation_guard = self.sessions.mutation_guard(&req.volume_id).await;
 
         // TODO: add a secondary index or find_by_volume_and_vm method if this becomes a hot path.
         let sessions = self.sessions.list();
@@ -1280,8 +1284,9 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             .unwrap_or_else(|| operation_span(""));
 
         // Serialize snapshot artifact publication with Core-managed verified
-        // deletion and session mutation on the shared critical section.
-        let _mutation_guard = self.sessions.mutation_guard().await;
+        // deletion and session mutation for this volume. Other volumes keep
+        // progressing while a large snapshot copy runs.
+        let _mutation_guard = self.sessions.mutation_guard(&req.volume_id).await;
         let sessions = self.sessions.list();
         let session = sessions.into_iter().find(|s| s.volume_id == req.volume_id);
         let (source_volume_id, source_handle, source_vm_id) = match session {
@@ -1337,9 +1342,10 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             .map(|m| operation_span(&m.operation_id))
             .unwrap_or_else(|| operation_span(""));
 
-        // Serialize snapshot artifact publication with Core-managed verified
-        // deletion and session mutation on the shared critical section.
-        let _mutation_guard = self.sessions.mutation_guard().await;
+        // Serialize clone publication with Core-managed verified deletion and
+        // session mutation for the source volume. Other volumes keep
+        // progressing while a large clone copy runs.
+        let _mutation_guard = self.sessions.mutation_guard(&req.volume_id).await;
         let sessions = self.sessions.list();
         let session = sessions.into_iter().find(|s| s.volume_id == req.volume_id);
         let (source_volume_id, source_handle, source_vm_id) = match session {
@@ -1397,8 +1403,9 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             .unwrap_or_else(|| operation_span(""));
 
         // Serialize restore's snapshot read with Core-managed deletion and
-        // session mutation on the shared critical section.
-        let _mutation_guard = self.sessions.mutation_guard().await;
+        // session mutation for this volume. Other volumes keep progressing
+        // while a large restore copy runs.
+        let _mutation_guard = self.sessions.mutation_guard(&req.volume_id).await;
         let sessions = self.sessions.list();
         let session = sessions.into_iter().find(|s| s.volume_id == req.volume_id);
 
@@ -1450,11 +1457,12 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             return Ok(Response::new(e.to_proto_result()));
         }
 
-        // Hold the shared session-mutation gate across both the legacy and
+        // Hold this volume's session-mutation gate across both the legacy and
         // Core destructive paths: open, close, attach, detach, and snapshot
-        // publication take the same gate, so a session cannot appear or a
-        // same-name snapshot be republished mid-delete.
-        let _mutation_guard = self.sessions.mutation_guard().await;
+        // publication for the volume take the same gate, so a session cannot
+        // appear or a same-name snapshot be republished mid-delete. Other
+        // volumes remain independent.
+        let _mutation_guard = self.sessions.mutation_guard(&req.volume_id).await;
 
         if !req.require_detached && !req.require_exists {
             // Explicitly legacy path: preserve the historical idempotent
@@ -1584,7 +1592,22 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             if prior_pending {
                 // A prior attempt wrote its claim after proving the snapshot
                 // existed, then lost the response (possibly after unlinking
-                // it). Missing is the expected post-delete state.
+                // it). Missing is the expected post-delete state; sweep any
+                // verified quarantine orphan left by a crash before commit.
+                if let Some(expected_identity) = prior_identity.as_deref() {
+                    if let Err(e) = self
+                        .backend
+                        .cleanup_snapshot_quarantine(
+                            &volume_id,
+                            &handle,
+                            &req.snapshot_name,
+                            expected_identity,
+                        )
+                        .await
+                    {
+                        return Ok(Response::new(e.to_proto_result()));
+                    }
+                }
                 if let Err(e) = store.commit_snapshot_delete(&operation_id).await {
                     return Ok(Response::new(e.to_proto_result()));
                 }
@@ -1707,8 +1730,9 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
         }
 
         // Match the deletion gate so an accept-time observation cannot be
-        // interleaved with a session retarget. This remains read-only.
-        let _mutation_guard = self.sessions.mutation_guard().await;
+        // interleaved with a session retarget for the same volume. This remains
+        // read-only and does not block other volumes.
+        let _mutation_guard = self.sessions.mutation_guard(&req.volume_id).await;
         let sessions: Vec<_> = self
             .sessions
             .list()
@@ -3596,6 +3620,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn core_delete_snapshot_pending_replay_sweeps_verified_quarantine_orphan() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, store) = stored_core_service(dir.path());
+        std::fs::write(dir.path().join("vol-core-orphan.img"), b"live").unwrap();
+        let snap = dir.path().join("vol-core-orphan-snap1.img");
+        let pending_identity = write_snapshot_artifact(&snap, b"orphaned-snapshot-bytes");
+        store
+            .begin_snapshot_delete(
+                "op-core-orphan",
+                "vol-core-orphan",
+                "snap1",
+                CORE_SNAPSHOT_DELETE_GENERATION,
+                &pending_identity,
+            )
+            .await
+            .unwrap();
+
+        // Model a crash after the quarantine rename but before unlink: the
+        // canonical path is missing while the verified artifact sits in the
+        // backend's private quarantine directory.
+        let quarantine_dir = dir.path().join(".chv-snapshot-quarantine");
+        std::fs::create_dir(&quarantine_dir).unwrap();
+        std::fs::rename(&snap, quarantine_dir.join("crashed-delete.tmp")).unwrap();
+
+        let replay = call_delete_snapshot(
+            &svc,
+            core_delete_snapshot_request("op-core-orphan", "vol-core-orphan", "snap1"),
+        )
+        .await;
+        let (status, code, summary) = result_fields(&replay);
+        assert!(
+            status.eq_ignore_ascii_case("ok"),
+            "{status} {code} {summary}"
+        );
+        assert_eq!(
+            std::fs::read_dir(&quarantine_dir).unwrap().count(),
+            0,
+            "pending replay must sweep the verified quarantine orphan"
+        );
+        assert_eq!(
+            store
+                .probe_snapshot_delete(
+                    "op-core-orphan",
+                    "vol-core-orphan",
+                    "snap1",
+                    CORE_SNAPSHOT_DELETE_GENERATION,
+                )
+                .await
+                .unwrap()
+                .map(|claim| claim.state),
+            Some(crate::store::SnapshotDeleteBegin::Committed)
+        );
+    }
+
+    #[tokio::test]
     async fn core_delete_snapshot_pending_replay_reexecutes_existing_artifact() {
         let dir = tempfile::tempdir().unwrap();
         let (svc, store) = stored_core_service(dir.path());
@@ -3926,13 +4005,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn core_delete_snapshot_waits_for_the_session_mutation_gate() {
+    async fn core_delete_snapshot_waits_for_the_same_volume_session_mutation_gate() {
         let dir = tempfile::tempdir().unwrap();
         let (svc, _store) = stored_core_service(dir.path());
         std::fs::write(dir.path().join("vol-core-gate.img"), b"live").unwrap();
         write_snapshot_artifact(&dir.path().join("vol-core-gate-snap1.img"), b"snapshot");
         let sessions = svc.sessions();
-        let gate = sessions.mutation_guard().await;
+        let gate = sessions.mutation_guard("vol-core-gate").await;
         let request = core_delete_snapshot_request("op-core-gate", "vol-core-gate", "snap1");
 
         let blocked = tokio::time::timeout(
@@ -3942,7 +4021,7 @@ mod tests {
         .await;
         assert!(
             blocked.is_err(),
-            "Core deletion must wait for the session-mutation critical section"
+            "Core deletion must wait for the same volume's session-mutation critical section"
         );
         drop(gate);
 
@@ -3956,6 +4035,87 @@ mod tests {
             status.eq_ignore_ascii_case("ok"),
             "{status} {code} {summary}"
         );
+    }
+
+    #[tokio::test]
+    async fn core_delete_snapshot_is_not_blocked_by_another_volumes_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, _store) = stored_core_service(dir.path());
+        std::fs::write(dir.path().join("vol-core-free.img"), b"live").unwrap();
+        write_snapshot_artifact(&dir.path().join("vol-core-free-snap1.img"), b"snapshot");
+        let sessions = svc.sessions();
+        let other_gate = sessions.mutation_guard("vol-unrelated").await;
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            call_delete_snapshot(
+                &svc,
+                core_delete_snapshot_request("op-core-free", "vol-core-free", "snap1"),
+            ),
+        )
+        .await
+        .expect("another volume's gate must not block this delete");
+        drop(other_gate);
+        let (status, code, summary) = result_fields(&result);
+        assert!(
+            status.eq_ignore_ascii_case("ok"),
+            "{status} {code} {summary}"
+        );
+    }
+
+    #[tokio::test]
+    async fn prepare_snapshot_waits_for_its_volume_mutation_gate_and_releases() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = make_service(dir.path(), vec![dir.path().to_path_buf()]);
+        std::fs::write(dir.path().join("vol-prep-gate.img"), b"payload").unwrap();
+        std::fs::write(dir.path().join("vol-prep-other.img"), b"other-payload").unwrap();
+        let sessions = svc.sessions();
+        let gate = sessions.mutation_guard("vol-prep-gate").await;
+
+        let blocked = tokio::time::timeout(
+            Duration::from_millis(50),
+            proto::storage_service_server::StorageService::prepare_snapshot(
+                &svc,
+                Request::new(prepare_snapshot_request("vol-prep-gate", "snap1")),
+            ),
+        )
+        .await;
+        assert!(
+            blocked.is_err(),
+            "prepare_snapshot must wait for its volume's mutation gate"
+        );
+
+        // A different volume remains independent while the first gate is held.
+        let other = tokio::time::timeout(
+            Duration::from_secs(5),
+            proto::storage_service_server::StorageService::prepare_snapshot(
+                &svc,
+                Request::new(prepare_snapshot_request("vol-prep-other", "snap1")),
+            ),
+        )
+        .await
+        .expect("another volume's snapshot must not wait on this volume's gate")
+        .unwrap();
+        let (status, code, summary) = result_fields(&other.into_inner());
+        assert!(
+            status.eq_ignore_ascii_case("ok"),
+            "other volume snapshot must succeed: {status} {code} {summary}"
+        );
+        assert!(dir.path().join("vol-prep-other-snap1.img").exists());
+        drop(gate);
+
+        let resp = proto::storage_service_server::StorageService::prepare_snapshot(
+            &svc,
+            Request::new(prepare_snapshot_request("vol-prep-gate", "snap1")),
+        )
+        .await
+        .unwrap();
+        let (status, code, summary) = result_fields(&resp.into_inner());
+        assert!(
+            status.eq_ignore_ascii_case("ok"),
+            "prepare_snapshot must proceed after the gate is released: {status} {code} {summary}"
+        );
+        assert!(dir.path().join("vol-prep-gate-snap1.img").exists());
     }
 
     /// #1003: a backend that does not serve a detached local carrier (a

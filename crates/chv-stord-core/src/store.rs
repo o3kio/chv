@@ -757,16 +757,17 @@ mod tests {
             )
             .unwrap();
             conn.execute(
-                "INSERT INTO snapshot_deletions                  (operation_id, volume_id, snapshot_name, state, created_unix_ms, updated_unix_ms)                  VALUES ('op-legacy', 'vol-1', 'snap-a', 'pending', 1, 1)",
+                "INSERT INTO snapshot_deletions \
+                 (operation_id, volume_id, snapshot_name, state, created_unix_ms, updated_unix_ms) \
+                 VALUES ('op-legacy', 'vol-1', 'snap-a', 'pending', 1, 1)",
                 [],
             )
             .unwrap();
         }
 
         let store = SessionStore::new(&db).unwrap();
-        // The upgraded row has generation 0 / empty identity. Replaying or
-        // re-observing it under a real generation/identity must fail closed
-        // rather than authorize a name-only destructive delete.
+        // The upgraded row has generation 0 / empty identity. A replay under
+        // a real generation fails on the generation fence first.
         let probe = store
             .probe_snapshot_delete("op-legacy", "vol-1", "snap-a", 3)
             .await;
@@ -774,13 +775,27 @@ mod tests {
             matches!(probe, Err(ChvError::Conflict { .. })),
             "legacy row with default generation must not authorize replay: {probe:?}"
         );
+        // Pin the empty-identity fence independently: give the legacy row the
+        // requested generation while leaving the upgraded identity empty.
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute(
+                "UPDATE snapshot_deletions SET expected_generation = 3 \
+                 WHERE operation_id = 'op-legacy'",
+                [],
+            )
+            .unwrap();
+        }
         let begin = store
             .begin_snapshot_delete("op-legacy", "vol-1", "snap-a", 3, "v1:fresh-identity")
             .await;
-        assert!(
-            matches!(begin, Err(ChvError::Conflict { .. })),
-            "legacy row with default identity must not authorize delete: {begin:?}"
-        );
+        match begin {
+            Err(ChvError::Conflict { ref id, .. }) => assert!(
+                id.contains("artifact identity changed"),
+                "the empty-identity row must be rejected by the identity fence: {id}"
+            ),
+            other => panic!("legacy row with empty identity must not authorize delete: {other:?}"),
+        }
         // New claims insert and replay normally after the in-place upgrade.
         assert_eq!(
             store
