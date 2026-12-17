@@ -404,7 +404,8 @@ grep -qF 'wait_for "N9: restarted DST re-bound the receiver listener"' "$m46" \
     && pass "m4.6 N9 restart waits for the receiver listener instead of racing its log" \
     || fail "m4.6 N9 restart still races the receiver-listener log"
 grep -qF 'wait_for "F5/F6: DST receiver listener bound (mTLS, client auth required)" 20' "$m47" \
-    && pass "m4.7 F5/F6 waits for the receiver listener instead of racing its log" \
+    && grep -qF 'storage migration receiver listening on 127.0.0.1:${DST_PORT} (mTLS, client auth required)' "$m47" \
+    && pass "m4.7 F5/F6 waits for the mTLS receiver listener instead of racing its log" \
     || fail "m4.7 F5/F6 can still race the receiver-listener log"
 
 # m4.7 F2 must resolve the durable InspectRequired start before retrying it.
@@ -419,7 +420,7 @@ grep -q 'chv.controlplane.node.v1.LifecycleService/ResolveInspectRequiredOperati
     && grep -q 'unix://${QUAL_AGENT_DIR}/api.sock' "$m47" \
     && pass "m4.7 F2 uses the documented node-local resolution RPC over unix://" \
     || fail "m4.7 F2 lost the working node-local resolution transport"
-start_line="$(line_of "$m47" 'start_agent')"
+start_line="$(grep -n '^start_agent$' "$m47" 2>/dev/null | head -1 | cut -d: -f1)"
 resolve_line="$(line_of "$m47" '"$F2_VM" "$F2_INSPECT_OP" "$F2_DISPOSITION" "$F2_RESOLUTION_NOTE"')"
 retry_line="$(line_of "$m47" 'F2_RETRY_OUT="$(qual_chvctl vm start "$F2_VM"')"
 logind_line="$(line_of "$m47" 'count_logind_gt "$F2_VM" "$F2_LOGIND_BASE"')"
