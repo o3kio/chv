@@ -1126,6 +1126,7 @@ impl StordClient {
             // Legacy wire behavior is unchanged: idempotent, session-based.
             require_detached: false,
             require_exists: false,
+            expected_generation: 0,
         };
         let span =
             tracing::info_span!("delete_snapshot", operation_id = operation_id.unwrap_or(""));
@@ -1150,11 +1151,19 @@ impl StordClient {
         volume_id: &str,
         snapshot_name: &str,
         operation_id: &str,
+        expected_generation: u64,
     ) -> Result<(), ChvError> {
         if operation_id.is_empty() {
             return Err(ChvError::InvalidArgument {
                 field: "operation_id".to_string(),
                 reason: "Core snapshot deletion requires an operation id".to_string(),
+            });
+        }
+        if expected_generation == 0 {
+            return Err(ChvError::InvalidArgument {
+                field: "expected_generation".to_string(),
+                reason: "Core snapshot deletion requires a positive expected_generation"
+                    .to_string(),
             });
         }
         let req = DeleteSnapshotRequest {
@@ -1169,6 +1178,7 @@ impl StordClient {
             snapshot_name: snapshot_name.to_string(),
             require_detached: true,
             require_exists: true,
+            expected_generation,
         };
         let span = tracing::info_span!("delete_snapshot_core", operation_id);
         let result = self

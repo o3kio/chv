@@ -1,6 +1,6 @@
 use crate::r#trait::{
-    validate_write_bounds, ArtifactStat, BackendHealth, StorageBackend, VolumeExport,
-    WriteCanaryCapability, WriteCanaryFingerprint, DIRTY_TRACKING_BLOCK_SIZE,
+    validate_write_bounds, ArtifactStat, BackendHealth, SnapshotObservation, StorageBackend,
+    VolumeExport, WriteCanaryCapability, WriteCanaryFingerprint, DIRTY_TRACKING_BLOCK_SIZE,
     MAX_DIRTY_TRACKING_VOLUME_SIZE_BYTES,
 };
 use async_trait::async_trait;
@@ -17,6 +17,60 @@ use tokio::sync::RwLock;
 use tracing::{info, warn};
 
 const DEFAULT_SPARSE_SIZE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+
+/// Identity of a local snapshot artifact used to fence Core-managed deletion
+/// against a same-name replacement. Device + inode + size + mtime/ctime make
+/// a recreated file distinguishably different even when its name is reused.
+fn local_snapshot_identity(metadata: &std::fs::Metadata) -> String {
+    use std::os::unix::fs::MetadataExt;
+    format!(
+        "dev={}:ino={}:size={}:mtime={}.{}:ctime={}.{}",
+        metadata.dev(),
+        metadata.ino(),
+        metadata.len(),
+        metadata.mtime(),
+        metadata.mtime_nsec(),
+        metadata.ctime(),
+        metadata.ctime_nsec()
+    )
+}
+
+fn local_snapshot_path(
+    runtime_dir: &std::path::Path,
+    volume_id: &str,
+    snapshot_name: &str,
+) -> PathBuf {
+    runtime_dir.join(format!("{volume_id}-{snapshot_name}.img"))
+}
+
+fn observe_local_snapshot(
+    runtime_dir: &std::path::Path,
+    volume_id: &str,
+    snapshot_name: &str,
+) -> Result<SnapshotObservation, ChvError> {
+    let snap = local_snapshot_path(runtime_dir, volume_id, snapshot_name);
+    match std::fs::symlink_metadata(&snap) {
+        Ok(meta) if meta.file_type().is_file() => Ok(SnapshotObservation {
+            exists: true,
+            identity: Some(local_snapshot_identity(&meta)),
+        }),
+        // A symlink, directory, or device at the canonical snapshot path is
+        // not a safe deletion target. Surface it as an ambiguous observation
+        // so the Core path refuses instead of unlinking an unexpected object.
+        Ok(_) => Err(ChvError::Conflict {
+            resource: "snapshot".to_string(),
+            id: snap.to_string_lossy().into_owned(),
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SnapshotObservation {
+            exists: false,
+            identity: None,
+        }),
+        Err(e) => Err(ChvError::BackendUnavailable {
+            backend: "local".to_string(),
+            reason: format!("failed to stat snapshot {}: {e}", snap.display()),
+        }),
+    }
+}
 
 /// Chunk size for the snapshot/clone copy loop. Each awaited read/write is
 /// bounded to this many bytes so a dropped (cancelled) future can have at most
@@ -2222,6 +2276,18 @@ impl StorageBackend for LocalFileBackend {
         handle: &str,
         snapshot_name: &str,
     ) -> Result<bool, ChvError> {
+        Ok(self
+            .observe_snapshot(volume_id, handle, snapshot_name)
+            .await?
+            .exists)
+    }
+
+    async fn observe_snapshot(
+        &self,
+        volume_id: &str,
+        handle: &str,
+        snapshot_name: &str,
+    ) -> Result<SnapshotObservation, ChvError> {
         let prefix = format!("local-{}-", volume_id);
         if !handle.starts_with(&prefix) {
             return Err(ChvError::BackendUnavailable {
@@ -2232,25 +2298,102 @@ impl StorageBackend for LocalFileBackend {
         Self::require_safe_name(volume_id, "volume_id")?;
         Self::require_safe_name(snapshot_name, "snapshot_name")?;
 
-        let snap = self
-            .runtime_dir
-            .join(format!("{}-{}.img", volume_id, snapshot_name));
-        match tokio::fs::symlink_metadata(&snap).await {
-            Ok(meta) if meta.file_type().is_file() => Ok(true),
-            // A symlink, directory, or device at the canonical snapshot path
-            // is not a safe deletion target. Surface it as an ambiguous
-            // observation so the Core path refuses instead of unlinking an
-            // unexpected object.
-            Ok(_) => Err(ChvError::Conflict {
-                resource: "snapshot".to_string(),
-                id: snap.to_string_lossy().into_owned(),
-            }),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(ChvError::BackendUnavailable {
+        let runtime_dir = self.runtime_dir.clone();
+        let volume_id = volume_id.to_string();
+        let snapshot_name = snapshot_name.to_string();
+        tokio::task::spawn_blocking(move || {
+            observe_local_snapshot(&runtime_dir, &volume_id, &snapshot_name)
+        })
+        .await
+        .map_err(|e| ChvError::BackendUnavailable {
+            backend: "local".to_string(),
+            reason: format!("spawn_blocking join error: {e}"),
+        })?
+    }
+
+    async fn delete_snapshot_verified(
+        &self,
+        volume_id: &str,
+        handle: &str,
+        snapshot_name: &str,
+        expected_identity: &str,
+    ) -> Result<(), ChvError> {
+        let prefix = format!("local-{}-", volume_id);
+        if !handle.starts_with(&prefix) {
+            return Err(ChvError::BackendUnavailable {
                 backend: "local".to_string(),
-                reason: format!("failed to stat snapshot {}: {e}", snap.display()),
-            }),
+                reason: format!("handle {} does not belong to this backend", handle),
+            });
         }
+        Self::require_safe_name(volume_id, "volume_id")?;
+        Self::require_safe_name(snapshot_name, "snapshot_name")?;
+        if expected_identity.is_empty() {
+            return Err(ChvError::Conflict {
+                resource: "snapshot".to_string(),
+                id: format!("{volume_id}/{snapshot_name}"),
+            });
+        }
+
+        let runtime_dir = self.runtime_dir.clone();
+        let volume_id = volume_id.to_string();
+        let snapshot_name = snapshot_name.to_string();
+        let expected_identity = expected_identity.to_string();
+        tokio::task::spawn_blocking(move || {
+            let snap = local_snapshot_path(&runtime_dir, &volume_id, &snapshot_name);
+            let meta = std::fs::symlink_metadata(&snap).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    ChvError::NotFound {
+                        resource: "snapshot".to_string(),
+                        id: snap.to_string_lossy().into_owned(),
+                    }
+                } else {
+                    ChvError::BackendUnavailable {
+                        backend: "local".to_string(),
+                        reason: format!("failed to stat snapshot {}: {e}", snap.display()),
+                    }
+                }
+            })?;
+            if !meta.file_type().is_file() {
+                return Err(ChvError::Conflict {
+                    resource: "snapshot".to_string(),
+                    id: snap.to_string_lossy().into_owned(),
+                });
+            }
+            let current_identity = local_snapshot_identity(&meta);
+            if current_identity != expected_identity {
+                return Err(ChvError::Conflict {
+                    resource: "snapshot".to_string(),
+                    id: format!(
+                        "{volume_id}/{snapshot_name} artifact identity changed before delete"
+                    ),
+                });
+            }
+            std::fs::remove_file(&snap).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    ChvError::NotFound {
+                        resource: "snapshot".to_string(),
+                        id: snap.to_string_lossy().into_owned(),
+                    }
+                } else {
+                    ChvError::BackendUnavailable {
+                        backend: "local".to_string(),
+                        reason: format!("failed to delete snapshot: {e}"),
+                    }
+                }
+            })?;
+            info!(
+                volume_id,
+                snapshot_name,
+                path = %snap.display(),
+                "deleted local snapshot with verified artifact identity"
+            );
+            Ok(())
+        })
+        .await
+        .map_err(|e| ChvError::BackendUnavailable {
+            backend: "local".to_string(),
+            reason: format!("spawn_blocking join error: {e}"),
+        })?
     }
 
     async fn set_device_policy(

@@ -328,6 +328,7 @@ impl HostResourceController for MockHostResourceController {
         volume_id: &str,
         snapshot_name: &str,
         _operation_id: Option<&str>,
+        _expected_generation: Option<u64>,
     ) -> Result<(), ChvError> {
         self.begin_step("delete_snapshot")?;
         self.record("delete_snapshot", &format!("{volume_id}:{snapshot_name}"));

@@ -152,6 +152,11 @@ message DeleteSnapshotRequest {
   // snapshot that never existed. The operation-scoped durable tombstone
   // distinguishes a same-operation replay after a completed/ambiguous send.
   bool require_exists = 5;
+  // expected_generation: caller-observed volume generation E that fenced the
+  // Core operation. The durable deletion claim records and re-verifies it so
+  // an operation id cannot be replayed under another observation generation.
+  // Legacy callers leave it zero.
+  uint64 expected_generation = 6;
 }
 
 // Read-only existence proof for one named snapshot. Unlike DeleteSnapshot,

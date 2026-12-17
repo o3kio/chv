@@ -541,6 +541,7 @@ pub trait HostResourceController: Send + Sync + 'static {
         volume_id: &str,
         snapshot_name: &str,
         operation_id: Option<&str>,
+        expected_generation: Option<u64>,
     ) -> Result<(), ChvError>;
 
     /// Materialize a clone of `source_volume_id` under the artifact name

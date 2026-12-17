@@ -2475,7 +2475,12 @@ impl CloudHypervisorCoreRuntime {
             return Err(RuntimeFailure::VolumeInUse);
         }
         self.resources
-            .delete_volume_snapshot(volume_id.as_str(), &snapshot_name, Some(op_id))
+            .delete_volume_snapshot(
+                volume_id.as_str(),
+                &snapshot_name,
+                Some(op_id),
+                Some(expected_generation.get()),
+            )
             .await
             .map_err(Self::map_err)?;
         Ok(None)

@@ -314,6 +314,7 @@ impl HostResourceController for AgentResourceController {
         volume_id: &str,
         snapshot_name: &str,
         operation_id: Option<&str>,
+        expected_generation: Option<u64>,
     ) -> Result<(), ChvError> {
         if !chv_common::is_safe_id(volume_id) {
             return Err(ChvError::InvalidArgument {
@@ -362,8 +363,15 @@ impl HostResourceController for AgentResourceController {
             field: "operation_id".to_string(),
             reason: "Core snapshot deletion requires an operation id".to_string(),
         })?;
+        let expected_generation = expected_generation
+            .filter(|generation| *generation > 0)
+            .ok_or_else(|| ChvError::InvalidArgument {
+                field: "expected_generation".to_string(),
+                reason: "Core snapshot deletion requires a positive expected_generation"
+                    .to_string(),
+            })?;
         client
-            .delete_snapshot_core(volume_id, snapshot_name, operation_id)
+            .delete_snapshot_core(volume_id, snapshot_name, operation_id, expected_generation)
             .await
     }
 
@@ -2110,7 +2118,12 @@ mod tests {
         )
         .with_volume_leases(manager);
         let error = controller
-            .delete_volume_snapshot("vol-cached-lease", "snap-1", Some("op-delete-snap"))
+            .delete_volume_snapshot(
+                "vol-cached-lease",
+                "snap-1",
+                Some("op-delete-snap"),
+                Some(1),
+            )
             .await
             .expect_err("cached lease authority must block snapshot deletion");
         assert!(
@@ -2161,7 +2174,7 @@ mod tests {
         assert!(manager.has_live_open("vol-live-lease"));
 
         let error = controller
-            .delete_volume_snapshot("vol-live-lease", "snap-1", Some("op-delete-live"))
+            .delete_volume_snapshot("vol-live-lease", "snap-1", Some("op-delete-live"), Some(1))
             .await
             .expect_err("a live lease open must block snapshot deletion");
         assert!(
@@ -2204,7 +2217,7 @@ mod tests {
             .with_volume_leases(manager);
 
         controller
-            .delete_volume_snapshot("vol-clean", "snap-1", Some("op-delete-clean"))
+            .delete_volume_snapshot("vol-clean", "snap-1", Some("op-delete-clean"), Some(7))
             .await
             .expect("lease-clean local snapshot delete reaches stord");
 
@@ -2216,6 +2229,7 @@ mod tests {
             assert_eq!(request.snapshot_name, "snap-1");
             assert!(request.require_detached);
             assert!(request.require_exists);
+            assert_eq!(request.expected_generation, 7);
             assert_eq!(
                 request.meta.as_ref().map(|meta| meta.operation_id.as_str()),
                 Some("op-delete-clean")

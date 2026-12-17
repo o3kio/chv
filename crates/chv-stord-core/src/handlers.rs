@@ -1484,6 +1484,14 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
                 )
             })?
             .to_string();
+        if req.expected_generation == 0 {
+            let e = ChvError::InvalidArgument {
+                field: "expected_generation".to_string(),
+                reason: "Core snapshot deletion requires a positive expected_generation"
+                    .to_string(),
+            };
+            return Ok(Response::new(e.to_proto_result()));
+        }
         let store = self.store.as_ref().ok_or_else(|| {
             Status::failed_precondition(
                 "Core snapshot deletion requires durable stord operation storage",
@@ -1494,17 +1502,32 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
         // Replay must not depend on mutable attach state. A committed
         // same-operation retry is already authoritative success even if the
         // volume has since been opened, detached, or removed.
-        let prior_claim = match store
-            .probe_snapshot_delete(&operation_id, &req.volume_id, &req.snapshot_name)
+        let prior = match store
+            .probe_snapshot_delete(
+                &operation_id,
+                &req.volume_id,
+                &req.snapshot_name,
+                req.expected_generation,
+            )
             .await
         {
             Ok(claim) => claim,
             Err(e) => return Ok(Response::new(e.to_proto_result())),
         };
-        if prior_claim == Some(crate::store::SnapshotDeleteBegin::Committed) {
+        let prior_pending = matches!(
+            prior.as_ref().map(|claim| claim.state),
+            Some(crate::store::SnapshotDeleteBegin::Pending)
+        );
+        let prior_identity = prior
+            .as_ref()
+            .filter(|claim| claim.state == crate::store::SnapshotDeleteBegin::Pending)
+            .map(|claim| claim.snapshot_identity.clone());
+        if prior
+            .as_ref()
+            .is_some_and(|claim| claim.state == crate::store::SnapshotDeleteBegin::Committed)
+        {
             return Ok(Response::new(Self::ok_result()));
         }
-        let prior_pending = prior_claim == Some(crate::store::SnapshotDeleteBegin::Pending);
 
         // First-attempt and ambiguous-pending replays still fail closed while
         // an attachment exists. Holding the shared gate makes this check and
@@ -1536,16 +1559,16 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             }
         };
 
-        let exists = match self
+        let observation = match self
             .backend
-            .stat_snapshot(&volume_id, &handle, &req.snapshot_name)
+            .observe_snapshot(&volume_id, &handle, &req.snapshot_name)
             .await
         {
-            Ok(exists) => exists,
+            Ok(observation) => observation,
             Err(e) => return Ok(Response::new(e.to_proto_result())),
         };
 
-        if !exists {
+        if !observation.exists {
             if prior_pending {
                 // A prior attempt wrote its claim after proving the snapshot
                 // existed, then lost the response (possibly after unlinking
@@ -1563,12 +1586,47 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             };
             return Ok(Response::new(e.to_proto_result()));
         }
+        let snapshot_identity = match observation.identity.filter(|id| !id.is_empty()) {
+            Some(identity) => identity,
+            None => {
+                let e = ChvError::Conflict {
+                    resource: "snapshot".to_string(),
+                    id: format!(
+                        "{}/{} exists but its artifact identity could not be proven",
+                        req.volume_id, req.snapshot_name
+                    ),
+                };
+                return Ok(Response::new(e.to_proto_result()));
+            }
+        };
+        if let Some(expected_pending_identity) = prior_identity.as_deref() {
+            if expected_pending_identity != snapshot_identity {
+                // The pending claim names an artifact that no longer exists at
+                // this name. A recreated same-name snapshot is a different
+                // object and must never be deleted by replay.
+                let e = ChvError::Conflict {
+                    resource: "snapshot".to_string(),
+                    id: format!(
+                        "{}/{} artifact identity changed since the pending deletion claim",
+                        req.volume_id, req.snapshot_name
+                    ),
+                };
+                return Ok(Response::new(e.to_proto_result()));
+            }
+        }
 
-        // Write the durable intent only after detached/existence preflight.
-        // A crash before this point leaves no tombstone; a crash after it is
-        // exactly the ambiguous window the pending state exists to reconcile.
+        // Write the durable intent (with the observed identity and caller
+        // generation) only after detached/existence preflight. A crash before
+        // this point leaves no tombstone; a crash after it is exactly the
+        // ambiguous window the pending state exists to reconcile.
         let begin = match store
-            .begin_snapshot_delete(&operation_id, &volume_id, &req.snapshot_name)
+            .begin_snapshot_delete(
+                &operation_id,
+                &volume_id,
+                &req.snapshot_name,
+                req.expected_generation,
+                &snapshot_identity,
+            )
             .await
         {
             Ok(begin) => begin,
@@ -1580,7 +1638,7 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
 
         if let Err(e) = self
             .backend
-            .delete_snapshot(&volume_id, &handle, &req.snapshot_name)
+            .delete_snapshot_verified(&volume_id, &handle, &req.snapshot_name, &snapshot_identity)
             .await
         {
             // Keep the pending row: the backend may have completed before a
@@ -2904,13 +2962,32 @@ mod tests {
             snapshot_name: snapshot_name.to_string(),
             require_detached: false,
             require_exists: false,
+            expected_generation: 0,
         }
     }
 
-    fn core_delete_snapshot_request(
+    const CORE_SNAPSHOT_DELETE_GENERATION: u64 = 7;
+
+    fn local_snapshot_identity(path: &std::path::Path) -> String {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = std::fs::symlink_metadata(path).expect("stat test snapshot");
+        format!(
+            "dev={}:ino={}:size={}:mtime={}.{}:ctime={}.{}",
+            metadata.dev(),
+            metadata.ino(),
+            metadata.len(),
+            metadata.mtime(),
+            metadata.mtime_nsec(),
+            metadata.ctime(),
+            metadata.ctime_nsec()
+        )
+    }
+
+    fn core_delete_snapshot_request_with_generation(
         operation_id: &str,
         volume_id: &str,
         snapshot_name: &str,
+        expected_generation: u64,
     ) -> proto::DeleteSnapshotRequest {
         proto::DeleteSnapshotRequest {
             meta: Some(proto::Meta {
@@ -2921,7 +2998,21 @@ mod tests {
             snapshot_name: snapshot_name.to_string(),
             require_detached: true,
             require_exists: true,
+            expected_generation,
         }
+    }
+
+    fn core_delete_snapshot_request(
+        operation_id: &str,
+        volume_id: &str,
+        snapshot_name: &str,
+    ) -> proto::DeleteSnapshotRequest {
+        core_delete_snapshot_request_with_generation(
+            operation_id,
+            volume_id,
+            snapshot_name,
+            CORE_SNAPSHOT_DELETE_GENERATION,
+        )
     }
 
     fn stored_core_service(
@@ -3366,9 +3457,15 @@ mod tests {
         );
         assert_eq!(
             store
-                .probe_snapshot_delete("op-core-replay", "vol-core", "snap1")
+                .probe_snapshot_delete(
+                    "op-core-replay",
+                    "vol-core",
+                    "snap1",
+                    CORE_SNAPSHOT_DELETE_GENERATION,
+                )
                 .await
-                .unwrap(),
+                .unwrap()
+                .map(|claim| claim.state),
             Some(crate::store::SnapshotDeleteBegin::Committed)
         );
     }
@@ -3389,9 +3486,15 @@ mod tests {
         assert_eq!(code, "NOT_FOUND", "{summary}");
         assert_eq!(
             store
-                .probe_snapshot_delete("op-core-missing", "vol-core-missing", "absent")
+                .probe_snapshot_delete(
+                    "op-core-missing",
+                    "vol-core-missing",
+                    "absent",
+                    CORE_SNAPSHOT_DELETE_GENERATION,
+                )
                 .await
-                .unwrap(),
+                .unwrap()
+                .map(|claim| claim.state),
             None,
             "a pre-side-effect NotFound must not leave a pending tombstone"
         );
@@ -3432,7 +3535,13 @@ mod tests {
         std::fs::write(dir.path().join("vol-core-pending.img"), b"live").unwrap();
         assert_eq!(
             store
-                .begin_snapshot_delete("op-core-pending", "vol-core-pending", "snap1")
+                .begin_snapshot_delete(
+                    "op-core-pending",
+                    "vol-core-pending",
+                    "snap1",
+                    CORE_SNAPSHOT_DELETE_GENERATION,
+                    "pending-identity-before-unlink",
+                )
                 .await
                 .unwrap(),
             crate::store::SnapshotDeleteBegin::Started
@@ -3451,9 +3560,15 @@ mod tests {
         );
         assert_eq!(
             store
-                .probe_snapshot_delete("op-core-pending", "vol-core-pending", "snap1")
+                .probe_snapshot_delete(
+                    "op-core-pending",
+                    "vol-core-pending",
+                    "snap1",
+                    CORE_SNAPSHOT_DELETE_GENERATION,
+                )
                 .await
-                .unwrap(),
+                .unwrap()
+                .map(|claim| claim.state),
             Some(crate::store::SnapshotDeleteBegin::Committed)
         );
     }
@@ -3465,8 +3580,15 @@ mod tests {
         std::fs::write(dir.path().join("vol-core-pending-live.img"), b"live").unwrap();
         let snap = dir.path().join("vol-core-pending-live-snap1.img");
         std::fs::write(&snap, b"snapshot").unwrap();
+        let pending_identity = local_snapshot_identity(&snap);
         store
-            .begin_snapshot_delete("op-core-pending-live", "vol-core-pending-live", "snap1")
+            .begin_snapshot_delete(
+                "op-core-pending-live",
+                "vol-core-pending-live",
+                "snap1",
+                CORE_SNAPSHOT_DELETE_GENERATION,
+                &pending_identity,
+            )
             .await
             .unwrap();
 
@@ -3483,11 +3605,143 @@ mod tests {
         assert!(!snap.exists(), "pending replay must finish the delete");
         assert_eq!(
             store
-                .probe_snapshot_delete("op-core-pending-live", "vol-core-pending-live", "snap1")
+                .probe_snapshot_delete(
+                    "op-core-pending-live",
+                    "vol-core-pending-live",
+                    "snap1",
+                    CORE_SNAPSHOT_DELETE_GENERATION,
+                )
                 .await
-                .unwrap(),
+                .unwrap()
+                .map(|claim| claim.state),
             Some(crate::store::SnapshotDeleteBegin::Committed)
         );
+    }
+
+    #[tokio::test]
+    async fn core_delete_snapshot_pending_replay_rejects_recreated_artifact_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, store) = stored_core_service(dir.path());
+        std::fs::write(dir.path().join("vol-core-recreated.img"), b"live").unwrap();
+        let snap = dir.path().join("vol-core-recreated-snap1.img");
+        std::fs::write(&snap, b"original-snapshot-bytes").unwrap();
+        let original_identity = local_snapshot_identity(&snap);
+        store
+            .begin_snapshot_delete(
+                "op-core-recreated",
+                "vol-core-recreated",
+                "snap1",
+                CORE_SNAPSHOT_DELETE_GENERATION,
+                &original_identity,
+            )
+            .await
+            .unwrap();
+
+        // A different object now occupies the same namespaced snapshot path.
+        // Pending replay must fail closed instead of deleting the replacement.
+        std::fs::remove_file(&snap).unwrap();
+        std::fs::write(&snap, b"recreated-snapshot-with-new-identity").unwrap();
+        let replacement_identity = local_snapshot_identity(&snap);
+        assert_ne!(original_identity, replacement_identity);
+
+        let replay = call_delete_snapshot(
+            &svc,
+            core_delete_snapshot_request("op-core-recreated", "vol-core-recreated", "snap1"),
+        )
+        .await;
+        let (status, code, summary) = result_fields(&replay);
+        assert!(
+            !status.eq_ignore_ascii_case("ok"),
+            "recreated artifact replay must fail: {status} {code} {summary}"
+        );
+        assert_eq!(code, "CONFLICT", "{summary}");
+        assert_eq!(
+            std::fs::read(&snap).unwrap(),
+            b"recreated-snapshot-with-new-identity",
+            "the recreated snapshot must not be touched"
+        );
+        assert_eq!(
+            store
+                .probe_snapshot_delete(
+                    "op-core-recreated",
+                    "vol-core-recreated",
+                    "snap1",
+                    CORE_SNAPSHOT_DELETE_GENERATION,
+                )
+                .await
+                .unwrap()
+                .map(|claim| claim.state),
+            Some(crate::store::SnapshotDeleteBegin::Pending),
+            "the pending claim must remain for operator reconciliation"
+        );
+    }
+
+    #[tokio::test]
+    async fn core_delete_snapshot_rejects_mismatched_expected_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, store) = stored_core_service(dir.path());
+        std::fs::write(dir.path().join("vol-core-gen.img"), b"live").unwrap();
+        let snap = dir.path().join("vol-core-gen-snap1.img");
+        std::fs::write(&snap, b"snapshot").unwrap();
+        let identity = local_snapshot_identity(&snap);
+        store
+            .begin_snapshot_delete(
+                "op-core-gen",
+                "vol-core-gen",
+                "snap1",
+                CORE_SNAPSHOT_DELETE_GENERATION,
+                &identity,
+            )
+            .await
+            .unwrap();
+
+        let replay = call_delete_snapshot(
+            &svc,
+            core_delete_snapshot_request_with_generation(
+                "op-core-gen",
+                "vol-core-gen",
+                "snap1",
+                CORE_SNAPSHOT_DELETE_GENERATION + 1,
+            ),
+        )
+        .await;
+        let (status, code, summary) = result_fields(&replay);
+        assert!(
+            !status.eq_ignore_ascii_case("ok"),
+            "{status} {code} {summary}"
+        );
+        assert_eq!(code, "CONFLICT", "{summary}");
+        assert!(
+            snap.exists(),
+            "a mismatched generation replay must not delete the artifact"
+        );
+    }
+
+    #[tokio::test]
+    async fn core_delete_snapshot_requires_positive_expected_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, _store) = stored_core_service(dir.path());
+        std::fs::write(dir.path().join("vol-core-zero.img"), b"live").unwrap();
+        let snap = dir.path().join("vol-core-zero-snap1.img");
+        std::fs::write(&snap, b"snapshot").unwrap();
+
+        let replay = call_delete_snapshot(
+            &svc,
+            core_delete_snapshot_request_with_generation(
+                "op-core-zero",
+                "vol-core-zero",
+                "snap1",
+                0,
+            ),
+        )
+        .await;
+        let (status, code, summary) = result_fields(&replay);
+        assert!(
+            !status.eq_ignore_ascii_case("ok"),
+            "{status} {code} {summary}"
+        );
+        assert_eq!(code, "INVALID_ARGUMENT", "{summary}");
+        assert!(snap.exists());
     }
 
     #[tokio::test]
@@ -3523,9 +3777,15 @@ mod tests {
         );
         assert_eq!(
             store
-                .probe_snapshot_delete("op-core-attached", "vol-core-attached", "snap1")
+                .probe_snapshot_delete(
+                    "op-core-attached",
+                    "vol-core-attached",
+                    "snap1",
+                    CORE_SNAPSHOT_DELETE_GENERATION,
+                )
                 .await
-                .unwrap(),
+                .unwrap()
+                .map(|claim| claim.state),
             None,
             "a pre-side-effect attachment refusal must not leave a claim"
         );
@@ -3549,16 +3809,16 @@ mod tests {
         let (svc, store) = stored_core_service(dir.path());
         let carrier = dir.path().join("vol-core-pending-attached.img");
         std::fs::write(&carrier, b"live").unwrap();
-        std::fs::write(
-            dir.path().join("vol-core-pending-attached-snap1.img"),
-            b"snapshot",
-        )
-        .unwrap();
+        let pending_snap = dir.path().join("vol-core-pending-attached-snap1.img");
+        std::fs::write(&pending_snap, b"snapshot").unwrap();
+        let pending_identity = local_snapshot_identity(&pending_snap);
         store
             .begin_snapshot_delete(
                 "op-core-pending-attached",
                 "vol-core-pending-attached",
                 "snap1",
+                CORE_SNAPSHOT_DELETE_GENERATION,
+                &pending_identity,
             )
             .await
             .unwrap();
@@ -3593,10 +3853,12 @@ mod tests {
                 .probe_snapshot_delete(
                     "op-core-pending-attached",
                     "vol-core-pending-attached",
-                    "snap1"
+                    "snap1",
+                    CORE_SNAPSHOT_DELETE_GENERATION,
                 )
                 .await
-                .unwrap(),
+                .unwrap()
+                .map(|claim| claim.state),
             Some(crate::store::SnapshotDeleteBegin::Pending),
             "an ambiguous pending claim must survive a mutable-state refusal"
         );

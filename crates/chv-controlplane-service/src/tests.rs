@@ -13296,6 +13296,80 @@ async fn delete_volume_snapshot_accepts_core_managed_detached_data_volume() {
     );
 }
 
+/// Two concurrent accepts for the same observed `(volume, snapshot, E)` can
+/// both pass the pre-create probe before either marker commits. The store must
+/// converge them on the one journaled operation, and the losing lifecycle call
+/// must reuse that operation instead of rewriting the marker or journaling a
+/// duplicate row.
+#[tokio::test]
+async fn delete_volume_snapshot_concurrent_natural_key_converges_on_one_operation() {
+    let probe = FixedSnapshotExistenceProbe::new(Ok(true));
+    let (service, pool) = core_snapshot_delete_test_service(probe).await;
+    seed_node_with_authority_mode(&pool, "node-cm", Some("core-managed")).await;
+    seed_core_snapshot_delete_volume(&pool, "vol-cm-1", "node-cm").await;
+
+    let mut first_request = delete_snapshot_request("node-cm", "vol-cm-1");
+    first_request.meta.as_mut().unwrap().operation_id = "op-race-a".into();
+    first_request.meta.as_mut().unwrap().desired_state_version = "auto".into();
+    let first_ack = service
+        .delete_volume_snapshot(first_request, None)
+        .await
+        .expect("first accept");
+    let first_operation_id = first_ack.result.expect("ack result").operation_id;
+    let recorded_generation: i64 =
+        sqlx::query_scalar("SELECT desired_generation FROM operations WHERE operation_id = ?")
+            .bind(&first_operation_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+    // Model the concurrent window: the second accept observed E = 1 before
+    // the first marker advanced the volume generation, then reaches the write
+    // lock after the first operation row exists.
+    sqlx::query(
+        "UPDATE volume_desired_state SET desired_generation = 1 WHERE volume_id = 'vol-cm-1'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let mut second_request = delete_snapshot_request("node-cm", "vol-cm-1");
+    second_request.meta.as_mut().unwrap().operation_id = "op-race-b".into();
+    second_request.meta.as_mut().unwrap().desired_state_version = "auto".into();
+    let second_ack = service
+        .delete_volume_snapshot(second_request, None)
+        .await
+        .expect("concurrent natural-key accept converges");
+    let second_result = second_ack.result.expect("ack result");
+    assert_eq!(second_result.status, "OK");
+    assert_eq!(
+        second_result.operation_id, first_operation_id,
+        "the second accept must return the one journaled operation"
+    );
+    assert_eq!(
+        operation_count(&pool).await,
+        1,
+        "concurrent accepts must journal exactly one operation row"
+    );
+    let marker_owner: Option<String> = sqlx::query_scalar(
+        "SELECT snapshot_operation_id FROM volume_desired_state WHERE volume_id = 'vol-cm-1'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(marker_owner.as_deref(), Some(first_operation_id.as_str()));
+    let marker_generation: i64 = sqlx::query_scalar(
+        "SELECT desired_generation FROM volume_desired_state WHERE volume_id = 'vol-cm-1'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        marker_generation, recorded_generation,
+        "the replayed marker write must use the original dispatch generation"
+    );
+}
+
 /// A retry of the same Core delete after its success must be answered from
 /// the durable journal. The snapshot is intentionally gone and the volume
 /// generation has advanced, so re-running accept-time probes would turn a

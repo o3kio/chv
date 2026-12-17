@@ -3973,6 +3973,7 @@ impl LifecycleService for LifecycleServiceImplementation {
         // legacy path.
         let (authority, volume_summary, volume_node_id) =
             self.resolve_snapshot_delete_authority(&volume_id).await?;
+        let core_managed = matches!(authority, SnapshotDeleteAuthority::CoreManaged);
         let mut replay_idempotency_key = None;
         let mut replay_generation = None;
         let (journal_node_id, expected_generation) = match authority {
@@ -4098,7 +4099,8 @@ impl LifecycleService for LifecycleServiceImplementation {
         // specialized store path; explicit legacy passes None, preserving the
         // historical E=NULL journal. A replayed auto operation also supplies
         // its original generation-derived idempotency key.
-        let (operation_id, desired_generation, operation_created) = self
+        let pre_create_replay = replay_idempotency_key.is_some();
+        let (operation_id, mut desired_generation, operation_created) = self
             .create_operation_and_emit_with_correlation_and_dispatch(
                 "DeleteVolumeSnapshot",
                 journal_node_id,
@@ -4114,6 +4116,74 @@ impl LifecycleService for LifecycleServiceImplementation {
                 replay_generation,
             )
             .await?;
+
+        // A concurrent first accept can journal the same natural identity
+        // `(volume, snapshot, E)` after this request's pre-create replay
+        // lookup but before its operation INSERT. The specialized store
+        // entry point converges on that row and reports `created=false`;
+        // apply the same replay-status handling as the pre-create path before
+        // touching the marker or acceptance state.
+        if core_managed && !operation_created && !pre_create_replay {
+            let record = self
+                .operation_repo
+                .find_snapshot_delete_replay_by_operation_id(&operation_id)
+                .await?
+                .ok_or_else(|| {
+                    ControlPlaneServiceError::Internal(format!(
+                        "store reported replay of Core snapshot-delete operation \
+                         {operation_id} but the journal row is missing"
+                    ))
+                })?;
+            let replay = self.validate_core_snapshot_delete_replay(
+                record,
+                &meta,
+                &volume_id,
+                &request.snapshot_name,
+                request.expected_generation,
+            )?;
+            desired_generation = replay.desired_generation;
+            match replay.status {
+                OperationStatus::Succeeded => {
+                    tracing::debug!(
+                        operation_id = %replay.operation_id,
+                        volume_id = %volume_id,
+                        snapshot_name = %request.snapshot_name,
+                        "idempotently replaying a concurrently journaled succeeded Core \
+                         snapshot delete"
+                    );
+                    return Ok(Self::ok_ack(
+                        &replay.operation_id,
+                        "delete volume snapshot accepted",
+                    ));
+                }
+                OperationStatus::Failed if replay.error_code.as_deref() == Some("NODE_REMOVED") => {
+                    return Err(Self::node_removed_during_admission());
+                }
+                OperationStatus::Pending
+                | OperationStatus::Accepted
+                | OperationStatus::Running
+                | OperationStatus::RetryPending
+                | OperationStatus::AwaitingOperatorInput
+                | OperationStatus::Failed => {
+                    tracing::debug!(
+                        operation_id = %replay.operation_id,
+                        volume_id = %volume_id,
+                        snapshot_name = %request.snapshot_name,
+                        status = replay.status.as_str(),
+                        "reusing the concurrently journaled Core snapshot-delete operation"
+                    );
+                }
+                status => {
+                    return Err(ControlPlaneServiceError::Conflict(format!(
+                        "operation {} is already terminal with status {}; a new \
+                         snapshot delete requires a new operation id and observation",
+                        replay.operation_id,
+                        status.as_str()
+                    )));
+                }
+            }
+        }
+
         self.ensure_snapshot_replay_matches(
             &operation_id,
             operation_created,
