@@ -149,7 +149,7 @@ class ReleaseStatusTests(unittest.TestCase):
         )
         self.assertFalse(release["candidate"]["qualification"]["qualified"])
         self.assertTrue(release["candidate"]["superseded_as_stable_base"])
-        self.assertEqual(data["last_updated"], "2026-12-16")
+        self.assertEqual(data["last_updated"], "2026-12-17")
         self.assertEqual(data["stage_c_window"]["state"], "invalidated")
         frozen = data["frozen_release_branch"]
         self.assertEqual(frozen["name"], "release/0.4")

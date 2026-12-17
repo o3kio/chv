@@ -1,6 +1,6 @@
 # CHV Release Status
 
-> **Last updated:** 2026-12-16. The machine-readable source for current
+> **Last updated:** 2026-12-17. The machine-readable source for current
 > release and capability status is [`status.yaml`](status.yaml); generated
 > blocks on this page (At a glance and install pins) and in the README and
 > deployment architecture are checked against it by
@@ -14,7 +14,7 @@
 | Item | Current state |
 |---|---|
 | Current stable | **v0.3.0**, served by [`releases/latest`](https://github.com/o3kio/chv/releases/latest). |
-| Latest published candidate | **v0.4.0-rc.19**, published 2026-12-14T15:39:30Z at tag commit `8d7b3a94f4790c0a48318d865cd76097b45871ca` ([release](https://github.com/o3kio/chv/releases/tag/v0.4.0-rc.19)). It is a GitHub pre-release; `releases/latest` still resolves to `v0.3.0`. **v0.4.0-rc.19 is superseded as the stable base** by the Phase 1 product merges below; `v0.4.0-rc.20` is not cut yet. |
+| Latest published candidate | **v0.4.0-rc.19**, published 2026-12-14T15:39:30Z at tag commit `8d7b3a94f4790c0a48318d865cd76097b45871ca` ([release](https://github.com/o3kio/chv/releases/tag/v0.4.0-rc.19)). It is a GitHub pre-release; `releases/latest` still resolves to `v0.3.0`. **v0.4.0-rc.19 is superseded as the stable base** by the Phase 1 and Phase 2 product merges below; `v0.4.0-rc.20` is not cut yet. |
 | Candidate qualified? | **No.** v0.4.0-rc.19 is cut and published, but the exact-tag real-KVM 6/6 lane has **not run** and the fresh-host 4/4 lane passed **locally at the tag**, not in GitHub Actions. The v0.4.0-rc.19 Stage C window is invalidated. No qualification is claimed. |
 | Frozen release branch | **Not cut yet.** Policy (#1046) adopted: `release/0.4` will be cut from the prepared `v0.4.0-rc.20` candidate commit. RC/stable tags, `check-rc-drift`, the exact-tag lanes, and the support matrix target `release/0.4`; cluster-1.0 / E-epic work continues on `main` without invalidating the Stage C window. Only blocker-class fixes and explicitly classified lane-only cosmetic/docs changes are backported with an explicit window-restart decision. |
 | Current support matrix | **[v0.4.0-rc.18](v0.4.0-rc.18-support-matrix.md)** (2026-12-12). It describes the rc.18 artifact only; there is **no rc.19 or rc.20 support matrix yet**. The [v0.4.0-rc.8 matrix](v0.4.0-rc.8-support-matrix.md) remains the historical record for v0.4.0-rc.8. None is a qualification. |
@@ -40,8 +40,97 @@ reclamation) and #1024 (`serde-saphyr` 3.x) remain deferred post-stable.
 Stage 1.3 is partially exercised: the E01 package-installed three-node
 nested-KVM lane ran at `e3302e15` (a descendant of Phase 1 closure `91db2531`;
 evidence merged at `159d91d9`). The remaining Stage 1.3 lanes (E07, E04, E03,
-E08/#893, E09, #480) have not run on the Phase 1 tree. These records are lab
-evidence only and are never qualification claims.
+E08/#893, E09) have not run. A **partial** #480 entry smoke lane ran later on
+the Phase 2 tree; it does not complete those five lanes or close the full #480
+matrix and is recorded below. These records are lab evidence only and are
+never qualification claims.
+
+## Phase 2 and Dec 16-17 product merges (2026-12-17)
+
+The Phase 2 issue batch and the Dec 16-17 product merges are on `main`. They
+extend the rc.19 supersession: `v0.4.0-rc.20` remains the stable-base target,
+is not cut, and has no qualification. `release/0.4` is not cut.
+
+- **Phase 2 pre-lane fixes (#1066, #1070, #1071).** On agent-only nodes,
+  `chv-agent` no longer `Wants=` the control plane, and the control-plane unit
+  is conditioned on `/etc/chv/controlplane.toml`, so an explicit start is
+  inert without its config; single-host installs still start the control plane
+  explicitly (#1066). Authority-unknown agent VM fragments are retired into a
+  bounded retained map and their runtime directories are renamed under
+  `orphaned-vms/` only after fail-closed authority, in-flight-operation, and
+  VMM guards (#1070). The default NoCloud seed omits the schema-invalid
+  `ssh_authorized_keys: []`; caller-supplied user-data remains byte-identical
+  (#1071). The lab evidence has different shapes: at `6f7c0d36`
+  (snapshot.11 packages), #1066 was verified on the installed units in all
+  three role shapes after the disclosed removal of shadowing `/etc` copies,
+  and #1071 on a normal-path guest that reached cloud-init completion and a
+  login prompt with no `schema.py`, schema-validation, or
+  `ssh_authorized_keys` console output. #1070 was exercised with a deliberately
+  created stale projection backed by a soft-deleted Core tombstone: one
+  fragment retired and one runtime directory was quarantined. The plan's
+  existing `2f44be0b…` orphan leg was **not demonstrated**: that id had no
+  cache projection, was not quarantined by the fragment-retirement path, and
+  remained until the row-12 cleanup. These are lab observations only, not
+  qualification.
+- **Lane-driven fixes in the `ff0739f7` integration merge (#1078, #1079,
+  #1081).** Tarball and quick installs now place systemd units in the vendor
+  directory and remove only byte-identical legacy `/etc/systemd/system`
+  copies, so package upgrades are no longer shadowed (#1078). Explicit VM stop
+  now terminates and reaps the VMM, including an adopted `--no-shutdown`
+  process, instead of reporting `Stopped` over a live process (#1079). A
+  node-local volume offered to a VM on another node is refused synchronously
+  with `VOLUME_NODE_MISMATCH` instead of being accepted and failing at
+  dispatch, while shareable (NFS) cross-node attach/detach dispatches to the
+  VM's node (#1081). The lane recorded these defects; the fixes landed after
+  it and have not had a full #480 re-run.
+- **Phase 2 batch membership and root-doc correction (#1047).** The
+  `ff0739f7` title lists #1078, #1070, #1081, #1079, #1047, #1049, #1052,
+  #1053 and #1058; its new lane-driven runtime fixes are #1078, #1079 and
+  #1081. #1066 and #1071 are Phase 2 work but are not in that integration's
+  delta: they landed separately and earlier at `3956a8e1` and `21c813bf`.
+  #1070's primary authority-unknown fragment-retirement fix also landed
+  earlier, at `6f7c0d36`; `ff0739f7` additionally carried the `#1070 residual`
+  follow-up that reconciles projection-less runtime directories under
+  fail-closed protection guards, with tests. That integration follow-up is
+  code/test evidence, not a re-run of the undemonstrated existing-orphan lab
+  leg. #1049, #1052, #1053 and #1058 are ADR/lint/UI-size/docs maintenance,
+  not runtime fixes. #1047 corrected the root `README.md` and the
+  then-current `PHASED_IMPLEMENTATION_PLAN.md` status to rc.19. #1048 later
+  archived that plan: it now explicitly disclaims current release status and
+  must not be updated as a release-status source. The `README.md` rc.19
+  correction remains; the archived plan is not a current rc.19 claim.
+- **Per-node agent credentials (#1054).** Enrollment and rotation mint a
+  node-bound credential; dispatch and pooled-channel reuse resolve it, and
+  multi-host no longer sends the legacy shared agent token. Multi-host remains
+  `[CODE-SUPPORTED, UNQUALIFIED]`.
+- **Default TLS edge (#1055).** Fresh installs serve the Web UI/API/login and
+  console over TLS (nginx `:443` with a `:80` redirect, or `[http_tls]` for the
+  binary-served path); plaintext requires the explicit
+  `INSTALL_CHV_PLAINTEXT_HTTP=1` opt-out. rc.19 does not include this default.
+- **Transactional audit outbox (#1056).** Every audited mutating BFF/operator
+  route, control-plane mutation route, and 43 gRPC RPCs now enqueue their
+  evidence in the mutation's transaction.
+- **Legacy authority fence (#1050).** `authority_mode = "legacy"` is deprecated
+  and frozen for single-host compatibility; cluster-1.0 gates and multi-host
+  topology fail closed, with retirement targeted at the existing 2027-06-30
+  maintainer gate. No removal is claimed.
+- **Stord migration persistence (#1057).** Source/destination migration state
+  is journaled across stord restarts; an interrupted migration fails fast and
+  cleans up provably owned partial destination volumes. This is not stream or
+  bitmap resumption.
+- **Core-managed volume delete (#1080).** Detached, leased-clean standalone
+  `data` volumes can be reclaimed through a Core-journaled `DeleteVolume`;
+  standalone volume create remains refused on core-managed nodes, and VM-delete
+  still retains disks by default. The backing file/LV is irreversibly
+  reclaimed.
+
+The **partial #480 entry smoke lane** ran on 2026-12-15 on the three-node
+nested-KVM lab at `6f7c0d36` (snapshot.11 packages): rows 1, 2, 4, 6, 7, 8 and
+9 passed, row 3 was partial (#1079), row 5 was partial (#1080/#1081), row 10
+was refusal-only, row 11 was a fabric gap, and row 12 passed after a disclosed
+cleanup intervention. It is lab evidence only; the full #480 matrix remains
+open. See
+[the lane record](../evidence/cluster-1.0/2026-12-15-480-partial-smoke.md).
 
 ## Candidate history
 
@@ -151,13 +240,17 @@ No window completion is claimed.
 ## What should I install?
 
 Pin `0.4.0-rc.19` explicitly only if you need the latest **published**
-artifact. It is no longer the stable-base candidate: Phase 1 product merges on
-`main` superseded it and invalidated its Stage C window, so it lacks the
-boot-on-create, boot-liveness, firmware-preflight, and `chvctl` refresh fixes.
-No rc.20 is published yet; the stable base moves to the rc.20 line. rc.18 is
-superseded and should not be used for new work. The current stable `v0.3.0`
-predates the WebUI serving shape the current installer writes, and the quick
-installer refuses anything below `0.4.0`.
+artifact. It is no longer the stable-base candidate: Phase 1 and later product
+merges on `main` superseded it and invalidated its Stage C window, so it lacks
+the boot-on-create, boot-liveness, firmware-preflight, and `chvctl` refresh
+fixes, the Phase 2 agent-only-unit, NoCloud-seed, unit-layout, explicit-stop,
+and cross-node-placement fixes, and the Dec 16-17 per-node credential,
+default-TLS, audit-outbox, legacy-fence, stord-migration-persistence, and
+volume-delete changes. No rc.20 is published yet; the stable base moves to the
+rc.20 line.
+rc.18 is superseded and should not be used for new work. The current stable
+`v0.3.0` predates the WebUI serving shape the current installer writes, and
+the quick installer refuses anything below `0.4.0`.
 
 <!-- BEGIN GENERATED: current-status-install -->
 ```bash
@@ -313,10 +406,12 @@ capability.
   CI; until it is, a self-hosted-runner run remains part of the gate.
 - **Stage 1.3 lab lanes.** E01's package-installed three-node nested-KVM lane
   ran at `e3302e15` and is recorded in
-  [its evidence](../evidence/cluster-1.0/2026-12-15-e01-three-node-transport.md);
-  it is lab evidence only. The remaining Stage 1.3 lanes (E07, E04, E03,
-  E08/#893, E09, #480) have not run on the Phase 1 tree. Their records will be
-  lab evidence, not qualification.
+  [its evidence](../evidence/cluster-1.0/2026-12-15-e01-three-node-transport.md).
+  The partial #480 entry smoke lane ran on 2026-12-15 at `6f7c0d36`
+  ([record](../evidence/cluster-1.0/2026-12-15-480-partial-smoke.md)); the
+  full #480 matrix remains open. E07, E04, E03, E08/#893 and E09 have not run;
+  no Phase 2 coverage is claimed for those lanes. These records are lab
+  evidence only, not qualification.
 - **A stable `v0.4.0` tag and the second-custodian key recovery.** Both remain
   release gates in the field plan.
 - **rc.9–rc.18 dedicated release notes.** The rc.18 [support
@@ -340,11 +435,15 @@ capability.
   `docs/**` and `CHANGELOG.md`; editing either in a stable-prep commit would
   make the candidate non-promotable. The same allowlist governs the rc.20
   stable-prep delta. **Correction ([#1047](https://github.com/o3kio/chv/issues/1047),
-  2026-12-15):** both root documents now name rc.19 and point to the current
-  release status. This docs-only correction does not change the rc.19 tag or
-  artifacts, cut rc.20, or alter any release/qualification status. **The
-  machine-readable source is [`status.yaml`](status.yaml); this page carries
-  the evidence narrative.**
+  2026-12-15):** both root documents then named rc.19 and pointed to the
+  current release status. This docs-only correction did not change the rc.19
+  tag or artifacts, cut rc.20, or alter any release/qualification status.
+  **Later archival ([#1048](https://github.com/o3kio/chv/issues/1048)):** the
+  `PHASED_IMPLEMENTATION_PLAN.md` status section was replaced by an archived
+  historical-roadmap notice, so that file no longer makes any current rc.19
+  claim; `README.md` retains the rc.19 correction. **The machine-readable
+  source is [`status.yaml`](status.yaml); this page carries the evidence
+  narrative.**
 
 ## Qualification history
 
