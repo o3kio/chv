@@ -909,18 +909,36 @@ def validate_status(data: dict, root: pathlib.Path) -> None:
             "stage_c_window.state",
             f"expected one of {sorted(ALLOWED_STAGE_C_STATES)}, got {stage_state!r}",
         )
-    # A not-open window has no opening/closing facts. Accept the explicit
-    # "PENDING" sentinel for those fields instead of forcing a fabricated
-    # timestamp into the source; any other value is still strictly validated.
-    if stage_state == "not-open" and stage["opened_at"] == "PENDING":
+    # A not-open window has no opening/closing facts: both fields must use the
+    # explicit "PENDING" sentinel, never a fabricated or stale real timestamp.
+    # Any other state must carry real facts (the placeholder is rejected).
+    if stage_state == "not-open":
+        if stage["opened_at"] != "PENDING":
+            _fail(
+                "stage_c_window.opened_at",
+                "must be 'PENDING' when state is 'not-open'",
+            )
+        if stage["ended_on"] != "PENDING":
+            _fail(
+                "stage_c_window.ended_on",
+                "must be 'PENDING' when state is 'not-open'",
+            )
         stage_opened = "PENDING"
+        stage_ended = "PENDING"
     else:
+        if stage["opened_at"] == "PENDING":
+            _fail(
+                "stage_c_window.opened_at",
+                "PENDING is only valid when state is 'not-open'",
+            )
+        if stage["ended_on"] == "PENDING":
+            _fail(
+                "stage_c_window.ended_on",
+                "PENDING is only valid when state is 'not-open'",
+            )
         stage_opened = _validate_timestamp(
             stage["opened_at"], "stage_c_window.opened_at"
         )
-    if stage_state == "not-open" and stage["ended_on"] == "PENDING":
-        stage_ended = "PENDING"
-    else:
         stage_ended = _validate_date(stage["ended_on"], "stage_c_window.ended_on")
     stage_reason = _require_str(stage["reason"], "stage_c_window.reason")
     _validate_no_table_break(

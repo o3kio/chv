@@ -204,6 +204,30 @@ class ReleaseStatusTests(unittest.TestCase):
         with self.assertRaisesRegex(checker.StatusError, "opened_at"):
             checker.validate_status(data, ROOT)
 
+    def test_not_open_stage_window_rejects_real_opening_or_closing_facts(self):
+        data = self.valid_data()
+        data["stage_c_window"]["opened_at"] = "2026-12-17T16:57:58Z"
+        with self.assertRaisesRegex(checker.StatusError, "opened_at.*PENDING"):
+            checker.validate_status(data, ROOT)
+
+        data = self.valid_data()
+        data["stage_c_window"]["ended_on"] = "2026-12-17"
+        with self.assertRaisesRegex(checker.StatusError, "ended_on.*PENDING"):
+            checker.validate_status(data, ROOT)
+
+    def test_open_or_closed_stage_window_rejects_pending_sentinel(self):
+        data = self.valid_data()
+        data["stage_c_window"]["state"] = "open"
+        data["stage_c_window"]["opened_at"] = "2026-12-17T16:57:58Z"
+        with self.assertRaisesRegex(checker.StatusError, "ended_on.*PENDING"):
+            checker.validate_status(data, ROOT)
+
+        data = self.valid_data()
+        data["stage_c_window"]["state"] = "closed"
+        data["stage_c_window"]["opened_at"] = "2026-12-17T16:57:58Z"
+        with self.assertRaisesRegex(checker.StatusError, "ended_on.*PENDING"):
+            checker.validate_status(data, ROOT)
+
     def test_yaml_subset_parser_handles_blocks_comments_and_scalars(self):
         parsed = checker.parse_yaml(
             """
