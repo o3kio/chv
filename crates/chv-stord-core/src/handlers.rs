@@ -649,6 +649,9 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             .as_ref()
             .map(|m| operation_span(&m.operation_id))
             .unwrap_or_else(|| operation_span(""));
+        // Serialize session creation/removal/retargeting with Core-managed
+        // destructive snapshot deletion's detached check-and-delete window.
+        let _mutation_guard = self.sessions.mutation_guard().await;
 
         if req.volume_id.is_empty() {
             return Ok(Response::new(proto::OpenVolumeResponse {
@@ -869,6 +872,9 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             .as_ref()
             .map(|m| operation_span(&m.operation_id))
             .unwrap_or_else(|| operation_span(""));
+        // Serialize session creation/removal/retargeting with Core-managed
+        // destructive snapshot deletion's detached check-and-delete window.
+        let _mutation_guard = self.sessions.mutation_guard().await;
 
         if let Some(s) = self.sessions.get(&req.volume_id, &req.attachment_handle) {
             // Refuse while the session is still attached to a VM. The
@@ -1048,6 +1054,9 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             .as_ref()
             .map(|m| operation_span(&m.operation_id))
             .unwrap_or_else(|| operation_span(""));
+        // Serialize session creation/removal/retargeting with Core-managed
+        // destructive snapshot deletion's detached check-and-delete window.
+        let _mutation_guard = self.sessions.mutation_guard().await;
 
         if self
             .sessions
@@ -1151,6 +1160,9 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             .as_ref()
             .map(|m| operation_span(&m.operation_id))
             .unwrap_or_else(|| operation_span(""));
+        // Serialize session creation/removal/retargeting with Core-managed
+        // destructive snapshot deletion's detached check-and-delete window.
+        let _mutation_guard = self.sessions.mutation_guard().await;
 
         // TODO: add a secondary index or find_by_volume_and_vm method if this becomes a hot path.
         let sessions = self.sessions.list();
@@ -1422,24 +1434,148 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             .map(|m| operation_span(&m.operation_id))
             .unwrap_or_else(|| operation_span(""));
 
-        let sessions = self.sessions.list();
-        let session = sessions.into_iter().find(|s| s.volume_id == req.volume_id);
-
-        let (volume_id, handle) = match session {
-            Some(s) => (s.volume_id, s.attachment_handle),
-            None => match self.detached_local_volume_handle(&req.volume_id).await {
-                Some(handle) => (req.volume_id.clone(), handle),
-                None => {
-                    let e = self
-                        .sessionless_snapshot_refusal(&req.volume_id, "delete_snapshot")
-                        .await;
-                    return Ok(Response::new(e.to_proto_result()));
-                }
-            },
-        };
-
+        if let Err(e) = Self::validate_snapshot_or_clone_name(&req.volume_id, "volume_id") {
+            return Ok(Response::new(e.to_proto_result()));
+        }
         if let Err(e) = Self::validate_snapshot_or_clone_name(&req.snapshot_name, "snapshot_name") {
             return Ok(Response::new(e.to_proto_result()));
+        }
+
+        if !req.require_detached && !req.require_exists {
+            // Explicitly legacy path: preserve the historical idempotent
+            // session-or-detached resolution byte-for-byte. Core-only
+            // tombstones/flags are never consulted here.
+            let sessions = self.sessions.list();
+            let session = sessions.into_iter().find(|s| s.volume_id == req.volume_id);
+            let (volume_id, handle) = match session {
+                Some(s) => (s.volume_id, s.attachment_handle),
+                None => match self.detached_local_volume_handle(&req.volume_id).await {
+                    Some(handle) => (req.volume_id.clone(), handle),
+                    None => {
+                        let e = self
+                            .sessionless_snapshot_refusal(&req.volume_id, "delete_snapshot")
+                            .await;
+                        return Ok(Response::new(e.to_proto_result()));
+                    }
+                },
+            };
+            if let Err(e) = self
+                .backend
+                .delete_snapshot(&volume_id, &handle, &req.snapshot_name)
+                .await
+            {
+                return Ok(Response::new(e.to_proto_result()));
+            }
+            return Ok(Response::new(Self::ok_result()));
+        }
+
+        // Core-managed deletion. Hold the shared session-mutation gate from
+        // detached resolution through the backend side effect: open, close,
+        // attach, and detach take the same gate, so a session cannot appear
+        // between the check and the delete.
+        let operation_id = req
+            .meta
+            .as_ref()
+            .map(|meta| meta.operation_id.as_str())
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| {
+                Status::invalid_argument(
+                    "Core snapshot deletion requires meta.operation_id for durable idempotency",
+                )
+            })?
+            .to_string();
+        let store = self.store.as_ref().ok_or_else(|| {
+            Status::failed_precondition(
+                "Core snapshot deletion requires durable stord operation storage",
+            )
+        })?;
+        let _mutation_guard = self.sessions.mutation_guard().await;
+
+        // Replay must not depend on mutable attach state. A committed
+        // same-operation retry is already authoritative success even if the
+        // volume has since been opened, detached, or removed.
+        let prior_claim = match store
+            .probe_snapshot_delete(&operation_id, &req.volume_id, &req.snapshot_name)
+            .await
+        {
+            Ok(claim) => claim,
+            Err(e) => return Ok(Response::new(e.to_proto_result())),
+        };
+        if prior_claim == Some(crate::store::SnapshotDeleteBegin::Committed) {
+            return Ok(Response::new(Self::ok_result()));
+        }
+        let prior_pending = prior_claim == Some(crate::store::SnapshotDeleteBegin::Pending);
+
+        // First-attempt and ambiguous-pending replays still fail closed while
+        // an attachment exists. Holding the shared gate makes this check and
+        // the backend side effect one session-mutation critical section.
+        let sessions: Vec<_> = self
+            .sessions
+            .list()
+            .into_iter()
+            .filter(|s| s.volume_id == req.volume_id)
+            .collect();
+        if !sessions.is_empty() {
+            let e = ChvError::VolumeInUse {
+                volume_id: req.volume_id.clone(),
+                reason: format!(
+                    "{} open stord session(s) remain; Core snapshot deletion requires a detached volume",
+                    sessions.len()
+                ),
+            };
+            return Ok(Response::new(e.to_proto_result()));
+        }
+
+        let (volume_id, handle) = match self.detached_local_volume_handle(&req.volume_id).await {
+            Some(handle) => (req.volume_id.clone(), handle),
+            None => {
+                let e = self
+                    .sessionless_snapshot_refusal(&req.volume_id, "delete_snapshot")
+                    .await;
+                return Ok(Response::new(e.to_proto_result()));
+            }
+        };
+
+        let exists = match self
+            .backend
+            .stat_snapshot(&volume_id, &handle, &req.snapshot_name)
+            .await
+        {
+            Ok(exists) => exists,
+            Err(e) => return Ok(Response::new(e.to_proto_result())),
+        };
+
+        if !exists {
+            if prior_pending {
+                // A prior attempt wrote its claim after proving the snapshot
+                // existed, then lost the response (possibly after unlinking
+                // it). Missing is the expected post-delete state.
+                if let Err(e) = store.commit_snapshot_delete(&operation_id).await {
+                    return Ok(Response::new(e.to_proto_result()));
+                }
+                return Ok(Response::new(Self::ok_result()));
+            }
+            // No claim was written for a never-existing snapshot. Keep it that
+            // way: a later create must not turn replay into a surprise delete.
+            let e = ChvError::NotFound {
+                resource: "snapshot".to_string(),
+                id: format!("{}/{}", req.volume_id, req.snapshot_name),
+            };
+            return Ok(Response::new(e.to_proto_result()));
+        }
+
+        // Write the durable intent only after detached/existence preflight.
+        // A crash before this point leaves no tombstone; a crash after it is
+        // exactly the ambiguous window the pending state exists to reconcile.
+        let begin = match store
+            .begin_snapshot_delete(&operation_id, &volume_id, &req.snapshot_name)
+            .await
+        {
+            Ok(begin) => begin,
+            Err(e) => return Ok(Response::new(e.to_proto_result())),
+        };
+        if begin == crate::store::SnapshotDeleteBegin::Committed {
+            return Ok(Response::new(Self::ok_result()));
         }
 
         if let Err(e) = self
@@ -1447,10 +1583,105 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             .delete_snapshot(&volume_id, &handle, &req.snapshot_name)
             .await
         {
+            // Keep the pending row: the backend may have completed before a
+            // transport/IO error surfaced. Replay reconciles artifact state.
+            return Ok(Response::new(e.to_proto_result()));
+        }
+        if let Err(e) = store.commit_snapshot_delete(&operation_id).await {
+            // The artifact is already gone. Keeping the pending row makes the
+            // retry idempotent instead of falsely reporting a missing new
+            // snapshot.
             return Ok(Response::new(e.to_proto_result()));
         }
 
         Ok(Response::new(Self::ok_result()))
+    }
+
+    /// Read-only snapshot existence/ambiguity proof for the Core-managed
+    /// delete path. Legacy `DeleteSnapshot` stays idempotent; this RPC is
+    /// the separate observation that prevents a new Core operation from
+    /// acknowledging a snapshot that never existed.
+    ///
+    /// Resolution mirrors `delete_snapshot` (the first session would be
+    /// ambiguous when several rows match, so it is refused here), except a
+    /// Core caller can require the detached path. No session, lease, or
+    /// artifact is created, changed, or removed.
+    async fn stat_snapshot(
+        &self,
+        request: Request<proto::StatSnapshotRequest>,
+    ) -> Result<Response<proto::StatSnapshotResponse>, Status> {
+        self.metrics.increment_counter("stord_stat_snapshot_total");
+        let req = request.into_inner();
+        let _span = req
+            .meta
+            .as_ref()
+            .map(|m| operation_span(&m.operation_id))
+            .unwrap_or_else(|| operation_span(""));
+
+        let respond = |result: Result<bool, ChvError>| {
+            let (result, exists) = match result {
+                Ok(exists) => (Self::ok_result(), exists),
+                Err(e) => (e.to_proto_result(), false),
+            };
+            Ok(Response::new(proto::StatSnapshotResponse {
+                result: Some(result),
+                exists,
+            }))
+        };
+
+        if let Err(e) = Self::validate_snapshot_or_clone_name(&req.volume_id, "volume_id") {
+            return respond(Err(e));
+        }
+        if let Err(e) = Self::validate_snapshot_or_clone_name(&req.snapshot_name, "snapshot_name") {
+            return respond(Err(e));
+        }
+
+        // Match the deletion gate so an accept-time observation cannot be
+        // interleaved with a session retarget. This remains read-only.
+        let _mutation_guard = self.sessions.mutation_guard().await;
+        let sessions: Vec<_> = self
+            .sessions
+            .list()
+            .into_iter()
+            .filter(|s| s.volume_id == req.volume_id)
+            .collect();
+        if sessions.len() > 1 {
+            return respond(Err(ChvError::Conflict {
+                resource: "snapshot resolution".to_string(),
+                id: format!(
+                    "{}/{} has {} matching stord sessions",
+                    req.volume_id,
+                    req.snapshot_name,
+                    sessions.len()
+                ),
+            }));
+        }
+        if req.require_detached && !sessions.is_empty() {
+            return respond(Err(ChvError::VolumeInUse {
+                volume_id: req.volume_id.clone(),
+                reason: "an open stord session remains; Core snapshot deletion requires a detached volume"
+                    .to_string(),
+            }));
+        }
+
+        let (volume_id, handle) = match sessions.into_iter().next() {
+            Some(s) => (s.volume_id, s.attachment_handle),
+            None => match self.detached_local_volume_handle(&req.volume_id).await {
+                Some(handle) => (req.volume_id.clone(), handle),
+                None => {
+                    let e = self
+                        .sessionless_snapshot_refusal(&req.volume_id, "stat_snapshot")
+                        .await;
+                    return respond(Err(e));
+                }
+            },
+        };
+
+        respond(
+            self.backend
+                .stat_snapshot(&volume_id, &handle, &req.snapshot_name)
+                .await,
+        )
     }
 
     /// #522 (DP3): the stord destroy primitive's API half — the first
@@ -2671,7 +2902,49 @@ mod tests {
             }),
             volume_id: volume_id.to_string(),
             snapshot_name: snapshot_name.to_string(),
+            require_detached: false,
+            require_exists: false,
         }
+    }
+
+    fn core_delete_snapshot_request(
+        operation_id: &str,
+        volume_id: &str,
+        snapshot_name: &str,
+    ) -> proto::DeleteSnapshotRequest {
+        proto::DeleteSnapshotRequest {
+            meta: Some(proto::Meta {
+                operation_id: operation_id.to_string(),
+                request_unix_ms: 0,
+            }),
+            volume_id: volume_id.to_string(),
+            snapshot_name: snapshot_name.to_string(),
+            require_detached: true,
+            require_exists: true,
+        }
+    }
+
+    fn stored_core_service(
+        runtime_dir: &std::path::Path,
+    ) -> (
+        StorageServiceImpl<LocalFileBackend>,
+        crate::store::SessionStore,
+    ) {
+        let db = runtime_dir.join("stord.db");
+        let mut svc = make_service(runtime_dir, vec![runtime_dir.to_path_buf()]);
+        let store = crate::store::SessionStore::new(&db).unwrap();
+        svc.set_store(crate::store::SessionStore::new(&db).unwrap());
+        (svc, store)
+    }
+
+    async fn call_delete_snapshot(
+        svc: &StorageServiceImpl<LocalFileBackend>,
+        request: proto::DeleteSnapshotRequest,
+    ) -> proto::Result {
+        proto::storage_service_server::StorageService::delete_snapshot(svc, Request::new(request))
+            .await
+            .unwrap()
+            .into_inner()
     }
 
     fn result_fields(res: &proto::Result) -> (String, String, String) {
@@ -3049,6 +3322,316 @@ mod tests {
             std::fs::read(&carrier).unwrap(),
             b"live-content",
             "delete-snapshot must not touch the live carrier"
+        );
+    }
+
+    #[tokio::test]
+    async fn core_delete_snapshot_committed_replay_precedes_session_and_volume_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, store) = stored_core_service(dir.path());
+        let carrier = dir.path().join("vol-core.img");
+        let snap = dir.path().join("vol-core-snap1.img");
+        std::fs::write(&carrier, b"live-content").unwrap();
+        std::fs::write(&snap, b"snapshot-content").unwrap();
+        let request = core_delete_snapshot_request("op-core-replay", "vol-core", "snap1");
+
+        let first = call_delete_snapshot(&svc, request.clone()).await;
+        let (status, code, summary) = result_fields(&first);
+        assert!(
+            status.eq_ignore_ascii_case("ok"),
+            "{status} {code} {summary}"
+        );
+        assert!(!snap.exists());
+
+        // Model a retry after the volume was removed and the same id reopened.
+        // The durable committed tombstone, not mutable attach state, is the
+        // authority for this same-operation replay.
+        std::fs::remove_file(&carrier).unwrap();
+        svc.sessions().upsert(Session {
+            volume_id: "vol-core".to_string(),
+            vm_id: Some("vm-after-delete".to_string()),
+            attachment_handle: "local-vol-core-vol-core.img".to_string(),
+            export_kind: "raw".to_string(),
+            export_path: carrier.to_string_lossy().to_string(),
+            runtime_status: "open".to_string(),
+            backend_class: "local".to_string(),
+        });
+
+        let replay = call_delete_snapshot(&svc, request).await;
+        let (status, code, summary) = result_fields(&replay);
+        assert!(
+            status.eq_ignore_ascii_case("ok"),
+            "committed replay must not consult the open session or missing carrier: \
+             {status} {code} {summary}"
+        );
+        assert_eq!(
+            store
+                .probe_snapshot_delete("op-core-replay", "vol-core", "snap1")
+                .await
+                .unwrap(),
+            Some(crate::store::SnapshotDeleteBegin::Committed)
+        );
+    }
+
+    #[tokio::test]
+    async fn core_delete_snapshot_never_existing_writes_no_claim_and_stays_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, store) = stored_core_service(dir.path());
+        std::fs::write(dir.path().join("vol-core-missing.img"), b"live").unwrap();
+        let request = core_delete_snapshot_request("op-core-missing", "vol-core-missing", "absent");
+
+        let first = call_delete_snapshot(&svc, request.clone()).await;
+        let (status, code, summary) = result_fields(&first);
+        assert!(
+            !status.eq_ignore_ascii_case("ok"),
+            "{status} {code} {summary}"
+        );
+        assert_eq!(code, "NOT_FOUND", "{summary}");
+        assert_eq!(
+            store
+                .probe_snapshot_delete("op-core-missing", "vol-core-missing", "absent")
+                .await
+                .unwrap(),
+            None,
+            "a pre-side-effect NotFound must not leave a pending tombstone"
+        );
+
+        // Repeating the genuinely new request remains a terminal absence, not
+        // an idempotent success manufactured by a stale claim.
+        let replay = call_delete_snapshot(&svc, request).await;
+        let (status, code, summary) = result_fields(&replay);
+        assert!(
+            !status.eq_ignore_ascii_case("ok"),
+            "{status} {code} {summary}"
+        );
+        assert_eq!(code, "NOT_FOUND", "{summary}");
+
+        // Once the snapshot actually exists, the same operation can proceed:
+        // there was no prior intent to resurrect.
+        std::fs::write(
+            dir.path().join("vol-core-missing-absent.img"),
+            b"now-created",
+        )
+        .unwrap();
+        let created = call_delete_snapshot(
+            &svc,
+            core_delete_snapshot_request("op-core-missing", "vol-core-missing", "absent"),
+        )
+        .await;
+        let (status, code, summary) = result_fields(&created);
+        assert!(
+            status.eq_ignore_ascii_case("ok"),
+            "{status} {code} {summary}"
+        );
+    }
+
+    #[tokio::test]
+    async fn core_delete_snapshot_pending_replay_finalizes_missing_artifact() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, store) = stored_core_service(dir.path());
+        std::fs::write(dir.path().join("vol-core-pending.img"), b"live").unwrap();
+        assert_eq!(
+            store
+                .begin_snapshot_delete("op-core-pending", "vol-core-pending", "snap1")
+                .await
+                .unwrap(),
+            crate::store::SnapshotDeleteBegin::Started
+        );
+        // The snapshot is absent: the prior attempt may have unlinked it and
+        // lost the response before recording the commit.
+        let replay = call_delete_snapshot(
+            &svc,
+            core_delete_snapshot_request("op-core-pending", "vol-core-pending", "snap1"),
+        )
+        .await;
+        let (status, code, summary) = result_fields(&replay);
+        assert!(
+            status.eq_ignore_ascii_case("ok"),
+            "{status} {code} {summary}"
+        );
+        assert_eq!(
+            store
+                .probe_snapshot_delete("op-core-pending", "vol-core-pending", "snap1")
+                .await
+                .unwrap(),
+            Some(crate::store::SnapshotDeleteBegin::Committed)
+        );
+    }
+
+    #[tokio::test]
+    async fn core_delete_snapshot_pending_replay_reexecutes_existing_artifact() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, store) = stored_core_service(dir.path());
+        std::fs::write(dir.path().join("vol-core-pending-live.img"), b"live").unwrap();
+        let snap = dir.path().join("vol-core-pending-live-snap1.img");
+        std::fs::write(&snap, b"snapshot").unwrap();
+        store
+            .begin_snapshot_delete("op-core-pending-live", "vol-core-pending-live", "snap1")
+            .await
+            .unwrap();
+
+        let replay = call_delete_snapshot(
+            &svc,
+            core_delete_snapshot_request("op-core-pending-live", "vol-core-pending-live", "snap1"),
+        )
+        .await;
+        let (status, code, summary) = result_fields(&replay);
+        assert!(
+            status.eq_ignore_ascii_case("ok"),
+            "{status} {code} {summary}"
+        );
+        assert!(!snap.exists(), "pending replay must finish the delete");
+        assert_eq!(
+            store
+                .probe_snapshot_delete("op-core-pending-live", "vol-core-pending-live", "snap1")
+                .await
+                .unwrap(),
+            Some(crate::store::SnapshotDeleteBegin::Committed)
+        );
+    }
+
+    #[tokio::test]
+    async fn core_delete_snapshot_first_attached_refusal_leaves_no_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, store) = stored_core_service(dir.path());
+        let carrier = dir.path().join("vol-core-attached.img");
+        let snap = dir.path().join("vol-core-attached-snap1.img");
+        std::fs::write(&carrier, b"live").unwrap();
+        std::fs::write(&snap, b"snapshot").unwrap();
+        svc.sessions().upsert(Session {
+            volume_id: "vol-core-attached".to_string(),
+            vm_id: None,
+            attachment_handle: "local-vol-core-attached-vol-core-attached.img".to_string(),
+            export_kind: "raw".to_string(),
+            export_path: carrier.to_string_lossy().to_string(),
+            runtime_status: "open".to_string(),
+            backend_class: "local".to_string(),
+        });
+        let request =
+            core_delete_snapshot_request("op-core-attached", "vol-core-attached", "snap1");
+
+        let refused = call_delete_snapshot(&svc, request.clone()).await;
+        let (status, code, summary) = result_fields(&refused);
+        assert!(
+            !status.eq_ignore_ascii_case("ok"),
+            "{status} {code} {summary}"
+        );
+        assert!(summary.contains("detached"), "{summary}");
+        assert!(
+            snap.exists(),
+            "the refused delete must not touch the snapshot"
+        );
+        assert_eq!(
+            store
+                .probe_snapshot_delete("op-core-attached", "vol-core-attached", "snap1")
+                .await
+                .unwrap(),
+            None,
+            "a pre-side-effect attachment refusal must not leave a claim"
+        );
+
+        svc.sessions().remove(
+            "vol-core-attached",
+            "local-vol-core-attached-vol-core-attached.img",
+        );
+        let retry = call_delete_snapshot(&svc, request).await;
+        let (status, code, summary) = result_fields(&retry);
+        assert!(
+            status.eq_ignore_ascii_case("ok"),
+            "{status} {code} {summary}"
+        );
+        assert!(!snap.exists());
+    }
+
+    #[tokio::test]
+    async fn core_delete_snapshot_pending_replay_still_refuses_an_attachment() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, store) = stored_core_service(dir.path());
+        let carrier = dir.path().join("vol-core-pending-attached.img");
+        std::fs::write(&carrier, b"live").unwrap();
+        std::fs::write(
+            dir.path().join("vol-core-pending-attached-snap1.img"),
+            b"snapshot",
+        )
+        .unwrap();
+        store
+            .begin_snapshot_delete(
+                "op-core-pending-attached",
+                "vol-core-pending-attached",
+                "snap1",
+            )
+            .await
+            .unwrap();
+        svc.sessions().upsert(Session {
+            volume_id: "vol-core-pending-attached".to_string(),
+            vm_id: Some("vm-1".to_string()),
+            attachment_handle: "local-vol-core-pending-attached-vol-core-pending-attached.img"
+                .to_string(),
+            export_kind: "raw".to_string(),
+            export_path: carrier.to_string_lossy().to_string(),
+            runtime_status: "open".to_string(),
+            backend_class: "local".to_string(),
+        });
+
+        let replay = call_delete_snapshot(
+            &svc,
+            core_delete_snapshot_request(
+                "op-core-pending-attached",
+                "vol-core-pending-attached",
+                "snap1",
+            ),
+        )
+        .await;
+        let (status, code, summary) = result_fields(&replay);
+        assert!(
+            !status.eq_ignore_ascii_case("ok"),
+            "{status} {code} {summary}"
+        );
+        assert!(summary.contains("detached"), "{summary}");
+        assert_eq!(
+            store
+                .probe_snapshot_delete(
+                    "op-core-pending-attached",
+                    "vol-core-pending-attached",
+                    "snap1"
+                )
+                .await
+                .unwrap(),
+            Some(crate::store::SnapshotDeleteBegin::Pending),
+            "an ambiguous pending claim must survive a mutable-state refusal"
+        );
+    }
+
+    #[tokio::test]
+    async fn core_delete_snapshot_waits_for_the_session_mutation_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let (svc, _store) = stored_core_service(dir.path());
+        std::fs::write(dir.path().join("vol-core-gate.img"), b"live").unwrap();
+        std::fs::write(dir.path().join("vol-core-gate-snap1.img"), b"snapshot").unwrap();
+        let sessions = svc.sessions();
+        let gate = sessions.mutation_guard().await;
+        let request = core_delete_snapshot_request("op-core-gate", "vol-core-gate", "snap1");
+
+        let blocked = tokio::time::timeout(
+            Duration::from_millis(50),
+            call_delete_snapshot(&svc, request),
+        )
+        .await;
+        assert!(
+            blocked.is_err(),
+            "Core deletion must wait for the session-mutation critical section"
+        );
+        drop(gate);
+
+        let retry = call_delete_snapshot(
+            &svc,
+            core_delete_snapshot_request("op-core-gate", "vol-core-gate", "snap1"),
+        )
+        .await;
+        let (status, code, summary) = result_fields(&retry);
+        assert!(
+            status.eq_ignore_ascii_case("ok"),
+            "{status} {code} {summary}"
         );
     }
 

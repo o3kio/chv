@@ -279,6 +279,27 @@ pub trait StorageBackend: Send + Sync + 'static {
         snapshot_name: &str,
     ) -> Result<(), ChvError>;
 
+    /// Read-only existence proof for one named snapshot artifact.
+    ///
+    /// `Ok(true)` means exactly one usable artifact exists, `Ok(false)` means
+    /// it is absent, and an error means the observation itself was unsafe or
+    /// unsupported. The default is a typed capability refusal so a backend
+    /// that cannot prove existence can never turn a Core-managed delete into
+    /// a silent success. Backends that implement this must not mutate the
+    /// artifact or its carrier.
+    async fn stat_snapshot(
+        &self,
+        volume_id: &str,
+        _handle: &str,
+        _snapshot_name: &str,
+    ) -> Result<bool, ChvError> {
+        Err(ChvError::SnapshotUnsupportedBackend {
+            volume_id: volume_id.to_string(),
+            backend: self.backend_id().to_string(),
+            reason: "this backend cannot prove snapshot existence".to_string(),
+        })
+    }
+
     /// #522 (DP3): physically destroy a volume's backing store.
     ///
     /// The first data-destroying primitive in the backend trait — the
@@ -525,6 +546,17 @@ impl StorageBackend for Box<dyn StorageBackend> {
     ) -> Result<(), ChvError> {
         (**self)
             .delete_snapshot(volume_id, handle, snapshot_name)
+            .await
+    }
+
+    async fn stat_snapshot(
+        &self,
+        volume_id: &str,
+        handle: &str,
+        snapshot_name: &str,
+    ) -> Result<bool, ChvError> {
+        (**self)
+            .stat_snapshot(volume_id, handle, snapshot_name)
             .await
     }
 

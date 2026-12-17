@@ -1,12 +1,24 @@
 use crate::session::Session;
 use chv_errors::ChvError;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
 pub struct SessionStore {
     conn: Arc<Mutex<Connection>>,
+}
+
+/// Result of atomically claiming an operation-scoped snapshot deletion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotDeleteBegin {
+    /// First attempt: the caller must perform and then commit the delete.
+    Started,
+    /// A prior attempt crashed after the side effect but before the commit
+    /// marker. The caller must inspect the artifact and finalize.
+    Pending,
+    /// The same operation already committed; replay is a success.
+    Committed,
 }
 
 impl SessionStore {
@@ -30,6 +42,25 @@ impl SessionStore {
         )
         .map_err(|e| ChvError::Internal {
             reason: format!("sqlite init failed: {}", e),
+        })?;
+        // Core-managed snapshot deletion is destructive. Keep an
+        // operation-scoped record across the filesystem side effect so a
+        // replay of the SAME operation can distinguish an already-completed
+        // delete from a never-existing snapshot. Legacy idempotent deletion
+        // does not write these rows.
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS snapshot_deletions (
+                operation_id TEXT PRIMARY KEY NOT NULL,
+                volume_id TEXT NOT NULL,
+                snapshot_name TEXT NOT NULL,
+                state TEXT NOT NULL CHECK (state IN ('pending', 'committed')),
+                created_unix_ms INTEGER NOT NULL,
+                updated_unix_ms INTEGER NOT NULL
+            )",
+            [],
+        )
+        .map_err(|e| ChvError::Internal {
+            reason: format!("sqlite snapshot_deletions init failed: {}", e),
         })?;
         // #946: `CREATE TABLE IF NOT EXISTS` leaves a DB created before the
         // `backend_class` column untouched. Upgrade it in place so a restarted
@@ -166,6 +197,155 @@ impl SessionStore {
         .await
         .map_err(|e| ChvError::Internal {
             reason: format!("spawn_blocking panicked: {}", e),
+        })?
+    }
+
+    /// Atomically claim an operation-scoped snapshot deletion.
+    ///
+    /// A committed row for the same operation is idempotent success. A
+    /// mismatched reuse of an operation id is a conflict. A missing row is
+    /// inserted as `pending`; the caller performs the destructive step and
+    /// then calls [`Self::finish_snapshot_delete`]. The pending row is the
+    /// crash evidence that lets replay distinguish "I deleted it" from
+    /// "it never existed".
+    pub async fn begin_snapshot_delete(
+        &self,
+        operation_id: &str,
+        volume_id: &str,
+        snapshot_name: &str,
+    ) -> Result<SnapshotDeleteBegin, ChvError> {
+        let conn = self.conn.clone();
+        let operation_id = operation_id.to_string();
+        let volume_id = volume_id.to_string();
+        let snapshot_name = snapshot_name.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.blocking_lock();
+            let tx = conn.unchecked_transaction().map_err(|e| ChvError::Internal {
+                reason: format!("sqlite snapshot delete begin failed: {e}"),
+            })?;
+            let existing: Option<(String, String, String)> = tx
+                .query_row(
+                    "SELECT volume_id, snapshot_name, state FROM snapshot_deletions                      WHERE operation_id = ?1",
+                    params![operation_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .map_err(|e| ChvError::Internal {
+                    reason: format!("sqlite snapshot delete lookup failed: {e}"),
+                })?;
+            let outcome = match existing {
+                Some((existing_volume, existing_snapshot, state)) => {
+                    if existing_volume != volume_id || existing_snapshot != snapshot_name {
+                        return Err(ChvError::Conflict {
+                            resource: "snapshot delete operation".to_string(),
+                            id: format!(
+                                "{operation_id} already names {existing_volume}/{existing_snapshot},                                  not {volume_id}/{snapshot_name}"
+                            ),
+                        });
+                    }
+                    if state == "committed" {
+                        SnapshotDeleteBegin::Committed
+                    } else {
+                        SnapshotDeleteBegin::Pending
+                    }
+                }
+                None => {
+                    let now = chv_common::now_unix_ms();
+                    tx.execute(
+                        "INSERT INTO snapshot_deletions                          (operation_id, volume_id, snapshot_name, state, created_unix_ms, updated_unix_ms)                          VALUES (?1, ?2, ?3, 'pending', ?4, ?4)",
+                        params![operation_id, volume_id, snapshot_name, now],
+                    )
+                    .map_err(|e| ChvError::Internal {
+                        reason: format!("sqlite snapshot delete insert failed: {e}"),
+                    })?;
+                    SnapshotDeleteBegin::Started
+                }
+            };
+            tx.commit().map_err(|e| ChvError::Internal {
+                reason: format!("sqlite snapshot delete begin commit failed: {e}"),
+            })?;
+            Ok(outcome)
+        })
+        .await
+        .map_err(|e| ChvError::Internal {
+            reason: format!("spawn_blocking panicked: {e}"),
+        })?
+    }
+
+    /// Read an existing operation-scoped deletion claim without creating one.
+    ///
+    /// This is the replay fast path: a committed same-operation retry returns
+    /// success before the handler consults mutable session or volume state.
+    /// `None` means no claim exists. A claim that names a different
+    /// volume/snapshot is a conflict, never a reason to mutate either object.
+    pub async fn probe_snapshot_delete(
+        &self,
+        operation_id: &str,
+        volume_id: &str,
+        snapshot_name: &str,
+    ) -> Result<Option<SnapshotDeleteBegin>, ChvError> {
+        let conn = self.conn.clone();
+        let operation_id = operation_id.to_string();
+        let volume_id = volume_id.to_string();
+        let snapshot_name = snapshot_name.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.blocking_lock();
+            let existing: Option<(String, String, String)> = conn
+                .query_row(
+                    "SELECT volume_id, snapshot_name, state FROM snapshot_deletions \
+                     WHERE operation_id = ?1",
+                    params![operation_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()
+                .map_err(|e| ChvError::Internal {
+                    reason: format!("sqlite snapshot delete probe failed: {e}"),
+                })?;
+            match existing {
+                Some((existing_volume, existing_snapshot, state)) => {
+                    if existing_volume != volume_id || existing_snapshot != snapshot_name {
+                        return Err(ChvError::Conflict {
+                            resource: "snapshot delete operation".to_string(),
+                            id: format!(
+                                "{operation_id} already names {existing_volume}/{existing_snapshot}, \
+                                 not {volume_id}/{snapshot_name}"
+                            ),
+                        });
+                    }
+                    Ok(Some(if state == "committed" {
+                        SnapshotDeleteBegin::Committed
+                    } else {
+                        SnapshotDeleteBegin::Pending
+                    }))
+                }
+                None => Ok(None),
+            }
+        })
+        .await
+        .map_err(|e| ChvError::Internal {
+            reason: format!("spawn_blocking panicked: {e}"),
+        })?
+    }
+
+    /// Record the committed side effect for an operation-scoped delete.
+    pub async fn commit_snapshot_delete(&self, operation_id: &str) -> Result<(), ChvError> {
+        let conn = self.conn.clone();
+        let operation_id = operation_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.blocking_lock();
+            let now = chv_common::now_unix_ms();
+            conn.execute(
+                "UPDATE snapshot_deletions SET state = 'committed', updated_unix_ms = ?2                  WHERE operation_id = ?1 AND state = 'pending'",
+                params![operation_id, now],
+            )
+            .map_err(|e| ChvError::Internal {
+                reason: format!("sqlite snapshot delete commit failed: {e}"),
+            })?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| ChvError::Internal {
+            reason: format!("spawn_blocking panicked: {e}"),
         })?
     }
 }

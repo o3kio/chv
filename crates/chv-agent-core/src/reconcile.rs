@@ -4267,6 +4267,12 @@ mod tests {
                 human_summary: "".to_string(),
             }))
         }
+        async fn stat_snapshot(
+            &self,
+            _req: Request<chv_stord_api::chv_stord_api::StatSnapshotRequest>,
+        ) -> Result<Response<chv_stord_api::chv_stord_api::StatSnapshotResponse>, Status> {
+            Err(Status::unimplemented(""))
+        }
         async fn set_device_policy(
             &self,
             _req: Request<chv_stord_api::chv_stord_api::SetDevicePolicyRequest>,

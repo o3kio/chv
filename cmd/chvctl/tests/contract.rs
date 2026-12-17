@@ -421,6 +421,7 @@ impl MutationService for RecordingMutations {
         &self,
         volume_id: String,
         snapshot_name: String,
+        _expected_generation: u64,
         _requested_by: String,
     ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVolumeResponse, BffError> {
         self.record(format!(

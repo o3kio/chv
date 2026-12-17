@@ -2216,6 +2216,43 @@ impl StorageBackend for LocalFileBackend {
         Ok(())
     }
 
+    async fn stat_snapshot(
+        &self,
+        volume_id: &str,
+        handle: &str,
+        snapshot_name: &str,
+    ) -> Result<bool, ChvError> {
+        let prefix = format!("local-{}-", volume_id);
+        if !handle.starts_with(&prefix) {
+            return Err(ChvError::BackendUnavailable {
+                backend: "local".to_string(),
+                reason: format!("handle {} does not belong to this backend", handle),
+            });
+        }
+        Self::require_safe_name(volume_id, "volume_id")?;
+        Self::require_safe_name(snapshot_name, "snapshot_name")?;
+
+        let snap = self
+            .runtime_dir
+            .join(format!("{}-{}.img", volume_id, snapshot_name));
+        match tokio::fs::symlink_metadata(&snap).await {
+            Ok(meta) if meta.file_type().is_file() => Ok(true),
+            // A symlink, directory, or device at the canonical snapshot path
+            // is not a safe deletion target. Surface it as an ambiguous
+            // observation so the Core path refuses instead of unlinking an
+            // unexpected object.
+            Ok(_) => Err(ChvError::Conflict {
+                resource: "snapshot".to_string(),
+                id: snap.to_string_lossy().into_owned(),
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(ChvError::BackendUnavailable {
+                backend: "local".to_string(),
+                reason: format!("failed to stat snapshot {}: {e}", snap.display()),
+            }),
+        }
+    }
+
     async fn set_device_policy(
         &self,
         volume_id: &str,

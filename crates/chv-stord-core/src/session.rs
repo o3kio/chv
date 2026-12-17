@@ -18,13 +18,26 @@ pub struct Session {
 #[derive(Debug, Clone, Default)]
 pub struct SessionTable {
     inner: Arc<DashMap<(String, String), Session>>,
+    /// Serializes session-changing operations with Core-managed destructive
+    /// snapshot deletion. Without a shared gate a session could appear after
+    /// a detached preflight but before the delete RPC re-resolves the
+    /// volume, letting a destructive operation race an attach/open.
+    mutation_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl SessionTable {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(DashMap::new()),
+            mutation_gate: Arc::new(tokio::sync::Mutex::new(())),
         }
+    }
+
+    /// Hold across the complete check-and-mutate window of any operation that
+    /// can create, remove, or retarget a session. Core snapshot deletion holds
+    /// it across detached resolution plus the backend delete.
+    pub async fn mutation_guard(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.mutation_gate.lock().await
     }
 
     pub fn upsert(&self, session: Session) {

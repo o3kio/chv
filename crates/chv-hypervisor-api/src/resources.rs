@@ -529,6 +529,20 @@ pub trait HostResourceController: Send + Sync + 'static {
         operation_id: Option<&str>,
     ) -> Result<(), ChvError>;
 
+    /// Delete one named snapshot of a detached volume.
+    ///
+    /// The Core executor calls this only after its provenance, generation,
+    /// attachment, cached-handle, and lease gates pass. Implementations must
+    /// surface stord's in-band refusals as typed errors (never a silent
+    /// success), including `SnapshotUnsupportedBackend` for a detached
+    /// non-local carrier and `NotFound` for a missing local artifact.
+    async fn delete_volume_snapshot(
+        &self,
+        volume_id: &str,
+        snapshot_name: &str,
+        operation_id: Option<&str>,
+    ) -> Result<(), ChvError>;
+
     /// Materialize a clone of `source_volume_id` under the artifact name
     /// `clone_name` (E04).
     ///

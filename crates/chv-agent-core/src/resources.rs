@@ -309,6 +309,64 @@ impl HostResourceController for AgentResourceController {
             .await
     }
 
+    async fn delete_volume_snapshot(
+        &self,
+        volume_id: &str,
+        snapshot_name: &str,
+        operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
+        if !chv_common::is_safe_id(volume_id) {
+            return Err(ChvError::InvalidArgument {
+                field: "volume_id".to_string(),
+                reason: format!(
+                    "'{volume_id}' is not a safe volume id (must be a single path component)"
+                ),
+            });
+        }
+        if !chv_common::is_safe_id(snapshot_name) {
+            return Err(ChvError::InvalidArgument {
+                field: "snapshot_name".to_string(),
+                reason: format!(
+                    "'{snapshot_name}' is not a safe snapshot name (must be a single path component)"
+                ),
+            });
+        }
+        // Snapshot deletion must never probe cleanliness by releasing (or
+        // otherwise mutating) the volume lease. Refuse if this process still
+        // has a live open or any cached lease authority; the control plane's
+        // dispatch fencing covers the durable lease row.
+        if let Some(manager) = &self.volume_leases {
+            if manager.has_live_open(volume_id) {
+                return Err(ChvError::VolumeInUse {
+                    volume_id: volume_id.to_string(),
+                    reason: "a local live open remains; refusing to delete the snapshot"
+                        .to_string(),
+                });
+            }
+            if let Some(epoch) = manager.cached_epoch(volume_id).await {
+                return Err(ChvError::VolumeInUse {
+                    volume_id: volume_id.to_string(),
+                    reason: format!(
+                        "cached lease authority for epoch {epoch} remains; refusing to delete the snapshot"
+                    ),
+                });
+            }
+        }
+        let mut client = StordClient::connect(&self.stord_socket).await?;
+        // One Core-only stord call owns the atomic detached check, the
+        // operation-scoped idempotency record, and the delete. A separate
+        // stat-then-delete sequence would reopen the attach race, and a
+        // replay after a lost response must reach stord's tombstone instead
+        // of being turned into a misleading terminal NotFound here.
+        let operation_id = operation_id.ok_or_else(|| ChvError::InvalidArgument {
+            field: "operation_id".to_string(),
+            reason: "Core snapshot deletion requires an operation id".to_string(),
+        })?;
+        client
+            .delete_snapshot_core(volume_id, snapshot_name, operation_id)
+            .await
+    }
+
     async fn prepare_volume_clone(
         &self,
         source_volume_id: &str,
@@ -1015,6 +1073,7 @@ mod tests {
         events: Arc<StdMutex<Vec<String>>>,
         destroy_calls: Arc<StdMutex<Vec<stord_proto::DestroyVolumeRequest>>>,
         destroy_response: Arc<StdMutex<Option<stord_proto::Result>>>,
+        delete_snapshot_calls: Arc<StdMutex<Vec<stord_proto::DeleteSnapshotRequest>>>,
     }
 
     #[tonic::async_trait]
@@ -1145,8 +1204,22 @@ mod tests {
         }
         async fn delete_snapshot(
             &self,
-            _req: Request<stord_proto::DeleteSnapshotRequest>,
+            req: Request<stord_proto::DeleteSnapshotRequest>,
         ) -> Result<Response<stord_proto::Result>, Status> {
+            self.delete_snapshot_calls
+                .lock()
+                .unwrap()
+                .push(req.into_inner());
+            Ok(Response::new(stord_proto::Result {
+                status: "ok".to_string(),
+                error_code: String::new(),
+                human_summary: String::new(),
+            }))
+        }
+        async fn stat_snapshot(
+            &self,
+            _req: Request<stord_proto::StatSnapshotRequest>,
+        ) -> Result<Response<stord_proto::StatSnapshotResponse>, Status> {
             Err(Status::unimplemented(""))
         }
         async fn set_device_policy(
@@ -2005,6 +2078,153 @@ mod tests {
             "expected VolumeInUse, got {error:?}"
         );
         assert!(destroy_calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn snapshot_delete_refuses_live_or_cached_lease_authority_without_releasing() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // A restored cache hint is authority even without a live open. Use a
+        // missing stord socket: the only acceptable error is the lease fence,
+        // and the hint must remain untouched (no release side effect).
+        let cache = Arc::new(tokio::sync::Mutex::new(NodeCache::new("node-1")));
+        seed_lease_hint(
+            &cache,
+            "vol-cached-lease",
+            "node-1",
+            "nfs",
+            "/mnt/chv-shared/vol-cached-lease.img",
+            HashMap::new(),
+        )
+        .await;
+        let manager = VolumeLeaseManager::new(
+            Arc::new(RecordingReleaseAuthority::default()),
+            Arc::new(NoopWitness),
+            "node-1",
+            cache.clone(),
+            None,
+        );
+        let controller = AgentResourceController::new(
+            dir.path().join("missing-stord.sock"),
+            dir.path().join("missing-nwd.sock"),
+        )
+        .with_volume_leases(manager);
+        let error = controller
+            .delete_volume_snapshot("vol-cached-lease", "snap-1", Some("op-delete-snap"))
+            .await
+            .expect_err("cached lease authority must block snapshot deletion");
+        assert!(
+            matches!(error, ChvError::VolumeInUse { ref volume_id, .. } if volume_id == "vol-cached-lease"),
+            "expected VolumeInUse, got {error:?}"
+        );
+        assert!(
+            cache
+                .lock()
+                .await
+                .volume_leases
+                .contains_key("vol-cached-lease"),
+            "snapshot deletion must never release or clear lease authority"
+        );
+
+        // A live open is independently fatal even if no cached hint is needed.
+        let sink = RecordingStord::default();
+        let delete_snapshot_calls = sink.delete_snapshot_calls.clone();
+        let socket = spawn_recording_stord(&dir, sink).await;
+        let cache = Arc::new(tokio::sync::Mutex::new(NodeCache::new("node-1")));
+        let manager = VolumeLeaseManager::new(
+            Arc::new(GrantingAuthority),
+            Arc::new(NoopWitness),
+            "node-1",
+            cache.clone(),
+            None,
+        );
+        let controller = AgentResourceController::new(socket, dir.path().join("nwd.sock"))
+            .with_volume_leases(manager.clone());
+        let nfs_opts = chv_hypervisor_api::resources::nfs_locator_options(
+            "/mnt/chv-shared",
+            "0x5f3a1c2b0000000a",
+            "raw",
+            false,
+        )
+        .unwrap();
+        controller
+            .open_volume(
+                "vol-live-lease",
+                "nfs",
+                "/mnt/chv-shared/vol-live-lease.img",
+                false,
+                nfs_opts,
+                Some("op-open-live"),
+            )
+            .await
+            .expect("lease-authorized open succeeds");
+        assert!(manager.has_live_open("vol-live-lease"));
+
+        let error = controller
+            .delete_volume_snapshot("vol-live-lease", "snap-1", Some("op-delete-live"))
+            .await
+            .expect_err("a live lease open must block snapshot deletion");
+        assert!(
+            matches!(error, ChvError::VolumeInUse { ref volume_id, .. } if volume_id == "vol-live-lease"),
+            "expected VolumeInUse, got {error:?}"
+        );
+        assert!(
+            delete_snapshot_calls.lock().unwrap().is_empty(),
+            "the lease refusal must happen before any stord delete"
+        );
+        assert!(
+            manager.has_live_open("vol-live-lease"),
+            "snapshot deletion must not close the live open"
+        );
+        assert!(
+            cache
+                .lock()
+                .await
+                .volume_leases
+                .contains_key("vol-live-lease"),
+            "snapshot deletion must not release the lease"
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_delete_sends_one_core_request_with_detached_and_exists_fences() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = RecordingStord::default();
+        let delete_snapshot_calls = sink.delete_snapshot_calls.clone();
+        let socket = spawn_recording_stord(&dir, sink).await;
+        let cache = Arc::new(tokio::sync::Mutex::new(NodeCache::new("node-1")));
+        let manager = VolumeLeaseManager::new(
+            Arc::new(RecordingReleaseAuthority::default()),
+            Arc::new(NoopWitness),
+            "node-1",
+            cache.clone(),
+            None,
+        );
+        let controller = AgentResourceController::new(socket, dir.path().join("nwd.sock"))
+            .with_volume_leases(manager);
+
+        controller
+            .delete_volume_snapshot("vol-clean", "snap-1", Some("op-delete-clean"))
+            .await
+            .expect("lease-clean local snapshot delete reaches stord");
+
+        {
+            let calls = delete_snapshot_calls.lock().unwrap();
+            assert_eq!(calls.len(), 1, "exactly one stord call is allowed");
+            let request = &calls[0];
+            assert_eq!(request.volume_id, "vol-clean");
+            assert_eq!(request.snapshot_name, "snap-1");
+            assert!(request.require_detached);
+            assert!(request.require_exists);
+            assert_eq!(
+                request.meta.as_ref().map(|meta| meta.operation_id.as_str()),
+                Some("op-delete-clean")
+            );
+        }
+        assert!(
+            cache.lock().await.volume_leases.is_empty(),
+            "a local snapshot delete must not acquire or release lease state"
+        );
     }
 
     #[test]
