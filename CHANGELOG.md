@@ -33,6 +33,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   This matches the installer/postinst contract after #1054 made enrollment
   require encrypted per-node credential storage; it does not change product
   behavior or qualification claims.
+- **m4.3 second-start VMM assertion waits for execution.** The Leg A
+  second-start check polled desired `power_state=Running` and immediately
+  counted cloud-hypervisor processes. Because the desired-state flip is
+  acceptance rather than execution, a healthy asynchronous spawn could be
+  reported as a failure. The harness now waits for the fresh persisted CH
+  pid, a live process, and exactly one cloud-hypervisor before asserting.
 
 ## [0.4.0-rc.20] - 2026-12-17
 
