@@ -514,6 +514,20 @@ qual_chvctl vm start "$VM_ID" >/dev/null 2>&1 \
     || qual_error "second vm start rejected"
 wait_for "VM Running again (desired state)" 60 vm_running_desired \
     || qual_error "VM did not return to Running after second start"
+# The desired-state flip is acceptance, not execution (same as the first
+# start above): the re-derived runtime entry persists its fresh VMM pid only
+# after the dispatched StartVm converges. Wait for that fresh live process
+# before asserting the count/pid, otherwise a slow spawn turns a healthy
+# start into a false failure.
+second_start_vmm_ready() {
+    local pid
+    pid="$(ch_pid)"
+    [ -n "$pid" ] && [ "$pid" != "$CH_PID_A" ] || return 1
+    ch_alive || return 1
+    [ "$(count_cloud_hypervisor_processes)" = "1" ]
+}
+wait_for "fresh CH process after second start" 60 second_start_vmm_ready \
+    || qual_error "second start did not produce a fresh live CH process (${CH_PID_A:-?} → $(ch_pid))"
 assert_one_ch_process "Leg A second start"
 CH_PID_B="$(ch_pid)"
 if [ -n "$CH_PID_B" ] && [ "$CH_PID_B" != "$CH_PID_A" ] && ch_alive; then
