@@ -222,13 +222,13 @@ pub fn spawn_destination_migration(
                     error = %e,
                     "destination agent: receive-migration failed"
                 );
-                // A *definitive* receive failure means Cloud Hypervisor
-                // aborted the migration and the source resumed, so this
-                // standby VMM holds no guest. Leaving it behind keeps a live
-                // VMM on the destination: the retry's standby create is
-                // refused (`ensure_no_live_vmm`), and the control plane reads
-                // that as `MIGRATION_DEST_CONFLICT` forever. `is_outcome_unknown`
-                // is excluded deliberately — the receive worker may still be
+                // A *definitive* receive failure (connect failure, invalid endpoint,
+                // or an HTTP refusal) proves this standby never became the
+                // receiver. Leaving it behind keeps a live VMM on the
+                // destination: the retry's standby create is refused
+                // (`ensure_no_live_vmm`), and the control plane reads that as
+                // `MIGRATION_DEST_CONFLICT` forever. `is_outcome_unknown` is
+                // excluded deliberately — the receive worker may still be
                 // running and committing, so its VMM must survive.
                 if !is_outcome_unknown(&e) {
                     if let Err(cleanup) = vm_runtime.delete_vm(&vm_id, Some(&operation_id)).await {
@@ -310,15 +310,18 @@ where
     Arc::new(Mutex::new(callback))
 }
 
-/// Tracks whether this migration paused the source VM so that every
-/// post-pause failure path can best-effort resume it before returning the
-/// error.
+/// Tracks whether this migration paused the source VM so that pre-send
+/// failure/cancellation paths can best-effort resume it before returning the
+/// error. After `send_migration` is invoked, only the typed CH-resumed
+/// recovery path may call the guard, through the dedicated always-confirming
+/// method.
 ///
 /// A VM left paused by a failed migration would otherwise never recover: the
 /// reconciler's `start_vm` treats `Paused` as already-running, so this guard
 /// is the single owner of resume-after-pause. The resume here is best-effort —
 /// a failed resume is logged and the caller still surfaces the original
-/// migration error.
+/// migration error. The outcome is observable so post-send recovery can keep
+/// its durable intent until the resume actually succeeds.
 struct PausedVmGuard {
     vm_runtime: VmRuntime,
     vm_id: String,
@@ -356,24 +359,69 @@ impl PausedVmGuard {
         Ok(())
     }
 
-    /// Best-effort resume, at most once per pause. Never fails: callers must
-    /// surface the original error; a failed resume is logged as a warning.
-    async fn resume_if_paused(&mut self) {
+    /// Best-effort pre-send resume. Returns whether no resume is needed (this
+    /// guard never paused the VM) or `resume_vm` succeeded.
+    ///
+    /// On failure the guard stays `paused`, so callers can keep the durable
+    /// single-writer intent and report the unconfirmed state instead of
+    /// treating a failed resume as a successful handoff back to the source.
+    async fn resume_if_paused(&mut self) -> bool {
         if !self.paused {
-            return;
+            return true;
         }
-        self.paused = false;
-        if let Err(e) = self
+        match self
             .vm_runtime
             .resume_vm(&self.vm_id, Some(&self.operation_id))
             .await
         {
-            warn!(
-                vm_id = %self.vm_id,
-                operation_id = %self.operation_id,
-                error = %e,
-                "best-effort VM resume after migration failure failed; the VM may remain paused and require a manual resume"
-            );
+            Ok(()) => {
+                self.paused = false;
+                true
+            }
+            Err(e) => {
+                warn!(
+                    vm_id = %self.vm_id,
+                    operation_id = %self.operation_id,
+                    error = %e,
+                    "best-effort VM resume after migration failure failed; the VM may remain paused and require a manual resume"
+                );
+                false
+            }
+        }
+    }
+
+    /// Confirm source recovery after the typed CH-resumed signal.
+    ///
+    /// Unlike `resume_if_paused`, this ALWAYS calls `resume_vm`, even when the
+    /// agent never paused the VM (the normal shared-storage path). The typed
+    /// signal proves the failed sender stopped and Cloud Hypervisor reports
+    /// the source resumed, but the agent must independently confirm the
+    /// source is running before clearing the durable single-writer intent.
+    /// The process adapter's resume is idempotent for an already-running VM.
+    ///
+    /// Returns `true` only when `resume_vm` succeeds. On failure the guard
+    /// remains responsible for recovery (`paused` set) so the unconfirmed
+    /// state is visible to the caller and the durable intent is retained.
+    async fn resume_and_confirm_after_ch_resumed(&mut self) -> bool {
+        match self
+            .vm_runtime
+            .resume_vm(&self.vm_id, Some(&self.operation_id))
+            .await
+        {
+            Ok(()) => {
+                self.paused = false;
+                true
+            }
+            Err(e) => {
+                self.paused = true;
+                warn!(
+                    vm_id = %self.vm_id,
+                    operation_id = %self.operation_id,
+                    error = %e,
+                    "post-CH-resumed source confirmation failed; the VM is not confirmed running and the durable migration intent will be retained"
+                );
+                false
+            }
         }
     }
 }
@@ -740,9 +788,12 @@ pub(crate) async fn trigger_disk_migration_with_admission_retry(
 /// function returns `Err("migration cancelled at phase: …")` so the agent
 /// can surface the cancel back to the control plane.
 ///
-/// Once the VM has been paused for the final disk sync, every failure or
-/// cancellation path best-effort resumes it before returning the error, so a
-/// failed migration never leaves the VM paused forever.
+/// Once the VM has been paused for the final disk sync, every pre-send
+/// failure or cancellation path best-effort resumes it before returning the
+/// error. After `send_migration` is invoked the fail-closed policy applies:
+/// only the typed CH-resumed signal plus a confirmed follow-up resume permits
+/// source recovery, so a failed migration may deliberately leave the VM paused
+/// for operator review rather than race a possibly-live sender.
 #[allow(clippy::too_many_arguments)]
 pub async fn source_migration_with_disk_precopy(
     vm_runtime: VmRuntime,
@@ -941,9 +992,12 @@ pub async fn source_migration_with_disk_precopy(
 
 /// Phase 2 of a source migration: report the memory phase, enter the
 /// non-cancellable VMM transfer window atomically, run `send-migration`, then
-/// seal the window on an unknown outcome (a cancel must never be confirmed) or
-/// end it on a definitive result. On failure the paused-source policy resumes
-/// the VM only when the transfer is definitively stopped.
+/// seal the window on any error that does not prove the sender stopped (a
+/// cancel must never be confirmed) or end it on success / the typed
+/// CH-resumed signal. On failure the source-recovery policy releases the guard
+/// and durable intent only after that typed signal and a confirmed resume;
+/// every other error leaves the source untouched by recovery, with any
+/// agent-applied pause and the durable intent in place.
 ///
 /// Extracted so the seal/resume wiring has a direct test against a real paused
 /// VM, not just the classification predicates.
@@ -1036,7 +1090,11 @@ async fn send_memory_migration(
     let send_result = vm_runtime
         .send_migration(vm_id, destination_url, Some(operation_id))
         .await;
-    if matches!(&send_result, Err(e) if is_outcome_unknown(e)) {
+    // A post-send error is not proof that the sender stopped. Seal the
+    // transfer window for every error except the typed CH-resumed signal so
+    // `CancelMigration` cannot be confirmed and the reaper retains the task
+    // while a sender (or an unobserved destination outcome) may still exist.
+    if matches!(&send_result, Err(e) if send_transfer_may_remain_live(e)) {
         transfer.seal_unknown();
     } else {
         transfer.end();
@@ -1073,21 +1131,21 @@ async fn send_memory_migration(
                 error = %e,
                 "source agent: memory migration (send-migration) failed"
             );
-            // A normal failure means Cloud Hypervisor is no longer sending,
-            // so the VM must be resumed or the reconciler cannot run it. An
-            // unknown outcome is different: CH may still be streaming, so
-            // leave the VM paused for the reaper / operator (the sealed window
-            // keeps the cancel unconfirmed).
-            settle_paused_source_after_send_failure(&e, pause_guard, vm_id, operation_id).await;
+            // Only Cloud Hypervisor's own confirmation that the failed worker
+            // stopped and it resumed the source proves the VM can run as the
+            // writer again. Every other post-send error may leave a live
+            // sender, or at least leaves the source state unproven: the VM
+            // stays paused for the reaper/operator (the sealed window keeps
+            // the cancel unconfirmed) and the durable intent stays in place.
+            let source_resumed =
+                settle_paused_source_after_send_failure(&e, pause_guard, vm_id, operation_id).await;
             // E09 B1: the durable intent exists to stop this node from being
-            // the source of two streams. When the VMM answers definitively, it
-            // is no longer sending and the source has just been resumed as the
-            // writer, so the handoff cannot complete: keeping the intent would
-            // permanently refuse every later dispatch for this VM on this
-            // node. It is kept on an unknown outcome, where the transfer may
-            // still be live, and on success, where the point of no return was
-            // crossed.
-            if source_should_resume_after_send_failure(&e) {
+            // the source of two streams. Clear it only after the CH-resumed
+            // signal AND a successful source resume: the handoff cannot
+            // complete, and a failed resume means this node has not confirmed
+            // that it is safe to become the writer again. It is also kept on
+            // success, where the point of no return was crossed.
+            if source_resumed {
                 if let Some(sink) = intent {
                     clear_persisted_migration_intent(sink, vm_id, operation_id).await;
                 }
@@ -1123,10 +1181,13 @@ async fn clear_persisted_migration_intent(
     }
 }
 
-/// Whether an error from a migration VMM call leaves Cloud Hypervisor in a
-/// known-stopped state. A timeout or a lost response does not: the request was
-/// delivered and the transfer may still run, so unpausing the source would
-/// race a live sender (and a cancel must never be confirmed).
+/// Whether a destination-side `receive-migration` error leaves Cloud
+/// Hypervisor possibly receiving after the request was delivered.
+///
+/// This is intentionally narrower than the source send rule: a receive that
+/// fails before delivery (connect/HTTP refusal) may still clean up the
+/// standby. A timeout or lost/truncated response may leave a live receiver,
+/// so the window must stay sealed and the VMM must not be deleted.
 fn is_outcome_unknown(error: &ChvError) -> bool {
     matches!(
         error,
@@ -1134,33 +1195,80 @@ fn is_outcome_unknown(error: &ChvError) -> bool {
     )
 }
 
-/// Whether a failed source-side `send-migration` leaves Cloud Hypervisor in a
-/// known-stopped state, i.e. the paused VM is safe to resume.
+/// Whether a failed source-side `send-migration` carries positive proof that
+/// the sender stopped and Cloud Hypervisor resumed the source.
+///
+/// Only the typed `MigrationSourceResumed` qualifies. Every other error is
+/// unproven for source recovery: timeouts, lost replies, transport errors,
+/// and backend failures may leave a live sender, while a generic `Internal`
+/// can be an HTTP refusal or a non-zero VMM exit; neither proves the source is
+/// running again, and a VMM exit does not prove the destination received no
+/// state. This is the one proof that may release the transfer window and the
+/// durable single-writer intent.
+fn send_failure_proves_sender_stopped_and_source_running(error: &ChvError) -> bool {
+    matches!(error, ChvError::MigrationSourceResumed { .. })
+}
+
+/// Whether a failed source-side `send-migration` is safe to recover by
+/// attempting source confirmation and, only after that succeeds, clearing the
+/// durable intent.
 fn source_should_resume_after_send_failure(error: &ChvError) -> bool {
-    !is_outcome_unknown(error)
+    send_failure_proves_sender_stopped_and_source_running(error)
+}
+
+/// Whether a post-send error must keep the transfer window sealed and the
+/// task tracked. This is the fail-closed complement of the one safe proof:
+/// `CancelMigration` must not be confirmable while a sender may live.
+fn send_transfer_may_remain_live(error: &ChvError) -> bool {
+    !send_failure_proves_sender_stopped_and_source_running(error)
 }
 
 /// Apply the send-failure policy to the paused source VM.
 ///
-/// A definitive failure resumes it so the reconciler can drive it back to
-/// Running; an unknown outcome leaves it paused for the reaper/operator so a
-/// possibly-live memory sender is never resumed underneath.
+/// Returns `true` only when the source is confirmed running again and the
+/// caller may clear the durable intent. The typed CH-resumed signal is the
+/// only error that reaches the dedicated always-confirming resume path; the
+/// agent must independently confirm the source is running even when its guard
+/// never paused it. Every other outcome returns `false` without attempting
+/// source recovery, so a possibly-live memory sender is never resumed
+/// underneath; any agent-applied pause and the durable single-writer intent
+/// remain in place.
 async fn settle_paused_source_after_send_failure(
     error: &ChvError,
     pause_guard: &mut PausedVmGuard,
     vm_id: &str,
     operation_id: &str,
-) {
+) -> bool {
     if source_should_resume_after_send_failure(error) {
-        pause_guard.resume_if_paused().await;
-    } else {
+        let resumed = pause_guard.resume_and_confirm_after_ch_resumed().await;
+        if !resumed {
+            warn!(
+                vm_id = %vm_id,
+                operation_id = %operation_id,
+                "source agent: Cloud Hypervisor reported the source resumed, but the \
+                 follow-up resume was not confirmed; retaining the migration intent"
+            );
+        }
+        return resumed;
+    }
+    if is_outcome_unknown(error) {
         warn!(
             vm_id = %vm_id,
             operation_id = %operation_id,
             "source agent: send-migration outcome is unknown; leaving the VM paused \
              because the transfer may still be running"
         );
+    } else {
+        warn!(
+            vm_id = %vm_id,
+            operation_id = %operation_id,
+            error = %error,
+            "source agent: send-migration failed without proof that Cloud Hypervisor \
+             stopped the transfer and resumed the source; leaving the VM paused \
+             and the migration intent in place"
+        );
     }
+    false
 }
 
 /// Build a MigrationProgress proto message.
@@ -1856,9 +1964,9 @@ mod tests {
         );
     }
 
-    /// Only a definitive send-migration failure may unpause the source. A
-    /// timeout or a lost response leaves Cloud Hypervisor potentially
-    /// streaming, so the VM stays paused for the reaper/operator.
+    /// Only the typed CH-resumed signal may unpause the source. Timeouts, lost
+    /// replies, transport errors, HTTP refusals, and a VMM that exited without
+    /// confirming the source is running again all stay fail-closed.
     #[test]
     fn source_resumes_only_on_definitive_send_failure() {
         assert!(!source_should_resume_after_send_failure(
@@ -1873,11 +1981,98 @@ mod tests {
                 reason: "connection closed mid-response".to_string(),
             }
         ));
-        assert!(source_should_resume_after_send_failure(
+        assert!(!source_should_resume_after_send_failure(
             &ChvError::Internal {
+                reason: "vm.send-migration returned status 500 for vm vm-1: \
+                         [\"Error from API\",\"VM is not running\"]"
+                    .to_string(),
+            }
+        ));
+        assert!(!source_should_resume_after_send_failure(
+            &ChvError::Internal {
+                reason: "send-migration VMM for vm vm-1 exited with signal 9 (SIGKILL); \
+                         the transfer did not complete"
+                    .to_string(),
+            }
+        ));
+        assert!(source_should_resume_after_send_failure(
+            &ChvError::MigrationSourceResumed {
+                vm_id: "vm-1".to_string(),
+            }
+        ));
+    }
+
+    /// Regression: a transient transport error after `send-migration` was
+    /// invoked is not a definitive VMM answer. The old `!is_outcome_unknown()`
+    /// predicate resumed the source for every such error, racing a transfer
+    /// that may still be live after the CP recorded `send_invoked_at`.
+    #[test]
+    fn transient_send_failure_does_not_resume_the_source() {
+        let connection_reset = ChvError::Io {
+            path: "/run/chv/vms/vm-1/vm.sock".to_string(),
+            source: std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "connection reset after send invocation",
+            ),
+        };
+        assert!(!source_should_resume_after_send_failure(&connection_reset));
+        assert!(!source_should_resume_after_send_failure(
+            &ChvError::BackendUnavailable {
+                backend: "vmm".to_string(),
                 reason: "connection reset".to_string(),
             }
         ));
+    }
+
+    /// The transfer-window predicate is the fail-closed complement of the one
+    /// safe recovery proof. Every other post-send error must seal the window,
+    /// including the transport/backend classes the old `is_outcome_unknown`
+    /// check released.
+    #[test]
+    fn send_transfer_window_requires_sender_stopped_proof() {
+        let unproven = [
+            ChvError::Timeout {
+                operation: "send-migration".to_string(),
+                secs: 7200,
+            },
+            ChvError::OutcomeUnknown {
+                operation: "send-migration".to_string(),
+                reason: "connection closed mid-response".to_string(),
+            },
+            ChvError::Io {
+                path: "/run/chv/vms/vm-1/vm.sock".to_string(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "connection reset after send invocation",
+                ),
+            },
+            ChvError::BackendUnavailable {
+                backend: "vmm".to_string(),
+                reason: "connection reset".to_string(),
+            },
+            ChvError::Internal {
+                reason: "vm.send-migration returned status 500".to_string(),
+            },
+            ChvError::Internal {
+                reason: "send-migration VMM exited with exit status: 1".to_string(),
+            },
+        ];
+        for error in &unproven {
+            assert!(
+                send_transfer_may_remain_live(error),
+                "{error:?} must seal the transfer window"
+            );
+            assert!(
+                !source_should_resume_after_send_failure(error),
+                "{error:?} must not release the source"
+            );
+        }
+
+        let resumed = ChvError::MigrationSourceResumed {
+            vm_id: "vm-1".to_string(),
+        };
+        assert!(!send_transfer_may_remain_live(&resumed));
+        assert!(source_should_resume_after_send_failure(&resumed));
     }
 
     /// The fail-closed branch must hold when applied to a real paused VM, not
@@ -1901,7 +2096,12 @@ mod tests {
                 secs: 7200,
             },
         ] {
-            settle_paused_source_after_send_failure(&unknown, &mut guard, "vm-1", "op-1").await;
+            let resumed =
+                settle_paused_source_after_send_failure(&unknown, &mut guard, "vm-1", "op-1").await;
+            assert!(
+                !resumed,
+                "an unproven outcome must not report the source resumed"
+            );
             assert!(
                 guard.is_paused(),
                 "the guard must still consider it paused after {unknown:?}"
@@ -1913,32 +2113,92 @@ mod tests {
             "an unknown transfer outcome must not unpause the source"
         );
 
-        settle_paused_source_after_send_failure(
-            &ChvError::Internal {
-                reason: "connection reset".to_string(),
+        // A transient transport error is not proof that the VMM stopped the
+        // transfer either, even though it is not a timeout.
+        let resumed = settle_paused_source_after_send_failure(
+            &ChvError::Io {
+                path: "/run/chv/vms/vm-1/vm.sock".to_string(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "connection reset after send invocation",
+                ),
             },
             &mut guard,
             "vm-1",
             "op-1",
         )
         .await;
+        assert!(
+            !resumed,
+            "a transient transport error must not report the source resumed"
+        );
+        assert!(
+            guard.is_paused(),
+            "a transient transport error must keep the pause guard"
+        );
+        assert_eq!(
+            rt.get("vm-1").await.unwrap().runtime_status,
+            "Paused",
+            "a transient transport error must not unpause the source"
+        );
+
+        // A VMM exit is a definitive answer, but it does not prove the
+        // source was resumed as the writer, so it is still not safe to
+        // release the pause guard.
+        let resumed = settle_paused_source_after_send_failure(
+            &ChvError::Internal {
+                reason: "send-migration VMM for vm vm-1 exited with exit status: 1; \
+                         the transfer did not complete"
+                    .to_string(),
+            },
+            &mut guard,
+            "vm-1",
+            "op-1",
+        )
+        .await;
+        assert!(!resumed, "a VMM exit must not report the source resumed");
+        assert!(
+            guard.is_paused(),
+            "a VMM exit must not release the pause guard"
+        );
+        assert_eq!(
+            rt.get("vm-1").await.unwrap().runtime_status,
+            "Paused",
+            "a VMM exit must not unpause the source"
+        );
+
+        let resumed = settle_paused_source_after_send_failure(
+            &ChvError::MigrationSourceResumed {
+                vm_id: "vm-1".to_string(),
+            },
+            &mut guard,
+            "vm-1",
+            "op-1",
+        )
+        .await;
+        assert!(
+            resumed,
+            "the CH-resumed signal must report the source resumed"
+        );
         assert_eq!(
             rt.get("vm-1").await.unwrap().runtime_status,
             "Running",
-            "a definitive failure must resume the source"
+            "the CH-resumed signal must release the source to run again"
         );
     }
 
-    /// Drive the real source memory-phase wiring: both unknown outcomes must
-    /// seal the transfer window, leave the paused source paused, and keep the
-    /// cancel unconfirmable.
+    /// Drive the real source memory-phase wiring for every unproven post-send
+    /// outcome class: each must seal the transfer window, leave the paused
+    /// source paused, keep the task tracked, and prevent cancel confirmation.
     #[tokio::test]
-    async fn source_send_unknown_outcomes_seal_window_and_stay_paused() {
-        for (timeout, lost_reply) in [(true, false), (false, true)] {
+    async fn source_send_unproven_outcomes_seal_window_and_stay_paused() {
+        for failure in ["timeout", "lost_reply", "io", "backend_unavailable"] {
             let (rt, mock) = test_runtime();
             create_vm_record(&rt).await;
-            *mock.migration_timeout.lock().unwrap() = timeout;
-            *mock.migration_outcome_unknown.lock().unwrap() = lost_reply;
+            *mock.migration_timeout.lock().unwrap() = failure == "timeout";
+            *mock.migration_outcome_unknown.lock().unwrap() = failure == "lost_reply";
+            *mock.migration_transient_failure.lock().unwrap() = failure == "io";
+            *mock.migration_backend_unavailable.lock().unwrap() = failure == "backend_unavailable";
 
             let transfer = Arc::new(TransferWindow::default());
             let mut guard = new_guard(&rt);
@@ -1956,25 +2216,59 @@ mod tests {
                 None,
             )
             .await
-            .expect_err("the mock must report an unknown outcome");
+            .expect_err("the mock must report an unproven outcome");
             assert!(err.contains("memory migration failed"), "{err}");
             assert!(
                 transfer.is_unknown(),
-                "timeout={timeout} lost_reply={lost_reply}: the source send must seal the window"
+                "{failure}: the source send must seal the window"
+            );
+            assert!(
+                transfer.in_progress(),
+                "{failure}: a sealed transfer must stay in progress"
+            );
+            assert!(
+                !transfer.try_begin(),
+                "{failure}: a sealed task must not start another VMM transfer"
             );
             assert!(
                 guard.is_paused(),
-                "the guard must still consider the VM paused"
+                "{failure}: the guard must still consider the VM paused"
             );
             assert_eq!(
                 rt.get("vm-1").await.unwrap().runtime_status,
                 "Paused",
-                "an unknown source outcome must not unpause the VM"
+                "{failure}: an unproven source outcome must not unpause the VM"
+            );
+
+            // Connect the sealed window to the registry's real cancel path:
+            // the completion reaper's remove must retain the task, and the
+            // cancel must not be reported as confirmed.
+            let registry = Arc::new(MigrationTaskRegistry::new());
+            registry.set_cancel_grace(std::time::Duration::from_millis(10));
+            let task = tokio::spawn(std::future::pending::<()>());
+            registry.insert_with_transfer_window(
+                "op-1".to_string(),
+                task.abort_handle(),
+                CancellationToken::new(),
+                transfer.clone(),
+                std::time::Instant::now(),
+            );
+            registry.remove("op-1");
+            assert!(
+                registry.contains("op-1"),
+                "{failure}: a sealed task must stay tracked after remove"
             );
             assert!(
-                !transfer.try_begin(),
-                "a sealed task must not start another VMM transfer"
+                registry.cancel("op-1"),
+                "{failure}: the cancel signal must reach the tracked task"
             );
+            assert!(
+                !registry
+                    .wait_until_stopped("op-1", std::time::Duration::from_millis(100))
+                    .await,
+                "{failure}: cancel must not be confirmed while the sender may live"
+            );
+            task.abort();
         }
     }
 
@@ -2270,6 +2564,225 @@ mod tests {
         );
     }
 
+    /// The dedicated post-CH-resumed recovery path must return false (not the
+    /// old `resume_if_paused` short-circuit true) when the runtime cannot
+    /// confirm the source is running.
+    #[tokio::test]
+    async fn ch_resumed_never_paused_recovery_returns_false_on_resume_failure() {
+        let (rt, mock) = test_runtime();
+        create_vm_record(&rt).await;
+        *mock.fail_resume.lock().unwrap() = true;
+        let mut guard = new_guard(&rt);
+        assert!(!guard.is_paused());
+
+        let resumed = settle_paused_source_after_send_failure(
+            &ChvError::MigrationSourceResumed {
+                vm_id: "vm-1".to_string(),
+            },
+            &mut guard,
+            "vm-1",
+            "op-1",
+        )
+        .await;
+
+        assert!(!resumed, "a failed confirmation must return false");
+        assert_eq!(
+            mock.resume_calls.lock().unwrap().as_slice(),
+            ["vm-1"],
+            "the confirmation must call resume even though the guard never paused"
+        );
+        assert!(
+            guard.is_paused(),
+            "the guard must retain ownership of the unconfirmed recovery"
+        );
+    }
+
+    /// Shared-storage path: the agent never paused the VM, so the guard has
+    /// `paused == false`. The CH-resumed signal must still trigger an explicit
+    /// resume/confirmation; a failed confirmation returns false and keeps the
+    /// guard and durable intent. This is the regression for the old
+    /// `resume_if_paused` short-circuit, which returned true without calling
+    /// the runtime on exactly this path.
+    #[tokio::test]
+    async fn ch_resumed_never_paused_guard_requires_resume_confirmation() {
+        let (rt, mock) = test_runtime();
+        create_vm_record(&rt).await;
+        *mock.migration_definitive_failure.lock().unwrap() = true;
+        *mock.fail_resume.lock().unwrap() = true;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cache.json");
+        let cache = Arc::new(Mutex::new(crate::cache::NodeCache::new("node-1")));
+        let sink = SourceIntentSink::new(cache.clone(), Some(path.clone()), "node-2".to_string());
+        let transfer = Arc::new(TransferWindow::default());
+        let mut guard = new_guard(&rt);
+        assert!(
+            !guard.is_paused(),
+            "this test models the shared-storage path where the agent never paused"
+        );
+
+        send_memory_migration(
+            &rt,
+            "vm-1",
+            "op-1",
+            "node-1",
+            "tcp://127.0.0.1:1",
+            None,
+            &mut guard,
+            &transfer,
+            Some(&sink),
+        )
+        .await
+        .expect_err("the mock reports the CH-resumed signal");
+
+        assert_eq!(
+            mock.resume_calls.lock().unwrap().as_slice(),
+            ["vm-1"],
+            "the agent must attempt resume even when it never paused the VM"
+        );
+        assert!(
+            guard.is_paused(),
+            "failed post-CH confirmation must leave the guard owning recovery"
+        );
+        assert!(
+            cache.lock().await.migration_intent("vm-1").is_some(),
+            "an unconfirmed source resume must keep the in-memory intent"
+        );
+        let persisted = crate::cache::NodeCache::load(&path)
+            .await
+            .expect("reload the cache");
+        assert!(
+            persisted.migration_intent("vm-1").is_some(),
+            "an unconfirmed source resume must keep the durable intent"
+        );
+        assert!(
+            !transfer.is_unknown() && !transfer.in_progress(),
+            "the sender is proven stopped even though resume confirmation failed"
+        );
+    }
+
+    /// The successful counterpart on the shared-storage path: the explicit
+    /// resume is attempted even though the guard never paused, and success is
+    /// what permits the durable intent to be cleared.
+    #[tokio::test]
+    async fn ch_resumed_never_paused_guard_clears_intent_after_confirmed_resume() {
+        let (rt, mock) = test_runtime();
+        create_vm_record(&rt).await;
+        *mock.migration_definitive_failure.lock().unwrap() = true;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cache.json");
+        let cache = Arc::new(Mutex::new(crate::cache::NodeCache::new("node-1")));
+        let sink = SourceIntentSink::new(cache.clone(), Some(path.clone()), "node-2".to_string());
+        let transfer = Arc::new(TransferWindow::default());
+        let mut guard = new_guard(&rt);
+        assert!(
+            !guard.is_paused(),
+            "this test models the shared-storage path where the agent never paused"
+        );
+
+        send_memory_migration(
+            &rt,
+            "vm-1",
+            "op-1",
+            "node-1",
+            "tcp://127.0.0.1:1",
+            None,
+            &mut guard,
+            &transfer,
+            Some(&sink),
+        )
+        .await
+        .expect_err("the mock reports the CH-resumed signal");
+
+        assert_eq!(
+            mock.resume_calls.lock().unwrap().as_slice(),
+            ["vm-1"],
+            "the agent must attempt resume even when it never paused the VM"
+        );
+        assert!(!guard.is_paused(), "a confirmed resume releases the guard");
+        assert_eq!(
+            rt.get("vm-1").await.unwrap().runtime_status,
+            "Running",
+            "the source must be confirmed running before intent is cleared"
+        );
+        assert!(
+            cache.lock().await.migration_intent("vm-1").is_none(),
+            "a confirmed source resume must clear the in-memory intent"
+        );
+        let persisted = crate::cache::NodeCache::load(&path)
+            .await
+            .expect("reload the cache");
+        assert!(
+            persisted.migration_intent("vm-1").is_none(),
+            "the cleared intent must be durable"
+        );
+        assert!(
+            !transfer.is_unknown() && !transfer.in_progress(),
+            "the sender is proven stopped"
+        );
+    }
+
+    /// The CH-resumed signal proves the sender stopped, but the agent must
+    /// still confirm the source is running before dropping its single-writer
+    /// fence. A failed follow-up resume keeps the guard and durable intent.
+    #[tokio::test]
+    async fn source_resume_failure_keeps_the_persisted_intent() {
+        let (rt, mock) = test_runtime();
+        create_vm_record(&rt).await;
+        *mock.migration_definitive_failure.lock().unwrap() = true;
+        *mock.fail_resume.lock().unwrap() = true;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cache.json");
+        let cache = Arc::new(Mutex::new(crate::cache::NodeCache::new("node-1")));
+        let sink = SourceIntentSink::new(cache.clone(), Some(path.clone()), "node-2".to_string());
+        let transfer = Arc::new(TransferWindow::default());
+        let mut guard = new_guard(&rt);
+        guard.pause_vm().await.expect("pause the VM");
+
+        send_memory_migration(
+            &rt,
+            "vm-1",
+            "op-1",
+            "node-1",
+            "tcp://127.0.0.1:1",
+            None,
+            &mut guard,
+            &transfer,
+            Some(&sink),
+        )
+        .await
+        .expect_err("the mock reports the CH-resumed signal");
+
+        assert_eq!(
+            mock.resume_calls.lock().unwrap().as_slice(),
+            ["vm-1"],
+            "the agent must attempt to confirm the source resume"
+        );
+        assert!(
+            guard.is_paused(),
+            "a failed resume must leave the pause guard set"
+        );
+        assert_eq!(
+            rt.get("vm-1").await.unwrap().runtime_status,
+            "Paused",
+            "a failed resume must not be treated as a running source"
+        );
+        assert!(
+            cache.lock().await.migration_intent("vm-1").is_some(),
+            "a failed resume must keep the in-memory intent"
+        );
+        let persisted = crate::cache::NodeCache::load(&path)
+            .await
+            .expect("reload the cache");
+        assert!(
+            persisted.migration_intent("vm-1").is_some(),
+            "a failed resume must keep the durable intent"
+        );
+        assert!(
+            !transfer.is_unknown() && !transfer.in_progress(),
+            "the sender is proven stopped even though resume confirmation failed"
+        );
+    }
+
     /// B1: an unknown outcome keeps the intent — the source may still be
     /// streaming, so no later dispatch may start a second one.
     #[tokio::test]
@@ -2309,6 +2822,60 @@ mod tests {
         assert!(
             persisted.migration_intent("vm-1").is_some(),
             "an unknown outcome must keep the durable intent"
+        );
+    }
+
+    /// A transient post-send transport error is not a definitive VMM answer:
+    /// the request may have reached Cloud Hypervisor and the transfer may
+    /// still be live. The source must stay paused and the durable intent must
+    /// survive both in memory and on disk.
+    #[tokio::test]
+    async fn transient_send_failure_keeps_the_persisted_intent() {
+        let (rt, mock) = test_runtime();
+        create_vm_record(&rt).await;
+        *mock.migration_transient_failure.lock().unwrap() = true;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cache.json");
+        let cache = Arc::new(Mutex::new(crate::cache::NodeCache::new("node-1")));
+        let sink = SourceIntentSink::new(cache.clone(), Some(path.clone()), "node-2".to_string());
+        let transfer = Arc::new(TransferWindow::default());
+        let mut guard = new_guard(&rt);
+        guard.pause_vm().await.expect("pause the VM");
+
+        let err = send_memory_migration(
+            &rt,
+            "vm-1",
+            "op-1",
+            "node-1",
+            "tcp://127.0.0.1:1",
+            None,
+            &mut guard,
+            &transfer,
+            Some(&sink),
+        )
+        .await
+        .expect_err("the mock reports a transient send failure");
+
+        assert!(err.contains("memory migration failed"), "{err}");
+        assert!(
+            guard.is_paused(),
+            "a transient post-send error must keep the pause guard"
+        );
+        assert_eq!(
+            rt.get("vm-1").await.unwrap().runtime_status,
+            "Paused",
+            "a transient post-send error must not unpause the source"
+        );
+        assert!(
+            cache.lock().await.migration_intent("vm-1").is_some(),
+            "a transient post-send error must keep the in-memory intent"
+        );
+        let persisted = crate::cache::NodeCache::load(&path)
+            .await
+            .expect("reload the cache");
+        assert!(
+            persisted.migration_intent("vm-1").is_some(),
+            "a transient post-send error must keep the durable intent"
         );
     }
 

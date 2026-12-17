@@ -420,6 +420,10 @@ pub struct MockCloudHypervisorAdapter {
     /// test pin that a failed explicit operator start does not clear a durable
     /// lease fence. Per-instance state; never a shared static.
     pub fail_start: Arc<Mutex<bool>>,
+    /// When true, `resume_vm` fails without changing the recorded state. Used
+    /// to prove that a post-send source recovery retains its durable migration
+    /// intent when the agent cannot confirm the source is running again.
+    pub fail_resume: Arc<Mutex<bool>>,
     /// When true, `start_vm` returns the typed
     /// `ChvError::BootDidNotExecute` (as the real adapter's console-liveness
     /// timeout does) without changing the recorded state. The VMM is
@@ -472,10 +476,24 @@ pub struct MockCloudHypervisorAdapter {
     /// reply lost after the request was delivered. Must seal exactly like a
     /// timeout (the transfer may still run).
     pub migration_outcome_unknown: Arc<Mutex<bool>>,
-    /// When true, `send_migration`/`receive_migration` return a definitive
-    /// `ChvError::Internal`. Used to pin the non-sealing branch: the transfer
-    /// window must end and a paused source must be resumed.
+    /// When true, `send_migration` returns the definitive
+    /// `ChvError::MigrationSourceResumed` signal (Cloud Hypervisor stopped the
+    /// worker and resumed the source) and `receive_migration` returns a
+    /// definitive `ChvError::Internal`. Used to pin the non-sealing branch:
+    /// the transfer window must end and a paused source must be resumed.
     pub migration_definitive_failure: Arc<Mutex<bool>>,
+    /// When true, `send_migration` returns a transient `ChvError::Io` after
+    /// the send was invoked, modelling a transport-level API failure (for
+    /// example a connection reset) that does not prove the VMM stopped the
+    /// transfer. The source agent must leave the VM paused and keep the
+    /// durable migration intent. Send-only: destination semantics are
+    /// unchanged.
+    pub migration_transient_failure: Arc<Mutex<bool>>,
+    /// When true, `send_migration` returns `ChvError::BackendUnavailable`,
+    /// modelling a transport/backend failure after send invocation that does
+    /// not prove the sender stopped. Send-only: destination semantics are
+    /// unchanged.
+    pub migration_backend_unavailable: Arc<Mutex<bool>>,
     /// Per-VM state returned by `vm_info`; a VM absent from this map reports
     /// `Running` (the historical mock behaviour). `pause_vm`/`start_vm`/
     /// `stop_vm`/`resume_vm` update it so state-transition tests can assert
@@ -728,6 +746,11 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
             .lock()
             .unwrap()
             .push(format!("resume:{vm_id}"));
+        if *self.fail_resume.lock().unwrap() {
+            return Err(ChvError::Internal {
+                reason: "forced resume failure (fail_resume knob)".to_string(),
+            });
+        }
         if self.vms.lock().unwrap().contains_key(vm_id) {
             self.vm_states
                 .lock()
@@ -890,7 +913,7 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
 
     async fn send_migration(
         &self,
-        _vm_id: &str,
+        vm_id: &str,
         _destination_url: &str,
         _operation_id: Option<&str>,
     ) -> Result<(), ChvError> {
@@ -906,9 +929,24 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
                 reason: "reply lost after delivery".to_string(),
             });
         }
+        if *self.migration_transient_failure.lock().unwrap() {
+            return Err(ChvError::Io {
+                path: "vm.send-migration (mock)".to_string(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "connection reset after send invocation",
+                ),
+            });
+        }
+        if *self.migration_backend_unavailable.lock().unwrap() {
+            return Err(ChvError::BackendUnavailable {
+                backend: "vmm".to_string(),
+                reason: "migration backend unavailable after send invocation".to_string(),
+            });
+        }
         if *self.migration_definitive_failure.lock().unwrap() {
-            return Err(ChvError::Internal {
-                reason: "send-migration failed (mock)".to_string(),
+            return Err(ChvError::MigrationSourceResumed {
+                vm_id: vm_id.to_string(),
             });
         }
         Ok(())
