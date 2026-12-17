@@ -127,6 +127,44 @@ wait_for() {
     qual_pass "$desc"
 }
 
+# path_ofd_write_lock_free PATH — no OFD lock would block Cloud Hypervisor's
+# exclusive byte-range write lock on PATH. CH uses Linux open-file-description
+# locks, which `flock(1)`/`lslocks` cannot reliably identify: query the same
+# F_OFD_GETLK view CH uses. The fd must be O_RDWR because the probe asks about
+# a write lock. Used before out-of-band writes to a stopped VM's block device.
+path_ofd_write_lock_free() {
+    local path="$1"
+    python3 - "$path" <<'PYEOF' 2>/dev/null
+import fcntl
+import os
+import struct
+import sys
+
+path = sys.argv[1]
+F_OFD_GETLK = 36
+F_RDLCK = 0
+F_WRLCK = 1
+F_UNLCK = 2
+# Native struct flock: short l_type, short l_whence, off_t l_start,
+# off_t l_len, pid_t l_pid, followed by tail padding to the 8-byte
+# alignment of off_t. The qualification runners are Linux x86_64.
+flock_fmt = "hhqqi4x"
+try:
+    fd = os.open(path, os.O_RDWR | os.O_CLOEXEC | os.O_NONBLOCK)
+except OSError:
+    raise SystemExit(1)
+try:
+    request = struct.pack(flock_fmt, F_WRLCK, os.SEEK_SET, 0, 0, 0)
+    result = fcntl.fcntl(fd, F_OFD_GETLK, request)
+    lock_type = struct.unpack(flock_fmt, result)[0]
+    raise SystemExit(0 if lock_type == F_UNLCK else 1)
+except OSError:
+    raise SystemExit(1)
+finally:
+    os.close(fd)
+PYEOF
+}
+
 # wait_vm_guest_stopped VM [TIMEOUT] — wait for an explicit `vm stop` to
 # converge: the guest reaches a terminal state, then the agent terminates the
 # VMM itself (`vmm.shutdown`, verified process death, identity-checked kill

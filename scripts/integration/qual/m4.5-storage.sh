@@ -36,9 +36,11 @@
 #                 stord_config_path pass-through, agent restarted so it
 #                 re-parses the same file — DP4 inventory + DP5 locator
 #                 shaping), a storage_class=lvm VM create provisions its
-#                 boot LV via DP2 create-on-open, the operator seeds it
-#                 out-of-band (qemu-img convert onto the LV — LVM has
-#                 no seed path by design), and the guest
+#                 boot LV via DP2 create-on-open. Create requests Running
+#                 (#1036), so the harness settles that task, explicitly
+#                 stops the create-time VMM, proves the LV has no OFD lock,
+#                 and only then seeds it out-of-band (qemu-img convert onto
+#                 the LV — LVM has no seed path by design). The guest then
 #                 boots/writes/persists through the dm-path locator the
 #                 device_allowlist admits.
 #
@@ -95,6 +97,7 @@ DEFAULT_NET="default"                       # network REFERENCE for vm create
 GUEST_IMAGE_PATH="${QUAL_GUEST_IMAGE_PATH:-/var/lib/chv-qual/images/noble-qual-patched.img}"
 
 BOOT_TIMEOUT=420        # kernel banner after vm start (nested-virt margin)
+CREATE_TASK_TIMEOUT=900 # BFF create is async and now includes the #1036 boot
 LOGIND_TIMEOUT=180      # logind lines after the banner
 STOP_TIMEOUT=240        # graceful stop
 STORD_RESTART_TIMEOUT=90  # agent supervisor restart of a killed stord
@@ -1252,6 +1255,29 @@ print(data.get("vm_id") or data.get("id") or "")' "${EVIDENCE_DIR}/vm-create-${n
 
 VM3_ID="$(create_vm_lvm qual-stor-lvm 2 1024 4)" || qual_die "lvm-class vm create failed (Leg G)"
 qual_pass "lvm-class vm created: qual-stor-lvm (${VM3_ID})"
+# BFF create is asynchronous and requests Running; #1036 makes the create
+# operation include the guest boot. The fresh LV is intentionally blank until
+# the operator seed below, so the expected create-time boot verdict is
+# Failed/BOOT_DID_NOT_EXECUTE. Settle that task before touching the LV: a
+# concurrent qemu-img writer is exactly what makes CH's exclusive disk lock
+# fail. A Succeeded task is also terminal, but every other failure is fatal.
+VM3_CREATE_TASK="$(python3 -c '
+import json, sys
+try:
+    print(json.load(open(sys.argv[1])).get("task_id") or "")
+except Exception:
+    print("")' "${EVIDENCE_DIR}/vm-create-qual-stor-lvm.json")"
+[ -n "$VM3_CREATE_TASK" ] || qual_die "lvm-class vm create returned no task_id (Leg G)"
+VM3_CREATE_TASK_LOG="${EVIDENCE_DIR}/vm-create-qual-stor-lvm.task.log"
+if qual_chvctl task watch "$VM3_CREATE_TASK" --timeout "$CREATE_TASK_TIMEOUT" \
+    > "$VM3_CREATE_TASK_LOG" 2>&1; then
+    qual_pass "lvm-class create task settled Succeeded (task ${VM3_CREATE_TASK})"
+elif grep -q 'Status: Failed' "$VM3_CREATE_TASK_LOG" \
+    && grep -q 'Cause:.*BOOT_DID_NOT_EXECUTE' "$VM3_CREATE_TASK_LOG"; then
+    qual_pass "lvm-class create task settled with the expected blank-LV boot verdict (task ${VM3_CREATE_TASK})"
+else
+    qual_die "lvm-class create task ${VM3_CREATE_TASK} did not settle as Succeeded or expected blank-LV BOOT_DID_NOT_EXECUTE (Leg G): $(tail -20 "$VM3_CREATE_TASK_LOG" 2>/dev/null)"
+fi
 VOL3_ID="$(volume_id_of "$VM3_ID")"
 [ -n "$VOL3_ID" ] || qual_die "no volume in volume_desired_state for ${VM3_ID} (Leg G)"
 VOL3_CLASS="$(volume_field "$VOL3_ID" storage_class)"
@@ -1288,11 +1314,20 @@ wait_for "stord session open for the LV volume (DP5 locator passed the device_al
 } >> "${EVIDENCE_DIR}/host-state.txt"
 save_evidence "leg-g lvm volume provisioned"
 
-# 6. Out-of-band seeding (the documented operator model): the VM is
-#    Stopped and nothing re-opens volumes on start (Core uses the
-#    persisted config), so converting the guest image straight onto the
-#    LV is safe. qemu-img convert respects the target's bounds — the
-#    4 GiB LV holds the image's 3.5 GiB virtual size.
+# 6. Out-of-band seeding (the documented operator model). The create-time
+#    boot above must be stopped first: CH holds an exclusive OFD write lock
+#    while running, and a concurrent qemu-img writer can also hold a shared
+#    lock that makes CH's boot fail. Wait for the VMM to be reaped, then
+#    prove the LV is lock-free before writing the seed. qemu-img convert
+#    respects the target's bounds — the 4 GiB LV holds the image's 3.5 GiB
+#    virtual size.
+qual_chvctl vm stop "$VM3_ID" >/dev/null \
+    || qual_die "vm stop failed after create-time boot for ${VM3_ID} (Leg G)"
+wait_vm_guest_stopped "$VM3_ID" "$STOP_TIMEOUT" \
+    || qual_die "create-time VMM did not stop before out-of-band seeding (Leg G)"
+wait_for "boot LV is OFD-lock-free before out-of-band seed (${VOL3_LV})" \
+    "$DISPATCH_TIMEOUT" path_ofd_write_lock_free "$VOL3_LV" \
+    || qual_die "LV still has an OFD lock; refusing to seed under a live writer (Leg G)"
 qemu-img convert -O raw "$GUEST_IMAGE_PATH" "$VOL3_LV" \
     || qual_die "out-of-band seed (qemu-img convert) failed onto ${VOL3_LV}"
 qual_pass "boot LV seeded out-of-band (qemu-img convert → ${VOL3_LV})"
