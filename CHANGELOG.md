@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.4.0-rc.22] - 2026-12-17
 
+> **Post-publication qualification result:** exact-tag run
+> [50099726769](https://github.com/o3kio/chv/actions/runs/50099726769)
+> completed `failure`: m4.3, m4.4, and m4.8 passed; m4.5, m4.6, and m4.7
+> failed. rc.22 is therefore **non-qualifying**, fresh-host was withheld, and
+> no Stage C window may open on it. The statement below that a window must
+> open from a clean rc.22 install is superseded: qualification-harness
+> corrections require a successor RC and cannot rewrite this immutable tag's
+> result.
+>
 > Corrective blocker backport on the frozen `release/0.4` branch.
 > `v0.4.0-rc.21` is published but **blocked and unqualified**: its tag contains
 > only the changelog text and the m4.3 VMM-wait harness change, not the
@@ -83,11 +92,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.4.0-rc.20] - 2026-12-17
 
-> Pre-cut cumulative release-prep record from `v0.4.0-rc.19`;
-> `v0.4.0-rc.20` is not cut or tagged, and `v0.4.0-rc.19` remains the latest
-> published candidate. No qualification is claimed. Exact-tag lane results and
-> the artifact-specific support matrix are release evidence, not claims
-> inherited from earlier candidates.
+> Published 2026-12-17 as a GitHub pre-release from the signed
+> `v0.4.0-rc.20` tag at `6ed50f1b35a6a5fddb30ee2acc4fc59774239491` on
+> `release/0.4` (tag object `275e30f88bc4a9eb52e8fb61aa74729457cb5ac8`).
+> `releases/latest` remains `v0.3.0`. The candidate is **blocked and not
+> qualified**: after per-node credential enrollment, its Core-managed agent
+> rejects the node-local `node_credential_path` while importing `cache.json`
+> and exits before reporting observed state. Its tag is immutable and is not
+> moved; `v0.4.0-rc.21` is the successor. Exact-tag lane results and the
+> artifact-specific support matrix are release evidence, not claims inherited
+> from earlier candidates.
 
 ### Security
 - **Per-node control-plane → agent credentials (#1054).** Enrollment and
