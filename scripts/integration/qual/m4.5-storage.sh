@@ -1257,10 +1257,12 @@ VM3_ID="$(create_vm_lvm qual-stor-lvm 2 1024 4)" || qual_die "lvm-class vm creat
 qual_pass "lvm-class vm created: qual-stor-lvm (${VM3_ID})"
 # BFF create is asynchronous and requests Running; #1036 makes the create
 # operation include the guest boot. The fresh LV is intentionally blank until
-# the operator seed below, so the expected create-time boot verdict is
-# Failed/BOOT_DID_NOT_EXECUTE. Settle that task before touching the LV: a
-# concurrent qemu-img writer is exactly what makes CH's exclusive disk lock
-# fail. A Succeeded task is also terminal, but every other failure is fatal.
+# the operator seed below, so the expected create-time boot verdict is the
+# durable correction to Failed/BOOT_DID_NOT_EXECUTE. The original CreateVm row
+# is first marked Succeeded at submit-level ack, before the Core effect runs;
+# `task watch` exits on that false success. Wait for the corrected row, then
+# render it through task watch for evidence. Never touch the LV on the
+# submit-level acknowledgement.
 VM3_CREATE_TASK="$(python3 -c '
 import json, sys
 try:
@@ -1269,14 +1271,29 @@ except Exception:
     print("")' "${EVIDENCE_DIR}/vm-create-qual-stor-lvm.json")"
 [ -n "$VM3_CREATE_TASK" ] || qual_die "lvm-class vm create returned no task_id (Leg G)"
 VM3_CREATE_TASK_LOG="${EVIDENCE_DIR}/vm-create-qual-stor-lvm.task.log"
-if qual_chvctl task watch "$VM3_CREATE_TASK" --timeout "$CREATE_TASK_TIMEOUT" \
-    > "$VM3_CREATE_TASK_LOG" 2>&1; then
-    qual_pass "lvm-class create task settled Succeeded (task ${VM3_CREATE_TASK})"
-elif grep -q 'Status: Failed' "$VM3_CREATE_TASK_LOG" \
-    && grep -q 'Cause:.*BOOT_DID_NOT_EXECUTE' "$VM3_CREATE_TASK_LOG"; then
+VM3_CREATE_ROW=""
+VM3_CREATE_DEADLINE=$((SECONDS + CREATE_TASK_TIMEOUT))
+while :; do
+    VM3_CREATE_ROW="$(sqlite_query "$QUAL_DB" \
+        "SELECT status || '|' || COALESCE(error_code, '') FROM operations WHERE operation_id='${VM3_CREATE_TASK}'")"
+    case "$VM3_CREATE_ROW" in
+        Failed\|*) break ;;
+    esac
+    if [ "$SECONDS" -ge "$VM3_CREATE_DEADLINE" ]; then
+        qual_chvctl task watch "$VM3_CREATE_TASK" --timeout 1 \
+            > "$VM3_CREATE_TASK_LOG" 2>&1 || true
+        qual_die "lvm-class create task ${VM3_CREATE_TASK} never left submit-level Succeeded for the corrected effect outcome (CP row: ${VM3_CREATE_ROW:-missing}, Leg G): $(tail -20 "$VM3_CREATE_TASK_LOG" 2>/dev/null)"
+    fi
+    sleep 2
+done
+qual_pass "lvm-class create effect reached terminal Failed; submit-level Succeeded is no longer masking the outcome"
+qual_chvctl task watch "$VM3_CREATE_TASK" --timeout "$CREATE_TASK_TIMEOUT" \
+    > "$VM3_CREATE_TASK_LOG" 2>&1 || true
+if grep -Eq '^[[:space:]]*Status:[[:space:]]+Failed[[:space:]]*$' "$VM3_CREATE_TASK_LOG" \
+    && grep -Eq '^[[:space:]]*Cause:[[:space:]]+BOOT_DID_NOT_EXECUTE([[:space:]]|$)' "$VM3_CREATE_TASK_LOG"; then
     qual_pass "lvm-class create task settled with the expected blank-LV boot verdict (task ${VM3_CREATE_TASK})"
 else
-    qual_die "lvm-class create task ${VM3_CREATE_TASK} did not settle as Succeeded or expected blank-LV BOOT_DID_NOT_EXECUTE (Leg G): $(tail -20 "$VM3_CREATE_TASK_LOG" 2>/dev/null)"
+    qual_die "lvm-class create task ${VM3_CREATE_TASK} failed with an unexpected create-effect verdict (CP row: ${VM3_CREATE_ROW}, Leg G): $(tail -20 "$VM3_CREATE_TASK_LOG" 2>/dev/null)"
 fi
 VOL3_ID="$(volume_id_of "$VM3_ID")"
 [ -n "$VOL3_ID" ] || qual_die "no volume in volume_desired_state for ${VM3_ID} (Leg G)"

@@ -1166,6 +1166,9 @@ kill "$N8_LISTENER_PID" 2>/dev/null || true
 qual_info "--- Leg N9: SIGKILL DST during BULK_COPY → task Failed → restart (#1057 recovers partial) → retry → COMPLETED"
 
 VOL9_ID="m46vol9"
+N9_DST_JOURNAL="${DST_DIR}/migrations/destination-${VOL9_ID}.json"
+N9_DST_PARTIAL="${DST_DIR}/${VOL9_ID}.img"
+N9_RECOVERY_PRECONDITION=false
 HANDLE9="$(open_volume "$SRC_SOCK" "$VOL9_ID" "vol9.img" "$VOL_SIZE_BYTES" "$SEED_FILE")" \
     || qual_die "aborting (Leg N9)"
 qual_pass "OpenVolume on SRC: ${VOL9_ID} (handle ${HANDLE9})"
@@ -1189,6 +1192,17 @@ while :; do
     sleep 0.2
 done
 if [ "$N9_PHASE" = "BULK_COPY" ]; then
+    # Prove the recovery assertion is non-vacuous: the destination must have
+    # durably recorded Receiving and materialized its stord-created partial
+    # before the kill. Without this precondition, "absent after restart"
+    # could also mean "never created".
+    if [ -f "$N9_DST_JOURNAL" ] && [ -s "$N9_DST_JOURNAL" ] \
+        && [ -f "$N9_DST_PARTIAL" ]; then
+        N9_RECOVERY_PRECONDITION=true
+        qual_pass "N9: destination journal and receiving partial exist before the kill"
+    else
+        qual_error "N9: BULK_COPY observed without both destination recovery inputs (journal=${N9_DST_JOURNAL}, partial=${N9_DST_PARTIAL})"
+    fi
     kill -9 "$DST_PID" 2>/dev/null || true
     # A SIGKILLed stord leaves its UDS socket file behind — `test -S` would
     # then pass vacuously for the restart below. Remove it so the restart
@@ -1216,24 +1230,31 @@ N9_DST_LOG="${DST_DIR}/stord-restart.log"
 DST_PID="$(start_scenario_stord "${DST_DIR}/stord.toml" "$N9_DST_LOG")"
 wait_for "N9: DST restarted (UDS up)" 20 test -S "$DST_SOCK" \
     || qual_die "N9: DST did not restart — log: $(tail -20 "$N9_DST_LOG" 2>/dev/null)"
-assert_file_contains "N9: restarted DST re-bound the receiver listener" \
-    "$N9_DST_LOG" "storage migration receiver listening on 127.0.0.1:${DST_PORT}"
+# The UDS is bound before the migration TCP listener (chv-stord binds the
+# socket, then starts the receiver). Poll the daemon's own listener evidence
+# on the restart path too; an immediate assertion races startup.
+wait_for "N9: restarted DST re-bound the receiver listener" 20 \
+    grep -qF "storage migration receiver listening on 127.0.0.1:${DST_PORT} (mTLS, client auth required)" "$N9_DST_LOG" \
+    || qual_die "N9: restarted DST receiver listener did not bind — log: $(tail -20 "$N9_DST_LOG" 2>/dev/null)"
 
 # #1057: destination recovery runs before the receiver listener is bound, so
 # the successful listener wait above also means the stord-created Receiving
 # partial and its journal record have been resolved. Do NOT expect the old
 # create_new/refusing-to-truncate behavior and do NOT delete a retry-created
 # artifact: a stale journal is exactly what made the old harness fail here.
-N9_DST_JOURNAL="${DST_DIR}/migrations/destination-${VOL9_ID}.json"
-wait_for "N9: restart recovery cleared the destination journal" \
-    20 test ! -e "$N9_DST_JOURNAL" \
-    || qual_die "N9: destination journal still unresolved after restart: ${N9_DST_JOURNAL}"
-assert_file_contains "N9: restarted DST destroyed its interrupted receiving volume" \
-    "$N9_DST_LOG" "restart recovery: destroyed interrupted destination volume and cleared journal record"
-if [ ! -e "${DST_DIR}/${VOL9_ID}.img" ]; then
-    qual_pass "N9: restart recovery removed the stord-created partial receiving volume"
+if [ "$N9_RECOVERY_PRECONDITION" = true ]; then
+    wait_for "N9: restart recovery cleared the destination journal" \
+        20 test ! -e "$N9_DST_JOURNAL" \
+        || qual_die "N9: destination journal still unresolved after restart: ${N9_DST_JOURNAL}"
+    assert_file_contains "N9: restarted DST destroyed its interrupted receiving volume" \
+        "$N9_DST_LOG" "restart recovery: destroyed interrupted destination volume and cleared journal record"
+    if [ ! -e "$N9_DST_PARTIAL" ]; then
+        qual_pass "N9: restart recovery removed the stord-created partial receiving volume"
+    else
+        qual_error "N9: partial receiving volume survived #1057 restart recovery: ${N9_DST_PARTIAL}"
+    fi
 else
-    qual_error "N9: partial receiving volume survived #1057 restart recovery: ${DST_DIR}/${VOL9_ID}.img"
+    qual_error "N9: cannot prove #1057 cleanup — the destination journal and receiving partial were not both observed before the kill"
 fi
 
 # Deterministic recovery: re-trigger once (a NEW migration_id) against the
