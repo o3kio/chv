@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0-rc.23] - 2026-12-17
+
+> Corrective successor on the frozen `release/0.4` branch. `v0.4.0-rc.22`
+> remains non-qualifying after exact-tag run 50099726769 failed (3/6); its
+> immutable tag is not moved. This candidate carries the #1104 startup
+> reclamation race fix and the #1100 qualification-harness corrections needed
+> for a successor exact-tag lane. **Window restart: yes** — a new 21–30 day
+> Stage C window must open from a clean install of rc.23 only after both
+> exact-tag lanes pass; no qualification is claimed by publication.
+
+### Fixed
+- **Agent startup orphan reclamation race (#1104).** Adoption now opens each
+  tracked VM's `console.log` synchronously before `adopt_running_vms` returns.
+  A deferred async open could bump an adopted runtime directory's mtime past
+  the startup timestamp and make the projection-less orphan pass skip it as a
+  post-start create. This also removes the intermittent CI failure in
+  `core_managed_dead_adopted_pid_is_released_and_reclaimed`.
+
+### Release engineering
+- **Qualification recovery expectations after rc.22 (#1100).** The harness now
+  settles/reaps the m4.5 Leg G create-time VMM and proves LV OFD lock
+  availability before out-of-band seeding; follows #1057 automatic destination
+  cleanup and durable source `FAILED` rehydration in m4.6 N9 and m4.7 F5;
+  resolves m4.7 F2's durable `InspectRequired` operation before a retry; and
+  waits deterministically for receiver listeners. This is qualification
+  tooling only and does not change product behavior or qualify rc.22.
+
 ## [0.4.0-rc.22] - 2026-12-17
 
 > **Post-publication qualification result:** exact-tag run
@@ -66,12 +93,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > 21–30 day Stage C window must open from a clean install of rc.21.
 
 ### Fixed
-- **Agent startup orphan reclamation race.** Adoption now opens each tracked
-  VM's `console.log` synchronously before `adopt_running_vms` returns. A
-  deferred async open could bump an adopted runtime directory's mtime past the
-  startup timestamp and make the projection-less orphan pass skip it as a
-  post-start create. This also removes the intermittent CI failure in
-  `core_managed_dead_adopted_pid_is_released_and_reclaimed`.
 - **Core-managed agent startup after per-node credential enrollment
   (#1054 follow-up).** Enrollment records the node-local
   `node_credential_path` in `cache.json`. The Core startup importer mirrors
