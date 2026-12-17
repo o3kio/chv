@@ -703,6 +703,17 @@ qual_write_root_file "$MIGRATION_SIGNING_SECRET_FILE" \
 [ "$(tr -d '\n' < "$MIGRATION_SIGNING_SECRET_FILE" | wc -c)" -ge 32 ] \
     || qual_die "generated migration signing secret is shorter than 32 bytes"
 
+# Per-node agent credentials (#1054) are encrypted at rest and enrollment
+# fails closed without a usable credential-encryption key. Model the
+# production installer contract (a dedicated 0600 64-hex key file) instead
+# of relying on ambient runner environment, which made every exact-tag
+# qualification scenario fail enrollment after #1054.
+CREDENTIAL_ENCRYPTION_KEY_FILE="${TEST_DIR}/credential-encryption.key"
+qual_write_root_file "$CREDENTIAL_ENCRYPTION_KEY_FILE" \
+    "$(openssl rand -hex 32)" 0600
+[ "$(tr -d '\r\n' < "$CREDENTIAL_ENCRYPTION_KEY_FILE" | wc -c)" -eq 64 ] \
+    || qual_die "generated credential encryption key is not 64 hex characters"
+
 # --- controlplane.toml ---
 # agent_socket_pattern / agent_runtime_dir / firmware_path: the candidate's
 # defaults match the PRODUCTION layout (/run/chv/agent/api.sock,
@@ -748,6 +759,12 @@ client_ca_path = "${certs_dir}/ca.crt"
 [migration]
 signing_secret_file = "${MIGRATION_SIGNING_SECRET_FILE}"
 token_ttl_seconds = 300
+
+# #1054: enrollment mints a per-node agent credential and refuses to store it
+# in plaintext. Point the control plane at the dedicated key file generated
+# above; this is the same contract install.sh/postinst provide in production.
+[secrets]
+credential_encryption_file = "${CREDENTIAL_ENCRYPTION_KEY_FILE}"
 EOF
 
 # --- agent.toml (core-managed authority) ---
@@ -837,6 +854,11 @@ if [ -z "$CP_AGENT_MASTER" ] || [ "$CP_AGENT_MASTER" != "$AGENT_MASTER" ]; then
 fi
 qual_pass "control-plane and agent share the agent-auth master secret"
 
+grep -qF "credential_encryption_file = \"${CREDENTIAL_ENCRYPTION_KEY_FILE}\"" \
+    "${TEST_DIR}/controlplane.toml" \
+    || qual_die "control-plane config is missing the per-node credential encryption key file"
+qual_pass "control-plane config references the dedicated credential encryption key"
+
 # Agent runtime dir MUST be 0700 for the Core-authority startup validation
 # (cellhv-core-startup::validate_paths). Done last, after token file writes.
 chmod 0700 "${agent_dir}"
@@ -879,6 +901,11 @@ wait_for "control-plane migrations applied (users table exists)" 30 cp_users_tab
     || qual_die "control-plane did not become ready — log: $(tail -20 "${logs_dir}/controlplane.log" 2>/dev/null)"
 wait_for "control-plane gRPC listener up on 127.0.0.1:8443 (first pass)" 30 cp_grpc_listener_ready \
     || qual_die "control-plane gRPC listener did not come up — log: $(tail -20 "${logs_dir}/controlplane.log" 2>/dev/null)"
+if ! grep -qF "credential encryption key source: dedicated key file" \
+    "${logs_dir}/controlplane.log"; then
+    qual_die "control plane did not load the dedicated credential encryption key — log: $(tail -20 "${logs_dir}/controlplane.log" 2>/dev/null)"
+fi
+qual_pass "control plane loaded the dedicated credential encryption key"
 
 # Stop the control-plane before writing to its database. A read-write
 # sqlite connection that closes while the CP's pool connections are idle
