@@ -212,13 +212,15 @@ sweep_stale_qual_state() {
     # firmware, and guest images and must survive. Default deployment and
     # failed-run trees live under the validated root-owned deployment root.
     # Never touch the artifact root, even when a manual invocation puts it
-    # under the deployment root. The documented /tmp exception is limited to
-    # the short-lived firmware/guest staging dirs; stale root-owned instances
-    # of exactly those prefixes are removed, and no /tmp path is ever treated
-    # as failed-test evidence.
+    # under the deployment root. Both sweeps are restricted to real,
+    # non-symlink, root-owned, exactly-0700 directories; anything else is left
+    # for inspection rather than recursively removed. The documented /tmp
+    # exception is limited to the short-lived firmware/guest staging dirs; no
+    # /tmp path is ever treated as failed-test evidence.
     local d
     for d in "${QUAL_DEPLOY_ROOT}"/chv-qual-*; do
-        [ -d "$d" ] || continue
+        [ -d "$d" ] && [ ! -L "$d" ] || continue
+        [ "$(stat -c '%u:%a' "$d" 2>/dev/null)" = "0:700" ] || continue
         case "${QUAL_ARTIFACT_ROOT}/" in "$d"/*) continue ;; esac
         case "$d/" in "${QUAL_ARTIFACT_ROOT}"/*) continue ;; esac
         rm -rf -- "$d"
