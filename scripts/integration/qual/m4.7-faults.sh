@@ -1958,7 +1958,7 @@ wait_for "F5/F6: DST stord UDS up" 20 test -S "$DST_SOCK" \
 # As in m4.6, the receiver's TCP listener can trail its UDS readiness; wait
 # for the startup evidence rather than racing an immediate assertion.
 wait_for "F5/F6: DST receiver listener bound (mTLS, client auth required)" 20 \
-    grep -qF "storage migration receiver listening on 127.0.0.1:${DST_PORT}" "$DST_LOG" \
+    grep -qF "storage migration receiver listening on 127.0.0.1:${DST_PORT} (mTLS, client auth required)" "$DST_LOG" \
     || qual_die "F5/F6: DST receiver listener did not bind — log: $(tail -20 "$DST_LOG" 2>/dev/null)"
 wait_for "F5/F6: DST requires control-plane migration authorizations (not the insecure bypass)" 20 \
     grep -qF "storage migration authorizations enabled" "$DST_LOG" \
@@ -2026,7 +2026,7 @@ fi
 kill -9 "$SRC_PID" 2>/dev/null || true
 # Stale-socket trap (M4.6): a SIGKILLed stord leaves its UDS file behind.
 rm -f "$SRC_SOCK"
-qual_pass "F5: SRC stord SIGKILLed during BULK_COPY (pid ${SRC_PID}); task state died with it (in-memory)"
+qual_pass "F5: SRC stord SIGKILLed during BULK_COPY (pid ${SRC_PID}); live task state died with it, recovery rehydrates from the durable journal"
 
 sleep 1
 if [ -z "$(pgrep -f "(^|/)chv-stord( |$).*${M47_DIR}/src" 2>/dev/null)" ]; then
