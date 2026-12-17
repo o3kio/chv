@@ -92,11 +92,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.4.0-rc.20] - 2026-12-17
 
-> Pre-cut cumulative release-prep record from `v0.4.0-rc.19`;
-> `v0.4.0-rc.20` is not cut or tagged, and `v0.4.0-rc.19` remains the latest
-> published candidate. No qualification is claimed. Exact-tag lane results and
-> the artifact-specific support matrix are release evidence, not claims
-> inherited from earlier candidates.
+> Published 2026-12-17 as a GitHub pre-release from the signed
+> `v0.4.0-rc.20` tag at `6ed50f1b35a6a5fddb30ee2acc4fc59774239491` on
+> `release/0.4` (tag object `275e30f88bc4a9eb52e8fb61aa74729457cb5ac8`).
+> `releases/latest` remains `v0.3.0`. The candidate is **blocked and not
+> qualified**: after per-node credential enrollment, its Core-managed agent
+> rejects the node-local `node_credential_path` while importing `cache.json`
+> and exits before reporting observed state. Its tag is immutable and is not
+> moved; `v0.4.0-rc.21` is the successor. Exact-tag lane results and the
+> artifact-specific support matrix are release evidence, not claims inherited
+> from earlier candidates.
 
 ### Security
 - **Per-node control-plane → agent credentials (#1054).** Enrollment and
