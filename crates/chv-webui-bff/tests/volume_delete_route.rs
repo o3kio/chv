@@ -54,8 +54,9 @@ use chv_common::SystemClock;
 use chv_controlplane_store::{
     AlertRepository, AlertRuleRepository, ApplyRunRepository, BackupRepository,
     DesiredStateRepository, DriftReportRepository, EventRepository, ImageRepository,
-    NetworkRepository, NodeRepository, NotificationOutboxRepository, ObservedStateRepository,
-    OperationRepository, TopologyRepository,
+    NetworkRepository, NfsMountInput, NfsMountRepository, NfsMountStatus, NodeRepository,
+    NotificationOutboxRepository, ObservedStateRepository, OperationRepository, StorageExportInput,
+    StorageExportRepository, TopologyRepository,
 };
 use chv_webui_bff::auth::Claims;
 use chv_webui_bff::mutations::MutationService;
@@ -2053,4 +2054,290 @@ async fn sibling_verbs_reject_a_deleting_volume() {
             .await
             .unwrap();
     assert_eq!(ops, 1, "only the DeleteVolume operation exists");
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// E07 BLOCKER 4 — linked NFS cleanup, disable, and fail-closed delete
+// ─────────────────────────────────────────────────────────────────────
+
+/// Seed a standalone linked NFS data volume on a node with fresh,
+/// advertised NFS facts and one matching registry export.
+async fn seed_linked_nfs_delete_fixture(
+    state: &AppState,
+    volume_id: &str,
+    export_id: &str,
+    enabled: bool,
+) {
+    seed_node(state, "n-nfs").await;
+    sqlx::query(
+        "INSERT INTO node_inventory \
+         (node_id, architecture, cpu_count, memory_bytes, storage_classes) \
+         VALUES ('n-nfs', 'x86_64', 1, 1024, '[\"nfs\"]')",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("seed linked nfs inventory");
+    NfsMountRepository::new(state.pool.clone())
+        .upsert(&NfsMountInput {
+            node_id: chv_controlplane_types::domain::NodeId::new("n-nfs").unwrap(),
+            mount_path: "/mnt/node-nfs".into(),
+            export_source: "10.0.0.5:/export/chv".into(),
+            fsid: "00000000000000ab".into(),
+            fstype: "nfs4".into(),
+            version: "4.1".into(),
+            options: Some("rw,hard".into()),
+            writable: true,
+            sparse_capable: true,
+            uid: Some(9_001),
+            gid: Some(9_002),
+            capacity_bytes: 1 << 30,
+            available_bytes: 1 << 29,
+            validated_unix_ms: chv_common::now_unix_ms(),
+            status: NfsMountStatus::Ok,
+            detail: None,
+        })
+        .await
+        .expect("seed linked nfs facts");
+    StorageExportRepository::new(state.pool.clone())
+        .create(&StorageExportInput {
+            export_id: export_id.to_string(),
+            server: "10.0.0.5".into(),
+            export_path: "/export/chv/".into(),
+            mount_path: Some("/mnt/registry-informational".into()),
+            nfs_version: Some("4.1".into()),
+            options: Some("rw,hard".into()),
+            uid: Some(9_001),
+            gid: Some(9_002),
+            overcommit_ratio: 1.0,
+            enabled,
+        })
+        .await
+        .expect("register linked export");
+    sqlx::query(
+        "INSERT INTO volumes \
+         (volume_id, node_id, display_name, owner_id, capacity_bytes, volume_kind, \
+          storage_class, export_ref, updated_at) \
+         VALUES (?, 'n-nfs', ?, 'u-operator', 1073741824, 'data', 'nfs', ?, \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+    )
+    .bind(volume_id)
+    .bind(volume_id)
+    .bind(export_id)
+    .execute(&state.pool)
+    .await
+    .expect("insert linked volume");
+    sqlx::query(
+        "INSERT INTO volume_desired_state \
+         (volume_id, desired_generation, desired_status, requested_by) \
+         VALUES (?, 1, 'Active', 'u-operator')",
+    )
+    .bind(volume_id)
+    .execute(&state.pool)
+    .await
+    .expect("insert linked volume desired state");
+}
+
+#[tokio::test]
+async fn linked_nfs_delete_allows_disabled_export_and_retires_after_tombstone() {
+    let state = build_state().await;
+    seed_linked_nfs_delete_fixture(&state, "vol-linked-del", "exp-linked-del", false).await;
+
+    // Cleanup permits a disabled export whose canonical identity still
+    // matches the node's fresh observation. The pool has one connection, so
+    // this also proves the in-transaction connection-based resolver does not
+    // deadlock behind the open `BEGIN IMMEDIATE`.
+    let (status, body) = delete_as(&state, "u-operator", "vol-linked-del").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "disabled linked export must remain deletable: {body}"
+    );
+    let operation: (String, Option<String>) = sqlx::query_as(
+        "SELECT o.status, vds.desired_status \
+         FROM operations o JOIN volume_desired_state vds ON vds.volume_id = o.resource_id \
+         WHERE o.operation_type = 'DeleteVolume' AND o.resource_id = 'vol-linked-del'",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .expect("DeleteVolume operation");
+    assert_eq!(
+        operation,
+        ("Accepted".to_string(), Some("Deleting".to_string()))
+    );
+
+    // While the delete is not terminal, the volume is still live and the
+    // export cannot be retired: the linkage is still needed for cleanup.
+    let repo = StorageExportRepository::new(state.pool.clone());
+    assert!(matches!(
+        repo.delete("exp-linked-del")
+            .await
+            .expect_err("live delete"),
+        chv_controlplane_store::StoreError::Conflict { .. }
+    ));
+
+    // Once the DeleteVolume tombstone is terminal Succeeded, retirement clears
+    // the historical row's linkage and deletes the registry row together.
+    sqlx::query(
+        "UPDATE operations SET status = 'Succeeded', \
+         completed_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') \
+         WHERE operation_type = 'DeleteVolume' AND resource_id = 'vol-linked-del'",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("terminalize volume tombstone");
+    assert!(repo.delete("exp-linked-del").await.expect("retire export"));
+    let retained: (i64, Option<String>) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM exports WHERE export_id = 'exp-linked-del'), \
+                (SELECT export_ref FROM volumes WHERE volume_id = 'vol-linked-del')",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .expect("retirement state");
+    assert_eq!(retained, (0, None));
+}
+
+#[tokio::test]
+async fn linked_nfs_delete_fails_closed_on_unknown_ambiguous_stale_uid_and_store_errors() {
+    let state = build_state().await;
+    seed_linked_nfs_delete_fixture(&state, "vol-linked-refuse", "exp-linked-refuse", true).await;
+
+    let assert_refusal = |status: StatusCode, body: &Value, expected: StatusCode, code: &str| {
+        assert_eq!(status, expected, "unexpected refusal body: {body}");
+        assert_eq!(
+            body["code"].as_str(),
+            Some(code),
+            "stable wire code must survive: {body}"
+        );
+    };
+
+    // Unknown export_ref -> 400.
+    sqlx::query(
+        "UPDATE volumes SET export_ref = 'exp-missing' WHERE volume_id = 'vol-linked-refuse'",
+    )
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    let (status, body) = delete_as(&state, "u-operator", "vol-linked-refuse").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        body.to_string().contains("NFS_EXPORT_UNKNOWN"),
+        "unknown refusal body: {body}"
+    );
+    assert_delete_journaled_nothing(&state, "vol-linked-refuse").await;
+    sqlx::query(
+        "UPDATE volumes SET export_ref = 'exp-linked-refuse' WHERE volume_id = 'vol-linked-refuse'",
+    )
+    .execute(&state.pool)
+    .await
+    .unwrap();
+
+    // Ambiguous canonical identity -> 409.
+    sqlx::query(
+        "INSERT INTO exports (export_id, server, export_path, enabled) \
+         VALUES ('exp-linked-twin', '10.0.0.5', '/export/chv/', 0)",
+    )
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    let (status, body) = delete_as(&state, "u-operator", "vol-linked-refuse").await;
+    assert_refusal(
+        status,
+        &body,
+        StatusCode::CONFLICT,
+        "NFS_EXPORT_IDENTITY_MISMATCH",
+    );
+    assert_delete_journaled_nothing(&state, "vol-linked-refuse").await;
+    sqlx::query("DELETE FROM exports WHERE export_id = 'exp-linked-twin'")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
+    // UID divergence across fresh nodes for the same canonical identity -> 403.
+    seed_node(&state, "n-nfs-peer").await;
+    sqlx::query(
+        "INSERT INTO node_inventory \
+         (node_id, architecture, cpu_count, memory_bytes, storage_classes) \
+         VALUES ('n-nfs-peer', 'x86_64', 1, 1024, '[\"nfs\"]')",
+    )
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    NfsMountRepository::new(state.pool.clone())
+        .upsert(&NfsMountInput {
+            node_id: chv_controlplane_types::domain::NodeId::new("n-nfs-peer").unwrap(),
+            mount_path: "/mnt/peer".into(),
+            export_source: "10.0.0.5:/export/chv".into(),
+            fsid: "00000000000000ac".into(),
+            fstype: "nfs4".into(),
+            version: "4.1".into(),
+            options: Some("rw,hard".into()),
+            writable: true,
+            sparse_capable: true,
+            uid: Some(9_101),
+            gid: Some(9_102),
+            capacity_bytes: 1 << 30,
+            available_bytes: 1 << 29,
+            validated_unix_ms: chv_common::now_unix_ms(),
+            status: NfsMountStatus::Ok,
+            detail: None,
+        })
+        .await
+        .unwrap();
+    let (status, body) = delete_as(&state, "u-operator", "vol-linked-refuse").await;
+    assert_refusal(status, &body, StatusCode::FORBIDDEN, "NFS_UID_MISMATCH");
+    assert_delete_journaled_nothing(&state, "vol-linked-refuse").await;
+    sqlx::query("DELETE FROM node_nfs_mounts WHERE node_id = 'n-nfs-peer'")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
+    // Stale facts -> 503.
+    sqlx::query("UPDATE node_nfs_mounts SET validated_unix_ms = 1 WHERE node_id = 'n-nfs'")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    let (status, body) = delete_as(&state, "u-operator", "vol-linked-refuse").await;
+    assert_refusal(
+        status,
+        &body,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "NFS_FACTS_STALE",
+    );
+    assert_delete_journaled_nothing(&state, "vol-linked-refuse").await;
+    sqlx::query("UPDATE node_nfs_mounts SET validated_unix_ms = ? WHERE node_id = 'n-nfs'")
+        .bind(chv_common::now_unix_ms())
+        .execute(&state.pool)
+        .await
+        .unwrap();
+
+    // A different observed canonical export -> 503: cleanup never targets
+    // different bytes just because the export was disabled/ambiguous.
+    sqlx::query(
+        "UPDATE node_nfs_mounts SET export_source = '10.0.0.9:/export/other' WHERE node_id = 'n-nfs'",
+    )
+    .execute(&state.pool)
+    .await
+    .unwrap();
+    let (status, body) = delete_as(&state, "u-operator", "vol-linked-refuse").await;
+    assert_refusal(
+        status,
+        &body,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "NFS_EXPORT_UNMOUNTED",
+    );
+    assert_delete_journaled_nothing(&state, "vol-linked-refuse").await;
+
+    // Store failure -> 500.
+    sqlx::query("DROP TABLE exports")
+        .execute(&state.pool)
+        .await
+        .unwrap();
+    let (status, body) = delete_as(&state, "u-operator", "vol-linked-refuse").await;
+    assert_refusal(
+        status,
+        &body,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "INTERNAL_ERROR",
+    );
+    assert_delete_journaled_nothing(&state, "vol-linked-refuse").await;
 }

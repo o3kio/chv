@@ -752,6 +752,7 @@ impl ReconcileService for ReconcileServiceImplementation {
                     // Fragments do not carry ownership; NULL here preserves the
                     // owner a BFF creation or clone set (COALESCE in the upsert).
                     owner_id: None,
+                    export_ref: None,
                     desired_generation: generation,
                     desired_status: None,
                     requested_by: Self::normalize_requested_by(&meta),

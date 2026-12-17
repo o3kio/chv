@@ -3889,6 +3889,85 @@ async fn test_materialize_clone_target_inserts_rows_in_one_tx() {
     assert_eq!(clone_source.as_deref(), Some("vol-ct-src"));
 }
 
+/// E07: a generic fragment upsert must preserve portable-export linkage
+/// when the caller does not carry it, and clone must copy the source's
+/// linkage to its materialized target.
+#[tokio::test]
+async fn volume_export_ref_is_preserved_by_upsert_and_copied_by_clone() {
+    let test_db = TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let repo = DesiredStateRepository::new(pool.clone());
+    seed_clone_source_volume(&pool, "vol-exp-src", 4096).await;
+    sqlx::query(
+        "UPDATE volumes SET storage_class = 'nfs', export_ref = 'exp-portable' \
+         WHERE volume_id = 'vol-exp-src'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // A generic metadata/fragment upsert does not know the linkage and
+    // must not clear it.
+    repo.upsert_volume(
+        &VolumeDesiredStateInput {
+            volume_id: ResourceId::new("vol-exp-src").unwrap(),
+            node_id: Some(NodeId::new("node-clone-a").unwrap()),
+            display_name: "vol-exp-src-name".into(),
+            capacity_bytes: 4096,
+            volume_kind: Some("disk".into()),
+            storage_class: Some("nfs".into()),
+            owner_id: Some("user-a".into()),
+            image_type: Some("raw".into()),
+            migratable: Some(true),
+            export_ref: None,
+            desired_generation: Generation::new(2),
+            desired_status: Some("Pending".into()),
+            requested_by: Some("test-user".into()),
+            updated_by: None,
+            attached_vm_id: None,
+            attachment_mode: None,
+            device_name: None,
+            read_only: false,
+            resize_to_bytes: None,
+            snapshot_op: None,
+            snapshot_name: None,
+            clone_source_volume_id: None,
+            requested_unix_ms: 2000,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let preserved: Option<String> =
+        sqlx::query_scalar("SELECT export_ref FROM volumes WHERE volume_id = 'vol-exp-src'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(preserved.as_deref(), Some("exp-portable"));
+
+    let outcome = repo
+        .materialize_clone_target(
+            &ResourceId::new("vol-exp-src").unwrap(),
+            &clone_target_spec("vol-exp-dst", "op-exp-clone"),
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(outcome.created);
+    assert_eq!(outcome.source.export_ref.as_deref(), Some("exp-portable"));
+    let cloned: Option<String> =
+        sqlx::query_scalar("SELECT export_ref FROM volumes WHERE volume_id = 'vol-exp-dst'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        cloned.as_deref(),
+        Some("exp-portable"),
+        "the clone target must carry the source's portable identity"
+    );
+}
+
 #[tokio::test]
 async fn test_materialize_clone_target_fails_closed_on_existing_target() {
     let test_db = TestDb::new().await;
@@ -6199,6 +6278,7 @@ async fn volume_upsert_round_trips_and_preserves_image_type_and_migratability() 
         owner_id: None,
         image_type: image_type.map(str::to_string),
         migratable,
+        export_ref: None,
         desired_generation: Generation::new(generation),
         desired_status: None,
         requested_by: Some("test".into()),
@@ -6301,6 +6381,7 @@ async fn volume_fragment_upsert_never_writes_snapshot_markers() {
         owner_id: None,
         image_type: None,
         migratable: None,
+        export_ref: None,
         desired_generation: Generation::new(2),
         desired_status: None,
         requested_by: Some("agent".into()),
@@ -6388,6 +6469,7 @@ async fn volume_fragment_upsert_preserves_attachment_evidence_only_while_pointer
         owner_id: None,
         image_type: None,
         migratable: None,
+        export_ref: None,
         desired_generation: Generation::new(generation),
         desired_status: Some("Attached".into()),
         requested_by: Some("agent".into()),

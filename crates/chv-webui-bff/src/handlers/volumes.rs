@@ -29,6 +29,70 @@ pub(crate) fn nfs_placement_error(reason: String) -> BffError {
     }
 }
 
+/// E07: the optional portable-export linkage on NFS create payloads.
+///
+/// `None`, JSON null, and a blank string all mean "not linked" — the
+/// legacy per-node mount-path dispatch. Any non-blank value is an explicit
+/// opt-in and is only meaningful for `storage_class = "nfs"`.
+pub(crate) fn parse_export_ref(payload: &Value) -> Result<Option<String>, BffError> {
+    match payload.get("export_ref") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => {
+            let raw = value
+                .as_str()
+                .ok_or_else(|| BffError::BadRequest("export_ref must be a string".into()))?;
+            let export_ref = raw.trim();
+            if export_ref.is_empty() {
+                Ok(None)
+            } else if export_ref.contains('\0') {
+                Err(BffError::BadRequest(
+                    "export_ref must not contain NUL bytes".into(),
+                ))
+            } else {
+                Ok(Some(export_ref.to_string()))
+            }
+        }
+    }
+}
+
+pub(crate) fn require_export_ref_for_nfs(
+    export_ref: Option<&str>,
+    storage_class: Option<&str>,
+) -> Result<(), BffError> {
+    if export_ref.is_some() && storage_class != Some("nfs") {
+        return Err(BffError::BadRequest(
+            "export_ref is only valid with storage_class 'nfs'; non-nfs volumes have no \
+             portable NFS export"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Map the linked-export resolver's refusal onto the BFF's stable error
+/// envelope. Request-shape refusals (unknown/disabled export) are 400; a
+/// healthy-but-unavailable node keeps the existing NFS 503/403 mapping.
+pub(crate) fn export_resolve_error(error: chv_controlplane_store::ExportResolveError) -> BffError {
+    use chv_controlplane_store::ExportResolveError;
+    match error {
+        ExportResolveError::UnknownExport(export_ref) => BffError::BadRequest(format!(
+            "NFS_EXPORT_UNKNOWN: export_ref '{export_ref}' is not registered"
+        )),
+        ExportResolveError::DisabledExport(export_ref) => BffError::BadRequest(format!(
+            "NFS_EXPORT_DISABLED: export_ref '{export_ref}' is disabled"
+        )),
+        ExportResolveError::AmbiguousIdentity { .. } => BffError::ClusterApi {
+            status: 409,
+            code: error.code().to_string(),
+            message: error.to_string(),
+        },
+        ExportResolveError::Unavailable(reason) => nfs_placement_error(reason),
+        ExportResolveError::Store(error) => {
+            BffError::Internal(format!("failed to resolve export_ref: {error}"))
+        }
+    }
+}
+
 pub async fn list_volumes(
     crate::auth::BearerToken(_claims): crate::auth::BearerToken,
     State(state): State<AppState>,
@@ -412,6 +476,12 @@ pub async fn create_volume(
         }
     };
 
+    // E07: portable export linkage. Blank/omitted is the legacy NULL
+    // column; a non-blank value opts this volume into registry-based
+    // resolution and is valid only on the nfs class.
+    let export_ref = parse_export_ref(&payload)?;
+    require_export_ref_for_nfs(export_ref.as_deref(), storage_class.as_deref())?;
+
     // ADR-031 §2: an `nfs` volume is owned by `legacy-stord`. The owner
     // is authoritative and is never inferred from the class, but the
     // class and owner are both fixed here, so a request that names `nfs`
@@ -494,11 +564,20 @@ pub async fn create_volume(
             return Err(BffError::BadRequest(reason));
         }
 
-        // E07.2b: an explicit `nfs` class additionally requires fresh,
-        // eligible, and still-advertised export facts. Fail closed (503)
-        // BEFORE the transaction so a rejection journals nothing.
+        // E07.2b/E07: an explicit `nfs` class additionally requires fresh,
+        // eligible, and still-advertised export facts. A linked volume uses
+        // the registry's canonical-identity resolver directly: the legacy
+        // gate compares UID/GID by mount path and would falsely refuse a
+        // portable export merely because another export shares that path.
+        // An unlinked volume keeps the legacy gate unchanged. Fail closed
+        // (503) BEFORE the transaction so a rejection journals nothing.
         if storage_class.as_deref() == Some("nfs") {
-            if let Some(reason) = state
+            if let Some(export_ref) = export_ref.as_deref() {
+                chv_controlplane_store::StorageExportRepository::new(state.pool.clone())
+                    .resolve_for_node(export_ref, &node, "volume create")
+                    .await
+                    .map_err(export_resolve_error)?;
+            } else if let Some(reason) = state
                 .node_repo
                 .node_nfs_placement_rejection(&node, "volume create")
                 .await?
@@ -550,6 +629,22 @@ pub async fn create_volume(
         });
     }
 
+    // E07: repeat the linked resolution on the transaction's own
+    // connection so a registry disable/delete racing the pre-check cannot
+    // leave a portable volume pointing at an unusable export.
+    if let Some(export_ref) = export_ref.as_deref() {
+        let node = chv_controlplane_types::domain::NodeId::new(node_id.clone())
+            .map_err(|e| BffError::BadRequest(format!("invalid node_id: {e}")))?;
+        chv_controlplane_store::StorageExportRepository::resolve_for_node_on(
+            &mut tx,
+            export_ref,
+            &node,
+            "volume create",
+        )
+        .await
+        .map_err(export_resolve_error)?;
+    }
+
     // DP6: quota enforcement with the storage column — the first
     // direct storage-quota consumer outside VM creates
     // (`vm_count_delta = 0`: no VM is created). Inside the
@@ -573,8 +668,8 @@ pub async fn create_volume(
     // class (the historical row shape).
     sqlx::query(
         r#"
-        INSERT INTO volumes (volume_id, node_id, display_name, owner_id, capacity_bytes, volume_kind, storage_class, image_type, migratable, updated_at)
-        VALUES (?, ?, ?, ?, ?, 'data', ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+        INSERT INTO volumes (volume_id, node_id, display_name, owner_id, capacity_bytes, volume_kind, storage_class, image_type, migratable, export_ref, updated_at)
+        VALUES (?, ?, ?, ?, ?, 'data', ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'))
         "#,
     )
     .bind(&volume_id)
@@ -585,6 +680,7 @@ pub async fn create_volume(
     .bind(&storage_class)
     .bind(&image_type)
     .bind(migratable)
+    .bind(&export_ref)
     .execute(&mut *tx)
     .await
     .map_err(|e| BffError::Internal(format!("failed to insert volume: {}", e)))?;
@@ -1066,7 +1162,7 @@ pub async fn delete_volume(
             .await
             .map_err(|e| BffError::Internal(format!("failed to check volume existence: {}", e)))?;
 
-    let Some((_node_id, display_name)) = volume else {
+    let Some((node_id, display_name)) = volume else {
         return Err(BffError::NotFound(format!(
             "volume {} not found",
             volume_id
@@ -1450,6 +1546,45 @@ pub async fn delete_volume(
     .await
     .map_err(|e| BffError::Internal(format!("failed to check volume node: {}", e)))?
     .is_some();
+
+    // E07: a linked NFS volume resolves its durable export identity in
+    // cleanup mode before the tombstone is accepted. A disabled export is
+    // still deletable when its canonical identity matches the node's fresh
+    // observation; unknown/ambiguous identity and unavailable facts fail
+    // closed with the stable codes. A removed node has no agent dispatch to
+    // target, so its tombstone is already `Succeeded` without this gate.
+    if !node_removed {
+        let linked: (Option<String>, Option<String>) =
+            sqlx::query_as("SELECT storage_class, export_ref FROM volumes WHERE volume_id = ?")
+                .bind(&volume_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| {
+                    BffError::Internal(format!("failed to read linked export_ref: {}", e))
+                })?;
+        if linked.0.as_deref() == Some("nfs") {
+            if let Some(export_ref) = linked.1.as_deref() {
+                let node_id = node_id.as_deref().ok_or_else(|| {
+                    BffError::BadRequest(format!(
+                        "volume {volume_id} has no node_id for linked export resolution"
+                    ))
+                })?;
+                let node = chv_controlplane_types::domain::NodeId::new(node_id.to_string())
+                    .map_err(|e| {
+                        BffError::BadRequest(format!("invalid node_id for volume delete: {e}"))
+                    })?;
+                chv_controlplane_store::StorageExportRepository::resolve_for_node_on_in_mode(
+                    &mut tx,
+                    export_ref,
+                    &node,
+                    "volume delete",
+                    chv_controlplane_store::ExportResolveMode::Cleanup,
+                )
+                .await
+                .map_err(export_resolve_error)?;
+            }
+        }
+    }
 
     // DP1: the tombstone — the `vms.rs` delete statement, volume-
     // shaped. The `volumes` row is deliberately untouched (claim-time

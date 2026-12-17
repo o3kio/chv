@@ -1263,7 +1263,7 @@ impl NodeRepository {
         Self::get_storage_classes_on(&mut conn, node_id).await
     }
 
-    async fn get_storage_classes_on(
+    pub(crate) async fn get_storage_classes_on(
         conn: &mut sqlx::SqliteConnection,
         node_id: &NodeId,
     ) -> Result<Vec<String>, StoreError> {

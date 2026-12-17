@@ -30,6 +30,7 @@ mod notification_outbox;
 mod observed_state;
 mod operations;
 mod placement;
+mod storage_exports;
 mod users;
 mod volume_lease;
 mod vtep;
@@ -144,6 +145,10 @@ pub use placement::{
     PlacementCandidate, PlacementDecision, PlacementError, PlacementPolicy, PlacementRefusal,
     PlacementRepository, PlacementRequest, POLICY_EXPLICIT, POLICY_IMPLICIT,
     POLICY_LEAST_ALLOCATED,
+};
+pub use storage_exports::{
+    ExportIdentity, ExportResolveError, ExportResolveMode, ResolvedExportMount, StorageExportInput,
+    StorageExportRecord, StorageExportRepository,
 };
 pub use users::UserRepository;
 pub use volume_lease::{

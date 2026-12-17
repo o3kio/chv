@@ -222,6 +222,46 @@ pub fn nfs_uid_mismatch(
     None
 }
 
+/// E07 portable-export variant of [`nfs_uid_mismatch`].
+///
+/// The linked export's canonical `(server, export_path)` identity defines
+/// "the same export", so two hosts may mount it at different absolute
+/// paths. The unlinked comparison above is deliberately left unchanged for
+/// legacy NULL `volumes.export_ref` rows.
+pub fn nfs_uid_mismatch_for_export_identity(
+    target: &NfsMountRecord,
+    rows: &[NfsMountRecord],
+    identity: &crate::storage_exports::ExportIdentity,
+    now_ms: i64,
+    max_age_ms: i64,
+) -> Option<String> {
+    let (Some(target_uid), Some(target_gid)) = (target.uid, target.gid) else {
+        return None;
+    };
+    for other in rows {
+        if other.node_id == target.node_id
+            || crate::storage_exports::ExportIdentity::parse_source(&other.export_source).as_ref()
+                != Some(identity)
+            || !other.is_fresh(now_ms, max_age_ms)
+            || !other.is_eligible()
+        {
+            continue;
+        }
+        let (Some(other_uid), Some(other_gid)) = (other.uid, other.gid) else {
+            continue;
+        };
+        if other_uid != target_uid || other_gid != target_gid {
+            return Some(format!(
+                "NFS_UID_MISMATCH: node {} reports export owner {target_uid}:{target_gid} but \
+                 node {} reports {other_uid}:{other_gid} for {identity}; every node must run \
+                 the same numeric chv uid/gid on a shared export",
+                target.node_id, other.node_id
+            ));
+        }
+    }
+    None
+}
+
 const UPSERT_NFS_MOUNT_SQL: &str = r#"
 INSERT INTO node_nfs_mounts (
     node_id,

@@ -885,6 +885,11 @@ pub async fn create_vm(
         }
     };
 
+    // E07: optional portable export linkage for the NFS boot volume.
+    // Blank/omitted stays on the legacy per-node mount-path dispatch.
+    let export_ref = super::volumes::parse_export_ref(&payload)?;
+    super::volumes::require_export_ref_for_nfs(export_ref.as_deref(), storage_class.as_deref())?;
+
     // cluster-1.0 E05: storage classes, capacity, network capabilities,
     // and anti-affinity are evaluated by the shared placement predicate
     // inside the create transaction. A refusal is typed
@@ -945,15 +950,29 @@ pub async fn create_vm(
     let node_id = placement.chosen_node_id.clone();
     tracing::info!(%node_id, policy = placement.policy, "create_vm: placement selected");
 
-    // E07.2b: an `nfs` boot disk additionally requires fresh, eligible,
-    // and still-advertised export facts on the node placement chose. The
-    // gate reads on the transaction's own connection (the BFF test pool
-    // is one connection). A refusal rolls the transaction back before any
-    // row is written.
+    // E07.2b/E07: an `nfs` boot disk additionally requires fresh,
+    // eligible, and still-advertised export facts on the node placement
+    // chose. A linked volume resolves through the registry's canonical
+    // identity; it must not inherit the legacy same-mount-path UID gate
+    // (two unrelated exports may share a path). An unlinked volume keeps
+    // the legacy gate unchanged. The check reads on the transaction's own
+    // connection (the BFF test pool is one connection), so a refusal rolls
+    // back before any row is written.
     if storage_class.as_deref() == Some("nfs") {
         let node = chv_controlplane_types::domain::NodeId::new(node_id.clone())
             .map_err(|e| BffError::Internal(format!("invalid placement node id: {e}")))?;
-        if let Some(reason) =
+        if let Some(export_ref) = export_ref.as_deref() {
+            // This is the same linkage the dispatcher will use, so accept
+            // cannot journal a binding that the create arm would refuse.
+            chv_controlplane_store::StorageExportRepository::resolve_for_node_on(
+                &mut tx,
+                export_ref,
+                &node,
+                "vm create",
+            )
+            .await
+            .map_err(super::volumes::export_resolve_error)?;
+        } else if let Some(reason) =
             NodeRepository::node_nfs_placement_rejection_on(&mut tx, &node, "vm create").await?
         {
             tracing::warn!(%node_id, "create_vm: rejecting nfs placement without eligible facts");
@@ -1077,8 +1096,8 @@ pub async fn create_vm(
     // promise.
     sqlx::query(
         r#"
-        INSERT INTO volumes (volume_id, node_id, display_name, owner_id, capacity_bytes, storage_class, image_type, migratable, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, 'raw', 1, strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+        INSERT INTO volumes (volume_id, node_id, display_name, owner_id, capacity_bytes, storage_class, image_type, migratable, export_ref, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, 'raw', 1, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'))
         "#,
     )
     .bind(&volume_id)
@@ -1087,8 +1106,10 @@ pub async fn create_vm(
     .bind(&claims.sub)
     .bind(volume_size_bytes)
     // #379 PR 2: NULL when the caller did not name a class (the
-    // historical row shape — every pre-#379 volume).
+    // historical row shape — every pre-#379 volume). export_ref stays
+    // NULL unless the caller explicitly linked the boot volume (E07).
     .bind(&storage_class)
+    .bind(&export_ref)
     .execute(&mut *tx)
     .await
     .map_err(|e| BffError::Internal(format!("failed to insert volume: {}", e)))?;

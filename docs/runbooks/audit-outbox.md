@@ -34,9 +34,10 @@ note below. Deterministic outcomes are pre-stamped on the ticket before
 enqueue where known: monitoring-agent claim `success`/`201`,
 force-release `success`/200, migration-cancel outcomes
 (`Requested`/`AlreadyRequested` 202, `AlreadyTerminal` 200, `NotFound`
-404), bootstrap-token seed `success`/200, and legacy logout
-`success`/200. The middleware still patches any later mismatch on a
-pending row and logs a warning if dispatch already won.
+404), bootstrap-token seed `success`/200, legacy logout `success`/200,
+and storage-export registry mutations (`success`/`201` create,
+`success`/200 replace/delete). The middleware still patches any later
+mismatch on a pending row and logs a warning if dispatch already won.
 
 Adopted BFF/operator/CP routes: `POST /v1/users/{create,update,delete}`,
 `/v1/tokens/{create,revoke}`, `/v1/networks/{create,update,delete,mutate}`
@@ -61,7 +62,14 @@ mutations, and NetBox `config/{upsert,delete}`, `export/dry-run`,
 `export`, and `runs/retry`; plus control-plane
 `POST /admin/volumes/:id/lease/force-release`,
 `POST /admin/migrations/:id/cancel`, `POST /internal/bootstrap-token`,
-and `POST /api/v1/auth/logout`.
+`POST /api/v1/auth/logout`, `POST`/`PUT`/`PATCH /admin/storage/exports`,
+and `DELETE /admin/storage/exports/:export_id`. For the storage-export
+registry, the successful registry write and its outbox row commit in one
+`BEGIN IMMEDIATE` transaction; conflicting identity changes, deletes refused
+for live volume references, and not-found no-ops commit neither and appear only
+as direct failed rows. Tombstone-only export retirement commits the cleared
+tombstone `export_ref` and registry delete with its outbox row in that same
+transaction.
 
 Adopted gRPC RPCs: `EnrollNode`, `RotateNodeCertificate`, and
 `ReportBootstrapResult`; `ApplyNodeDesiredState`, `ApplyVmDesiredState`,

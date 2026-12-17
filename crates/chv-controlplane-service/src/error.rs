@@ -162,6 +162,8 @@ impl From<ControlPlaneServiceError> for tonic::Status {
                 code,
                 message,
             } => match status {
+                400 => Status::invalid_argument(format!("{code}: {message}")),
+                403 => Status::permission_denied(format!("{code}: {message}")),
                 404 => Status::not_found(format!("{code}: {message}")),
                 409 => Status::failed_precondition(format!("{code}: {message}")),
                 503 => Status::unavailable(format!("{code}: {message}")),

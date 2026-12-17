@@ -36,6 +36,8 @@ struct VolumeLookupRow {
     /// carried in the `nfs` attach block (same shape as create).
     image_type: Option<String>,
     migratable: i64,
+    /// E07 portable-export linkage (NULL = legacy per-node mount path).
+    export_ref: Option<String>,
 }
 
 /// Build the lifecycle-service coupling for one BFF request (#706).
@@ -92,6 +94,32 @@ impl ControlPlaneMutationService {
             desired_state_version: chv_controlplane_store::DESIRED_GENERATION_AUTO.into(),
             request_unix_ms: Self::now_ms(),
         })
+    }
+
+    fn map_export_resolve_error(error: chv_controlplane_store::ExportResolveError) -> BffError {
+        use chv_controlplane_store::ExportResolveError;
+        let code = error.code().to_string();
+        match error {
+            ExportResolveError::UnknownExport(_) | ExportResolveError::DisabledExport(_) => {
+                BffError::BadRequest(error.to_string())
+            }
+            ExportResolveError::AmbiguousIdentity { .. } => BffError::ClusterApi {
+                status: 409,
+                code,
+                message: error.to_string(),
+            },
+            ExportResolveError::Unavailable(reason) => {
+                let status = if code == "NFS_UID_MISMATCH" { 403 } else { 503 };
+                BffError::ClusterApi {
+                    status,
+                    code,
+                    message: reason,
+                }
+            }
+            ExportResolveError::Store(error) => {
+                BffError::Internal(format!("failed to resolve export_ref: {error}"))
+            }
+        }
     }
 
     fn map_ack(
@@ -448,7 +476,8 @@ impl ControlPlaneMutationService {
                 v.storage_class as storage_class,
                 v.volume_kind as volume_kind,
                 v.image_type as image_type,
-                v.migratable as migratable
+                v.migratable as migratable,
+                v.export_ref as export_ref
             FROM volumes v
             JOIN volume_desired_state vds ON v.volume_id = vds.volume_id
             WHERE v.volume_id = ?
@@ -506,18 +535,35 @@ impl ControlPlaneMutationService {
                 // identity the create carrier sends, resolved through the
                 // shared create-path facts gate for the dispatch node.
                 let nfs_spec = if row.storage_class.as_deref() == Some("nfs") {
-                    let record = crate::orchestrator::resolve_nfs_mount_record(
-                        &self.pool,
-                        nfs_node_id,
-                        "volume attach dispatch",
-                    )
-                    .await
-                    .map_err(|error| match error {
-                        chv_errors::ChvError::InvalidArgument { reason, .. } => {
-                            BffError::BadRequest(reason)
+                    let record = match row.export_ref.as_deref() {
+                        Some(export_ref) => {
+                            let node = chv_controlplane_types::domain::NodeId::new(
+                                nfs_node_id.to_string(),
+                            )
+                            .map_err(|e| {
+                                BffError::BadRequest(format!(
+                                    "invalid dispatch node_id for attach: {e}"
+                                ))
+                            })?;
+                            chv_controlplane_store::StorageExportRepository::new(self.pool.clone())
+                                .resolve_for_node(export_ref, &node, "volume attach dispatch")
+                                .await
+                                .map_err(Self::map_export_resolve_error)?
+                                .mount
                         }
-                        other => BffError::Internal(other.to_string()),
-                    })?;
+                        None => crate::orchestrator::resolve_nfs_mount_record(
+                            &self.pool,
+                            nfs_node_id,
+                            "volume attach dispatch",
+                        )
+                        .await
+                        .map_err(|error| match error {
+                            chv_errors::ChvError::InvalidArgument { reason, .. } => {
+                                BffError::BadRequest(reason)
+                            }
+                            other => BffError::Internal(other.to_string()),
+                        })?,
+                    };
                     Some(crate::node_client::NfsSpec {
                         mount_path: record.mount_path,
                         fsid: record.fsid,
@@ -567,6 +613,63 @@ impl ControlPlaneMutationService {
                 // still names the VM, and only an explicit id can detach it
                 // (#711 fifth review).
                 let target_vm_id = vm_id.or_else(|| row.vm_id.clone()).unwrap_or_default();
+                // E07: a linked volume resolves its durable export identity in
+                // cleanup mode on the node that actually holds the attachment.
+                // A disabled export remains detachable; unknown/ambiguous
+                // identity and unavailable facts still fail closed before
+                // acceptance.
+                if row.storage_class.as_deref() == Some("nfs") {
+                    if let Some(export_ref) = row.export_ref.as_deref() {
+                        let vm_node_id = crate::attach_placement::resolve_vm_recorded_node(
+                            &self.pool,
+                            &target_vm_id,
+                        )
+                        .await
+                        .map_err(|e| {
+                            BffError::Internal(format!(
+                                "failed to resolve the recorded node for vm {target_vm_id}: {e}"
+                            ))
+                        })?;
+                        let dispatch_node_id =
+                            crate::attach_placement::resolve_detach_dispatch_node(
+                                &volume_id,
+                                &target_vm_id,
+                                Some(row.node_id.as_str()),
+                                vm_node_id.as_deref(),
+                                row.storage_class.as_deref(),
+                            )
+                            .map_err(|err| match err {
+                                ControlPlaneServiceError::ClusterApi {
+                                    status,
+                                    code,
+                                    message,
+                                } => BffError::ClusterApi {
+                                    status,
+                                    code,
+                                    message,
+                                },
+                                other => BffError::Internal(other.to_string()),
+                            })?;
+                        let detach_node_id =
+                            dispatch_node_id.as_deref().unwrap_or(row.node_id.as_str());
+                        let node =
+                            chv_controlplane_types::domain::NodeId::new(detach_node_id.to_string())
+                                .map_err(|e| {
+                                    BffError::BadRequest(format!(
+                                        "invalid dispatch node_id for detach: {e}"
+                                    ))
+                                })?;
+                        chv_controlplane_store::StorageExportRepository::new(self.pool.clone())
+                            .resolve_for_node_in_mode(
+                                export_ref,
+                                &node,
+                                "volume detach dispatch",
+                                chv_controlplane_store::ExportResolveMode::Cleanup,
+                            )
+                            .await
+                            .map_err(Self::map_export_resolve_error)?;
+                    }
+                }
                 self.lifecycle_service
                     .detach_volume(
                         proto::DetachVolumeRequest {
@@ -630,7 +733,8 @@ impl ControlPlaneMutationService {
                 v.storage_class as storage_class,
                 v.volume_kind as volume_kind,
                 v.image_type as image_type,
-                v.migratable as migratable
+                v.migratable as migratable,
+                v.export_ref as export_ref
             FROM volumes v
             JOIN volume_desired_state vds ON v.volume_id = vds.volume_id
             WHERE v.volume_id = ?
@@ -687,7 +791,8 @@ impl ControlPlaneMutationService {
                 v.storage_class as storage_class,
                 v.volume_kind as volume_kind,
                 v.image_type as image_type,
-                v.migratable as migratable
+                v.migratable as migratable,
+                v.export_ref as export_ref
             FROM volumes v
             JOIN volume_desired_state vds ON v.volume_id = vds.volume_id
             WHERE v.volume_id = ?
@@ -744,7 +849,8 @@ impl ControlPlaneMutationService {
                 v.storage_class as storage_class,
                 v.volume_kind as volume_kind,
                 v.image_type as image_type,
-                v.migratable as migratable
+                v.migratable as migratable,
+                v.export_ref as export_ref
             FROM volumes v
             JOIN volume_desired_state vds ON v.volume_id = vds.volume_id
             WHERE v.volume_id = ?
@@ -801,7 +907,8 @@ impl ControlPlaneMutationService {
                 v.storage_class as storage_class,
                 v.volume_kind as volume_kind,
                 v.image_type as image_type,
-                v.migratable as migratable
+                v.migratable as migratable,
+                v.export_ref as export_ref
             FROM volumes v
             JOIN volume_desired_state vds ON v.volume_id = vds.volume_id
             WHERE v.volume_id = ?
@@ -3242,5 +3349,493 @@ mod tests {
             }
             other => panic!("expected BffError::BadRequest, got {other:?}"),
         }
+    }
+
+    /// E07 BLOCKER 3/4 test fixture: one linked NFS volume on a node with
+    /// fresh, eligible, advertised NFS facts and a matching registry export.
+    #[allow(clippy::too_many_arguments)]
+    async fn seed_bff_linked_nfs_fixture(
+        pool: &StorePool,
+        node_id: &str,
+        vm_id: &str,
+        volume_id: &str,
+        export_id: &str,
+        mount_path: &str,
+        fsid: &str,
+        attached_vm: Option<&str>,
+    ) {
+        sqlx::query(
+            "INSERT INTO nodes (node_id, hostname, display_name) VALUES (?, 'host', 'host')",
+        )
+        .bind(node_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO node_inventory
+             (node_id, architecture, cpu_count, memory_bytes, storage_classes)
+             VALUES (?, 'x86_64', 1, 1024, '[\"nfs\"]')",
+        )
+        .bind(node_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO node_nfs_mounts
+             (node_id, mount_path, export_source, fsid, fstype, version, options,
+              writable, sparse_capable, uid, gid, capacity_bytes, available_bytes,
+              validated_unix_ms, status, detail)
+             VALUES (?, ?, '10.0.0.5:/export/chv', ?, 'nfs4', '4.1',
+              'rw,hard', 1, 1, 9001, 9002, 1099511627776, 824633720832, ?, 'ok', NULL)",
+        )
+        .bind(node_id)
+        .bind(mount_path)
+        .bind(fsid)
+        .bind(chv_common::now_unix_ms())
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO vms (vm_id, display_name, node_id) VALUES (?, ?, ?)")
+            .bind(vm_id)
+            .bind(vm_id)
+            .bind(node_id)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO volumes
+             (volume_id, node_id, display_name, capacity_bytes, volume_kind,
+              storage_class, image_type, migratable, export_ref)
+             VALUES (?, ?, ?, 1024, 'data', 'nfs', 'raw', 1, ?)",
+        )
+        .bind(volume_id)
+        .bind(node_id)
+        .bind(volume_id)
+        .bind(export_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO volume_desired_state
+             (volume_id, desired_generation, desired_status, attached_vm_id, read_only)
+             VALUES (?, 1, 'Pending', ?, 0)",
+        )
+        .bind(volume_id)
+        .bind(attached_vm)
+        .execute(pool)
+        .await
+        .unwrap();
+        chv_controlplane_store::StorageExportRepository::new(pool.clone())
+            .create(&chv_controlplane_store::StorageExportInput {
+                export_id: export_id.to_string(),
+                server: "10.0.0.5".into(),
+                export_path: "/export/chv/".into(),
+                mount_path: Some("/mnt/registry-informational".into()),
+                nfs_version: Some("4.1".into()),
+                options: Some("rw,hard".into()),
+                uid: Some(9_001),
+                gid: Some(9_002),
+                overcommit_ratio: 1.0,
+                enabled: true,
+            })
+            .await
+            .expect("register linked export");
+    }
+
+    fn assert_linked_error(
+        result: Result<MutateVolumeResponse, BffError>,
+        expected_status: u16,
+        expected_code: &str,
+    ) {
+        match result {
+            Err(BffError::BadRequest(msg)) => {
+                assert_eq!(expected_status, 400);
+                assert!(
+                    msg.contains(expected_code),
+                    "expected {expected_code} in bad-request: {msg}"
+                );
+            }
+            Err(BffError::Internal(msg)) => {
+                assert_eq!(expected_status, 500);
+                assert!(
+                    msg.contains(expected_code),
+                    "expected {expected_code} in internal error: {msg}"
+                );
+            }
+            Err(BffError::ClusterApi {
+                status,
+                code,
+                message,
+            }) => {
+                assert_eq!(status, expected_status, "error body: {message}");
+                assert_eq!(code, expected_code, "error body: {message}");
+            }
+            other => {
+                panic!("expected status {expected_status} code {expected_code}, got {other:?}")
+            }
+        }
+    }
+
+    /// E07 BLOCKER 3: BFF attach honors `volumes.export_ref` (uses the node's
+    /// canonical mount identity, not the legacy same-path lookup or the
+    /// registry's informational path) and refuses every resolver failure with
+    /// the documented status/code before dispatching a lifecycle RPC.
+    #[tokio::test]
+    async fn mutate_volume_linked_attach_uses_export_ref_and_maps_refusals() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        seed_bff_linked_nfs_fixture(
+            &pool,
+            "node-bff-linked",
+            "vm-bff-linked",
+            "vol-bff-linked",
+            "exp-bff-linked",
+            "/mnt/node-linked",
+            "00000000000000ee",
+            None,
+        )
+        .await;
+        let attach_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let service = ControlPlaneMutationService::new(
+            pool.clone(),
+            std::sync::Arc::new(RecordingLifecycle {
+                attach_calls: attach_calls.clone(),
+                detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            }),
+        );
+
+        service
+            .mutate_volume(
+                "vol-bff-linked".into(),
+                "attach".into(),
+                false,
+                None,
+                Some("vm-bff-linked".into()),
+                "test-user".into(),
+            )
+            .await
+            .expect("linked disabled=false attach must be accepted");
+        {
+            let calls = attach_calls.lock().unwrap();
+            assert_eq!(calls.len(), 1, "one lifecycle attach dispatch");
+            let spec = String::from_utf8(
+                calls[0]
+                    .volume
+                    .as_ref()
+                    .expect("volume")
+                    .volume_spec_json
+                    .clone(),
+            )
+            .unwrap();
+            assert!(
+                spec.contains("/mnt/node-linked") && spec.contains("00000000000000ee"),
+                "attach must carry the node's resolved linked identity: {spec}"
+            );
+            assert!(
+                !spec.contains("/mnt/registry-informational"),
+                "the registry mount_path is informational and never dispatched: {spec}"
+            );
+        }
+
+        let dispatched = || attach_calls.lock().unwrap().len();
+        let attach = |volume: String| {
+            let service = &service;
+            async move {
+                service
+                    .mutate_volume(
+                        volume,
+                        "attach".into(),
+                        false,
+                        None,
+                        Some("vm-bff-linked".into()),
+                        "test-user".into(),
+                    )
+                    .await
+            }
+        };
+
+        // Unknown export_ref -> 400 NFS_EXPORT_UNKNOWN.
+        sqlx::query(
+            "UPDATE volumes SET export_ref = 'exp-missing' WHERE volume_id = 'vol-bff-linked'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_linked_error(
+            attach("vol-bff-linked".into()).await,
+            400,
+            "NFS_EXPORT_UNKNOWN",
+        );
+        assert_eq!(dispatched(), 1, "unknown refusal must not dispatch");
+        sqlx::query(
+            "UPDATE volumes SET export_ref = 'exp-bff-linked' WHERE volume_id = 'vol-bff-linked'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Disabled export -> 400 NFS_EXPORT_DISABLED (placement only).
+        sqlx::query("UPDATE exports SET enabled = 0 WHERE export_id = 'exp-bff-linked'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_linked_error(
+            attach("vol-bff-linked".into()).await,
+            400,
+            "NFS_EXPORT_DISABLED",
+        );
+        assert_eq!(dispatched(), 1, "disabled refusal must not dispatch");
+        sqlx::query("UPDATE exports SET enabled = 1 WHERE export_id = 'exp-bff-linked'")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // Ambiguous canonical identity -> 409 NFS_EXPORT_IDENTITY_MISMATCH.
+        sqlx::query(
+            "INSERT INTO exports (export_id, server, export_path, enabled)
+             VALUES ('exp-bff-twin', '10.0.0.5', '/export/chv/', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_linked_error(
+            attach("vol-bff-linked".into()).await,
+            409,
+            "NFS_EXPORT_IDENTITY_MISMATCH",
+        );
+        assert_eq!(dispatched(), 1, "ambiguous refusal must not dispatch");
+        sqlx::query("DELETE FROM exports WHERE export_id = 'exp-bff-twin'")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // UID mismatch across fresh nodes for the same canonical identity -> 403.
+        sqlx::query("INSERT INTO nodes (node_id, hostname, display_name) VALUES ('node-bff-peer', 'host', 'host')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO node_inventory
+             (node_id, architecture, cpu_count, memory_bytes, storage_classes)
+             VALUES ('node-bff-peer', 'x86_64', 1, 1024, '[\"nfs\"]')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO node_nfs_mounts
+             (node_id, mount_path, export_source, fsid, fstype, version, options,
+              writable, sparse_capable, uid, gid, capacity_bytes, available_bytes,
+              validated_unix_ms, status, detail)
+             VALUES ('node-bff-peer', '/mnt/peer', '10.0.0.5:/export/chv', '00000000000000ef',
+                     'nfs4', '4.1', 'rw,hard', 1, 1, 9101, 9102,
+                     1099511627776, 824633720832, ?, 'ok', NULL)",
+        )
+        .bind(chv_common::now_unix_ms())
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_linked_error(
+            attach("vol-bff-linked".into()).await,
+            403,
+            "NFS_UID_MISMATCH",
+        );
+        assert_eq!(dispatched(), 1, "UID refusal must not dispatch");
+        sqlx::query("DELETE FROM node_nfs_mounts WHERE node_id = 'node-bff-peer'")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // Stale facts -> 503 NFS_FACTS_STALE.
+        sqlx::query(
+            "UPDATE node_nfs_mounts SET validated_unix_ms = 1 WHERE node_id = 'node-bff-linked'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_linked_error(
+            attach("vol-bff-linked".into()).await,
+            503,
+            "NFS_FACTS_STALE",
+        );
+        assert_eq!(dispatched(), 1, "stale refusal must not dispatch");
+        sqlx::query(
+            "UPDATE node_nfs_mounts SET validated_unix_ms = ? WHERE node_id = 'node-bff-linked'",
+        )
+        .bind(chv_common::now_unix_ms())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Different observed canonical export -> 503 NFS_EXPORT_UNMOUNTED.
+        sqlx::query("UPDATE node_nfs_mounts SET export_source = '10.0.0.9:/export/other' WHERE node_id = 'node-bff-linked'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_linked_error(
+            attach("vol-bff-linked".into()).await,
+            503,
+            "NFS_EXPORT_UNMOUNTED",
+        );
+        assert_eq!(dispatched(), 1, "unmounted refusal must not dispatch");
+
+        // Store failure -> 500 (BffError::Internal).
+        sqlx::query("DROP TABLE exports")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_linked_error(
+            attach("vol-bff-linked".into()).await,
+            500,
+            "failed to resolve export_ref",
+        );
+        assert_eq!(dispatched(), 1, "store refusal must not dispatch");
+    }
+
+    /// E07 BLOCKER 4: BFF detach uses cleanup mode — a disabled linked export
+    /// with unchanged canonical identity still detaches, while unknown,
+    /// ambiguous, stale, UID-divergent, and store failures retain the exact
+    /// status/code mapping and never dispatch.
+    #[tokio::test]
+    async fn mutate_volume_linked_detach_allows_disabled_and_maps_refusals() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        seed_bff_linked_nfs_fixture(
+            &pool,
+            "node-bff-detach",
+            "vm-bff-detach",
+            "vol-bff-detach",
+            "exp-bff-detach",
+            "/mnt/node-detach",
+            "00000000000000dd",
+            Some("vm-bff-detach"),
+        )
+        .await;
+        let detach_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let service = ControlPlaneMutationService::new(
+            pool.clone(),
+            std::sync::Arc::new(RecordingLifecycle {
+                attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                detach_calls: detach_calls.clone(),
+                migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            }),
+        );
+        let detach = || {
+            let service = &service;
+            async move {
+                service
+                    .mutate_volume(
+                        "vol-bff-detach".into(),
+                        "detach".into(),
+                        false,
+                        None,
+                        None,
+                        "test-user".into(),
+                    )
+                    .await
+            }
+        };
+
+        // Disabled export with unchanged canonical identity still detaches.
+        sqlx::query("UPDATE exports SET enabled = 0 WHERE export_id = 'exp-bff-detach'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        detach()
+            .await
+            .expect("cleanup must allow disabled linked export");
+        assert_eq!(detach_calls.lock().unwrap().len(), 1);
+        sqlx::query("UPDATE exports SET enabled = 1 WHERE export_id = 'exp-bff-detach'")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // Unknown export_ref -> 400 NFS_EXPORT_UNKNOWN.
+        sqlx::query(
+            "UPDATE volumes SET export_ref = 'exp-missing' WHERE volume_id = 'vol-bff-detach'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_linked_error(detach().await, 400, "NFS_EXPORT_UNKNOWN");
+        sqlx::query(
+            "UPDATE volumes SET export_ref = 'exp-bff-detach' WHERE volume_id = 'vol-bff-detach'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Ambiguous canonical identity -> 409.
+        sqlx::query(
+            "INSERT INTO exports (export_id, server, export_path, enabled)
+             VALUES ('exp-bff-detach-twin', '10.0.0.5', '/export/chv/', 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_linked_error(detach().await, 409, "NFS_EXPORT_IDENTITY_MISMATCH");
+        sqlx::query("DELETE FROM exports WHERE export_id = 'exp-bff-detach-twin'")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // UID mismatch -> 403.
+        sqlx::query("INSERT INTO nodes (node_id, hostname, display_name) VALUES ('node-bff-det-peer', 'host', 'host')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO node_inventory
+             (node_id, architecture, cpu_count, memory_bytes, storage_classes)
+             VALUES ('node-bff-det-peer', 'x86_64', 1, 1024, '[\"nfs\"]')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO node_nfs_mounts
+             (node_id, mount_path, export_source, fsid, fstype, version, options,
+              writable, sparse_capable, uid, gid, capacity_bytes, available_bytes,
+              validated_unix_ms, status, detail)
+             VALUES ('node-bff-det-peer', '/mnt/peer', '10.0.0.5:/export/chv', '00000000000000df',
+                     'nfs4', '4.1', 'rw,hard', 1, 1, 9101, 9102,
+                     1099511627776, 824633720832, ?, 'ok', NULL)",
+        )
+        .bind(chv_common::now_unix_ms())
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_linked_error(detach().await, 403, "NFS_UID_MISMATCH");
+        sqlx::query("DELETE FROM node_nfs_mounts WHERE node_id = 'node-bff-det-peer'")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // Stale facts -> 503.
+        sqlx::query(
+            "UPDATE node_nfs_mounts SET validated_unix_ms = 1 WHERE node_id = 'node-bff-detach'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert_linked_error(detach().await, 503, "NFS_FACTS_STALE");
+        sqlx::query(
+            "UPDATE node_nfs_mounts SET validated_unix_ms = ? WHERE node_id = 'node-bff-detach'",
+        )
+        .bind(chv_common::now_unix_ms())
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Store failure -> 500.
+        sqlx::query("DROP TABLE exports")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_linked_error(detach().await, 500, "failed to resolve export_ref");
+        assert_eq!(
+            detach_calls.lock().unwrap().len(),
+            1,
+            "every cleanup refusal must fail before lifecycle dispatch"
+        );
     }
 }
