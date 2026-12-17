@@ -7,8 +7,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0-rc.22] - 2026-12-17
+
+> Corrective blocker backport on the frozen `release/0.4` branch.
+> `v0.4.0-rc.21` is published but **blocked and unqualified**: its tag contains
+> only the changelog text and the m4.3 VMM-wait harness change, not the
+> Core-migration or credential-provisioning fixes that its changelog claims.
+> The rc.21 tag is immutable and is not moved. **Window restart: yes** — a new
+> 21–30 day Stage C window must open from a clean install of rc.22.
+
+### Fixed
+- **Core-managed agent startup after per-node credential enrollment
+  (#1054 follow-up, #1096).** Enrollment records the node-local
+  `node_credential_path` in `cache.json`. The Core startup importer mirrors
+  the cache with `deny_unknown_fields`, so a cache written by a
+  post-enrollment agent was rejected with
+  `Migration(Malformed("unknown field node_credential_path"))` before the
+  node could report observed state. The importer now accepts and validates
+  the path while continuing to keep the credential itself outside Core. This
+  is the code fix that the rc.21 tag was supposed to carry and did not.
+
+### Release engineering
+- **Qualification harness provisions credential encryption (#1095).** `deploy.sh`
+  now generates a per-deployment root-only `0600` 64-hex key, writes
+  `[secrets] credential_encryption_file` into the control-plane config, and
+  fails closed unless the control plane logs the dedicated key-file source.
+  Without it, enrollment fails closed because #1054 requires encrypted
+  per-node credential storage; the rc.21 exact-tag lane failed every scenario
+  at enrollment for this reason. This is lane tooling only, with no product
+  behavior or qualification-claim change.
+- **m4.3 second-start VMM assertion waits for execution (#1098).** Carried
+  forward from rc.21: the Leg A second-start check now waits for the fresh
+  persisted CH pid, a live process, and exactly one cloud-hypervisor before
+  asserting, instead of treating desired `power_state=Running` as execution.
+
 ## [0.4.0-rc.21] - 2026-12-17
 
+> **Correction recorded with rc.22:** the immutable rc.21 tag does not contain
+> the #1096 Core-migration fix or the #1095 credential-provisioning harness
+> change described below; only the #1098 m4.3 harness change is present. rc.21
+> therefore has the same #1054 startup blocker as rc.20 and is not a viable
+> stable base. The text below is preserved as the original, incorrect rc.21
+> release record.
+>
 > Blocker backport on the frozen `release/0.4` branch. `v0.4.0-rc.20` remains
 > published but is **not qualified and is not the stable base**: its
 > Core-managed agent cannot start after per-node credential enrollment. The
