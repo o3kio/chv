@@ -10396,6 +10396,7 @@ async fn clone_volume_creates_target_volume_row() {
                 // do); the clone target must inherit it or the BFF's
                 // require_volume_owner makes the clone admin-only.
                 owner_id: Some("user-clone-owner".into()),
+                export_ref: None,
                 desired_generation: Generation::new(1),
                 desired_status: None,
                 requested_by: Some("test-user".into()),
@@ -10466,6 +10467,7 @@ async fn clone_volume_creates_target_volume_row() {
                 volume_kind: Some("disk".into()),
                 storage_class: Some("local".into()),
                 owner_id: None,
+                export_ref: None,
                 desired_generation: Generation::new(2),
                 desired_status: None,
                 requested_by: Some("fragment-reconcile".into()),
@@ -10521,6 +10523,7 @@ async fn clone_volume_rejects_existing_target() {
                     volume_kind: None,
                     storage_class: None,
                     owner_id: None,
+                    export_ref: None,
                     desired_generation: Generation::new(1),
                     desired_status: None,
                     requested_by: None,
@@ -10651,6 +10654,7 @@ async fn seed_clone_source(pool: &StorePool, volume_id: &str, capacity_bytes: i6
                 volume_kind: Some("disk".into()),
                 storage_class: Some("local".into()),
                 owner_id: Some("user-clone-owner".into()),
+                export_ref: None,
                 desired_generation: Generation::new(1),
                 desired_status: None,
                 requested_by: Some("test-user".into()),
@@ -11432,6 +11436,7 @@ async fn seed_volume(pool: &StorePool, volume_id: &str, node_id: Option<&str>) {
                 volume_kind: None,
                 storage_class: None,
                 owner_id: None,
+                export_ref: None,
                 desired_generation: Generation::new(1),
                 desired_status: None,
                 requested_by: None,
@@ -13481,6 +13486,7 @@ async fn seed_volume_with_class(
                 volume_kind: None,
                 storage_class: storage_class.map(str::to_string),
                 owner_id: None,
+                export_ref: None,
                 desired_generation: Generation::new(1),
                 desired_status: None,
                 requested_by: None,
@@ -19933,4 +19939,889 @@ async fn reclaim_clone_target_accepts_a_fresh_clone_id_after_reclaim() {
         .await
         .expect("the reclaimed id must be reusable by a fresh clone operation");
     assert!(materialized.created);
+}
+
+// ---------------------------------------------------------------------------
+// E07 portable export registry — admin route, validation, and audit subject
+// ---------------------------------------------------------------------------
+
+async fn storage_export_request(
+    app: &axum::Router,
+    method: axum::http::Method,
+    path: &str,
+    token: Option<&str>,
+    body: Option<serde_json::Value>,
+) -> (axum::http::StatusCode, serde_json::Value) {
+    use tower::ServiceExt;
+
+    let mut builder = axum::http::Request::builder().method(method).uri(path);
+    if let Some(token) = token {
+        builder = builder.header("authorization", format!("Bearer {token}"));
+    }
+    if body.is_some() {
+        builder = builder.header("content-type", "application/json");
+    }
+    let request = builder
+        .body(axum::body::Body::from(
+            body.map(|body| body.to_string()).unwrap_or_default(),
+        ))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body = if bytes.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null)
+    };
+    (status, body)
+}
+
+#[tokio::test]
+async fn admin_storage_exports_crud_is_admin_only_normalized_and_audited() {
+    use axum::http::{Method, StatusCode};
+
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let app = cp_admin_app(pool.clone());
+    let admin = test_admin_token();
+
+    // The registry is admin-only: anonymous callers cannot enumerate it and
+    // an authenticated viewer cannot mutate it.
+    let (status, _) =
+        storage_export_request(&app, Method::GET, "/admin/storage/exports", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = storage_export_request(
+        &app,
+        Method::POST,
+        "/admin/storage/exports",
+        Some(&test_token_for_role("viewer")),
+        Some(serde_json::json!({
+            "export_id": "exp-a",
+            "server": "10.0.0.5",
+            "export_path": "/export/chv"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM exports")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0
+    );
+
+    let create_body = serde_json::json!({
+        "export_id": "exp-a",
+        "server": "NFS.Example",
+        "export_path": "/export/chv/",
+        "mount_path": "/mnt/operator-informational",
+        "nfs_version": "4.1",
+        "options": "rw,hard,proto=tcp",
+        "uid": 9001,
+        "gid": 9002,
+        "overcommit_ratio": 1.5,
+        "enabled": true
+    });
+    let (status, body) = storage_export_request(
+        &app,
+        Method::POST,
+        "/admin/storage/exports",
+        Some(&admin),
+        Some(create_body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create body: {body}");
+    assert_eq!(body["export"]["export_id"], "exp-a");
+    assert_eq!(body["export"]["server"], "nfs.example");
+    assert_eq!(body["export"]["export_path"], "/export/chv");
+    assert_eq!(body["export"]["enabled"], true);
+
+    // The create's evidence is in the transactional outbox with its subject
+    // and deterministic 201 pre-stamped; the direct row is only the denied
+    // viewer attempt until dispatch.
+    let outbox = monitoring_outbox_rows(&pool).await;
+    assert_eq!(outbox.len(), 1);
+    assert_eq!(outbox[0].status, AUDIT_OUTBOX_PENDING);
+    let payload = outbox[0].parse_payload().expect("outbox payload");
+    assert_eq!(payload.resource_kind.as_deref(), Some("export"));
+    assert_eq!(payload.resource_id.as_deref(), Some("exp-a"));
+    assert_eq!(payload.outcome, "success");
+    assert_eq!(payload.status_code, 201);
+    let audit = monitoring_route_audit_rows(&pool, "/admin/storage/exports").await;
+    assert_eq!(audit.len(), 1, "only the denied viewer row is direct");
+    assert_eq!(audit[0].status_code, 403);
+
+    let (status, body) = storage_export_request(
+        &app,
+        Method::GET,
+        "/admin/storage/exports",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "list body: {body}");
+    assert_eq!(body["exports"].as_array().unwrap().len(), 1);
+    assert_eq!(body["exports"][0]["export_id"], "exp-a");
+
+    // The canonical identity of an existing export_id is immutable; changing
+    // it is refused with 409 and enqueues nothing.
+    let (status, body) = storage_export_request(
+        &app,
+        Method::PUT,
+        "/admin/storage/exports/exp-a",
+        Some(&admin),
+        Some(serde_json::json!({
+            "export_id": "exp-a",
+            "server": "NAS.Example",
+            "export_path": "/srv/nfs/",
+            "enabled": false
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "identity change body: {body}");
+    assert!(body.to_string().contains("immutable"));
+    let (server, export_path): (String, String) =
+        sqlx::query_as("SELECT server, export_path FROM exports WHERE export_id = 'exp-a'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(server, "nfs.example");
+    assert_eq!(export_path, "/export/chv");
+    assert_eq!(monitoring_outbox_rows(&pool).await.len(), 1);
+
+    // Update is a full replace of mutable fields; equivalent canonical
+    // spellings retain the identity and normalize back to the same pair.
+    let (status, body) = storage_export_request(
+        &app,
+        Method::PUT,
+        "/admin/storage/exports/exp-a",
+        Some(&admin),
+        Some(serde_json::json!({
+            "export_id": "exp-a",
+            "server": "NFS.EXAMPLE",
+            "export_path": "/export/chv/",
+            "mount_path": "/mnt/updated",
+            "enabled": false
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "update body: {body}");
+    assert_eq!(body["export"]["server"], "nfs.example");
+    assert_eq!(body["export"]["export_path"], "/export/chv");
+    assert_eq!(body["export"]["enabled"], false);
+    let outbox = monitoring_outbox_rows(&pool).await;
+    assert_eq!(outbox.len(), 2);
+    let payload = outbox[1].parse_payload().expect("replace outbox payload");
+    assert_eq!(payload.resource_kind.as_deref(), Some("export"));
+    assert_eq!(payload.resource_id.as_deref(), Some("exp-a"));
+    assert_eq!(payload.outcome, "success");
+    assert_eq!(payload.status_code, 200);
+
+    // Canonical identity is unique regardless of which export_ref carries
+    // it; a duplicate is a conflict, not a second alias for the same export.
+    let (status, _) = storage_export_request(
+        &app,
+        Method::POST,
+        "/admin/storage/exports",
+        Some(&admin),
+        Some(serde_json::json!({
+            "export_id": "exp-b",
+            "server": "nfs.example",
+            "export_path": "/export/chv"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(monitoring_outbox_rows(&pool).await.len(), 2);
+
+    // A volume's durable linkage fences both deletion and identity changes.
+    seed_node_without_inventory(&pool, "node-a").await;
+    sqlx::query(
+        "INSERT INTO volumes (volume_id, node_id, display_name, capacity_bytes, volume_kind, \
+         storage_class, export_ref, updated_at) \
+         VALUES ('vol-a', 'node-a', 'vol-a', 1, 'data', 'nfs', 'exp-a', \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (status, body) = storage_export_request(
+        &app,
+        Method::DELETE,
+        "/admin/storage/exports/exp-a",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "delete body: {body}");
+    assert!(body.to_string().contains("volume"));
+    let (status, body) = storage_export_request(
+        &app,
+        Method::PUT,
+        "/admin/storage/exports/exp-a",
+        Some(&admin),
+        Some(serde_json::json!({
+            "export_id": "exp-a",
+            "server": "nas.example",
+            "export_path": "/srv/nfs"
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "referenced identity change body: {body}"
+    );
+    assert_eq!(
+        monitoring_outbox_rows(&pool).await.len(),
+        2,
+        "failed/referenced mutations enqueue nothing"
+    );
+
+    // A terminal Succeeded DeleteVolume tombstone is not a live reference:
+    // retirement clears the retained row's export_ref and deletes the export
+    // in the same transaction. The historical volume row itself stays.
+    sqlx::query(
+        "INSERT INTO operations \
+         (operation_id, idempotency_key, resource_kind, resource_id, \
+          operation_type, status, requested_by, desired_generation, \
+          requested_at, created_at, updated_at, completed_at) \
+         VALUES ('op-del-a', 'op-del-a', 'volume', 'vol-a', \
+                 'DeleteVolume', 'Succeeded', 'tester', 9, \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now'), \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now'), \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now'), \
+                 strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (status, body) = storage_export_request(
+        &app,
+        Method::DELETE,
+        "/admin/storage/exports/exp-a",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "delete body: {body}");
+    assert_eq!(body["deleted"], true);
+    let retired: (i64, Option<String>) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM volumes WHERE volume_id = 'vol-a'), \
+                (SELECT export_ref FROM volumes WHERE volume_id = 'vol-a')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        retired,
+        (1, None),
+        "tombstone-only retirement preserves the historical row and clears its export_ref"
+    );
+    let outbox = monitoring_outbox_rows(&pool).await;
+    assert_eq!(outbox.len(), 3);
+    let payload = outbox[2].parse_payload().expect("delete outbox payload");
+    assert_eq!(payload.resource_id.as_deref(), Some("exp-a"));
+    assert_eq!(payload.outcome, "success");
+    assert_eq!(payload.status_code, 200);
+    let (status, _) = storage_export_request(
+        &app,
+        Method::GET,
+        "/admin/storage/exports/exp-a",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Dispatching the adopted rows delivers each mutation's evidence exactly
+    // once alongside the direct failed/no-op rows.
+    assert_eq!(dispatch_pending_cp_outbox(&pool).await, 3);
+    let audit = monitoring_route_audit_rows(&pool, "/admin/storage/exports").await;
+    assert_eq!(
+        audit.len(),
+        3,
+        "viewer denial, create success, and duplicate create conflict"
+    );
+    let created = audit
+        .iter()
+        .find(|row| row.status_code == 201)
+        .expect("successful create audit row");
+    assert_eq!(created.resource_kind.as_deref(), Some("export"));
+    assert_eq!(created.resource_id.as_deref(), Some("exp-a"));
+    let put_rows = monitoring_route_audit_rows(&pool, "/admin/storage/exports/exp-a").await;
+    assert_eq!(
+        put_rows.iter().filter(|row| row.method == "PUT").count(),
+        3,
+        "one replace success and two refused identity changes"
+    );
+    assert_eq!(dispatch_pending_cp_outbox(&pool).await, 0);
+}
+
+#[tokio::test]
+async fn admin_storage_export_create_audit_failure_rolls_back_export() {
+    use axum::http::{Method, StatusCode};
+
+    let test_db = chv_controlplane_store::test_util::TestDb::new().await;
+    let pool = test_db.pool.clone();
+    let app = cp_admin_app(pool.clone());
+    let admin = test_admin_token();
+    sqlx::query(
+        "CREATE TRIGGER fail_audit_outbox BEFORE INSERT ON audit_outbox \
+         BEGIN SELECT RAISE(ABORT, 'audit outbox unavailable'); END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let (status, _) = storage_export_request(
+        &app,
+        Method::POST,
+        "/admin/storage/exports",
+        Some(&admin),
+        Some(serde_json::json!({
+            "export_id": "exp-fail",
+            "server": "10.0.0.5",
+            "export_path": "/export/chv"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM exports")
+            .fetch_one(&pool)
+            .await
+            .unwrap(),
+        0,
+        "failed audit enqueue must roll back the export insert"
+    );
+    assert_eq!(monitoring_outbox_rows(&pool).await.len(), 0);
+    let rows = monitoring_route_audit_rows(&pool, "/admin/storage/exports").await;
+    assert_eq!(rows.len(), 1, "one direct failed row");
+    assert_eq!(rows[0].status_code, 500);
+    assert_eq!(rows[0].outcome, "failed");
+    assert_eq!(rows[0].resource_kind.as_deref(), Some("export"));
+    assert_eq!(rows[0].resource_id.as_deref(), Some("exp-fail"));
+}
+
+// ---------------------------------------------------------------------------
+// E07 BLOCKER 3/4: linked export accept-time resolution and placement vs
+// cleanup semantics at the lifecycle boundary.
+// ---------------------------------------------------------------------------
+
+async fn seed_lifecycle_linked_nfs(
+    pool: &StorePool,
+    node_id: &str,
+    vm_id: &str,
+    volume_id: &str,
+    export_id: &str,
+    attached_vm: Option<&str>,
+) {
+    seed_node_with_storage_classes(pool, node_id, &["nfs"]).await;
+    NfsMountRepository::new(pool.clone())
+        .upsert(&NfsMountInput {
+            node_id: NodeId::new(node_id).unwrap(),
+            mount_path: "/mnt/node-specific".into(),
+            export_source: "10.0.0.5:/export/chv".into(),
+            fsid: "00000000000000aa".into(),
+            fstype: "nfs4".into(),
+            version: "4.1".into(),
+            options: Some("rw,hard".into()),
+            writable: true,
+            sparse_capable: true,
+            uid: Some(9_001),
+            gid: Some(9_002),
+            capacity_bytes: 1 << 30,
+            available_bytes: 1 << 29,
+            validated_unix_ms: chv_common::now_unix_ms(),
+            status: NfsMountStatus::Ok,
+            detail: None,
+        })
+        .await
+        .expect("seed linked nfs facts");
+    StorageExportRepository::new(pool.clone())
+        .create(&StorageExportInput {
+            export_id: export_id.to_string(),
+            server: "10.0.0.5".into(),
+            export_path: "/export/chv/".into(),
+            mount_path: Some("/mnt/registry-informational".into()),
+            nfs_version: Some("4.1".into()),
+            options: Some("rw,hard".into()),
+            uid: Some(9_001),
+            gid: Some(9_002),
+            overcommit_ratio: 1.0,
+            enabled: true,
+        })
+        .await
+        .expect("register linked export");
+    seed_vm_authoritative_node(pool, vm_id, Some(node_id), Some(node_id)).await;
+    seed_volume_with_class(pool, volume_id, Some(node_id), Some("nfs")).await;
+    sqlx::query(
+        "UPDATE volumes SET export_ref = ?, image_type = 'raw', migratable = 1 \
+         WHERE volume_id = ?",
+    )
+    .bind(export_id)
+    .bind(volume_id)
+    .execute(pool)
+    .await
+    .expect("link volume export");
+    sqlx::query(
+        "UPDATE volume_desired_state SET attached_vm_id = ?, \
+         desired_status = CASE WHEN ? IS NULL THEN 'Pending' ELSE 'Attached' END \
+         WHERE volume_id = ?",
+    )
+    .bind(attached_vm)
+    .bind(attached_vm)
+    .bind(volume_id)
+    .execute(pool)
+    .await
+    .expect("seed attachment shape");
+}
+
+fn assert_lifecycle_linked_refusal(
+    result: Result<proto::AckResponse, ControlPlaneServiceError>,
+    expected_status: u16,
+    expected_code: &str,
+) {
+    match result {
+        Err(ControlPlaneServiceError::ClusterApi {
+            status,
+            code,
+            message,
+        }) => {
+            assert_eq!(status, expected_status, "message: {message}");
+            assert_eq!(code, expected_code, "message: {message}");
+            assert!(
+                message.contains(expected_code),
+                "the wire message must carry the greppable code: {message}"
+            );
+        }
+        Err(ControlPlaneServiceError::Internal(message)) => {
+            assert_eq!(expected_status, 500);
+            assert!(
+                message.contains(expected_code),
+                "expected {expected_code} in internal error: {message}"
+            );
+        }
+        other => panic!("expected status {expected_status} code {expected_code}, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn lifecycle_attach_linked_export_accepts_resolved_identity() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_lifecycle_linked_nfs(
+        &pool,
+        "node-life-att",
+        "vm-life-att",
+        "vol-life-att",
+        "exp-life-att",
+        None,
+    )
+    .await;
+
+    let ack = service
+        .attach_volume(
+            dp4_attach_request("node-life-att", "vol-life-att", "vm-life-att"),
+            None,
+        )
+        .await
+        .expect("linked attach with fresh matching facts must be accepted");
+    assert_eq!(ack.result.expect("ack result").status, "OK");
+    let (ops, attached): (i64, Option<String>) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM operations WHERE operation_type = 'AttachVolume'), \
+                (SELECT attached_vm_id FROM volume_desired_state WHERE volume_id = 'vol-life-att')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(ops, 1);
+    assert_eq!(attached.as_deref(), Some("vm-life-att"));
+}
+
+#[tokio::test]
+async fn lifecycle_attach_linked_export_refuses_exact_mappings_before_accept() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_lifecycle_linked_nfs(
+        &pool,
+        "node-life-att-refuse",
+        "vm-life-att-refuse",
+        "vol-life-att-refuse",
+        "exp-life-att-refuse",
+        None,
+    )
+    .await;
+    let attach = || async {
+        service
+            .attach_volume(
+                dp4_attach_request(
+                    "node-life-att-refuse",
+                    "vol-life-att-refuse",
+                    "vm-life-att-refuse",
+                ),
+                None,
+            )
+            .await
+    };
+    let no_writes = || async {
+        let ops: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            ops, 0,
+            "a refused linked attach must not journal an operation"
+        );
+        let attached: Option<String> = sqlx::query_scalar(
+            "SELECT attached_vm_id FROM volume_desired_state \
+             WHERE volume_id = 'vol-life-att-refuse'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            attached, None,
+            "a refused linked attach must not write intent"
+        );
+    };
+
+    sqlx::query(
+        "UPDATE volumes SET export_ref = 'exp-missing' WHERE volume_id = 'vol-life-att-refuse'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_lifecycle_linked_refusal(attach().await, 400, "NFS_EXPORT_UNKNOWN");
+    no_writes().await;
+    sqlx::query(
+        "UPDATE volumes SET export_ref = 'exp-life-att-refuse' \
+         WHERE volume_id = 'vol-life-att-refuse'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query("UPDATE exports SET enabled = 0 WHERE export_id = 'exp-life-att-refuse'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_lifecycle_linked_refusal(attach().await, 400, "NFS_EXPORT_DISABLED");
+    no_writes().await;
+    sqlx::query("UPDATE exports SET enabled = 1 WHERE export_id = 'exp-life-att-refuse'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    sqlx::query(
+        "INSERT INTO exports (export_id, server, export_path, enabled) \
+         VALUES ('exp-life-twin', '10.0.0.5', '/export/chv/', 1)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_lifecycle_linked_refusal(attach().await, 409, "NFS_EXPORT_IDENTITY_MISMATCH");
+    no_writes().await;
+    sqlx::query("DELETE FROM exports WHERE export_id = 'exp-life-twin'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    seed_node_with_storage_classes(&pool, "node-life-att-peer", &["nfs"]).await;
+    NfsMountRepository::new(pool.clone())
+        .upsert(&NfsMountInput {
+            node_id: NodeId::new("node-life-att-peer").unwrap(),
+            mount_path: "/mnt/peer".into(),
+            export_source: "10.0.0.5:/export/chv".into(),
+            fsid: "00000000000000bb".into(),
+            fstype: "nfs4".into(),
+            version: "4.1".into(),
+            options: Some("rw,hard".into()),
+            writable: true,
+            sparse_capable: true,
+            uid: Some(9_101),
+            gid: Some(9_102),
+            capacity_bytes: 1 << 30,
+            available_bytes: 1 << 29,
+            validated_unix_ms: chv_common::now_unix_ms(),
+            status: NfsMountStatus::Ok,
+            detail: None,
+        })
+        .await
+        .unwrap();
+    assert_lifecycle_linked_refusal(attach().await, 403, "NFS_UID_MISMATCH");
+    no_writes().await;
+    sqlx::query("DELETE FROM node_nfs_mounts WHERE node_id = 'node-life-att-peer'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    sqlx::query(
+        "UPDATE node_nfs_mounts SET validated_unix_ms = 1 WHERE node_id = 'node-life-att-refuse'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_lifecycle_linked_refusal(attach().await, 503, "NFS_FACTS_STALE");
+    no_writes().await;
+    sqlx::query(
+        "UPDATE node_nfs_mounts SET validated_unix_ms = ? WHERE node_id = 'node-life-att-refuse'",
+    )
+    .bind(chv_common::now_unix_ms())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "UPDATE node_nfs_mounts SET export_source = '10.0.0.9:/export/other' \
+         WHERE node_id = 'node-life-att-refuse'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_lifecycle_linked_refusal(attach().await, 503, "NFS_EXPORT_UNMOUNTED");
+    no_writes().await;
+
+    sqlx::query("DROP TABLE exports")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_lifecycle_linked_refusal(attach().await, 500, "failed to resolve export_ref");
+    no_writes().await;
+}
+
+#[tokio::test]
+async fn lifecycle_detach_linked_export_cleanup_allows_disabled() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_lifecycle_linked_nfs(
+        &pool,
+        "node-life-det",
+        "vm-life-det",
+        "vol-life-det",
+        "exp-life-det",
+        Some("vm-life-det"),
+    )
+    .await;
+    sqlx::query("UPDATE exports SET enabled = 0 WHERE export_id = 'exp-life-det'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let ack = service
+        .detach_volume(
+            dp4_detach_request("node-life-det", "vol-life-det", "vm-life-det"),
+            None,
+        )
+        .await
+        .expect("cleanup detach must allow a disabled linked export with matching identity");
+    assert_eq!(ack.result.expect("ack result").status, "OK");
+    let (ops, attached): (i64, Option<String>) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM operations WHERE operation_type = 'DetachVolume'), \
+                (SELECT attached_vm_id FROM volume_desired_state WHERE volume_id = 'vol-life-det')",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(ops, 1);
+    assert_eq!(attached, None);
+}
+
+#[tokio::test]
+async fn lifecycle_detach_linked_export_refuses_exact_mappings_before_accept() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_lifecycle_linked_nfs(
+        &pool,
+        "node-life-det-refuse",
+        "vm-life-det-refuse",
+        "vol-life-det-refuse",
+        "exp-life-det-refuse",
+        Some("vm-life-det-refuse"),
+    )
+    .await;
+    let detach = || async {
+        service
+            .detach_volume(
+                dp4_detach_request(
+                    "node-life-det-refuse",
+                    "vol-life-det-refuse",
+                    "vm-life-det-refuse",
+                ),
+                None,
+            )
+            .await
+    };
+    let no_writes = || async {
+        let ops: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            ops, 0,
+            "a refused linked detach must not journal an operation"
+        );
+        let attached: Option<String> = sqlx::query_scalar(
+            "SELECT attached_vm_id FROM volume_desired_state \
+             WHERE volume_id = 'vol-life-det-refuse'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            attached.as_deref(),
+            Some("vm-life-det-refuse"),
+            "a refused linked detach must preserve the attachment"
+        );
+    };
+
+    sqlx::query(
+        "UPDATE volumes SET export_ref = 'exp-missing' WHERE volume_id = 'vol-life-det-refuse'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_lifecycle_linked_refusal(detach().await, 400, "NFS_EXPORT_UNKNOWN");
+    no_writes().await;
+    sqlx::query(
+        "UPDATE volumes SET export_ref = 'exp-life-det-refuse' \
+         WHERE volume_id = 'vol-life-det-refuse'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO exports (export_id, server, export_path, enabled) \
+         VALUES ('exp-life-det-twin', '10.0.0.5', '/export/chv/', 0)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_lifecycle_linked_refusal(detach().await, 409, "NFS_EXPORT_IDENTITY_MISMATCH");
+    no_writes().await;
+    sqlx::query("DELETE FROM exports WHERE export_id = 'exp-life-det-twin'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    seed_node_with_storage_classes(&pool, "node-life-det-peer", &["nfs"]).await;
+    NfsMountRepository::new(pool.clone())
+        .upsert(&NfsMountInput {
+            node_id: NodeId::new("node-life-det-peer").unwrap(),
+            mount_path: "/mnt/peer".into(),
+            export_source: "10.0.0.5:/export/chv".into(),
+            fsid: "00000000000000cc".into(),
+            fstype: "nfs4".into(),
+            version: "4.1".into(),
+            options: Some("rw,hard".into()),
+            writable: true,
+            sparse_capable: true,
+            uid: Some(9_101),
+            gid: Some(9_102),
+            capacity_bytes: 1 << 30,
+            available_bytes: 1 << 29,
+            validated_unix_ms: chv_common::now_unix_ms(),
+            status: NfsMountStatus::Ok,
+            detail: None,
+        })
+        .await
+        .unwrap();
+    assert_lifecycle_linked_refusal(detach().await, 403, "NFS_UID_MISMATCH");
+    no_writes().await;
+    sqlx::query("DELETE FROM node_nfs_mounts WHERE node_id = 'node-life-det-peer'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    sqlx::query(
+        "UPDATE node_nfs_mounts SET validated_unix_ms = 1 WHERE node_id = 'node-life-det-refuse'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_lifecycle_linked_refusal(detach().await, 503, "NFS_FACTS_STALE");
+    no_writes().await;
+    sqlx::query(
+        "UPDATE node_nfs_mounts SET validated_unix_ms = ? WHERE node_id = 'node-life-det-refuse'",
+    )
+    .bind(chv_common::now_unix_ms())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "UPDATE node_nfs_mounts SET export_source = '10.0.0.9:/export/other' \
+         WHERE node_id = 'node-life-det-refuse'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_lifecycle_linked_refusal(detach().await, 503, "NFS_EXPORT_UNMOUNTED");
+    no_writes().await;
+
+    sqlx::query("DROP TABLE exports")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_lifecycle_linked_refusal(detach().await, 500, "failed to resolve export_ref");
+    no_writes().await;
+}
+
+#[tokio::test]
+async fn lifecycle_start_vm_linked_export_requires_placement() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_lifecycle_linked_nfs(
+        &pool,
+        "node-life-start",
+        "vm-life-start",
+        "vol-life-start",
+        "exp-life-start",
+        Some("vm-life-start"),
+    )
+    .await;
+    sqlx::query("UPDATE exports SET enabled = 0 WHERE export_id = 'exp-life-start'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let request = |version: &str| proto::StartVmRequest {
+        meta: Some(proto::RequestMeta {
+            operation_id: "".into(),
+            requested_by: "test-user".into(),
+            target_node_id: "node-life-start".into(),
+            desired_state_version: version.into(),
+            request_unix_ms: 1000,
+        }),
+        node_id: "node-life-start".into(),
+        vm_id: "vm-life-start".into(),
+    };
+
+    assert_lifecycle_linked_refusal(
+        service.start_vm(request("2"), None).await,
+        400,
+        "NFS_EXPORT_DISABLED",
+    );
+    let ops: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(ops, 0, "refused start must not journal an operation");
+
+    sqlx::query("UPDATE exports SET enabled = 1 WHERE export_id = 'exp-life-start'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let ack = service
+        .start_vm(request("2"), None)
+        .await
+        .expect("enabled linked export must allow placement start");
+    assert_eq!(ack.result.expect("ack result").status, "OK");
+    let ops: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM operations WHERE operation_type = 'StartVm'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(ops, 1);
 }

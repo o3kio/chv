@@ -1,4 +1,6 @@
-use crate::api::{auth, bootstrap, health, leases, migrations, nodes, operations, stub, version};
+use crate::api::{
+    auth, bootstrap, health, leases, migrations, nodes, operations, storage_exports, stub, version,
+};
 use crate::convergence_metrics::SharedConvergenceMetrics;
 use axum::{
     extract::Request,
@@ -330,6 +332,19 @@ pub fn admin_router_with_guest_agents_and_tls(
             // comment there); verified by the #372 PR 4 contract row.
             "/admin/migrations/:id/cancel",
             post(migrations::cancel_migration),
+        )
+        // E07: portable NFS export registry. Admin-owned stable identity;
+        // per-node mount paths remain inventory observations.
+        .route(
+            "/admin/storage/exports",
+            get(storage_exports::list_exports).post(storage_exports::create_export),
+        )
+        .route(
+            "/admin/storage/exports/:export_id",
+            get(storage_exports::get_export)
+                .put(storage_exports::replace_export)
+                .patch(storage_exports::replace_export)
+                .delete(storage_exports::delete_export),
         )
         .route("/metrics", get(health::metrics_handler))
         .route("/api/v1/install/status", get(stub::get_install_status_stub))

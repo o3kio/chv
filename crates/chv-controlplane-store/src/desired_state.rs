@@ -89,6 +89,7 @@ INSERT INTO volumes (
     owner_id,
     image_type,
     migratable,
+    export_ref,
     updated_at
 )
 VALUES (
@@ -101,6 +102,7 @@ VALUES (
     $7,
     COALESCE($9, 'raw'),
     COALESCE($10, 0),
+    $11,
     strftime('%Y-%m-%dT%H:%M:%SZ', $8 / 1000.0, 'unixepoch')
 )
 ON CONFLICT (volume_id) DO UPDATE SET
@@ -127,6 +129,13 @@ ON CONFLICT (volume_id) DO UPDATE SET
         WHEN $10 IS NULL THEN volumes.migratable
         ELSE EXCLUDED.migratable
     END,
+    -- E07: portable-export linkage is likewise preserved when a writer
+    -- does not carry it (agent fragment/metadata upserts). Only a caller
+    -- that explicitly supplies export_ref changes it.
+    export_ref = CASE
+        WHEN $11 IS NULL THEN volumes.export_ref
+        ELSE EXCLUDED.export_ref
+    END,
     updated_at = EXCLUDED.updated_at
 "#;
 
@@ -146,6 +155,7 @@ INSERT INTO volumes (
     owner_id,
     image_type,
     migratable,
+    export_ref,
     updated_at
 )
 VALUES (
@@ -158,6 +168,7 @@ VALUES (
     $7,
     $9,
     $10,
+    $11,
     strftime('%Y-%m-%dT%H:%M:%SZ', $8 / 1000.0, 'unixepoch')
 )
 ON CONFLICT (volume_id) DO NOTHING
@@ -541,7 +552,7 @@ WHERE volume_desired_state.desired_generation <= EXCLUDED.desired_generation
 /// to materialize the target volume row with the source's shape.
 const GET_VOLUME_SUMMARY_SQL: &str = r#"
 SELECT node_id, display_name, capacity_bytes, volume_kind, storage_class, owner_id,
-       image_type, migratable
+       image_type, migratable, export_ref
 FROM volumes
 WHERE volume_id = $1
 "#;
@@ -557,6 +568,9 @@ pub struct VolumeSummaryRow {
     pub owner_id: Option<String>,
     pub image_type: String,
     pub migratable: bool,
+    /// E07 portable-export linkage. NULL = legacy per-node mount-path
+    /// dispatch; a clone copies this verbatim.
+    pub export_ref: Option<String>,
 }
 
 /// What the clone path knows BEFORE the write transaction opens (#384).
@@ -833,6 +847,7 @@ impl DesiredStateRepository {
             .bind(input.requested_unix_ms)
             .bind(input.image_type.as_deref())
             .bind(input.migratable)
+            .bind(input.export_ref.as_deref())
             .execute(&mut *tx)
             .await?;
 
@@ -1364,6 +1379,7 @@ impl DesiredStateRepository {
             .bind(spec.requested_unix_ms)
             .bind(&source.image_type)
             .bind(source.migratable)
+            .bind(&source.export_ref)
             .execute(&mut *tx)
             .await?;
 
@@ -1396,6 +1412,7 @@ impl DesiredStateRepository {
                         && row.owner_id == source.owner_id
                         && row.image_type == source.image_type
                         && row.migratable == source.migratable
+                        && row.export_ref == source.export_ref
                 });
                 if matches {
                     // #979: shape equality is not ownership. Another
@@ -1809,6 +1826,9 @@ pub struct VolumeDesiredStateInput {
     /// conflict preserves the stored value; a NEW row defaults to false
     /// (the API defaults new volumes to true instead).
     pub migratable: Option<bool>,
+    /// E07 portable export id. `None` on conflict preserves the stored
+    /// linkage; a NEW row stays NULL (legacy dispatch).
+    pub export_ref: Option<String>,
     pub desired_generation: Generation,
     pub desired_status: Option<String>,
     pub requested_by: Option<String>,

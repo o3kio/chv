@@ -1,17 +1,20 @@
 # E07 — interim `nfs` storage class
 
-**Status:** local/unit verification complete for the landed slice, a two-node
-nested-KVM lab lane over a real NFS export (§“Real-export lab lane”), and a
-three-host (CP + two enrolled agents) nested-KVM NFS lane at `1d9f56a5`
-(§“Three-host nested-KVM lane, 2026-12-12”); the 5-node NFS lane was **not
-run** in this environment (see “Not run”).
+**Status:** local/unit verification complete for the landed slice, including
+the E07 portable export registry/resolver (#893), a two-node nested-KVM lab
+lane over a real NFS export (§“Real-export lab lane”), and a three-host
+(CP + two enrolled agents) nested-KVM NFS lane at `1d9f56a5` (§“Three-host
+nested-KVM lane, 2026-12-12”); the 5-node NFS lane and a cross-host /
+different-mount-path runtime lane for the portable `export_ref` resolver were
+**not run** in this environment (see “Not run”).
 **Program:** `cluster-1.0`
 **Epic:** [E07](../../plans/epics/cluster-1.0/E07-nfs-class.md)
 **Contract:** [`chv-cluster-storage-profile-v1`](../../specs/contracts/chv-cluster-storage-profile-v1.md)
 **ADRs:** [ADR-031](../../specs/adr/031-shared-storage-migration-substrate.md)
 (interim class), ADR-028 (time-boxed deviation)
-**Capability claim:** none. `nfs` remains interim, single-export, and
-`legacy-stord`-owned. The control-plane lease **grant/epoch authority**
+**Capability claim:** none. `nfs` remains interim and `legacy-stord`-owned;
+no multi-export support or production qualification is claimed. The
+control-plane lease **grant/epoch authority**
 (E07.3/E07.4), the **stord export witness** (E07.3), the **agent
 acquire-before-open / release-after-close wiring** (E07.3), and the **agent
 renewal + local self-pause** (E07.3) are implemented. The same manager,
@@ -38,8 +41,15 @@ shared read-only `nfs` mode. Core-managed attach/detach is wired end to end thro
 the durable journal — the CP carrier supplies the validated `nfs` block, the
 authority appends/removes the attachment, and the runtime opens under the
 lease before hot-plugging `add_disk` / removing the device and releasing on
-detach. The portable `export_ref` identity remains the single #893 blocker
-([spec §9.8](../../specs/cluster/nfs-shared-storage-spec.md)). Destroy **is**
+detach. The portable `export_ref` registry/resolver (#893) is implemented
+(§“Portable export registry/resolver (E07, #893)”): admin-owned `exports` rows
+hold the immutable canonical `(server, export_path)` identity, volumes opt in
+with `volumes.export_ref`, and BFF/lifecycle/orchestrator gates resolve that
+linkage on placement and cleanup paths. `export_ref` proves canonical identity
+linkage only, not dataset/fsid lineage; E08 locator/copy/commit remains
+unimplemented, and the cross-host / different-mount-path runtime lane has not
+been run ([spec §9.8](../../specs/cluster/nfs-shared-storage-spec.md)).
+Destroy **is**
 gated by the live CP lease at accept, at dispatch, and by the agent's
 fail-closed release confirmation (CP release accepted, no local live open
 remaining, no cached hint surviving; contract §4 rule 10; see "Destroy gate"
@@ -1086,10 +1096,12 @@ Proved by:
   confirms the CP release, no remaining local live open, and no cached hint.
   Destroy gating is unit/integration-tested only; no multi-host lab run was
   made.
-- **Portable `export_ref` registry/resolver**: not implemented. A volume still
-  carries the resolved per-node mount path + `fsid`; the stable export identity
-  and cross-host resolver are the single remaining #893 blocker (E08 must reuse
-  this model, not add a second locator).
+- **E08 locator/copy/commit**: the E07 `export_ref` registry/resolver is
+  implemented, but it proves canonical `(server, export_path)` identity linkage
+  only, not dataset/fsid lineage. The E08 `storage_pool_ref` /
+  `nfs:<export_id>/<relative>` locator and copy/commit flow remain
+  unimplemented; E08 must reuse this registry/resolver model, not add a second
+  locator.
 - **Operator reconciliation is admin-only and evidence-recording**: the
   `suspect`/`fenced` force-release route exists (holder + epoch precondition,
   a second confirmation re-typing the holder and, for `suspect`, echoing its
@@ -1618,7 +1630,9 @@ pending.
   and refuses a healthy `held` row. It is an attestation, not proof the old
   holder is dead: a partitioned holder can keep writing until its renewal
   ladder self-pauses.
-- **Deferred**: portable `export_ref` registry/resolver (single #893 blocker).
+- **Deferred at this slice; since implemented**: portable `export_ref`
+  registry/resolver (#893) — see §“Portable export registry/resolver (E07,
+  #893)”.
 
 ### Hermetic single-node NFS harness
 
@@ -1908,8 +1922,11 @@ $ chvctl --server http://127.0.0.1:8080 volume delete f175b6f51cc88b907ec87f65b6
    `export_fsid=0000000000000000`. The witness `NFS_EXPORT_IDENTITY_MISMATCH`
    check therefore compares equal for any NFSv4 export with the same
    zero/unknown fsid. This does not break the single-export lane (all hosts
-   see the same file), but it means the identity check is vacuous here until
-   the portable `export_ref` lands (#893).
+   see the same file), but it means the witness fsid check is vacuous here.
+   The later portable `export_ref` registry/resolver (#893) binds a volume to
+   the canonical `(server, export_path)` identity rather than relying on fsid
+   alone; it proves canonical identity linkage, not dataset/fsid lineage, and
+   this lane predates it.
 
 ### What this lane does and does not establish
 
@@ -1920,9 +1937,110 @@ $ chvctl --server http://127.0.0.1:8080 volume delete f175b6f51cc88b907ec87f65b6
 | Attach acquires/witnesses the lease and detach releases it; `direct=true` reaches both the persisted config and the live VMM | **lab-observed** |
 | `nfs` attach/detach is idempotent and a re-attach on a running VM works | **no — #949** |
 | The live disk is opened with an explicit image type and is fully writable including sector 0 | **no — #950** |
-| Export identity is strongly bound (nonzero/portable) | **no — zero fsid, #893** |
+| Export identity is strongly bound (nonzero/portable) | **not lab-verified** — this lane observed zero fsid and predates #893; the portable `export_ref` registry/resolver is implemented and unit/integration-tested, but no cross-host/different-mount-path runtime lane has exercised it, and `export_ref` does not prove dataset/fsid lineage |
 | Guest boot, guest I/O, or data-plane connectivity | **not tested; guest image panics** |
 | Cross-host attach of the same volume, acquire race, NFS disconnect/`ESTALE`/`ENOSPC` | **not tested** |
+
+## Portable export registry/resolver (E07, #893)
+
+**Implemented and unit/integration/hermetic verified.** This slice is not yet
+exercised in a cross-host or different-mount-path nested-KVM lane; the two lab
+lanes above predate it and used one export mounted at the same absolute path
+on every host.
+
+- **Migration** `cmd/chv-controlplane/migrations/0101_portable_exports.sql`:
+  adds the admin-owned `exports` table (stable `export_id`, canonical
+  `server`/`export_path` with a unique pair, informational `mount_path`,
+  policy fields, `enabled`, `overcommit_ratio`) and nullable additive
+  `volumes.export_ref` (not backfilled; `NULL` keeps the legacy per-node
+  mount-path dispatch unchanged). It also recreates the shared `live_volumes`
+  view to include `export_ref` and keep excluding volumes whose `DeleteVolume`
+  operation reached terminal `Succeeded`.
+- **Store** `chv-controlplane-store::StorageExportRepository`
+  (`crates/chv-controlplane-store/src/storage_exports.rs`): normalizes the
+  canonical identity (case-insensitive server, trailing-slash normalization)
+  and keeps `(server, export_path)` immutable for an `export_id` (replace with
+  a different/duplicate canonical identity is `StoreError::Conflict`/409).
+  Registry mutations commit their audit-outbox row in the same `BEGIN
+  IMMEDIATE` transaction (`create_with_audit` / `replace_with_audit` /
+  `delete_with_audit`). Delete is refused while any live volume references
+  the export; when only terminal `Succeeded` `DeleteVolume` tombstones remain,
+  retirement clears their `export_ref` and deletes the registry row in one
+  transaction while retaining the historical volume rows.
+- **Resolver modes** `ExportResolveMode::{Placement, Cleanup}`: resolution
+  matches the target node's fresh `node_nfs_mounts` observation by canonical
+  `server:/export` identity, ignoring the registry's informational
+  `mount_path`. Placement (volume create, VM create, attach, VM-spec start)
+  requires `enabled = true`; cleanup (detach, delete) resolves existing
+  durable linkage even when the export is disabled. Both modes still fail
+  closed on unknown export, ambiguous canonical identity, missing/stale/
+  ineligible/unadvertised-`nfs` facts, a different observed identity
+  (`NFS_EXPORT_UNMOUNTED`), and UID/GID divergence (`NFS_UID_MISMATCH`).
+  `export_ref` proves canonical `(server, export_path)` identity linkage
+  only, not dataset/fsid lineage.
+- **Admin API** (under the router's admin middleware):
+  `GET`/`POST /admin/storage/exports` and
+  `GET`/`PUT`/`PATCH`/`DELETE /admin/storage/exports/:export_id`. It validates
+  and normalizes input, refuses immutable id/canonical-identity changes (409)
+  and deletes with live volume references (409), retires tombstone-only
+  references, returns 404 for absent updates/deletes, and couples audit
+  evidence (`success`/201 create, `success`/200 replace/delete; refusals and
+  no-ops enqueue nothing).
+- **Volume linkage and gates**: `export_ref` is optional on NFS volume-create
+  and VM-create payloads (blank/null means legacy unlinked; non-NFS with
+  `export_ref` is refused) and is stored on `volumes`. BFF volume create and
+  VM create resolve it in placement mode before journaling (VM create uses
+  the transaction connection); BFF attach resolves placement on the dispatch
+  node; BFF detach resolves cleanup on the attachment node; BFF delete
+  resolves cleanup on the volume node on the existing transaction connection
+  (avoiding single-connection pool deadlock). Lifecycle accept refuses linked
+  attach (placement), detach (cleanup), and `StartVm` of attached linked NFS
+  disks (placement) before journaling. Orchestrator dispatch re-resolves
+  create/attach/VM-spec in placement mode and detach/delete in cleanup mode
+  before calling the agent. Refusal mapping at the BFF/lifecycle surface:
+  unknown/disabled placement 400, UID mismatch 403, ambiguous identity 409
+  `NFS_EXPORT_IDENTITY_MISMATCH`, stale/unmounted/unavailable facts 503, and
+  store failure 500.
+
+### Tests that prove the slice
+
+| Test | Proves |
+|---|---|
+| `chv-controlplane-store::storage_exports::tests::registry_crud_normalizes_canonical_identity` | canonical normalization, create/get/list/replace/delete |
+| `chv-controlplane-store::storage_exports::tests::replace_refuses_canonical_identity_change_while_referenced` | immutable canonical identity; conflict does not mutate |
+| `chv-controlplane-store::storage_exports::tests::registry_audit_rows_are_coupled_to_the_mutation` / `registry_audit_commit_failure_rolls_back_the_mutation` | audit outbox commits/rolls back with registry changes |
+| `chv-controlplane-store::storage_exports::tests::resolver_uses_canonical_identity_not_mount_path` / `resolver_preserves_uid_mismatch_across_mount_paths` | identity resolution ignores mount path and preserves UID isolation |
+| `chv-controlplane-store::storage_exports::tests::resolver_refuses_unknown_disabled_wrong_and_ambiguous_exports` / `resolver_fails_closed_on_ambiguous_canonical_identity` | registry/identity fail-closed gates |
+| `chv-controlplane-store::storage_exports::tests::resolver_refuses_missing_mount_report` / `resolver_refuses_stale_facts` / `resolver_refuses_ineligible_mount_status` / `resolver_refuses_missing_advertised_nfs_class` | freshness, eligibility, and advertised-class gates |
+| `chv-controlplane-store::storage_exports::tests::delete_refuses_a_still_referenced_export` | live volume reference refuses delete |
+| `chv-controlplane-store::storage_exports::tests::cleanup_mode_allows_disabled_export_but_preserves_all_safety_gates` | cleanup allows disabled export but retains every identity/freshness/eligibility/UID/class gate |
+| `chv-controlplane-store::storage_exports::tests::delete_retires_export_after_terminal_volume_delete_tombstones` / `delete_audit_failure_rolls_back_tombstone_release_and_export_delete` | tombstone-only retirement and atomic audit coupling |
+| `chv-controlplane-service::tests::admin_storage_exports_crud_is_admin_only_normalized_and_audited` / `admin_storage_export_create_audit_failure_rolls_back_export` | admin-only CRUD, immutable identity, live-refusal, tombstone retirement, audit coupling |
+| `chv-controlplane-service::tests::lifecycle_attach_linked_export_accepts_resolved_identity` / `lifecycle_attach_linked_export_refuses_exact_mappings_before_accept` | lifecycle attach resolves placement and refuses before accept with exact 400/403/409/503/500 mappings |
+| `chv-controlplane-service::tests::lifecycle_detach_linked_export_cleanup_allows_disabled` / `lifecycle_detach_linked_export_refuses_exact_mappings_before_accept` / `lifecycle_start_vm_linked_export_requires_placement` | cleanup detach after disable, fail-closed detach, and placement `StartVm` gate before journaling |
+| `chv-controlplane-service::orchestrator::tests::create_volume_linked_export_uses_node_mount_identity` / `attach_volume_linked_export_uses_node_mount_identity` / `build_agent_vm_spec_linked_nfs_uses_node_mount_identity` | dispatch uses the resolver identity rather than the registry mount path |
+| `chv-controlplane-service::orchestrator::tests::detach_volume_linked_export_refuses_before_dispatch_when_unresolvable` / `delete_volume_linked_export_refuses_before_dispatch_when_unresolvable` | unresolved linked cleanup refuses before agent dispatch |
+| `chv-controlplane-service::orchestrator::tests::detach_volume_linked_export_allows_disabled_export_with_matching_identity` / `delete_volume_linked_export_allows_disabled_export_with_matching_identity` | cleanup after disable at dispatch |
+| `chv-controlplane-service::orchestrator::tests::detach_volume_linked_export_refuses_ambiguous_identity_before_dispatch` / `create_volume_linked_export_refuses_after_disable_before_dispatch` / `attach_volume_linked_export_refuses_after_disable_before_dispatch` / `build_agent_vm_spec_linked_nfs_refuses_after_disable` | ambiguity and new-placement refusal after disable |
+| `chv-controlplane-service::bff_mutations::tests::mutate_volume_linked_attach_uses_export_ref_and_maps_refusals` / `mutate_volume_linked_detach_allows_disabled_and_maps_refusals` | BFF volume mutation linked resolution and exact mappings |
+| `chv-webui-bff::volume_create_route::*` linked-export tests (`nfs_export_ref_links_volume_and_ignores_registry_mount_path`, `ambiguous_export_identity_is_conflict_with_zero_journaling`, `linked_export_ignores_unrelated_same_path_uid_mismatch`, `nfs_export_ref_refuses_unknown_disabled_and_non_nfs_with_zero_journaling`) | volume-create linkage, ambiguity isolation, and zero journaling on refusal |
+| `chv-webui-bff::vm_create_storage_class::*` linked-export tests (`vm_create_nfs_export_ref_persists_linkage_and_ignores_registry_mount_path`, `vm_create_linked_export_ignores_unrelated_same_path_uid_mismatch`, `vm_create_nfs_export_ref_refuses_unknown_disabled_and_non_nfs`) | VM boot-volume linkage, ambiguity isolation, and refusals |
+| `chv-webui-bff::volume_delete_route::linked_nfs_delete_allows_disabled_export_and_retires_after_tombstone` / `linked_nfs_delete_fails_closed_on_unknown_ambiguous_stale_uid_and_store_errors` | disabled cleanup without single-connection deadlock, exact delete refusals with zero journaling, and tombstone retirement |
+
+### Commands and results (this slice)
+
+| Command | Result |
+|---|---|
+| `cargo fmt --all -- --check` | clean |
+| `python3 -B -m unittest tests/test_migrations_immutable.py -v` | 15 tests OK |
+| `cargo test -p chv-controlplane-store storage_exports` | 18 passed |
+| `cargo test -p chv-controlplane-service --lib linked` | 18 passed |
+| `cargo test -p chv-controlplane-service --lib lifecycle_` | 34 passed, 1 ignored (pre-existing real-NetBox qualification test) |
+| `cargo test -p chv-controlplane-service --lib bff_mutations::tests` | 23 passed |
+| `cargo test -p chv-controlplane-service --lib 'tests::admin_storage_exports_crud'` | 1 passed |
+| `cargo test -p chv-webui-bff --test volume_create_route` | 27 passed |
+| `cargo test -p chv-webui-bff --test volume_delete_route` | 31 passed |
+| `cargo clippy -p chv-controlplane-store -p chv-controlplane-service -p chv-webui-bff --all-targets -- -D warnings` | clean |
 
 ## Not run
 
@@ -1931,13 +2049,17 @@ witness**, the agent **acquire/release wiring**, the **renewal + self-pause
 loop**, the **agent stop-after-unconfirmed-pause ladder including its
 `write_unfenced` invocation**, and the **CP fail-closed `write_unfenced`
 report** are implemented and unit/integration-tested. A real NFS export was
-exercised on two nested-KVM nodes (above) and on the three-host lane above;
-the portable `export_ref` identity is still unimplemented (#893), and no
-5-node KVM lane ran. The lanes below remain open.
+exercised on two nested-KVM nodes (above) and on the three-host lane above.
+The portable `export_ref` registry/resolver (#893) is also implemented and
+unit/integration-tested (§“Portable export registry/resolver (E07, #893)”),
+but it has not been exercised in a cross-host or different-mount-path runtime
+lane; E08 locator/copy/commit remains unimplemented. No 5-node KVM lane ran.
+The lanes below remain open.
 
 | Lane / item | Why | Owner |
 |---|---|---|
 | Multi-host acquire race over a real NFS export | the three-host lane ran attach/detach on node1 only and did not race; the SQLite/database race is what the suites prove | E07 / E13 |
+| Cross-host/different-mount-path portable `export_ref` runtime lane | registry/resolver implemented and unit/integration-tested; the lab lanes predate #893 and mounted one export at the same absolute path on every host | E07 / E13 |
 | Cross-host attach of the same volume (node1 then node3) | the lane proved shared visibility and the witness, not a second host opening the volume | E07 / E13 |
 | Stop after an unconfirmed self-pause, and the agent's invocation of `write_unfenced` | implemented and unit-tested (pause → stop → report, including the restored-hint startup path); not exercised against a real VMM lane | E07 / E09 |
 | `NFS_BUFFERED_IO_NOT_MIGRATABLE` / `MIGRATION_DISK_BUFFERED_IO` preflight over persisted config | implemented (#869 W2): the applied disk spec is inspected and a missing/malformed fragment is `MIGRATION_DISK_SPEC_UNRESOLVED`; not exercised in a live shared-storage migration lane | E09 |

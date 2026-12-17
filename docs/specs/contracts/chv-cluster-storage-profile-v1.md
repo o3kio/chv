@@ -13,7 +13,9 @@ migration (`chv-live-migration-v1`).
 In scope:
 
 - the `nfs` class under the **existing** `legacy-stord` owner;
-- mount validation and the same-path/same-export invariant;
+- mount validation and the same-export invariant; legacy/unlinked volumes
+  retain the same-path invariant, while an E07-linked volume may use each
+  host's actual mount path;
 - raw-vs-qcow2 rules keyed on `migratable`;
 - the single-writer lease and its epoch fencing;
 - capacity and health reporting fields;
@@ -38,7 +40,7 @@ The key words **MUST**, **MUST NOT**, **SHOULD**, and **MAY** are normative.
 | Term | Meaning |
 |---|---|
 | NFS export | The server-side filesystem exported to every host, identified by `server:/export` plus its `fsid`. |
-| Mount profile | The operator-provided mount at a fixed absolute path on every host. |
+| Mount profile | The operator-provided mount. Legacy/unlinked volumes use a fixed absolute path on every host; an E07-linked volume resolves each host's actual mount path. |
 | Volume profile | The per-volume rules (`raw` vs `qcow2`, `migratable`, sparse allocation). |
 | Lease | A CP-issued single-writer grant, committed in the CP database and mirrored to the export as a fence witness; it carries an epoch. |
 | Epoch | A monotonic per-volume counter allocated by the CP; the fencing token. |
@@ -68,7 +70,7 @@ fields are additive.
 | Property | Requirement |
 |---|---|
 | Protocol | NFS **v4.1 minimum**. v3 is a documented fallback only where v4.1 is unavailable, and MUST be recorded in the export health record. |
-| Path | The **same absolute path** on every host (e.g. `/mnt/chv-nfs`). A differing path is refused. |
+| Path | Legacy/unlinked volumes require the **same absolute path** on every host (e.g. `/mnt/chv-nfs`). An explicit `export_ref` may instead resolve the canonical export at each host's own path; the registry's `mount_path` is informational and is never a resolution input. |
 | Export | The same `server:/export` on every host. A differing export is refused. |
 | Access | Read-write. A read-only mount disables the class. |
 | UID/GID | A consistent `chv` service UID/GID on every host, or a documented `anonuid`/`all_squash` posture. Root-squash surprises are a refusal, not a warning. |
@@ -147,10 +149,27 @@ degrades to `unknown`.
 1. `volumes.storage_class = 'nfs'`; `volumes.storage_owner = 'legacy-stord'`.
    Owner is never inferred from class.
 2. New volume fields: `migratable`, `image_type`, `export_ref`, `lease_epoch`.
-   `export_ref` is the portable export identity; it is **not yet implemented**
-   (no registry/resolver — tracked as the remaining #893 blocker). Until then a
-   volume records the per-node resolved mount path + `fsid`; do not treat the
-   field as present in the store.
+   `export_ref` is implemented as a nullable, indexed linkage to the E07
+   admin-owned export registry (`server`, `export_path`, optional
+   informational `mount_path`, NFS options/version, UID/GID, overcommit, and
+   enabled state). Existing volumes remain NULL and are **not backfilled**;
+   they keep the legacy per-node resolution behavior. A linked volume resolves
+   through the target node's fresh `node_nfs_mounts` row by canonical
+   `(server, export_path)` identity, never by requiring the registry and node
+   mount paths to be equal. Placement (create/attach/VM-spec start) requires an
+   enabled export; cleanup (detach/delete) may resolve a disabled export while
+   retaining every identity, ambiguity, freshness, eligibility, UID/GID, and
+   advertised-class gate. Unknown exports and ambiguous canonical identity
+   fail closed in both modes. The canonical `(server, export_path)` identity is
+   immutable for an existing `export_id`; changing it requires a new
+   `export_id`. Delete is refused while any live volume still references the
+   export; when only terminal `Succeeded` `DeleteVolume` tombstones remain,
+   retirement clears their `export_ref` and deletes the registry row in one
+   transaction while retaining the historical volume rows. The registry is
+   managed only at
+   `/admin/storage/exports`; it is not a `/v1/exports` tenant surface and has
+   no UI/CLI in this increment. The E08 `storage_pool_ref` and
+   `nfs:<export_id>/<relative>` locator are **not implemented**.
 3. A volume has at most one live **write** lease. The CP database is the only
    exclusion arbiter: the grant is a `volume_lease` row committed before it is
    returned, unique on `volume_id` among non-terminal rows. A migration
@@ -357,12 +376,13 @@ node/epoch and `NFS_LEASE_FENCED` when no live row exists.
    local file. The CP must therefore place `nfs` volumes only on nodes whose
    inventory advertises the class.
 3. `migratable`, `image_type`, `export_ref`, and `lease_epoch` are additive
-   columns with safe defaults (`false`, `raw`, null, null). For a non-`nfs`
-   class, `image_type` is the volume's declared format: the CP emits a
-   top-level `image_type` in the create/attach spec only when the row is
-   `qcow2` (a `raw` row emits no key, keeping the pre-#984 bytes and the
-   agent's autodetect). The `nfs` class instead carries `image_type` inside
-   its validated export block.
+   columns with safe defaults (`false`, `raw`, null, null). `export_ref` is
+   the only E07 portable-export addition; `storage_pool_ref` and the E08
+   locator/copy-commit model remain absent. For a non-`nfs` class, `image_type`
+   is the volume's declared format: the CP emits a top-level `image_type` in
+   the create/attach spec only when the row is `qcow2` (a `raw` row emits no
+   key, keeping the pre-#984 bytes and the agent's autodetect). The `nfs`
+   class instead carries `image_type` inside its validated export block.
 4. Downgrading to a build without `nfs` leaves the columns in place and makes
    `nfs` volumes unopenable. That is an honest failure; it MUST NOT be papered
    over by a local open.

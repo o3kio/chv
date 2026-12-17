@@ -22,7 +22,9 @@ sunset (§13).
 ## 2. Scope
 
 - New class `nfs` under `storage_owner = legacy-stord`.
-- Operator-provided mount at an identical absolute path on every host.
+- Operator-provided mounts. Legacy/unlinked volumes keep the identical
+  absolute path contract; an explicit E07 `export_ref` may resolve the same
+  canonical export at a different absolute path on each host.
 - Mount/export identity validation; UID/GID and root-squash posture.
 - Per-volume single-writer lease with epoch and fencing.
 - Raw lifecycle (create/open/attach/detach/close/grow/destroy); qcow2 refusal.
@@ -51,8 +53,8 @@ sunset (§13).
 |---|---|
 | Export | Server-side NFS export (`server:/path`). |
 | Export identity | `(server, export_path, fsid)` observed on a host. |
-| Mount path | Absolute local mountpoint; identical on all hosts. |
-| Locator | `nfs:<export_id>/<relative-volume-path>`. |
+| Mount path | Absolute local mountpoint. Legacy/unlinked volumes require it to be identical on all hosts; a linked `export_ref` resolves each host's own path. |
+| Locator | E07 dispatch keeps the absolute `{mount_path}/{volume_id}.img`; the E08 target is `nfs:<export_id>/<relative-volume-path>` (§5.2). |
 | Lease | Per-volume record granting one host exclusive write authority. |
 | Epoch | Monotonic integer in the lease; increments per acquisition. |
 | Fencing | Refusing an open/attach whose epoch is older than the current lease epoch. |
@@ -76,18 +78,25 @@ reimplemented.
 
 ### 5.2 Locator and path mapping
 
+The **current E07 dispatch shape** remains the existing `AgentNfsSpec`
+(`mount_path`, `fsid`, `image_type`, `migratable`) and the absolute
+`{mount_path}/{volume_id}.img` locator. For an unlinked volume this resolves
+through the node's legacy per-node `node_nfs_mounts` row; for a linked volume
+the same shape is populated from the node row selected by canonical
+`(server, export_path)` identity. `volumes.export_ref` is the only new linkage.
+
+The following is the **E08 target and is not implemented**:
+
 ```text
 BackendLocator { backend_class: "nfs",
                  locator: "volumes/<volume_id>.raw",   // relative to export root
                  options: { size_bytes, migratable, … } }
 ```
 
-`storage_pool_ref` names the export (`export_id`); the locator is the path
-**relative to the export root**, so the absolute path is
-`mount_path(export_id) + "/" + locator` and is identical on every host by
-construction. An absolute locator is accepted only under the validated mount
-path, and `..`/unsafe components are rejected; a differing relative part is
-`NFS_PATH_MISMATCH`, not a copy.
+`storage_pool_ref` will name the export (`export_id`) and the locator will be
+the path **relative to the export root**, so the absolute path becomes
+`mount_path(export_id) + "/" + locator`. That locator, the copy/commit flow,
+and `storage_pool_ref` must not be inferred from the E07 `export_ref`.
 
 ### 5.3 Mount validation (per host)
 
@@ -101,7 +110,7 @@ failure marks the export `Degraded` and blocks attach of its volumes.
 | Read-write | `mountinfo` `rw` + create/delete probe in `.chv/probe` | `NFS_READ_ONLY` |
 | Reachable | `statfs` within timeout; `ESTALE`/`EIO` fail | `NFS_EXPORT_UNREACHABLE` |
 | Same export identity | `statfs` `f_fsid` + source + configured `(server, path)` match the CP record | `NFS_EXPORT_IDENTITY_MISMATCH` |
-| Same mount path | CP record vs local, normalized | `MIGRATION_DEST_PATH_MISMATCH` |
+| Same mount path | Legacy/unlinked CP record vs local, normalized. The E07 linked-export resolver does **not** require equality with the registry's informational `mount_path`; migration preflight keeps its own destination-path gate. | `MIGRATION_DEST_PATH_MISMATCH` |
 | Free space | `statfs` free > `export.min_free_bytes` | `NFS_LOW_SPACE` (degrades) |
 
 The identity check prevents "same export" with one host on a different dataset.
@@ -153,8 +162,10 @@ ReadWritePaths=/mnt/chv-shared
 
 Then `systemctl daemon-reload` and restart both units. Constraints:
 
-- The path MUST be the same absolute mount path every host uses (§5.3); it is
-  whitespace-separated, so it must not contain spaces.
+- For legacy/unlinked volumes the path MUST be the same absolute mount path
+  every host uses (§5.3). A linked `export_ref` volume instead uses each
+  host's actual mount path, so that host's path must be granted. Paths are
+  whitespace-separated, so they must not contain spaces.
 - It MUST be the mountpoint itself, not a parent of `/var/lib/chv` (a broader
   grant than the export needs is a security-review finding).
 - `RequiresMountsFor=/mnt/chv-shared` may be added in the same drop-in when the
@@ -446,25 +457,69 @@ stord `StorageService` additions (numbering in the storage-profile contract):
 | `OpenVolume` response fields | `lease_epoch`, `format`, `absolute_path`, `export_id`. |
 
 stord MUST refuse `OpenVolume` for class `nfs` without a matching held lease;
-the agent records the epoch in observed state. CP side (planned, #893): admin
-`exports` CRUD
-(`export_id, server, export_path, mount_path, nfs_version, options, uid, gid,
-overcommit_ratio, enabled`); node inventory carries observed exports (identity
-hash, free bytes, health) so placement can refuse a node that cannot see the
-export. Migration preflight consumes `NFS_WRONG_IMAGE_TYPE`,
+the agent records the epoch in observed state. The CP side now has an
+admin-only export registry and a reusable linked-export resolver (E07, #893):
+
+- `GET/POST /admin/storage/exports` and
+  `GET/PUT/PATCH/DELETE /admin/storage/exports/{export_id}` manage
+  `(export_id, server, export_path, mount_path, nfs_version, options, uid, gid,
+  overcommit_ratio, enabled)`. The canonical `(server, export_path)` pair is
+  unique and immutable for an existing `export_id`: `PUT`/`PATCH` replaces
+  mutable fields only, and an identity change is refused with `409` (register a
+  new `export_id` instead). `mount_path` is informational only; the resolver
+  uses the target node's fresh `node_nfs_mounts` observation, not equality with
+  this field.
+- `volumes.export_ref` is a nullable, additive linkage. NULL keeps the legacy
+  per-node resolution path with no backfill; only an explicit `export_ref`
+  opts into registry resolution.
+- A linked resolve succeeds only when the target node reports the same
+  canonical export identity, fresh/eligible NFS facts, the `nfs` storage
+  class, and a UID/GID consistent with the other fresh nodes reporting that
+  same canonical identity (mount paths may differ). Resolution has two
+  modes: **placement** (volume create, VM create, attach, VM-spec start)
+  additionally requires `enabled = true`; **cleanup** (detach and delete)
+  resolves the existing durable linkage even when the export is disabled,
+  while retaining every identity/ambiguity/freshness/eligibility/UID/
+  advertised-class check so a disabled or stale record can never silently
+  target different bytes.
+- `NFS_EXPORT_UNKNOWN`, `NFS_EXPORT_DISABLED`, and
+  `NFS_EXPORT_IDENTITY_MISMATCH` cover registry/refusal identity failures;
+  existing `NFS_FACTS_STALE`, `NFS_EXPORT_UNMOUNTED`, and `NFS_UID_MISMATCH`
+  keep their established meaning. At the BFF/lifecycle surface, unknown and
+  disabled placement refusals are `400`, ambiguous identity is `409`, UID
+  divergence is `403`, stale/unmounted/unavailable facts are `503`, and store
+  failures are `500`. Node inventory still carries the observed per-node
+  facts; this is not a provider-managed mount lifecycle.
+- Disabling an export prevents new linked create/attach/VM-spec placement but
+  does not break detach/delete cleanup of existing linked volumes. Export
+  deletion is refused while any **live** volume (not hidden by a terminal
+  `Succeeded` `DeleteVolume` tombstone) still references it. When only
+  terminal volume-delete tombstones remain, export deletion retires the
+  registry row and clears those tombstones' `export_ref` in one transaction;
+  the historical volume rows remain.
+
+Migration preflight consumes `NFS_WRONG_IMAGE_TYPE`,
 `NFS_LEASE_HELD`, `NFS_EXPORT_IDENTITY_MISMATCH`, `NFS_PATH_MISMATCH`, and
 `NFS_LOW_SPACE` ([live-migration spec](live-migration-cluster-spec.md) §5.4).
 
 ## 8. Data model
 
 - `exports(export_id PK, server, export_path, mount_path, nfs_version, options,
-  uid, gid, overcommit_ratio, enabled, created_at)` — **planned, not yet
-  implemented** (#893); the current store keeps per-node facts in
-  `node_nfs_mounts` and no portable `export_ref`.
+  uid, gid, overcommit_ratio, enabled, created_at, updated_at)` — **implemented
+  as the E07 registry** (#893), with unique canonical `(server, export_path)`
+  that is immutable for an existing `export_id` (changing identity requires a
+  new `export_id`). Delete is refused while a live volume still references the
+  export; with only terminal `Succeeded` `DeleteVolume` tombstones remaining,
+  deletion clears their `export_ref` and removes the registry row in one
+  transaction. Per-node facts remain in `node_nfs_mounts`; the registry does
+  not make `mount_path` a cluster-wide invariant.
 - Volume row: `storage_class = 'nfs'`, `storage_owner = 'legacy-stord'`,
-  `storage_pool_ref = export_id`, locator `nfs:<export_id>/<relative>`
-  (planned #893; today the attach carrier resolves the node's absolute
-  `mount_path` + relative file instead).
+  nullable `export_ref` (implemented), and the existing
+  `{mount_path}/{volume_id}.img` dispatch locator. The E08
+  `storage_pool_ref = export_id` / `nfs:<export_id>/<relative>` locator and
+  copy/commit flow are **not implemented** and must not be inferred from
+  `export_ref`. A NULL `export_ref` keeps the legacy per-node resolution and
+  row shape.
 - `volume_lease_observed(volume_id, export_id, epoch, holder_node_id, state,
   expires_at, observed_at)` — the CP's projection; the lease file is
   authoritative.
@@ -529,9 +584,14 @@ pretend reservation exists.
 
 A rebuilt export with the same `server:/path` but a new `fsid` is detected by
 §5.3; all its volumes become `Unknown` (never silently reused), and the operator
-must re-register the export (new `export_id`) or restore the old dataset. Mount
-option drift (e.g., `nfsvers=3` after a remount) is a refusal unless the export
-is registered as v3.
+must re-register the export (new `export_id`) or restore the old dataset. An
+`fsid=0` observation is not a stable identity: it cannot distinguish the old
+and rebuilt datasets, so it must not be treated as proof that `export_ref`
+still names the original bytes. The E07 registry stores canonical
+`(server, export_path)` and deliberately leaves `fsid` to the per-node
+observations and stord/agent validation; it does not close this rebuild
+residual. Mount option drift (e.g., `nfsvers=3` after a remount) is a refusal
+unless the export is registered as v3.
 
 ### 9.7 Failed create/open unwind
 
@@ -575,14 +635,22 @@ never transfers authority.
 
 ### 9.8 Known v1 limitations
 
-- **Portable `export_ref` identity is not implemented.** A volume still
-  records the per-node resolved mount path and `fsid`; there is no
-  control-plane export registry, stable `export_ref`, or resolver that would
-  let the same volume be re-placed on a host whose mount path differs. The
-  work is specified in the storage-profile contract (§4 rule 2) and tracked as
-  the single remaining #893 blocker; E08 must not invent a second locator
-  model. It does not block the single-export deployment this spec documents,
-  where every host mounts the same absolute path.
+- **A portable `export_ref` is not proof of the underlying dataset.** E07
+  implements the registry and resolver, so a linked volume can follow its
+  canonical `(server, export_path)` identity to a host with a different
+  absolute mount path. The resolver deliberately does not compare the
+  informational `exports.mount_path`, and the registry does not replace the
+  node's observed `fsid`: a rebuilt export with the same `server:/path` but a
+  new `fsid` remains the §9.6 identity failure and must be caught by the
+  stord/agent identity checks. An `fsid=0` report is especially weak evidence
+  because it can hide a rebuild; it must not be treated as a stable cluster
+  identity. `export_ref` alone proves neither the bytes nor the rebuild
+  lineage. Disabling an export does not permit cleanup to skip identity,
+  freshness, eligibility, UID/GID, or advertised-class validation: it only
+  waives the `enabled` placement gate for detach/delete of existing durable
+  linkage. The E08 `storage_pool_ref` / `nfs:<export_id>/<relative>` locator
+  and copy/commit flow remain future work; they must not be inferred from the
+  E07 linkage.
 - **Attach/detach is wired through the Core journal in `core-managed` mode.**
   The CP attach carrier already supplies the validated `nfs` block; the agent
   now translates `AttachVolume`/`DetachVolume` into durable Core mutations, the

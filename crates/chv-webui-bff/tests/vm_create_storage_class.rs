@@ -42,7 +42,8 @@ use chv_controlplane_store::{
     AlertRepository, AlertRuleRepository, ApplyRunRepository, BackupRepository,
     DesiredStateRepository, DriftReportRepository, EventRepository, ImageRepository,
     NetworkRepository, NfsMountInput, NfsMountRepository, NfsMountStatus, NodeRepository,
-    NotificationOutboxRepository, ObservedStateRepository, OperationRepository, TopologyRepository,
+    NotificationOutboxRepository, ObservedStateRepository, OperationRepository, StorageExportInput,
+    StorageExportRepository, TopologyRepository,
 };
 use chv_webui_bff::mutations::MutationService;
 use chv_webui_bff::{AppState, BffError};
@@ -703,4 +704,156 @@ async fn vm_create_capability_check_normalizes_legacy_localdisk_report() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "vm create body: {body}");
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// E07 portable-export linkage on the NFS boot volume (#893)
+// ─────────────────────────────────────────────────────────────────────
+
+async fn register_export(state: &AppState, export_id: &str, enabled: bool) {
+    StorageExportRepository::new(state.pool.clone())
+        .create(&StorageExportInput {
+            export_id: export_id.to_string(),
+            server: "10.0.0.5".into(),
+            export_path: "/export/chv/".into(),
+            // The node reports /mnt/chv-shared. Registry mount_path is
+            // informational and must not affect resolution.
+            mount_path: Some("/mnt/registry-informational".into()),
+            nfs_version: Some("4.1".into()),
+            options: Some("rw,hard".into()),
+            uid: Some(9_001),
+            gid: Some(9_002),
+            overcommit_ratio: 1.0,
+            enabled,
+        })
+        .await
+        .expect("register portable export");
+}
+
+async fn boot_volume_export_ref(state: &AppState, display_name: &str) -> Option<String> {
+    sqlx::query_scalar("SELECT export_ref FROM volumes WHERE display_name = ?")
+        .bind(format!("{display_name}-disk"))
+        .fetch_one(&state.pool)
+        .await
+        .expect("boot volume row")
+}
+
+#[tokio::test]
+async fn vm_create_nfs_export_ref_persists_linkage_and_ignores_registry_mount_path() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node_with_storage_classes(&state, "n-nfs-linked", &["nfs"]).await;
+    seed_fresh_nfs_facts(&state, "n-nfs-linked").await;
+    register_export(&state, "exp-portable", true).await;
+
+    let (status, body) = create_vm(
+        &state,
+        &token,
+        r#"{"name":"vm-linked","node_id":"n-nfs-linked","image_ref":"/tmp/x.img","storage_class":"nfs","export_ref":"exp-portable"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "linked create body: {body}");
+    assert_eq!(
+        boot_volume_export_ref(&state, "vm-linked").await.as_deref(),
+        Some("exp-portable")
+    );
+
+    // Blank linkage remains the legacy NULL row shape.
+    let (status, body) = create_vm(
+        &state,
+        &token,
+        r#"{"name":"vm-legacy-nfs","node_id":"n-nfs-linked","image_ref":"/tmp/x.img","storage_class":"nfs","export_ref":"  "}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "blank-linkage body: {body}");
+    assert_eq!(boot_volume_export_ref(&state, "vm-legacy-nfs").await, None);
+}
+
+#[tokio::test]
+async fn vm_create_linked_export_ignores_unrelated_same_path_uid_mismatch() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node_with_storage_classes(&state, "n-nfs-linked", &["nfs"]).await;
+    seed_fresh_nfs_facts(&state, "n-nfs-linked").await;
+    register_export(&state, "exp-portable", true).await;
+
+    seed_node_with_storage_classes(&state, "n-nfs-unrelated", &["nfs"]).await;
+    NfsMountRepository::new(state.pool.clone())
+        .upsert(&NfsMountInput {
+            node_id: chv_controlplane_types::domain::NodeId::new("n-nfs-unrelated").unwrap(),
+            mount_path: "/mnt/chv-shared".into(),
+            export_source: "10.0.0.9:/export/unrelated".into(),
+            fsid: "ffffffffffffffff".into(),
+            fstype: "nfs4".into(),
+            version: "4.1".into(),
+            options: Some("rw,hard".into()),
+            writable: true,
+            sparse_capable: true,
+            uid: Some(1_234),
+            gid: Some(1_235),
+            capacity_bytes: 1 << 30,
+            available_bytes: 1 << 29,
+            validated_unix_ms: chv_common::now_unix_ms(),
+            status: NfsMountStatus::Ok,
+            detail: None,
+        })
+        .await
+        .expect("unrelated same-path export facts");
+
+    let (status, body) = create_vm(
+        &state,
+        &token,
+        r#"{"name":"vm-linked-cross-path","node_id":"n-nfs-linked","image_ref":"/tmp/x.img","storage_class":"nfs","export_ref":"exp-portable"}"#,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "linked VM create must use canonical identity, not same-path legacy UID comparison: {body}"
+    );
+    assert_eq!(
+        boot_volume_export_ref(&state, "vm-linked-cross-path")
+            .await
+            .as_deref(),
+        Some("exp-portable")
+    );
+}
+
+#[tokio::test]
+async fn vm_create_nfs_export_ref_refuses_unknown_disabled_and_non_nfs() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node_with_storage_classes(&state, "n-nfs-linked", &["nfs"]).await;
+    seed_fresh_nfs_facts(&state, "n-nfs-linked").await;
+    register_export(&state, "exp-disabled", false).await;
+
+    for (label, payload, expected) in [
+        (
+            "unknown",
+            r#"{"name":"vm-unknown-export","node_id":"n-nfs-linked","image_ref":"/tmp/x.img","storage_class":"nfs","export_ref":"exp-missing"}"#,
+            "NFS_EXPORT_UNKNOWN",
+        ),
+        (
+            "disabled",
+            r#"{"name":"vm-disabled-export","node_id":"n-nfs-linked","image_ref":"/tmp/x.img","storage_class":"nfs","export_ref":"exp-disabled"}"#,
+            "NFS_EXPORT_DISABLED",
+        ),
+        (
+            "non-nfs",
+            r#"{"name":"vm-local-export","node_id":"n-nfs-linked","image_ref":"/tmp/x.img","storage_class":"local","export_ref":"exp-disabled"}"#,
+            "export_ref is only valid",
+        ),
+    ] {
+        let (status, body) = create_vm(&state, &token, payload).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{label} must reject: {body}"
+        );
+        assert!(
+            body.to_string().contains(expected),
+            "{label} must carry {expected}: {body}"
+        );
+        assert_create_journaled_nothing(&state).await;
+    }
 }

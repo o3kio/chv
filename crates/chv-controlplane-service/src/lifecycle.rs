@@ -867,6 +867,53 @@ impl LifecycleServiceImplementation {
         }
     }
 
+    /// E07: resolve an explicit `export_ref` before accepting a lifecycle
+    /// mutation. Placement requires an enabled export; cleanup (detach)
+    /// permits a disabled export whose canonical identity still matches, while
+    /// unknown/ambiguous identity and stale/unavailable facts stay fail-closed.
+    async fn ensure_linked_export_resolution(
+        &self,
+        export_ref: &str,
+        node_id: &NodeId,
+        surface: &str,
+        mode: chv_controlplane_store::ExportResolveMode,
+    ) -> Result<(), ControlPlaneServiceError> {
+        let resolved = chv_controlplane_store::StorageExportRepository::new(
+            self.operation_repo.pool().clone(),
+        )
+        .resolve_for_node_in_mode(export_ref, node_id, surface, mode)
+        .await;
+        match resolved {
+            Ok(_) => Ok(()),
+            Err(chv_controlplane_store::ExportResolveError::Store(error)) => {
+                Err(ControlPlaneServiceError::Internal(format!(
+                    "failed to resolve export_ref '{export_ref}' for node {node_id} on {surface}: {error}"
+                )))
+            }
+            Err(error) => {
+                let code = error.code().to_string();
+                let status = match &error {
+                    chv_controlplane_store::ExportResolveError::UnknownExport(_)
+                    | chv_controlplane_store::ExportResolveError::DisabledExport(_) => 400,
+                    chv_controlplane_store::ExportResolveError::AmbiguousIdentity { .. } => 409,
+                    chv_controlplane_store::ExportResolveError::Unavailable(_) => {
+                        if code == "NFS_UID_MISMATCH" {
+                            403
+                        } else {
+                            503
+                        }
+                    }
+                    chv_controlplane_store::ExportResolveError::Store(_) => unreachable!(),
+                };
+                Err(ControlPlaneServiceError::ClusterApi {
+                    status,
+                    code,
+                    message: error.to_string(),
+                })
+            }
+        }
+    }
+
     /// The distinct storage classes a create_vm request's disk specs
     /// name (#379 DP4): `disks[].backend_class` from the raw agent-spec
     /// JSON, `None` for a classless disk (NULL = local). A spec without
@@ -2337,6 +2384,38 @@ impl LifecycleService for LifecycleServiceImplementation {
         let node_id = Self::parse_node_id(request.node_id)?;
         let vm_id = Self::parse_vm_id(request.vm_id)?;
 
+        // E07: starting a VM is a new placement of its attached linked NFS
+        // disks. A disabled/unknown export must refuse synchronously before
+        // journaling; unlinked disks keep the legacy path unchanged.
+        let linked_exports: Vec<String> = sqlx::query_scalar(
+            r#"
+            SELECT DISTINCT v.export_ref
+            FROM volume_desired_state vds
+            JOIN volumes v ON v.volume_id = vds.volume_id
+            WHERE vds.attached_vm_id = ?
+              AND v.storage_class = 'nfs'
+              AND v.export_ref IS NOT NULL
+            "#,
+        )
+        .bind(vm_id.as_str())
+        .fetch_all(self.operation_repo.pool())
+        .await
+        .map_err(|e| {
+            ControlPlaneServiceError::Internal(format!(
+                "failed to read linked nfs exports for vm {}: {e}",
+                vm_id.as_str()
+            ))
+        })?;
+        for export_ref in linked_exports {
+            self.ensure_linked_export_resolution(
+                &export_ref,
+                &node_id,
+                "vm start",
+                chv_controlplane_store::ExportResolveMode::Placement,
+            )
+            .await?;
+        }
+
         let (operation_id, desired_generation, _operation_created) = self
             .create_operation_and_emit(
                 "StartVm",
@@ -2756,12 +2835,25 @@ impl LifecycleService for LifecycleServiceImplementation {
             }
             None => (None, None, None),
         };
-        if let Some(node) = capability_node {
+        if let Some(node) = capability_node.as_ref() {
             let storage_class = volume_summary
                 .as_ref()
                 .and_then(|summary| summary.storage_class.as_deref());
-            self.ensure_node_offers_storage_class(&node, storage_class, "volume attach")
+            self.ensure_node_offers_storage_class(node, storage_class, "volume attach")
                 .await?;
+            if let Some(summary) = volume_summary.as_ref() {
+                if summary.storage_class.as_deref() == Some("nfs") {
+                    if let Some(export_ref) = summary.export_ref.as_deref() {
+                        self.ensure_linked_export_resolution(
+                            export_ref,
+                            node,
+                            "volume attach",
+                            chv_controlplane_store::ExportResolveMode::Placement,
+                        )
+                        .await?;
+                    }
+                }
+            }
         }
 
         // #792 review: never write an attachment onto a VM whose delete
@@ -2900,6 +2992,34 @@ impl LifecycleService for LifecycleServiceImplementation {
             // missing volume row: there is no placement evidence to guard.
             None => (None, None),
         };
+
+        // E07: detach resolves existing durable linkage in cleanup mode on the
+        // node that owns the attachment. A disabled export still detaches when
+        // its canonical identity matches; unknown/ambiguous identity and
+        // stale/unavailable facts fail closed before journaling.
+        if let Some(summary) = volume_summary.as_ref() {
+            if summary.storage_class.as_deref() == Some("nfs") {
+                if let Some(export_ref) = summary.export_ref.as_deref() {
+                    let resolution_node = dispatch_node_id
+                        .as_deref()
+                        .and_then(|node| NodeId::new(node).ok())
+                        .or_else(|| {
+                            summary
+                                .node_id
+                                .as_deref()
+                                .and_then(|node| NodeId::new(node).ok())
+                        })
+                        .unwrap_or_else(|| node_id.clone());
+                    self.ensure_linked_export_resolution(
+                        export_ref,
+                        &resolution_node,
+                        "volume detach",
+                        chv_controlplane_store::ExportResolveMode::Cleanup,
+                    )
+                    .await?;
+                }
+            }
+        }
 
         let (operation_id, desired_generation, _operation_created) = self
             .create_operation_and_emit_with_correlation_and_dispatch(

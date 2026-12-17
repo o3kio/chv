@@ -8,6 +8,7 @@ pub mod migrations;
 pub mod nodes;
 pub mod operations;
 pub mod router;
+pub mod storage_exports;
 pub mod stub;
 pub mod tls;
 pub mod version;

@@ -693,6 +693,48 @@ pub(crate) async fn resolve_nfs_mount_record(
         })
 }
 
+/// E07: linked-export counterpart of [`resolve_nfs_mount_record`]. The
+/// registry's canonical `(server, export_path)` identity selects the
+/// target node's `node_nfs_mounts` row; its informational mount path is
+/// never consulted. Errors keep the existing NFS code prefixes.
+async fn resolve_linked_nfs_mount_record(
+    pool: &StorePool,
+    export_ref: &str,
+    node_id: &str,
+    surface: &str,
+    mode: chv_controlplane_store::ExportResolveMode,
+) -> Result<NfsMountRecord, ChvError> {
+    let node = NodeId::new(node_id).map_err(|e| ChvError::Internal {
+        reason: format!("invalid node id on {surface}: {e}"),
+    })?;
+    let resolved = chv_controlplane_store::StorageExportRepository::new(pool.clone())
+        .resolve_for_node_in_mode(export_ref, &node, surface, mode)
+        .await
+        .map_err(|error| {
+            let reason = error.to_string();
+            match error {
+                chv_controlplane_store::ExportResolveError::Store(error) => {
+                    ChvError::Internal {
+                        reason: format!(
+                            "failed to resolve export_ref '{export_ref}' for node {node_id} on {surface}: {error}"
+                        ),
+                    }
+                }
+                _ if reason.trim_start().starts_with("NFS_UID_MISMATCH:") => {
+                    ChvError::AccessDenied {
+                        resource: format!("nfs export for node {node_id}"),
+                        reason,
+                    }
+                }
+                _ => ChvError::InvalidArgument {
+                    field: "export_ref".to_string(),
+                    reason,
+                },
+            }
+        })?;
+    Ok(resolved.mount)
+}
+
 /// How often a supervised legacy copy refreshes its operation row's
 /// `updated_at` so the stuck-operation reaper's age predicates cannot reset a
 /// healthy multi-hour copy (#959 PR 3).
@@ -1130,7 +1172,8 @@ const CLAIM_ACCEPTED_OPERATIONS_SQL: &str = r#"
         (SELECT image_type FROM volumes WHERE volume_id = operations.resource_id) AS volume_image_type,
         (SELECT migratable FROM volumes WHERE volume_id = operations.resource_id) AS volume_migratable,
         (SELECT volume_kind FROM volumes WHERE volume_id = operations.resource_id) AS volume_kind,
-        (SELECT owner_id FROM volumes WHERE volume_id = operations.resource_id) AS volume_owner_id
+        (SELECT owner_id FROM volumes WHERE volume_id = operations.resource_id) AS volume_owner_id,
+        (SELECT export_ref FROM volumes WHERE volume_id = operations.resource_id) AS export_ref
 "#;
 
 /// #1081: retry-claim counterpart of [`CLAIM_ACCEPTED_OPERATIONS_SQL`], with
@@ -1177,7 +1220,8 @@ const CLAIM_RETRY_OPERATIONS_SQL: &str = r#"
         (SELECT image_type FROM volumes WHERE volume_id = operations.resource_id) AS volume_image_type,
         (SELECT migratable FROM volumes WHERE volume_id = operations.resource_id) AS volume_migratable,
         (SELECT volume_kind FROM volumes WHERE volume_id = operations.resource_id) AS volume_kind,
-        (SELECT owner_id FROM volumes WHERE volume_id = operations.resource_id) AS volume_owner_id
+        (SELECT owner_id FROM volumes WHERE volume_id = operations.resource_id) AS volume_owner_id,
+        (SELECT export_ref FROM volumes WHERE volume_id = operations.resource_id) AS export_ref
 "#;
 
 impl Orchestrator {
@@ -3422,18 +3466,33 @@ impl Orchestrator {
         node_id: &str,
         row: &AcceptedOperationRow,
         surface: &str,
+        resolve_mode: chv_controlplane_store::ExportResolveMode,
         requested_capacity_bytes: Option<i64>,
         refuse: impl Fn(String) -> ChvError,
     ) -> Result<Option<AgentNfsSpec>, ChvError> {
         if row.volume_storage_class.as_deref() != Some("nfs") {
             return Ok(None);
         }
-        let record = resolve_nfs_mount_record(&self.pool, node_id, surface)
+        let record = match row.export_ref.as_deref() {
+            Some(export_ref) => resolve_linked_nfs_mount_record(
+                &self.pool,
+                export_ref,
+                node_id,
+                surface,
+                resolve_mode,
+            )
             .await
             .map_err(|error| match error {
                 ChvError::InvalidArgument { reason, .. } => refuse(reason),
                 other => other,
-            })?;
+            })?,
+            None => resolve_nfs_mount_record(&self.pool, node_id, surface)
+                .await
+                .map_err(|error| match error {
+                    ChvError::InvalidArgument { reason, .. } => refuse(reason),
+                    other => other,
+                })?,
+        };
         if let Some(requested_bytes) = requested_capacity_bytes {
             if let Some(refusal) =
                 nfs_capacity_refusal(&row.resource_id, requested_bytes, record.available_bytes)
@@ -3966,9 +4025,22 @@ impl Orchestrator {
                 // lease hint cannot disagree with the dispatch that minted
                 // (or will later share) the volume.
                 let nfs_spec = if row.volume_storage_class.as_deref() == Some("nfs") {
-                    let record =
-                        resolve_nfs_mount_record(&self.pool, node_id, "volume attach dispatch")
-                            .await?;
+                    let record = match row.export_ref.as_deref() {
+                        Some(export_ref) => {
+                            resolve_linked_nfs_mount_record(
+                                &self.pool,
+                                export_ref,
+                                node_id,
+                                "volume attach dispatch",
+                                chv_controlplane_store::ExportResolveMode::Placement,
+                            )
+                            .await?
+                        }
+                        None => {
+                            resolve_nfs_mount_record(&self.pool, node_id, "volume attach dispatch")
+                                .await?
+                        }
+                    };
                     Some(AgentNfsSpec {
                         mount_path: record.mount_path,
                         fsid: record.fsid,
@@ -4017,6 +4089,22 @@ impl Orchestrator {
                     .and_then(|s| s.split(':').next())
                     .unwrap_or(corr);
                 let force = corr.contains("force=true");
+                // E07: detach carries no NFS payload on the wire, but a
+                // linked volume must still prove its export identity can
+                // be resolved before the detach is dispatched. Unlinked
+                // rows keep the pre-E07 detach path byte-for-byte.
+                if row.volume_storage_class.as_deref() == Some("nfs") {
+                    if let Some(export_ref) = row.export_ref.as_deref() {
+                        resolve_linked_nfs_mount_record(
+                            &self.pool,
+                            export_ref,
+                            node_id,
+                            "volume detach dispatch",
+                            chv_controlplane_store::ExportResolveMode::Cleanup,
+                        )
+                        .await?;
+                    }
+                }
                 client
                     .detach_volume(
                         node_id,
@@ -4108,6 +4196,7 @@ impl Orchestrator {
                         node_id,
                         row,
                         "volume create dispatch",
+                        chv_controlplane_store::ExportResolveMode::Placement,
                         Some(capacity),
                         |reason| ChvError::InvalidArgument {
                             field: "nfs".to_string(),
@@ -4336,12 +4425,17 @@ impl Orchestrator {
                     }
                 }
                 let nfs_spec = self
-                    .nfs_dispatch_spec(node_id, row, "volume delete dispatch", None, |reason| {
-                        ChvError::BackendUnavailable {
+                    .nfs_dispatch_spec(
+                        node_id,
+                        row,
+                        "volume delete dispatch",
+                        chv_controlplane_store::ExportResolveMode::Cleanup,
+                        None,
+                        |reason| ChvError::BackendUnavailable {
                             backend: "nfs".to_string(),
                             reason,
-                        }
-                    })
+                        },
+                    )
                     .await?;
                 // R2-2 upgrade/backfill: a volume created or attached before
                 // the agent started recording volume generations has no local
@@ -6845,7 +6939,8 @@ impl Orchestrator {
                 v.capacity_bytes,
                 v.storage_class,
                 v.image_type,
-                v.migratable
+                v.migratable,
+                v.export_ref
             FROM volume_desired_state vds
             JOIN volumes v ON v.volume_id = vds.volume_id
             WHERE vds.attached_vm_id = ?
@@ -6921,20 +7016,35 @@ impl Orchestrator {
             self.kernel_path.clone()
         };
 
-        // E07.2b: an `nfs` disk's export identity comes from the target
-        // node's FRESH facts, re-checked at dispatch (the accept-time gate
-        // may be minutes old). A missing/stale/ineligible report fails the
-        // operation with the gate's code — never a silent local downgrade.
+        // E07.2b/E07: an `nfs` disk's export identity is re-checked at
+        // dispatch (the accept-time gate may be minutes old). A linked
+        // volume resolves through its export_ref; an unlinked volume keeps
+        // the legacy per-node resolution. A missing/stale/ineligible report
+        // fails the operation with the gate's code — never a silent local
+        // downgrade.
         let needs_nfs = volume_rows
             .iter()
             .any(|v| v.storage_class.as_deref() == Some("nfs"));
-        let nfs_record = if needs_nfs {
-            let node_id = nfs_node_override
-                .or(vm_row.target_node_id.as_deref())
-                .ok_or_else(|| ChvError::InvalidArgument {
-                    field: "nfs".to_string(),
-                    reason: format!("vm {vm_id} has an nfs disk but no target node"),
-                })?;
+        let nfs_node_id = if needs_nfs {
+            Some(
+                nfs_node_override
+                    .or(vm_row.target_node_id.as_deref())
+                    .ok_or_else(|| ChvError::InvalidArgument {
+                        field: "nfs".to_string(),
+                        reason: format!("vm {vm_id} has an nfs disk but no target node"),
+                    })?,
+            )
+        } else {
+            None
+        };
+        let has_unlinked_nfs = volume_rows
+            .iter()
+            .any(|v| v.storage_class.as_deref() == Some("nfs") && v.export_ref.is_none());
+        let legacy_nfs_record = if has_unlinked_nfs {
+            let node_id = nfs_node_id.ok_or_else(|| ChvError::InvalidArgument {
+                field: "nfs".to_string(),
+                reason: format!("vm {vm_id} has an nfs disk but no target node"),
+            })?;
             let node = NodeId::new(node_id).map_err(|e| ChvError::Internal {
                 reason: format!("invalid target node id '{node_id}': {e}"),
             })?;
@@ -6974,6 +7084,28 @@ impl Orchestrator {
         } else {
             None
         };
+        let mut linked_nfs_records: std::collections::HashMap<String, NfsMountRecord> =
+            std::collections::HashMap::new();
+        for export_ref in volume_rows
+            .iter()
+            .filter(|v| v.storage_class.as_deref() == Some("nfs"))
+            .filter_map(|v| v.export_ref.as_deref())
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            let node_id = nfs_node_id.ok_or_else(|| ChvError::InvalidArgument {
+                field: "nfs".to_string(),
+                reason: format!("vm {vm_id} has an nfs disk but no target node"),
+            })?;
+            let record = resolve_linked_nfs_mount_record(
+                &self.pool,
+                export_ref,
+                node_id,
+                "vm dispatch",
+                chv_controlplane_store::ExportResolveMode::Placement,
+            )
+            .await?;
+            linked_nfs_records.insert(export_ref.to_string(), record);
+        }
 
         if standby
             && volume_rows
@@ -7002,7 +7134,11 @@ impl Orchestrator {
                 )
                 .map(str::to_string);
                 let nfs = if is_nfs {
-                    nfs_record.as_ref().map(|record| AgentNfsSpec {
+                    let record = match v.export_ref.as_deref() {
+                        Some(export_ref) => linked_nfs_records.get(export_ref),
+                        None => legacy_nfs_record.as_ref(),
+                    };
+                    record.map(|record| AgentNfsSpec {
                         mount_path: record.mount_path.clone(),
                         fsid: record.fsid.clone(),
                         image_type: v.image_type.clone(),
@@ -7400,6 +7536,9 @@ struct AcceptedOperationRow {
     /// provenance and forward it to the agent. NULL for non-volume rows and
     /// for unstamped volumes.
     volume_owner_id: Option<String>,
+    /// E07: portable-export linkage, resolved in the same claim statement.
+    /// NULL selects the legacy per-node mount-path resolver.
+    export_ref: Option<String>,
 }
 
 /// Derive the desired-topology revert for a terminal Attach/Detach failure
@@ -7494,6 +7633,8 @@ struct VolumeDesiredStateRow {
     /// block for an `nfs` disk.
     image_type: String,
     migratable: bool,
+    /// E07: portable-export linkage for this disk (NULL = legacy path).
+    export_ref: Option<String>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -7998,6 +8139,7 @@ mod tests {
             volume_migratable: None,
             volume_kind: None,
             volume_owner_id: None,
+            export_ref: None,
         }
     }
 
@@ -8089,6 +8231,7 @@ mod tests {
             volume_migratable: None,
             volume_kind: None,
             volume_owner_id: None,
+            export_ref: None,
         }
     }
 
@@ -8345,6 +8488,7 @@ mod tests {
             volume_migratable: None,
             volume_kind: None,
             volume_owner_id: None,
+            export_ref: None,
         };
         orchestrator
             .revert_volume_topology_after_failed_dispatch(&row)
@@ -8410,6 +8554,7 @@ mod tests {
             volume_migratable: None,
             volume_kind: None,
             volume_owner_id: None,
+            export_ref: None,
         };
         orchestrator
             .revert_volume_topology_after_failed_dispatch(&row)
@@ -8461,6 +8606,7 @@ mod tests {
             volume_migratable: None,
             volume_kind: None,
             volume_owner_id: None,
+            export_ref: None,
         };
         orchestrator
             .revert_volume_topology_after_failed_dispatch(&row)
@@ -8530,6 +8676,7 @@ mod tests {
             volume_migratable: None,
             volume_kind: None,
             volume_owner_id: None,
+            export_ref: None,
         };
         let applied = orchestrator
             .complete_terminal_and_clear_snapshot_intent(
@@ -8729,6 +8876,7 @@ mod tests {
             volume_migratable: None,
             volume_kind: None,
             volume_owner_id: None,
+            export_ref: None,
         };
         let applied = orchestrator
             .complete_terminal_and_clear_snapshot_intent(
@@ -8817,6 +8965,7 @@ mod tests {
             volume_migratable: None,
             volume_kind: None,
             volume_owner_id: None,
+            export_ref: None,
         };
         orchestrator
             .dispatch_operation(&row)
@@ -9953,6 +10102,7 @@ mod tests {
             volume_migratable: None,
             volume_kind: None,
             volume_owner_id: None,
+            export_ref: None,
         };
         orchestrator
             .mark_stale_generation(
@@ -11068,6 +11218,7 @@ mod tests {
                     volume_kind: Some("disk".into()),
                     storage_class: Some("lvm".into()),
                     owner_id: Some("user-att".into()),
+                    export_ref: None,
                     desired_generation: Generation::new(1),
                     desired_status: None,
                     requested_by: Some("test-user".into()),
@@ -12716,6 +12867,7 @@ mod tests {
             volume_migratable: None,
             volume_kind: None,
             volume_owner_id: None,
+            export_ref: None,
         };
         test_orchestrator(&pool, "/tmp/payload-terminal-{node_id}.sock")
             .fail_missing_dispatch_payload(&row, crate::dispatch_payload::RESIZE_SIZE_PREFIX)
@@ -18916,6 +19068,7 @@ mod tests {
             volume_migratable: None,
             volume_kind: None,
             volume_owner_id: None,
+            export_ref: None,
         };
         orchestrator
             .dispatch_operation(&row)
@@ -26609,6 +26762,858 @@ mod tests {
         assert!(
             !established,
             "an other-VM scalar and a never-dispatched operation cannot establish vm-b"
+        );
+    }
+
+    // ── E07 portable-export dispatch linkage (#893) ──────────────────────
+
+    async fn register_portable_export(
+        pool: &StorePool,
+        export_id: &str,
+        server: &str,
+        export_path: &str,
+        mount_path: &str,
+        enabled: bool,
+    ) {
+        chv_controlplane_store::StorageExportRepository::new(pool.clone())
+            .create(&chv_controlplane_store::StorageExportInput {
+                export_id: export_id.to_string(),
+                server: server.to_string(),
+                export_path: export_path.to_string(),
+                mount_path: Some(mount_path.to_string()),
+                nfs_version: Some("4.1".into()),
+                options: Some("rw,hard".into()),
+                uid: None,
+                gid: None,
+                overcommit_ratio: 1.0,
+                enabled,
+            })
+            .await
+            .expect("register portable export");
+    }
+
+    /// The dispatch-time counterpart of the BFF's accept-time linkage: a
+    /// CreateVolume whose row carries export_ref resolves the node's
+    /// canonical mount observation, not the registry's informational
+    /// mount_path.
+    #[tokio::test]
+    async fn create_volume_linked_export_uses_node_mount_identity() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-cr-linked").await;
+        seed_node_tenant_ready(&pool, "node-cr-linked").await;
+        seed_nfs_facts(
+            &pool,
+            "node-cr-linked",
+            10_000,
+            8_000,
+            chv_common::now_unix_ms(),
+        )
+        .await;
+        sqlx::query(
+            "UPDATE node_nfs_mounts SET mount_path = '/mnt/node-specific' \
+             WHERE node_id = 'node-cr-linked'",
+        )
+        .execute(&pool)
+        .await
+        .expect("distinct node mount path");
+        register_portable_export(
+            &pool,
+            "exp-portable",
+            "10.0.0.5",
+            "/export/chv/",
+            "/mnt/registry-informational",
+            true,
+        )
+        .await;
+        sqlx::query(
+            "INSERT INTO volumes \
+             (volume_id, node_id, display_name, capacity_bytes, storage_class, \
+              image_type, migratable, export_ref) \
+             VALUES ('vol-cr-linked', 'node-cr-linked', 'Vol', 1024, 'nfs', \
+                     'raw', 1, 'exp-portable')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed linked nfs volume");
+        seed_accepted_op(
+            &pool,
+            "op-cr-linked",
+            "Volume",
+            "vol-cr-linked",
+            "CreateVolume",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        spawn_mock_lifecycle_agent(&pattern, "node-cr-linked", agent.clone());
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("tick");
+
+        let calls = agent.create_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "one linked create dispatch: {calls:?}");
+        let spec: serde_json::Value =
+            serde_json::from_slice(&calls[0].volume.as_ref().unwrap().volume_spec_json)
+                .expect("create spec json");
+        assert_eq!(spec["backend_class"], "nfs");
+        assert_eq!(spec["size_bytes"], 1024);
+        assert_eq!(spec["nfs"]["mount_path"], "/mnt/node-specific");
+        assert_eq!(spec["nfs"]["fsid"], "00000000000000ab");
+        assert_ne!(
+            spec["nfs"]["mount_path"], "/mnt/registry-informational",
+            "the registry mount_path is informational, never a dispatch input"
+        );
+        let status: String =
+            sqlx::query_scalar("SELECT status FROM operations WHERE operation_id = 'op-cr-linked'")
+                .fetch_one(&pool)
+                .await
+                .expect("op status");
+        assert_eq!(status, "Succeeded");
+    }
+
+    /// Attach carries the same fresh linked identity as create.
+    #[tokio::test]
+    async fn attach_volume_linked_export_uses_node_mount_identity() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-att-linked").await;
+        seed_node_tenant_ready(&pool, "node-att-linked").await;
+        seed_nfs_facts(
+            &pool,
+            "node-att-linked",
+            10_000,
+            8_000,
+            chv_common::now_unix_ms(),
+        )
+        .await;
+        sqlx::query(
+            "UPDATE node_nfs_mounts SET mount_path = '/mnt/node-attach' \
+             WHERE node_id = 'node-att-linked'",
+        )
+        .execute(&pool)
+        .await
+        .expect("distinct node mount path");
+        register_portable_export(
+            &pool,
+            "exp-portable",
+            "10.0.0.5",
+            "/export/chv/",
+            "/mnt/registry-informational",
+            true,
+        )
+        .await;
+        seed_vm(&pool, "vm-att-linked", "node-att-linked").await;
+        sqlx::query(
+            "INSERT INTO volumes \
+             (volume_id, node_id, display_name, owner_id, capacity_bytes, storage_class, \
+              image_type, migratable, volume_kind, export_ref) \
+             VALUES ('vol-att-linked', 'node-att-linked', 'Vol', 'u-operator', 1024, \
+                     'nfs', 'raw', 1, 'data', 'exp-portable')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed linked nfs volume");
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id, read_only) \
+             VALUES ('vol-att-linked', 1, 'Pending', NULL, 0)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed volume desired state");
+        seed_volume_attachment_op(
+            &pool,
+            "op-att-linked",
+            "AttachVolume",
+            "vol-att-linked",
+            "Accepted",
+            1,
+            Some("node-att-linked"),
+            "vm=vm-att-linked",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        spawn_mock_lifecycle_agent(&pattern, "node-att-linked", agent.clone());
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("tick");
+
+        let calls = agent.attach_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "one linked attach dispatch: {calls:?}");
+        let spec: serde_json::Value =
+            serde_json::from_slice(&calls[0].volume.as_ref().unwrap().volume_spec_json)
+                .expect("attach spec json");
+        assert_eq!(spec["backend_class"], "nfs");
+        assert_eq!(spec["nfs"]["mount_path"], "/mnt/node-attach");
+        let status: String = sqlx::query_scalar(
+            "SELECT status FROM operations WHERE operation_id = 'op-att-linked'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("op status");
+        assert_eq!(status, "Succeeded");
+    }
+
+    /// Detach carries no NFS payload, but a linked row still proves its
+    /// identity at dispatch: an unknown export refuses before the agent
+    /// RPC. The same operation on a NULL-export_ref row would not consult
+    /// the registry.
+    #[tokio::test]
+    async fn detach_volume_linked_export_refuses_before_dispatch_when_unresolvable() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-det-linked").await;
+        seed_vm(&pool, "vm-det-linked", "node-det-linked").await;
+        sqlx::query(
+            "INSERT INTO volumes \
+             (volume_id, node_id, display_name, owner_id, capacity_bytes, storage_class, \
+              image_type, migratable, volume_kind, export_ref) \
+             VALUES ('vol-det-linked', 'node-det-linked', 'Vol', 'u-operator', 1024, \
+                     'nfs', 'raw', 1, 'data', 'exp-missing')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed linked nfs volume");
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id, read_only) \
+             VALUES ('vol-det-linked', 1, 'Attached', 'vm-det-linked', 0)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed volume desired state");
+        seed_volume_attachment_op(
+            &pool,
+            "op-det-linked",
+            "DetachVolume",
+            "vol-det-linked",
+            "Accepted",
+            1,
+            Some("node-det-linked"),
+            "vm=vm-det-linked",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        spawn_mock_lifecycle_agent(&pattern, "node-det-linked", agent.clone());
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("tick");
+
+        assert!(
+            agent.detach_calls.lock().unwrap().is_empty(),
+            "an unresolvable linked export must refuse before the agent RPC"
+        );
+        let (_, _, error_message, _, _, _) = op_row(&pool, "op-det-linked").await;
+        assert!(
+            error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("NFS_EXPORT_UNKNOWN"),
+            "the linked refusal must carry the registry code: {error_message:?}"
+        );
+    }
+
+    /// Delete uses the same linked resolver for its destroy carrier.
+    #[tokio::test]
+    async fn delete_volume_linked_export_refuses_before_dispatch_when_unresolvable() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-del-linked").await;
+        sqlx::query(
+            "INSERT INTO volumes \
+             (volume_id, node_id, display_name, owner_id, capacity_bytes, storage_class, \
+              image_type, migratable, volume_kind, export_ref) \
+             VALUES ('vol-del-linked', 'node-del-linked', 'Vol', 'u-operator', 1024, \
+                     'nfs', 'raw', 1, 'data', 'exp-missing')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed linked nfs volume");
+        seed_accepted_op(
+            &pool,
+            "op-del-linked",
+            "Volume",
+            "vol-del-linked",
+            "DeleteVolume",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        spawn_mock_lifecycle_agent(&pattern, "node-del-linked", agent.clone());
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("tick");
+
+        assert!(
+            agent.delete_calls.lock().unwrap().is_empty(),
+            "an unresolvable linked export must refuse before the destroy RPC"
+        );
+        let (_, _, error_message, _, _, _) = op_row(&pool, "op-del-linked").await;
+        assert!(
+            error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("NFS_EXPORT_UNKNOWN"),
+            "the linked refusal must carry the registry code: {error_message:?}"
+        );
+    }
+
+    /// VM-spec assembly resolves each linked disk through the registry and
+    /// uses the target node's actual mount path, while preserving the
+    /// existing AgentNfsSpec shape.
+    #[tokio::test]
+    async fn build_agent_vm_spec_linked_nfs_uses_node_mount_identity() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-vm-linked").await;
+        seed_node_tenant_ready(&pool, "node-vm-linked").await;
+        seed_nfs_facts(
+            &pool,
+            "node-vm-linked",
+            10_000,
+            8_000,
+            chv_common::now_unix_ms(),
+        )
+        .await;
+        sqlx::query(
+            "UPDATE node_nfs_mounts SET mount_path = '/mnt/node-vm' \
+             WHERE node_id = 'node-vm-linked'",
+        )
+        .execute(&pool)
+        .await
+        .expect("distinct node mount path");
+        register_portable_export(
+            &pool,
+            "exp-portable",
+            "10.0.0.5",
+            "/export/chv/",
+            "/mnt/registry-informational",
+            true,
+        )
+        .await;
+        seed_vm(&pool, "vm-linked-spec", "node-vm-linked").await;
+        sqlx::query(
+            "INSERT INTO volumes \
+             (volume_id, node_id, display_name, owner_id, capacity_bytes, storage_class, \
+              image_type, migratable, export_ref) \
+             VALUES ('vol-vm-linked', 'node-vm-linked', 'Vol', 'u-operator', 1024, \
+                     'nfs', 'raw', 1, 'exp-portable')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed linked nfs volume");
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id, read_only) \
+             VALUES ('vol-vm-linked', 1, 'Attached', 'vm-linked-spec', 0)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed attachment");
+
+        let orchestrator = test_orchestrator(&pool, "");
+        let spec: serde_json::Value = serde_json::from_str(
+            &orchestrator
+                .build_agent_vm_spec("vm-linked-spec")
+                .await
+                .unwrap(),
+        )
+        .expect("vm spec json");
+        let disk = spec["disks"]
+            .as_array()
+            .expect("disks")
+            .iter()
+            .find(|disk| disk["volume_id"] == "vol-vm-linked")
+            .expect("linked disk");
+        assert_eq!(disk["backend_class"], "nfs");
+        assert_eq!(disk["nfs"]["mount_path"], "/mnt/node-vm");
+        assert_eq!(disk["nfs"]["fsid"], "00000000000000ab");
+        assert_ne!(disk["nfs"]["mount_path"], "/mnt/registry-informational");
+    }
+
+    /// E07 BLOCKER 4: cleanup (detach/delete) resolves a disabled export whose
+    /// canonical identity still matches the node's fresh observation, instead
+    /// of stranding the durable linkage after an admin disable.
+    #[tokio::test]
+    async fn detach_volume_linked_export_allows_disabled_export_with_matching_identity() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-det-disabled").await;
+        seed_node_tenant_ready(&pool, "node-det-disabled").await;
+        seed_nfs_facts(
+            &pool,
+            "node-det-disabled",
+            10_000,
+            8_000,
+            chv_common::now_unix_ms(),
+        )
+        .await;
+        register_portable_export(
+            &pool,
+            "exp-disabled",
+            "10.0.0.5",
+            "/export/chv/",
+            "/mnt/registry-informational",
+            false,
+        )
+        .await;
+        seed_vm(&pool, "vm-det-disabled", "node-det-disabled").await;
+        sqlx::query(
+            "INSERT INTO volumes \
+             (volume_id, node_id, display_name, owner_id, capacity_bytes, storage_class, \
+              image_type, migratable, volume_kind, export_ref) \
+             VALUES ('vol-det-disabled', 'node-det-disabled', 'Vol', 'u-operator', 1024, \
+                     'nfs', 'raw', 1, 'data', 'exp-disabled')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed linked nfs volume");
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id, read_only) \
+             VALUES ('vol-det-disabled', 1, 'Attached', 'vm-det-disabled', 0)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed volume desired state");
+        seed_volume_attachment_op(
+            &pool,
+            "op-det-disabled",
+            "DetachVolume",
+            "vol-det-disabled",
+            "Accepted",
+            1,
+            Some("node-det-disabled"),
+            "vm=vm-det-disabled",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        spawn_mock_lifecycle_agent(&pattern, "node-det-disabled", agent.clone());
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("tick");
+
+        assert_eq!(
+            agent.detach_calls.lock().unwrap().len(),
+            1,
+            "disabled export with unchanged canonical identity must still detach"
+        );
+        let status: String = sqlx::query_scalar(
+            "SELECT status FROM operations WHERE operation_id = 'op-det-disabled'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("op status");
+        assert_eq!(status, "Succeeded");
+    }
+
+    #[tokio::test]
+    async fn delete_volume_linked_export_allows_disabled_export_with_matching_identity() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-del-disabled").await;
+        seed_node_tenant_ready(&pool, "node-del-disabled").await;
+        seed_nfs_facts(
+            &pool,
+            "node-del-disabled",
+            10_000,
+            8_000,
+            chv_common::now_unix_ms(),
+        )
+        .await;
+        register_portable_export(
+            &pool,
+            "exp-disabled",
+            "10.0.0.5",
+            "/export/chv/",
+            "/mnt/registry-informational",
+            false,
+        )
+        .await;
+        sqlx::query(
+            "INSERT INTO volumes \
+             (volume_id, node_id, display_name, owner_id, capacity_bytes, storage_class, \
+              image_type, migratable, volume_kind, export_ref) \
+             VALUES ('vol-del-disabled', 'node-del-disabled', 'Vol', 'u-operator', 1024, \
+                     'nfs', 'raw', 1, 'data', 'exp-disabled')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed linked nfs volume");
+        seed_accepted_op(
+            &pool,
+            "op-del-disabled",
+            "Volume",
+            "vol-del-disabled",
+            "DeleteVolume",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        spawn_mock_lifecycle_agent(&pattern, "node-del-disabled", agent.clone());
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("tick");
+
+        assert_eq!(
+            agent.delete_calls.lock().unwrap().len(),
+            1,
+            "disabled export with unchanged canonical identity must still delete"
+        );
+        let status: String = sqlx::query_scalar(
+            "SELECT status FROM operations WHERE operation_id = 'op-del-disabled'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("op status");
+        assert_eq!(status, "Succeeded");
+    }
+
+    /// A disabled (or enabled) export whose canonical identity is ambiguous
+    /// must never let a destructive cleanup silently pick one of the twins.
+    #[tokio::test]
+    async fn detach_volume_linked_export_refuses_ambiguous_identity_before_dispatch() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-det-amb").await;
+        seed_node_tenant_ready(&pool, "node-det-amb").await;
+        seed_nfs_facts(
+            &pool,
+            "node-det-amb",
+            10_000,
+            8_000,
+            chv_common::now_unix_ms(),
+        )
+        .await;
+        register_portable_export(
+            &pool,
+            "exp-amb",
+            "10.0.0.5",
+            "/export/chv",
+            "/mnt/registry",
+            false,
+        )
+        .await;
+        sqlx::query(
+            "INSERT INTO exports (export_id, server, export_path, enabled) \
+             VALUES ('exp-twin', '10.0.0.5', '/export/chv/', 0)",
+        )
+        .execute(&pool)
+        .await
+        .expect("ambiguous twin");
+        seed_vm(&pool, "vm-det-amb", "node-det-amb").await;
+        sqlx::query(
+            "INSERT INTO volumes \
+             (volume_id, node_id, display_name, owner_id, capacity_bytes, storage_class, \
+              image_type, migratable, volume_kind, export_ref) \
+             VALUES ('vol-det-amb', 'node-det-amb', 'Vol', 'u-operator', 1024, \
+                     'nfs', 'raw', 1, 'data', 'exp-amb')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed linked nfs volume");
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id, read_only) \
+             VALUES ('vol-det-amb', 1, 'Attached', 'vm-det-amb', 0)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed volume desired state");
+        seed_volume_attachment_op(
+            &pool,
+            "op-det-amb",
+            "DetachVolume",
+            "vol-det-amb",
+            "Accepted",
+            1,
+            Some("node-det-amb"),
+            "vm=vm-det-amb",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        spawn_mock_lifecycle_agent(&pattern, "node-det-amb", agent.clone());
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("tick");
+
+        assert!(
+            agent.detach_calls.lock().unwrap().is_empty(),
+            "ambiguous identity must refuse before the detach RPC"
+        );
+        let (_, _, error_message, _, _, _) = op_row(&pool, "op-det-amb").await;
+        assert!(
+            error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("NFS_EXPORT_IDENTITY_MISMATCH"),
+            "expected identity mismatch refusal: {error_message:?}"
+        );
+    }
+
+    /// Placement paths (create, attach, VM-spec) refuse a disabled export even
+    /// though cleanup on the same facts succeeds.
+    #[tokio::test]
+    async fn create_volume_linked_export_refuses_after_disable_before_dispatch() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-cr-disabled").await;
+        seed_node_tenant_ready(&pool, "node-cr-disabled").await;
+        seed_nfs_facts(
+            &pool,
+            "node-cr-disabled",
+            10_000,
+            8_000,
+            chv_common::now_unix_ms(),
+        )
+        .await;
+        register_portable_export(
+            &pool,
+            "exp-disabled",
+            "10.0.0.5",
+            "/export/chv/",
+            "/mnt/registry-informational",
+            false,
+        )
+        .await;
+        sqlx::query(
+            "INSERT INTO volumes \
+             (volume_id, node_id, display_name, capacity_bytes, storage_class, \
+              image_type, migratable, export_ref) \
+             VALUES ('vol-cr-disabled', 'node-cr-disabled', 'Vol', 1024, 'nfs', \
+                     'raw', 1, 'exp-disabled')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed linked nfs volume");
+        seed_accepted_op(
+            &pool,
+            "op-cr-disabled",
+            "Volume",
+            "vol-cr-disabled",
+            "CreateVolume",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        spawn_mock_lifecycle_agent(&pattern, "node-cr-disabled", agent.clone());
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("tick");
+
+        assert!(
+            agent.create_calls.lock().unwrap().is_empty(),
+            "placement create must refuse a disabled export before the agent RPC"
+        );
+        let (_, _, error_message, _, _, _) = op_row(&pool, "op-cr-disabled").await;
+        assert!(
+            error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("NFS_EXPORT_DISABLED"),
+            "expected disabled refusal: {error_message:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn attach_volume_linked_export_refuses_after_disable_before_dispatch() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-att-disabled").await;
+        seed_node_tenant_ready(&pool, "node-att-disabled").await;
+        seed_nfs_facts(
+            &pool,
+            "node-att-disabled",
+            10_000,
+            8_000,
+            chv_common::now_unix_ms(),
+        )
+        .await;
+        register_portable_export(
+            &pool,
+            "exp-disabled",
+            "10.0.0.5",
+            "/export/chv/",
+            "/mnt/registry-informational",
+            false,
+        )
+        .await;
+        seed_vm(&pool, "vm-att-disabled", "node-att-disabled").await;
+        sqlx::query(
+            "INSERT INTO volumes \
+             (volume_id, node_id, display_name, owner_id, capacity_bytes, storage_class, \
+              image_type, migratable, volume_kind, export_ref) \
+             VALUES ('vol-att-disabled', 'node-att-disabled', 'Vol', 'u-operator', 1024, \
+                     'nfs', 'raw', 1, 'data', 'exp-disabled')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed linked nfs volume");
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id, read_only) \
+             VALUES ('vol-att-disabled', 1, 'Pending', NULL, 0)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed volume desired state");
+        seed_volume_attachment_op(
+            &pool,
+            "op-att-disabled",
+            "AttachVolume",
+            "vol-att-disabled",
+            "Accepted",
+            1,
+            Some("node-att-disabled"),
+            "vm=vm-att-disabled",
+            "2026-01-01T00:00:00Z",
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = mock_lifecycle_agent();
+        spawn_mock_lifecycle_agent(&pattern, "node-att-disabled", agent.clone());
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("tick");
+
+        assert!(
+            agent.attach_calls.lock().unwrap().is_empty(),
+            "placement attach must refuse a disabled export before the agent RPC"
+        );
+        let (_, _, error_message, _, _, _) = op_row(&pool, "op-att-disabled").await;
+        assert!(
+            error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("NFS_EXPORT_DISABLED"),
+            "expected disabled refusal: {error_message:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn build_agent_vm_spec_linked_nfs_refuses_after_disable() {
+        let pool = create_test_pool().await;
+        seed_node(&pool, "node-vm-disabled").await;
+        seed_node_tenant_ready(&pool, "node-vm-disabled").await;
+        seed_nfs_facts(
+            &pool,
+            "node-vm-disabled",
+            10_000,
+            8_000,
+            chv_common::now_unix_ms(),
+        )
+        .await;
+        register_portable_export(
+            &pool,
+            "exp-disabled",
+            "10.0.0.5",
+            "/export/chv/",
+            "/mnt/registry-informational",
+            false,
+        )
+        .await;
+        seed_vm(&pool, "vm-mounted-disabled", "node-vm-disabled").await;
+        sqlx::query(
+            "INSERT INTO volumes \
+             (volume_id, node_id, display_name, owner_id, capacity_bytes, storage_class, \
+              image_type, migratable, export_ref) \
+             VALUES ('vol-vm-disabled', 'node-vm-disabled', 'Vol', 'u-operator', 1024, \
+                     'nfs', 'raw', 1, 'exp-disabled')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed linked nfs volume");
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id, read_only) \
+             VALUES ('vol-vm-disabled', 1, 'Attached', 'vm-mounted-disabled', 0)",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed attachment");
+
+        let error = test_orchestrator(&pool, "")
+            .build_agent_vm_spec("vm-mounted-disabled")
+            .await
+            .expect_err("VM-spec placement must refuse a disabled linked export");
+        assert!(
+            error.to_string().contains("NFS_EXPORT_DISABLED"),
+            "expected disabled refusal, got: {error}"
         );
     }
 }

@@ -45,7 +45,8 @@ use chv_controlplane_store::{
     AlertRepository, AlertRuleRepository, ApplyRunRepository, BackupRepository,
     DesiredStateRepository, DriftReportRepository, EventRepository, ImageRepository,
     NetworkRepository, NfsMountInput, NfsMountRepository, NfsMountStatus, NodeRepository,
-    NotificationOutboxRepository, ObservedStateRepository, OperationRepository, TopologyRepository,
+    NotificationOutboxRepository, ObservedStateRepository, OperationRepository, StorageExportInput,
+    StorageExportRepository, TopologyRepository,
 };
 use chv_webui_bff::auth::Claims;
 use chv_webui_bff::mutations::MutationService;
@@ -1149,4 +1150,195 @@ async fn requires_authentication_and_operator_role() {
         .await
         .unwrap();
     assert_eq!(volumes, 1, "only the admin create journaled a volume");
+}
+
+// ─────────────────────────────────────────────────────────────────────
+// E07 portable-export linkage (#893)
+// ─────────────────────────────────────────────────────────────────────
+
+async fn register_export(state: &AppState, export_id: &str, enabled: bool) {
+    StorageExportRepository::new(state.pool.clone())
+        .create(&StorageExportInput {
+            export_id: export_id.to_string(),
+            server: "10.0.0.5".into(),
+            export_path: "/export/chv/".into(),
+            // Deliberately NOT the node's mount path. The resolver must use
+            // canonical identity, not this informational field.
+            mount_path: Some("/mnt/registry-informational".into()),
+            nfs_version: Some("4.1".into()),
+            options: Some("rw,hard".into()),
+            uid: Some(9_001),
+            gid: Some(9_002),
+            overcommit_ratio: 1.0,
+            enabled,
+        })
+        .await
+        .expect("register portable export");
+}
+
+async fn volume_export_ref(state: &AppState, volume_id: &str) -> Option<String> {
+    sqlx::query_scalar("SELECT export_ref FROM volumes WHERE volume_id = ?")
+        .bind(volume_id)
+        .fetch_one(&state.pool)
+        .await
+        .expect("read volume export_ref")
+}
+
+#[tokio::test]
+async fn nfs_export_ref_links_volume_and_ignores_registry_mount_path() {
+    let state = build_state().await;
+    seed_node_inventory(&state, "n-nfs", &["nfs"], None).await;
+    seed_fresh_nfs_facts(&state, "n-nfs").await;
+    register_export(&state, "exp-portable", true).await;
+
+    let (status, body) = create(
+        &state,
+        r#"{"name":"data-linked","node_id":"n-nfs","capacity_bytes":1048576,"storage_class":"nfs","export_ref":"exp-portable"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "linked create body: {body}");
+    let volume_id = body["volume_id"].as_str().expect("volume_id");
+    assert_eq!(
+        volume_export_ref(&state, volume_id).await.as_deref(),
+        Some("exp-portable"),
+        "the durable row must carry the explicit linkage"
+    );
+
+    // Blank and omitted values preserve the legacy NULL shape.
+    for (name, suffix) in [
+        ("data-blank", r#","export_ref":"   ""#),
+        ("data-omitted", ""),
+    ] {
+        let payload = format!(
+            r#"{{"name":"{name}","node_id":"n-nfs","capacity_bytes":1048576,"storage_class":"nfs"{suffix}}}"#
+        );
+        let (status, body) = create(&state, &payload).await;
+        assert_eq!(status, StatusCode::OK, "{name} create body: {body}");
+        let volume_id = body["volume_id"].as_str().expect("volume_id");
+        assert_eq!(
+            volume_export_ref(&state, volume_id).await,
+            None,
+            "{name} must stay on legacy dispatch"
+        );
+    }
+}
+
+#[tokio::test]
+async fn ambiguous_export_identity_is_conflict_with_zero_journaling() {
+    let state = build_state().await;
+    seed_node_inventory(&state, "n-nfs", &["nfs"], None).await;
+    seed_fresh_nfs_facts(&state, "n-nfs").await;
+    register_export(&state, "exp-portable", true).await;
+
+    // A direct/legacy write can bypass the repository's canonicalization.
+    // The text UNIQUE constraint permits this twin, so the resolver itself
+    // must fail closed instead of choosing one export_ref.
+    sqlx::query(
+        "INSERT INTO exports (export_id, server, export_path, enabled) \
+         VALUES ('exp-twin', '10.0.0.5', '/export/chv/', 1)",
+    )
+    .execute(&state.pool)
+    .await
+    .expect("insert canonical-identity twin");
+
+    let (status, body) = create(
+        &state,
+        r#"{"name":"data-ambiguous","node_id":"n-nfs","capacity_bytes":1048576,"storage_class":"nfs","export_ref":"exp-portable"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "ambiguous create: {body}");
+    assert!(
+        body.to_string().contains("NFS_EXPORT_IDENTITY_MISMATCH"),
+        "the conflict must carry the stable identity code: {body}"
+    );
+    assert_create_journaled_nothing(&state).await;
+}
+
+#[tokio::test]
+async fn linked_export_ignores_unrelated_same_path_uid_mismatch() {
+    let state = build_state().await;
+    seed_node_inventory(&state, "n-nfs", &["nfs"], None).await;
+    seed_fresh_nfs_facts(&state, "n-nfs").await;
+    register_export(&state, "exp-portable", true).await;
+
+    // Another export happens to be mounted at the same absolute path with a
+    // different numeric owner. The legacy same-path UID gate would refuse
+    // this target; the linked resolver must compare only canonical export
+    // identity and therefore must not inherit that false positive.
+    seed_node_inventory(&state, "n-other", &["nfs"], None).await;
+    NfsMountRepository::new(state.pool.clone())
+        .upsert(&NfsMountInput {
+            node_id: chv_controlplane_types::domain::NodeId::new("n-other").unwrap(),
+            mount_path: "/mnt/chv-shared".into(),
+            export_source: "10.0.0.9:/export/unrelated".into(),
+            fsid: "ffffffffffffffff".into(),
+            fstype: "nfs4".into(),
+            version: "4.1".into(),
+            options: Some("rw,hard".into()),
+            writable: true,
+            sparse_capable: true,
+            uid: Some(1_234),
+            gid: Some(1_235),
+            capacity_bytes: 1 << 30,
+            available_bytes: 1 << 29,
+            validated_unix_ms: chv_common::now_unix_ms(),
+            status: NfsMountStatus::Ok,
+            detail: None,
+        })
+        .await
+        .expect("unrelated same-path export facts");
+
+    let (status, body) = create(
+        &state,
+        r#"{"name":"data-linked-cross-path","node_id":"n-nfs","capacity_bytes":1048576,"storage_class":"nfs","export_ref":"exp-portable"}"#,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "linked create must use canonical identity, not same-path legacy UID comparison: {body}"
+    );
+    let volume_id = body["volume_id"].as_str().expect("volume_id");
+    assert_eq!(
+        volume_export_ref(&state, volume_id).await.as_deref(),
+        Some("exp-portable")
+    );
+}
+
+#[tokio::test]
+async fn nfs_export_ref_refuses_unknown_disabled_and_non_nfs_with_zero_journaling() {
+    let state = build_state().await;
+    seed_node_inventory(&state, "n-nfs", &["nfs"], None).await;
+    seed_fresh_nfs_facts(&state, "n-nfs").await;
+    register_export(&state, "exp-disabled", false).await;
+
+    for (label, payload, expected) in [
+        (
+            "unknown",
+            r#"{"name":"v-unknown","node_id":"n-nfs","capacity_bytes":1024,"storage_class":"nfs","export_ref":"exp-missing"}"#,
+            "NFS_EXPORT_UNKNOWN",
+        ),
+        (
+            "disabled",
+            r#"{"name":"v-disabled","node_id":"n-nfs","capacity_bytes":1024,"storage_class":"nfs","export_ref":"exp-disabled"}"#,
+            "NFS_EXPORT_DISABLED",
+        ),
+        (
+            "non-nfs",
+            r#"{"name":"v-local","node_id":"n-nfs","capacity_bytes":1024,"storage_class":"local","export_ref":"exp-disabled"}"#,
+            "export_ref is only valid",
+        ),
+    ] {
+        let (status, body) = create(&state, payload).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{label} must reject: {body}"
+        );
+        assert!(
+            body.to_string().contains(expected),
+            "{label} must carry {expected}: {body}"
+        );
+        assert_create_journaled_nothing(&state).await;
+    }
 }
