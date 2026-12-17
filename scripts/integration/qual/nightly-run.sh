@@ -34,6 +34,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib.sh
 source "${SCRIPT_DIR}/lib.sh"
 CHV_QUAL_ROOT="${CHV_QUAL_ROOT:-/var/lib/chv-qual}"
+# deploy.sh creates default test dirs and failed-run post-mortem trees here.
+QUAL_DEPLOY_ROOT="${CHV_QUAL_ROOT}/deployments"
 QUAL_ARTIFACT_ROOT="${QUAL_ARTIFACT_ROOT:-${PWD}/qual-artifacts}"
 SCENARIOS=""
 
@@ -84,6 +86,7 @@ if [ -d "$QUAL_ARTIFACT_ROOT" ]; then
     artifact_root_existed=true
 fi
 qual_ensure_root_dir "$CHV_QUAL_ROOT" "qualification root"
+qual_ensure_root_dir "$QUAL_DEPLOY_ROOT" "deployment root"
 qual_ensure_root_dir "$QUAL_ARTIFACT_ROOT" "artifact root"
 if [ "$artifact_root_existed" = true ]; then
     qual_assert_tree_root_owned "$QUAL_ARTIFACT_ROOT" "artifact root"
@@ -140,17 +143,19 @@ fail() {
 # --- Runner hygiene and failure observability ------------------------------
 # The self-hosted runner is dedicated to this lane. A lane that dies
 # mid-scenario can leave chv daemons/VMMs holding 8443/8080/9100-9103 and
-# /tmp/chv-qual-* trees behind; the next lane then fails for reasons that
-# have nothing to do with the candidate ("Address already in use", CP→agent
-# auth against a stale process). Sweep before preflight, scoped by argv[0]
-# and the qualification roots so nothing else on the host is touched.
-qual_daemon_pattern="(^|/)(cloud-hypervisor|chv-controlplane|chv-agent|chv-stord|chv-nwd)( |\$).*(/tmp/chv-qual-|${CHV_QUAL_ROOT})"
+# deployment trees under ${CHV_QUAL_ROOT}/deployments behind; the next lane
+# then fails for reasons that have nothing to do with the candidate ("Address
+# already in use", CP→agent auth against a stale process). Sweep before
+# preflight, scoped by argv[0] and the qualification roots so nothing else on
+# the host is touched. /tmp is not a qualification root: its only remaining
+# use is the short-lived firmware/guest staging dirs.
+qual_daemon_pattern="(^|/)(cloud-hypervisor|chv-controlplane|chv-agent|chv-stord|chv-nwd)( |\$).*${CHV_QUAL_ROOT}"
 qual_harness_pattern='(^|/)(nightly-run|deploy)\.sh( |$)|(^| )\./m4\.[0-9][^ ]*\.sh( |$)'
 
 # Kill orphaned HARNESS scripts, not just their daemons. A canceled workflow
 # does not reap the self-hosted job's children: an orphaned nightly-run.sh
-# keeps iterating scenarios and starts a *new* stack (new /tmp/chv-qual-*
-# dir) after the daemon sweep — observed in run 41905691606 as a fresh
+# keeps iterating scenarios and starts a *new* stack (a new deployment tree)
+# after the daemon sweep — observed in run 41905691606 as a fresh
 # control plane holding :9103 two minutes after the sweep had passed. Match
 # the qualification scripts by argv (absolute path for nightly-run/deploy,
 # `./m4.N-*.sh` for scenario children) and by the qual script cwd, and
@@ -204,11 +209,25 @@ sweep_stale_qual_state() {
     pkill -9 -f "$qual_daemon_pattern" 2>/dev/null || true
     sleep 1
     # Only the throwaway trees: the persistent root holds staged binaries,
-    # firmware, and guest images and must survive. Never touch the artifact
-    # root, even when a manual invocation puts it under /tmp.
+    # firmware, and guest images and must survive. Default deployment and
+    # failed-run trees live under the validated root-owned deployment root.
+    # Never touch the artifact root, even when a manual invocation puts it
+    # under the deployment root. Both sweeps are restricted to real,
+    # non-symlink, root-owned, exactly-0700 directories; anything else is left
+    # for inspection rather than recursively removed. The documented /tmp
+    # exception is limited to the short-lived firmware/guest staging dirs; no
+    # /tmp path is ever treated as failed-test evidence.
     local d
-    for d in /tmp/chv-qual-*; do
-        [ -d "$d" ] || continue
+    for d in "${QUAL_DEPLOY_ROOT}"/chv-qual-*; do
+        [ -d "$d" ] && [ ! -L "$d" ] || continue
+        [ "$(stat -c '%u:%a' "$d" 2>/dev/null)" = "0:700" ] || continue
+        case "${QUAL_ARTIFACT_ROOT}/" in "$d"/*) continue ;; esac
+        case "$d/" in "${QUAL_ARTIFACT_ROOT}"/*) continue ;; esac
+        rm -rf -- "$d"
+    done
+    for d in /tmp/chv-qual-fw.* /tmp/chv-qual-guest.*; do
+        [ -d "$d" ] && [ ! -L "$d" ] || continue
+        [ "$(stat -c '%u:%a' "$d" 2>/dev/null)" = "0:700" ] || continue
         case "${QUAL_ARTIFACT_ROOT}/" in "$d"/*) continue ;; esac
         case "$d/" in "${QUAL_ARTIFACT_ROOT}"/*) continue ;; esac
         rm -rf -- "$d"
@@ -321,20 +340,25 @@ snapshot_host_state() {
     } > "$out" 2>&1
 }
 
-# Only root-owned, exactly-0700 directory entries under sticky /tmp are
-# candidates. A chv-supplied `/tmp/chv-qual-failed-*` (or a symlink, or a
-# root-owned dir with extra access) is never read or copied as root. This is
+# Only root-owned, exactly-0700 directory entries directly under the
+# validated root-owned deployment root are candidates. A chv-supplied tree
+# cannot appear there; the per-entry owner/mode filter and `-type d` (which
+# does not follow symlinks) remain as defence in depth. Nothing under the
+# chv-writable /tmp namespace is ever treated as failed-test evidence. This is
 # the same filter used for the before/after snapshots.
 list_failed_dirs() {
-    find /tmp -maxdepth 1 -type d -name 'chv-qual-failed-*' \
+    local root="${QUAL_DEPLOY_ROOT:-${CHV_QUAL_ROOT:-/var/lib/chv-qual}/deployments}"
+    [ -d "$root" ] || return 0
+    find "$root" -maxdepth 1 -type d -name 'chv-qual-failed-*' \
         -user 0 -perm 0700 -printf '%p\n' 2>/dev/null
 }
 
 # Copy the log/state files from each NEWLY preserved failed test tree into the
-# uploaded artifact. The deploy teardown keeps those trees on the runner for
-# post-mortem, but the workflow artifact only carries QUAL_ARTIFACT_ROOT, so
-# without this the per-VM console and daemon logs that explain a boot or
-# volume failure never leave the runner. Text files only, capped per file.
+# uploaded artifact. The deploy teardown keeps those trees under the
+# root-owned deployment root for post-mortem, but the workflow artifact only
+# carries QUAL_ARTIFACT_ROOT, so without this the per-VM console and daemon
+# logs that explain a boot or volume failure never leave the runner. Text
+# files only, capped per file.
 #
 # The selector below is an allowlist of non-secret diagnostics. `deployment.map`
 # (ADMIN_PASSWORD) and `*.toml` (shared JWT secret) are deliberately absent.

@@ -26,7 +26,8 @@
 #   --binary-dir DIR   staged binaries (default: /var/lib/chv-qual/bin —
 #                      produced by env-preflight.sh --stage-binaries; must be a
 #                      root-owned tree with no chv/group/other-writable ancestor)
-#   --test-dir DIR     deployment dir (default: mktemp /tmp/chv-qual-XXXXXX;
+#   --test-dir DIR     deployment dir (default: an atomically-created 0700
+#                      directory under ${CHV_QUAL_ROOT}/deployments;
 #                      an existing non-empty DIR is refused)
 #   --reuse-test-dir   allow --test-dir DIR to be non-empty (enrollment
 #                      evidence must still have been minted by this run)
@@ -53,6 +54,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/lib.sh"
 
 CHV_QUAL_ROOT="${CHV_QUAL_ROOT:-/var/lib/chv-qual}"
+# Default per-deployment test dirs and failed-run preservation live under the
+# validated root-owned qualification root, never under chv-writable /tmp.
+QUAL_DEPLOY_ROOT="${CHV_QUAL_ROOT}/deployments"
 BINARY_DIR="${CHV_QUAL_ROOT}/bin"
 # Per-service log level for the generated configs (default: info — the
 # evidence shape). CHV_QUAL_LOG_LEVEL=debug is the diagnosis shape: the
@@ -237,13 +241,18 @@ case "$run_now_ns" in
     *) RUN_START_MS="$(( run_now_ns / 1000000 ))" ;;
 esac
 
+# The deployment root holds both the default test dirs and their failed-run
+# post-mortem copies. Validate/create it before any root write; mktemp then
+# creates the leaf atomically. This must not be /tmp: the nwd baseline under
+# TEST_DIR is created through qual_ensure_root_dir, whose strict ancestor walk
+# rejects /tmp (mode 1777) and would abort the deployment before any scenario.
+qual_ensure_root_dir "$QUAL_DEPLOY_ROOT" "deployment root" 0755
 if [ -z "$TEST_DIR" ]; then
-    # mktemp gives us an atomically-created unique 0700 directory under the
-    # root-owned sticky /tmp. The sticky bit prevents another user from
-    # replacing this root-owned entry; assert/re-assert the leaf without
-    # rejecting /tmp itself (a caller-supplied test dir is checked strictly
-    # below, including --reuse-test-dir).
-    TEST_DIR="$(mktemp -d /tmp/chv-qual-XXXXXX)"
+    # mktemp gives us an atomically-created unique 0700 leaf under the
+    # already-validated root-owned deployment root. Assert/re-assert the leaf
+    # (a caller-supplied test dir is checked strictly below, including
+    # --reuse-test-dir).
+    TEST_DIR="$(mktemp -d "${QUAL_DEPLOY_ROOT}/chv-qual-XXXXXX")"
     qual_assert_private_dir "$TEST_DIR" "test directory" 0700
 else
     # Issue #1033: a custom --test-dir may be chv-owned or sit under a
@@ -558,9 +567,11 @@ cleanup() {
     fi
 
     # Keep the test dir for post-mortem if anything failed; remove on success.
+    # Failed trees stay inside the root-owned deployment root: nightly-run.sh
+    # discovers them there, and nothing under chv-writable /tmp is trusted.
     if [ "${QUAL_ERRORS}" -gt 0 ]; then
         local kept
-        kept="/tmp/chv-qual-failed-$(basename "$TEST_DIR")"
+        kept="${QUAL_DEPLOY_ROOT}/chv-qual-failed-$(basename "$TEST_DIR")"
         if [ -e "$kept" ] || [ -L "$kept" ]; then
             qual_error "teardown: refusing pre-existing failed-test destination ${kept}; leaving the test dir at ${TEST_DIR}"
             kept="$TEST_DIR"

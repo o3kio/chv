@@ -589,12 +589,13 @@ qual_ensure_root_dir() {
 }
 
 # qual_assert_private_dir DIR [LABEL] [MODE] — assert/re-assert a directory
-# that was created atomically by mktemp (default 0700) under a trusted sticky
-# parent such as /tmp. Unlike qual_ensure_root_dir this does not walk
-# ancestors: /tmp is root-owned but 1777, and the sticky bit prevents another
-# user from replacing a root-owned entry, so the freshly-created unique leaf is
-# safe. Used only for deploy's default mktemp test dir; caller-supplied paths
-# must go through qual_check_path + qual_ensure_root_dir.
+# that was created atomically by mktemp (default 0700) in a parent the caller
+# has already validated. Unlike qual_ensure_root_dir this does not walk
+# ancestors, so it is only safe for a freshly-created unique leaf: deploy's
+# default test dir under the root-owned ${CHV_QUAL_ROOT}/deployments tree.
+# The deployment root must be created/validated first with
+# qual_ensure_root_dir; caller-supplied paths must go through qual_check_path
+# + qual_ensure_root_dir.
 qual_assert_private_dir() {
     local dir="$1" label="${2:-private directory}" mode="${3:-0700}"
     local want_mode uid gid actual_mode type

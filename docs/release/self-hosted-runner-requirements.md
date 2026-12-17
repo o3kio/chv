@@ -259,8 +259,42 @@ from the preflight log.
 `--binary-dir`, `--test-dir`, `--evidence-dir`, `--dump`, and
 `QUAL_ARTIFACT_ROOT` still work when they point at a root-owned path. An
 override under a writable ancestor (for example `/tmp`) is refused because root
-writes or executes from it; the only `/tmp` exception is the unique `0700`
-directory created atomically by `mktemp` for the default deploy test dir.
+writes or executes from it. Default deployment test dirs are created
+atomically as root-owned `0700` directories under
+`${CHV_QUAL_ROOT}/deployments`, and failed-run post-mortem trees are preserved
+in that same validated root-owned tree; the nightly lane discovers them only
+there. No legacy `/tmp/chv-qual-failed-*` discovery or preservation is
+retained. For root-run deployment/test state, the only remaining `/tmp`
+exception is the unique root-only `0700` firmware staging directory created
+atomically by `mktemp`. Preflight separately keeps its short-lived, root-only
+`mktemp` download staging for the cloud-hypervisor binary, firmware temp, and
+guest image; those artifacts are digest-verified before root use and are not
+deployment or failed-run state.
+
+#### One-time cleanup of pre-change `/tmp` deployments
+
+The nightly stale-process sweep deliberately no longer matches
+`/tmp/chv-qual-*`: those pathnames are in a `chv`-writable namespace, so an
+automated `pkill -f` against them is not a safe trust boundary. A runner that
+executed the old harness may still have root-owned VMMs (or other daemons)
+whose argv references such a directory. Before the first fixed nightly run,
+inspect them manually:
+
+```bash
+pgrep -a -u 0 -f '(^|/)(cloud-hypervisor|chv-controlplane|chv-agent|chv-stord|chv-nwd)( |$).*/tmp/chv-qual-'
+```
+
+Verify that each listed PID belongs to an abandoned qualification deployment,
+then terminate those PIDs explicitly (`sudo kill <pid> ...`); do not use a
+broad `pkill -f '/tmp/chv-qual-*'`. After the processes are gone, stale
+root-owned directories can be listed for review with:
+
+```bash
+sudo find /tmp -maxdepth 1 -type d -name 'chv-qual-*' -user 0 -perm 0700 -print
+```
+
+Remove only exact paths you have verified. The fixed harness never discovers
+or preserves failed-test evidence from these legacy paths.
 
 ## Test User Expectations
 

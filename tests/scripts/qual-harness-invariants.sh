@@ -176,6 +176,53 @@ grep -q '^sweep_orphaned_harness()' "$nightly" \
 grep -q '^    sweep_orphaned_harness$' "$nightly" \
     && pass "the orphaned-harness sweep runs inside the stale-state sweep" \
     || fail "orphaned-harness sweep is not invoked"
+
+# The stale-tree sweep must stay scoped to the validated deployment root and
+# the two documented /tmp staging prefixes. Reverting to a broad
+# /tmp/chv-qual-* sweep would trust chv-writable pathnames again.
+sweep_fn="$(sed -n '/^sweep_stale_qual_state()/,/^}/p' "$nightly")"
+deploy_sweep="$(printf '%s\n' "$sweep_fn" \
+    | sed -n '/for d in "${QUAL_DEPLOY_ROOT}"\/chv-qual-\*; do/,/^[[:space:]]*done$/p')"
+tmp_sweep="$(printf '%s\n' "$sweep_fn" \
+    | sed -n '/for d in \/tmp\/chv-qual-fw\.\* \/tmp\/chv-qual-guest\.\*; do/,/^[[:space:]]*done$/p')"
+if [ -n "$sweep_fn" ] && [ -n "$deploy_sweep" ] && [ -n "$tmp_sweep" ]; then
+    pass "nightly stale-tree sweep has separate deployment-root and /tmp staging loops"
+else
+    fail "nightly stale-tree sweep lost the deployment-root or restricted /tmp loop"
+fi
+if printf '%s\n' "$sweep_fn" | grep -qF 'for d in /tmp/chv-qual-*'; then
+    fail "nightly still has a broad /tmp/chv-qual-* stale-tree sweep"
+else
+    pass "nightly stale-tree sweep is not a broad /tmp/chv-qual-* glob"
+fi
+check_stale_sweep_guards() {
+    local label="$1" chunk="$2" type_line mode_line rm_line
+    type_line="$(printf '%s\n' "$chunk" \
+        | grep -nF '[ -d "$d" ] && [ ! -L "$d" ] || continue' \
+        | head -1 | cut -d: -f1)"
+    mode_line="$(printf '%s\n' "$chunk" \
+        | grep -nF '[ "$(stat -c '\''%u:%a'\'' "$d" 2>/dev/null)" = "0:700" ] || continue' \
+        | head -1 | cut -d: -f1)"
+    rm_line="$(printf '%s\n' "$chunk" \
+        | grep -nF 'rm -rf -- "$d"' | head -1 | cut -d: -f1)"
+    if [ -n "$type_line" ] && [ -n "$mode_line" ] && [ -n "$rm_line" ] \
+        && [ "$type_line" -lt "$mode_line" ] && [ "$mode_line" -lt "$rm_line" ]; then
+        pass "${label} sweep refuses symlinks and non-root/non-0700 dirs before rm -rf"
+    else
+        fail "${label} sweep lacks the owner/type/mode guard before rm -rf"
+    fi
+}
+if [ -n "$deploy_sweep" ]; then
+    check_stale_sweep_guards "deployment-root" "$deploy_sweep"
+    if printf '%s\n' "$deploy_sweep" | grep -qF '/tmp'; then
+        fail "deployment-root stale-tree sweep still references /tmp"
+    else
+        pass "deployment-root stale-tree sweep never touches /tmp"
+    fi
+fi
+if [ -n "$tmp_sweep" ]; then
+    check_stale_sweep_guards "/tmp staging" "$tmp_sweep"
+fi
 grep -q 'nightly-run.lock' "$nightly" \
     && pass "nightly lane holds a single-lane lock" \
     || fail "nightly lane lost its single-lane lock"
@@ -2242,13 +2289,19 @@ grep -qF 'if [ "$uid" != "0" ]; then' "${QUAL}/lib.sh" \
     && pass "component policy refuses every non-root owner regardless of mode" \
     || fail "component policy still permits a non-root owner"
 
-# Major: failed-test evidence must only come from root-owned 0700 dirs under
-# sticky /tmp; never from a chv-planted name or a followed symlink.
+# Major: failed-test evidence must only come from root-owned 0700 dirs directly
+# under the validated root-owned deployment root; never from chv-writable /tmp.
 grep -q '^list_failed_dirs()' "$nightly" \
-    && grep -qF 'find /tmp -maxdepth 1 -type d -name '\''chv-qual-failed-*'\''' "$nightly" \
+    && grep -qF 'find "$root" -maxdepth 1 -type d -name '\''chv-qual-failed-*'\''' "$nightly" \
     && grep -qF -- '-user 0 -perm 0700 -printf' "$nightly" \
-    && pass "nightly failed-evidence discovery is limited to root-owned 0700 dirs" \
-    || fail "nightly failed-evidence discovery lost the root-owned 0700 filter"
+    && grep -qF 'QUAL_DEPLOY_ROOT:-${CHV_QUAL_ROOT:-/var/lib/chv-qual}/deployments' "$nightly" \
+    && pass "nightly failed-evidence discovery is limited to root-owned 0700 dirs under CHV_QUAL_ROOT/deployments" \
+    || fail "nightly failed-evidence discovery lost the root-owned deployment-root filter"
+if grep -qF 'find /tmp' "$nightly" || grep -qF '/tmp/chv-qual-failed' "$nightly"; then
+    fail "nightly still discovers failed trees through chv-writable /tmp"
+else
+    pass "nightly never discovers or preserves failed trees from /tmp"
+fi
 if grep -qF 'ls -1d /tmp/chv-qual-failed-*' "$nightly"; then
     fail "nightly still globs /tmp/chv-qual-failed-* with ls"
 else
@@ -2275,8 +2328,106 @@ else
 fi
 
 # Major: deploy's test dir is a root-written identity/config tree. The default
-# mktemp leaf is asserted 0700; a custom --test-dir (including
-# --reuse-test-dir) is path-checked and re-created root-owned.
+# is an atomically-created 0700 leaf under the validated root-owned deployment
+# root; a custom --test-dir (including --reuse-test-dir) is path-checked and
+# re-created root-owned.
+grep -qF 'QUAL_DEPLOY_ROOT="${CHV_QUAL_ROOT}/deployments"' "$deploy" \
+    && pass "deploy places default test dirs under CHV_QUAL_ROOT/deployments" \
+    || fail "deploy does not define the root-owned deployment root"
+grep -qF 'qual_ensure_root_dir "$QUAL_DEPLOY_ROOT" "deployment root" 0755' "$deploy" \
+    && pass "deploy validates/creates the deployment root before use" \
+    || fail "deploy uses the deployment root without the root-owned invariant"
+grep -qF 'TEST_DIR="$(mktemp -d "${QUAL_DEPLOY_ROOT}/chv-qual-XXXXXX")"' "$deploy" \
+    && pass "deploy creates the default test dir atomically under the deployment root" \
+    || fail "deploy default test dir is not an atomic mktemp under CHV_QUAL_ROOT"
+if grep -qF 'mktemp -d /tmp/chv-qual-XXXXXX' "$deploy"; then
+    fail "deploy still creates the default test dir under /tmp"
+else
+    pass "deploy no longer creates the default test dir under /tmp"
+fi
+deploy_root_line="$(grep -n 'qual_ensure_root_dir "$QUAL_DEPLOY_ROOT"' "$deploy" | head -1 | cut -d: -f1)"
+default_mktemp_line="$(grep -n 'mktemp -d "${QUAL_DEPLOY_ROOT}/chv-qual-XXXXXX"' "$deploy" | head -1 | cut -d: -f1)"
+if [ -n "$deploy_root_line" ] && [ -n "$default_mktemp_line" ] \
+    && [ "$deploy_root_line" -lt "$default_mktemp_line" ]; then
+    pass "deploy validates the deployment root before creating the default test dir"
+else
+    fail "deploy creates the default test dir before validating the deployment root"
+fi
+grep -qF 'NWD_SNAPSHOT="${TEST_DIR}/nwd-state-before"' "$deploy" \
+    && grep -qF 'qual_ensure_root_dir "$NWD_SNAPSHOT" "nwd state baseline dir" 0700' "$deploy" \
+    && pass "deploy creates the nwd baseline through the strict root-owned path model" \
+    || fail "deploy nwd baseline no longer uses the strict root-owned path model"
+
+# Behavioural regression for the nightly m4.7 pre-execution abort: the default
+# test dir used to be under /tmp, so the nwd baseline's strict ancestor walk
+# rejected /tmp (mode 1777) before the scenario ran. Build a real
+# deployments/chv-qual-probe/nwd-state-before chain so the walk reaches the
+# baseline leaf. Hosted CI cannot create root-owned dirs, so the safe-path
+# unit probe uses a stat shim that presents the existing chain as root-owned;
+# a second run marks only the nwd leaf group-writable and must name that leaf.
+# The old /tmp negative control below uses the real stat and needs no writes:
+# qual_check_path rejects the /tmp ancestor before it reaches a missing leaf.
+path_probe_suffix="$$.${RANDOM:-0}"
+path_probe_base="$(mktemp -d "${REPO_ROOT}/.qual-invariants-nwd.XXXXXX")"
+safe_nwd_probe="${path_probe_base}/deployments/chv-qual-probe/nwd-state-before"
+mkdir -p "$safe_nwd_probe"
+if path_out="$(NWD_PROBE="$safe_nwd_probe" bash -c '
+        qual_die() { printf "%s\n" "$*" >&2; exit 1; }
+        stat() {
+            if [ "$1" = "-c" ] && [ "$2" = "%u %g %a %F" ]; then
+                if [ "${UNSAFE_NWD_LEAF:-0}" = 1 ] \
+                    && [ "${4:-}" = "$NWD_PROBE" ]; then
+                    printf "0 0 770 directory\n"
+                else
+                    printf "0 0 755 directory\n"
+                fi
+                return 0
+            fi
+            command stat "$@"
+        }
+        source "$1"
+        qual_check_path "$2" "nwd state baseline dir"
+    ' _ "${QUAL}/lib.sh" "$safe_nwd_probe" 2>&1)"; then
+    pass "the strict path walk accepts a root-owned CHV_QUAL_ROOT/deployments/nwd-state-before chain"
+else
+    fail "the strict path walk rejected the safe nwd baseline chain (rc=$?): ${path_out}"
+fi
+if path_out="$(NWD_PROBE="$safe_nwd_probe" UNSAFE_NWD_LEAF=1 bash -c '
+        qual_die() { printf "%s\n" "$*" >&2; exit 1; }
+        stat() {
+            if [ "$1" = "-c" ] && [ "$2" = "%u %g %a %F" ]; then
+                if [ "${UNSAFE_NWD_LEAF:-0}" = 1 ] \
+                    && [ "${4:-}" = "$NWD_PROBE" ]; then
+                    printf "0 0 770 directory\n"
+                else
+                    printf "0 0 755 directory\n"
+                fi
+                return 0
+            fi
+            command stat "$@"
+        }
+        source "$1"
+        qual_check_path "$2" "nwd state baseline dir"
+    ' _ "${QUAL}/lib.sh" "$safe_nwd_probe" 2>&1)"; then
+    fail "the strict path walk did not inspect the nwd-state-before leaf"
+elif printf '%s' "$path_out" | grep -Fq "component '${safe_nwd_probe}' is unsafe"; then
+    pass "the strict path walk reaches and checks the nwd-state-before leaf"
+else
+    fail "the nwd baseline leaf was rejected for an unexpected reason: ${path_out}"
+fi
+rm -rf -- "$path_probe_base"
+old_nwd_probe="/tmp/chv-qual-invariants-${path_probe_suffix}/nwd-state-before"
+if path_out="$(bash -c '
+        qual_die() { printf "%s\n" "$*" >&2; exit 1; }
+        source "$1"
+        qual_check_path "$2" "nwd state baseline dir"
+    ' _ "${QUAL}/lib.sh" "$old_nwd_probe" 2>&1)"; then
+    fail "the old /tmp nwd baseline path unexpectedly passes the strict path model"
+elif printf '%s' "$path_out" | grep -q "component '/tmp' is unsafe"; then
+    pass "the old /tmp nwd baseline path is rejected by the strict path model"
+else
+    fail "the old /tmp nwd baseline path failed for an unexpected reason: ${path_out}"
+fi
 grep -qF 'qual_assert_private_dir "$TEST_DIR" "test directory" 0700' "$deploy" \
     && pass "deploy asserts the default mktemp test dir root:root 0700" \
     || fail "deploy trusts the default mktemp test dir without asserting ownership"
@@ -2294,9 +2445,17 @@ if grep -qF 'chmod 0700 "$TEST_DIR"' "$deploy"; then
 else
     pass "deploy no longer relies on a bare chmod for the test dir"
 fi
+grep -qF 'kept="${QUAL_DEPLOY_ROOT}/chv-qual-failed-$(basename "$TEST_DIR")"' "$deploy" \
+    && pass "deploy preserves failed trees under the root-owned deployment root" \
+    || fail "deploy failed-tree preservation is not under the deployment root"
+if grep -qF 'kept="/tmp/chv-qual-failed-' "$deploy"; then
+    fail "deploy still preserves failed trees under /tmp"
+else
+    pass "deploy no longer preserves failed trees under /tmp"
+fi
 grep -qF 'if [ -e "$kept" ] || [ -L "$kept" ]; then' "$deploy" \
     && pass "deploy refuses a pre-existing failed-test destination instead of writing through it" \
-    || fail "deploy can write through a pre-existing /tmp/chv-qual-failed-* entry"
+    || fail "deploy can write through a pre-existing failed-test destination"
 
 # Major: fresh-host must validate a custom --evidence-dir before the first
 # results write, and every base tarball extraction is root-owned.
@@ -2388,22 +2547,43 @@ grep -qF 'not owned by root' "${REPO_ROOT}/docs/release/self-hosted-runner-requi
     && pass "runner requirements document the owner policy and non-trustworthy migrated caches" \
     || fail "runner requirements do not document the cache-ownership caveat"
 
-# Behavioural check: list_failed_dirs must ignore runner-owned entries and
-# root-owned dirs that are not exactly 0700.
+# Behavioural check: list_failed_dirs must only discover root-owned exact-0700
+# children of the validated deployment root. A root-owned 0700 decoy under
+# chv-writable /tmp must be ignored, not treated as failed-test evidence.
 list_fn="$(sed -n '/^list_failed_dirs()/,/^}/p' "$nightly")"
 if [ -z "$list_fn" ]; then
     fail "could not extract list_failed_dirs for the behavioural check"
 else
+    probe_base="$(mktemp -d "${REPO_ROOT}/.qual-invariants.XXXXXX")"
+    probe_root="${probe_base}/deployments"
+    mkdir -m 0755 "$probe_root"
     probe="chv-qual-failed-invariants-$$-${RANDOM:-0}"
-    probe_dir="/tmp/${probe}"
-    mkdir -m 0700 "$probe_dir" 2>/dev/null
-    list_out="$(bash -c 'eval "$1"; list_failed_dirs' _ "$list_fn" 2>/dev/null)"
+    probe_dir="${probe_root}/${probe}"
+    mkdir -m 0700 "$probe_dir"
+    # The old implementation searched /tmp with -user 0, so a meaningful
+    # compatibility decoy must be root-owned. Hosted non-root CI cannot create
+    # one; root-guard that leg instead of claiming a runner-owned decoy proves
+    # anything about the /tmp trust boundary.
+    tmp_decoy=""
+    if [ "$(id -u)" -eq 0 ]; then
+        tmp_decoy="$(mktemp -d "/tmp/${probe}.XXXXXXXX")"
+        chown root:root "$tmp_decoy"
+        chmod 0700 "$tmp_decoy"
+        if [ "$(stat -c '%u:%a' "$tmp_decoy" 2>/dev/null)" != "0:700" ]; then
+            fail "could not set up a root-owned 0700 /tmp decoy"
+            rm -rf -- "$tmp_decoy"
+            tmp_decoy=""
+        fi
+    fi
+    list_out="$(QUAL_DEPLOY_ROOT="$probe_root" bash -c 'eval "$1"; list_failed_dirs' _ "$list_fn" 2>/dev/null)"
     if [ "$(stat -c '%u' "$probe_dir" 2>/dev/null)" = "0" ]; then
-        printf '%s\n' "$list_out" | grep -Fxq -- "$probe_dir" \
-            && pass "failed-dir discovery accepts a root-owned 0700 directory" \
-            || fail "failed-dir discovery ignored a root-owned 0700 directory"
+        if printf '%s\n' "$list_out" | grep -Fxq -- "$probe_dir"; then
+            pass "failed-dir discovery accepts a root-owned 0700 directory under the deployment root"
+        else
+            fail "failed-dir discovery ignored a root-owned 0700 directory under the deployment root"
+        fi
         chmod 0755 "$probe_dir"
-        list_out="$(bash -c 'eval "$1"; list_failed_dirs' _ "$list_fn" 2>/dev/null)"
+        list_out="$(QUAL_DEPLOY_ROOT="$probe_root" bash -c 'eval "$1"; list_failed_dirs' _ "$list_fn" 2>/dev/null)"
         printf '%s\n' "$list_out" | grep -Fxq -- "$probe_dir" \
             && fail "failed-dir discovery accepted a root-owned 0755 directory" \
             || pass "failed-dir discovery refuses a root-owned directory with extra access"
@@ -2414,14 +2594,24 @@ else
             pass "failed-dir discovery refuses a runner-owned directory"
         fi
     fi
+    if [ -n "$tmp_decoy" ]; then
+        if printf '%s\n' "$list_out" | grep -Fxq -- "$tmp_decoy"; then
+            fail "failed-dir discovery trusts a root-owned 0700 decoy under /tmp"
+        else
+            pass "failed-dir discovery ignores a root-owned 0700 decoy under /tmp"
+        fi
+    else
+        printf 'skip: root-owned /tmp decoy leg requires root\n' >&2
+    fi
     ln -s /etc/passwd "${probe_dir}.link" 2>/dev/null || true
-    list_out="$(bash -c 'eval "$1"; list_failed_dirs' _ "$list_fn" 2>/dev/null)"
+    list_out="$(QUAL_DEPLOY_ROOT="$probe_root" bash -c 'eval "$1"; list_failed_dirs' _ "$list_fn" 2>/dev/null)"
     if printf '%s\n' "$list_out" | grep -Fq -- "${probe_dir}.link"; then
         fail "failed-dir discovery followed a symlink"
     else
         pass "failed-dir discovery never follows a symlink entry"
     fi
-    rm -rf -- "$probe_dir" "${probe_dir}.link"
+    rm -rf -- "$probe_base"
+    [ -z "$tmp_decoy" ] || rm -rf -- "$tmp_decoy"
 fi
 
 # Behavioural check: preserve_failed_dirs must keep non-secret diagnostics but
