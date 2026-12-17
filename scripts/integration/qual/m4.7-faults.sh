@@ -430,6 +430,20 @@ vm_ch_count() {
 vm_ch_gone() { [ "$(vm_ch_count "$1")" -eq 0 ]; }
 vm_ch_exists() { [ "$(vm_ch_count "$1")" -ge 1 ]; }
 
+# f2_start_effect_present VM — factual post-crash inspection for the
+# InspectRequired disposition: the VMM must be alive, its API responsive, and
+# the control plane must observe the VM Running. Guest userspace is checked
+# separately after the recovery retry (the F2 kill is deliberately mid-boot;
+# #410 may require that retry to heal a wedged serial path).
+f2_start_effect_present() {
+    local vm="$1"
+    vm_ch_exists "$vm" || return 1
+    ch_alive_of "$vm" || return 1
+    [ "$(vm_state "$vm")" = "Running" ] || return 1
+    curl -sg --max-time 2 --unix-socket "${VMS_DIR}/${vm}/vm.sock" \
+        http://localhost/api/v1/vm.info >/dev/null 2>&1
+}
+
 # wait_vm_guest_stopped comes from lib.sh: an explicit stop now completes
 # only when the guest is terminal AND the agent has torn down the VMM and
 # removed the runtime entry (#1079). The old local override expected a
@@ -606,6 +620,42 @@ core_vm_ops_terminal() {
         "SELECT COUNT(*) FROM operations WHERE vm_id='${vm}'" 2>/dev/null)"
     [ -z "$bad" ] && [ -n "$n" ]
 }
+# core_inspect_required_op VM KIND — the durable restart-interruption
+# surface: a non-terminal operation with an operation_recovery_assessments
+# row is InspectRequired and quarantines the VM until an operator resolves
+# it. A non-terminal operation without that marker may still be in flight.
+core_inspect_required_op() {
+    local vm="$1" kind="$2"
+    sqlite_query "$CORE_DB" \
+        "SELECT o.operation_id FROM operations o
+         WHERE o.vm_id='${vm}' AND o.kind='${kind}'
+           AND o.status IN ('accepted','running')
+           AND EXISTS (
+               SELECT 1 FROM operation_recovery_assessments a
+               WHERE a.operation_id=o.operation_id
+           )
+         ORDER BY o.accepted_at DESC LIMIT 1" 2>/dev/null
+}
+core_recovery_settled() {
+    local vm="$1" kind="$2" nonterminal
+    [ -n "$(core_inspect_required_op "$vm" "$kind")" ] && return 0
+    nonterminal="$(sqlite_query "$CORE_DB" \
+        "SELECT operation_id FROM operations
+         WHERE vm_id='${vm}' AND kind='${kind}'
+           AND status IN ('accepted','running') LIMIT 1" 2>/dev/null)"
+    [ -z "$nonterminal" ]
+}
+core_op_status() {
+    sqlite_query "$CORE_DB" \
+        "SELECT status FROM operations WHERE operation_id='$1'" 2>/dev/null | head -1
+}
+core_op_terminal() {
+    case "$(core_op_status "$1")" in
+        succeeded | failed | unsupported) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+count_logind_gt() { [ "$(count_logind "$1")" -gt "$2" ]; }
 cp_op_status() {
     sqlite_query "$QUAL_DB" \
         "SELECT status FROM operations WHERE resource_kind='vm' AND resource_id='$1' AND operation_type='$2' ORDER BY requested_at DESC LIMIT 1" 2>/dev/null | head -1
@@ -995,6 +1045,41 @@ stord_rpc() {
         "chv.node.stord.v1.StorageService/${method}"
 }
 
+# resolve_inspect_required_operation VM OPERATION_ID DISPOSITION NOTE —
+# node-local operator egress documented in docs/OPERATIONS.md. The agent's
+# UDS is plaintext gRPC and has no reflection service, so pass the proto
+# explicitly (the m2.5-RC4 lesson: grpcurl's -unix flag does not dial a UDS;
+# the native unix:// address form does).
+resolve_inspect_required_operation() {
+    local vm="$1" operation_id="$2" disposition="$3" note="$4"
+    local request_id json resp rc status
+    request_id="resolve-${disposition}-$(date +%s%N)-${vm}"
+    json="$(jq -n \
+        --arg request_id "$request_id" \
+        --arg requested_by "m4.7-fault-qualification" \
+        --arg node "$QUAL_NODE_ID" \
+        --arg vm "$vm" \
+        --arg operation_id "$operation_id" \
+        --arg disposition "$disposition" \
+        --arg note "$note" \
+        '{meta:{operation_id:$request_id,requested_by:$requested_by,target_node_id:$node},
+          vm_id:$vm,operation_id:$operation_id,disposition:$disposition,note:$note}')" \
+        || return 1
+    resp="$("$GRPCURL" -plaintext \
+        -import-path "${REPO_ROOT}/proto/controlplane" \
+        -proto control-plane-node.proto \
+        -d "$json" "unix://${QUAL_AGENT_DIR}/api.sock" \
+        chv.controlplane.node.v1.LifecycleService/ResolveInspectRequiredOperation 2>&1)"
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+        printf '%s' "$resp"
+        return "$rc"
+    fi
+    status="$(printf '%s' "$resp" | jq -r '.result.status // empty' 2>/dev/null)"
+    printf '%s' "$resp"
+    [ "$status" = "ok" ]
+}
+
 open_volume() {
     local sock="$1" volid="$2" locator="$3" size="$4" seed="${5:-}"
     local opts json resp status handle
@@ -1346,6 +1431,12 @@ assert_taps_clean "F1 after cleanup"
 # ---------------------------------------------------------------------------
 qual_info "--- F2: agent SIGKILL mid-start (StartVm claimed, CH spawn in flight)"
 
+# F2's recovery uses the documented node-local InspectRequired operator
+# egress. Provision the same checksum-verified grpcurl used by the migration
+# legs before the first VM is created.
+command -v jq >/dev/null 2>&1 || qual_die "jq missing (m4.6-proven dependency)"
+provision_grpcurl
+
 F2_VM="$(create_vm qual-fault-f2 1 512)" || qual_die "aborting (F2)"
 mark_created "$F2_VM"
 qual_pass "F2: vm created (created-stopped; no CH yet): qual-fault-f2 (${F2_VM})"
@@ -1382,6 +1473,12 @@ if [ "$F2_BOOT_WINDOW" = "hit" ]; then
 else
     qual_warn "F2: boot window not observed within 60s (console: $(wc -c < "$(vm_console_log "$F2_VM")" 2>/dev/null || echo 0) bytes) — killing the agent anyway; recovery assertions unchanged"
 fi
+# Capture the console baselines at the crash boundary, before the agent dies.
+# A clean continuation can legitimately print logind while the agent is down
+# or before the retry; capturing after restart would either demand a second
+# logind line (false failure) or let pre-retry lines satisfy a stale baseline.
+F2_LOGIND_BASE="$(count_logind "$F2_VM")"
+F2_BOOTS_BASE="$(count_boots "$F2_VM")"
 kill -9 "$AGENT_PID" 2>/dev/null || true
 wait_gone "$AGENT_PID" \
     && qual_pass "F2: agent SIGKILLed and gone" \
@@ -1415,22 +1512,94 @@ fi
 # the original spawn that survived the crash, or a fresh one after
 # restart) OR the start failed cleanly (op terminal-Failed, no CH).
 F2_RUNNING=0
+F2_CLEAN_FAILED=0
 if wait_for "F2: VM Running after agent restart (CH process exists)" 120 vm_ch_exists "$F2_VM"; then
     F2_RUNNING=1
     CH_EXPECTED=$((CH_EXPECTED + 1))
 else
     F2_ST="$(cp_op_status "$F2_VM" StartVm)"
     if [ "$F2_ST" = "Failed" ] && vm_ch_gone "$F2_VM"; then
+        F2_CLEAN_FAILED=1
         qual_pass "F2: start failed CLEANLY across the agent crash (op terminal-Failed, no CH — #368 class)"
         disclose_368 "F2"
     else
-        qual_error "F2: VM neither Running nor cleanly-failed after the agent restart (op '${F2_ST}', CH count $(vm_ch_count "$F2_VM"))"
+        # A surviving Core may legitimately hold a non-terminal
+        # InspectRequired start for the interrupted attempt. Let the
+        # documented resolution path below establish that disposition; a
+        # non-terminal Core operation must not be misreported as an eternal
+        # stuck operation before the operator egress runs.
+        qual_info "F2: VM not running after the agent restart (CP op '${F2_ST}', CH count $(vm_ch_count "$F2_VM")); Core recovery disposition follows"
     fi
 fi
 assert_le_one_ch_for_vm "F2 (no double-spawn)" "$F2_VM"
 assert_one_ch_process "F2"
 
-# RETRY start → Running (idempotent if it already converged).
+# Core restart classification is intentionally fail-closed: an interrupted
+# start is durably InspectRequired and its VM stays quarantined until an
+# operator resolves the journaled operation. A blind `vm start` retry is
+# accepted by the CP but cannot execute in that state (rc.22 F2). Inspect the
+# real host outcome, resolve through the documented node-local RPC, then
+# retry. A surviving CH means the start's real-world effect is present; no CH
+# means the truthful disposition is failed.
+F2_INSPECT_OP=""
+if [ -f "$CORE_DB" ]; then
+    if wait_for "F2: Core start recovery disposition settled" 60 \
+        core_recovery_settled "$F2_VM" start_vm; then
+        F2_INSPECT_OP="$(core_inspect_required_op "$F2_VM" start_vm)"
+        if [ -n "$F2_INSPECT_OP" ]; then
+            qual_pass "F2: interrupted Core start is durably InspectRequired (${F2_INSPECT_OP})"
+            F2_EFFECT_PRESENT=0
+            if [ "$F2_RUNNING" = "1" ] \
+                && wait_for "F2: VMM/API/CP health confirms the interrupted start effect" 30 \
+                    f2_start_effect_present "$F2_VM"; then
+                F2_EFFECT_PRESENT=1
+            fi
+            F2_OBSERVED_CH_PID="$(ch_pid_of "$F2_VM")"
+            F2_OBSERVED_CP_STATE="$(vm_state "$F2_VM")"
+            F2_OBSERVED_LOGIND="$(count_logind "$F2_VM")"
+            if [ "$F2_EFFECT_PRESENT" = "1" ]; then
+                F2_DISPOSITION="succeeded"
+                F2_RESOLUTION_NOTE="F2 qualification inspection: cloud-hypervisor pid ${F2_OBSERVED_CH_PID} is alive with a responsive API and CP power_state=Running; guest logind evidence lines=${F2_OBSERVED_LOGIND}; the interrupted start effect is present"
+            else
+                F2_DISPOSITION="failed"
+                F2_RESOLUTION_NOTE="F2 qualification inspection: start effect not confirmed (CH count=$(vm_ch_count "$F2_VM"), ch.pid=${F2_OBSERVED_CH_PID:-none}, CP power_state=${F2_OBSERVED_CP_STATE:-unknown}, guest logind evidence lines=${F2_OBSERVED_LOGIND}); the interrupted start did not produce a verified running VM"
+            fi
+            F2_RESOLVE_OUT="$(resolve_inspect_required_operation \
+                "$F2_VM" "$F2_INSPECT_OP" "$F2_DISPOSITION" "$F2_RESOLUTION_NOTE" 2>&1)"
+            F2_RESOLVE_RC=$?
+            printf '%s\n' "$F2_RESOLVE_OUT" \
+                > "${EVIDENCE_DIR}/f2-inspect-required-resolution.json"
+            if [ "$F2_RESOLVE_RC" -eq 0 ]; then
+                qual_pass "F2: InspectRequired start resolved ${F2_DISPOSITION} through the documented operator RPC"
+            else
+                qual_error "F2: InspectRequired resolution failed (rc=${F2_RESOLVE_RC}): ${F2_RESOLVE_OUT:0:300}"
+            fi
+            wait_for "F2: resolved Core start is terminal" 30 \
+                core_op_terminal "$F2_INSPECT_OP" \
+                || qual_error "F2: resolved Core start remains non-terminal ($(core_op_status "$F2_INSPECT_OP"))"
+        else
+            qual_pass "F2: no InspectRequired start remains after the agent restart (start settled before the crash)"
+        fi
+    else
+        qual_error "F2: Core start recovery did not settle (ops: $(core_vm_ops "$F2_VM" | tr '\n' ' '))"
+    fi
+else
+    qual_error "F2: core DB missing (${CORE_DB})"
+fi
+if [ "$F2_RUNNING" = "0" ] && [ "$F2_CLEAN_FAILED" != "1" ]; then
+    if [ -n "$F2_INSPECT_OP" ]; then
+        qual_pass "F2: non-running interrupted start was resolved through its durable InspectRequired operation"
+    else
+        qual_error "F2: VM neither Running nor cleanly-failed nor InspectRequired after the agent restart (op '${F2_ST:-unknown}', CH count $(vm_ch_count "$F2_VM"))"
+    fi
+fi
+
+# RETRY start → Running (idempotent if it already converged, and now
+# unquarantined). On an adopted VM whose serial-manager thread died with the
+# agent, this idempotent already-running path is also the #410 heal trigger.
+# Baselines were captured immediately before the agent SIGKILL above, so the
+# logind gate measures guest userspace advancement across the whole
+# crash/recovery boundary rather than only after this retry.
 F2_RETRY_OUT="$(qual_chvctl vm start "$F2_VM" 2>&1)"; F2_RETRY_RC=$?
 classify_bff_result "F2 retry: second vm start" "$F2_RETRY_OUT" "$F2_RETRY_RC"
 if [ "$F2_RUNNING" = "0" ]; then CH_EXPECTED=$((CH_EXPECTED + 1)); fi
@@ -1439,13 +1608,18 @@ wait_for "F2 retry: VM Running (CH process exists)" 120 vm_ch_exists "$F2_VM" \
 assert_le_one_ch_for_vm "F2 retry (still no double-spawn)" "$F2_VM"
 assert_one_ch_process "F2 retry"
 
-# Boot evidence for F2's VM (ACPI-safe stops in F7 need logind).
-wait_for "F2: guest kernel banner (boot evidence)" "$BOOT_TIMEOUT" \
-    console_has "$F2_VM" "Linux version" \
-    || qual_error "F2: no boot evidence for the started VM"
-wait_for "F2: guest logind (boot complete)" "$LOGIND_TIMEOUT" \
-    console_has "$F2_VM" "systemd-logind" \
-    || qual_error "F2: no logind evidence — F7's stop of this VM may be lost (M2.5)"
+# Boot evidence for F2's VM (ACPI-safe stops in F7 need logind). The console
+# is append-only across adoption and the #410 remediation reboot. A bare
+# `console_has Linux version` would pass on the pre-crash bytes even if the
+# guest were still wedged, so the gate is ADVANCING userspace evidence past
+# the pre-retry baseline; the kernel-banner count is recorded for the evidence
+# trail (a clean continuation keeps one boot, a heal adds a second).
+console_has "$F2_VM" "Linux version" \
+    && qual_pass "F2: guest kernel banner present after recovery (boot count before retry ${F2_BOOTS_BASE}, now $(count_boots "$F2_VM"))" \
+    || qual_error "F2: no kernel banner for the started VM"
+wait_for "F2: guest userspace advanced after recovery (logind)" "$LOGIND_TIMEOUT" \
+    count_logind_gt "$F2_VM" "$F2_LOGIND_BASE" \
+    || qual_error "F2: no post-recovery logind evidence — F7's stop of this VM may be lost (M2.5)"
 save_console_evidence "$F2_VM" f2
 
 assert_no_stuck_ops "F2" "$F2_VM"
@@ -1676,7 +1850,7 @@ save_fault_evidence "f4"
 # ---------------------------------------------------------------------------
 qual_info "--- F5/F6 topology: two standalone mTLS stords (NOT agent-supervised, #385)"
 
-provision_grpcurl
+[ -n "${GRPCURL:-}" ] || provision_grpcurl
 command -v jq >/dev/null 2>&1 || qual_die "jq missing (m4.6-proven dependency)"
 
 mkdir -p "$CERTS_DIR" "${M47_DIR}/openssl-ca/newcerts"
@@ -1781,10 +1955,14 @@ wait_for "F5/F6: SRC stord UDS up" 20 test -S "$SRC_SOCK" \
     || qual_die "F5/F6: SRC stord did not come up — log: $(tail -20 "$SRC_LOG" 2>/dev/null)"
 wait_for "F5/F6: DST stord UDS up" 20 test -S "$DST_SOCK" \
     || qual_die "F5/F6: DST stord did not come up — log: $(tail -20 "$DST_LOG" 2>/dev/null)"
-assert_file_contains "F5/F6: DST receiver listener bound (mTLS, client auth required)" \
-    "$DST_LOG" "storage migration receiver listening on 127.0.0.1:${DST_PORT}"
-assert_file_contains "F5/F6: DST requires control-plane migration authorizations (not the insecure bypass)" \
-    "$DST_LOG" "storage migration authorizations enabled"
+# As in m4.6, the receiver's TCP listener can trail its UDS readiness; wait
+# for the startup evidence rather than racing an immediate assertion.
+wait_for "F5/F6: DST receiver listener bound (mTLS, client auth required)" 20 \
+    grep -qF "storage migration receiver listening on 127.0.0.1:${DST_PORT} (mTLS, client auth required)" "$DST_LOG" \
+    || qual_die "F5/F6: DST receiver listener did not bind — log: $(tail -20 "$DST_LOG" 2>/dev/null)"
+wait_for "F5/F6: DST requires control-plane migration authorizations (not the insecure bypass)" 20 \
+    grep -qF "storage migration authorizations enabled" "$DST_LOG" \
+    || qual_die "F5/F6: DST receiver did not enable migration authorizations — log: $(tail -20 "$DST_LOG" 2>/dev/null)"
 tcp_port_open "$DST_PORT" \
     && qual_pass "F5/F6: DST receiver TCP listener reachable on ${DST_PORT}" \
     || qual_error "F5/F6: DST receiver TCP listener not reachable"
@@ -1812,9 +1990,12 @@ PYEOF
 # ===========================================================================
 # Leg F5 — migration interruption, SOURCE side (extends M4.6 N9)
 # ===========================================================================
-qual_info "--- F5: SIGKILL SRC during BULK_COPY → no zombie task → partial retained → documented recovery → COMPLETED"
+qual_info "--- F5: SIGKILL SRC during BULK_COPY → destination cleans transport-aborted partial → source rehydrates FAILED → retry → COMPLETED"
 
 F5_VOL="m47vol5"
+F5_DST_JOURNAL="${DST_DIR}/migrations/destination-${F5_VOL}.json"
+F5_DST_PARTIAL="${DST_DIR}/${F5_VOL}.img"
+F5_CLEANUP_PRECONDITION=false
 F5_HANDLE="$(open_volume "$SRC_SOCK" "$F5_VOL" "vol5.img" "$VOL_SIZE_BYTES" "$SEED_FILE")" \
     || qual_die "aborting (F5)"
 qual_pass "F5: OpenVolume on SRC: ${F5_VOL} seeded (handle ${F5_HANDLE})"
@@ -1828,13 +2009,24 @@ qual_pass "F5: TriggerDiskMigration accepted → ${F5_MID}"
 
 if wait_phase "$SRC_SOCK" "$F5_MID" BULK_COPY "$MIG_RPC_TIMEOUT"; then
     qual_pass "F5: BULK_COPY observed — SIGKILLing the SOURCE stord mid-copy"
+    # Prove the destination cleanup assertions are non-vacuous: both the
+    # durable Receiving journal and stord-created partial must exist before
+    # the source dies. "Absent afterwards" is not evidence if neither was
+    # ever materialized.
+    if [ -f "$F5_DST_JOURNAL" ] && [ -s "$F5_DST_JOURNAL" ] \
+        && [ -f "$F5_DST_PARTIAL" ]; then
+        F5_CLEANUP_PRECONDITION=true
+        qual_pass "F5: destination journal and receiving partial exist before the source kill"
+    else
+        qual_error "F5: BULK_COPY observed without both destination cleanup inputs (journal=${F5_DST_JOURNAL}, partial=${F5_DST_PARTIAL})"
+    fi
 else
     qual_error "F5: BULK_COPY never observed (phase: $(migration_field "$SRC_SOCK" "$F5_MID" phase)) — kill window missed"
 fi
 kill -9 "$SRC_PID" 2>/dev/null || true
 # Stale-socket trap (M4.6): a SIGKILLed stord leaves its UDS file behind.
 rm -f "$SRC_SOCK"
-qual_pass "F5: SRC stord SIGKILLed during BULK_COPY (pid ${SRC_PID}); task state died with it (in-memory)"
+qual_pass "F5: SRC stord SIGKILLed during BULK_COPY (pid ${SRC_PID}); live task state died with it, recovery rehydrates from the durable journal"
 
 sleep 1
 if [ -z "$(pgrep -f "(^|/)chv-stord( |$).*${M47_DIR}/src" 2>/dev/null)" ]; then
@@ -1843,13 +2035,28 @@ else
     qual_error "F5: source stord still alive after SIGKILL"
 fi
 
-# The destination partial volume is RETAINED (create_new semantics — the
-# M4.6 N9 contract, now from the source-death direction).
-assert_file_exists "F5: destination partial receiving volume RETAINED (not clobbered)" \
-    "${DST_DIR}/${F5_VOL}.img"
+# #1057: a transport/premature-close abort is not an integrity rejection.
+# The surviving destination destroys the stord-created Receiving partial and
+# clears its journal automatically; there is no operator `rm` step here.
+if [ "$F5_CLEANUP_PRECONDITION" = true ]; then
+    wait_for "F5: destination observed the transport-aborted receiver" 30 \
+        grep -qF "migration receiver failed" "$DST_LOG" \
+        || qual_error "F5: destination did not log the transport-aborted receiver"
+    wait_for "F5: destination destroyed its stord-created partial" 30 \
+        grep -qF "destroyed local volume file" "$DST_LOG" \
+        || qual_error "F5: destination did not destroy the transport-aborted partial"
+    wait_for "F5: destination partial volume removed by stord" 30 \
+        test ! -e "$F5_DST_PARTIAL" \
+        || qual_error "F5: transport-aborted destination partial still exists: ${F5_DST_PARTIAL}"
+    wait_for "F5: destination journal cleared by stord" 30 \
+        test ! -e "$F5_DST_JOURNAL" \
+        || qual_error "F5: destination journal still unresolved: ${F5_DST_JOURNAL}"
+else
+    qual_error "F5: cannot prove destination cleanup — the journal and receiving partial were not both observed before the source kill"
+fi
 
 # Recovery: restart the source (same identity/config; fresh log so the
-# listener assert is unambiguous).
+# recovery assert is unambiguous).
 F5_SRC_RESTART_LOG="${SRC_DIR}/stord-restart.log"
 SRC_PID="$(start_scenario_stord "${SRC_DIR}/stord.toml" "$F5_SRC_RESTART_LOG")"
 wait_for "F5: SRC stord restarted (UDS up)" 20 test -S "$SRC_SOCK" \
@@ -1857,57 +2064,53 @@ wait_for "F5: SRC stord restarted (UDS up)" 20 test -S "$SRC_SOCK" \
 assert_file_contains "F5: restarted SRC re-bound the receiver-side identity (client half validated)" \
     "$F5_SRC_RESTART_LOG" "storage migration mTLS enabled"
 
-# No zombie task: the in-memory task registry died with the daemon. A
-# status poll for the killed migration_id must return the NOT-FOUND
-# result (GetDiskMigrationStatus answers 200-OK with
-# result.status=NotFound / errorMessage "migration not found" for an
-# unknown id — the response still carries a phase field, so the check
-# keys on the not-found marker, not on phase presence).
-F5_ZOMBIE="$(migration_status "$SRC_SOCK" "$F5_MID" 2>&1 || true)"
-if printf '%s' "$F5_ZOMBIE" | grep -q 'migration not found'; then
-    qual_pass "F5: no zombie task — the killed migration_id ${F5_MID} is not served after restart (in-memory state, not-found result)"
-else
-    qual_error "F5: FORBIDDEN — the restarted SRC still serves the killed task ${F5_MID} (zombie): ${F5_ZOMBIE:0:200}"
-fi
+# #1057 source recovery: the active journal record is rehydrated as a
+# terminal Failed task, not resurrected as a live transfer and not lost as
+# "migration not found". The agent can observe FAILED and resume the source
+# VM immediately instead of waiting for a control-plane reaper.
+wait_for "F5: restarted SRC recovered the interrupted task as Failed" 30 \
+    grep -qF "recovered interrupted disk migration as Failed after stord restart" \
+        "$F5_SRC_RESTART_LOG" \
+    || qual_error "F5: source restart did not log durable interrupted-task recovery"
+wait_for "F5: interrupted source task rehydrated FAILED" 30 \
+    phase_is "$SRC_SOCK" "$F5_MID" "FAILED" \
+    || qual_error "F5: killed migration_id ${F5_MID} is not durably FAILED after restart (phase: $(migration_field "$SRC_SOCK" "$F5_MID" phase))"
+F5_ERR="$(migration_field "$SRC_SOCK" "$F5_MID" errorMessage)"
+assert_contains "F5: rehydrated failure explains the source restart interruption" \
+    "$F5_ERR" "stord restarted during disk migration"
 
-# create_new semantics from the source-death direction: re-trigger while
-# the partial receiving volume still exists → refusal. The receiver rejects
-# before readiness, and the source surfaces that destination error
-# synchronously (no migration task), so accept either that shape or a task
-# that then FAILs; both must name the existing volume.
-F5B_RESP="$(trigger_migration_raw "$SRC_SOCK" "$F5_VOL" "$F5_HANDLE" "https://127.0.0.1:${DST_PORT}")"
-F5B_MID="$(printf '%s' "$F5B_RESP" | jq -r '.migrationId // empty' 2>/dev/null)"
-if [ -n "$F5B_MID" ]; then
-    if wait_phase "$SRC_SOCK" "$F5B_MID" FAILED "$MIG_RPC_TIMEOUT"; then
-        qual_pass "F5: re-trigger against the partial volume FAILED (create_new refusal)"
-    else
-        qual_error "F5: re-trigger against the partial volume never failed (phase: $(migration_field "$SRC_SOCK" "$F5B_MID" phase))"
-    fi
-    F5B_ERR="$(migration_field "$SRC_SOCK" "$F5B_MID" errorMessage)"
-else
-    F5B_ERR="$F5B_RESP"
-    qual_pass "F5: re-trigger against the partial volume refused synchronously (no migration task created)"
-fi
-assert_contains "F5: refusal names the existing receiving volume (create_new semantics)" \
-    "$F5B_ERR" "refusing to truncate"
-assert_file_exists "F5: partial receiving volume still on disk (not clobbered by the retry)" \
-    "${DST_DIR}/${F5_VOL}.img"
+# The local backend's handle is deterministic, so a fresh OpenVolume after a
+# hydration regression would recreate the same handle and make the retry pass
+# for the wrong reason. Prove the durable session row survived the restart and
+# that the restarted daemon hydrated its session table before using the old
+# handle. A fallback re-open below remains useful for data-path diagnosis, but
+# is explicitly non-proving and records an error.
+f5_source_session_durable() {
+    [ "$(sqlite_query "${SRC_DIR}/stord.db" \
+        "SELECT COUNT(*) FROM sessions WHERE volume_id='${F5_VOL}' AND attachment_handle='${F5_HANDLE}'" \
+        2>/dev/null | head -1)" = "1" ]
+}
+wait_for "F5: pre-kill source session is durable in SQLite" 30 \
+    f5_source_session_durable \
+    || qual_error "F5: source session row did not survive the restart"
+wait_for "F5: restarted SRC hydrated its durable session table" 30 \
+    grep -qF "hydrated sessions from SQLite" "$F5_SRC_RESTART_LOG" \
+    || qual_error "F5: restarted SRC did not hydrate sessions from SQLite"
 
-# Deterministic recovery (the documented operator step): remove the
-# partial, re-trigger, run the full protocol, verify the digest.
-rm -f "${DST_DIR}/${F5_VOL}.img"
-qual_pass "F5: partial receiving volume removed (the documented operator recovery step)"
-
+# Deterministic recovery needs no operator deletion: the destination cleaned
+# its own transport-aborted partial above. Re-trigger once with the hydrated
+# session handle. If that fails, re-open only to continue the data-path check;
+# the hydration failure above/fallback error keeps the scenario red.
 F5_MIDC="$(try_trigger_migration "$SRC_SOCK" "$F5_VOL" "$F5_HANDLE" "https://127.0.0.1:${DST_PORT}")"
 if [ -n "$F5_MIDC" ]; then
     qual_pass "F5: recovery re-trigger accepted with the hydrated session handle (session store survived the source restart)"
 else
-    qual_warn "F5: the hydrated handle was refused after restart — re-opening the volume for a fresh handle"
+    qual_error "F5: hydrated session handle was refused after restart — session-survival proof failed; re-opening only to continue the data-path check"
     F5_HANDLE="$(open_volume "$SRC_SOCK" "$F5_VOL" "vol5.img" "$VOL_SIZE_BYTES")" \
         || qual_die "aborting (F5 recovery re-open)"
     F5_MIDC="$(trigger_migration "$SRC_SOCK" "$F5_VOL" "$F5_HANDLE" "https://127.0.0.1:${DST_PORT}")" \
         || qual_die "aborting (F5 recovery re-trigger)"
-    qual_pass "F5: recovery re-trigger accepted with a fresh handle after re-open"
+    qual_pass "F5: recovery re-trigger accepted after explicit re-open (non-proving for session hydration)"
 fi
 wait_for "F5: recovery migration reached PAUSED_FINAL_SYNC" "$MIG_RPC_TIMEOUT" \
     phase_is "$SRC_SOCK" "$F5_MIDC" "PAUSED_FINAL_SYNC" \
