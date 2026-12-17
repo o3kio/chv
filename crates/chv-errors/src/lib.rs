@@ -254,6 +254,16 @@ pub enum ChvError {
     #[error("outcome unknown for {operation}: {reason}")]
     OutcomeUnknown { operation: String, reason: String },
 
+    /// A failed send-migration worker was observed to have exited and Cloud
+    /// Hypervisor reported the source VM resumed. This is the only post-send
+    /// failure signal that proves the VMM definitively stopped the transfer.
+    /// It does not by itself authorize source-side recovery: the agent must
+    /// also successfully confirm the source is running via `resume_vm` before
+    /// clearing the durable migration intent or reconciling the source. Every
+    /// other post-send error must fail closed.
+    #[error("send-migration for vm {vm_id} failed: Cloud Hypervisor resumed the source VM (the receiver aborted or the transfer errored)")]
+    MigrationSourceResumed { vm_id: String },
+
     #[error("internal error: {reason}")]
     Internal { reason: String },
 }
@@ -396,6 +406,7 @@ impl ChvError {
             ChvError::Io { .. } => ErrorCode::IO,
             ChvError::Timeout { .. } => ErrorCode::TIMEOUT,
             ChvError::OutcomeUnknown { .. } => ErrorCode::OUTCOME_UNKNOWN,
+            ChvError::MigrationSourceResumed { .. } => ErrorCode::INTERNAL,
             ChvError::Internal { .. } => ErrorCode::INTERNAL,
         }
     }
@@ -579,9 +590,9 @@ impl From<ChvError> for tonic::Status {
                 tonic::Status::deadline_exceeded(format!("{operation} timed out after {secs}s"))
             }
             ChvError::OutcomeUnknown { .. } => tonic::Status::internal("operation outcome unknown"),
-            ChvError::Io { .. } | ChvError::Internal { .. } => {
-                tonic::Status::internal("internal error")
-            }
+            ChvError::Io { .. }
+            | ChvError::MigrationSourceResumed { .. }
+            | ChvError::Internal { .. } => tonic::Status::internal("internal error"),
         }
     }
 }
@@ -960,5 +971,27 @@ mod tests {
             "{}",
             tonic_status.message()
         );
+    }
+
+    /// The CH-resumed signal is intentionally an `INTERNAL`-class error: the
+    /// send still failed, and only the source agent's recovery policy may use
+    /// the typed variant. Its structured rendering must keep the VM identity
+    /// and diagnosis, while the gRPC surface stays a non-retryable internal
+    /// failure rather than inventing a new public error code.
+    #[test]
+    fn migration_source_resumed_has_internal_taxonomy() {
+        let err = ChvError::MigrationSourceResumed {
+            vm_id: "vm-1".to_string(),
+        };
+        assert_eq!(err.error_code(), ErrorCode::INTERNAL);
+        let (status, code, message) = err.to_result_fields();
+        assert_eq!(status, "error");
+        assert_eq!(code, ErrorCode::INTERNAL);
+        assert!(message.contains("vm-1"), "{message}");
+        assert!(message.contains("resumed the source VM"), "{message}");
+
+        let tonic_status = tonic::Status::from(err);
+        assert_eq!(tonic_status.code(), tonic::Code::Internal);
+        assert_eq!(tonic_status.message(), "internal error");
     }
 }

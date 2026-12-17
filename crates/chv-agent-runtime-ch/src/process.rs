@@ -3278,6 +3278,13 @@ impl ProcessCloudHypervisorAdapter {
     /// worker owns the VM the endpoint returns the `VmMigrating` error;
     /// once a failed worker resumes the VM the same read-only endpoint
     /// succeeds. Success is the VMM exiting 0 (CH's post-migration path).
+    ///
+    /// Only the `vm.counters` arm below returns
+    /// `ChvError::MigrationSourceResumed`: that read-only probe proves both
+    /// that the failed worker stopped and that Cloud Hypervisor resumed the
+    /// source. A VMM that exited non-zero proves no live sender remains, but
+    /// does not prove the source is running again, so it stays a generic
+    /// `Internal` and the source agent must fail closed.
     async fn wait_for_send_completion(
         &self,
         vm_id: &str,
@@ -3311,12 +3318,8 @@ impl ProcessCloudHypervisorAdapter {
                 .await
             {
                 Ok((200, _)) => {
-                    return Err(ChvError::Internal {
-                        reason: format!(
-                            "send-migration for vm {vm_id} failed: Cloud Hypervisor \
-                             resumed the source VM (the receiver aborted or the \
-                             transfer errored)"
-                        ),
+                    return Err(ChvError::MigrationSourceResumed {
+                        vm_id: vm_id.to_string(),
                     });
                 }
                 Ok((500, body))
@@ -9007,6 +9010,14 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
             })??
         };
 
+        // Source-resume invariant: only a `MigrationSourceResumed` completion
+        // result lets the agent resume the source and clear the durable
+        // migration intent. Keep transient transport failures on `Io`,
+        // `Timeout`, or `OutcomeUnknown`; HTTP refusals and VMM exits are
+        // deliberately not that signal because they do not confirm the
+        // source is running again. Mapping a transient failure to a
+        // definitive-safe variant would reintroduce the post-send
+        // source-resume race.
         if status != 200 && status != 204 {
             return Err(ChvError::Internal {
                 reason: format!(
@@ -9057,14 +9068,20 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
             stream
                 .write_all(request.as_bytes())
                 .await
-                .map_err(|e| ChvError::Io {
-                    path: api_socket.to_string_lossy().to_string(),
-                    source: e,
+                .map_err(|e| ChvError::OutcomeUnknown {
+                    operation: format!("receive-migration for vm {vm_id}"),
+                    reason: format!(
+                        "failed to write the request to {}: {e}; Cloud Hypervisor may \
+                         have received it and started the receiver",
+                        api_socket.display()
+                    ),
                 })?;
 
             // Same bound as send-migration: generous enough not to cut a
             // legitimate transfer. A timeout or a lost/incomplete reply is
             // reported distinctly so cancellation cannot be falsely confirmed.
+            // A post-connect write failure is also outcome-unknown: the
+            // request may have reached the VMM even though the write failed.
             let operation = format!("receive-migration for vm {vm_id}");
             let read_fut = read_migration_http_response(&mut stream, &operation);
             tokio::time::timeout(
@@ -18366,12 +18383,24 @@ mod tests {
         path: &std::path::Path,
         counters: Vec<(u16, String)>,
     ) -> Arc<std::sync::Mutex<Vec<String>>> {
+        serve_send_migration_with_send_response(path, 200, String::new(), counters)
+    }
+
+    /// Variant of [`serve_send_migration`] with a scripted
+    /// `vm.send-migration` HTTP response, for refusal/error-path tests.
+    fn serve_send_migration_with_send_response(
+        path: &std::path::Path,
+        send_status: u16,
+        send_body: String,
+        counters: Vec<(u16, String)>,
+    ) -> Arc<std::sync::Mutex<Vec<String>>> {
         use std::io::{Read as _, Write as _};
         let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
         let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = requests.clone();
         std::thread::spawn(move || {
             let mut counters = counters.into_iter();
+            let send_response = (send_status, send_body);
             for conn in listener.incoming() {
                 let Ok(mut conn) = conn else { break };
                 let mut buf = [0u8; 2048];
@@ -18380,7 +18409,7 @@ mod tests {
                 let line = request.lines().next().unwrap_or("").to_string();
                 seen.lock().unwrap().push(line.clone());
                 let (status, body) = if line.contains("vm.send-migration") {
-                    (200u16, String::new())
+                    send_response.clone()
                 } else if line.contains("vm.counters") {
                     counters.next().unwrap_or_else(|| {
                         (
@@ -18459,6 +18488,83 @@ mod tests {
         }
     }
 
+    /// A non-zero VMM exit proves the process stopped, but not that the source
+    /// was resumed as the writer. It must stay a generic failure, never the
+    /// CH-resumed signal that releases the source and clears its intent.
+    #[tokio::test]
+    async fn send_migration_vmm_exit_failure_is_not_the_source_resumed_signal() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let sock = dir.path().join("vm.sock");
+        let migrating = (
+            500u16,
+            r#"["Error from API","VM is currently migrating and can't be modified"]"#.to_string(),
+        );
+        let _requests = serve_send_migration(&sock, vec![migrating.clone(), migrating]);
+        let child = tokio::process::Command::new("sh")
+            .args(["-c", "sleep 0.35; exit 1"])
+            .spawn()
+            .unwrap();
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
+        insert_migration_vm(&adapter, "vm-1", &sock, child).await;
+
+        let err = adapter
+            .send_migration("vm-1", "tcp://127.0.0.1:49152", Some("op-1"))
+            .await
+            .expect_err("a non-zero VMM exit must fail the send");
+        assert!(
+            matches!(err, ChvError::Internal { .. }),
+            "a VMM exit is not the typed source-resumed signal, got {err:?}"
+        );
+        let removed = adapter.vms.write().await.remove("vm-1");
+        if let Some(mut proc) = removed {
+            proc.child.kill(&proc.api_socket, None);
+            proc.child.wait().await;
+        }
+    }
+
+    /// An HTTP refusal is a definitive VMM answer, but it is not the typed
+    /// CH-resumed signal: it does not prove the source is running again, so
+    /// source recovery must stay fail-closed.
+    #[tokio::test]
+    async fn send_migration_http_refusal_is_not_the_source_resumed_signal() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let sock = dir.path().join("vm.sock");
+        let _requests = serve_send_migration_with_send_response(
+            &sock,
+            500,
+            r#"["Error from API","VM is not running"]"#.to_string(),
+            vec![],
+        );
+        let child = tokio::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
+        insert_migration_vm(&adapter, "vm-1", &sock, child).await;
+
+        let err = adapter
+            .send_migration("vm-1", "tcp://127.0.0.1:49152", Some("op-1"))
+            .await
+            .expect_err("an HTTP refusal must fail the send");
+        assert!(
+            matches!(&err, ChvError::Internal { .. }),
+            "an HTTP refusal must stay a generic Internal error, got {err:?}"
+        );
+        assert!(
+            !matches!(&err, ChvError::MigrationSourceResumed { .. }),
+            "an HTTP refusal must never release the source, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("returned status 500"),
+            "the refusal status must be preserved, got {err:?}"
+        );
+        let removed = adapter.vms.write().await.remove("vm-1");
+        if let Some(mut proc) = removed {
+            proc.child.kill(&proc.api_socket, None);
+            proc.child.wait().await;
+        }
+    }
+
     /// A failed worker resumes the source VM and keeps the VMM alive; the
     /// read-only `vm.counters` probe then succeeds and the send must fail
     /// instead of reporting a cutover.
@@ -18483,6 +18589,10 @@ mod tests {
             .send_migration("vm-1", "tcp://127.0.0.1:49152", Some("op-1"))
             .await
             .expect_err("a resumed source must never be reported as a successful send");
+        assert!(
+            matches!(err, ChvError::MigrationSourceResumed { .. }),
+            "expected the typed CH-resumed signal, got {err:?}"
+        );
         assert!(
             format!("{err}").contains("resumed the source VM"),
             "expected the resumed-source diagnosis, got {err:?}"

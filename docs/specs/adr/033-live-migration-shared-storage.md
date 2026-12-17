@@ -246,7 +246,10 @@ records the mechanism. The ordering MUST be:
    VMM answers definitively that the send failed and the source is confirmed
    `Running` again (the node is the writer, nothing was handed off), when this
    node is explicitly chosen as the destination for the VM, or when the VM is
-   deleted. It is never cleared after a successful send or an unknown outcome.
+   deleted. On the source-agent path the definitive answer is the typed
+   `MigrationSourceResumed` signal, and the agent additionally requires its
+   follow-up resume to succeed before clearing the intent. It is never cleared
+   after a successful send or an unknown outcome.
 4. **Start `send_migration` on the source while the VM is still running.**
    Cloud Hypervisor performs the iterative memory pre-copy and pauses the VM
    itself for the final stop-and-copy round
@@ -274,11 +277,15 @@ records the mechanism. The ordering MUST be:
    NOT be resumed; that case is a post-cutover failure and follows the rule
    below.
 
-**After `send_migration` has been invoked the source is never resumed**, even if
-the CP dies, the destination fails to activate, or placement is not persisted.
-The only outcomes are forward completion or `NeedsAttention`. This is the
-guarantee that replaces a lease-before-resume hook that the current wrappers do
-not provide.
+**After a successful `send_migration`, or any outcome that does not prove the
+sender stopped, the source is never resumed**, even if the CP dies, the
+destination fails to activate, or placement is not persisted. The only outcomes
+are forward completion or `NeedsAttention`. A failed send is different only
+when it carries the typed `MigrationSourceResumed` signal: Cloud Hypervisor has
+already resumed the source, so the agent's idempotent resume call confirms that
+state rather than rolling back a cutover, and the durable intent is retained
+unless that confirmation succeeds. This is the guarantee that replaces a
+lease-before-resume hook that the current wrappers do not provide.
 
 Forward completion is executed by startup reconciliation for a shared row left
 in `Cutover`/`Activating`: it re-runs the idempotent `E+1` activation, tolerates
