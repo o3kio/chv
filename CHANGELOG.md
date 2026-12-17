@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Core-managed agent startup after per-node credential enrollment
+  (#1054 follow-up).** Enrollment records the node-local
+  `node_credential_path` in `cache.json`. The Core startup importer mirrors
+  the cache with `deny_unknown_fields`, so a cache written by a
+  post-enrollment agent was rejected with
+  `Migration(Malformed("unknown field node_credential_path"))` before the
+  node could report observed state. The importer now accepts and validates
+  the path while continuing to keep the credential itself outside Core. This
+  is a release blocker for the immutable `v0.4.0-rc.20` tag and is backported
+  to `release/0.4` for `v0.4.0-rc.21`.
+
 ## [0.4.0-rc.20] - 2026-12-17
 
 > Pre-cut cumulative release-prep record from `v0.4.0-rc.19`;
