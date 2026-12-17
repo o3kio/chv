@@ -101,7 +101,7 @@ Set `VERSION` to the release you want, without the leading `v`.
 Debian / Ubuntu:
 
 ```bash
-VERSION="0.4.0-rc.19"
+VERSION="0.4.0-rc.22"
 # GitHub rewrites RC asset filenames: X.Y.Z-rc.N -> X.Y.Z.rc.N.
 ASSET_VERSION="${VERSION/-rc./.rc.}"
 BASE_URL="https://github.com/o3kio/chv/releases/download/v${VERSION}"
@@ -116,7 +116,7 @@ sha256sum -c --ignore-missing SHA256SUMS
 RHEL / Rocky / AlmaLinux:
 
 ```bash
-VERSION="0.4.0-rc.19"
+VERSION="0.4.0-rc.22"
 ASSET_VERSION="${VERSION/-rc./.rc.}"
 BASE_URL="https://github.com/o3kio/chv/releases/download/v${VERSION}"
 
@@ -536,7 +536,7 @@ sudo ./scripts/quick-install.sh --uninstall --purge
 
 When curl-piping, pass flags after `--`:
 `… | sudo bash -s -- --uninstall --purge`. The minimum version is `0.4.0`;
-pin `--version 0.4.0-rc.19` until `0.4.0` is stable. Full flag semantics are in
+pin `--version 0.4.0-rc.22` until `0.4.0` is stable. Full flag semantics are in
 the [installer reference](installer-reference.md#quick-installsh-flags) and
 the removal paths in [uninstall](uninstall.md#quick-install-removal-quick-installsh).
 

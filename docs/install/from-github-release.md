@@ -133,7 +133,7 @@ To install a tarball without extracting it, point the installer from a
 repository checkout at the file and give it the expected digest:
 
 ```bash
-sudo INSTALL_CHV_TARBALL_PATH=/path/to/chv-0.4.0-rc.19-linux-amd64.tar.gz \
+sudo INSTALL_CHV_TARBALL_PATH=/path/to/chv-0.4.0-rc.22-linux-amd64.tar.gz \
      INSTALL_CHV_TARBALL_SHA256=<64-hex-sha256> \
      ./scripts/install.sh
 ```

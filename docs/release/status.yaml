@@ -50,69 +50,96 @@ release:
     install_note: >-
       it predates the binary-served Web UI and the proxy-only nginx TLS edge shape
   candidate:
-    version: "v0.4.0-rc.19"
-    published_at: "2026-12-14T15:39:30Z"
-    published_date: "2026-12-14"
-    tag_commit: "8d7b3a94f4790c0a48318d865cd76097b45871ca"
-    tag_commit_short: "8d7b3a94"
-    release_url: "https://github.com/o3kio/chv/releases/tag/v0.4.0-rc.19"
+    version: "v0.4.0-rc.22"
+    published_at: "2026-12-17T16:57:58Z"
+    published_date: "2026-12-17"
+    tag_commit: "a353b5ea3bc88770bbd4108715fda1decf7b60b7"
+    tag_commit_short: "a353b5ea"
+    release_url: "https://github.com/o3kio/chv/releases/tag/v0.4.0-rc.22"
     prerelease: true
-    superseded_as_stable_base: true
+    superseded_as_stable_base: false
     supersede_note: >-
-      by the Phase 1 and Phase 2 product merges below
+      It is the latest published corrective candidate, but its exact-tag
+      real-KVM lane failed and it cannot be promoted or supply qualification.
+      It carries the #1096 Core nodecache fix and the #1095 qualification
+      credential-encryption-key provisioning that rc.21 omitted, plus the
+      #1098 m4.3 VMM-wait harness fix. rc.20 and rc.21 are published but
+      blocked and unqualified; their immutable tags must not be moved.
     install_caveat: >-
-      It also has the disclosed create-path defect
-      [#1036](https://github.com/o3kio/chv/issues/1036).
+      It is a non-qualifying pre-release: exact-tag real-KVM passed only 3/6,
+      fresh-host 4/4 was withheld, and Stage C is not open. A successor RC
+      carrying the corrected qualification harness is required. Qualification
+      runs on a dedicated isolated nested-KVM guest, and the fresh-host lane
+      uses systemd-nspawn on that guest; neither is bare-metal or field
+      evidence.
     qualification:
       qualified: false
-      exact_tag_real_kvm_6_of_6: not-run
-      fresh_host_4_of_4: passed-locally-at-tag
+      exact_tag_real_kvm_6_of_6: failed
+      fresh_host_4_of_4: not-run
   stable_target:
     version: "v0.4.0"
     tagged: false
-    next_candidate: "v0.4.0-rc.20"
+    next_candidate: "v0.4.0-rc.23"
     next_candidate_cut: false
     requirements: >-
-      a cut stable-base candidate line, exact-tag real-KVM 6/6 and fresh-host
-      4/4 on that tag, its support matrix, a completed 21–30 day Stage C window
-      opened by a clean install of that artifact, and the stable promotion gate
-      (including the second-custodian key recovery)
+      a successor to the non-qualifying rc.22 candidate, exact-tag real-KVM
+      6/6 and fresh-host 4/4 on that successor tag, its support matrix, a
+      completed 21–30 day Stage C window opened by a clean install of the
+      published successor artifact, and the stable promotion gate (including
+      the second-custodian key recovery)
 
 frozen_release_branch:
   name: "release/0.4"
-  cut: false
-  cut_from: "prepared `v0.4.0-rc.20` candidate commit"
+  cut: true
+  cut_from: >-
+    prepared `v0.4.0-rc.20` candidate commit `6ed50f1b`; rc.21 tag commit
+    `6e65a14b` adds only #1098 and release documentation, and rc.22 tag commit
+    `a353b5ea` adds the #1096/#1095 corrective backports and corrected
+    changelog
   note: >-
     RC/stable tags, `check-rc-drift`, the exact-tag lanes, and the support
     matrix target `release/0.4`; cluster-1.0 / E-epic work continues on
-    `main` without invalidating the Stage C window. Only blocker-class fixes
-    and explicitly classified lane-only cosmetic/docs changes are backported
-    with an explicit window-restart decision.
+    `main` without invalidating the Stage C window. Only classified
+    blocker/docs changes are backported with a window-restart decision.
+    rc.20 and rc.21 are blocked and cannot supply qualification. rc.22
+    carries the corrective backports but failed exact-tag real-KVM, so a
+    successor must pass its own exact-tag lanes before Stage C can open.
 
 stage_c_window:
-  candidate: "v0.4.0-rc.19"
-  state: invalidated
-  opened_at: "2026-12-14T15:54:49Z"
-  ended_on: "2026-12-14"
+  candidate: "v0.4.0-rc.22"
+  state: not-open
+  opened_at: "PENDING"
+  ended_on: "PENDING"
   reason: >-
-    The first Phase 1 product merge invalidated the window before completion
-    (recorded 2026-12-15).
+    The exact-tag real-KVM lane failed, so no Stage C window may open on this
+    artifact. The schema-required `opened_at` and `ended_on` fields are
+    explicitly `PENDING`, not window-opening facts.
   next: >-
-    A new 21–30 day window must open on the rc.20 line with a clean install of
-    that artifact.
+    Cut a successor after the qualification-harness corrections merge. Open a
+    new 21–30 day window only from a clean install of that published
+    successor after both of its exact-tag lanes pass, then replace these
+    `PENDING` sentinels with the actual window-opening facts.
 
 support_matrix:
   current:
-    path: docs/release/v0.4.0-rc.18-support-matrix.md
-    title: "v0.4.0-rc.18"
-    published_on: "2026-12-12"
-    covers_candidate: "v0.4.0-rc.18"
-    covers_latest_candidate: false
+    path: docs/release/v0.4.0-rc.22-support-matrix.md
+    title: "v0.4.0-rc.22"
+    published_on: "2026-12-17"
+    covers_candidate: "v0.4.0-rc.22"
+    covers_latest_candidate: true
     is_qualification: false
     note: >-
-      It describes the rc.18 artifact only; there is **no rc.19 or rc.20
-      support matrix yet**.
+      It describes the rc.22 artifact only: the corrective candidate carrying
+      #1096/#1095 whose exact-tag real-KVM lane failed. rc.22 cannot supply
+      qualification or open Stage C. rc.20 and rc.21 are blocked and cannot
+      supply exact-tag evidence.
   historical:
+    - path: docs/release/v0.4.0-rc.21-support-matrix.md
+      title: "v0.4.0-rc.21"
+      note: "Historical record for the blocked rc.21 artifact."
+    - path: docs/release/v0.4.0-rc.18-support-matrix.md
+      title: "v0.4.0-rc.18"
+      note: "Historical record for the rc.18 artifact."
     - path: docs/release/v0.4.0-rc.8-support-matrix.md
       title: "v0.4.0-rc.8"
       note: "Historical record for the rc.8 artifact."

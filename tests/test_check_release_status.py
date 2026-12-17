@@ -139,21 +139,25 @@ class ReleaseStatusTests(unittest.TestCase):
         release = data["release"]
 
         self.assertEqual(release["stable"]["version"], "v0.3.0")
-        self.assertEqual(release["candidate"]["version"], "v0.4.0-rc.19")
+        self.assertEqual(release["candidate"]["version"], "v0.4.0-rc.22")
         self.assertEqual(
-            release["candidate"]["published_at"], "2026-12-14T15:39:30Z"
+            release["candidate"]["published_at"], "2026-12-17T16:57:58Z"
         )
         self.assertEqual(
             release["candidate"]["tag_commit"],
-            "8d7b3a94f4790c0a48318d865cd76097b45871ca",
+            "a353b5ea3bc88770bbd4108715fda1decf7b60b7",
         )
         self.assertFalse(release["candidate"]["qualification"]["qualified"])
-        self.assertTrue(release["candidate"]["superseded_as_stable_base"])
+        self.assertEqual(
+            release["candidate"]["qualification"]["exact_tag_real_kvm_6_of_6"],
+            "failed",
+        )
+        self.assertFalse(release["candidate"]["superseded_as_stable_base"])
         self.assertEqual(data["last_updated"], "2026-12-17")
-        self.assertEqual(data["stage_c_window"]["state"], "invalidated")
+        self.assertEqual(data["stage_c_window"]["state"], "not-open")
         frozen = data["frozen_release_branch"]
         self.assertEqual(frozen["name"], "release/0.4")
-        self.assertFalse(frozen["cut"])
+        self.assertTrue(frozen["cut"])
         self.assertIn("prepared", frozen["cut_from"])
         self.assertIn("v0.4.0-rc.20", frozen["cut_from"])
         self.assertIn("check-rc-drift", frozen["note"])
@@ -164,14 +168,14 @@ class ReleaseStatusTests(unittest.TestCase):
         self.assertIn("window-restart decision", frozen["note"])
         self.assertEqual(release["stable_target"]["version"], "v0.4.0")
         self.assertFalse(release["stable_target"]["tagged"])
-        self.assertEqual(release["stable_target"]["next_candidate"], "v0.4.0-rc.20")
+        self.assertEqual(release["stable_target"]["next_candidate"], "v0.4.0-rc.23")
         self.assertFalse(release["stable_target"]["next_candidate_cut"])
         matrix = data["support_matrix"]["current"]
-        self.assertEqual(matrix["path"], "docs/release/v0.4.0-rc.18-support-matrix.md")
-        self.assertEqual(matrix["covers_candidate"], "v0.4.0-rc.18")
-        self.assertFalse(matrix["covers_latest_candidate"])
+        self.assertEqual(matrix["path"], "docs/release/v0.4.0-rc.22-support-matrix.md")
+        self.assertEqual(matrix["covers_candidate"], "v0.4.0-rc.22")
+        self.assertTrue(matrix["covers_latest_candidate"])
         self.assertFalse(matrix["is_qualification"])
-        self.assertIn("no rc.19 or rc.20", matrix["note"])
+        self.assertIn("rc.20 and rc.21 are blocked", matrix["note"])
         storage = next(
             cap for cap in data["capabilities"] if cap["id"] == "storage-profiles"
         )
@@ -182,6 +186,23 @@ class ReleaseStatusTests(unittest.TestCase):
         self.assertEqual(tiers["multi-host"], "CODE-SUPPORTED")
         self.assertEqual(tiers["volvisor"], "DESIGN-ONLY")
         self.assertEqual(tiers["backup-restore"], "UNSUPPORTED")
+
+    def test_not_open_stage_row_does_not_claim_a_window_opened(self):
+        data = self.valid_data()
+        self.assertEqual(data["stage_c_window"]["state"], "not-open")
+        self.assertEqual(data["stage_c_window"]["opened_at"], "PENDING")
+        self.assertEqual(data["stage_c_window"]["ended_on"], "PENDING")
+
+        row = checker._render_current_status_stage_row(data)
+
+        self.assertIn("**not open**", row)
+        self.assertIn("no Stage C window has opened", row)
+        self.assertNotIn("opened 2026-", row)
+        self.assertNotIn("opened PENDING", row)
+
+        data["stage_c_window"]["state"] = "open"
+        with self.assertRaisesRegex(checker.StatusError, "opened_at"):
+            checker.validate_status(data, ROOT)
 
     def test_yaml_subset_parser_handles_blocks_comments_and_scalars(self):
         parsed = checker.parse_yaml(
@@ -426,7 +447,7 @@ escaped: "a\"b # c" # real
             checker.validate_status(data, ROOT)
 
         data = self.valid_data()
-        data["support_matrix"]["current"]["covers_latest_candidate"] = True
+        data["support_matrix"]["current"]["covers_latest_candidate"] = False
         with self.assertRaisesRegex(checker.StatusError, "covers_latest_candidate"):
             checker.validate_status(data, ROOT)
 
@@ -524,27 +545,25 @@ escaped: "a\"b # c" # real
         self.assertEqual(check.returncode, 0, check.stderr)
 
         readme = (self.dir / "README.md").read_text(encoding="utf-8")
-        self.assertIn("sudo INSTALL_CHV_VERSION=0.4.0-rc.19 bash -s", readme)
-        self.assertNotIn("INSTALL_CHV_VERSION=v0.4.0-rc.19", readme)
-        self.assertIn("v0.4.0-rc.18 support matrix", readme)
-        self.assertIn("no rc.19 or rc.20 support matrix", readme)
+        self.assertIn("sudo INSTALL_CHV_VERSION=0.4.0-rc.22 bash -s", readme)
+        self.assertNotIn("INSTALL_CHV_VERSION=v0.4.0-rc.22", readme)
+        self.assertIn("v0.4.0-rc.22 support matrix", readme)
+        self.assertIn("rc.20 and rc.21 are blocked", readme)
 
         status_page = (self.dir / "docs/release/current-status.md").read_text(
             encoding="utf-8"
         )
-        self.assertIn("8d7b3a94f4790c0a48318d865cd76097b45871ca", status_page)
-        self.assertIn("--version 0.4.0-rc.19", status_page)
-        self.assertNotIn("--version v0.4.0-rc.19", status_page)
-        self.assertIn("invalidated on 2026-12-14", status_page)
+        self.assertIn("a353b5ea3bc88770bbd4108715fda1decf7b60b7", status_page)
+        self.assertIn("--version 0.4.0-rc.22", status_page)
+        self.assertNotIn("--version v0.4.0-rc.22", status_page)
+        self.assertIn("**not open**", status_page)
         self.assertIn(
-            "| Frozen release branch | **Not cut yet.** Policy (#1046) adopted: "
-            "`release/0.4` will be cut from the prepared `v0.4.0-rc.20` "
-            "candidate commit. RC/stable tags, `check-rc-drift`, the exact-tag "
-            "lanes, and the support matrix target `release/0.4`; cluster-1.0 / "
-            "E-epic work continues on `main` without invalidating the Stage C "
-            "window. Only blocker-class fixes and explicitly classified "
-            "lane-only cosmetic/docs changes are backported with an explicit "
-            "window-restart decision. |",
+            "| Frozen release branch | **Cut.** Policy (#1046) adopted: "
+            "`release/0.4` was cut from the prepared `v0.4.0-rc.20` "
+            "candidate commit `6ed50f1b`; rc.21 tag commit `6e65a14b` "
+            "adds only #1098 and release documentation, and rc.22 tag commit "
+            "`a353b5ea` adds the #1096/#1095 corrective backports and corrected "
+            "changelog",
             status_page,
         )
         status_lines = status_page.splitlines()
@@ -599,8 +618,8 @@ escaped: "a\"b # c" # real
             ),
             (
                 "docs/release/current-status.md",
-                "**v0.4.0-rc.19 is superseded as the stable base**",
-                "**v0.4.0-rc.19 is current**",
+                "**No.** v0.4.0-rc.22 is cut and published",
+                "**Yes.** v0.4.0-rc.22 is cut and published",
                 "current-status-at-a-glance",
             ),
             (
@@ -813,9 +832,9 @@ escaped: "a\"b # c" # real
                 )
                 path = self.dir / relative
                 contents = path.read_text(encoding="utf-8")
-                self.assertIn("0.4.0-rc.19", contents)
+                self.assertIn("0.4.0-rc.22", contents)
                 path.write_text(
-                    contents.replace("0.4.0-rc.19", "0.4.0-rc.12", 1),
+                    contents.replace("0.4.0-rc.22", "0.4.0-rc.12", 1),
                     encoding="utf-8",
                 )
 
@@ -838,7 +857,7 @@ escaped: "a\"b # c" # real
                 )
                 path = self.dir / relative
                 path.write_text(
-                    path.read_text(encoding="utf-8").replace("rc.19", "rc.N"),
+                    path.read_text(encoding="utf-8").replace("rc.22", "rc.N"),
                     encoding="utf-8",
                 )
 
@@ -937,7 +956,7 @@ escaped: "a\"b # c" # real
         path = self.dir / "docs/install/upgrade.md"
         path.write_text(
             path.read_text(encoding="utf-8")
-            + "\nCurrent pin: V0.4.0-RC.19\n",
+            + "\nCurrent pin: V0.4.0-RC.22\n",
             encoding="utf-8",
         )
         result = self.run_checker("--check", "--root", str(self.dir))
