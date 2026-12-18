@@ -4575,10 +4575,13 @@ impl Orchestrator {
                 // the local-qualified Core create; `legacy` stays direct-stord.
                 // Missing/NULL authority fails OPEN as legacy to preserve the
                 // pre-#378 contract for deployments whose inventory has not
-                // reported a mode (and for pre-marker CreateVolume rows).
-                // Explicit `core-native`/unknown values fail closed. A
-                // CreateVolume accepted under one authority class may not be
-                // replayed or dispatched after the node switched class.
+                // reported a mode. Explicit `core-native`/unknown values fail
+                // closed. A CreateVolume accepted under one authority class may
+                // not be replayed or dispatched after the node switched class:
+                // a pre-marker row (NULL correlation_id) was produced by the
+                // pre-Row-1 BFF, which rejected core-managed nodes, so it is
+                // implicitly legacy-accepted and may only dispatch on a
+                // legacy/NULL node.
                 let node_domain =
                     NodeId::new(node_id.to_string()).map_err(|e| ChvError::Internal {
                         reason: format!("invalid node_id {node_id:?}: {e}"),
@@ -4605,22 +4608,21 @@ impl Orchestrator {
                         });
                     }
                 };
-                if let Some(accepted) = row
+                let accepted_authority = row
                     .correlation_id
                     .as_deref()
                     .and_then(|value| value.strip_prefix(VOLUME_CREATE_AUTHORITY_PREFIX))
-                {
-                    if accepted != authority {
-                        return Err(ChvError::Precondition {
-                            code: "VOLUME_CREATE_AUTHORITY_MISMATCH".to_string(),
-                            reason: format!(
-                                "CreateVolume operation {} was accepted under '{accepted}' \
-                                 authority but node {node_id} is now '{authority}'; refusing \
-                                 to replay or downgrade the operation",
-                                row.operation_id
-                            ),
-                        });
-                    }
+                    .unwrap_or(AUTHORITY_MODE_LEGACY);
+                if accepted_authority != authority {
+                    return Err(ChvError::Precondition {
+                        code: "VOLUME_CREATE_AUTHORITY_MISMATCH".to_string(),
+                        reason: format!(
+                            "CreateVolume operation {} was accepted under '{accepted_authority}' \
+                             authority but node {node_id} is now '{authority}'; refusing \
+                             to replay or downgrade the operation",
+                            row.operation_id
+                        ),
+                    });
                 }
                 let size = u64::try_from(capacity).map_err(|_| ChvError::InvalidArgument {
                     field: "capacity_bytes".to_string(),
@@ -8378,7 +8380,8 @@ mod tests {
     }
 
     /// Row 1: make a CreateVolume node explicitly legacy-authority (the
-    /// historical direct-stord path). Create dispatch refuses NULL authority.
+    /// historical direct-stord path). Missing/NULL authority also fails open
+    /// to legacy, while explicit core-native/unknown authority refuses.
     async fn seed_legacy_create_node(pool: &StorePool, node_id: &str) {
         seed_node(pool, node_id).await;
         seed_node_tenant_ready(pool, node_id).await;
@@ -14379,6 +14382,12 @@ mod tests {
                 "node-cr-upgrade",
                 Some("core-managed"),
                 Some("volume-create-authority=legacy"),
+                "VOLUME_CREATE_AUTHORITY_MISMATCH",
+            ),
+            (
+                "node-cr-premarker-upgrade",
+                Some("core-managed"),
+                None,
                 "VOLUME_CREATE_AUTHORITY_MISMATCH",
             ),
         ] {

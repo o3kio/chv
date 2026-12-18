@@ -44,11 +44,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `legacy` keeps the direct-stord path, explicit `core-managed` enters the
   qualified Core create, and explicit `core-native`/unknown values fail closed
   before journaling. Core-managed and legacy creates persist an authority
-  marker on the operation row; Core-managed non-local/qcow2/NFS-export linkage
+  marker on the operation row; pre-marker rows are implicitly legacy-accepted,
+  dispatch historically on legacy/NULL nodes, and refuse with
+  `VOLUME_CREATE_AUTHORITY_MISMATCH` on a core-managed node; Core-managed non-local/qcow2/NFS-export linkage
   is refused before any `volumes`/desired-state/operation insert; legacy create
   behavior for all classes is unchanged. The CP `CreateVolume` arm resolves
-  authority the same way (NULL as legacy, pre-marker rows retain historical
-  dispatch), refuses a replay after a mode change, derives owner/kind/class/
+  authority the same way (NULL as legacy; pre-marker rows are implicitly
+  legacy-accepted, dispatch on legacy/NULL nodes, and refuse on core-managed
+  nodes), refuses a replay after a mode change, derives owner/kind/class/
   size/image/migratable provenance from durable `volumes` rows for
   core-managed creates, re-validates local/raw/no-export/data qualification
   before dispatch, and preserves legacy NFS fact resolution. Only a

@@ -749,9 +749,11 @@ this is not a claim of all-class retirement.
   the sole create producer (the CP lifecycle create shim stays closed).
 - **CP dispatch:** the `CreateVolume` arm resolves authority the same way
   (NULL/missing fails open to `legacy`, explicit `core-managed` enters the
-  Core lane, explicit `core-native`/unknown refuses pre-send, and pre-marker
-  rows retain historical dispatch), and refuses a replay whose stored
-  authority marker disagrees with the node's current mode. On `core-managed`,
+  Core lane, explicit `core-native`/unknown refuses pre-send). A pre-marker
+  row (NULL `correlation_id`) is implicitly legacy-accepted: it dispatches
+  historically on legacy/NULL nodes and refuses on core-managed nodes. It
+  refuses a replay whose accepted authority disagrees with the node's current
+  mode. On `core-managed`,
   provenance (class/owner/kind/size/raw/no export) is derived from durable
   `volumes` rows and re-validated before any agent RPC; non-qualified facts
   refuse pre-send. The legacy arm preserves NFS fact resolution and all
