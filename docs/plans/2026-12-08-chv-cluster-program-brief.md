@@ -32,8 +32,9 @@ with:
 2. **Shared storage** as the live-migration substrate.
 3. **VLAN-aware cluster networking** (access-mode VLAN per network).
 4. **Control-plane availability** via active-passive SQLite replication and
-   manual fenced recovery (ADR-051/E14), sequenced after live migration; the
-   former HA-lite host-fencing/VM-restart direction is superseded.
+   manual fenced recovery (ADR-051/E14), sequenced after live migration (E09)
+   and backup/restore (E11); the former HA-lite host-fencing/VM-restart
+   direction is superseded.
 5. **Backup/restore** with tested restore validation.
 6. **Rolling host upgrades** using live migration to evacuate.
 7. **Cluster observability and qualification evidence** at 3 and 5 hosts.
@@ -136,10 +137,12 @@ The program deliberately chooses the **easiest defensible path**:
 - **Single active control plane** with autonomous nodes and one passive,
   non-serving SQLite replica instead of automatic control-plane HA (ADR-051).
   Avoids a consensus/database rewrite; promotion is manual and fenced.
-- **Active-passive replication after live migration and shared storage**
-  (E14) because durable peer acknowledgement, bundle/key custody, and split-brain
-  refusal are the riskiest parts. The former HA-lite host-failover direction is
-  superseded.
+- **Active-passive replication after live migration and backup/restore**
+  (E14, depends on E09 and E11) because durable peer acknowledgement,
+  bundle/key custody, and split-brain refusal are the riskiest parts. E11 is
+  sequencing plus key-separation/contract coordination: E14 does not call the
+  tenant-backup engine or reuse its tables/routes. The former HA-lite
+  host-failover direction is superseded.
 
 ---
 
@@ -431,7 +434,7 @@ a three-node fleet installed from packages.
 9. **Backup/restore** (pause-snapshot-resume, raw disk, export to NFS/S3,
    retention, restore validation, encryption).
 
-### Wave 7 — Control-plane replication and recovery (8–12 weeks; needs Waves 4–6)
+### Wave 7 — Control-plane replication and recovery (8–12 weeks; needs E01/E02, E09 live migration in Wave 5, and E11 backup in Wave 6)
 
 10. **Active-passive CP replication (E14)** (verified snapshot bundles,
     checkpoint-safe stream with durable peer ack, optional S3, manual fenced
@@ -451,7 +454,7 @@ Wave 0 -> Wave 3 (VLAN, snapshots, inventory, observability)  [parallel]
 Wave 0 -> Wave 4 (NFS)                                        [parallel]
 Wave 1 + Wave 2 + Wave 4 -> Wave 5 (live migration -> rolling upgrade)
 Wave 3 + Wave 4 -> Wave 6 (backup)
-Wave 4 + Wave 5 + Wave 6 -> Wave 7 (CP replication E14)
+Wave 1 + Wave 2 + Wave 4 + Wave 5 (E09) + Wave 6 (E11) -> Wave 7 (CP replication E14)
 All -> Wave 8 (qualification)
 ```
 

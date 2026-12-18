@@ -190,12 +190,17 @@ These are tracked as adjacent tracks (§11), not silently included.
 | E09 | Live migration v1 | 5 | E01,E02,E03,E05,E07 | shared-storage mode, preflight, GARP, SLO |
 | E10 | Rolling upgrade | 5 | E09 | drain/upgrade/rejoin, N-1 compat |
 | E11 | Backup/restore (tenant) | 6 | E04,E07 | pause-snapshot-export, restore validation |
-| E14 | Active-passive control-plane replication/recovery | 7 | E01,E02,E06,E11 | verified bundles, stream/durable peer ack, optional S3, fenced promotion, sync UI |
+| E14 | Active-passive control-plane replication/recovery | 7 | E01,E02,E06,E09,E11 | verified bundles, stream/durable peer ack, optional S3, fenced promotion, sync UI |
 | E12 | HA-lite (superseded) | — | — | historical only; replaced by E14/ADR-051 |
 | E13 | Qualification | 8 | all active epics including E14 | 3/5-node evidence, chaos, performance, support matrix |
 
 Epic bodies with acceptance criteria and validation ladders live in
 [`epics/cluster-1.0/`](epics/cluster-1.0/).
+
+E14 lists E09 for sequencing (M4 live migration completes first) and E11 for
+sequencing plus key-separation/contract coordination (M6 backup completes
+first; E14 does not call the E11 tenant-backup engine or reuse its
+tables/routes).
 
 ---
 
@@ -212,10 +217,15 @@ E00 ──┬── E01 ── E02 ───────────────
       │               ▼
       │             E09 ── E10
       │               │
-      ├── E04 ────────┼── E11 ── E14
-      │               │
-      └── E06 ────────┴────────── E13
+      ├── E04 ────────┼── E11 ──┐
+      │               │         │
+      └── E06 ────────┴─────┐   │
+                            ▼   ▼
+                            E14 ── E13
 ```
+
+E13 depends on all active epics including E14; the diagram shows only E14's
+incoming sequencing edges.
 
 **Critical path:** E00 → E01 → E02 → E09 → E10 → E13.
 
@@ -341,8 +351,9 @@ dominated by E01/E02, E09, and E14. The program should not promise a date
 until M1 passes; transport estimates are the least reliable.
 
 **Sequencing rule:** do not start E14 (control-plane replication) before M4
-(live migration) and M6 (backup) pass. A failed replication/promotion
-implementation can cause data loss or split brain; it must not be rushed.
+(live migration, end of E09) and M6 (backup, end of E11) pass. A failed
+replication/promotion implementation can cause data loss or split brain; it
+must not be rushed.
 
 ---
 
@@ -506,7 +517,7 @@ independent review. Creation order:
 7. E09 — depends on E01/E02/E03/E05/E07.
 8. E10 — depends on E09.
 9. E11 — depends on E04/E07.
-10. E14 (active-passive control-plane replication) — depends on E01/E02/E06/E11; supersedes E12.
+10. E14 (active-passive control-plane replication) — depends on E01/E02/E06/E09/E11 (E09/M4 and E11/M6 sequencing; E11 is key-separation/contract coordination, not runtime execution); supersedes E12.
 11. E12 (HA-lite) — historical/superseded; do not open as active work.
 12. E13 — depends on all active epics including E14.
 

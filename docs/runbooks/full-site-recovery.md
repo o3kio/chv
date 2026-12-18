@@ -18,9 +18,9 @@
 - Replacement hardware, or VMs in an external cloud provider, for all CHV roles (control plane and hypervisor nodes)
 - CHV installation media/packages
 - Network configuration (IPs, DNS, VLANs) documented or recoverable
-- Control-plane database backup/bundle from the control plane
-- Matching `/etc/chv/encryption.key`, certificate/CA backup (or willingness to rotate all certs), and `cluster_identity`/`/etc/chv/cluster_id`
-- Note: ADR-051/E14 verified snapshots, passive-peer replication, optional S3 upload, and fenced `adopt --new-instance` are **design-only** today; current backups are raw DB copies plus separately copied key/certs (see `OPERATIONS.md` and `control-plane-dr.md`)
+- Verified/stopped control-plane SQLite database backup from the control plane (see [Control Plane DR](control-plane-dr.md))
+- Matching `/etc/chv/encryption.key` and certificate/CA backup (or willingness to rotate all certs)
+- Note: ADR-051/E14's cluster identity/epoch/instance trust schema, verified snapshots, passive-peer replication, optional S3 upload, and fenced `adopt --new-instance` are **design-only** today; current backups are raw DB copies plus separately copied key/certs (see `OPERATIONS.md` and `control-plane-dr.md`)
 
 ---
 
@@ -40,7 +40,7 @@ CHV recovery follows a strict startup order. Do not skip steps.
 
 ## 2. Rebuild the Control Plane
 
-Follow [Control Plane DR](control-plane-dr.md) — Scenario A (control-plane host rebuild) in full. Fence the old control plane first; restore DB + matching key + certs (`/etc/chv/certs/` and/or `/etc/chv/pki/`) + cluster identity; never start two active control planes.
+Follow [Control Plane DR](control-plane-dr.md) — Scenario A (control-plane host rebuild) in full. Fence the old control plane first; restore DB + matching key + PKI certs (`/etc/chv/certs/` and/or `/etc/chv/pki/`); never start two active control planes.
 
 Key additional steps for a full site recovery:
 
@@ -89,7 +89,11 @@ sudo ./install.sh
 ```
 
 The `chv-node` package installs `chv-agent`, `chv-stord`, and `chv-nwd`.
-`install.sh` installs the full stack. It has no component selection.
+`install.sh` defaults to the all-in-one role and installs the full stack;
+multi-host layouts use the supported `--role=all-in-one|control-plane|node`
+flags with their required TLS and bootstrap arguments (see
+[`docs/DEPLOYMENT.md`](../DEPLOYMENT.md#multi-host-role-install-cluster-10-e01)
+and [`multi-host-pki.md`](multi-host-pki.md#3-control-plane-configuration)).
 
 ### 3b. Configure Agent
 

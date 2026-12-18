@@ -298,7 +298,7 @@ Status values: `healthy` (all pass), `degraded` (DB pass but agent issues), `unh
 
 | Area | Gap | Priority |
 |------|-----|----------|
-| Backend | Tenant backup/restore: **not implemented — API/UI hard-fenced (`501 NOT_IMPLEMENTED`)**; tenant-data protection is the operator's responsibility. Control-plane replication/recovery ([ADR-051](specs/adr/051-active-passive-control-plane-replication.md), E14) is design-only; current CP recovery is manual fenced DB + key + PKI + cluster identity | P2 |
+| Backend | Tenant backup/restore: **not implemented — API/UI hard-fenced (`501 NOT_IMPLEMENTED`)**; tenant-data protection is the operator's responsibility. Control-plane replication/recovery ([ADR-051](specs/adr/051-active-passive-control-plane-replication.md), E14) is design-only; current CP recovery is manual fenced backup/restore of DB + key + PKI, consistent with [DEPLOYMENT-ARCHITECTURE.md](DEPLOYMENT-ARCHITECTURE.md) UC-9 | P2 |
 | Backend | Concurrent-write disk migration unproven (issue #394); control-plane-orchestrated migration path unqualified | P1 |
 | Backend | iSCSI and Ceph RBD storage backend adapters planned, not production-complete | P2 |
 | UI | 23 legacy `.svelte` components remain above 300 lines (largest: `login/+page.svelte` at 385, `FilterBar.svelte` at 373). The issue #1053 targets are all below the limit; `npm run check` runs `scripts/check-svelte-size.mjs`, which rejects new violations and growth of allow-listed legacy files | P2 |

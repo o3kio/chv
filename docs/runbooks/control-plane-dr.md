@@ -12,10 +12,10 @@ binary. Use the current manual path below until those commands and their
 qualification evidence land.
 
 > **Scope.** This runbook recovers the control-plane SQLite database,
-> credential-encryption key, PKI material, and cluster identity. It is
-> separate from tenant VM/volume backup (ADR-036/E11), which remains
-> hard-fenced (`501 NOT_IMPLEMENTED`). Never query `/v1/backups/**` for
-> control-plane backups; those routes belong to the fenced tenant surface.
+> credential-encryption key, and PKI material. It is separate from tenant
+> VM/volume backup (ADR-036/E11), which remains hard-fenced (`501
+> NOT_IMPLEMENTED`). Never query `/v1/backups/**` for control-plane backups;
+> those routes belong to the fenced tenant surface.
 
 ## Prerequisites
 
@@ -25,13 +25,18 @@ qualification evidence land.
     host's runtime copy; the passive peer does **not** hold the recovery key
     unless an explicit opt-in profile with compensating controls was chosen;
     or
-  - a stopped/offline backup of the SQLite database **and** the matching
-    `/etc/chv/encryption.key`, CA/control-plane certificate/key material
-    (covering `/etc/chv/certs/` and, for multi-host, `/etc/chv/pki/`), and
-    `cluster_identity` (`/etc/chv/cluster_id` and the DB record); or
+  - a verified/stopped offline backup of the SQLite database **and** the
+    matching `/etc/chv/encryption.key`, plus CA/control-plane
+    certificate/key material (covering `/etc/chv/certs/` and, for multi-host,
+    `/etc/chv/pki/`); or
   - the existing pre-migration raw DB backup under `/var/lib/chv/backups/`
     (`controlplane.db.<YYYYMMDDHHMMSS>.bak`, last 10) **plus** the matching
     key and PKI material copied separately.
+- Current manual recovery requires a verified/stopped SQLite database, the
+  matching `/etc/chv/encryption.key`, and PKI material. The ADR-051/E14
+  design adds `cluster_identity`/`cluster_epoch`/`cp_instance_id` and agent
+  trust-enforcement schema as implementation prerequisites; none of that
+  schema exists in this release.
 - The old control-plane host is **stopped and network/power fenced**, with the
   time, operator, and method recorded. There is no automatic failover; do not
   start a second active control plane while the old one can still serve.
@@ -53,8 +58,8 @@ without the fenced promotion procedure in ADR-051 §5 (once implemented).
 - VMs and guest networking continue; management mutations, migrations, and
   scheduling are unavailable (ADR-006).
 - **Recovery target:** verify/fence the old host, restore the newest verified
-  DB + key + PKI + cluster identity on a replacement host, start it, and
-  confirm agents reconnect without VM recreation.
+  DB + key + PKI on a replacement host, start it, and confirm agents reconnect
+  without VM recreation.
 
 ### Scenario B — Control Plane Database Corrupted
 
@@ -87,8 +92,9 @@ sudo systemctl stop chv-controlplane
 # incident record. Do not proceed until the old host cannot serve.
 ```
 
-No automatic detection or failover exists. Two active writers for one
-`cluster_id` is the failure this step prevents.
+No automatic detection or failover exists. Two active control-plane processes
+writing the same SQLite database (including a restored copy) is the failure
+this step prevents.
 
 ### 2b. Prepare the replacement host
 
@@ -103,7 +109,12 @@ tar xzf chv-<version>-linux-amd64.tar.gz
 sudo ./install.sh
 ```
 
-`install.sh` installs the full stack; it has no component-selection flag.
+With the default/all-in-one role, `install.sh` (or `./scripts/install.sh`)
+installs the full stack. Multi-host layouts use the supported
+`--role=all-in-one|control-plane|node` flags with their required TLS and
+bootstrap arguments; see [Multi-Host Role
+Install](../DEPLOYMENT.md#multi-host-role-install-cluster-10-e01) and
+[Multi-host PKI](multi-host-pki.md#3-control-plane-configuration).
 Keep the restored data on local disk; do not place SQLite on NFS.
 
 ### 2c. Restore the database and recovery material
@@ -134,11 +145,15 @@ sudo chv-controlplane adopt --new-instance \
 
 The bundle restores DB + matching `/etc/chv/encryption.key` + configured
 CA/CP certificates/keys (`/etc/chv/certs/` and/or `/etc/chv/pki/`) +
-`cluster_identity`. It does **not** contain host `controlplane.toml` or
-agent-local `node-credential.json`; provide a valid config and restore/copy
-agent credentials only under the restored key. `adopt --new-instance` is
-required to increment `cluster_epoch` and mint a new `cp_instance_id`; an
-unpromoted restored DB/passive replica MUST NOT serve.
+`cluster_identity`. Today the current manual path has no `cluster_identity`,
+`cluster_epoch`, `cp_instance_id`, or agent trust-enforcement schema; adding
+that schema and the signed trust-update/ack flow is an E14 implementation
+prerequisite before any of these commands can ship. The bundle does **not**
+contain host `controlplane.toml` or agent-local `node-credential.json`;
+provide a valid config and restore/copy agent credentials only under the
+restored key. `adopt --new-instance` is required to increment
+`cluster_epoch` and mint a new `cp_instance_id`; an unpromoted restored
+DB/passive replica MUST NOT serve.
 
 The trust update must be signed by the operator-held Ed25519 trust key whose
 public half was pinned on each agent at enrollment (proposed
@@ -215,7 +230,38 @@ recovery, as described below.
   credentials under it (see §2e). Do not delete credential rows to force a
   legacy fallback.
 
-### 2d. Restore certificates and cluster identity
+**JWT fallback removed (#336).** The control plane no longer falls back to
+`CHV_JWT_SECRET` when no dedicated credential-encryption key is configured.
+That fallback made routine JWT-secret rotation silently invalidate every
+stored S3/NetBox credential. A deployment with no usable key
+(`[secrets] credential_encryption`/`credential_encryption_file`,
+`CHV_ENCRYPTION_KEY_FILE`, or deprecated `CHV_ENCRYPTION_KEY`) now fails
+closed: startup logs that credential writes are rejected, and existing `enc:`
+rows cannot be decrypted. Startup logs the selected key source at INFO
+(dedicated key) or WARN when using the deprecated `CHV_ENCRYPTION_KEY`; a
+set-but-whitespace-only key still fails closed.
+
+**Migrating pre-#336 ciphertext off the JWT fallback.** If the old host
+encrypted its credentials under the JWT signing secret (its startup log showed
+the `SECURITY WARNING: ... CHV_JWT_SECRET fallback` line), set the new
+dedicated key to that same `CHV_JWT_SECRET` value to keep existing ciphertexts
+readable. On the host being recovered, export the old `CHV_JWT_SECRET` in the
+root shell first; never paste it into shell history:
+
+```bash
+sudo sh -c 'umask 077; test -n "$CHV_JWT_SECRET" && printf "%s\n" "$CHV_JWT_SECRET" > /etc/chv/encryption.key'
+sudo chown chv:chv /etc/chv/encryption.key
+sudo chmod 0600 /etc/chv/encryption.key
+sudo sh -c 'umask 077; printf "CHV_ENCRYPTION_KEY_FILE=/etc/chv/encryption.key\n" > /etc/chv/encryption.env'
+sudo chmod 0600 /etc/chv/encryption.env
+sudo systemctl restart chv-controlplane
+```
+
+After that the encryption key no longer follows `CHV_JWT_SECRET`, so the JWT
+secret can be rotated freely. Alternatively, mint a fresh key as described in
+§2e and re-enter the S3/NetBox credentials once.
+
+### 2d. Restore certificates (PKI)
 
 Restore the PKI material from the same recovery point as the database.
 
@@ -237,13 +283,13 @@ sudo chmod 0750 /etc/chv/pki
 sudo chown root:chv /etc/chv/pki/*.key /etc/chv/pki/*.crt
 sudo chmod 0640 /etc/chv/pki/*.key
 sudo chmod 0644 /etc/chv/pki/*.crt
-
-# Restore /etc/chv/cluster_id if the deployment has it; the DB also carries
-# cluster_identity. Verify they agree (same cluster_id).
 ```
 
 Losing the CA key means every node must re-enroll. Do not copy the control
-plane's TLS key material or `node-ca.key` to worker nodes.
+plane's TLS key material or `node-ca.key` to worker nodes. The ADR-051/E14
+design adds cluster identity/epoch/instance metadata as an implementation
+prerequisite; that schema does not exist in this release (see the design path
+in §2c).
 
 ### 2e. Verify configuration and key/cert consistency
 
@@ -272,10 +318,34 @@ sudo chmod 0600 /etc/chv/encryption.env
 ```
 
 After restarting with a new key, re-enter S3/NetBox credentials where
-supported and rotate/re-enroll each affected node so a fresh
-`node_agent_credentials` row is minted under the active key. Keep the old key
-if some nodes were reissued under it, or reissue them again under the final
-key; never delete rows to force legacy fallback.
+supported (guest-backup S3 re-entry remains fenced) and reissue per-node agent
+credentials under the active key. Old active `node_agent_credentials` rows
+cannot be decrypted, so control-plane → agent dispatch fails closed until each
+affected node gets a fresh credential. Trigger each node's certificate rotation
+(`RotateNodeCertificate`, normally automatic every 12 h) or re-enroll it with a
+fresh one-time bootstrap token. Rotation is preferred: it atomically mints the
+fresh credential within the same transaction that rotates the node certificate
+serials, revokes the prior active epoch (`revoked_reason = "rotated"`), returns
+the new secret once, and the agent persists it in the new identity generation
+and switches live auth immediately; it restores dispatch without replacing the
+node identity. Re-enrollment issues a fresh credential while replacing the node
+identity. Confirm each node has one active epoch (metadata only; never prints
+the secret):
+
+```bash
+sqlite3 "file:/var/lib/chv/controlplane.db?mode=ro" \
+  "SELECT credential_id, node_id, audience, epoch, issued_at, revoked_at, revoked_reason
+     FROM node_agent_credentials WHERE node_id = '<NODE_ID>' ORDER BY epoch;"
+```
+
+Prior rows remain as revoked/undecryptable metadata. Never delete rows to force
+a legacy fallback, never hand-edit `node-credential.json`, and never copy
+credential files between nodes or generations. See
+[`agent-auth-and-secret-rotation.md`](agent-auth-and-secret-rotation.md#migrating-from-the-legacy-shared-jwt_secret)
+(per-node credential step 5) and
+[`Verifying`](agent-auth-and-secret-rotation.md#verifying) for exact rotation,
+refresh, and metadata-verification behavior. Keep the old key if some nodes
+were reissued under it, or reissue them again under the final key.
 
 ### 2f. Start the control plane and verify
 
@@ -436,7 +506,7 @@ curl -s "http://127.0.0.1:8080/v1/operations?status=Failed" \
 | Agents show `certificate verify failed` | CA/trust-anchor mismatch or wrong PKI layout | Restore the matching CA certs (`/etc/chv/certs/` or `/etc/chv/pki/`), verify `controlplane.toml`/`agent.toml` paths, restart agents |
 | VMs show `Unknown` state | Agent hasn't heartbeated yet | Wait; check agent connectivity and logs; do not recreate VMs |
 | `chvctl` returns `connection refused` | Control plane not listening | Check `controlplane.toml` bind addresses and firewall |
-| S3/NetBox credentials fail after DB restore | Restored ciphertext doesn't match `/etc/chv/encryption.key` | Restore the matching key and restart; if unrecoverable, install a usable key and re-enter/reissue credentials (fail-closed) |
+| S3/NetBox credentials fail after DB restore | Restored ciphertext doesn't match `/etc/chv/encryption.key` (or pre-#336 ciphertext used the removed `CHV_JWT_SECRET` fallback) | Restore the matching key and restart; for pre-#336 fallback ciphertext, set the key to the old `CHV_JWT_SECRET` value first; if unrecoverable, install a usable key and re-enter/reissue credentials (fail-closed) |
 | Node dispatch fails with `cannot resolve the per-node agent credential … fail-closed` | Restored `node_agent_credentials` ciphertext doesn't match the key | Restore matching key, or rotate/re-enroll nodes under the active key; never fall back to legacy shared token or delete rows |
 | SQLite `database is locked` | Another process holds the lock (often restored old host also running) | Fence/stop the old host; identify the process with `fuser /var/lib/chv/controlplane.db`; do not run two active CPs |
 | `/v1/backups/schedules` returns `501` | Expected tenant backup fence | Ignore for CP DR; CP snapshots are separate (ADR-051/E14, not yet implemented) |

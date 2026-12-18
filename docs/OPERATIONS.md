@@ -245,8 +245,8 @@ sqlite3 "file:/var/lib/chv/controlplane.db?mode=ro" ".backup '/backup/chv-$(date
 # keeping the last 10 backups in /var/lib/chv/backups/ as
 # controlplane.db.<YYYYMMDDHHMMSS>.bak. This is a raw DB copy after a
 # best-effort WAL checkpoint: it is NOT a complete recovery bundle (no key,
-# no PKI, no cluster identity, no checksum/manifest). Copy the credential key
-# and certs separately until ADR-051/E14 verified snapshots ship.
+# no PKI, no checksum/manifest). Copy the credential key and certs separately
+# until ADR-051/E14 verified snapshots ship.
 ```
 
 #### Credential encryption key (back it up with the database)
@@ -342,8 +342,8 @@ migrated verbatim.
   fail-closed shutdown on a failed credential refresh, regular mode-0600 file
   checks, symlink rejection, and no downgrade after adoption) is in
   [`runbooks/agent-auth-and-secret-rotation.md`](runbooks/agent-auth-and-secret-rotation.md)
-  §5–6; DR restoration steps are in
-  [`runbooks/control-plane-dr.md`](runbooks/control-plane-dr.md).
+  (`Trust model`, `Verifying`, and `Rollback` headings); DR restoration steps
+  are in [`runbooks/control-plane-dr.md`](runbooks/control-plane-dr.md).
 
 ## Live Database Access
 
@@ -358,37 +358,56 @@ connections. Rules for touching it from outside:
 ### Restore from Backup
 
 Restore is manual and fenced: stop and network/power-fence the old control
-plane and record the confirmation before a restored DB starts. A plain DB copy
-without the matching `/etc/chv/encryption.key`, certificates, and cluster
-identity is not a usable restore. Full procedure:
+plane and record the confirmation before a restored DB starts. Current manual
+recovery requires a verified/stopped SQLite database, the matching
+`/etc/chv/encryption.key`, and PKI material; a plain DB copy without the
+matching key and certificates is not a usable restore. Full procedure:
 [`runbooks/control-plane-dr.md`](runbooks/control-plane-dr.md).
 
 ```bash
 # Stop the old CP first; the old host must also be fenced/stopped so two
-# active writers cannot serve the same cluster_id.
+# active control-plane writers cannot serve from the same database.
 sudo systemctl stop chv-controlplane chv-agent
 # Verify the backup before restoring:
 sqlite3 /backup/chv-YYYYMMDD-HHMMSS.db "PRAGMA integrity_check;"   # expect ok
 sudo install -m 0640 -o chv -g chv \
   /backup/chv-YYYYMMDD-HHMMSS.db /var/lib/chv/controlplane.db
-# Restore matching /etc/chv/encryption.key, certs (/etc/chv/certs/ and/or
-# /etc/chv/pki/), and cluster_id; see control-plane-dr.md.
+# Restore matching /etc/chv/encryption.key and certs (/etc/chv/certs/ and/or
+# /etc/chv/pki/); see control-plane-dr.md.
 sudo systemctl start chv-controlplane
 # Re-enroll agents only if the CA changed; otherwise they reconnect.
 ```
 
-Once ADR-051/E14 ships, use verified bundles and `chv-controlplane adopt
---new-instance` (epoch increment + new instance id + signed trust update);
-that command does not exist today, so manual fencing is the only substitute.
+Once ADR-051/E14 ships, its cluster identity/epoch/instance metadata and signed
+agent trust enforcement (an E14 implementation prerequisite) will be present,
+and manual restore will use verified bundles and `chv-controlplane adopt
+--new-instance`; that command and schema do not exist today, so manual fencing
+is the only substitute.
 
 ### Certificate Backup
 
 ```bash
-# Single-host and multi-host layouts differ; back up whichever exists,
-# together with the matching database and /etc/chv/encryption.key.
-sudo tar czf /backup/chv-certs-$(date +%Y%m%d).tar.gz \
-  /etc/chv/certs /etc/chv/pki /etc/chv/cluster_id 2>/dev/null || true
+# Single-host and multi-host layouts differ; archive whichever certificate
+# directory actually exists. Check each path explicitly; do not hide errors.
+cert_dirs=()
+for dir in /etc/chv/certs /etc/chv/pki; do
+  if [ -d "$dir" ]; then
+    cert_dirs+=("$dir")
+  elif [ -e "$dir" ]; then
+    echo "error: $dir exists but is not a directory" >&2
+    exit 1
+  fi
+done
+if [ "${#cert_dirs[@]}" -eq 0 ]; then
+  echo "error: neither /etc/chv/certs nor /etc/chv/pki exists" >&2
+  exit 1
+fi
+sudo tar czf /backup/chv-certs-$(date +%Y%m%d).tar.gz "${cert_dirs[@]}"
 ```
+
+Back up the database and matching `/etc/chv/encryption.key` with this archive
+using the SQLite and key procedures above; the certificate archive contains
+only the PKI directories.
 
 CA key loss without a backup requires every node to re-enroll. Do not copy
 the control plane's TLS key or `node-ca.key` to worker nodes.
@@ -2469,18 +2488,19 @@ The standard SQLite backup procedure documented earlier (`sqlite3 ... ".backup"`
 
 **Current single-node recovery posture (manual):**
 - Raw SQLite copies alone are not a complete recovery set; also retain the
-  matching `/etc/chv/encryption.key`, CA/CP certificates, and cluster identity
+  matching `/etc/chv/encryption.key` and CA/CP certificates
   (see [Control Plane DR](runbooks/control-plane-dr.md)).
 - For an operator-managed hourly cadence, **RPO** is up to 1 hour (last
   backup); **RTO** is approximately 15 minutes for manual single-node restore
-  (stop service → restore DB + key + PKI/identity → start).
+  (stop service → restore DB + key + PKI → start).
 - A restored database loses any plans / apply runs created after the backup
   window. Topologies and accepted versions are unaffected if backups are taken before user-facing edits.
 - **Proposed ADR-051/E14 active-passive replication** (design-only, not
-  implemented) targets verified encrypted snapshots every 15 minutes with 96
-  local/peer copies, optional S3, manual fenced promotion, and the separate
-  management RPO/RTO targets in that contract. Do not present these as current
-  capabilities.
+  implemented) adds cluster identity/epoch/instance metadata and signed agent
+  trust enforcement as implementation prerequisites, and targets verified
+  encrypted snapshots every 15 minutes with 96 local/peer copies, optional S3,
+  manual fenced promotion, and the separate management RPO/RTO targets in that
+  contract. Do not present these as current capabilities.
 
 ### Starter topologies — opt-out and re-seed
 

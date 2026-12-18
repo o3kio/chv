@@ -11,6 +11,7 @@ depends_on:
   - E01
   - E02
   - E06
+  - E09
   - E11
 ---
 
@@ -68,8 +69,12 @@ durable acknowledgement. Recovery is a manual, fenced restore that increments
 ## 5. Dependencies
 
 - E01 (mTLS agent transport/identity), E02 (node lifecycle/tombstones), E06
-  (metrics/alert dictionary and evidence), E11 (separate tenant backup engine
-  and key separation; CP bundle does not depend on E11 execution).
+  (metrics/alert dictionary and evidence), E09 (shared-storage live migration
+  passes M4 before E14 starts; E14 must not unpin live-migration acceptance),
+  E11 (tenant backup engine; E14 does not call E11 execution paths or reuse
+  `backup_jobs`/`backup_schedules`/`/v1/backups/**`, and uses a separate
+  `[control_plane_replication]` gate and recovery key; E11's key-separation
+  and contract boundary must land first).
 - Reuses ADR-029 transport/credential invariants; does not add SSH/rsync.
 
 ## 6. Design

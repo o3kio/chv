@@ -110,7 +110,7 @@ issue open. Sources: live GitHub, the epic docs, and the evidence files.
 | #872 | E10 rolling upgrade | epic/contract only | everything; depends on E09 | none |
 | #873 | E11 backup | epic/contract + 501 fence | everything; depends E04 + E07 | none |
 | #874 | E12 HA-lite (superseded by ADR-051/E14) | epic/spec + refusal boundary evidence only; historical, do not implement | n/a — replaced by E14 active-passive CP replication (#1112) | none |
-| #1112 | E14 CP replication (replaces E12) | design-only: ADR-051, replication spec/contract, epic, analysis, DR runbook/qualification lane updates | implementation and E13 qualification evidence; depends E01/E02/E06/E11 | none |
+| #1112 | E14 CP replication (replaces E12) | design-only: ADR-051, replication spec/contract, epic, analysis, DR runbook/qualification lane updates | implementation and E13 qualification evidence; depends E01/E02/E06/E09/E11 (E09/M4 and E11/M6 sequencing; E11 is key-separation/contract coordination, not runtime execution) | none |
 | #875 | E13 qualification | epic/spec; existing qual lanes are single-host | scale/chaos/security/field pack | none |
 | #480 | full-stack test | E01/E03/E07/E09 component lanes exist separately | one 3-node scenario matrix including live migration, storage, networking, failure injection, with results recorded | none |
 | #700 | dedicated `chv-stord` user | option B accepted for `v0.4.0` (shipped `User=chv` + systemd sandbox); issue closed `not_planned`; option A deferred post-stable in [#1028](https://github.com/o3kio/chv/issues/1028) | named hardware validator; migration + stord access tests; clean-install/lifecycle/KVM requalification | none |
@@ -424,8 +424,9 @@ hiding it in the evidence prose.
   restore validation. Depends W3 + W2; can run before E10 if capacity allows.
 - **E14** active-passive control-plane replication and recovery: verified
   bundles, durable peer ack, optional S3, manual fenced promotion, sync UI.
-  Depends E01/E02/E06/E11 (ADR-051; supersedes E12 HA-lite host
-  fencing/restart). E12 is historical only.
+  Depends E01/E02/E06/E09/E11 (E09/M4 and E11/M6 sequencing; E11 is
+  key-separation/contract coordination, not runtime execution; ADR-051;
+  supersedes E12 HA-lite host fencing/restart). E12 is historical only.
 - **E13** qualification: 3/5-node scale, 40–100 VMs, chaos, security, support
   matrix, field evidence.
 - **#700** dedicated `chv-stord` user: option B accepted for `v0.4.0`

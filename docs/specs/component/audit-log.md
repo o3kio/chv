@@ -315,7 +315,7 @@ adopted mutation, enqueue failure rolls the mutation back before commit.
 
 The outbox is adopted **per mutation transaction**, not per surface. This
 section is the authoritative status; the runbook
-([`docs/runbooks/audit-outbox.md`](../../runbooks/audit-outbox.md#adoption-and-residual-status-706-1056))
+([`docs/runbooks/audit-outbox.md`](../../runbooks/audit-outbox.md#adoption-and-residual-status-706))
 carries the operational view. The table and its indexes are
 `cmd/chv-controlplane/migrations/0071_audit_outbox.sql`; the dispatcher is
 `AuditOutboxDispatcher` in

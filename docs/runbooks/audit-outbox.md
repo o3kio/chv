@@ -20,7 +20,7 @@ recovery path we cannot honour.
 The transactional outbox is adopted **per write**, not per surface. The
 normative classification with code anchors is
 [`docs/specs/component/audit-log.md` § Adoption and residual
-status](../specs/component/audit-log.md#adoption-and-residual-status-706);
+status](../specs/component/audit-log.md#adoption-and-residual-status-706-1056);
 this section is the operator-facing view and states the same set.
 
 **Outbox-backed today: every audited state-mutating BFF/operator/control-plane HTTP route and all 43 adopted gRPC RPCs (all 35 non-shim
