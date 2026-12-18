@@ -19,12 +19,15 @@ pub struct Session {
 #[derive(Debug, Clone, Default)]
 pub struct SessionTable {
     inner: Arc<DashMap<(String, String), Session>>,
-    /// Serializes session-changing operations with Core-managed destructive
-    /// snapshot deletion for the SAME volume. Keying the gate by volume keeps
-    /// one volume's potentially long snapshot/clone/restore copy from blocking
-    /// session traffic for unrelated volumes, while still making the detached
-    /// preflight plus destructive side effect one critical section for the
-    /// target volume.
+    /// Serializes volume mutations for the SAME volume across session
+    /// open/close/attach/detach, snapshot/clone/restore, destroy, the
+    /// operation-scoped Core create/provision path, and Core-managed
+    /// destructive snapshot deletion. Keying the gate by volume keeps one
+    /// volume's potentially long snapshot/clone/restore copy from blocking
+    /// session traffic for unrelated volumes, while still making detached
+    /// preflight plus the destructive side effect one critical section for
+    /// the target volume. Weak entries keep the gate map bounded across
+    /// volume churn; unrelated volumes do not block each other.
     mutation_gates: Arc<Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>>,
 }
 
@@ -36,11 +39,11 @@ impl SessionTable {
         }
     }
 
-    /// Hold across the complete check-and-mutate window of any operation that
-    /// can create, remove, or retarget a session for `volume_id`. Core
-    /// snapshot deletion holds it across detached resolution plus the backend
-    /// delete. Gates are per volume so copy-heavy operations on one volume do
-    /// not stall session traffic for every other volume on the node.
+    /// Hold across the complete check-and-mutate critical section for
+    /// `volume_id`, including session create/remove/retarget and Core-managed
+    /// snapshot publication/deletion or create/provision side effects. Gates
+    /// are per volume so copy-heavy operations on one volume do not stall
+    /// session traffic for other volumes on the node.
     pub async fn mutation_guard(&self, volume_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
         let gate = {
             let mut gates = match self.mutation_gates.lock() {
@@ -203,5 +206,30 @@ mod tests {
         );
         assert!(!updated);
         assert!(table.get("vol-1", "h1").is_none());
+    }
+
+    #[tokio::test]
+    async fn mutation_guard_serializes_same_volume_and_allows_other_volumes() {
+        let table = SessionTable::new();
+        let first = table.mutation_guard("vol-1").await;
+        // Another volume is independent while vol-1 is held.
+        let other = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            table.mutation_guard("vol-2"),
+        )
+        .await
+        .expect("an unrelated volume must not be blocked by vol-1's gate");
+        drop(other);
+        let table_for_wait = table.clone();
+        let waiter = tokio::spawn(async move {
+            let _guard = table_for_wait.mutation_guard("vol-1").await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(
+            !waiter.is_finished(),
+            "same-volume mutation must wait for the gate"
+        );
+        drop(first);
+        waiter.await.unwrap();
     }
 }

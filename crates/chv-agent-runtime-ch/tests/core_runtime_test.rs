@@ -4842,6 +4842,351 @@ async fn stopped_vm_attach_reaches_the_live_vmms_device_manager() {
     assert!(params[0].direct, "O_DIRECT must survive the stopped attach");
 }
 
+fn create_volume_command(volume_id: &str) -> MutationCommand {
+    MutationCommand::CreateVolume {
+        volume_id: VolumeId::new(volume_id).expect("volume id"),
+        source_generation: ResourceVersion::new(1).expect("version"),
+        backend_class: "local".to_string(),
+        size_bytes: 4096,
+        image_type: Some("raw".to_string()),
+        migratable: Some(true),
+        nfs_mount_path: None,
+        nfs_fsid: None,
+        owner_id: "u-operator".to_string(),
+        volume_kind: "data".to_string(),
+    }
+}
+
+async fn execute_create(
+    h: &Harness,
+    volume_id: &str,
+    command: MutationCommand,
+) -> Result<Option<serde_json::Value>, RuntimeFailure> {
+    h.runtime
+        .execute(volume_entry(
+            OperationKind::CreateVolume,
+            volume_id,
+            "op-create-1080",
+            envelope(command),
+        ))
+        .await
+}
+
+#[tokio::test]
+async fn create_volume_local_provisions_standalone_carrier_without_vm_projection() {
+    let h = harness(None);
+    let volume_id = "vol-create-local";
+    let result = execute_create(&h, volume_id, create_volume_command(volume_id)).await;
+    assert!(
+        result.is_ok(),
+        "local data volume create must succeed: {result:?}"
+    );
+    assert_eq!(result.unwrap(), None, "no VM desired state is projected");
+    let provision_calls = h.controller.provision_calls.lock().unwrap().clone();
+    assert_eq!(provision_calls.len(), 1);
+    assert_eq!(provision_calls[0].0, volume_id);
+    assert_eq!(provision_calls[0].1, "local");
+    assert_eq!(provision_calls[0].2, format!("{volume_id}.img"));
+    assert_eq!(provision_calls[0].4, 4096);
+    assert_eq!(provision_calls[0].5.as_deref(), Some("op-create-1080"));
+    let options = &provision_calls[0].3;
+    assert_eq!(options.get("image_type").map(String::as_str), Some("raw"));
+    assert_eq!(options.get("migratable").map(String::as_str), Some("true"));
+    assert_eq!(options.len(), 2);
+    assert_eq!(
+        calls(&h.controller),
+        vec![format!("provision:{volume_id}")],
+        "standalone create must not open/attach or touch any VM"
+    );
+    assert!(h.adapter.vms.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn create_volume_defaults_absent_identity_options_and_omits_unset_provenance_options() {
+    let h = harness(None);
+    let volume_id = "vol-create-defaults";
+    let command = MutationCommand::CreateVolume {
+        volume_id: VolumeId::new(volume_id).expect("volume id"),
+        source_generation: ResourceVersion::new(1).expect("version"),
+        backend_class: "local".to_string(),
+        size_bytes: 8192,
+        image_type: None,
+        migratable: None,
+        nfs_mount_path: None,
+        nfs_fsid: None,
+        owner_id: "u-operator".to_string(),
+        volume_kind: "data".to_string(),
+    };
+    let result = execute_create(&h, volume_id, command).await;
+    assert!(result.is_ok(), "{result:?}");
+    let provision_calls = h.controller.provision_calls.lock().unwrap().clone();
+    assert_eq!(provision_calls.len(), 1);
+    assert!(provision_calls[0].3.is_empty());
+    assert_eq!(provision_calls[0].4, 8192);
+}
+
+#[tokio::test]
+async fn create_volume_refuses_subject_mismatch_and_invalid_provenance() {
+    let h = harness(None);
+    let command = create_volume_command("vol-command-target");
+    let result = h
+        .runtime
+        .execute(volume_entry(
+            OperationKind::CreateVolume,
+            "vol-journal-subject",
+            "op-create-mismatch",
+            envelope(command),
+        ))
+        .await;
+    assert!(matches!(result, Err(RuntimeFailure::InvalidRequest)));
+
+    let cases: Vec<(&str, MutationCommand, Option<RuntimeFailure>)> = vec![
+        (
+            "non-data volume kind",
+            MutationCommand::CreateVolume {
+                volume_id: VolumeId::new("vol-bad-kind").unwrap(),
+                source_generation: ResourceVersion::new(1).unwrap(),
+                backend_class: "local".to_string(),
+                size_bytes: 4096,
+                image_type: Some("raw".to_string()),
+                migratable: Some(true),
+                nfs_mount_path: None,
+                nfs_fsid: None,
+                owner_id: "u-operator".to_string(),
+                volume_kind: "root".to_string(),
+            },
+            None,
+        ),
+        (
+            "empty owner",
+            MutationCommand::CreateVolume {
+                volume_id: VolumeId::new("vol-bad-owner").unwrap(),
+                source_generation: ResourceVersion::new(1).unwrap(),
+                backend_class: "local".to_string(),
+                size_bytes: 4096,
+                image_type: Some("raw".to_string()),
+                migratable: Some(true),
+                nfs_mount_path: None,
+                nfs_fsid: None,
+                owner_id: String::new(),
+                volume_kind: "data".to_string(),
+            },
+            None,
+        ),
+        (
+            "path-like owner",
+            MutationCommand::CreateVolume {
+                volume_id: VolumeId::new("vol-bad-owner2").unwrap(),
+                source_generation: ResourceVersion::new(1).unwrap(),
+                backend_class: "local".to_string(),
+                size_bytes: 4096,
+                image_type: Some("raw".to_string()),
+                migratable: Some(true),
+                nfs_mount_path: None,
+                nfs_fsid: None,
+                owner_id: "../operator".to_string(),
+                volume_kind: "data".to_string(),
+            },
+            None,
+        ),
+        (
+            "unknown backend class",
+            MutationCommand::CreateVolume {
+                volume_id: VolumeId::new("vol-bad-class").unwrap(),
+                source_generation: ResourceVersion::new(1).unwrap(),
+                backend_class: "bogus".to_string(),
+                size_bytes: 4096,
+                image_type: Some("raw".to_string()),
+                migratable: Some(true),
+                nfs_mount_path: None,
+                nfs_fsid: None,
+                owner_id: "u-operator".to_string(),
+                volume_kind: "data".to_string(),
+            },
+            None,
+        ),
+        (
+            "non-local backend class",
+            MutationCommand::CreateVolume {
+                volume_id: VolumeId::new("vol-lvm").unwrap(),
+                source_generation: ResourceVersion::new(1).unwrap(),
+                backend_class: "lvm".to_string(),
+                size_bytes: 4096,
+                image_type: Some("raw".to_string()),
+                migratable: Some(true),
+                nfs_mount_path: None,
+                nfs_fsid: None,
+                owner_id: "u-operator".to_string(),
+                volume_kind: "data".to_string(),
+            },
+            Some(RuntimeFailure::Unsupported),
+        ),
+        (
+            "nfs class",
+            MutationCommand::CreateVolume {
+                volume_id: VolumeId::new("vol-nfs").unwrap(),
+                source_generation: ResourceVersion::new(1).unwrap(),
+                backend_class: "nfs".to_string(),
+                size_bytes: 4096,
+                image_type: Some("raw".to_string()),
+                migratable: Some(true),
+                nfs_mount_path: Some("/mnt/chv-shared".to_string()),
+                nfs_fsid: Some("0x1".to_string()),
+                owner_id: "u-operator".to_string(),
+                volume_kind: "data".to_string(),
+            },
+            Some(RuntimeFailure::Unsupported),
+        ),
+        (
+            "local carrying nfs mount",
+            MutationCommand::CreateVolume {
+                volume_id: VolumeId::new("vol-bad-mix").unwrap(),
+                source_generation: ResourceVersion::new(1).unwrap(),
+                backend_class: "local".to_string(),
+                size_bytes: 4096,
+                image_type: Some("raw".to_string()),
+                migratable: Some(true),
+                nfs_mount_path: Some("/mnt/chv-shared".to_string()),
+                nfs_fsid: None,
+                owner_id: "u-operator".to_string(),
+                volume_kind: "data".to_string(),
+            },
+            None,
+        ),
+        (
+            "local carrying stale fsid",
+            MutationCommand::CreateVolume {
+                volume_id: VolumeId::new("vol-bad-fsid").unwrap(),
+                source_generation: ResourceVersion::new(1).unwrap(),
+                backend_class: "local".to_string(),
+                size_bytes: 4096,
+                image_type: Some("raw".to_string()),
+                migratable: Some(true),
+                nfs_mount_path: None,
+                nfs_fsid: Some("0x1".to_string()),
+                owner_id: "u-operator".to_string(),
+                volume_kind: "data".to_string(),
+            },
+            None,
+        ),
+        (
+            "zero size",
+            MutationCommand::CreateVolume {
+                volume_id: VolumeId::new("vol-bad-size").unwrap(),
+                source_generation: ResourceVersion::new(1).unwrap(),
+                backend_class: "local".to_string(),
+                size_bytes: 0,
+                image_type: Some("raw".to_string()),
+                migratable: Some(true),
+                nfs_mount_path: None,
+                nfs_fsid: None,
+                owner_id: "u-operator".to_string(),
+                volume_kind: "data".to_string(),
+            },
+            None,
+        ),
+        (
+            "oversized",
+            MutationCommand::CreateVolume {
+                volume_id: VolumeId::new("vol-bad-big").unwrap(),
+                source_generation: ResourceVersion::new(1).unwrap(),
+                backend_class: "local".to_string(),
+                size_bytes: chv_hypervisor_api::resources::MAX_VOLUME_BYTES as u64 + 1,
+                image_type: Some("raw".to_string()),
+                migratable: Some(true),
+                nfs_mount_path: None,
+                nfs_fsid: None,
+                owner_id: "u-operator".to_string(),
+                volume_kind: "data".to_string(),
+            },
+            None,
+        ),
+        (
+            "declared qcow2",
+            MutationCommand::CreateVolume {
+                volume_id: VolumeId::new("vol-bad-qcow2").unwrap(),
+                source_generation: ResourceVersion::new(1).unwrap(),
+                backend_class: "local".to_string(),
+                size_bytes: 4096,
+                image_type: Some("qcow2".to_string()),
+                migratable: None,
+                nfs_mount_path: None,
+                nfs_fsid: None,
+                owner_id: "u-operator".to_string(),
+                volume_kind: "data".to_string(),
+            },
+            None,
+        ),
+        (
+            "unknown image type",
+            MutationCommand::CreateVolume {
+                volume_id: VolumeId::new("vol-bad-image").unwrap(),
+                source_generation: ResourceVersion::new(1).unwrap(),
+                backend_class: "local".to_string(),
+                size_bytes: 4096,
+                image_type: Some("vmdk".to_string()),
+                migratable: None,
+                nfs_mount_path: None,
+                nfs_fsid: None,
+                owner_id: "u-operator".to_string(),
+                volume_kind: "data".to_string(),
+            },
+            None,
+        ),
+    ];
+    for (label, command, expected) in cases {
+        let volume_id = match &command {
+            MutationCommand::CreateVolume { volume_id, .. } => volume_id.as_str().to_string(),
+            _ => unreachable!("test only constructs CreateVolume"),
+        };
+        let result = execute_create(&h, &volume_id, command).await;
+        let expected = expected.unwrap_or(RuntimeFailure::InvalidRequest);
+        assert!(
+            matches!(result, Err(ref failure) if std::mem::discriminant(failure) == std::mem::discriminant(&expected)),
+            "{label} must be refused as {expected:?}, got {result:?}"
+        );
+    }
+    assert!(
+        h.controller.provision_calls.lock().unwrap().is_empty(),
+        "no invalid create may reach the storage seam"
+    );
+
+    // Zero source generation is rejected at canonical-envelope decode.
+    let mut zero_generation = envelope(create_volume_command("vol-zero-gen"));
+    zero_generation["command"]["source_generation"] = serde_json::json!(0);
+    let result = h
+        .runtime
+        .execute(volume_entry(
+            OperationKind::CreateVolume,
+            "vol-zero-gen",
+            "op-create-zero-gen",
+            zero_generation,
+        ))
+        .await;
+    assert!(matches!(result, Err(RuntimeFailure::InvalidRequest)));
+    assert!(
+        h.controller.provision_calls.lock().unwrap().is_empty(),
+        "a malformed journal cannot reach storage"
+    );
+}
+
+#[tokio::test]
+async fn create_volume_maps_storage_failure_without_projection() {
+    let h = harness(None);
+    *h.controller.fail_next.lock().unwrap() = Some("provision:1".to_string());
+    let volume_id = "vol-create-fail";
+    let result = execute_create(&h, volume_id, create_volume_command(volume_id)).await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::Internal)),
+        "injected provisioning failure must surface as Internal, got {result:?}"
+    );
+    assert!(
+        calls(&h.controller).is_empty(),
+        "the failed provision records no successful side effect or fallback"
+    );
+    assert!(h.controller.provision_calls.lock().unwrap().is_empty());
+}
+
 fn delete_volume_command(volume_id: &str) -> MutationCommand {
     MutationCommand::DeleteVolume {
         volume_id: VolumeId::new(volume_id).expect("volume id"),

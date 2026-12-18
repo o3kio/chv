@@ -754,4 +754,23 @@ New tests per piece:
    (`agent_server.rs:506-518`, `:1903-1948`); VM create rides Core.
    The split posture (create works, snapshot/clone doesn't on
    core-managed LVM nodes) is #378's recorded UX gap extended to a new
-   class — disclosed, not worsened (DP8).
+   class — disclosed, not worsened (DP8). *[Updated 2026-12-18: the
+   row 1 Core-managed standalone create path is qualified for backend
+   class `local` only; LVM/Ceph/iSCSI/NFS standalone create on
+   core-managed nodes remains unsupported/legacy-only (addendum below).]*
+
+---
+
+## Addendum — Row 1 class qualification (2026-12-18)
+
+Core-managed standalone volume create qualifies **only backend class
+`local`** end to end. The BFF and CP treat missing/NULL authority fail-open as
+`legacy` (pre-#378 compatibility), recognize explicit `legacy`/`core-managed`,
+and reject explicit unknown/`core-native` authority; on core-managed nodes
+non-local classes (`lvm`, `ceph`, `iscsi`, `nfs`), qcow2, and NFS export
+linkage are refused before journaling/dispatch. Legacy nodes retain the
+unchanged multi-class create path, including NFS export resolution. The qualified local path uses the
+canonical `{volume_id}.img` carrier through a provision-only stord RPC with
+operation-scoped durable claims and no session/lease; non-local core-managed
+create remains unsupported and legacy-only until each backend has
+provision/probe/lease qualification.

@@ -1235,6 +1235,9 @@ impl NodeClient {
         backend_class: Option<&str>,
         image_type: Option<&str>,
         nfs: Option<&NfsSpec>,
+        owner_id: &str,
+        volume_kind: &str,
+        migratable: Option<bool>,
     ) -> Result<proto::AckResponse, ChvError> {
         let req = proto::CreateVolumeRequest {
             meta: Some(proto::RequestMeta {
@@ -1251,13 +1254,16 @@ impl NodeClient {
                 // attach-at-create); the field is part of the shared
                 // mutation-spec shape, unused here.
                 vm_id: String::new(),
-                volume_spec_json: volume_create_spec_json(
+                volume_spec_json: volume_create_spec_json_with_migratable(
                     size_bytes,
                     backend_class,
                     image_type,
                     nfs,
+                    migratable,
                 ),
             }),
+            owner_id: owner_id.to_string(),
+            volume_kind: volume_kind.to_string(),
         };
         let method = "create_volume";
         let span = tracing::info_span!("create_volume", operation_id);
@@ -2976,11 +2982,25 @@ pub(crate) struct NfsSpec {
 ///   validated export identity so the agent can derive
 ///   `{mount_path}/{volume_id}.img` and its locator options. Every other
 ///   class omits the key and stays byte-identical to the pre-E07 payload.
+#[cfg(test)]
 pub(crate) fn volume_create_spec_json(
     size_bytes: u64,
     storage_class: Option<&str>,
     image_type: Option<&str>,
     nfs: Option<&NfsSpec>,
+) -> Vec<u8> {
+    volume_create_spec_json_with_migratable(size_bytes, storage_class, image_type, nfs, None)
+}
+
+/// Row 1: Core-managed local create carries the durable `migratable` fact so
+/// the Core journal/adapter/runtime validate the same metadata the row holds.
+/// Legacy dispatch passes `None`, keeping its wire bytes unchanged.
+pub(crate) fn volume_create_spec_json_with_migratable(
+    size_bytes: u64,
+    storage_class: Option<&str>,
+    image_type: Option<&str>,
+    nfs: Option<&NfsSpec>,
+    migratable: Option<bool>,
 ) -> Vec<u8> {
     let mut payload = serde_json::Map::new();
     if let Some(class) = storage_class {
@@ -2995,6 +3015,9 @@ pub(crate) fn volume_create_spec_json(
         if let Ok(value) = serde_json::to_value(nfs) {
             payload.insert("nfs".to_string(), value);
         }
+    }
+    if let Some(migratable) = migratable {
+        payload.insert("migratable".to_string(), serde_json::json!(migratable));
     }
     payload.insert("size_bytes".to_string(), serde_json::json!(size_bytes));
     // Infallible for these value types; an empty fallback would merely
@@ -3031,8 +3054,9 @@ fn now_iso() -> String {
 mod tests {
     use super::{
         ensure_serial_not_revoked, volume_attach_spec_json, volume_create_spec_json,
-        volume_delete_spec_json, with_deadline, with_operation_id_metadata, with_timeout,
-        DispatchAuth, NfsSpec, NodeClient, ADMINISTRATIVE_RPC_TIMEOUT, LIFECYCLE_BOOT_RPC_TIMEOUT,
+        volume_create_spec_json_with_migratable, volume_delete_spec_json, with_deadline,
+        with_operation_id_metadata, with_timeout, DispatchAuth, NfsSpec, NodeClient,
+        ADMINISTRATIVE_RPC_TIMEOUT, LIFECYCLE_BOOT_RPC_TIMEOUT,
     };
     use chv_controlplane_store::{
         test_util::TestDb, CertificateRevocationRepository, NodeRepository, NodeUpsertInput,
@@ -3646,6 +3670,38 @@ mod tests {
         assert_eq!(
             volume_attach_spec_json("vol-x", Some("lvm"), None, None, None),
             br#"{"backend_class":"lvm"}"#.to_vec()
+        );
+    }
+
+    /// Row 1: Core-managed local create materializes the durable class and
+    /// `migratable` fact in the wire spec while keeping raw implicit; legacy
+    /// callers keep the byte-identical pre-row-1 payload.
+    #[test]
+    fn core_managed_create_spec_carries_local_class_and_migratable_fact() {
+        assert_eq!(
+            volume_create_spec_json_with_migratable(
+                1073741824,
+                Some("local"),
+                Some("raw"),
+                None,
+                Some(true),
+            ),
+            br#"{"backend_class":"local","migratable":true,"size_bytes":1073741824}"#.to_vec()
+        );
+        assert_eq!(
+            volume_create_spec_json_with_migratable(
+                1073741824,
+                Some("local"),
+                Some("raw"),
+                None,
+                Some(false),
+            ),
+            br#"{"backend_class":"local","migratable":false,"size_bytes":1073741824}"#.to_vec()
+        );
+        assert_eq!(
+            volume_create_spec_json(1073741824, Some("local"), Some("raw"), None),
+            br#"{"backend_class":"local","size_bytes":1073741824}"#.to_vec(),
+            "legacy helper must remain unchanged"
         );
     }
 

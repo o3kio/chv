@@ -365,6 +365,47 @@ pub trait StorageBackend: Send + Sync + 'static {
         Ok(())
     }
 
+    /// Row 1: provision a brand-new standalone volume carrier without
+    /// opening a stord session or acquiring any lease.
+    ///
+    /// The qualified Core-managed create path is local-only. Implementations
+    /// MUST:
+    /// - refuse with a typed error when the class/format/options are not
+    ///   qualified (non-local classes, NFS option fields, declared qcow2);
+    /// - refuse to overwrite, truncate, or reuse an existing path/artifact
+    ///   (use no-overwrite creation);
+    /// - materialize exactly `size_bytes`, sync the carrier data and its
+    ///   parent directory entry before returning success, and leave no
+    ///   session/lease behind;
+    /// - remove/refuse any carrier created by a failed attempt so a pending
+    ///   claim recovery cannot mistake a failed durability barrier for success;
+    /// - fail closed on unsafe ids, paths, symlinks, or non-regular carriers.
+    ///
+    /// The default is a typed capability refusal so a backend that cannot
+    /// safely provision can never be mistaken for a successful create.
+    async fn provision(
+        &self,
+        volume_id: &str,
+        _locator: &BackendLocator,
+        _size_bytes: u64,
+    ) -> Result<VolumeExport, ChvError> {
+        Err(ChvError::InvalidArgument {
+            field: "backend_class".to_string(),
+            reason: format!(
+                "volume provisioning is not supported by the {} backend for volume {}",
+                self.backend_id(),
+                volume_id
+            ),
+        })
+    }
+
+    /// Whether this backend can provision a standalone carrier for the wire
+    /// backend class. The handler refuses non-qualified classes before any
+    /// durable claim or artifact side effect.
+    fn supports_provision(&self, _backend_class: &str) -> bool {
+        false
+    }
+
     /// #522 (DP3): physically destroy a volume's backing store.
     ///
     /// The first data-destroying primitive in the backend trait — the
@@ -658,6 +699,19 @@ impl StorageBackend for Box<dyn StorageBackend> {
         (**self)
             .cleanup_snapshot_quarantine(volume_id, handle, snapshot_name, expected_identity)
             .await
+    }
+
+    async fn provision(
+        &self,
+        volume_id: &str,
+        locator: &BackendLocator,
+        size_bytes: u64,
+    ) -> Result<VolumeExport, ChvError> {
+        (**self).provision(volume_id, locator, size_bytes).await
+    }
+
+    fn supports_provision(&self, backend_class: &str) -> bool {
+        (**self).supports_provision(backend_class)
     }
 
     async fn destroy(&self, volume_id: &str, locator: &BackendLocator) -> Result<(), ChvError> {

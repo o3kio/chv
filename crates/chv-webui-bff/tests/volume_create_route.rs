@@ -231,29 +231,46 @@ fn token_for(state: &AppState, sub: &str, role: &str) -> String {
     .expect("encode test token")
 }
 
-/// Seed one enrolled node with NO inventory row (never reported classes
-/// or an authority mode — both node checks fail open).
+/// Seed one enrolled node whose inventory advertises explicit `legacy`
+/// authority and has no reported storage classes (the class check fails open).
+/// Row 1 treats missing/NULL authority as legacy fail-open, so this helper
+/// models the documented legacy default.
 async fn seed_node(state: &AppState, node_id: &str) {
     sqlx::query("INSERT INTO nodes (node_id, hostname, display_name) VALUES (?, 'h', 'h')")
         .bind(node_id)
         .execute(&state.pool)
         .await
         .expect("seed node");
+    sqlx::query(
+        "INSERT INTO node_inventory (node_id, architecture, cpu_count, memory_bytes, authority_mode) \
+         VALUES (?, 'x86_64', 1, 1024, 'legacy')",
+    )
+    .bind(node_id)
+    .execute(&state.pool)
+    .await
+    .expect("seed legacy node inventory");
 }
 
 /// Seed one enrolled node plus an inventory row advertising exactly
-/// these storage classes (JSON array) and, optionally, an authority
-/// mode.
+/// these storage classes (JSON array) and an authority mode (including
+/// NULL to exercise fail-open legacy compatibility and explicit rejection).
 async fn seed_node_inventory(
     state: &AppState,
     node_id: &str,
     classes: &[&str],
     authority_mode: Option<&str>,
 ) {
-    seed_node(state, node_id).await;
+    sqlx::query("INSERT INTO nodes (node_id, hostname, display_name) VALUES (?, 'h', 'h')")
+        .bind(node_id)
+        .execute(&state.pool)
+        .await
+        .expect("seed node");
     sqlx::query(
         "INSERT INTO node_inventory (node_id, architecture, cpu_count, memory_bytes, storage_classes, authority_mode) \
-         VALUES (?, 'x86_64', 1, 1024, ?, ?)",
+         VALUES (?, 'x86_64', 1, 1024, ?, ?) \
+         ON CONFLICT(node_id) DO UPDATE SET \
+             storage_classes = excluded.storage_classes, \
+             authority_mode = excluded.authority_mode",
     )
     .bind(node_id)
     .bind(serde_json::to_string(classes).unwrap())
@@ -441,7 +458,7 @@ async fn happy_path_journals_the_design_row_shapes() {
 #[tokio::test]
 async fn happy_path_persists_named_storage_class() {
     let state = build_state().await;
-    seed_node_inventory(&state, "n-lvm", &["lvm", "local"], None).await;
+    seed_node_inventory(&state, "n-lvm", &["lvm", "local"], Some("legacy")).await;
 
     // A named class persists verbatim; an explicit "local" is stored as
     // the string (the NULL-vs-"local" duality); a blank is semantically
@@ -537,7 +554,7 @@ async fn rejects_class_the_node_does_not_offer_with_zero_journaling() {
     // LVM-class create — 400 BEFORE the transaction, so nothing is
     // journaled (the #516 table-loop assertion pattern).
     let state = build_state().await;
-    seed_node_inventory(&state, "n-local", &["local"], None).await;
+    seed_node_inventory(&state, "n-local", &["local"], Some("legacy")).await;
 
     let (status, body) = create(
         &state,
@@ -562,7 +579,7 @@ async fn rejects_classless_create_on_lvm_only_node() {
     // Classless = local (the lifecycle-side semantics): an LVM-only
     // node does not offer it, so the default create shape rejects.
     let state = build_state().await;
-    seed_node_inventory(&state, "n-lvm", &["lvm"], None).await;
+    seed_node_inventory(&state, "n-lvm", &["lvm"], Some("legacy")).await;
 
     let (status, body) = create(
         &state,
@@ -599,7 +616,7 @@ async fn fails_open_on_unreported_storage_classes() {
     .await;
     assert_eq!(status, StatusCode::OK, "volume create body: {body}");
 
-    seed_node_inventory(&state, "n-empty", &[], None).await;
+    seed_node_inventory(&state, "n-empty", &[], Some("legacy")).await;
     let (status, body) = create(
         &state,
         r#"{"name":"vol-empty","node_id":"n-empty","capacity_bytes":1024,"storage_class":"ceph"}"#,
@@ -613,7 +630,7 @@ async fn fails_open_on_unreported_storage_classes() {
 // ─────────────────────────────────────────────────────────────────────
 
 #[tokio::test]
-async fn rejects_core_managed_node_with_400_and_zero_journaling() {
+async fn accepts_core_managed_local_create_and_records_authority_marker() {
     let state = build_state().await;
     seed_node_inventory(&state, "n-core", &["local"], Some("core-managed")).await;
 
@@ -624,15 +641,129 @@ async fn rejects_core_managed_node_with_400_and_zero_journaling() {
     .await;
     assert_eq!(
         status,
-        StatusCode::BAD_REQUEST,
-        "a create targeting a core-managed node must reject at accept: {body}"
+        StatusCode::OK,
+        "core-managed local create body: {body}"
     );
-    let body = body.to_string();
-    assert!(
-        body.contains("core-managed"),
-        "the rejection must name the core-managed posture: {body}"
+    let volume_id = body["volume_id"].as_str().unwrap();
+
+    let op: (String, Option<String>) = sqlx::query_as(
+        "SELECT operation_type, correlation_id FROM operations WHERE resource_id = ?",
+    )
+    .bind(volume_id)
+    .fetch_one(&state.pool)
+    .await
+    .expect("create operation row");
+    assert_eq!(op.0, "CreateVolume");
+    assert_eq!(
+        op.1.as_deref(),
+        Some("volume-create-authority=core-managed")
     );
+
+    // Explicit local is the other qualified spelling.
+    let (status, body) = create(
+        &state,
+        r#"{"name":"vol-core-explicit","node_id":"n-core","capacity_bytes":1024,"storage_class":"local"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "explicit local body: {body}");
+}
+
+#[tokio::test]
+async fn rejects_core_managed_non_local_classes_with_zero_journaling() {
+    for (class, node_classes) in [
+        ("lvm", &["lvm", "local"][..]),
+        ("ceph", &["ceph", "local"][..]),
+        ("iscsi", &["iscsi", "local"][..]),
+        ("nfs", &["nfs", "local"][..]),
+    ] {
+        let state = build_state().await;
+        seed_node_inventory(&state, "n-core", node_classes, Some("core-managed")).await;
+        let body = format!(
+            r#"{{"name":"vol-core","node_id":"n-core","capacity_bytes":1024,"storage_class":"{class}"}}"#
+        );
+        let (status, response) = create(&state, &body).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "core-managed {class} create must refuse: {response}"
+        );
+        assert!(
+            response.to_string().contains("core-managed"),
+            "refusal must name core-managed posture: {response}"
+        );
+        assert_create_journaled_nothing(&state).await;
+    }
+}
+
+#[tokio::test]
+async fn rejects_core_managed_qcow2_and_nfs_export_with_zero_journaling() {
+    let state = build_state().await;
+    seed_node_inventory(&state, "n-core", &["local"], Some("core-managed")).await;
+    let (status, body) = create(
+        &state,
+        r#"{"name":"vol-core-qcow","node_id":"n-core","capacity_bytes":1024,"image_type":"qcow2","migratable":false}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "qcow2: {body}");
+    assert!(body.to_string().contains("core-managed"), "{body}");
     assert_create_journaled_nothing(&state).await;
+
+    let state = build_state().await;
+    seed_node_inventory(&state, "n-core", &["local"], Some("core-managed")).await;
+    let (status, body) = create(
+        &state,
+        r#"{"name":"vol-core-export","node_id":"n-core","capacity_bytes":1024,"export_ref":"exp-1"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "export_ref: {body}");
+    assert_create_journaled_nothing(&state).await;
+}
+
+#[tokio::test]
+async fn treats_missing_authority_as_legacy_fail_open() {
+    let state = build_state().await;
+    seed_node_inventory(&state, "n-null", &["local", "lvm"], None).await;
+    let (status, body) = create(
+        &state,
+        r#"{"name":"vol-null","node_id":"n-null","capacity_bytes":1024,"storage_class":"lvm"}"#,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "NULL authority keeps historical legacy create behavior: {body}"
+    );
+    let volume_id = body["volume_id"].as_str().unwrap();
+    let marker: Option<String> =
+        sqlx::query_scalar("SELECT correlation_id FROM operations WHERE resource_id = ?")
+            .bind(volume_id)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert_eq!(marker.as_deref(), Some("volume-create-authority=legacy"));
+}
+
+#[tokio::test]
+async fn rejects_explicit_unknown_and_core_native_authority_with_zero_journaling() {
+    for authority in [Some("core-native"), Some("unexpected")] {
+        let state = build_state().await;
+        seed_node_inventory(&state, "n-other", &["local"], authority).await;
+        let (status, body) = create(
+            &state,
+            r#"{"name":"vol-other","node_id":"n-other","capacity_bytes":1024}"#,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "authority {authority:?} must reject: {body}"
+        );
+        assert!(
+            body.to_string().contains("authority"),
+            "refusal must name authority: {body}"
+        );
+        assert_create_journaled_nothing(&state).await;
+    }
 }
 
 #[tokio::test]
@@ -659,19 +790,24 @@ async fn rejects_a_removed_node_with_404_and_zero_journaling() {
 }
 
 #[tokio::test]
-async fn core_managed_check_fails_open_on_unreported_mode() {
-    // get_authority_mode's None (no inventory row / never reported)
-    // fails OPEN — the agent-side fail-closed dispatch (PR 1's
-    // handler) remains the enforcement for unreported nodes.
+async fn legacy_authority_preserves_create_on_all_classes() {
     let state = build_state().await;
-    seed_node_inventory(&state, "n-legacy", &["local"], Some("legacy")).await;
+    seed_node_inventory(&state, "n-legacy", &["local", "lvm"], Some("legacy")).await;
 
     let (status, body) = create(
         &state,
-        r#"{"name":"vol-legacy","node_id":"n-legacy","capacity_bytes":1024}"#,
+        r#"{"name":"vol-legacy","node_id":"n-legacy","capacity_bytes":1024,"storage_class":"lvm"}"#,
     )
     .await;
     assert_eq!(status, StatusCode::OK, "volume create body: {body}");
+    let volume_id = body["volume_id"].as_str().unwrap();
+    let marker: Option<String> =
+        sqlx::query_scalar("SELECT correlation_id FROM operations WHERE resource_id = ?")
+            .bind(volume_id)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    assert_eq!(marker.as_deref(), Some("volume-create-authority=legacy"));
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -879,7 +1015,7 @@ async fn rejects_seed_image_ref() {
 #[tokio::test]
 async fn rejects_nfs_volume_without_facts_with_503_and_zero_journaling() {
     let state = build_state().await;
-    seed_node_inventory(&state, "n-1", &["nfs"], None).await;
+    seed_node_inventory(&state, "n-1", &["nfs"], Some("legacy")).await;
 
     let (status, body) = create(
         &state,
@@ -904,7 +1040,7 @@ async fn rejects_nfs_volume_without_facts_with_503_and_zero_journaling() {
 #[tokio::test]
 async fn accepts_nfs_volume_with_fresh_facts() {
     let state = build_state().await;
-    seed_node_inventory(&state, "n-1", &["nfs"], None).await;
+    seed_node_inventory(&state, "n-1", &["nfs"], Some("legacy")).await;
     seed_fresh_nfs_facts(&state, "n-1").await;
 
     let (status, body) = create(
@@ -929,7 +1065,7 @@ async fn rejects_nfs_volume_owned_by_volvisor_with_400_and_zero_journaling() {
     // `storage_owner = volvisor` must be a client error, never silently
     // re-routed to the legacy path.
     let state = build_state().await;
-    seed_node_inventory(&state, "n-1", &["nfs"], None).await;
+    seed_node_inventory(&state, "n-1", &["nfs"], Some("legacy")).await;
     seed_fresh_nfs_facts(&state, "n-1").await;
 
     let (status, body) = create(
@@ -950,7 +1086,7 @@ async fn rejects_nfs_volume_owned_by_volvisor_with_400_and_zero_journaling() {
 #[tokio::test]
 async fn accepts_nfs_volume_naming_the_legacy_stord_owner() {
     let state = build_state().await;
-    seed_node_inventory(&state, "n-1", &["nfs"], None).await;
+    seed_node_inventory(&state, "n-1", &["nfs"], Some("legacy")).await;
     seed_fresh_nfs_facts(&state, "n-1").await;
 
     let (status, body) = create(
@@ -1010,7 +1146,7 @@ async fn defaults_image_type_raw_and_migratable_true() {
 #[tokio::test]
 async fn accepts_qcow2_non_migratable_and_persists_it() {
     let state = build_state().await;
-    seed_node_inventory(&state, "n-1", &["nfs"], None).await;
+    seed_node_inventory(&state, "n-1", &["nfs"], Some("legacy")).await;
     seed_fresh_nfs_facts(&state, "n-1").await;
 
     // qcow2 + migratable=false is allowed, including on the nfs class
@@ -1188,7 +1324,7 @@ async fn volume_export_ref(state: &AppState, volume_id: &str) -> Option<String> 
 #[tokio::test]
 async fn nfs_export_ref_links_volume_and_ignores_registry_mount_path() {
     let state = build_state().await;
-    seed_node_inventory(&state, "n-nfs", &["nfs"], None).await;
+    seed_node_inventory(&state, "n-nfs", &["nfs"], Some("legacy")).await;
     seed_fresh_nfs_facts(&state, "n-nfs").await;
     register_export(&state, "exp-portable", true).await;
 
@@ -1227,7 +1363,7 @@ async fn nfs_export_ref_links_volume_and_ignores_registry_mount_path() {
 #[tokio::test]
 async fn ambiguous_export_identity_is_conflict_with_zero_journaling() {
     let state = build_state().await;
-    seed_node_inventory(&state, "n-nfs", &["nfs"], None).await;
+    seed_node_inventory(&state, "n-nfs", &["nfs"], Some("legacy")).await;
     seed_fresh_nfs_facts(&state, "n-nfs").await;
     register_export(&state, "exp-portable", true).await;
 
@@ -1258,7 +1394,7 @@ async fn ambiguous_export_identity_is_conflict_with_zero_journaling() {
 #[tokio::test]
 async fn linked_export_ignores_unrelated_same_path_uid_mismatch() {
     let state = build_state().await;
-    seed_node_inventory(&state, "n-nfs", &["nfs"], None).await;
+    seed_node_inventory(&state, "n-nfs", &["nfs"], Some("legacy")).await;
     seed_fresh_nfs_facts(&state, "n-nfs").await;
     register_export(&state, "exp-portable", true).await;
 
@@ -1266,7 +1402,7 @@ async fn linked_export_ignores_unrelated_same_path_uid_mismatch() {
     // different numeric owner. The legacy same-path UID gate would refuse
     // this target; the linked resolver must compare only canonical export
     // identity and therefore must not inherit that false positive.
-    seed_node_inventory(&state, "n-other", &["nfs"], None).await;
+    seed_node_inventory(&state, "n-other", &["nfs"], Some("legacy")).await;
     NfsMountRepository::new(state.pool.clone())
         .upsert(&NfsMountInput {
             node_id: chv_controlplane_types::domain::NodeId::new("n-other").unwrap(),
@@ -1309,7 +1445,7 @@ async fn linked_export_ignores_unrelated_same_path_uid_mismatch() {
 #[tokio::test]
 async fn nfs_export_ref_refuses_unknown_disabled_and_non_nfs_with_zero_journaling() {
     let state = build_state().await;
-    seed_node_inventory(&state, "n-nfs", &["nfs"], None).await;
+    seed_node_inventory(&state, "n-nfs", &["nfs"], Some("legacy")).await;
     seed_fresh_nfs_facts(&state, "n-nfs").await;
     register_export(&state, "exp-disabled", false).await;
 

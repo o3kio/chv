@@ -142,6 +142,7 @@ C window.
   `data` volumes can be reclaimed through a Core-journaled `DeleteVolume`;
   VM-delete still retains disks by default. The backing file/LV is
   irreversibly reclaimed.
+
 ## Post-cut main work (not in v0.4.0-rc.23)
 
 - **E07 portable NFS export registry/resolver (#1099).** Merged to `main` as
@@ -164,7 +165,8 @@ C window.
   delete-snapshot parity gap through a journaled operation while keeping the
   legacy/restore boundaries documented.
 - **Core-managed standalone volume create (row 1, local-only, #1107).**
-  Merged to `main` after the rc.23 cut; it is **not part of rc.23**.
+  Merged to `main` as `e21b4322a49ed80c6c830abc6026e3fd3ad8988c` after the rc.23
+  cut; it is **not part of rc.23**.
   Core-managed nodes accept standalone create for backend class `local` raw
   `data` volumes with no NFS export linkage through a Core-journaled
   `CreateVolume` operation (provision-only stord path with operation-scoped

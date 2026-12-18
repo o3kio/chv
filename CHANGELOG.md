@@ -14,6 +14,83 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   registry mutations. This post-cut work is **not in `v0.4.0-rc.22`**.
   `export_ref` proves canonical identity linkage only, not dataset/fsid
   lineage; the cross-host/different-mount-path runtime lane remains unrun.
+- **Core-managed standalone volume snapshot delete (#1103).** Detached,
+  lease-clean standalone `data` volumes on the local carrier family can delete
+  named snapshots through a Core-journaled `DeleteVolumeSnapshot` operation
+  (additive migration `0009_delete_volume_snapshot_operation.sql`). Accept
+  resolves explicit `legacy`/`core-managed` authority from the durable volume
+  row, requires a positive caller-observed `expected_generation`, proves the
+  named snapshot exists through the read-only `StatVolumeSnapshot` RPC, and
+  refuses non-local classes, attached volumes, live leases, export provenance,
+  and missing/unknown authority before journaling. Replays converge on the
+  journaled operation (terminal non-success is not converted to success). The
+  agent adapter/runtime and stord execute an operation-scoped delete with
+  durable pending/committed deletion records and quarantine/identity checks so
+  a lost unlink response can be reconciled without reporting success for a new
+  operation; the path never closes the volume, releases its lease, or destroys
+  its carrier. Legacy direct-stord deletion keeps its NULL-generation and
+  synchronous submit-ack behavior. **Scope is the local carrier family only;
+  non-local classes remain refused on core-managed nodes and legacy-only.**
+- **Core-managed standalone volume create — row 1, local-only qualification.**
+  Standalone `CreateVolume` on a core-managed node is now routed through a
+  Core-journaled operation instead of the legacy direct-stord path, qualified
+  for **backend class `local` only** (`raw` `data` volumes with no NFS export
+  linkage, safe volume/owner IDs, positive size within `MAX_VOLUME_BYTES`/`i64`
+  bounds). **Non-local classes (`lvm`, `ceph`, `iscsi`, `nfs`) remain
+  unsupported on core-managed nodes and legacy-only** — this is not all-class
+  retirement. The BFF keeps sole create-producer ownership (the CP lifecycle
+  create shim stays closed) and resolves node authority fail-open: missing/NULL
+  authority is treated as `legacy` to preserve pre-#378 nodes, explicit
+  `legacy` keeps the direct-stord path, explicit `core-managed` enters the
+  qualified Core create, and explicit `core-native`/unknown values fail closed
+  before journaling. Core-managed and legacy creates persist an authority
+  marker on the operation row; pre-marker rows are implicitly legacy-accepted,
+  dispatch historically on legacy/NULL nodes, and refuse with
+  `VOLUME_CREATE_AUTHORITY_MISMATCH` on a core-managed node; Core-managed non-local/qcow2/NFS-export linkage
+  is refused before any `volumes`/desired-state/operation insert; legacy create
+  behavior for all classes is unchanged. The CP `CreateVolume` arm resolves
+  authority the same way (NULL as legacy; pre-marker rows are implicitly
+  legacy-accepted, dispatch on legacy/NULL nodes, and refuse on core-managed
+  nodes), refuses a replay after a mode change, derives owner/kind/class/
+  size/image/migratable provenance from durable `volumes` rows for
+  core-managed creates, re-validates local/raw/no-export/data qualification
+  before dispatch, and preserves legacy NFS fact resolution. Only a
+  core-managed-marked `CreateVolume` participates in Core ack/observation;
+  legacy and pre-marker rows keep the bounded lifecycle retry path, including
+  pre-send NFS `AccessDenied` (`NFS_UID_MISMATCH`). The agent adapter validates and translates to Core
+  `MutationCommand::CreateVolume` before journaling and submits/waits for the
+  terminal ack; `GetOperationStatus` maps the new operation to a volume subject;
+  projection records the observed volume generation and clears any cached
+  handle without touching the VM axis. Core store adds additive migration
+  `0010_create_volume_operation.sql` (no standalone Core volume table — the
+  journaled operation is the Core authority record; CP rows remain cluster
+  metadata/intent and agent cache is node observation). The Core runtime
+  re-validates command/subject/provenance/class/size/NFS/image constraints and
+  calls `HostResourceController::provision_volume`; `AgentResourceController`
+  validates and forwards to a new stord provision-only `CreateVolume` RPC. Stord
+  validates class/local/canonical locator/options/allowlist/size/operation
+  identity before side effects, serializes create against other volume
+  mutations with a per-volume gate, and uses durable
+  `Started`/`Pending`/`Committed` volume-mutation claims keyed by operation ID +
+  volume ID + mutation kind with parameter binding; first attempts require
+  artifact absence, `Pending` recovery probes exact existence/size and fails
+  closed on ambiguity, and committed replay returns success only for identical
+  parameters. Local provisioning creates the exact-sized raw `{volume_id}.img`
+  carrier with exclusive/no-follow semantics and leaves no open session or
+  lease. Tests cover Core validation/migration/fixtures, BFF accept/refuse for
+  local vs non-local and legacy preservation, CP authority/provenance/
+  qualification/mode-change refusal/dispatch, agent adapter/handler/projection,
+  runtime validation/subject mismatch/failure mapping, stord claim/replay/
+  crash-recovery/absence/size/concurrency/no-session/no-lease, contract rows,
+  and immutable migration checksums. Docs: updated
+  `docs/specs/ops/legacy-authority-retirement.md` (row 1 remains Open for
+  non-local classes), `docs/specs/ops/mode-feature-matrix.md`,
+  `docs/specs/cellhv-core-journal-executor.md`,
+  `docs/design/issue-513-volume-create-api.md`,
+  `docs/design/issue-379-storage-class-dispatch.md`,
+  `docs/specs/adr/050-retire-legacy-authority.md`,
+  `docs/OPERATIONS.md`, `docs/specs/ops/chvctl-cli-spec.md`, and
+  `docs/release/current-status.md`.
 
 ### Fixed
 - **Qualification recovery expectations after rc.22 (#1100).** The `main`
@@ -113,7 +190,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   acceptance rather than execution, a healthy asynchronous spawn could be
   reported as a failure. The harness now waits for the fresh persisted CH
   pid, a live process, and exactly one cloud-hypervisor before asserting.
-
 ## [0.4.0-rc.20] - 2026-12-17
 
 > Published 2026-12-17 as a GitHub pre-release from the signed

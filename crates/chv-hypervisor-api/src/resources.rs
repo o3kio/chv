@@ -436,8 +436,38 @@ pub struct NetworkL2Spec {
 /// existing agent convention. A publicly exported deterministic mock lives in
 /// `crates/chv-agent-runtime-ch/src/mock.rs` so cross-crate integration tests
 /// can drive both the runtime and the controller without real daemons.
+/// Result of an operation-scoped standalone volume provision (row 1).
+///
+/// Provisioning creates only the backing carrier: no stord session, handle,
+/// or lease exists after success. The returned identity is informational and
+/// must not be treated as an attached/open volume.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProvisionedVolume {
+    pub volume_id: String,
+    pub export_kind: String,
+    pub export_path: String,
+    pub size_bytes: u64,
+}
+
 #[async_trait]
 pub trait HostResourceController: Send + Sync + 'static {
+    /// Provision a standalone volume carrier without creating a stord session.
+    ///
+    /// Row 1 qualifies only the `local` backend class. Implementations MUST
+    /// validate the safe volume id, canonical relative `{volume_id}.img`
+    /// locator, local-only class, option allowlist, and size bounds before
+    /// contacting stord, and MUST require a non-empty operation id for durable
+    /// operation-scoped idempotency. A successful call never leaves an open
+    /// session or lease.
+    async fn provision_volume(
+        &self,
+        volume_id: &str,
+        backend_class: &str,
+        locator: &str,
+        options: HashMap<String, String>,
+        size_bytes: u64,
+        operation_id: Option<&str>,
+    ) -> Result<ProvisionedVolume, ChvError>;
     /// Open a volume in the local backend and receive a live attachment handle
     /// plus the export path to attach to the VM.
     ///

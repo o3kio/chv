@@ -4037,6 +4037,12 @@ mod tests {
                 },
             ))
         }
+        async fn create_volume(
+            &self,
+            _req: Request<chv_stord_api::chv_stord_api::CreateVolumeRequest>,
+        ) -> Result<Response<chv_stord_api::chv_stord_api::CreateVolumeResponse>, Status> {
+            Err(Status::unimplemented(""))
+        }
         async fn close_volume(
             &self,
             req: Request<chv_stord_api::chv_stord_api::CloseVolumeRequest>,

@@ -142,11 +142,13 @@ derived from Core execution** — never an independent authority.
   `CreateVm` writes the legacy VmSpec fragment + generation + VM attachments;
   `DeleteVm` removes the VM axis state; `StartVm`/`RebootVm` set desired state
   `Running`; `StopVm` sets `Stopped`; `AttachVolume`/`DetachVolume` project the
-  disk/attachment axis changes (E07); `UpdateVm` projects compute into the
-  existing VmSpec fragment and generation while preserving per-disk attachment
-  generations and never regressing the observed generation; network
-  attach/detach remain no-ops because the executor fails them closed as
-  `Unsupported`. Projection is **best-effort**:
+  disk/attachment axis changes (E07); `CreateVolume` records the observed
+  volume generation and removes any cached handle without projecting onto the
+  VM axis; `UpdateVm` projects compute into the existing VmSpec fragment and
+  generation while preserving per-disk attachment generations and never
+  regressing the observed generation; network attach/detach remain no-ops
+  because the executor fails them closed as `Unsupported`. Projection is
+  **best-effort**:
   any request-parse, projection, or cache-save failure warns and skips; it never
   changes the `Result` the executor sees. The cache is persisted only when a
   projection actually mutated it (a no-op arm or a skipped projection leaves no
@@ -173,7 +175,9 @@ derived from Core execution** — never an independent authority.
   *(Historical note: the enumeration below is dated 2026-10-08 and predates
   later Core routing. As of 2026-12-18, `AttachVolume`/`DetachVolume`,
   `snapshot_volume`/`clone_volume`/`snapshot_vm`, standalone
-  `delete_volume` (#1080), and compute-only `UpdateVm` via `resize_vm` and
+  `delete_volume` (#1080), standalone data-volume snapshot delete
+  `delete_volume_snapshot` (#1103, local carrier family only; non-local
+  classes refused), and compute-only `UpdateVm` via `resize_vm` and
   `apply_vm_desired_state` generation ≥ 2 are also core-routed; the current
   parity-gap inventory is
   [`legacy-authority-retirement.md`](ops/legacy-authority-retirement.md).)*
@@ -193,15 +197,20 @@ derived from Core execution** — never an independent authority.
   `send_gratuitous_arp` (nwd). **Deliberate boundaries:** the lifecycle handlers
   the control plane needs in core-managed remain core-routed (`create_vm`/`start_vm`/`stop_vm`/`reboot_vm`/`delete_vm`,
   and since #1080 the delete-only standalone `delete_volume`); `resize_vm` /
-  `attach_volume` / `detach_volume` were already gated; read-only/handshake
+  `attach_volume` / `detach_volume` were already gated (and since the row 1
+  local-only qualification, standalone `create_volume` is core-routed for
+  backend class `local` only; non-local classes remain refused pre-journal);
+  read-only/handshake
   handlers (`acknowledge_desired_state_version`, `ping_vmm`) remain; and the
   operator node-state transitions (`pause/resume_node_scheduling`,
   `drain_node`, `enter/exit_maintenance`) remain available because they manage
   node-level operational state, not VM/volume/network lifecycle — they do not
-  drive any provider side effect. Consequences (honest): snapshot/restore,
-  migration, live device hot-plug, and storage snapshot/clone are NOT available
-  in core-managed until Core M1+ models them; a call fails loudly
-  (`unimplemented`) instead of running behind the single authority.
+  drive any provider side effect. Consequences at the 2026-10-08 baseline
+  (historical; see the dated notes below for surfaces Core-routed since):
+  snapshot/restore, migration, live device hot-plug, and storage
+  snapshot/clone were NOT available in core-managed until Core modeled them;
+  an unimplemented call fails loudly (`unimplemented`) instead of running
+  behind the single authority.
   *(Dated note, 2026-10-08 — #355 PR 1, the one exception to the enumeration
   above: the network firewall-policy carrier `apply_network_policy` is a live
   nwd-side-effect handler that is deliberately ACCEPTED in core-managed mode,
@@ -215,7 +224,9 @@ derived from Core execution** — never an independent authority.
   *(Dated note, 2026-12-16 — #1080: standalone `delete_volume` is core-routed
   in core-managed mode as a volume-subject Core operation (`delete_volume`,
   additive migration 0008) with provenance/path/attachment/lease fail-closed
-  checks; standalone create remains refused. See
+  checks; standalone create remained refused at that baseline (later
+  superseded for backend class `local` by the 2026-12-18 Row 1 note below).
+  See
   [`docs/design/issue-522-volume-delete-api.md`](../design/issue-522-volume-delete-api.md)
   §5.1.1.)*
   *(Dated note, 2026-12-18 — Row 7: `resize_vm` and `apply_vm_desired_state`
@@ -225,6 +236,23 @@ derived from Core execution** — never an independent authority.
   resize is not advertised. The older 28-mutator enumeration above is kept as
   historical context; those two surfaces are no longer in the current
   fail-closed set.)*
+  *(Dated note, 2026-12-18 — Row 1 local-only qualification: standalone
+  `create_volume` is core-routed in core-managed mode as a volume-subject Core
+  operation (`CreateVolume`, additive migration `0010_create_volume_operation`)
+  for backend class `local` raw `data` volumes with no NFS export linkage. The
+  adapter/runtime reject non-local classes, qcow2, NFS fields, unsafe
+  IDs/owner, non-`data` kind, and zero/oversized sizes before journaling or
+  side effects. Execution calls the provision-only stord RPC through
+  `HostResourceController::provision_volume` with the operation ID; stord
+  serializes on the per-volume mutation gate and keeps durable
+  `Started`/`Pending`/`Committed` claims with parameter binding and
+  absence/exact-size probes, returning without an open session or lease. The
+  projection records the observed volume generation and clears any cached
+  handle, never the VM axis. **Non-local classes remain unsupported on
+  core-managed nodes and legacy-only** — this is not all-class retirement. See
+  [`legacy-authority-retirement.md`](ops/legacy-authority-retirement.md) row
+  1 and [`issue-513-volume-create-api.md`](../design/issue-513-volume-create-api.md)
+  addendum.)*
 - **Power-op generation staleness residual.** `StartVm`/`StopVm`/`RebootVm`
   project only the desired-state patch (`update_vm_desired_state`); the VM's
   fragment `generation` and attachments are NOT re-projected by these power

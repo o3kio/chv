@@ -513,7 +513,10 @@ impl CloudHypervisorCoreRuntime {
             // E04: an unsupported backend is a durable refusal, never a
             // silent success. `Unsupported` is the executor's typed
             // terminal outcome (same family as the old fail-closed arm).
-            ChvError::SnapshotUnsupportedBackend { .. } => RuntimeFailure::Unsupported,
+            ChvError::SnapshotUnsupportedBackend { .. }
+            | ChvError::Unimplemented { .. }
+            | ChvError::FeatureDisabled { .. } => RuntimeFailure::Unsupported,
+            ChvError::Precondition { .. } => RuntimeFailure::Conflict,
             ChvError::SnapshotInUse { .. } => RuntimeFailure::SnapshotInUse,
             ChvError::VolumeInUse { .. } => RuntimeFailure::VolumeInUse,
             ChvError::CloneCapacity { .. } | ChvError::ResourceExhausted { .. } => {
@@ -2200,6 +2203,100 @@ impl CloudHypervisorCoreRuntime {
         Ok(None)
     }
 
+    /// Execute a standalone data-volume create (row 1).
+    ///
+    /// Defense in depth: even a pre-journaled row that bypassed the Core
+    /// authority validator must carry safe ownership/kind provenance, the
+    /// dispatch generation, a positive bounded size, a local-qualified class,
+    /// coherent image/migratability metadata, and no NFS export fields before
+    /// provisioning reaches stord. Successful provisioning produces only the
+    /// backing carrier: no stord session, lease, or VM-axis projection is
+    /// created.
+    async fn create_volume(
+        &self,
+        operation: &OperationJournalEntry,
+        op_id: &str,
+    ) -> Result<Option<serde_json::Value>, RuntimeFailure> {
+        use chv_hypervisor_api::resources::{is_known_backend_class, MAX_VOLUME_BYTES};
+        let MutationCommand::CreateVolume {
+            volume_id,
+            source_generation,
+            backend_class,
+            size_bytes,
+            image_type,
+            migratable,
+            nfs_mount_path,
+            nfs_fsid,
+            owner_id,
+            volume_kind,
+        } = Self::request_command(&operation.request)?
+        else {
+            return Err(RuntimeFailure::InvalidRequest);
+        };
+        let subject_volume = operation
+            .operation
+            .volume_id()
+            .ok_or(RuntimeFailure::InvalidRequest)?;
+        if subject_volume.as_str() != volume_id.as_str() {
+            return Err(RuntimeFailure::InvalidRequest);
+        }
+        cellhv_core_types::require_safe_id(volume_id.as_str(), "volume_id")
+            .map_err(|_| RuntimeFailure::InvalidRequest)?;
+        cellhv_core_types::require_safe_id(&owner_id, "owner_id")
+            .map_err(|_| RuntimeFailure::InvalidRequest)?;
+        if volume_kind != "data" || source_generation.get() == 0 {
+            return Err(RuntimeFailure::InvalidRequest);
+        }
+        if !is_known_backend_class(&backend_class) {
+            return Err(RuntimeFailure::InvalidRequest);
+        }
+        if backend_class != "local" {
+            warn!(
+                volume_id = volume_id.as_str(),
+                backend_class = %backend_class,
+                operation_id = op_id,
+                "refusing core-managed volume create: only backend class local is qualified"
+            );
+            return Err(RuntimeFailure::Unsupported);
+        }
+        if nfs_mount_path.is_some() || nfs_fsid.is_some() {
+            return Err(RuntimeFailure::InvalidRequest);
+        }
+        if size_bytes == 0
+            || size_bytes > MAX_VOLUME_BYTES as u64
+            || i64::try_from(size_bytes).is_err()
+        {
+            return Err(RuntimeFailure::InvalidRequest);
+        }
+        let mut options = HashMap::new();
+        if let Some(declared) = image_type.as_deref() {
+            let normalized = declared_image_type(Some(declared)).map_err(Self::map_err)?;
+            let Some(normalized) = normalized else {
+                return Err(RuntimeFailure::InvalidRequest);
+            };
+            if normalized != "raw" {
+                return Err(RuntimeFailure::InvalidRequest);
+            }
+            options.insert("image_type".to_string(), normalized.to_string());
+        }
+        if let Some(migratable) = migratable {
+            options.insert("migratable".to_string(), migratable.to_string());
+        }
+        let locator = format!("{}.img", volume_id.as_str());
+        self.resources
+            .provision_volume(
+                volume_id.as_str(),
+                backend_class.as_str(),
+                &locator,
+                options,
+                size_bytes,
+                Some(op_id),
+            )
+            .await
+            .map_err(Self::map_err)?;
+        Ok(None)
+    }
+
     /// Execute a standalone data-volume delete (#1080).
     ///
     /// Defense in depth: even a pre-journaled row that bypassed the Core
@@ -2672,6 +2769,7 @@ impl CoreVmRuntime for CloudHypervisorCoreRuntime {
             OperationKind::DeleteVolumeSnapshot => {
                 self.delete_volume_snapshot(&operation, op_id).await
             }
+            OperationKind::CreateVolume => self.create_volume(&operation, op_id).await,
             OperationKind::SnapshotVm => self.snapshot_vm(&operation, op_id).await,
             // Out-of-RC-lifecycle in M2.2a: these mutate a running VM's
             // attachment set, which needs the M2.2b/M3 projection work and
