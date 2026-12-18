@@ -46,10 +46,6 @@ export type OverviewModel = {
 	unresolved_alerts: number;
 	maintenance_nodes: number;
 	capacity_hotspots: number;
-	/** Absent when the control plane does not report fleet utilisation. */
-	cpu_usage_percent?: number;
-	memory_usage_percent?: number;
-	storage_usage_percent?: number;
 	alerts: OverviewAlert[];
 	recent_tasks: OverviewTask[];
 	state: 'ready' | 'loading' | 'empty' | 'error';
@@ -96,9 +92,6 @@ export function toOverviewModel(res: OverviewResponse): OverviewModel {
 		unresolved_alerts: res.unresolved_alerts ?? 0,
 		maintenance_nodes: res.maintenance_nodes ?? 0,
 		capacity_hotspots: res.capacity_hotspots ?? 0,
-		cpu_usage_percent: res.cpu_usage_percent,
-		memory_usage_percent: res.memory_usage_percent,
-		storage_usage_percent: res.storage_usage_percent,
 		alerts: (res.alerts ?? []).map((alert) => ({
 			summary: alert.summary,
 			scope: alert.scope,
@@ -138,34 +131,25 @@ export function toOverviewModel(res: OverviewResponse): OverviewModel {
 // Panel helpers
 // ------------------------------------------------------------------
 
-export type PanelId = 'briefing' | 'attention' | 'pipeline' | 'capacity';
+export type PanelId = 'briefing' | 'attention' | 'pipeline';
 
 export const dashboardPanelStorageKey = 'chv.fleet-overview.panels.v1';
 
 export const defaultPanelState: Record<PanelId, boolean> = {
 	briefing: true,
 	attention: true,
-	pipeline: true,
-	capacity: true
+	pipeline: true
 };
 
 export const dashboardPanels: { id: PanelId; label: string }[] = [
 	{ id: 'briefing', label: 'Summary' },
 	{ id: 'attention', label: 'Needs attention' },
-	{ id: 'pipeline', label: 'Active tasks' },
-	{ id: 'capacity', label: 'Resource usage' }
+	{ id: 'pipeline', label: 'Active tasks' }
 ];
 
 // ------------------------------------------------------------------
 // Display helpers
 // ------------------------------------------------------------------
-
-export function getPressureState(value: number): string {
-	if (value >= 90) return 'Critical';
-	if (value >= 75) return 'High';
-	if (value >= 45) return 'Moderate';
-	return 'Low';
-}
 
 export interface RecentTaskViewModel {
 	task_id: string;
@@ -250,33 +234,4 @@ export function buildFleetBriefing(
 					: 'No recent tasks'
 		}
 	];
-}
-
-export interface PressureCard {
-	label: string;
-	value: string;
-	width: number;
-	state: string;
-}
-
-export function buildPressureCards(overview: OverviewModel): PressureCard[] {
-	const cards: PressureCard[] = [];
-
-	const addCard = (label: string, value: number | undefined) => {
-		// The control plane does not always report utilisation; omit those
-		// cards instead of rendering a fabricated 0% / Idle signal.
-		if (typeof value !== 'number' || Number.isNaN(value)) return;
-		cards.push({
-			label,
-			value: `${Math.round(value)}%`,
-			width: Math.max(0, Math.min(100, value)),
-			state: getPressureState(value)
-		});
-	};
-
-	addCard('CPU usage', overview.cpu_usage_percent);
-	addCard('Memory usage', overview.memory_usage_percent);
-	addCard('Storage usage', overview.storage_usage_percent);
-
-	return cards;
 }

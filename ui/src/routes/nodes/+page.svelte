@@ -57,7 +57,7 @@ import type { PageData } from './$types';
 		{ key: 'name', label: 'Host' },
 		{ key: 'cluster', label: 'Cloud' },
 		{ key: 'state', label: 'Status' },
-		{ key: 'cpu', label: 'vCPUs capacity', align: 'right' as const },
+		{ key: 'cpu', label: 'CPU capacity', align: 'right' as const },
 		{ key: 'memory', label: 'Memory capacity', align: 'right' as const },
 		{ key: 'storage', label: 'Storage capacity', align: 'right' as const },
 		{ key: 'hypervisor_capabilities', label: 'Hypervisor' },

@@ -52,4 +52,11 @@ test.describe('Instance Management', () => {
 		await expect(page.locator('#vm-image')).toHaveValue('img-1');
 		await expect(page.locator('#vm-network')).toHaveValue('net-1');
 	});
+
+	test('create instance placement options include free memory context', async ({ page }) => {
+		await page.getByRole('button', { name: /create instance/i }).click();
+		await expect(page.locator('#vm-placement option[value="node-1"]')).toHaveText(
+			'hv-01 (12 free vCPUs, 32 GB free memory)'
+		);
+	});
 });

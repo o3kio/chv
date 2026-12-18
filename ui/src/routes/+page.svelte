@@ -3,6 +3,7 @@
 	import { browser } from '$app/env';
 	import type { PageData } from './$types';
 	import './+page.css';
+	import PageHeaderWithAction from '#lib/components/shell/PageHeaderWithAction.svelte';
 	import SectionCard from '#lib/components/shell/SectionCard.svelte';
 	import TaskTimeline from '#lib/components/shell/TaskTimeline.svelte';
 	import SeverityShield from '#lib/components/shell/SeverityShield.svelte';
@@ -19,10 +20,10 @@
 		Plus,
 		Server,
 		ShieldCheck,
-		X,
-		Zap
+		X
 	} from 'lucide-svelte';
 	import { inventory } from '#lib/stores/inventory.svelte.ts';
+	import { getPageDefinition } from '#lib/shell/app-shell.ts';
 	import { dashboard } from '#lib/stores/dashboard.svelte.ts';
 	import {
 		dashboardPanels,
@@ -31,7 +32,6 @@
 		formatRecentTasks,
 		getActiveTopologyResourceIds,
 		buildFleetBriefing,
-		buildPressureCards,
 		type PanelId
 	} from '#lib/helpers/dashboard.ts';
 
@@ -45,8 +45,7 @@
 	let panelCollapsed = $state<Record<PanelId, boolean>>({
 		briefing: false,
 		attention: false,
-		pipeline: false,
-		capacity: false
+		pipeline: false
 	});
 	let panelPrefsLoaded = $state(false);
 
@@ -54,21 +53,11 @@
 	const recentTasks = $derived(formatRecentTasks(overview.recent_tasks));
 	const activeTopologyResourceIds = $derived(getActiveTopologyResourceIds(recentTasks));
 	const fleetBriefing = $derived(buildFleetBriefing(overview, inventory.nodes, inventory.vms));
-	const pressureCards = $derived(buildPressureCards(overview));
-	const cpuUsage = $derived(overview.cpu_usage_percent);
-	const memoryUsage = $derived(overview.memory_usage_percent);
+	const overviewPage = getPageDefinition('/');
 
-	const hasCapacityPanel = $derived(panelVisible.capacity && pressureCards.length > 0);
 	const hasBriefingRow = $derived(panelVisible.briefing || panelVisible.attention);
-	const hasRailPanels = $derived(panelVisible.pipeline || hasCapacityPanel);
-	const compactRail = $derived(
-		hasRailPanels &&
-			(!panelVisible.pipeline || panelCollapsed.pipeline) &&
-			(!hasCapacityPanel || panelCollapsed.capacity)
-	);
-	const availablePanels = $derived(
-		dashboardPanels.filter((panel) => panel.id !== 'capacity' || pressureCards.length > 0)
-	);
+	const hasRailPanels = $derived(panelVisible.pipeline);
+	const compactRail = $derived(hasRailPanels && panelCollapsed.pipeline);
 
 	onMount(() => {
 		dashboard.startPolling();
@@ -118,6 +107,8 @@
 </script>
 
 <div class="cockpit-dashboard">
+	<PageHeaderWithAction page={overviewPage} />
+
 	{#if overview.state === 'error'}
 		<ErrorState title="Overview unavailable" description="Health data for your clouds, hosts, and instances is currently unreachable." />
 	{:else if overview.state === 'loading' || inventory.isLoading}
@@ -148,31 +139,11 @@
 					unit={`/ ${overview.vms_total}`}
 					color="primary"
 				/>
-				{#if cpuUsage !== undefined}
-					<CompactMetricCard
-						label="Host CPU usage"
-						value={Math.round(cpuUsage)}
-						unit="%"
-						color={cpuUsage > 80 ? 'danger' : 'primary'}
-					/>
-				{:else}
-					<CompactMetricCard label="Host CPU usage" value="—" color="neutral" />
-				{/if}
-				{#if memoryUsage !== undefined}
-					<CompactMetricCard
-						label="Host memory usage"
-						value={Math.round(memoryUsage)}
-						unit="%"
-						color={memoryUsage > 85 ? 'danger' : 'primary'}
-					/>
-				{:else}
-					<CompactMetricCard label="Host memory usage" value="—" color="neutral" />
-				{/if}
 			</div>
 
 			<div class="dashboard-panel-bar" role="group" aria-label="Dashboard panel visibility">
 				<span>Dashboard panels</span>
-				{#each availablePanels as panel}
+				{#each dashboardPanels as panel}
 					<button
 						type="button"
 						class:dashboard-panel-toggle--active={panelVisible[panel.id]}
@@ -267,32 +238,6 @@
 									</button>
 								{/snippet}
 								<TaskTimeline tasks={recentTasks.slice(0, 4)} />
-							</SectionCard>
-						{/if}
-
-						{#if hasCapacityPanel}
-							<SectionCard title="Resource usage" icon={Zap} collapsed={panelCollapsed.capacity}>
-								{#snippet actions()}
-									<button class="panel-icon-button" type="button" aria-label={panelCollapsed.capacity ? 'Expand resource usage' : 'Minimize resource usage'} onclick={() => togglePanelCollapsed('capacity')}>
-										{#if panelCollapsed.capacity}<Plus size={12} />{:else}<Minus size={12} />{/if}
-									</button>
-									<button class="panel-icon-button" type="button" aria-label="Remove resource usage from dashboard" onclick={() => hidePanel('capacity')}>
-										<X size={12} />
-									</button>
-								{/snippet}
-								<div class="capacity-preview">
-									{#each pressureCards as item}
-										<div class="cap-item">
-											<div class="cap-header">
-												<span>{item.label}</span>
-												<span>{item.value} · {item.state}</span>
-											</div>
-											<div class="cap-bar" role="meter" aria-label="{item.label}: {item.value}, {item.state}" aria-valuemin="0" aria-valuemax="100" aria-valuenow={item.width}>
-												<div class="cap-fill" class:cap-fill--warm={item.state === 'Moderate'} class:cap-fill--pressure={item.state === 'High'} class:cap-fill--critical={item.state === 'Critical'} style={`width: ${item.width}%`}></div>
-											</div>
-										</div>
-									{/each}
-								</div>
 							</SectionCard>
 						{/if}
 

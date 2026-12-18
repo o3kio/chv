@@ -88,7 +88,7 @@ export const OPERATOR_VOCABULARY: Record<VocabularyKey, VocabularyTerm> = {
 		plural: 'Events',
 		meaning: 'An immutable audit/record of something observed or reported by the control plane.',
 		apiIdentifiers: ['event', 'events', 'audit'],
-		searchSynonyms: ['event', 'events', 'audit', 'log', 'record', 'incident']
+		searchSynonyms: ['event', 'events', 'audit', 'log', 'record']
 	},
 	alert: {
 		singular: 'Alert',
@@ -188,14 +188,30 @@ export interface QuickActionCopy {
 	keywords: string[];
 }
 
+function searchTokens(value: string): string[] {
+	return value
+		.trim()
+		.toLowerCase()
+		.split(/[^a-z0-9]+/)
+		.filter(Boolean);
+}
+
 /**
  * Search synonym expansion: maps a familiar or legacy query to the matching
  * glossary term so searching "VM" finds Instances and "node" finds Hosts.
+ *
+ * Matching is deliberately strict: only exact terms and whole tokens from the
+ * glossary (`singular`, `plural`, `searchSynonyms`, `apiIdentifiers`) count.
+ * Prose `meaning` copy is never matched, and one-character queries only match
+ * an exact term. This keeps short or incidental substrings from lighting up
+ * unrelated pages.
  */
 export function searchSynonymKeys(query: string): VocabularyKey[] {
 	const normalized = query.trim().toLowerCase();
 	if (!normalized) return [];
+	const queryTokens = searchTokens(normalized).filter((token) => token.length >= 2);
 	const keys: VocabularyKey[] = [];
+
 	for (const [key, term] of Object.entries(OPERATOR_VOCABULARY) as [
 		VocabularyKey,
 		VocabularyTerm
@@ -203,12 +219,24 @@ export function searchSynonymKeys(query: string): VocabularyKey[] {
 		const candidates = [
 			term.singular,
 			term.plural,
-			term.meaning.toLowerCase(),
-			...term.searchSynonyms
-		];
-		if (candidates.some((candidate) => candidate.includes(normalized))) {
+			...term.searchSynonyms,
+			...term.apiIdentifiers
+		]
+			.map((candidate) => candidate.trim().toLowerCase())
+			.filter(Boolean);
+
+		const matched = candidates.some((candidate) => {
+			if (candidate === normalized) return true;
+			if (normalized.length < 2) return false;
+			if (queryTokens.length === 0) return false;
+			const candidateTokens = searchTokens(candidate);
+			return queryTokens.some((token) => candidateTokens.includes(token));
+		});
+
+		if (matched) {
 			keys.push(key);
 		}
 	}
+
 	return keys;
 }

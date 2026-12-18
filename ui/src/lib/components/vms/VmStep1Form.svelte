@@ -1,6 +1,7 @@
 <script lang="ts">
 	import FormField from '#lib/components/shared/FormField.svelte';
 	import Input from '#lib/components/primitives/TextInput.svelte';
+	import { formatBytes } from '#lib/utils/table.svelte.ts';
 
 	interface Props {
 		name: string;
@@ -149,7 +150,7 @@
 			<option value="auto">Automatic — least allocated</option>
 			{#each nodes.filter((n) => n.schedulable) as node}
 				<option value={node.node_id}>
-					{node.name} ({node.cpu_free} free vCPUs)
+					{node.name} ({node.cpu_free} free vCPUs, {formatBytes(node.memory_free)} free memory)
 				</option>
 			{/each}
 		</select>

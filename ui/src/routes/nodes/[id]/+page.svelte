@@ -101,7 +101,7 @@
 		{ key: 'name', label: 'Instance' },
 		{ key: 'power_state', label: 'Power state', align: 'center' as const },
 		{ key: 'health', label: 'Health', align: 'center' as const },
-		{ key: 'cpu', label: 'vCPUs', align: 'right' as const },
+		{ key: 'cpu', label: 'Allocated vCPUs', align: 'right' as const },
 		{ key: 'memory', label: 'Allocated memory', align: 'right' as const }
 	];
 
@@ -153,7 +153,7 @@
 		</ResourceDetailHeader>
 
 		<div class="inventory-metrics">
-			<CompactMetricCard label="vCPUs" value={detail.summary.cpu} color="primary" />
+			<CompactMetricCard label="CPU capacity" value={detail.summary.cpu} color="primary" />
 			<CompactMetricCard label="Memory capacity" value={detail.summary.memory} color="primary" />
 			<CompactMetricCard label="Storage capacity" value={detail.summary.storage} color="neutral" />
 			<CompactMetricCard label="Network" value={detail.summary.network} color="neutral" />

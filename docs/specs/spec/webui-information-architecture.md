@@ -23,16 +23,18 @@ The route-level page definitions (and breadcrumb/header metadata) are:
 8. Tasks (`/tasks`; app-shell metadata alias `/operations`, no standalone route)
 9. Events (`/events`)
 10. Alerts (`/alerts`)
-11. Maintenance (`/maintenance`)
-12. Settings (`/settings`; `/quotas` remains a quota-usage page under Settings)
+11. Maintenance (`/maintenance`; direct URL/search only)
+12. Settings (`/settings`; `/quotas` remains a quota-usage page under Settings, linked from Settings Administration)
 
 The left panel adds the Design group above Overview (`Architecture Designer`
 `/architectures/new`, `Architectures` `/architectures`) and lists Overview,
 Resources (Default Cloud → Hosts → host → Instances, plus an Instances link),
 and the global links Images, Networks, Volumes, Tasks, Events, Alerts, and
-Settings. Maintenance and Backups (`/backup-jobs`) remain available routes but
-are not current global left-panel links. `/observability` and `/overview`
-redirect to Overview (`/`).
+Settings. Maintenance and Backups (`/backup-jobs`) are not current global
+left-panel links. `/maintenance` is reachable only by direct URL or search with
+no in-app workflow link; `/backup-jobs` is a 501 capability-fence page stating
+that backup and restore are not available in this release, not a reachable
+backup workflow. `/observability` and `/overview` redirect to Overview (`/`).
 
 ## Operator vocabulary and compatibility
 
@@ -63,7 +65,8 @@ aliases have different shipped behavior:
 - `/operations` is an app-shell metadata alias for Tasks in
   `getPageDefinition`; there is no standalone `/operations` route directory.
 - `/quotas` renders the quota-usage page under Settings
-  (`ui/src/routes/quotas/+page.svelte`); it is not a redirect to `/settings`,
+  (`ui/src/routes/quotas/+page.svelte`), linked from the Settings
+  Administration area and command search; it is not a redirect to `/settings`,
   though app-shell metadata treats `/quotas` as a Settings alias.
 
 Navigation, breadcrumbs, page headers, forms, actions, and empty states use
@@ -92,9 +95,12 @@ detail when technically useful.
 
 ### Progressive depth
 
-1. **Overview** — cloud, host, and instance health; capacity usage; active
-   tasks; alerts needing attention. Status shown here is data-backed or marked
-   unknown, never an ornamental badge.
+1. **Overview** — reported cloud, host, and instance health; observed versus
+   desired instance state; active tasks; alerts needing attention. Overview
+   renders only data-backed fields returned by the control plane; aggregate
+   CPU/memory/storage utilisation is not emitted by the BFF and is not shown.
+   Status shown here is data-backed or marked unknown, never an ornamental
+   badge.
 2. **Operational detail** — resource state, placement, allocation vs usage vs
    capacity with units, public exposure, retention, downtime, and safe mutation
    actions.
@@ -109,14 +115,16 @@ plane projection is never presented as an observation, and unobserved power
 state remains `unknown`.
 
 ## Overview page
-Shows:
-- summary of cloud, host, and instance health
-- host reporting and readiness
-- observed instance state
-- resource usage (CPU, memory, storage) with explicit scope
-- active tasks
-- alerts needing attention and recent failures
-- maintenance windows in effect
+Shows data-backed fields reported by the overview endpoint:
+- summary of reported fleet state (host reporting, instance state, active tasks)
+- host reporting and degraded-host counts
+- observed versus desired instance state, kept distinct (#799)
+- active tasks, recent tasks, and active-task counts
+- alerts needing attention and unresolved alert counts
+
+The overview does not show aggregate CPU, memory, or storage usage because the
+control-plane overview response does not report those fields; no dead usage
+cards or Resource usage pressure panel are rendered.
 
 ## Clouds page
 Shows cloud/cluster inventory and datacenter scope (`/clusters` route). Copy uses
@@ -126,13 +134,12 @@ Shows cloud/cluster inventory and datacenter scope (`/clusters` route). Copy use
 List columns:
 - host name
 - cloud
-- state / readiness
-- CPU usage (with host capacity context)
-- memory usage
-- storage summary
-- network health
+- state / readiness (includes maintenance state)
+- CPU capacity
+- Memory capacity
+- Storage capacity
+- hypervisor capability
 - version
-- maintenance state
 
 Host detail:
 - Summary / operational detail (placement, capacity, maintenance state)
@@ -221,17 +228,19 @@ Events are audit records; Alerts own rule-driven notifications, incident
 lifecycle, acknowledgment/silence, and delivery records.
 
 ## Maintenance page
-Coordinates maintenance windows and host draining. Labels use Hosts and
-Instances; actions use familiar verbs (Enter maintenance, Drain host, Pause
-scheduling, Resume scheduling, Remove host) and never hide the resulting tasks,
-events, or alerts.
+Reachable by direct URL or command search only; no in-app workflow links to it
+in this release. Coordinates maintenance windows and host draining. Labels use
+Hosts and Instances; actions use familiar verbs (Enter maintenance, Drain host,
+Pause scheduling, Resume scheduling, Remove host) and never hide the resulting
+tasks, events, or alerts.
 
 ## Settings page
 Covers environment information, users and access (roles, display names, last
 sign-in), hypervisor settings (expert detail with friendly labels and technical
 descriptions), and resource quotas (Instances, vCPUs, Memory, Storage,
-Networks). Quota copies state allocation/quota usage explicitly and links to
-`/quotas`.
+Networks). Quota copies state allocation/quota usage explicitly. The Settings
+Administration area links to `/quotas`, and command search indexes the Quotas
+page.
 
 ## Architecture Designer
 The Design group exposes Architecture Designer and Architectures. Copy uses

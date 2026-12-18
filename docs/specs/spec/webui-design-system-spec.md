@@ -107,8 +107,10 @@ state stay explicitly distinguished (#799).
 - status indicators/badges derived from data
 
 ## Progressive disclosure
-- **Overview**: plain-language state, capacity usage, active tasks, alerts
-  needing attention. No expert-only identifiers or raw flags.
+- **Overview**: plain-language reported state, active tasks, alerts needing
+  attention. Aggregate CPU/memory/storage usage is not emitted by the
+  control-plane overview response and is not shown. No expert-only identifiers
+  or raw flags.
 - **Operational detail**: placement, state, capacity vs allocation vs usage,
   public exposure, retention/downtime/irreversibility consequences, safe actions.
 - **Expert detail**: stable IDs, backend/storage class, placement policy and
@@ -127,7 +129,8 @@ state stay explicitly distinguished (#799).
 - Route compatibility is deliberate: `/storage` → `/volumes`, `/templates` →
   `/images`, and `/observability`/`/overview` → `/` are 307 redirects;
   `/operations` is an app-shell metadata alias for Tasks with no standalone
-  route; `/quotas` remains the quota-usage page under Settings.
+  route; `/quotas` remains the quota-usage page under Settings, linked from the
+  Settings Administration area and command search (not a redirect to `/settings`).
 - Tasks are mutation operations; Events are audit records. Do not use the terms
   interchangeably. Tasks surface Requested by, scope, duration, and failures.
 - Volumes are not a storage-pool catalog. Explain storage class/backend class
@@ -151,8 +154,10 @@ Use explicit units and scope, and never mislabel allocation as usage:
 | Task timing | `Started`, `Duration` | ISO/relative time and duration as reported, never invented |
 | Volume/instance identifiers | `ID` / `Host ID` / `Instance ID` | Monospace, stable identifier in detail views |
 
-Verify whether a field is allocation, usage, or capacity in the API/backend
-model before renaming it; do not call allocated vCPU counts "CPU usage".
+Host lists and host detail use `CPU capacity`, `Memory capacity`, and
+`Storage capacity` for host-reported totals. Verify whether a field is
+allocation, usage, or capacity in the API/backend model before renaming it; do
+not call allocated vCPU counts "CPU usage".
 
 ## Action labels and capability presentation
 - Use familiar verbs from `ACTION_LABELS`: Create instance, Migrate instance,
@@ -182,8 +187,10 @@ model before renaming it; do not call allocated vCPU counts "CPU usage".
 
 ## Copy review scope (P3-UX01)
 Representative operator copy reviewed against this spec:
-- **Overview**: Summary, Needs attention, Active tasks, Resource usage; host
-  reporting, instance state, observed state distribution.
+- **Overview**: Summary, Needs attention, Active tasks; host reporting, instance
+  state, observed versus desired state. Overview metrics only use fields
+  returned by the overview endpoint; aggregate CPU, memory, and storage usage
+  cards and a Resource usage pressure panel are not rendered.
 - **Hosts**: host inventory, readiness/maintenance/version skew, capacity labels.
 - **Instances**: creation/review forms, power/migrate actions, summary metrics
   (vCPUs, allocated memory, CPU usage), support rail/expert detail, delete and

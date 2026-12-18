@@ -7,7 +7,7 @@ import PageHeaderWithAction from '#lib/components/shell/PageHeaderWithAction.sve
 	import ErrorState from '#lib/components/shell/ErrorState.svelte';
 	import {
 		Settings, Shield, Users as UsersIcon,
-		Terminal, User, Cpu
+		Terminal, User, Cpu, Gauge
 	} from 'lucide-svelte';
 	import { getPageDefinition } from '#lib/shell/app-shell.ts';
 	import type { PageData } from './$types';
@@ -106,6 +106,10 @@ import PageHeaderWithAction from '#lib/components/shell/PageHeaderWithAction.sve
 						<a href="/settings/users" class="btn-secondary op-button">
 							<UsersIcon size={14} />
 							Manage users
+						</a>
+						<a href="/quotas" class="btn-secondary op-button">
+							<Gauge size={14} />
+							Quotas
 						</a>
 					</div>
 				</SectionCard>

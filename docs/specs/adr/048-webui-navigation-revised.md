@@ -78,11 +78,15 @@ app-shell metadata aliases are not interchangeable:
 | `/observability` | SvelteKit 307 redirect to `/` (`ui/src/routes/observability/+page.ts`) | Overview | Former fabricated telemetry page removed; monitoring is contextual on host/instance detail |
 | `/overview` | SvelteKit 307 redirect to `/` (`ui/src/routes/overview/+page.ts`) | Overview | Legacy overview path |
 | `/operations` | App-shell metadata alias in `getPageDefinition`; no standalone route directory | Tasks | Older "Operation Pipeline" label retired |
-| `/quotas` | Renders its own quota-usage page (`ui/src/routes/quotas/+page.svelte`) linked from Settings; the app-shell metadata alias maps it to the Settings definition | Settings / Quotas | Resource quotas are part of Settings; this is not a redirect to `/settings` |
+| `/quotas` | Renders its own quota-usage page (`ui/src/routes/quotas/+page.svelte`) linked from the Settings Administration area and command search; the app-shell metadata alias maps it to the Settings definition | Settings / Quotas | Resource quotas are part of Settings; this is not a redirect to `/settings` |
 
 The global left panel intentionally lists the seven sections above. Maintenance
-(`/maintenance`) and Backups (`/backup-jobs`) remain available routes and are
-reachable from their workflows, but are not currently global left-panel links.
+(`/maintenance`) and Backups (`/backup-jobs`) are not current global left-panel
+links. `/maintenance` is reachable only by direct URL or command search; there
+is no in-app workflow link to it. `/backup-jobs` renders a 501 capability-fence
+page stating "Backup and restore are not available in this release" and is not
+a reachable backup workflow. `/quotas` is reachable from the Settings
+Administration link and command search.
 
 ### Operator Vocabulary (shipped source of truth)
 
@@ -139,9 +143,11 @@ declare tabs or actions that are not implemented.
 Operator-facing pages follow the progressive-depth model from ADR-043 and
 ADR-047:
 
-1. **Overview** — plain-language state, capacity usage, active tasks, and alerts
-   needing attention. No ornamental status badges; every status shown is backed
-   by data or explicitly marked unknown.
+1. **Overview** — plain-language health, reported host/instance state, active
+   tasks, and alerts needing attention. Overview renders only fields returned by
+   the control plane; aggregate CPU/memory/storage utilisation is not reported,
+   so no usage cards or pressure panel are shown. No ornamental status badges;
+   every status shown is backed by data or explicitly marked unknown.
 2. **Operational detail** — resource-specific state, placement, capacity,
    allocation vs usage, public exposure, retention/downtime consequences, and
    safe mutations with explicit labels and units.
@@ -185,7 +191,7 @@ Cons:
   rename cost vs. churn.
 - Compatibility redirects and metadata aliases must stay truthful as routes
   evolve; `/operations` is a metadata alias only, and `/quotas` remains a quota
-  page rather than a redirect.
+  page linked from Settings Administration rather than a redirect.
 
 ## Related ADRs
 - Supersedes: [ADR-045 WebUI Navigation Model](045-webui-navigation-model.md)

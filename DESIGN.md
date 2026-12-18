@@ -281,8 +281,12 @@ GLOBAL
   Images, Networks, Volumes, Tasks, Events, Alerts, Settings
 ```
 
-Maintenance (`/maintenance`) and Backups (`/backup-jobs`) remain routes but are
-not current global panel links. See [ADR-048](docs/specs/adr/048-webui-navigation-revised.md)
+Maintenance (`/maintenance`) and Backups (`/backup-jobs`) are not current global
+panel links. `/maintenance` is reachable only by direct URL or command search.
+`/backup-jobs` renders a 501 capability-fence page stating that backup and
+restore are not available in this release; it is not a reachable backup
+workflow. `/quotas` is linked from the Settings Administration area and command
+search. See [ADR-048](docs/specs/adr/048-webui-navigation-revised.md)
 and [`left-panel-redesign-spec.md`](docs/specs/left-panel-redesign-spec.md).
 
 **Content patterns:**
@@ -364,9 +368,8 @@ non-existent host-scoped tree nodes.
 | Stopped / Offline | ● + text | neutral `--chv-color-neutral-400/500` | Stopped/offline as reported |
 | Unknown | ? / badge + text | unknown status tokens | Not observed / unavailable; never guess |
 
-Severity vocabulary in copy: Healthy, Warning, Degraded, Failed, Unknown;
-resource pressure states use Critical / High / Moderate / Low rather than
-invented metaphors.
+Severity vocabulary in copy: Healthy, Warning, Degraded, Failed, Unknown,
+using reported state rather than invented metaphors.
 
 ### Metric labels and units
 
@@ -385,15 +388,22 @@ Verify the backend meaning before renaming: **allocation ≠ usage ≠ capacity*
 | Task timing | `Started`, `Duration` | Reported timestamps/duration only; never fabricate |
 | Identifiers | `ID`, `Host ID`, `Instance ID` | Monospace, stable identifiers in detail views |
 
-Dashboard panels use plain labels: Summary, Needs attention, Active tasks,
-Resource usage; pressure cards show CPU usage, Memory usage, Storage usage.
-Desired/control-plane projection and observed state stay explicitly qualified
-(#799); an unobserved instance power state stays `unknown`.
+Host lists and host detail use `CPU capacity`, `Memory capacity`, and
+`Storage capacity` for host-reported totals.
+
+Dashboard panels use plain labels: Summary, Needs attention, Active tasks.
+Overview renders only data-backed fields returned by the control plane
+(reported host/instance state, alert counts, recent tasks); the BFF does not
+report aggregate CPU, memory, or storage utilisation, so no usage cards or
+Resource usage pressure panel are shown. Desired/control-plane projection and
+observed state stay explicitly qualified (#799); an unobserved instance power
+state stays `unknown`.
 
 ### Progressive disclosure
 
-1. **Overview** — health, capacity/usage, active tasks, alerts needing
-   attention. No expert-only IDs or flags.
+1. **Overview** — reported health/state, active tasks, alerts needing
+   attention. Capacity/usage is only claimed where the control plane actually
+   reports it. No expert-only IDs or flags.
 2. **Operational detail** — state, placement, allocation vs usage vs capacity,
    public exposure, retention/downtime consequences, familiar safe actions.
 3. **Expert detail** — stable IDs, backend/storage class, placement policy and
@@ -414,7 +424,8 @@ deletion consequences behind progressive disclosure.
   `/storage` → `/volumes`, `/templates` → `/images`, and
   `/observability`/`/overview` → `/` are 307 redirects. `/operations` is an
   app-shell metadata alias for Tasks with no standalone route. `/quotas`
-  remains the quota-usage page under Settings (not a redirect to `/settings`).
+  remains the quota-usage page under Settings, linked from the Settings
+  Administration area and command search (not a redirect to `/settings`).
 - **Volumes are not a storage-pool catalog.** A Volume is a persistent block
   volume attached by volume ID; backend/storage-class concepts are secondary/
   expert detail. The phantom pool catalog was removed (#514) and `/storage`

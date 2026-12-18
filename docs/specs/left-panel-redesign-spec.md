@@ -37,8 +37,12 @@ GLOBAL
   Settings
 ```
 
-Maintenance (`/maintenance`) and Backups (`/backup-jobs`) remain routes but are
-not global left-panel links in the current shell.
+Maintenance (`/maintenance`) and Backups (`/backup-jobs`) are not global
+left-panel links in the current shell. `/maintenance` is reachable only by
+direct URL or search (no in-app workflow link). `/backup-jobs` renders a 501
+capability-fence page stating that backup and restore are not available in
+this release; it is not a reachable backup workflow. `/quotas` is reachable
+from the Settings Administration link and search.
 
 ### Naming Rules
 
@@ -53,8 +57,8 @@ not global left-panel links in the current shell.
 | Operation Pipeline | Tasks | Global nav |
 | Incident Log | Events | Global nav |
 | Fleet Overview / Saved Topologies | Overview / Architectures | Design + Overview groups |
-| Data Protection | Backups | Route (`/backup-jobs`), not a current global panel link |
-| Maintenance / Upgrades | — | Route (`/maintenance`), removed from left panel |
+| Data Protection | Backups | Capability-fence page (`/backup-jobs`), not a current global panel link; backup/restore not available in this release |
+| Maintenance / Upgrades | — | Route (`/maintenance`), direct URL/search only, removed from left panel |
 
 ### Topology Objects vs Global Navigation
 
@@ -92,9 +96,9 @@ detail and topology views.
 | Global Tasks | `/tasks` (app-shell metadata alias `/operations`; no standalone route) |
 | Global Events | `/events` |
 | Global Alerts | `/alerts` |
-| Global Settings | `/settings` (`/quotas` remains the quota-usage page under Settings) |
-| Maintenance | `/maintenance` |
-| Global Backups | `/backup-jobs` |
+| Global Settings | `/settings` (`/quotas` remains the quota-usage page under Settings, linked from Settings → Administration) |
+| Maintenance | `/maintenance` (direct URL/search only) |
+| Global Backups | `/backup-jobs` (501 capability-fence page; backup/restore not available in this release) |
 
 Where offered (for example the topology canvas context menu), host-scoped
 Instances, Networks, and Volumes links navigate to the global page with a host

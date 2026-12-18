@@ -1,5 +1,11 @@
 import { test, expect } from '@playwright/test';
-import { loginAsAdmin, mockApiResponse, mockSettings, mockHypervisorSettings } from './helpers';
+import {
+	loginAsAdmin,
+	mockApiResponse,
+	mockSettings,
+	mockHypervisorSettings,
+	mockUsageWithQuota
+} from './helpers';
 
 test.describe('Settings', () => {
 	test.beforeEach(async ({ page }) => {
@@ -19,5 +25,18 @@ test.describe('Settings', () => {
 		await page.goto('/settings/hypervisor');
 		await expect(page.getByRole('heading', { name: 'Hypervisor settings', exact: true })).toBeVisible();
 		await expect(page.getByRole('heading', { name: 'CPU', exact: true })).toBeVisible();
+	});
+
+	test('navigates from Settings to the Quotas page', async ({ page }) => {
+		await mockApiResponse(page, '**/v1/usage', mockUsageWithQuota);
+		await mockApiResponse(page, '**/v1/users', { items: [], count: 0 });
+		await page.goto('/settings');
+		await expect(page.getByRole('heading', { name: 'Settings', exact: true })).toBeVisible();
+
+		await page.getByRole('link', { name: 'Quotas', exact: true }).click();
+
+		await expect(page).toHaveURL(/\/quotas$/);
+		await expect(page.getByRole('heading', { name: 'Quotas', exact: true })).toBeVisible();
+		await expect(page.getByText('vCPU quota used')).toBeVisible();
 	});
 });

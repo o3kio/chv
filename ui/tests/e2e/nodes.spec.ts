@@ -17,6 +17,9 @@ test.describe('Host Management', () => {
 		// enrollment UI. Assert the rendered table itself instead of a button
 		// that must stay absent.
 		await expect(page.getByRole('columnheader', { name: 'Host', exact: true })).toBeVisible();
+		await expect(page.getByRole('columnheader', { name: 'CPU capacity', exact: true })).toBeVisible();
+		await expect(page.getByRole('columnheader', { name: 'Memory capacity', exact: true })).toBeVisible();
+		await expect(page.getByRole('columnheader', { name: 'Storage capacity', exact: true })).toBeVisible();
 	});
 
 	test('navigates to host detail page', async ({ page }) => {
@@ -24,6 +27,9 @@ test.describe('Host Management', () => {
 		await page.getByRole('table').getByRole('link', { name: 'hv-01' }).click();
 		await expect(page).toHaveURL(/nodes\/node-1/);
 		await expect(page.getByText('Host summary')).toBeVisible();
+		await expect(page.getByText('CPU capacity', { exact: true })).toBeVisible();
+		await expect(page.getByText('Memory capacity', { exact: true })).toBeVisible();
+		await expect(page.getByRole('columnheader', { name: 'Allocated vCPUs', exact: true })).toBeVisible();
 	});
 
 	test('filters host list by search query', async ({ page }) => {

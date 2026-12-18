@@ -32,7 +32,7 @@ const pageDefinitions: PageDefinition[] = [
 		title: 'Overview',
 		eyebrow: 'Overview',
 		description:
-			'Cloud, host, and instance health, capacity usage, active tasks, and alerts that need attention.',
+			'Reported fleet state, running versus desired instances, active tasks, and alerts that need attention.',
 		icon: House,
 		// #447 review ruling 2 (2026-10-07): the former alias path
 		// `/metrics` was shadowed by the control plane's matched admin

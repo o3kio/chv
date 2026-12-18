@@ -9,11 +9,27 @@ describe('operator vocabulary', () => {
 		expect(searchSynonymKeys('node')).toContain('host');
 		expect(searchSynonymKeys('server')).toContain('host');
 		expect(searchSynonymKeys('cluster')).toContain('cloud');
+		expect(searchSynonymKeys('virtual machine')).toContain('instance');
+		expect(searchSynonymKeys('block device')).toContain('volume');
+	});
+
+	it('matches whole glossary tokens only, never prose meaning copy', () => {
+		expect(searchSynonymKeys('a')).toEqual([]);
+		expect(searchSynonymKeys('st')).toEqual([]);
+		expect(searchSynonymKeys('logical')).toEqual([]);
+		expect(searchSynonymKeys('acknowledgment')).toEqual([]);
+		expect(searchSynonymKeys('log')).toEqual(['event']);
+		expect(searchSynonymKeys('incident')).toEqual(['alert']);
 	});
 
 	it('does not describe volumes as a storage pool catalog', () => {
 		expect(OPERATOR_VOCABULARY.volume.searchSynonyms).not.toContain('pool');
 		expect(OPERATOR_VOCABULARY.volume.searchSynonyms).not.toContain('pools');
+	});
+
+	it('keeps events and alerts distinct in search synonyms', () => {
+		expect(OPERATOR_VOCABULARY.event.searchSynonyms).not.toContain('incident');
+		expect(OPERATOR_VOCABULARY.alert.searchSynonyms).toContain('incident');
 	});
 
 	it('keeps existing API/URL identifiers stable', () => {
@@ -30,7 +46,27 @@ describe('search vocabulary behavior', () => {
 		expect(search('vm')[0]?.item.route).toBe('/vms');
 		expect(search('node')[0]?.item.name).toBe('Hosts');
 		expect(search('node')[0]?.item.route).toBe('/nodes');
+		expect(search('cluster')[0]?.item.name).toBe('Clouds');
+		expect(search('cluster')[0]?.item.route).toBe('/clusters');
 		expect(search('storage')[0]?.item.name).toBe('Volumes');
 		expect(search('storage')[0]?.item.route).toBe('/volumes');
+	});
+
+	it('does not expand short or partial queries into unrelated pages', () => {
+		buildSearchIndex({});
+		expect(search('a')).toEqual([]);
+		expect(search('st')).toEqual([]);
+	});
+
+	it('keeps log on Events and incident on Alerts only', () => {
+		buildSearchIndex({});
+		expect(search('log').map((result) => result.item.name)).toEqual(['Events']);
+		expect(search('incident').map((result) => result.item.name)).toEqual(['Alerts']);
+	});
+
+	it('indexes the Quotas page under Settings', () => {
+		buildSearchIndex({});
+		expect(search('quotas')[0]?.item.name).toBe('Quotas');
+		expect(search('quotas')[0]?.item.route).toBe('/quotas');
 	});
 });

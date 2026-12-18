@@ -114,7 +114,7 @@ function mapDetail(res: GetNodeResponse | null, currentTab: string, fallbackId: 
 		configuration: res.configuration ?? [
 			{ label: 'Host ID', value: summary.node_id },
 			{ label: 'Version', value: summary.version },
-			{ label: 'vCPUs', value: summary.cpu },
+			{ label: 'CPU capacity', value: summary.cpu },
 			{ label: 'Memory capacity', value: summary.memory },
 			{ label: 'Storage backend', value: 'zfs' }
 		]
