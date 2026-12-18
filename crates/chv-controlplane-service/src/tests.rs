@@ -24912,6 +24912,230 @@ async fn core_resize_volume_refuses_pending_marker_owners_and_attached_state() {
     .await;
 }
 
+// ── P3-L1: core-managed refusal of CP admissions with no dispatch arm ──
+//
+// `AddDisk`, `RemoveDevice`, `AddNet`, `ResizeDisk`, and
+// `SendGratuitousArp` have no orchestrator dispatch arm. Core-managed
+// admission must therefore fail closed with the same typed unsupported
+// error before journaling anything, while legacy/absent/unknown authority
+// keeps the historical accept path.
+
+#[derive(Clone, Copy, Debug)]
+enum UndispatchableLifecycleRpc {
+    AddDisk,
+    RemoveDevice,
+    AddNet,
+    ResizeDisk,
+    SendGratuitousArp,
+}
+
+impl UndispatchableLifecycleRpc {
+    const ALL: [Self; 5] = [
+        Self::AddDisk,
+        Self::RemoveDevice,
+        Self::AddNet,
+        Self::ResizeDisk,
+        Self::SendGratuitousArp,
+    ];
+
+    fn operation_type(self) -> &'static str {
+        match self {
+            Self::AddDisk => "AddDisk",
+            Self::RemoveDevice => "RemoveDevice",
+            Self::AddNet => "AddNet",
+            Self::ResizeDisk => "ResizeDisk",
+            Self::SendGratuitousArp => "SendGratuitousArp",
+        }
+    }
+
+    fn unsupported_message(self) -> &'static str {
+        match self {
+            Self::AddDisk => "add_disk is unsupported in core-managed mode",
+            Self::RemoveDevice => "remove_device is unsupported in core-managed mode",
+            Self::AddNet => "add_net is unsupported in core-managed mode",
+            Self::ResizeDisk => "resize_disk is unsupported in core-managed mode",
+            Self::SendGratuitousArp => "send_gratuitous_arp is unsupported in core-managed mode",
+        }
+    }
+}
+
+async fn call_undispatchable_lifecycle_rpc(
+    service: &crate::lifecycle::LifecycleServiceImplementation,
+    rpc: UndispatchableLifecycleRpc,
+    node_id: &str,
+    operation_id: &str,
+) -> Result<proto::AckResponse, ControlPlaneServiceError> {
+    let meta = Some(proto::RequestMeta {
+        operation_id: operation_id.into(),
+        requested_by: "test-user".into(),
+        target_node_id: node_id.into(),
+        desired_state_version: "1".into(),
+        request_unix_ms: 1_000,
+    });
+    match rpc {
+        UndispatchableLifecycleRpc::AddDisk => {
+            service
+                .add_disk(
+                    proto::AddDiskRequest {
+                        meta,
+                        node_id: node_id.into(),
+                        vm_id: "vm-1".into(),
+                        disk_path: "/var/lib/chv/disks/data.raw".into(),
+                        read_only: false,
+                        disk_id: "disk-1".into(),
+                        image_type: Some("raw".into()),
+                    },
+                    None,
+                )
+                .await
+        }
+        UndispatchableLifecycleRpc::RemoveDevice => {
+            service
+                .remove_device(
+                    proto::RemoveDeviceRequest {
+                        meta,
+                        node_id: node_id.into(),
+                        vm_id: "vm-1".into(),
+                        device_id: "dev-1".into(),
+                    },
+                    None,
+                )
+                .await
+        }
+        UndispatchableLifecycleRpc::AddNet => {
+            service
+                .add_net(
+                    proto::AddNetRequest {
+                        meta,
+                        node_id: node_id.into(),
+                        vm_id: "vm-1".into(),
+                        tap_name: "tap0".into(),
+                        mac_address: "02:00:00:00:00:01".into(),
+                        net_id: "net-1".into(),
+                    },
+                    None,
+                )
+                .await
+        }
+        UndispatchableLifecycleRpc::ResizeDisk => {
+            service
+                .resize_disk(
+                    proto::ResizeDiskRequest {
+                        meta,
+                        node_id: node_id.into(),
+                        vm_id: "vm-1".into(),
+                        disk_id: "disk-1".into(),
+                        new_size_bytes: 2 * 1024 * 1024 * 1024,
+                    },
+                    None,
+                )
+                .await
+        }
+        UndispatchableLifecycleRpc::SendGratuitousArp => {
+            service
+                .send_gratuitous_arp(
+                    proto::SendGratuitousArpRequest {
+                        meta,
+                        node_id: node_id.into(),
+                        network_id: "net-1".into(),
+                        vm_ip: "10.0.0.5".into(),
+                        bridge_name: "br0".into(),
+                    },
+                    None,
+                )
+                .await
+        }
+    }
+}
+
+#[tokio::test]
+async fn core_managed_rejects_undispatchable_lifecycle_admissions_before_journaling() {
+    for rpc in UndispatchableLifecycleRpc::ALL {
+        let (service, pool) = snapshot_family_test_service().await;
+        seed_node_with_authority_mode(&pool, "node-cm", Some("core-managed")).await;
+
+        let error = call_undispatchable_lifecycle_rpc(&service, rpc, "node-cm", "op-cm-refused")
+            .await
+            .expect_err("core-managed request must be refused");
+        match error {
+            ControlPlaneServiceError::Unsupported(message) => {
+                assert_eq!(
+                    message,
+                    rpc.unsupported_message(),
+                    "{rpc:?}: refusal must match the agent's core-managed message"
+                );
+            }
+            other => panic!("{rpc:?}: expected Unsupported, got {other:?}"),
+        }
+
+        let operations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(operations, 0, "{rpc:?}: must not journal an operation");
+        let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(events, 0, "{rpc:?}: must not emit an operation event");
+        let outbox: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_outbox")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(outbox, 0, "{rpc:?}: must not enqueue audit evidence");
+    }
+}
+
+#[tokio::test]
+async fn non_core_managed_authority_preserves_legacy_admission_for_undispatchable_surfaces() {
+    let cases: [(&str, Option<&str>, bool); 5] = [
+        ("explicit legacy", Some("legacy"), true),
+        ("NULL authority_mode", None, true),
+        ("core-native fail-open", Some("core-native"), true),
+        ("unknown mode fail-open", Some("future-mode"), true),
+        ("no inventory fail-open", None, false),
+    ];
+    for (label, mode, seed_inventory) in cases {
+        for rpc in UndispatchableLifecycleRpc::ALL {
+            let (service, pool) = snapshot_family_test_service().await;
+            if seed_inventory {
+                seed_node_with_authority_mode(&pool, "node-leg", mode).await;
+            } else {
+                seed_node_without_inventory(&pool, "node-leg").await;
+            }
+
+            let ack =
+                call_undispatchable_lifecycle_rpc(&service, rpc, "node-leg", "op-leg-accepted")
+                    .await
+                    .unwrap_or_else(|e| {
+                        panic!("{label} / {rpc:?}: legacy admission failed: {e:?}")
+                    });
+            assert_eq!(
+                ack.result.expect("ack result").status,
+                "OK",
+                "{label} / {rpc:?}: legacy admission must still be accepted"
+            );
+
+            let (operation_id, status, operation_type): (String, String, String) =
+                sqlx::query_as("SELECT operation_id, status, operation_type FROM operations")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap_or_else(|e| panic!("{label} / {rpc:?}: missing operation: {e}"));
+            assert_eq!(status, "Accepted", "{label} / {rpc:?}");
+            assert_eq!(operation_type, rpc.operation_type(), "{label} / {rpc:?}");
+            let started: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM events \
+                 WHERE operation_id = ? AND event_type = 'OperationStarted'",
+            )
+            .bind(&operation_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(started, 1, "{label} / {rpc:?}: OperationStarted event");
+        }
+    }
+}
+
 #[tokio::test]
 async fn legacy_resize_remains_available_for_attached_and_non_local_volumes() {
     let (service, pool) = snapshot_family_test_service().await;

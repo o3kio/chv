@@ -3576,6 +3576,86 @@ async fn server_audit_snapshot_restore_pre_journal_refusal_writes_one_direct_row
     );
 }
 
+#[tokio::test]
+async fn server_audit_core_managed_undispatchable_lifecycle_rpcs_refuse_before_journaling() {
+    let undispatchable = [
+        AdoptedLifecycleRpc::AddDisk,
+        AdoptedLifecycleRpc::RemoveDevice,
+        AdoptedLifecycleRpc::AddNet,
+        AdoptedLifecycleRpc::ResizeDisk,
+        AdoptedLifecycleRpc::SendGratuitousArp,
+    ];
+    for rpc in undispatchable {
+        let db = TestDb::new().await;
+        seed_adopted_lifecycle_rpc_fixture(&db, rpc).await;
+        sqlx::query(
+            "INSERT INTO node_inventory \
+             (node_id, architecture, cpu_count, memory_bytes, authority_mode) \
+             VALUES ('node-a', 'x86_64', 1, 1024, 'core-managed')",
+        )
+        .execute(&db.pool)
+        .await
+        .expect("seed core-managed inventory");
+        let server = adopted_lifecycle_server(&db);
+        let operation_id = format!("op-cm-refused-{rpc:?}");
+        let expected_message = match rpc {
+            AdoptedLifecycleRpc::AddDisk => "add_disk is unsupported in core-managed mode",
+            AdoptedLifecycleRpc::RemoveDevice => {
+                "remove_device is unsupported in core-managed mode"
+            }
+            AdoptedLifecycleRpc::AddNet => "add_net is unsupported in core-managed mode",
+            AdoptedLifecycleRpc::ResizeDisk => "resize_disk is unsupported in core-managed mode",
+            AdoptedLifecycleRpc::SendGratuitousArp => {
+                "send_gratuitous_arp is unsupported in core-managed mode"
+            }
+            other => panic!("unexpected RPC in core-managed refusal loop: {other:?}"),
+        };
+
+        let status = call_adopted_lifecycle_rpc(&server, rpc, &operation_id)
+            .await
+            .expect_err("core-managed request must fail closed before journaling");
+        assert_eq!(
+            status.code(),
+            Code::Unimplemented,
+            "{rpc:?}: unsupported surfaces map to gRPC UNIMPLEMENTED"
+        );
+        assert!(status.message().contains(expected_message));
+
+        let rows = audit_rows(&db.pool).await;
+        assert_eq!(rows.len(), 1, "{rpc:?}: exactly one direct failed row");
+        let row = &rows[0];
+        assert_eq!(row.action, rpc.action());
+        assert_eq!(row.outcome, "failed");
+        assert_eq!(row.status_code, 501);
+        assert_eq!(
+            row.resource_kind.as_deref(),
+            Some(rpc.resource_kind()),
+            "{rpc:?}: resource kind"
+        );
+        assert_eq!(
+            row.resource_id.as_deref(),
+            Some(rpc.resource_id()),
+            "{rpc:?}: resource id"
+        );
+        assert_eq!(row.operation_id.as_deref(), Some(operation_id.as_str()));
+        assert!(
+            outbox_rows(&db.pool).await.is_empty(),
+            "{rpc:?}: a pre-journal refusal enqueues no outbox row"
+        );
+
+        let operations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+            .fetch_one(&db.pool)
+            .await
+            .expect("count operations");
+        assert_eq!(operations, 0, "{rpc:?}: no operation row");
+        let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM events")
+            .fetch_one(&db.pool)
+            .await
+            .expect("count events");
+        assert_eq!(events, 0, "{rpc:?}: no operation event");
+    }
+}
+
 /// #988 round 2 (medium 3): the intent write commits the `snapshot_op` marker,
 /// then the guarded `Pending -> Accepted` transition errors. The operation must
 /// not be left `Pending` (unclaimable) with a live marker: the failure cleanup

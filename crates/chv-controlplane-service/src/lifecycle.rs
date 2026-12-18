@@ -2657,6 +2657,37 @@ impl LifecycleServiceImplementation {
         }
     }
 
+    /// Reject a legacy-only operation that has no Core dispatch arm before it
+    /// is journaled or accepted on a `core-managed` node.
+    ///
+    /// The orchestrator has no dispatch arm for these surfaces, so admitting
+    /// one would leave an `Accepted` operation that can never execute. The
+    /// refusal is typed `Unsupported` (gRPC `UNIMPLEMENTED`, BFF 501
+    /// `NOT_IMPLEMENTED`) and matches the agent's core-managed fail-closed
+    /// message. Following the #378 accept-time contract
+    /// (`NodeRepository::get_authority_mode`), only an exact reported
+    /// `core-managed` mode refuses; missing/NULL and every other mode stay
+    /// fail-open so explicit legacy behavior is preserved.
+    async fn reject_core_managed_undispatchable(
+        &self,
+        operation: &str,
+        node_id: &NodeId,
+    ) -> Result<(), ControlPlaneServiceError> {
+        // Preserve the existing missing/removed-node `NODE_NOT_FOUND` contract
+        // before consulting inventory (which may still carry the tombstoned
+        // node's last authority mode).
+        self.require_node_admits_operation(operation, node_id)
+            .await?;
+        let core_managed = self.node_repo.get_authority_mode(node_id).await?.as_deref()
+            == Some(AUTHORITY_MODE_CORE_MANAGED);
+        if core_managed {
+            return Err(ControlPlaneServiceError::Unsupported(format!(
+                "{operation} is unsupported in core-managed mode"
+            )));
+        }
+        Ok(())
+    }
+
     async fn node_is_removed(&self, node_id: &NodeId) -> Result<bool, ControlPlaneServiceError> {
         let removed_at = sqlx::query_scalar::<_, Option<String>>(
             "SELECT removed_at FROM nodes WHERE node_id = ?",
@@ -7514,6 +7545,8 @@ impl LifecycleService for LifecycleServiceImplementation {
         let meta = self.meta_from_request(request.meta)?;
         let node_id = Self::parse_node_id(request.node_id)?;
         let vm_id = Self::parse_vm_id(request.vm_id)?;
+        self.reject_core_managed_undispatchable("add_disk", &node_id)
+            .await?;
 
         let (operation_id, _, _) = self
             .create_operation_and_emit(
@@ -7539,6 +7572,8 @@ impl LifecycleService for LifecycleServiceImplementation {
         let meta = self.meta_from_request(request.meta)?;
         let node_id = Self::parse_node_id(request.node_id)?;
         let vm_id = Self::parse_vm_id(request.vm_id)?;
+        self.reject_core_managed_undispatchable("remove_device", &node_id)
+            .await?;
 
         let (operation_id, _, _) = self
             .create_operation_and_emit(
@@ -7564,6 +7599,8 @@ impl LifecycleService for LifecycleServiceImplementation {
         let meta = self.meta_from_request(request.meta)?;
         let node_id = Self::parse_node_id(request.node_id)?;
         let vm_id = Self::parse_vm_id(request.vm_id)?;
+        self.reject_core_managed_undispatchable("add_net", &node_id)
+            .await?;
 
         let (operation_id, _, _) = self
             .create_operation_and_emit(
@@ -7589,6 +7626,8 @@ impl LifecycleService for LifecycleServiceImplementation {
         let meta = self.meta_from_request(request.meta)?;
         let node_id = Self::parse_node_id(request.node_id)?;
         let vm_id = Self::parse_vm_id(request.vm_id)?;
+        self.reject_core_managed_undispatchable("resize_disk", &node_id)
+            .await?;
 
         let (operation_id, _, _) = self
             .create_operation_and_emit(
@@ -8354,15 +8393,18 @@ impl LifecycleService for LifecycleServiceImplementation {
     ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
         let meta = self.meta_from_request(request.meta)?;
         let node_id = Self::parse_node_id(request.node_id)?;
+        let network_id = ResourceId::new(request.network_id.clone()).map_err(|e| {
+            ControlPlaneServiceError::InvalidArgument(format!("invalid network_id: {}", e))
+        })?;
+        self.reject_core_managed_undispatchable("send_gratuitous_arp", &node_id)
+            .await?;
 
         let (operation_id, _, _) = self
             .create_operation_and_emit(
                 "SendGratuitousArp",
                 node_id.clone(),
                 ResourceKind::Network,
-                Some(ResourceId::new(request.network_id.clone()).map_err(|e| {
-                    ControlPlaneServiceError::InvalidArgument(format!("invalid network_id: {}", e))
-                })?),
+                Some(network_id),
                 &meta,
                 Some(format!("vm_ip={}", request.vm_ip)),
             )
