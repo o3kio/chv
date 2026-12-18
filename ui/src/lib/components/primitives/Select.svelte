@@ -38,8 +38,10 @@
 		selectRef?.focus();
 	}
 
+	// Foreground/background live in the state branches below so disabled controls
+	// never emit enabled surface/text utilities with the same specificity.
 	const baseClasses =
-		'h-9 w-full appearance-none rounded-sm border bg-(--content-surface) px-3 py-2 pr-10 text-sm font-sans transition-colors duration-150';
+		'h-9 w-full appearance-none rounded-sm border px-3 py-2 pr-10 text-sm font-sans transition-colors duration-150';
 
 	const stateClasses = $derived(() => {
 		if (disabled) {

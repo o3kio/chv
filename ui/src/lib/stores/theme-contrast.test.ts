@@ -145,6 +145,7 @@ const textPairs: Pair[] = [
 	['sidebar-success-text', 'sidebar-bg', 4.5],
 	['sidebar-warning-text', 'sidebar-bg', 4.5],
 	['sidebar-danger-text', 'sidebar-bg', 4.5],
+	['sidebar-danger-text', 'sidebar-hover', 4.5],
 	['sidebar-info-text', 'sidebar-bg', 4.5],
 	...['healthy', 'warning', 'degraded', 'failed', 'unknown'].flatMap(
 		(tone): Pair[] => [

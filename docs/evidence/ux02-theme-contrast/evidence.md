@@ -28,6 +28,15 @@ lifecycle, proto, or release-contract changes.
 - Kept `chv-theme` persistence and added system `prefers-color-scheme` following
   until an explicit user choice exists. Status badges retain text plus
   icon/shape cues, not color alone.
+- Moved `TextInput`/`Select` surface/text utilities into their state branches so
+  disabled controls render only the disabled tokens (verified by browser
+  computed styles). `UserMenu` selected/danger states now emit a single
+  non-conflicting text utility, and install warnings use semantic
+  `--status-warning-*` roles instead of a fixed yellow surface.
+- Cloud-init YAML preview highlighting now emits semantic `yaml-*` classes
+  styled from sidebar roles (`--sidebar-text-muted`, `--sidebar-info-text`,
+  `--sidebar-success-text`, `--sidebar-warning-text`, `--sidebar-danger-text`)
+  instead of fixed Tailwind palette classes.
 
 ## Computed contrast table
 
@@ -48,7 +57,7 @@ control boundaries, focus indicators, state/selected indicators, and chart marks
 | Content text / hover | 15.83 | 12.79 | 4.5 | Hovered rows/items |
 | Content muted / hover | 5.85 | 6.19 | 4.5 | Hovered secondary text |
 | Placeholder / surface | 5.92 | 5.89 | 4.5 | Inputs |
-| Disabled text / disabled background | 4.98 | 6.04 | 4.5 | Disabled controls (exceeds exemption; labels stay legible) |
+| Disabled text / disabled background | 4.98 | 6.04 | 4.5 | Disabled TextInput/Select (exceeds exemption; browser computed-style verified) |
 | Primary action text / background | 5.52 | 5.92 | 4.5 | Primary buttons |
 | Primary action text / hover | 6.84 | 7.18 | 4.5 | Primary button hover |
 | Secondary action text / background | 18.10 | 14.21 | 4.5 | Secondary buttons |
@@ -59,14 +68,17 @@ control boundaries, focus indicators, state/selected indicators, and chart marks
 | Chart legend / surface | 6.69 | 6.88 | 4.5 | Chart legends |
 | Chart tooltip text / background | 13.88 | 16.46 | 4.5 | Chart tooltips |
 | Status healthy text / background | 9.39 | 6.95 | 4.5 | Status badges |
-| Status warning text / background | 6.52 | 7.65 | 4.5 | Status badges |
+| Status warning text / background | 6.52 | 7.65 | 4.5 | Status badges and install warning block (browser verified) |
 | Status degraded text / background | 9.09 | 7.00 | 4.5 | Status badges |
 | Status failed text / background | 8.83 | 5.65 | 4.5 | Status badges |
 | Status unknown text / background | 5.76 | 6.11 | 4.5 | Status badges |
 | Sidebar text / background | 10.48 | 11.11 | 4.5 | Desktop + mobile sidebar links |
 | Sidebar muted text / background | 6.24 | 7.37 | 4.5 | Inactive links, sections |
 | Sidebar text / hover | 8.37 | 8.54 | 4.5 | Desktop + mobile link hover |
-| Sidebar selected text / selected background | 5.08 | 5.08 | 4.5 | Active navigation item |
+| Sidebar selected text / selected background | 5.08 | 5.08 | 4.5 | Active navigation and UserMenu selected item |
+| Sidebar danger text / sidebar hover | 6.41 | 7.27 | 4.5 | UserMenu selected logout item |
+| Cloud-init preview comments / sidebar background | 6.24 | 7.37 | 4.5 | YAML preview comment token |
+| Cloud-init preview syntax tokens (min) / sidebar background | 8.02 | 9.46 | 4.5 | Keys/strings/numbers/template variables |
 | Sidebar selected indicator / selected background | 3.46 | 3.46 | 3 | Active navigation left indicator |
 | Sidebar selected background / sidebar background | 4.02 | 4.74 | 3 | Active item vs sidebar |
 | Sidebar focus / background | 13.88 | 16.38 | 3 | Sidebar focus ring |
@@ -92,8 +104,8 @@ inventory), and login (`/login`) in both light and dark themes.
 | Theme behavior unit tests | `theme.test.ts` | Pass; system preference, explicit stored precedence, toggle persistence, listener behavior |
 | Chart theme unit tests | `chart-theme.test.ts` | Pass; CSS variable resolution, nested data, non-mutating merge, themed options |
 | Status cue test | `InstanceStatusBadge.test.ts` | Pass; text + shape/icon cues retained |
-| Full UI unit suite | `npm test` | Pass; 56 files, 512 tests |
-| Playwright contrast/axe suite | `npx playwright test tests/e2e/theme-contrast.spec.ts` against isolated preview `http://localhost:4199` | Pass; 13 tests |
+| Full UI unit suite | `npm test` | Pass; 59 files, 519 tests |
+| Playwright contrast/axe suite | isolated preview via `PLAYWRIGHT_PORT=4199 npx playwright test tests/e2e/theme-contrast.spec.ts --reporter=line` | Pass; 21 tests (see exact command below) |
 | UI size guard | `npm run check:size` | Pass; 237 components, 23 legacy entries |
 | Svelte diagnostics | `npx svelte-check --tsconfig ./tsconfig.check.json` with absolute `rootDirs` for this worktree | Pass; 0 errors, 0 warnings |
 | Production build | `npm run build` | Pass |
@@ -110,10 +122,43 @@ Playwright checks cover:
 - Mobile 390x844: nav drawer inactive/hover/active links, logo text/subtitle,
   user name/email, and logout button computed contrast.
 - Login light/dark: title, eyebrow, label, input text/boundary, button, footer.
+- Network edit light/dark: disabled `TextInput` (`#bridge-name`) and disabled
+  `Select` (`#network-access-mode`) computed foreground/background equal
+  `--content-disabled-text`/`--content-disabled-bg` at >= 4.5:1.
+- Install light/dark: warning block label and item computed colors equal
+  `--status-warning-text`/`--status-warning-bg`; dark background luminance is
+  < 0.1 (no bright block).
+- UserMenu light/dark: production `menuItemClasses` selected, keyboard-focused,
+  and danger items compute to `--sidebar-selected-text` on
+  `--sidebar-selected-bg`, `--sidebar-text-strong` on `--sidebar-hover` on
+  focus, and `--sidebar-danger-text` on `--sidebar-hover` for danger/selected
+  logout states (no base `--sidebar-text` override).
+- Cloud-init YAML preview light/dark: output from `highlightYAML` rendered on
+  the sidebar surface computes comment/key/string/number/variable colors to
+  `--sidebar-text-muted`/`--sidebar-info-text`/`--sidebar-success-text`/
+  `--sidebar-warning-text`/`--sidebar-danger-text` on `--sidebar-bg`, all
+  >= 4.5:1.
 - Axe `color-contrast` scans on dashboard, instances, and login in both themes:
   zero serious/critical violations. Non-contrast axe rules (for example
   pre-existing document-title or nested-interactive issues) are outside this
   theme-contrast slice.
+
+Reproducible isolated Playwright invocation from a clean checkout (requires
+Node 22 v22.24.0 and `npm install` in `ui/`):
+
+```bash
+cd ui
+UX02_EVIDENCE_DIR=../docs/evidence/ux02-theme-contrast \
+  PLAYWRIGHT_PORT=4199 \
+  npx playwright test tests/e2e/theme-contrast.spec.ts --reporter=line
+```
+
+`ui/playwright.config.ts` keeps the existing default `http://localhost:4173`
+server behavior and adds `PLAYWRIGHT_PORT`, `PLAYWRIGHT_HOST`, and
+`PLAYWRIGHT_BASE_URL` overrides. When `PLAYWRIGHT_PORT`/`PLAYWRIGHT_HOST` are
+set, its `webServer` builds and previews on that port; when
+`PLAYWRIGHT_BASE_URL` is set, the existing server is used without starting the
+local `webServer`.
 
 Note: the shared worktree `ui/node_modules` is a symlink to another checkout,
 so the default `npm run check` resolves generated `$app/tsconfig` `rootDirs` to

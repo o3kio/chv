@@ -11,6 +11,8 @@ import {
 	setupCommonMocks,
 	waitForHydration
 } from './helpers';
+import { menuItemClasses } from '../../src/lib/components/shell/user-menu.ts';
+import { highlightYAML } from '../../src/lib/components/shared/cloudinit-helpers.ts';
 
 type Theme = 'light' | 'dark';
 
@@ -36,6 +38,62 @@ async function mockInventoryPages(page: Page) {
 	await mockApiResponse(page, '**/v1/networks', mockNetworks);
 	await mockApiResponse(page, '**/v1/vms', mockVms);
 }
+
+const mockNetworkDetail = {
+	detail: {
+		network_id: 'net-1',
+		name: 'default-net',
+		scope: 'global',
+		health: 'healthy',
+		exposure: 'private',
+		policy: 'allow-all',
+		cidr: '10.0.0.0/24',
+		gateway: '10.0.0.1',
+		dhcp_enabled: true,
+		ipam_mode: 'internal',
+		is_default: true,
+		vlan_id: null,
+		uplink_iface: null,
+		uplink: null,
+		l2_segment_id: null,
+		mtu: 1500,
+		dhcp_mode: null,
+		migratable: false,
+		untagged: false,
+		role: 'tenant',
+		attached_vms: [],
+		created_at: '2026-12-11T00:00:00Z',
+		last_task: '',
+		alerts: 0,
+		state: 'ready'
+	}
+};
+
+const mockInstallStatus = {
+	overall_state: 'degraded',
+	data_root: '/var/lib/chv',
+	database_path: '/var/lib/chv/chv.db',
+	bridge: {
+		name: 'chvbr0',
+		exists: true,
+		expected_ip: '10.0.0.1',
+		actual_ip: '10.0.0.1',
+		up: false
+	},
+	localdisk: { path: '/var/lib/chv/localdisk', ready: true },
+	cloud_hypervisor: { path: '/usr/bin/cloud-hypervisor', found: true },
+	cloudinit: { supported: true },
+	checks: [],
+	warnings: [],
+	errors: []
+};
+
+const mockInstallWarningResult = {
+	overall_state: 'degraded',
+	actions_taken: [],
+	warnings: ['Bridge link is down'],
+	errors: []
+};
 
 interface ContrastReading {
 	foreground: string;
@@ -177,6 +235,34 @@ async function expectBorderContrast(
 		reading.borderRatio,
 		`${label} border (${reading.borderColor} on ${reading.background})`
 	).toBeGreaterThanOrEqual(minimum);
+	return reading;
+}
+
+async function resolveCssColor(page: Page, variable: string): Promise<string> {
+	return page.evaluate((name) => {
+		const probe = document.createElement('span');
+		probe.style.color = `var(${name})`;
+		probe.style.position = 'absolute';
+		probe.style.visibility = 'hidden';
+		document.body.appendChild(probe);
+		const value = getComputedStyle(probe).color;
+		probe.remove();
+		return value;
+	}, variable);
+}
+
+async function expectDisabledControlContrast(page: Page, locator: Locator, label: string) {
+	await expect(locator, `${label} should be visible`).toBeVisible();
+	await expect(locator, `${label} should be disabled`).toBeDisabled();
+	const reading = await measureContrast(locator);
+	const expectedBackground = await resolveCssColor(page, '--content-disabled-bg');
+	const expectedForeground = await resolveCssColor(page, '--content-disabled-text');
+	expect(reading.background, `${label} background`).toBe(expectedBackground);
+	expect(reading.foreground, `${label} foreground`).toBe(expectedForeground);
+	expect(
+		reading.ratio,
+		`${label} (${reading.foreground} on ${reading.background})`
+	).toBeGreaterThanOrEqual(4.5);
 	return reading;
 }
 
@@ -424,6 +510,249 @@ test.describe('Login surface contrast', () => {
 			await expectBorderContrast(page.locator('#username'), 'top', 3, 'login input boundary');
 			await expectTextContrast(page.locator('.btn-login'), 4.5, 'login button');
 			await expectTextContrast(page.locator('.login-footer p'), 4.5, 'login footer');
+		});
+	}
+});
+
+test.describe('Disabled TextInput and Select rendered contrast', () => {
+	for (const theme of THEMES) {
+		test(`${theme} network edit disabled controls use disabled tokens`, async ({ page }) => {
+			await loginAsAdmin(page);
+			await mockInventoryPages(page);
+			await mockApiResponse(page, '**/v1/networks/get', mockNetworkDetail);
+			await seedTheme(page, theme);
+			await page.goto('/networks/net-1');
+			await waitForHydration(page);
+			await expect(page.locator('h1', { hasText: 'default-net' })).toBeVisible();
+			await page.getByRole('button', { name: 'Edit', exact: true }).click();
+
+			const dialog = page.locator('[role="dialog"]');
+			await expect(dialog.getByText('Edit Network')).toBeVisible();
+			await settleThemeTransition(page);
+
+			const disabledInput = page.locator('#bridge-name');
+			const disabledSelect = page.locator('#network-access-mode');
+			const inputReading = await expectDisabledControlContrast(
+				page,
+				disabledInput,
+				'disabled TextInput'
+			);
+			const selectReading = await expectDisabledControlContrast(
+				page,
+				disabledSelect,
+				'disabled Select'
+			);
+			expect(selectReading.background).toBe(inputReading.background);
+			expect(selectReading.foreground).toBe(inputReading.foreground);
+		});
+	}
+});
+
+test.describe('Install warning status contrast', () => {
+	for (const theme of THEMES) {
+		test(`${theme} install warning block uses semantic warning tokens`, async ({ page }) => {
+			await loginAsAdmin(page);
+			await setupCommonMocks(page);
+			await mockApiResponse(page, '**/api/v1/install/status', mockInstallStatus);
+			await mockApiResponse(page, '**/api/v1/install/bootstrap', mockInstallWarningResult);
+			await seedTheme(page, theme);
+			await page.goto('/install');
+			await waitForHydration(page);
+			await page.getByRole('button', { name: 'Bootstrap' }).click();
+
+			const warningBlock = page.getByTestId('install-warning-block');
+			await expect(warningBlock).toBeVisible();
+			await settleThemeTransition(page);
+
+			const labelReading = await expectTextContrast(
+				warningBlock.getByText('Warnings:', { exact: true }),
+				4.5,
+				'install warning label'
+			);
+			const itemReading = await expectTextContrast(
+				warningBlock.getByText('Bridge link is down'),
+				4.5,
+				'install warning item'
+			);
+			const expectedBackground = await resolveCssColor(page, '--status-warning-bg');
+			const expectedForeground = await resolveCssColor(page, '--status-warning-text');
+			expect(labelReading.background).toBe(expectedBackground);
+			expect(labelReading.foreground).toBe(expectedForeground);
+			expect(itemReading.background).toBe(expectedBackground);
+			expect(itemReading.foreground).toBe(expectedForeground);
+			if (theme === 'dark') {
+				expect(labelReading.bgLuminance).toBeLessThan(0.1);
+			}
+		});
+	}
+});
+
+test.describe('UserMenu state computed colors', () => {
+	for (const theme of THEMES) {
+		test(`${theme} UserMenu selected, focus, and danger items resolve to sidebar tokens`, async ({
+			page
+		}) => {
+			await seedTheme(page, theme);
+			await page.goto('/login');
+			await waitForHydration(page);
+			await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+			await settleThemeTransition(page);
+
+			await page.evaluate(
+				({ selected, selectedDanger, normal, danger }) => {
+					const container = document.createElement('div');
+					container.id = 'ux02-user-menu-fixture';
+					container.className = 'bg-(--sidebar-bg) p-4';
+					container.style.position = 'fixed';
+					container.style.top = '0';
+					container.style.left = '0';
+					container.style.zIndex = '9999';
+
+					const sentinel = document.createElement('button');
+					sentinel.type = 'button';
+					sentinel.id = 'ux02-user-menu-sentinel';
+					sentinel.textContent = 'sentinel';
+					container.appendChild(sentinel);
+
+					for (const [state, classes, label] of [
+						['selected', selected, 'Profile'],
+						['danger-selected', selectedDanger, 'Sign out'],
+						['default', normal, 'Theme'],
+						['danger-default', danger, 'Sign out']
+					] as const) {
+						const button = document.createElement('button');
+						button.type = 'button';
+						button.dataset.state = state;
+						button.className = classes;
+						button.textContent = label;
+						container.appendChild(button);
+					}
+					document.body.appendChild(container);
+				},
+				{
+					selected: menuItemClasses(true),
+					selectedDanger: menuItemClasses(true, true),
+					normal: menuItemClasses(false),
+					danger: menuItemClasses(false, true)
+				}
+			);
+
+			const sidebarBg = await resolveCssColor(page, '--sidebar-bg');
+			const sidebarText = await resolveCssColor(page, '--sidebar-text');
+			const selectedBg = await resolveCssColor(page, '--sidebar-selected-bg');
+			const selectedText = await resolveCssColor(page, '--sidebar-selected-text');
+			const hoverBg = await resolveCssColor(page, '--sidebar-hover');
+			const dangerText = await resolveCssColor(page, '--sidebar-danger-text');
+			const strongText = await resolveCssColor(page, '--sidebar-text-strong');
+			const fixture = page.locator('#ux02-user-menu-fixture');
+
+			const selected = await expectTextContrast(
+				fixture.locator('[data-state="selected"]'),
+				4.5,
+				'UserMenu selected item'
+			);
+			expect(selected.background).toBe(selectedBg);
+			expect(selected.foreground).toBe(selectedText);
+
+			const dangerSelected = await expectTextContrast(
+				fixture.locator('[data-state="danger-selected"]'),
+				4.5,
+				'UserMenu selected danger item'
+			);
+			expect(dangerSelected.background).toBe(hoverBg);
+			expect(dangerSelected.foreground).toBe(dangerText);
+
+			const initialNormal = await expectTextContrast(
+				fixture.locator('[data-state="default"]'),
+				4.5,
+				'UserMenu normal item'
+			);
+			expect(initialNormal.background).toBe(sidebarBg);
+			expect(initialNormal.foreground).toBe(sidebarText);
+
+			// Keyboard Tab into the selected item must preserve its selected color.
+			await page.locator('#ux02-user-menu-sentinel').focus();
+			await page.keyboard.press('Tab');
+			await expect(fixture.locator('[data-state="selected"]')).toBeFocused();
+			const focusedSelected = await measureContrast(
+				fixture.locator('[data-state="selected"]')
+			);
+			expect(focusedSelected.background).toBe(selectedBg);
+			expect(focusedSelected.foreground).toBe(selectedText);
+
+			// Focus-visible on a normal item uses the strong sidebar text token.
+			await page.locator('#ux02-user-menu-sentinel').focus();
+			await page.keyboard.press('Tab');
+			await page.keyboard.press('Tab');
+			await page.keyboard.press('Tab');
+			await expect(fixture.locator('[data-state="default"]')).toBeFocused();
+			await settleThemeTransition(page);
+			const focusedNormal = await expectTextContrast(
+				fixture.locator('[data-state="default"]'),
+				4.5,
+				'UserMenu focused item'
+			);
+			expect(focusedNormal.background).toBe(hoverBg);
+			expect(focusedNormal.foreground).toBe(strongText);
+
+			await fixture.locator('[data-state="danger-default"]').hover();
+			await expect
+				.poll(async () => {
+					const reading = await measureContrast(
+						fixture.locator('[data-state="danger-default"]')
+					);
+					return `${reading.foreground}|${reading.background}`;
+				})
+				.toBe(`${dangerText}|${hoverBg}`);
+		});
+	}
+});
+
+test.describe('Cloud-init YAML preview computed contrast', () => {
+	for (const theme of THEMES) {
+		test(`${theme} preview token and comment colors use sidebar tokens`, async ({ page }) => {
+			await seedTheme(page, theme);
+			await page.goto('/login');
+			await waitForHydration(page);
+			await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+			await settleThemeTransition(page);
+
+			const previewHtml = highlightYAML(
+				"#cloud-config\nhostname: 'node-1'\nmtu: 1500\nuser: {{.User}}\n"
+			);
+			await page.evaluate((html) => {
+				const preview = document.createElement('div');
+				preview.id = 'ux02-yaml-preview';
+				preview.className =
+					'yaml-preview rounded-sm bg-(--sidebar-bg) text-(--sidebar-text) overflow-auto max-h-64';
+				const pre = document.createElement('pre');
+				pre.className = 'p-3 text-xs font-mono whitespace-pre-wrap';
+				const code = document.createElement('code');
+				code.innerHTML = html;
+				pre.appendChild(code);
+				preview.appendChild(pre);
+				document.body.appendChild(preview);
+			}, previewHtml);
+
+			const preview = page.locator('#ux02-yaml-preview');
+			const expectedBackground = await resolveCssColor(page, '--sidebar-bg');
+			const tokens = [
+				['comment', '.yaml-comment', '--sidebar-text-muted'],
+				['key', '.yaml-key', '--sidebar-info-text'],
+				['string', '.yaml-string', '--sidebar-success-text'],
+				['number', '.yaml-number', '--sidebar-warning-text'],
+				['variable', '.yaml-variable', '--sidebar-danger-text']
+			] as const;
+
+			for (const [label, selector, variable] of tokens) {
+				const reading = await expectTextContrast(
+					preview.locator(selector).first(),
+					4.5,
+					`Cloud-init preview ${label}`
+				);
+				expect(reading.background).toBe(expectedBackground);
+				expect(reading.foreground).toBe(await resolveCssColor(page, variable));
+			}
 		});
 	}
 });

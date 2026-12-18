@@ -6,6 +6,7 @@
   import { goto } from '$app/navigation';
   import { createAPIClient, clearToken } from '#lib/api/client.ts';
   import { toast } from '#lib/stores/toast.svelte.ts';
+  import { menuItemClasses } from './user-menu.ts';
   
   interface Props {
     userName?: string;
@@ -44,7 +45,7 @@
     closeMenu();
     goto(href);
   }
-  
+
   async function handleLogout() {
     closeMenu();
     
@@ -164,7 +165,7 @@
         {@const Icon = item.icon}
         <button
           type="button"
-          class="w-full flex items-center gap-3 px-4 py-2.5 text-sm text-(--sidebar-text) hover:bg-(--sidebar-hover) hover:text-(--sidebar-text-strong) transition-colors duration-150 focus-visible:outline-hidden focus-visible:bg-(--sidebar-hover) focus-visible:text-(--sidebar-text-strong) {focusIndex === index ? 'bg-(--sidebar-selected-bg) text-(--sidebar-selected-text)' : ''}"
+          class={menuItemClasses(focusIndex === index)}
           role="menuitem"
           onclick={() => handleItemClick(item.href)}
           tabindex="-1"
@@ -177,7 +178,7 @@
       <!-- Theme Toggle -->
       <button
         type="button"
-        class="w-full flex items-center gap-3 px-4 py-2.5 text-sm text-(--sidebar-text) hover:bg-(--sidebar-hover) hover:text-(--sidebar-text-strong) transition-colors duration-150 focus-visible:outline-hidden focus-visible:bg-(--sidebar-hover) focus-visible:text-(--sidebar-text-strong) {focusIndex === menuItems.length ? 'bg-(--sidebar-selected-bg) text-(--sidebar-selected-text)' : ''}"
+        class={menuItemClasses(focusIndex === menuItems.length)}
         role="menuitem"
         onclick={handleThemeToggle}
         tabindex="-1"
@@ -192,7 +193,7 @@
       <!-- Logout -->
       <button
         type="button"
-        class="w-full flex items-center gap-3 px-4 py-2.5 text-sm text-(--sidebar-text) hover:bg-(--sidebar-hover) hover:text-(--sidebar-danger-text) transition-colors duration-150 focus-visible:outline-hidden focus-visible:bg-(--sidebar-hover) focus-visible:text-(--sidebar-danger-text) {focusIndex === menuItems.length + 1 ? 'bg-(--sidebar-hover) text-(--sidebar-danger-text)' : ''}"
+        class={menuItemClasses(focusIndex === menuItems.length + 1, true)}
         role="menuitem"
         onclick={handleLogout}
         tabindex="-1"

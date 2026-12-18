@@ -114,7 +114,7 @@
           <EyeOff size={12} />
         </button>
       </div>
-      <div class="rounded-sm bg-(--sidebar-bg) text-(--sidebar-text) overflow-auto max-h-64">
+      <div class="yaml-preview rounded-sm bg-(--sidebar-bg) text-(--sidebar-text) overflow-auto max-h-64">
         <pre class="p-3 text-xs font-mono whitespace-pre-wrap"><code>{@html highlightYAML(renderedPreview)}</code></pre>
       </div>
     </div>

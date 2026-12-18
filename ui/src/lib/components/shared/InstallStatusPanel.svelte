@@ -97,9 +97,12 @@
               </div>
             {/if}
             {#if lastActionResult.warnings.length > 0}
-              <div class="rounded-sm border border-warning bg-yellow-50 px-3 py-2">
-                <span class="text-warning font-medium">Warnings:</span>
-                <ul class="mt-1 list-disc pl-5 text-warning">
+              <div
+                class="rounded-sm border border-(--status-warning-border) bg-(--status-warning-bg) px-3 py-2"
+                data-testid="install-warning-block"
+              >
+                <span class="text-(--status-warning-text) font-medium">Warnings:</span>
+                <ul class="mt-1 list-disc pl-5 text-(--status-warning-text)">
                   {#each lastActionResult.warnings as warning}
                     <li>{warning}</li>
                   {/each}
