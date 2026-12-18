@@ -15,8 +15,13 @@ the as-built record at that time. The blanket core-managed refusal described
 here has since been superseded: snapshot-create and clone route to the Core
 column (E04 stopped-volume path), and post-rc.23 local-only Core slices
 qualify delete-snapshot, restore, create, and resize. Non-local, attached, and
-export-linked cases remain legacy-only and refused on core-managed nodes. See
-`docs/specs/ops/mode-feature-matrix.md` and
+export-linked cases remain legacy-only and refused on core-managed nodes.
+Separately, VM snapshot restore (row 4) has a post-rc.23 narrow stopped-VM
+Core-managed artifact qualification (`RestoreSnapshot` with a positive matching
+`expected_generation`, confined structural artifact/config validation, and
+durable restore markers; the UI sends no generation and fails closed there, and
+no integrity/memory/device/firmware or KVM/release qualification is claimed).
+See `docs/specs/ops/mode-feature-matrix.md` and
 `docs/specs/ops/legacy-authority-retirement.md` for current boundaries.
 
 ---

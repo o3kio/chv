@@ -17,6 +17,7 @@ use cellhv_core_types::{
 };
 use cellhv_nodecache_migration::{legacy_network_attachment_id, legacy_storage_attachment_id};
 use chv_errors::ChvError;
+use std::path::{Component, Path};
 
 const SCOPE_PREFIX: &str = "control-plane-node.v1";
 
@@ -86,6 +87,15 @@ pub enum LegacyVmMutation {
     Snapshot {
         vm_id: String,
         snapshot_name: String,
+    },
+    /// Row 4: Core-managed VM snapshot restore. The command is VM-subject and
+    /// journal-only (no desired-state or VM version bump); the caller's
+    /// observed generation is validated and bound into the Core command so it
+    /// participates in the canonical request fingerprint and journal row.
+    RestoreSnapshot {
+        vm_id: String,
+        snapshot_path: String,
+        expected_generation: u64,
     },
 }
 
@@ -267,6 +277,40 @@ pub fn adapt_legacy_vm_mutation(
                 MutationCommand::SnapshotVm {
                     vm_id,
                     snapshot_name,
+                },
+            )
+        }
+        LegacyVmMutation::RestoreSnapshot {
+            vm_id,
+            snapshot_path,
+            expected_generation,
+        } => {
+            if !chv_common::is_safe_id(&vm_id) {
+                return invalid(
+                    "vm_id",
+                    &format!(
+                        "'{vm_id}' is not a safe vm id (letters, digits, '.', '_', '-'; no '..')"
+                    ),
+                );
+            }
+            let vm_id = VmId::new(vm_id)?;
+            validate_restore_snapshot_path(&snapshot_path)?;
+            if expected_generation == 0 {
+                return invalid("expected_generation", "must be greater than zero");
+            }
+            if i64::try_from(expected_generation).is_err() {
+                return invalid(
+                    "expected_generation",
+                    &format!("must fit the signed journal column (1..={})", i64::MAX),
+                );
+            }
+            let expected_generation = ResourceVersion::new(expected_generation)?;
+            (
+                vm_id.clone(),
+                MutationCommand::RestoreSnapshot {
+                    vm_id,
+                    snapshot_path,
+                    expected_generation,
                 },
             )
         }
@@ -1719,6 +1763,102 @@ fn invalid<T>(field: &str, reason: &str) -> Result<T, ChvError> {
         field: field.to_owned(),
         reason: reason.to_owned(),
     })
+}
+
+/// Validate a Core-managed VM snapshot restore path before journaling.
+///
+/// Mirrors the Core operations/control-plane admission rule: the final
+/// filename must be a strict safe ASCII identifier, a relative path must be a
+/// single normal component, and an absolute path is structurally admitted only
+/// because the runtime confines its canonical parent under the VM snapshot
+/// root. Parent traversal, prefixes, dot segments, NUL bytes, trailing slashes,
+/// malformed separators, and non-UTF-8 components are refused.
+fn validate_restore_snapshot_path(snapshot_path: &str) -> Result<(), ChvError> {
+    if snapshot_path.is_empty() {
+        return invalid("snapshot_path", "must not be empty");
+    }
+    if snapshot_path.len() > 4096 {
+        return invalid("snapshot_path", "must be at most 4096 bytes");
+    }
+    if snapshot_path.contains('\0') {
+        return invalid("snapshot_path", "must not contain NUL bytes");
+    }
+    if snapshot_path.contains('\\') {
+        return invalid("snapshot_path", "must not contain backslash separators");
+    }
+    if snapshot_path.ends_with('/') {
+        return invalid("snapshot_path", "must not end with a slash");
+    }
+    let path = Path::new(snapshot_path);
+    let absolute = path.is_absolute();
+    for (index, segment) in snapshot_path.split('/').enumerate() {
+        if absolute && index == 0 && segment.is_empty() {
+            continue;
+        }
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return invalid(
+                "snapshot_path",
+                "must contain only non-empty non-dot path components",
+            );
+        }
+    }
+    let mut normal_components = 0usize;
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) => {
+                return invalid("snapshot_path", "must not contain a path prefix");
+            }
+            Component::ParentDir => {
+                return invalid("snapshot_path", "must not contain '..'");
+            }
+            Component::CurDir => {
+                return invalid("snapshot_path", "must not contain '.' components");
+            }
+            Component::RootDir => {
+                if !absolute {
+                    return invalid("snapshot_path", "root component is inconsistent");
+                }
+            }
+            Component::Normal(part) => {
+                let Some(part) = part.to_str() else {
+                    return invalid("snapshot_path", "must be valid UTF-8");
+                };
+                if part.is_empty() || part == "." || part == ".." {
+                    return invalid("snapshot_path", "must contain only normal components");
+                }
+                normal_components += 1;
+            }
+        }
+    }
+    if normal_components == 0 {
+        return invalid("snapshot_path", "must name a snapshot directory");
+    }
+    if !absolute && normal_components != 1 {
+        return invalid(
+            "snapshot_path",
+            "relative snapshot_path must be a single directory name",
+        );
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| ChvError::InvalidArgument {
+            field: "snapshot_path".to_owned(),
+            reason: "must end in a snapshot directory name".to_owned(),
+        })?;
+    if file_name.is_empty() || file_name == "." || file_name == ".." {
+        return invalid(
+            "snapshot_path",
+            "final filename must be a safe ASCII identifier",
+        );
+    }
+    if !chv_common::is_safe_id(file_name) {
+        return invalid(
+            "snapshot_path",
+            "final filename must be a safe ASCII identifier (letters, digits, '.', '_', '-'; no '..')",
+        );
+    }
+    Ok(())
 }
 
 /// Normalise a declared image format through the one shared helper (#984).
@@ -3840,6 +3980,166 @@ mod tests {
                 kind,
                 current,
                 new,
+            )
+            .expect_err(&format!("{label} must be refused before journaling"));
+            assert!(
+                matches!(error, ChvError::InvalidArgument { .. }),
+                "{label} must be InvalidArgument, got {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn restore_snapshot_carrier_adapts_relative_and_absolute_paths() {
+        let relative = adapt_legacy_vm_mutation(
+            &meta(),
+            "node-a",
+            LegacyVmMutation::RestoreSnapshot {
+                vm_id: "vm-core-restore".into(),
+                snapshot_path: "snap-01".into(),
+                expected_generation: 7,
+            },
+            version(7),
+        )
+        .expect("relative safe snapshot path must adapt");
+        let MutationCommand::RestoreSnapshot {
+            vm_id,
+            snapshot_path,
+            expected_generation,
+        } = relative.submission.command.clone()
+        else {
+            panic!("expected RestoreSnapshot");
+        };
+        assert_eq!(vm_id.as_str(), "vm-core-restore");
+        assert_eq!(snapshot_path, "snap-01");
+        assert_eq!(expected_generation, version(7));
+        assert_eq!(
+            relative.submission.idempotency_scope,
+            "control-plane-node.v1/node/6:node-a/vm/15:vm-core-restore"
+        );
+        assert_eq!(relative.version.desired_generation, 7);
+        assert_eq!(relative.submission.metadata.legacy_generation, Some(7));
+        assert_eq!(relative.external_operation_id, "op-42");
+        assert_eq!(
+            relative.submission.operation_id,
+            legacy_operation_id("node-a", &VmId::new("vm-core-restore").unwrap(), "op-42").unwrap()
+        );
+
+        let absolute_path = "/var/lib/chv/vms/vm-core-restore/snapshots/snap-abs.v1";
+        let absolute = adapt_legacy_vm_mutation(
+            &meta(),
+            "node-a",
+            LegacyVmMutation::RestoreSnapshot {
+                vm_id: "vm-core-restore".into(),
+                snapshot_path: absolute_path.into(),
+                expected_generation: 7,
+            },
+            version(7),
+        )
+        .expect("absolute structurally valid snapshot path must adapt");
+        assert_eq!(
+            absolute.submission.command,
+            MutationCommand::RestoreSnapshot {
+                vm_id: VmId::new("vm-core-restore").unwrap(),
+                snapshot_path: absolute_path.into(),
+                expected_generation: version(7),
+            }
+        );
+        assert_ne!(
+            absolute.submission.command,
+            MutationCommand::RestoreSnapshot {
+                vm_id: VmId::new("vm-core-restore").unwrap(),
+                snapshot_path: absolute_path.into(),
+                expected_generation: version(8),
+            },
+            "a changed expected generation must change the command identity"
+        );
+
+        let again = adapt_legacy_vm_mutation(
+            &meta(),
+            "node-a",
+            LegacyVmMutation::RestoreSnapshot {
+                vm_id: "vm-core-restore".into(),
+                snapshot_path: absolute_path.into(),
+                expected_generation: 7,
+            },
+            version(7),
+        )
+        .unwrap();
+        assert_eq!(absolute, again, "retry must adapt byte-identically");
+
+        let boundary_path = format!("/{}/b", "a".repeat(4093));
+        assert_eq!(boundary_path.len(), 4096);
+        adapt_legacy_vm_mutation(
+            &meta(),
+            "node-a",
+            LegacyVmMutation::RestoreSnapshot {
+                vm_id: "vm-core-restore".into(),
+                snapshot_path: boundary_path,
+                expected_generation: 7,
+            },
+            version(7),
+        )
+        .expect("exact 4096-byte snapshot path must adapt");
+    }
+
+    #[test]
+    fn restore_snapshot_carrier_refuses_unqualified_requests_pre_journal() {
+        let long_path = format!("/{}", "a".repeat(4096));
+        let over_boundary_path = format!("/{}/b", "a".repeat(4094));
+        assert_eq!(over_boundary_path.len(), 4097);
+        let cases: Vec<(&str, &str, String, u64)> = vec![
+            ("unsafe vm id slash", "../vm", "snap-1".into(), 1),
+            ("unsafe vm id traversal", "..", "snap-1".into(), 1),
+            ("unsafe vm id whitespace", "vm bad", "snap-1".into(), 1),
+            ("unsafe vm id empty", "", "snap-1".into(), 1),
+            ("empty path", "vm-a", String::new(), 1),
+            ("dot path", "vm-a", ".".into(), 1),
+            ("dotdot path", "vm-a", "..".into(), 1),
+            ("relative multi component", "vm-a", "a/b".into(), 1),
+            ("backslash separator", "vm-a", "a\\b".into(), 1),
+            (
+                "absolute backslash separator",
+                "vm-a",
+                "/var\\snap".into(),
+                1,
+            ),
+            ("over boundary", "vm-a", over_boundary_path, 1),
+            ("trailing slash", "vm-a", "snap-1/".into(), 1),
+            ("double slash", "vm-a", "/var//snap".into(), 1),
+            ("dot segment", "vm-a", "/var/./snap".into(), 1),
+            ("parent traversal", "vm-a", "/var/../snap".into(), 1),
+            ("root only", "vm-a", "/".into(), 1),
+            ("root with slash", "vm-a", "//".into(), 1),
+            ("nul byte", "vm-a", "snap\0-1".into(), 1),
+            ("unsafe final name", "vm-a", "/var/snap name".into(), 1),
+            ("traversal final name", "vm-a", "/var/..".into(), 1),
+            ("double dot final name", "vm-a", "/var/snap..1".into(), 1),
+            ("too long", "vm-a", long_path, 1),
+            ("zero expected generation", "vm-a", "snap-1".into(), 0),
+            (
+                "overflow expected generation",
+                "vm-a",
+                "snap-1".into(),
+                (i64::MAX as u64) + 1,
+            ),
+            (
+                "u64 max expected generation",
+                "vm-a",
+                "snap-1".into(),
+                u64::MAX,
+            ),
+        ];
+        for (label, vm_id, snapshot_path, expected_generation) in cases {
+            let error = adapt_legacy_vm_mutation(
+                &meta(),
+                "node-a",
+                LegacyVmMutation::RestoreSnapshot {
+                    vm_id: vm_id.into(),
+                    snapshot_path,
+                    expected_generation,
+                },
+                version(1),
             )
             .expect_err(&format!("{label} must be refused before journaling"));
             assert!(

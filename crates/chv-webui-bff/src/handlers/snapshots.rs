@@ -303,17 +303,149 @@ pub async fn create_snapshot(
 /// symlinked ancestor from the artifact up to the agent runtime dir (including
 /// `<root>/vms` and `<root>/vms/<vm_id>`). A corrupt row therefore cannot turn
 /// a delete into an arbitrary filesystem removal or redirect it through a
-/// symlink. A final-component symlink is allowed here: removal uses
+/// symlink. For delete, a final-component symlink is allowed: removal uses
 /// `symlink_metadata` + `remove_file`, which unlinks the link itself rather
-/// than following it.
+/// than following it. Restore uses [`snapshot_artifact_path_for_restore`],
+/// which additionally rejects a final-component symlink because the agent
+/// will consume the artifact rather than unlink it.
 ///
 /// Validation failures are about the STORED row, not the caller's request, so
-/// they surface as [`BffError::Internal`] (the client asked to delete a real
-/// snapshot; the server's stored path is corrupt).
+/// they surface as [`BffError::Internal`] (the client asked to delete or
+/// restore a real snapshot; the server's stored path is corrupt).
 fn snapshot_artifact_path(
     root: &std::path::Path,
     vm_id: &str,
     snapshot_path: &str,
+) -> Result<std::path::PathBuf, BffError> {
+    snapshot_artifact_path_with_leaf_policy(root, vm_id, snapshot_path, true)
+}
+
+/// Restore-specific artifact path validation. Shares the delete path's lexical
+/// confinement and ancestor-symlink rejection, but also rejects a symlink at
+/// the final leaf so a corrupt row cannot redirect the restore consumer
+/// through a link. Leaf absence is allowed: remote-agent artifacts may not be
+/// locally present on the BFF host, and the agent runtime performs the full
+/// artifact validation.
+///
+/// The stored path and VM id are also checked against the same strict shape
+/// rules the Core journal accept boundary enforces (see
+/// `cellhv_core_operations::validate_restore_snapshot_path` and the control
+/// plane's mirrored copy). Without this, a corrupt stored row with a
+/// backslash, dot segment, trailing slash, NUL, over-long value, or unsafe
+/// leaf/VM id could pass the BFF when the leaf happens to be missing and then
+/// be rejected later as an `InvalidArgument` (HTTP 400), even though the
+/// caller did nothing wrong: this is a server-side corrupt-row error.
+fn snapshot_artifact_path_for_restore(
+    root: &std::path::Path,
+    vm_id: &str,
+    snapshot_path: &str,
+) -> Result<std::path::PathBuf, BffError> {
+    require_strict_safe_restore_id(vm_id, "vm_id")?;
+    validate_restore_snapshot_path(snapshot_path)?;
+    snapshot_artifact_path_with_leaf_policy(root, vm_id, snapshot_path, false)
+}
+
+/// Mirror of the Core/control-plane strict safe identifier predicate.
+fn require_strict_safe_restore_id(value: &str, field: &str) -> Result<(), BffError> {
+    if !chv_common::is_safe_id(value) {
+        return Err(BffError::Internal(format!(
+            "stored snapshot {field} must be a safe ASCII identifier \
+             (letters, digits, '.', '_', '-'; no '..')"
+        )));
+    }
+    Ok(())
+}
+
+/// Mirror of `validate_restore_snapshot_path` at the Core journal and
+/// control-plane accept boundaries so BFF stored-row validation cannot drift.
+/// Every failure describes the stored row, so it is a server-side
+/// [`BffError::Internal`] rather than a caller 400.
+fn validate_restore_snapshot_path(snapshot_path: &str) -> Result<(), BffError> {
+    use std::path::{Component, Path};
+
+    fn invalid(reason: &str) -> BffError {
+        BffError::Internal(format!("stored snapshot artifact path {reason}"))
+    }
+
+    if snapshot_path.is_empty() {
+        return Err(invalid("must not be empty"));
+    }
+    if snapshot_path.len() > 4096 {
+        return Err(invalid("must be at most 4096 bytes"));
+    }
+    if snapshot_path.contains('\0') {
+        return Err(invalid("must not contain NUL bytes"));
+    }
+    if snapshot_path.contains('\\') {
+        return Err(invalid("must not contain backslash separators"));
+    }
+    if snapshot_path.ends_with('/') {
+        return Err(invalid("must not end with a slash"));
+    }
+    let path = Path::new(snapshot_path);
+    let absolute = path.is_absolute();
+    // Reject raw dot segments and malformed separators that `Components`
+    // would otherwise normalize away (for example `/a/./b` or `/a//b`).
+    for (index, segment) in snapshot_path.split('/').enumerate() {
+        if absolute && index == 0 && segment.is_empty() {
+            continue;
+        }
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(invalid(
+                "must contain only non-empty non-dot path components",
+            ));
+        }
+    }
+    let mut normal_components = 0usize;
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) => {
+                return Err(invalid("must not contain a path prefix"));
+            }
+            Component::ParentDir => {
+                return Err(invalid("must not contain '..'"));
+            }
+            Component::CurDir => {
+                return Err(invalid("must not contain '.' components"));
+            }
+            Component::RootDir => {
+                if !absolute {
+                    return Err(invalid("root component is inconsistent"));
+                }
+            }
+            Component::Normal(part) => {
+                let Some(part) = part.to_str() else {
+                    return Err(invalid("must be valid UTF-8"));
+                };
+                if part.is_empty() || part == "." || part == ".." {
+                    return Err(invalid("must contain only normal components"));
+                }
+                normal_components += 1;
+            }
+        }
+    }
+    if normal_components == 0 {
+        return Err(invalid("must name a snapshot file"));
+    }
+    if !absolute && normal_components != 1 {
+        return Err(invalid("relative path must be a single file name"));
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| invalid("must end in a file name"))?;
+    if file_name.is_empty() || file_name == "." || file_name == ".." {
+        return Err(invalid("final filename must be a safe ASCII identifier"));
+    }
+    require_strict_safe_restore_id(file_name, "artifact path")?;
+    Ok(())
+}
+
+fn snapshot_artifact_path_with_leaf_policy(
+    root: &std::path::Path,
+    vm_id: &str,
+    snapshot_path: &str,
+    allow_leaf_symlink: bool,
 ) -> Result<std::path::PathBuf, BffError> {
     use std::path::Component;
 
@@ -374,6 +506,31 @@ fn snapshot_artifact_path(
             }
         }
         current = dir.parent();
+    }
+
+    if !allow_leaf_symlink {
+        // Normalize trailing/redundant separators before the leaf `lstat`:
+        // on Unix `lstat("link/")` resolves through the symlink because the
+        // trailing slash forces directory traversal.
+        let leaf_path: std::path::PathBuf = path.components().collect();
+        match std::fs::symlink_metadata(&leaf_path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                tracing::warn!(
+                    snapshot_path = %snapshot_path,
+                    "refusing to restore snapshot artifact through a final symlink"
+                );
+                return Err(BffError::Internal(
+                    "stored snapshot artifact path is a symlink".into(),
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(BffError::Internal(format!(
+                    "failed to inspect snapshot artifact: {e}"
+                )));
+            }
+        }
     }
 
     Ok(path)
@@ -487,6 +644,29 @@ pub async fn delete_snapshot(
     })))
 }
 
+/// Parse the optional caller-observed VM desired generation for restore.
+///
+/// Absence and explicit JSON null mean "not supplied" (`None`, legacy
+/// compatible). Any other value must be a JSON unsigned integer that fits the
+/// durable signed 64-bit journal column; malformed or unrepresentable values
+/// are caller errors rejected before any lookup or dispatch.
+fn parse_expected_generation(payload: &Value) -> Result<Option<u64>, BffError> {
+    let value = match payload.get("expected_generation") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(value) => value.as_u64().ok_or_else(|| {
+            BffError::BadRequest(
+                "expected_generation must be an unsigned integer when supplied".into(),
+            )
+        })?,
+    };
+    if i64::try_from(value).is_err() {
+        return Err(BffError::BadRequest(format!(
+            "expected_generation {value} must fit in a signed 64-bit integer"
+        )));
+    }
+    Ok(Some(value))
+}
+
 pub async fn restore_snapshot(
     crate::auth::BearerToken(claims): crate::auth::BearerToken,
     State(state): State<AppState>,
@@ -500,6 +680,7 @@ pub async fn restore_snapshot(
         .ok_or_else(|| BffError::BadRequest("missing snapshot_id".into()))?
         .to_string();
     ticket.set_resource(Some("snapshot"), Some(&snapshot_id));
+    let expected_generation = parse_expected_generation(&payload)?;
 
     let row = sqlx::query_as::<_, SnapshotRow>(
         r#"
@@ -531,6 +712,16 @@ pub async fn restore_snapshot(
     )
     .await?;
     drop(conn);
+
+    // Validate the stored artifact path before dispatch. The agent runtime
+    // performs full availability/artifact validation; this BFF check rejects
+    // corrupt rows (lexical escape, symlinked ancestors, or a final symlink)
+    // without requiring the artifact to be locally present.
+    snapshot_artifact_path_for_restore(
+        &state.agent_runtime_dir,
+        &snapshot.vm_id,
+        &snapshot.snapshot_path,
+    )?;
 
     // Check VM power state — must be stopped before restoring a snapshot
     let (runtime_status, health_status): (Option<String>, Option<String>) = sqlx::query_as(
@@ -571,11 +762,11 @@ pub async fn restore_snapshot(
         .restore_snapshot_with_audit(
             snapshot.vm_id.clone(),
             snapshot.snapshot_path.clone(),
+            expected_generation,
             claims.sub.clone(),
             ticket.as_ref(),
         )
-        .await
-        .map_err(|e| BffError::Internal(format!("failed to dispatch restore: {:?}", e)))?;
+        .await?;
 
     tracing::info!(
         snapshot_id = %snapshot_id,
@@ -599,10 +790,12 @@ pub async fn restore_snapshot(
 #[cfg(test)]
 mod tests {
     use super::{
-        classify_snapshot_dispatch_failure, reconcile_failed_snapshot_dispatch,
-        remove_snapshot_artifact_path, snapshot_artifact_path, SnapshotDispatchFailure,
+        classify_snapshot_dispatch_failure, parse_expected_generation,
+        reconcile_failed_snapshot_dispatch, remove_snapshot_artifact_path, snapshot_artifact_path,
+        snapshot_artifact_path_for_restore, SnapshotDispatchFailure,
     };
     use crate::BffError;
+    use serde_json::json;
     use std::path::Path;
 
     fn snapshots_root(root: &Path, vm_id: &str) -> std::path::PathBuf {
@@ -781,6 +974,239 @@ mod tests {
             b"must survive",
             "removal must not follow the final symlink"
         );
+    }
+
+    #[test]
+    fn restore_artifact_path_rejects_leaf_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let snapshots = snapshots_root(root, "vm-1");
+        std::fs::create_dir_all(&snapshots).unwrap();
+
+        let target_file = root.join("target-file");
+        std::fs::write(&target_file, b"data").unwrap();
+        let file_link = snapshots.join("snap-file-link");
+        std::os::unix::fs::symlink(&target_file, &file_link).unwrap();
+
+        let target_dir = root.join("target-dir");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let dir_link = snapshots.join("snap-dir-link");
+        std::os::unix::fs::symlink(&target_dir, &dir_link).unwrap();
+
+        for candidate in [
+            file_link.to_string_lossy().into_owned(),
+            dir_link.to_string_lossy().into_owned(),
+        ] {
+            let err = snapshot_artifact_path_for_restore(root, "vm-1", &candidate)
+                .expect_err("restore must reject a final-component symlink");
+            assert!(
+                format!("{err:?}").contains("symlink"),
+                "unexpected error: {err:?}"
+            );
+            assert!(
+                matches!(err, BffError::Internal(_)),
+                "a corrupt stored path is a server error, not a client 400: {err:?}"
+            );
+            assert!(
+                snapshot_artifact_path(root, "vm-1", &candidate).is_ok(),
+                "delete retains its final-symlink allowance"
+            );
+        }
+
+        let dir_link_trailing = format!("{}/", dir_link.to_string_lossy());
+        assert_internal(
+            snapshot_artifact_path_for_restore(root, "vm-1", &dir_link_trailing),
+            "restore trailing-slash stored path",
+        );
+        assert!(
+            snapshot_artifact_path(root, "vm-1", &dir_link_trailing).is_ok(),
+            "delete retains its historical trailing-slash allowance"
+        );
+    }
+
+    #[test]
+    fn restore_artifact_path_rejects_unsafe_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+
+        let traversal = snapshots_root(root, "vm-1").join("../../escape");
+        assert_internal(
+            snapshot_artifact_path_for_restore(root, "vm-1", &traversal.to_string_lossy()),
+            "restore path traversal",
+        );
+
+        let other_vm = snapshots_root(root, "vm-2").join("snap-1");
+        assert_internal(
+            snapshot_artifact_path_for_restore(root, "vm-1", &other_vm.to_string_lossy()),
+            "restore path in another VM's snapshot tree",
+        );
+
+        let outside = root.join("elsewhere").join("snap-1");
+        assert_internal(
+            snapshot_artifact_path_for_restore(root, "vm-1", &outside.to_string_lossy()),
+            "restore path outside the runtime dir",
+        );
+
+        let tree_root = snapshots_root(root, "vm-1");
+        assert_internal(
+            snapshot_artifact_path_for_restore(root, "vm-1", &tree_root.to_string_lossy()),
+            "restore path at the snapshots directory itself",
+        );
+
+        assert_internal(
+            snapshot_artifact_path_for_restore(root, "vm-1", "relative/snap-1"),
+            "restore relative path",
+        );
+
+        let inside_elsewhere = root.join("outside-target");
+        std::fs::create_dir_all(&inside_elsewhere).unwrap();
+        let snapshots = snapshots_root(root, "vm-1");
+        std::fs::create_dir_all(&snapshots).unwrap();
+        let link = snapshots.join("linked-dir");
+        std::os::unix::fs::symlink(&inside_elsewhere, &link).unwrap();
+        let through_link = link.join("snap-1");
+        assert_internal(
+            snapshot_artifact_path_for_restore(root, "vm-1", &through_link.to_string_lossy()),
+            "restore path through a symlinked ancestor",
+        );
+    }
+
+    /// Core/control-plane parity: the stored restore path and VM id must pass
+    /// the strict structural rules even when the leaf is absent. These are
+    /// corrupt stored-row errors (`Internal`), not caller 400s.
+    #[test]
+    fn restore_artifact_path_rejects_malformed_stored_shapes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let snapshots = snapshots_root(root, "vm-1");
+        let valid = snapshots.join("snap-1");
+
+        let backslash = format!("{}\\snap-1", snapshots.to_string_lossy());
+        let trailing_slash = format!("{}/", valid.to_string_lossy());
+        let dot_segment = format!("{}/./snap-1", snapshots.to_string_lossy());
+        let double_slash = format!("{}//snap-1", snapshots.to_string_lossy());
+        let dotdot_leaf = snapshots.join("bad..leaf");
+        let nul = format!("{}/snap\0-1", snapshots.to_string_lossy());
+        let too_long = format!("{}/{}", snapshots.to_string_lossy(), "a".repeat(4097));
+
+        for (label, candidate) in [
+            ("backslash separator", backslash),
+            ("trailing slash", trailing_slash),
+            ("dot segment", dot_segment),
+            ("double slash", double_slash),
+            (
+                "unsafe leaf identifier",
+                dotdot_leaf.to_string_lossy().into_owned(),
+            ),
+            ("NUL byte", nul),
+            ("over 4096 bytes", too_long),
+        ] {
+            assert_internal(
+                snapshot_artifact_path_for_restore(root, "vm-1", &candidate),
+                label,
+            );
+        }
+
+        for (label, unsafe_vm_id) in [
+            ("empty vm id", ""),
+            ("vm id traversal", "../vm-1"),
+            ("vm id separator", "vm/1"),
+            ("vm id dotdot", "vm..1"),
+        ] {
+            assert_internal(
+                snapshot_artifact_path_for_restore(root, unsafe_vm_id, &valid.to_string_lossy()),
+                label,
+            );
+        }
+    }
+
+    #[test]
+    fn restore_artifact_path_accepts_absent_or_regular_leaf() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let snapshots = snapshots_root(root, "vm-1");
+        std::fs::create_dir_all(&snapshots).unwrap();
+
+        let missing = snapshots.join("never-created");
+        assert_eq!(
+            snapshot_artifact_path_for_restore(root, "vm-1", &missing.to_string_lossy()).unwrap(),
+            missing,
+            "a missing leaf is allowed for remote-agent paths"
+        );
+
+        let file = snapshots.join("snap-file");
+        std::fs::write(&file, b"data").unwrap();
+        assert_eq!(
+            snapshot_artifact_path_for_restore(root, "vm-1", &file.to_string_lossy()).unwrap(),
+            file
+        );
+
+        let dir = snapshots.join("snap-dir");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(
+            snapshot_artifact_path_for_restore(root, "vm-1", &dir.to_string_lossy()).unwrap(),
+            dir
+        );
+    }
+
+    #[test]
+    fn expected_generation_is_optional_for_legacy_callers() {
+        for (payload, expected) in [
+            (json!({}), None),
+            (json!({ "expected_generation": null }), None),
+            (json!({ "expected_generation": 0 }), Some(0)),
+            (json!({ "expected_generation": 1 }), Some(1)),
+            (
+                json!({ "expected_generation": i64::MAX }),
+                Some(i64::MAX as u64),
+            ),
+        ] {
+            assert_eq!(
+                parse_expected_generation(&payload).unwrap(),
+                expected,
+                "payload {payload}"
+            );
+        }
+    }
+
+    #[test]
+    fn expected_generation_rejects_malformed_values() {
+        for malformed in [
+            json!("7"),
+            json!(-1),
+            json!(1.5),
+            json!(true),
+            json!({}),
+            json!([]),
+            serde_json::from_str::<serde_json::Value>("18446744073709551616").unwrap(),
+        ] {
+            let payload = json!({ "expected_generation": malformed });
+            let err = parse_expected_generation(&payload)
+                .expect_err("malformed expected_generation must be a caller error");
+            match err {
+                BffError::BadRequest(message) => assert!(
+                    message.contains("expected_generation") && message.contains("unsigned integer"),
+                    "unexpected message: {message}"
+                ),
+                other => panic!("expected BadRequest, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn expected_generation_rejects_values_that_do_not_fit_i64() {
+        for too_large in [i64::MAX as u64 + 1, u64::MAX] {
+            let payload = json!({ "expected_generation": too_large });
+            let err = parse_expected_generation(&payload)
+                .expect_err("values beyond i64 must be rejected before dispatch");
+            match err {
+                BffError::BadRequest(message) => assert!(
+                    message.contains("signed 64-bit"),
+                    "unexpected message: {message}"
+                ),
+                other => panic!("expected BadRequest, got {other:?}"),
+            }
+        }
     }
 
     #[test]

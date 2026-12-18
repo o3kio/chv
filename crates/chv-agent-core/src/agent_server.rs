@@ -3435,17 +3435,60 @@ async fn legacy_expected_core_version(
 ) -> Result<cellhv_core_types::ResourceVersion, Status> {
     let derived = crate::legacy_core_adapter::legacy_operation_id(node_id, vm_id, operation_id)
         .map_err(|error| Status::invalid_argument(error.to_string()))?;
-    if let Ok(entry) = authority.operation(derived).await {
-        if let Some(version) = entry
-            .request
-            .get("expected_vm_version")
-            .and_then(|value| value.as_u64())
-            .and_then(|value| cellhv_core_types::ResourceVersion::new(value).ok())
+    let entry = match authority.operation(derived.clone()).await {
+        Ok(entry) => entry,
+        Err(cellhv_core_operations::AuthorityActorError::Service(err))
+            if err.class() == cellhv_core_operations::ErrorClass::NotFound =>
         {
-            return Ok(version);
+            return authority_vm_version_or_status(authority, vm_id.clone()).await;
         }
+        Err(error) => return Err(map_authority_error(error)),
+    };
+    match legacy_expected_version_from_journal_entry(&entry, &derived, vm_id, operation_id)? {
+        Some(version) => Ok(version),
+        None => authority_vm_version_or_status(authority, vm_id.clone()).await,
     }
-    authority_vm_version_or_status(authority, vm_id.clone()).await
+}
+
+/// Bind a journal row read for `legacy_expected_core_version` to the legacy
+/// task before trusting its recorded `expected_vm_version`. The derived id,
+/// VM subject, canonical command VM, and external operation id must all agree;
+/// a mismatched or malformed row fails closed instead of influencing the
+/// expected-version CAS.
+fn legacy_expected_version_from_journal_entry(
+    entry: &cellhv_core_operations::OperationJournalEntry,
+    derived: &cellhv_core_types::OperationId,
+    vm_id: &cellhv_core_types::VmId,
+    external_operation_id: &str,
+) -> Result<Option<cellhv_core_types::ResourceVersion>, Status> {
+    if entry.operation.id != *derived
+        || entry.operation.subject != cellhv_core_types::OperationSubject::Vm(vm_id.clone())
+    {
+        return Err(Status::failed_precondition(
+            "operation id is already journaled for a different Core operation",
+        ));
+    }
+    let metadata = entry
+        .request_metadata
+        .as_ref()
+        .ok_or_else(|| Status::internal("journaled operation has no request metadata"))?;
+    if metadata.external_operation_id != external_operation_id {
+        return Err(Status::failed_precondition(
+            "operation id is already journaled with a different legacy identity",
+        ));
+    }
+    let envelope = cellhv_core_operations::CanonicalRequest::try_from_value(&entry.request)
+        .map_err(|error| Status::internal(format!("journaled request is malformed: {error}")))?
+        .ok_or_else(|| Status::internal("journaled request is not a canonical envelope"))?;
+    if envelope.command.vm_id() != Some(vm_id) {
+        return Err(Status::failed_precondition(
+            "operation id is already journaled for a different Core VM",
+        ));
+    }
+    Ok(envelope
+        .expected_vm_version
+        .as_u64()
+        .and_then(|value| cellhv_core_types::ResourceVersion::new(value).ok()))
 }
 
 #[tonic::async_trait]
@@ -7242,19 +7285,100 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
     ) -> Result<Response<proto::AckResponse>, Status> {
         self.ensure_request_targets_this_node(&req.get_ref().node_id, "restore_snapshot")
             .await?;
-        // M2.2b single-writer enforcement: fail closed in core-managed
-        // mode so this legacy hypervisor snapshot restore side effect can never run behind the
-        // Core authority (Core M1 does not model it).
-        if self.core_authority.is_some() {
-            return Err(Status::unimplemented(
-                "restore_snapshot is unsupported in core-managed mode",
-            ));
-        }
         let inner = req.into_inner();
         let meta = inner
             .meta
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing meta"))?;
+        // Row 4: on a core-managed node a qualified VM snapshot restore is
+        // journaled and executed by Core under the VM's single-writer lock.
+        // The runtime owns snapshot confinement, configuration cross-checks,
+        // durable restore markers and the fresh-VMM restore. The legacy
+        // direct-hypervisor path below remains byte-for-byte unchanged for
+        // non-core-managed nodes (including ignoring the additive
+        // `expected_generation` field).
+        if let Some(ref authority) = self.core_authority {
+            if meta.target_node_id != inner.node_id {
+                return Err(Status::invalid_argument(
+                    "meta.target_node_id must match request node_id",
+                ));
+            }
+            if inner.expected_generation == 0 {
+                return Err(Status::invalid_argument(
+                    "expected_generation must be greater than zero",
+                ));
+            }
+            if i64::try_from(inner.expected_generation).is_err() {
+                return Err(Status::invalid_argument(format!(
+                    "expected_generation {} must fit a signed 64-bit integer",
+                    inner.expected_generation
+                )));
+            }
+            if !chv_common::is_safe_id(&inner.vm_id) {
+                return Err(Status::invalid_argument(format!(
+                    "vm_id '{}' is not a safe vm id",
+                    inner.vm_id
+                )));
+            }
+            let legacy_meta = crate::legacy_core_adapter::LegacyRequestMeta {
+                operation_id: meta.operation_id.clone(),
+                requested_by: meta.requested_by.clone(),
+                target_node_id: meta.target_node_id.clone(),
+                desired_state_version: meta.desired_state_version.clone(),
+                request_unix_ms: meta.request_unix_ms,
+            };
+            let vm_id = cellhv_core_types::VmId::new(&inner.vm_id)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            let expected_version = legacy_expected_core_version(
+                authority,
+                &meta.target_node_id,
+                &vm_id,
+                &meta.operation_id,
+            )
+            .await?;
+            // Bind the caller's positive expected_generation to the resolved
+            // Core expected version (the journaled one on replay, the live VM
+            // version on first arrival). A retry under the same operation id,
+            // source, and dispatch generation with a different E is refused
+            // rather than silently replaying or conflicting later.
+            let expected_generation =
+                cellhv_core_types::ResourceVersion::new(inner.expected_generation)
+                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            if expected_generation != expected_version {
+                return Err(Status::invalid_argument(format!(
+                    "expected_generation {} does not match the resolved expected Core VM version {}",
+                    inner.expected_generation,
+                    expected_version.get()
+                )));
+            }
+            let intent = crate::legacy_core_adapter::adapt_legacy_vm_mutation(
+                &legacy_meta,
+                &inner.node_id,
+                crate::legacy_core_adapter::LegacyVmMutation::RestoreSnapshot {
+                    vm_id: inner.vm_id.clone(),
+                    snapshot_path: inner.source.clone(),
+                    expected_generation: inner.expected_generation,
+                },
+                expected_version,
+            )
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            let accepted = authority
+                .submit(intent.submission)
+                .await
+                .map_err(map_authority_error)?;
+            let (status, error_code, human_summary) =
+                core_accept_ack_result_wait_for_terminal(authority, &accepted).await;
+            return Ok(Response::new(proto::AckResponse {
+                result: Some(proto::ResultMeta {
+                    operation_id: meta.operation_id.clone(),
+                    status,
+                    node_observed_generation: self.cache.lock().await.observed_generation.clone(),
+                    error_code,
+                    human_summary,
+                    receiver_url: String::new(),
+                }),
+            }));
+        }
         let cache = self.cache.lock().await;
         ControlPlaneClient::stale_generation_check(meta, &cache, "vm", &inner.vm_id)
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
@@ -8403,6 +8527,14 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     cellhv_core_types::OperationSubject::Volume(volume_id),
                 )
             }
+            proto::CoreOperationKind::RestoreSnapshot => {
+                let vm_id = cellhv_core_types::VmId::new(&inner.subject_id)
+                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                (
+                    cellhv_core_types::OperationKind::RestoreSnapshot,
+                    cellhv_core_types::OperationSubject::Vm(vm_id),
+                )
+            }
             proto::CoreOperationKind::SnapshotVm => {
                 let vm_id = cellhv_core_types::VmId::new(&inner.subject_id)
                     .map_err(|e| Status::invalid_argument(e.to_string()))?;
@@ -8423,7 +8555,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                 return Err(Status::invalid_argument(
                     "kind is required (SNAPSHOT_VOLUME, CLONE_VOLUME, CREATE_VOLUME, \
                  DELETE_VOLUME, DELETE_VOLUME_SNAPSHOT, RESIZE_VOLUME, RESTORE_VOLUME, \
-                 SNAPSHOT_VM, or UPDATE_VM)",
+                 RESTORE_SNAPSHOT, SNAPSHOT_VM, or UPDATE_VM)",
                 ))
             }
         };
@@ -20454,6 +20586,486 @@ mod tests {
         join.join().await.unwrap();
     }
 
+    async fn submit_restore_test_vm(
+        authority: &cellhv_core_operations::AuthorityHandle,
+        vm_id: &str,
+    ) {
+        let id = cellhv_core_types::VmId::new(vm_id).unwrap();
+        authority
+            .submit(cellhv_core_operations::SubmitMutation {
+                operation_id: cellhv_core_types::OperationId::new(format!(
+                    "op-create-for-restore-{vm_id}"
+                ))
+                .unwrap(),
+                idempotency_scope: format!("row4-restore-tests-{vm_id}"),
+                idempotency_key: cellhv_core_types::IdempotencyKey::new(format!(
+                    "create-for-restore-{vm_id}"
+                ))
+                .unwrap(),
+                expected_vm_version: Some(cellhv_core_types::ResourceVersion::ONE),
+                metadata: cellhv_core_types::OperationRequestMetadata {
+                    requested_by: "test-requester".to_owned(),
+                    external_operation_id: format!("create-for-restore-{vm_id}"),
+                    request_unix_ms: 1,
+                    legacy_generation: None,
+                },
+                command: cellhv_core_operations::MutationCommand::CreateVm {
+                    definition: cellhv_core_types::VmDefinition {
+                        id,
+                        name: vm_id.to_owned(),
+                        boot: cellhv_core_types::BootSpec::new("/kernel").unwrap(),
+                        compute: cellhv_core_types::ComputeSpec::new(2, 1024).unwrap(),
+                        storage: vec![],
+                        networks: vec![],
+                        requested_power_state: cellhv_core_types::RequestedPowerState::Stopped,
+                        observed_power_state: cellhv_core_types::ObservedPowerState::Unknown,
+                        resource_version: cellhv_core_types::ResourceVersion::ONE,
+                        cloud_init_userdata: None,
+                        hypervisor_tuning: None,
+                        vsock: None,
+                    },
+                },
+            })
+            .await
+            .expect("restore test VM create must journal");
+    }
+
+    fn core_restore_snapshot_request(
+        operation_id: &str,
+        vm_id: &str,
+        source: &str,
+        expected_generation: u64,
+    ) -> proto::RestoreSnapshotRequest {
+        proto::RestoreSnapshotRequest {
+            meta: Some(lifecycle_meta(operation_id, "1")),
+            node_id: "node-1".to_string(),
+            vm_id: vm_id.to_string(),
+            source: source.to_string(),
+            expected_generation,
+        }
+    }
+
+    /// Row 4: a Core-managed VM snapshot restore journals a VM-subject
+    /// journal-only command, replays without duplicating the row, and reports
+    /// through the read-only operation-status surface.
+    #[tokio::test]
+    async fn core_managed_restore_snapshot_journals_replays_and_observes_status() {
+        let (server, authority, _dir, join) = shim_server().await;
+        submit_restore_test_vm(&authority, "vm-core-restore").await;
+        let request = || {
+            core_restore_snapshot_request(
+                "op-core-restore-snapshot",
+                "vm-core-restore",
+                "snap-1",
+                1,
+            )
+        };
+        let resp = proto::lifecycle_service_server::LifecycleService::restore_snapshot(
+            &server,
+            Request::new(request()),
+        )
+        .await
+        .expect("qualified core-managed snapshot restore must be accepted");
+        let ack = resp.into_inner().result.expect("ack result");
+        assert_eq!(
+            ack.status,
+            chv_common::ACK_STATUS_IN_PROGRESS,
+            "a journaled-but-unexecuted restore is in progress, never ok"
+        );
+
+        let operations = authority.operations().await.unwrap();
+        let entries: Vec<_> = operations
+            .iter()
+            .filter(|entry| {
+                entry.operation.kind == cellhv_core_types::OperationKind::RestoreSnapshot
+            })
+            .collect();
+        assert_eq!(entries.len(), 1, "exactly one restore row journaled");
+        let entry = entries[0];
+        let vm_id = cellhv_core_types::VmId::new("vm-core-restore").unwrap();
+        assert_eq!(
+            entry.operation.subject,
+            cellhv_core_types::OperationSubject::Vm(vm_id.clone())
+        );
+        assert_eq!(
+            entry
+                .request_metadata
+                .as_ref()
+                .expect("request metadata")
+                .external_operation_id,
+            "op-core-restore-snapshot"
+        );
+        assert_eq!(
+            entry
+                .request
+                .get("expected_vm_version")
+                .and_then(|v| v.as_u64()),
+            Some(1)
+        );
+        let command: cellhv_core_operations::MutationCommand =
+            serde_json::from_value(entry.request["command"].clone()).expect("command decodes");
+        let cellhv_core_operations::MutationCommand::RestoreSnapshot {
+            vm_id: command_vm,
+            snapshot_path,
+            expected_generation,
+        } = command
+        else {
+            panic!("expected RestoreSnapshot command");
+        };
+        assert_eq!(command_vm, vm_id);
+        assert_eq!(snapshot_path, "snap-1");
+        assert_eq!(expected_generation, cellhv_core_types::ResourceVersion::ONE);
+
+        let observation = observed_operation(
+            observe_core_status(
+                &server,
+                core_status_request(
+                    "op-core-restore-snapshot",
+                    proto::CoreOperationKind::RestoreSnapshot,
+                    "vm-core-restore",
+                    1,
+                ),
+            )
+            .await
+            .expect("restore status readable"),
+        );
+        assert_eq!(
+            observation.state,
+            proto::CoreOperationState::Accepted as i32
+        );
+        assert_eq!(
+            observation.kind,
+            proto::CoreOperationKind::RestoreSnapshot as i32
+        );
+        assert_eq!(observation.subject_id, "vm-core-restore");
+
+        // Replay while accepted is in progress and does not journal a second row.
+        let replay = proto::lifecycle_service_server::LifecycleService::restore_snapshot(
+            &server,
+            Request::new(request()),
+        )
+        .await
+        .expect("in-progress replay ack");
+        assert_eq!(
+            replay.into_inner().result.unwrap().status,
+            chv_common::ACK_STATUS_IN_PROGRESS
+        );
+        let operation_id = entry.operation.id.clone();
+        let token = claim_status_row(&authority, &operation_id, "attempt-restore").await;
+        finish_status_row(
+            &authority,
+            &operation_id,
+            token,
+            cellhv_core_operations::TerminalOutcome::Succeeded(None),
+        )
+        .await;
+        let replay = proto::lifecycle_service_server::LifecycleService::restore_snapshot(
+            &server,
+            Request::new(request()),
+        )
+        .await
+        .expect("terminal replay ack");
+        let ack = replay.into_inner().result.unwrap();
+        assert_eq!(ack.status, chv_common::ACK_STATUS_OK);
+        assert_eq!(ack.error_code, "");
+
+        // Reusing the external operation id with different parameters is
+        // refused and never creates a second journal row.
+        let conflict = proto::lifecycle_service_server::LifecycleService::restore_snapshot(
+            &server,
+            Request::new(core_restore_snapshot_request(
+                "op-core-restore-snapshot",
+                "vm-core-restore",
+                "snap-2",
+                1,
+            )),
+        )
+        .await
+        .expect_err("different parameters must not replay as success");
+        assert!(
+            matches!(
+                conflict.code(),
+                tonic::Code::AlreadyExists | tonic::Code::InvalidArgument
+            ),
+            "unexpected conflict code: {}",
+            conflict.code()
+        );
+        let after = authority.operations().await.unwrap();
+        assert_eq!(
+            after
+                .iter()
+                .filter(|entry| entry.operation.kind
+                    == cellhv_core_types::OperationKind::RestoreSnapshot)
+                .count(),
+            1
+        );
+
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
+    /// Row 4 review fix: the agent-level replay identity binds the caller's
+    /// positive `expected_generation`. A retry with the same operation id,
+    /// source, and desired generation but a different E is refused without
+    /// journaling a second row, while the exact same E replays.
+    #[tokio::test]
+    async fn core_managed_restore_snapshot_replay_binds_expected_generation() {
+        let (server, authority, _dir, join) = shim_server().await;
+        submit_restore_test_vm(&authority, "vm-core-restore-e").await;
+        let request = |expected_generation: u64| {
+            core_restore_snapshot_request(
+                "op-core-restore-snapshot-e",
+                "vm-core-restore-e",
+                "snap-1",
+                expected_generation,
+            )
+        };
+
+        let first = proto::lifecycle_service_server::LifecycleService::restore_snapshot(
+            &server,
+            Request::new(request(1)),
+        )
+        .await
+        .expect("first E=1 restore must be accepted");
+        assert_eq!(
+            first.into_inner().result.unwrap().status,
+            chv_common::ACK_STATUS_IN_PROGRESS
+        );
+
+        let operations = authority.operations().await.unwrap();
+        let entries: Vec<_> = operations
+            .iter()
+            .filter(|entry| {
+                entry.operation.kind == cellhv_core_types::OperationKind::RestoreSnapshot
+            })
+            .collect();
+        assert_eq!(entries.len(), 1, "exactly one restore row journaled");
+        let entry = entries[0];
+        let command: cellhv_core_operations::MutationCommand =
+            serde_json::from_value(entry.request["command"].clone()).expect("command decodes");
+        let cellhv_core_operations::MutationCommand::RestoreSnapshot {
+            expected_generation,
+            ..
+        } = command
+        else {
+            panic!("expected RestoreSnapshot command");
+        };
+        assert_eq!(
+            expected_generation,
+            cellhv_core_types::ResourceVersion::ONE,
+            "the journaled command must carry E"
+        );
+
+        // Same op/source/G with a different positive E is refused, not replayed.
+        let conflict = proto::lifecycle_service_server::LifecycleService::restore_snapshot(
+            &server,
+            Request::new(request(2)),
+        )
+        .await
+        .expect_err("same operation id with changed E must not replay");
+        assert!(
+            matches!(
+                conflict.code(),
+                tonic::Code::AlreadyExists | tonic::Code::InvalidArgument
+            ),
+            "unexpected conflict code: {}",
+            conflict.code()
+        );
+
+        // Exact same E replays without a second journal row.
+        let replay = proto::lifecycle_service_server::LifecycleService::restore_snapshot(
+            &server,
+            Request::new(request(1)),
+        )
+        .await
+        .expect("exact same E replay must succeed");
+        assert_eq!(
+            replay.into_inner().result.unwrap().status,
+            chv_common::ACK_STATUS_IN_PROGRESS
+        );
+
+        let after = authority.operations().await.unwrap();
+        assert_eq!(
+            after
+                .iter()
+                .filter(|entry| entry.operation.kind
+                    == cellhv_core_types::OperationKind::RestoreSnapshot)
+                .count(),
+            1
+        );
+
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn core_managed_restore_snapshot_refuses_unqualified_requests_before_journal() {
+        let (server, authority, _dir, join) = shim_server().await;
+        submit_restore_test_vm(&authority, "vm-core-restore-bad").await;
+        let base = || {
+            core_restore_snapshot_request("op-core-restore-bad", "vm-core-restore-bad", "snap-1", 1)
+        };
+        let mut cases: Vec<(&'static str, proto::RestoreSnapshotRequest)> = Vec::new();
+        let mut push = |label: &'static str, mutate: fn(&mut proto::RestoreSnapshotRequest)| {
+            let mut request = base();
+            mutate(&mut request);
+            cases.push((label, request));
+        };
+        push("missing meta", |r| r.meta = None);
+        push("target node mismatch", |r| {
+            r.meta.as_mut().unwrap().target_node_id = "node-2".to_string()
+        });
+        push("request node mismatch", |r| {
+            r.node_id = "node-2".to_string()
+        });
+        push("zero expected generation", |r| r.expected_generation = 0);
+        push("mismatched positive expected generation", |r| {
+            r.expected_generation = 2
+        });
+        push("overflow expected generation", |r| {
+            r.expected_generation = (i64::MAX as u64) + 1
+        });
+        push("u64 max expected generation", |r| {
+            r.expected_generation = u64::MAX
+        });
+        push("unsafe vm id traversal", |r| r.vm_id = "../vm".to_string());
+        push("unsafe vm id slash", |r| r.vm_id = "vm/other".to_string());
+        push("unsafe vm id whitespace", |r| {
+            r.vm_id = "vm bad".to_string()
+        });
+        push("empty vm id", |r| r.vm_id = String::new());
+        push("empty snapshot path", |r| r.source = String::new());
+        push("dot snapshot path", |r| r.source = ".".to_string());
+        push("dotdot snapshot path", |r| r.source = "..".to_string());
+        push("relative multi component", |r| r.source = "a/b".to_string());
+        push("trailing slash", |r| r.source = "snap-1/".to_string());
+        push("double slash", |r| r.source = "/var//snap".to_string());
+        push("dot segment", |r| r.source = "/var/./snap".to_string());
+        push("parent traversal", |r| {
+            r.source = "/var/../snap".to_string()
+        });
+        push("root only", |r| r.source = "/".to_string());
+        push("nul byte", |r| r.source = "snap\0-1".to_string());
+        push("unsafe final filename", |r| {
+            r.source = "/var/snap name".to_string()
+        });
+        push("double dot final filename", |r| {
+            r.source = "/var/snap..1".to_string()
+        });
+        push("too long path", |r| {
+            r.source = format!("/{}", "a".repeat(4096))
+        });
+
+        for (label, request) in cases {
+            let error = proto::lifecycle_service_server::LifecycleService::restore_snapshot(
+                &server,
+                Request::new(request),
+            )
+            .await
+            .expect_err(label);
+            let expected = if label == "request node mismatch" {
+                tonic::Code::PermissionDenied
+            } else {
+                tonic::Code::InvalidArgument
+            };
+            assert_eq!(
+                error.code(),
+                expected,
+                "{label} must be refused with {expected:?}: {error}"
+            );
+        }
+
+        // A safe, structurally valid restore for an unknown VM fails before
+        // journaling as not_found rather than guessing a version.
+        let missing = proto::lifecycle_service_server::LifecycleService::restore_snapshot(
+            &server,
+            Request::new(core_restore_snapshot_request(
+                "op-core-restore-unknown",
+                "vm-core-restore-missing",
+                "snap-1",
+                1,
+            )),
+        )
+        .await
+        .expect_err("unknown VM must fail before journaling");
+        assert_eq!(missing.code(), tonic::Code::NotFound, "{missing}");
+
+        assert!(
+            authority
+                .operations()
+                .await
+                .unwrap()
+                .iter()
+                .all(|entry| entry.operation.kind
+                    != cellhv_core_types::OperationKind::RestoreSnapshot),
+            "refused requests must journal nothing"
+        );
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
+    /// Legacy (non-core-managed) restore_snapshot keeps the direct runtime
+    /// path, ignores the additive expected_generation field, and performs the
+    /// stale-generation check; snapshot_vm is unchanged alongside it.
+    #[tokio::test]
+    async fn legacy_restore_snapshot_path_ignores_expected_generation_and_stays_non_core() {
+        let (server, mock, _dir) = test_server_with_mock_runtime();
+        let response = proto::lifecycle_service_server::LifecycleService::restore_snapshot(
+            &server,
+            Request::new(proto::RestoreSnapshotRequest {
+                meta: Some(test_meta("1")),
+                node_id: "node-1".to_string(),
+                vm_id: "vm-1".to_string(),
+                source: "snap-legacy".to_string(),
+                expected_generation: 0,
+            }),
+        )
+        .await
+        .expect("legacy restore snapshot must keep working with generation 0");
+        let ack = response.into_inner().result.expect("ack result");
+        assert_eq!(ack.status, chv_common::ACK_STATUS_OK);
+        assert_eq!(ack.error_code, "");
+        assert_eq!(ack.human_summary, "snapshot restored");
+
+        // Stale observed generation still fails the legacy precondition check.
+        server
+            .cache
+            .lock()
+            .await
+            .observe_generation("vm", "vm-stale-restore", "5");
+        let stale = proto::lifecycle_service_server::LifecycleService::restore_snapshot(
+            &server,
+            Request::new(proto::RestoreSnapshotRequest {
+                meta: Some(test_meta("1")),
+                node_id: "node-1".to_string(),
+                vm_id: "vm-stale-restore".to_string(),
+                source: "snap-legacy".to_string(),
+                expected_generation: 0,
+            }),
+        )
+        .await
+        .expect_err("stale generation must still fail the legacy restore");
+        assert_eq!(stale.code(), tonic::Code::FailedPrecondition);
+
+        let snapshot = proto::lifecycle_service_server::LifecycleService::snapshot_vm(
+            &server,
+            Request::new(proto::SnapshotVmRequest {
+                meta: Some(test_meta("1")),
+                node_id: "node-1".to_string(),
+                vm_id: "vm-1".to_string(),
+                destination: "/tmp/snap-legacy".to_string(),
+            }),
+        )
+        .await
+        .expect("legacy snapshot_vm must remain unchanged");
+        let snapshot_ack = snapshot.into_inner().result.expect("ack result");
+        assert_eq!(snapshot_ack.status, chv_common::ACK_STATUS_OK);
+        assert_eq!(
+            mock.snapshot_calls.lock().unwrap().as_slice(),
+            [("vm-1".to_string(), "/tmp/snap-legacy".to_string())]
+        );
+    }
+
     /// #1080: on a core-managed node a standalone data-volume delete is
     /// journaled as a volume-subject `DeleteVolume` Core operation carrying
     /// durable owner/kind/class provenance. The first ack is in progress, the
@@ -21023,6 +21635,22 @@ mod tests {
                         volume_spec_json: Vec::new(),
                         owner_id: "u-status".to_owned(),
                         volume_kind: "data".to_owned(),
+                    },
+                )
+            }
+            proto::CoreOperationKind::RestoreSnapshot => {
+                let vm_id = cellhv_core_types::VmId::new(subject_id).unwrap();
+                (
+                    crate::legacy_core_adapter::legacy_operation_id(
+                        node_id,
+                        &vm_id,
+                        external_operation_id,
+                    )
+                    .unwrap(),
+                    cellhv_core_operations::MutationCommand::RestoreSnapshot {
+                        vm_id,
+                        snapshot_path: "vm-restore-snapshot-status".to_owned(),
+                        expected_generation: cellhv_core_types::ResourceVersion::ONE,
                     },
                 )
             }
@@ -22512,6 +23140,252 @@ mod tests {
             cellhv_core_types::OperationStatus::Succeeded
         );
         executor.shutdown().await.unwrap();
+    }
+
+    fn legacy_journal_test_entry(
+        operation_id: &cellhv_core_types::OperationId,
+        command: cellhv_core_operations::MutationCommand,
+        external_operation_id: &str,
+        expected_vm_version: serde_json::Value,
+    ) -> cellhv_core_operations::OperationJournalEntry {
+        let request = serde_json::json!({
+            "command": serde_json::to_value(&command).unwrap(),
+            "expected_vm_version": expected_vm_version,
+        });
+        let kind = command.kind();
+        let subject = command.subject();
+        cellhv_core_operations::OperationJournalEntry {
+            operation: cellhv_core_types::Operation {
+                id: operation_id.clone(),
+                kind,
+                subject,
+                status: cellhv_core_types::OperationStatus::Accepted,
+                request_fingerprint: "legacy-test-fingerprint".to_owned(),
+                attempt_count: 0,
+                max_attempts: 1,
+            },
+            request,
+            result: None,
+            error: None,
+            request_metadata: Some(cellhv_core_types::OperationRequestMetadata {
+                requested_by: "cp".to_owned(),
+                external_operation_id: external_operation_id.to_owned(),
+                request_unix_ms: 1_759_000_000_000,
+                legacy_generation: Some(1),
+            }),
+            recovery_assessment: None,
+        }
+    }
+
+    #[test]
+    fn legacy_expected_version_binds_journal_entry_identity() {
+        let vm_id = cellhv_core_types::VmId::new("vm-bind").unwrap();
+        let other_vm = cellhv_core_types::VmId::new("vm-bind-other").unwrap();
+        let derived =
+            crate::legacy_core_adapter::legacy_operation_id("node-1", &vm_id, "op-bind").unwrap();
+        let command = cellhv_core_operations::MutationCommand::StartVm {
+            vm_id: vm_id.clone(),
+        };
+        let entry = legacy_journal_test_entry(&derived, command, "op-bind", serde_json::json!(7));
+
+        let bound = legacy_expected_version_from_journal_entry(&entry, &derived, &vm_id, "op-bind")
+            .expect("matching identity must be accepted");
+        assert_eq!(
+            bound,
+            Some(cellhv_core_types::ResourceVersion::new(7).unwrap())
+        );
+
+        // The derived id must match the row's own operation id.
+        let other_id =
+            crate::legacy_core_adapter::legacy_operation_id("node-1", &vm_id, "op-other").unwrap();
+        let wrong_id =
+            legacy_expected_version_from_journal_entry(&entry, &other_id, &vm_id, "op-bind")
+                .expect_err("mismatched operation id must fail closed");
+        assert_eq!(wrong_id.code(), tonic::Code::FailedPrecondition);
+        assert!(wrong_id.message().contains("different Core operation"));
+
+        // The journal subject must name the requested VM.
+        let mut wrong_subject = entry.clone();
+        wrong_subject.operation.subject = cellhv_core_types::OperationSubject::Vm(other_vm.clone());
+        let wrong_subject =
+            legacy_expected_version_from_journal_entry(&wrong_subject, &derived, &vm_id, "op-bind")
+                .expect_err("mismatched subject must fail closed");
+        assert_eq!(wrong_subject.code(), tonic::Code::FailedPrecondition);
+        assert!(wrong_subject.message().contains("different Core operation"));
+
+        // The external operation id must match the legacy caller's id.
+        let wrong_external =
+            legacy_expected_version_from_journal_entry(&entry, &derived, &vm_id, "op-other")
+                .expect_err("mismatched external operation id must fail closed");
+        assert_eq!(wrong_external.code(), tonic::Code::FailedPrecondition);
+        assert!(wrong_external
+            .message()
+            .contains("different legacy identity"));
+
+        // The canonical command must target the requested VM, even when the
+        // row's native subject and external id agree.
+        let mut wrong_command = entry.clone();
+        wrong_command.request = serde_json::json!({
+            "command": serde_json::to_value(
+                cellhv_core_operations::MutationCommand::StartVm {
+                    vm_id: other_vm,
+                }
+            )
+            .unwrap(),
+            "expected_vm_version": 7,
+        });
+        let wrong_command =
+            legacy_expected_version_from_journal_entry(&wrong_command, &derived, &vm_id, "op-bind")
+                .expect_err("mismatched canonical VM must fail closed");
+        assert_eq!(wrong_command.code(), tonic::Code::FailedPrecondition);
+        assert!(wrong_command.message().contains("different Core VM"));
+
+        // Missing metadata and malformed/non-envelope requests fail closed.
+        let mut missing_metadata = entry.clone();
+        missing_metadata.request_metadata = None;
+        let missing_metadata = legacy_expected_version_from_journal_entry(
+            &missing_metadata,
+            &derived,
+            &vm_id,
+            "op-bind",
+        )
+        .expect_err("missing metadata must fail closed");
+        assert_eq!(missing_metadata.code(), tonic::Code::Internal);
+
+        let mut malformed = entry.clone();
+        malformed.request = serde_json::json!({"bogus": 1});
+        let malformed =
+            legacy_expected_version_from_journal_entry(&malformed, &derived, &vm_id, "op-bind")
+                .expect_err("malformed request must fail closed");
+        assert_eq!(malformed.code(), tonic::Code::Internal);
+
+        let mut not_envelope = entry.clone();
+        not_envelope.request = serde_json::json!("not-an-object");
+        let not_envelope =
+            legacy_expected_version_from_journal_entry(&not_envelope, &derived, &vm_id, "op-bind")
+                .expect_err("non-envelope request must fail closed");
+        assert_eq!(not_envelope.code(), tonic::Code::Internal);
+
+        // A valid identity without a usable recorded version returns None so
+        // the caller can read the live VM version.
+        let mut no_version = entry;
+        no_version.request = serde_json::json!({
+            "command": serde_json::to_value(
+                cellhv_core_operations::MutationCommand::StartVm {
+                    vm_id: cellhv_core_types::VmId::new("vm-bind").unwrap(),
+                }
+            )
+            .unwrap(),
+            "expected_vm_version": null,
+        });
+        assert_eq!(
+            legacy_expected_version_from_journal_entry(&no_version, &derived, &vm_id, "op-bind")
+                .expect("valid identity without recorded version is not an error"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_expected_core_version_propagates_lookup_errors() {
+        let authority = cellhv_core_operations::AuthorityHandle::disconnected();
+        let vm_id = cellhv_core_types::VmId::new("vm-lookup-error").unwrap();
+        let error = legacy_expected_core_version(&authority, "node-1", &vm_id, "op-lookup")
+            .await
+            .expect_err("non-NotFound lookup errors must propagate");
+        assert_eq!(error.code(), tonic::Code::Unavailable);
+        assert!(
+            error.message().contains("core authority"),
+            "unexpected lookup error message: {}",
+            error.message()
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_expected_core_version_rejects_forged_journal_identity() {
+        let (_server, authority, _dir, _join) = shim_server().await;
+        let definition = |vm_id: &str| cellhv_core_types::VmDefinition {
+            id: cellhv_core_types::VmId::new(vm_id).unwrap(),
+            name: vm_id.to_owned(),
+            boot: cellhv_core_types::BootSpec::new("/kernel").unwrap(),
+            compute: cellhv_core_types::ComputeSpec::new(2, 1024).unwrap(),
+            storage: vec![],
+            networks: vec![],
+            requested_power_state: cellhv_core_types::RequestedPowerState::Stopped,
+            observed_power_state: cellhv_core_types::ObservedPowerState::Unknown,
+            resource_version: cellhv_core_types::ResourceVersion::ONE,
+            cloud_init_userdata: None,
+            hypervisor_tuning: None,
+            vsock: None,
+        };
+        let metadata = |external_operation_id: &str| cellhv_core_types::OperationRequestMetadata {
+            requested_by: "cp".to_owned(),
+            external_operation_id: external_operation_id.to_owned(),
+            request_unix_ms: 1_759_000_000_000,
+            legacy_generation: Some(1),
+        };
+
+        // The row under the derived id targets a different VM subject.
+        let target_vm = cellhv_core_types::VmId::new("vm-forged-target").unwrap();
+        let subject_id = crate::legacy_core_adapter::legacy_operation_id(
+            "node-1",
+            &target_vm,
+            "op-forged-subject",
+        )
+        .unwrap();
+        authority
+            .submit(cellhv_core_operations::SubmitMutation {
+                operation_id: subject_id,
+                idempotency_scope: "forged-identity-tests".to_owned(),
+                idempotency_key: cellhv_core_types::IdempotencyKey::new("forged-subject").unwrap(),
+                expected_vm_version: Some(cellhv_core_types::ResourceVersion::ONE),
+                metadata: metadata("op-forged-subject"),
+                command: cellhv_core_operations::MutationCommand::CreateVm {
+                    definition: definition("vm-forged-other"),
+                },
+            })
+            .await
+            .expect("forged subject row must journal");
+        let subject_error =
+            legacy_expected_core_version(&authority, "node-1", &target_vm, "op-forged-subject")
+                .await
+                .expect_err("a journal row with another VM subject must fail closed");
+        assert_eq!(subject_error.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            subject_error.message().contains("different Core operation"),
+            "unexpected subject error: {}",
+            subject_error.message()
+        );
+
+        // The row's subject matches but its legacy external id does not.
+        let meta_vm = cellhv_core_types::VmId::new("vm-forged-meta").unwrap();
+        let meta_id =
+            crate::legacy_core_adapter::legacy_operation_id("node-1", &meta_vm, "op-forged-meta")
+                .unwrap();
+        authority
+            .submit(cellhv_core_operations::SubmitMutation {
+                operation_id: meta_id,
+                idempotency_scope: "forged-identity-tests".to_owned(),
+                idempotency_key: cellhv_core_types::IdempotencyKey::new("forged-meta").unwrap(),
+                expected_vm_version: Some(cellhv_core_types::ResourceVersion::ONE),
+                metadata: metadata("op-forged-other-external"),
+                command: cellhv_core_operations::MutationCommand::CreateVm {
+                    definition: definition("vm-forged-meta"),
+                },
+            })
+            .await
+            .expect("forged metadata row must journal");
+        let meta_error =
+            legacy_expected_core_version(&authority, "node-1", &meta_vm, "op-forged-meta")
+                .await
+                .expect_err("a journal row with another external id must fail closed");
+        assert_eq!(meta_error.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            meta_error.message().contains("different legacy identity"),
+            "unexpected metadata error: {}",
+            meta_error.message()
+        );
+
+        authority.shutdown().await.unwrap();
     }
 
     /// The M2.5 dispatch shim: a generation-1 desired-state dispatch (the

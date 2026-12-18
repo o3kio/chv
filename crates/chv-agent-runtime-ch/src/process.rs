@@ -14,9 +14,10 @@ use tokio::process::Child;
 use tracing::{debug, error, info, warn};
 
 use crate::core_runtime::is_safe_resource_id;
+use crate::restore_marker::{self, MarkerReadError, RestoreMarker, RestorePhase};
 use chv_hypervisor_api::boot_image::validate_firmware_boot_target;
 use chv_hypervisor_api::resources::{
-    rotate_console_log, vm_config_file, vm_console_log, vm_pid_file,
+    rotate_console_log, vm_api_socket, vm_config_file, vm_console_log, vm_pid_file, vm_runtime_dir,
 };
 
 // Poisoned std locks in this module (`boot_watchdog`, `lifecycle_locks`,
@@ -578,6 +579,416 @@ impl std::ops::DerefMut for ChildGuard {
     )]
     fn deref_mut(&mut self) -> &mut Child {
         self.child.as_mut().expect("child is present until disarm")
+    }
+}
+
+/// Rollback information for a fresh restore whose VMM has not yet been
+/// handed to the runtime map. The previous marker phase is restored exactly
+/// (or cleared when no marker existed), so a cancelled/failed attempt never
+/// leaves a half-advanced durable state behind.
+#[derive(Debug)]
+struct RestoreMarkerRollback {
+    vm_dir: PathBuf,
+    previous: Option<RestoreMarker>,
+}
+
+impl RestoreMarkerRollback {
+    fn apply(&self) {
+        let result = match &self.previous {
+            Some(marker) => restore_marker::write_marker(&self.vm_dir, marker),
+            None => restore_marker::clear_marker(&self.vm_dir),
+        };
+        if let Err(error) = result {
+            warn!(
+                vm_dir = %self.vm_dir.display(),
+                error = %error,
+                "failed to roll back restore marker during fresh-restore cleanup"
+            );
+        }
+    }
+}
+
+/// Maximum time an async fresh-restore teardown waits for a SIGKILLed child
+/// to be reaped before handing it to the detached OS reaper thread. This
+/// bounds failure/cancellation latency even if the child is stuck in an
+/// uninterruptible kernel state.
+const RESTORE_CHILD_TEARDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Owns a fresh-restore child, its exact runtime artifacts, and the restore
+/// marker rollback until the VMM is registered in the runtime map.
+///
+/// Dropping an armed guard (async cancellation, including during an in-flight
+/// teardown await) kills the child synchronously, removes only validated Unix
+/// sockets and a regular pidfile relative to a pinned VM directory fd, rolls
+/// the marker back, and hands an unreaped child to a detached OS reaper
+/// thread. This path does not require a Tokio runtime.
+struct FreshRestoreGuard {
+    child: Option<ChildGuard>,
+    cleanup_paths: Vec<PathBuf>,
+    confined_vm_dir: Arc<restore_marker::ConfinedVmDir>,
+    marker_rollback: RestoreMarkerRollback,
+    cleanup_armed: bool,
+}
+
+impl FreshRestoreGuard {
+    fn new(
+        child: ChildGuard,
+        cleanup_paths: Vec<PathBuf>,
+        confined_vm_dir: Arc<restore_marker::ConfinedVmDir>,
+        marker_rollback: RestoreMarkerRollback,
+    ) -> Self {
+        Self {
+            child: Some(child),
+            cleanup_paths,
+            confined_vm_dir,
+            marker_rollback,
+            cleanup_armed: true,
+        }
+    }
+
+    fn pid(&self) -> Option<u32> {
+        self.child.as_ref().and_then(|child| child.id())
+    }
+
+    fn child_mut(&mut self) -> Option<&mut Child> {
+        self.child.as_deref_mut()
+    }
+
+    fn remove_artifacts_sync(&self) {
+        for path in &self.cleanup_paths {
+            if let Err(error) = self.confined_vm_dir.remove_unix_socket(path) {
+                warn!(
+                    path = %path.display(),
+                    error = %error,
+                    "failed to safely remove fresh-restore socket artifact during cleanup"
+                );
+            }
+        }
+        if let Err(error) = self
+            .confined_vm_dir
+            .remove_regular_file_if_present(VM_PID_FILE_NAME)
+        {
+            warn!(error = %error, "failed to safely remove fresh-restore pidfile during cleanup");
+        }
+    }
+
+    async fn teardown(&mut self) {
+        if !self.cleanup_armed {
+            return;
+        }
+        // Keep the child inside the guard across the bounded wait: if this
+        // future is cancelled while awaiting the child, Drop still owns the
+        // child and completes kill/reaping, artifact removal, and marker
+        // rollback instead of leaving a half-torn-down restore behind.
+        if let Some(child_guard) = self.child.as_mut() {
+            let reaped = kill_and_reap_restore_child(&mut *child_guard).await;
+            if reaped {
+                if let Some(guard) = self.child.take() {
+                    drop(guard.disarm());
+                }
+            } else if let Some(guard) = self.child.take() {
+                spawn_restore_child_reaper(guard.disarm());
+            }
+        }
+        // Always clean artifacts and roll back the marker, even when the
+        // child could not be reaped within the bounded wait.
+        self.remove_artifacts_sync();
+        self.marker_rollback.apply();
+        self.cleanup_armed = false;
+    }
+
+    /// Hand the live child to the runtime map after all durable work is done.
+    fn into_child(mut self) -> Option<Child> {
+        let child = self.child.take().map(|guard| guard.disarm());
+        if child.is_some() {
+            self.cleanup_armed = false;
+        }
+        child
+    }
+}
+
+/// Poll/synchronously check a child and kill it, falling back to raw SIGKILL
+/// if Tokio's kill path fails. Returns the child when it could not be reaped
+/// synchronously before the deadline.
+fn signal_restore_child(child: &mut Child) {
+    match child.try_wait() {
+        Ok(Some(_)) => return,
+        Ok(None) => {}
+        Err(error) => {
+            warn!(error = %error, "fresh-restore child try_wait failed before kill");
+        }
+    }
+    if let Err(error) = child.start_kill() {
+        warn!(error = %error, "fresh-restore child start_kill failed; falling back to raw SIGKILL");
+        if let Some(pid) = child.id() {
+            // SAFETY: `pid` belongs to an unreaped child process we own and
+            // have not observed exiting; SIGKILL is signal-safe.
+            unsafe {
+                nix::libc::kill(pid as nix::libc::pid_t, nix::libc::SIGKILL);
+            }
+        }
+    }
+}
+
+async fn kill_and_reap_restore_child(child: &mut Child) -> bool {
+    match child.try_wait() {
+        Ok(Some(_)) => return true,
+        Ok(None) => {}
+        Err(error) => {
+            warn!(error = %error, "fresh-restore child try_wait failed before teardown kill");
+        }
+    }
+    signal_restore_child(child);
+    match tokio::time::timeout(RESTORE_CHILD_TEARDOWN_TIMEOUT, child.wait()).await {
+        Ok(Ok(_)) => true,
+        Ok(Err(error)) => {
+            warn!(error = %error, "fresh-restore child wait failed during teardown");
+            matches!(child.try_wait(), Ok(Some(_)))
+        }
+        Err(_) => {
+            warn!(
+                timeout_secs = RESTORE_CHILD_TEARDOWN_TIMEOUT.as_secs(),
+                "fresh-restore child did not exit within bounded teardown wait; handing to OS reaper"
+            );
+            false
+        }
+    }
+}
+
+/// Reap a killed child synchronously without a Tokio runtime. Used only when
+/// the detached reaper thread itself cannot be spawned; it polls non-blocking
+/// `try_wait` until the child is actually reaped (or wait reports an error)
+/// rather than dropping an unreaped `Child`.
+fn reap_restore_child_synchronously(child: &mut Child) {
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Err(error) => {
+                warn!(
+                    error = %error,
+                    "fresh-restore child synchronous fallback try_wait failed"
+                );
+                return;
+            }
+        }
+    }
+}
+
+/// Detached synchronous OS reaper used when no Tokio runtime is available or
+/// the bounded async wait expired. It owns the child and polls non-blocking
+/// `try_wait` on a plain OS thread, so reaping still completes after the async
+/// runtime is gone. The caller's teardown remains bounded; the detached thread
+/// keeps ownership until the killed child is actually reaped instead of
+/// dropping an unreaped handle that Tokio's driver would never collect.
+fn spawn_restore_child_reaper(child: Child) {
+    let pid = child.id();
+    // Keep a handle to recover the child if OS thread creation fails, so the
+    // fallback can reap synchronously rather than dropping an unreaped child.
+    let slot = Arc::new(std::sync::Mutex::new(Some(child)));
+    let thread_slot = Arc::clone(&slot);
+    let spawn_result = std::thread::Builder::new()
+        .name("chv-restore-reaper".to_string())
+        .spawn(move || {
+            let mut child = match thread_slot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+            {
+                Some(child) => child,
+                None => return,
+            };
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => return,
+                    Ok(None) => {}
+                    Err(error) => {
+                        warn!(
+                            pid = ?pid,
+                            error = %error,
+                            "fresh-restore child reaper try_wait failed"
+                        );
+                        return;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        });
+    if let Err(error) = spawn_result {
+        warn!(error = %error, "failed to spawn fresh-restore child OS reaper thread; reaping synchronously");
+        let child = slot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(mut child) = child {
+            reap_restore_child_synchronously(&mut child);
+        }
+    }
+}
+
+impl Drop for FreshRestoreGuard {
+    fn drop(&mut self) {
+        if !self.cleanup_armed {
+            return;
+        }
+        self.cleanup_armed = false;
+        if let Some(mut guard) = self.child.take() {
+            signal_restore_child(&mut guard);
+            let mut child = guard.disarm();
+            let reaped = matches!(child.try_wait(), Ok(Some(_)));
+            if !reaped {
+                spawn_restore_child_reaper(child);
+            } else {
+                drop(child);
+            }
+        }
+        // Always clean artifacts and roll back the marker synchronously; this
+        // path must work even when dropped without a Tokio runtime.
+        self.remove_artifacts_sync();
+        self.marker_rollback.apply();
+    }
+}
+
+/// Open an append-only runtime log without following a symlink leaf.
+fn open_append_log_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
+        .open(path)
+}
+
+/// Pinned pidfile leaf name under a VM runtime directory.
+pub(crate) const VM_PID_FILE_NAME: &str = "ch.pid";
+/// Persisted creation payload leaf name under a VM runtime directory.
+pub(crate) const VM_CONFIG_FILE_NAME: &str = "vm-config.json";
+
+/// Read the VMM pidfile through a pinned no-follow VM directory fd with a
+/// bounded read. Rejects symlink ancestors/leaf and oversized or non-regular
+/// files.
+fn read_vm_pid_file(vm_dir: &Path) -> Option<u32> {
+    let confined = restore_marker::ConfinedVmDir::open(vm_dir).ok()?;
+    confined.read_pid_file(VM_PID_FILE_NAME)
+}
+
+/// Atomically persist the VMM pidfile through a pinned no-follow VM directory
+/// fd. A pre-existing symlink leaf is replaced itself, never followed.
+fn write_vm_pid_file_confined(vm_dir: &Path, pid: u32) -> Result<(), String> {
+    let confined = restore_marker::ConfinedVmDir::open(vm_dir)?;
+    confined
+        .write_pid_file_atomic(VM_PID_FILE_NAME, pid)
+        .map_err(|error| error.to_string())
+}
+
+/// Atomically persist the creation payload through a pinned no-follow VM
+/// directory fd. A pre-existing symlink leaf is replaced itself, never
+/// followed.
+fn write_vm_config_file_confined(vm_dir: &Path, body: &str) -> Result<(), String> {
+    let confined = restore_marker::ConfinedVmDir::open(vm_dir)?;
+    confined
+        .write_file_atomic(VM_CONFIG_FILE_NAME, body.as_bytes())
+        .map_err(|error| error.to_string())
+}
+
+/// Remove a stale Unix socket after opening its parent directory through
+/// pinned no-follow directory descriptors. Only an `S_IFSOCK` leaf is removed;
+/// outside/symlink/non-regular entries are refused or returned as `NotSocket`,
+/// and a missing parent maps to `Missing`.
+fn remove_confined_unix_socket(
+    socket_path: &Path,
+) -> Result<restore_marker::ConfinedSocketCleanup, String> {
+    let parent = socket_path.parent().ok_or_else(|| {
+        format!(
+            "socket path {} has no parent directory",
+            socket_path.display()
+        )
+    })?;
+    let leaf = socket_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty() && *name != "." && *name != "..")
+        .ok_or_else(|| format!("socket path {} has no valid leaf", socket_path.display()))?;
+    let confined = match restore_marker::ConfinedVmDir::open(parent) {
+        Ok(confined) => confined,
+        Err(reason) => {
+            if parent_missing_without_symlink_ancestor(parent) {
+                return Ok(restore_marker::ConfinedSocketCleanup::Missing);
+            }
+            return Err(reason);
+        }
+    };
+    let guarded_path = confined.canonical_path().join(leaf);
+    confined.remove_unix_socket(&guarded_path)
+}
+
+/// Return true only when `path` is missing and no existing ancestor is a
+/// symlink. Missing paths under a symlinked ancestor must fail closed rather
+/// than be treated as absent.
+fn parent_missing_without_symlink_ancestor(path: &Path) -> bool {
+    let mut prefix = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::RootDir => prefix.push(component.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(part) => {
+                prefix.push(part);
+                match std::fs::symlink_metadata(&prefix) {
+                    Ok(metadata) if metadata.file_type().is_symlink() => return false,
+                    Ok(_) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+                    Err(_) => return false,
+                }
+            }
+            std::path::Component::ParentDir | std::path::Component::Prefix(_) => return false,
+        }
+    }
+    false
+}
+
+pub(crate) fn remove_confined_socket_best_effort(socket_path: &Path, vm_id: &str, what: &str) {
+    match remove_confined_unix_socket(socket_path) {
+        Ok(
+            restore_marker::ConfinedSocketCleanup::Removed
+            | restore_marker::ConfinedSocketCleanup::Missing,
+        ) => {}
+        Ok(restore_marker::ConfinedSocketCleanup::NotSocket) => warn!(
+            vm_id = %vm_id,
+            path = %socket_path.display(),
+            "refusing to remove non-socket runtime artifact during {what} cleanup"
+        ),
+        Err(reason) => warn!(
+            vm_id = %vm_id,
+            path = %socket_path.display(),
+            error = %reason,
+            "refusing unsafe runtime artifact cleanup for {what}"
+        ),
+    }
+}
+
+pub(crate) fn remove_confined_regular_file_best_effort(
+    vm_dir: &Path,
+    name: &str,
+    vm_id: &str,
+    what: &str,
+) {
+    let result = restore_marker::ConfinedVmDir::open(vm_dir)
+        .and_then(|confined| confined.remove_regular_file_checked(name));
+    match result {
+        Ok(
+            restore_marker::ConfinedRegularFileCleanup::Removed
+            | restore_marker::ConfinedRegularFileCleanup::Missing,
+        ) => {}
+        Ok(restore_marker::ConfinedRegularFileCleanup::NotRegular) => warn!(
+            vm_id = %vm_id,
+            name,
+            "refusing to remove non-regular runtime artifact during {what} cleanup"
+        ),
+        Err(reason) => warn!(
+            vm_id = %vm_id,
+            name,
+            error = %reason,
+            "refusing unsafe runtime artifact cleanup for {what}"
+        ),
     }
 }
 
@@ -2981,20 +3392,37 @@ impl ProcessCloudHypervisorAdapter {
     /// answers.
     async fn ensure_no_live_vmm(&self, config: &VmConfig) -> Result<(), ChvError> {
         if let Some(vm_dir) = config.api_socket_path.parent() {
-            if let Ok(raw) = std::fs::read_to_string(vm_pid_file(vm_dir)) {
-                if let Ok(pid) = raw.trim().parse::<u32>() {
-                    if pid_is_cloud_hypervisor(
-                        pid,
-                        &config.api_socket_path,
-                        self.expected_vmm_exe(),
-                    ) {
-                        return Err(ChvError::Internal {
-                            reason: format!(
-                                "cannot create vm {}: a cloud-hypervisor for this vm is already running (pid {pid}); stop and delete it first (an agent restart re-adopts it)",
-                                config.vm_id
-                            ),
-                        });
+            let confined = match restore_marker::ConfinedVmDir::open(vm_dir) {
+                Ok(confined) => Some(confined),
+                Err(reason) => {
+                    // A missing runtime dir has no pidfile to inspect (create
+                    // may run before the directory exists). Anything else —
+                    // including a symlink ancestor or non-directory — fails
+                    // closed rather than following it.
+                    match std::fs::symlink_metadata(vm_dir) {
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                        _ => {
+                            return Err(ChvError::Internal {
+                                reason: format!(
+                                    "cannot safely inspect vm runtime dir {} for existing VMM: {reason}",
+                                    vm_dir.display()
+                                ),
+                            });
+                        }
                     }
+                }
+            };
+            if let Some(pid) = confined
+                .as_ref()
+                .and_then(|confined| confined.read_pid_file(VM_PID_FILE_NAME))
+            {
+                if pid_is_cloud_hypervisor(pid, &config.api_socket_path, self.expected_vmm_exe()) {
+                    return Err(ChvError::Internal {
+                        reason: format!(
+                            "cannot create vm {}: a cloud-hypervisor for this vm is already running (pid {pid}); stop and delete it first (an agent restart re-adopts it)",
+                            config.vm_id
+                        ),
+                    });
                 }
             }
         }
@@ -3107,6 +3535,7 @@ impl ProcessCloudHypervisorAdapter {
         // The VMM is already gone, so this is a successful stop: converge
         // the same host-side residue as the tracked path. Rotation is
         // deliberately after the liveness proof, never before it.
+        restore_marker::clear_marker(&vm_dir).map_err(Self::map_marker_error)?;
         match rotate_console_log(&vm_dir).await {
             Ok(()) => info!(
                 vm_id = %vm_id,
@@ -3594,7 +4023,11 @@ impl ProcessCloudHypervisorAdapter {
 }
 
 fn read_stderr_tail(path: &std::path::Path) -> String {
-    let mut file = match std::fs::File::open(path) {
+    let mut file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
+        .open(path)
+    {
         Ok(f) => f,
         Err(_) => return String::new(),
     };
@@ -4992,11 +5425,7 @@ where
 /// Remove a hot-removed device from the persisted `vm.create` payload.
 /// Best effort, same rationale as [`persist_hot_added_disk`].
 pub(crate) fn persist_hot_removed_device(vm_dir: &Path, device_id: &str) {
-    let path = vm_config_file(vm_dir);
-    let Ok(body) = std::fs::read_to_string(&path) else {
-        return;
-    };
-    let Ok(mut payload) = serde_json::from_str::<serde_json::Value>(&body) else {
+    let Ok(mut payload) = restore_marker::read_vm_config_json(vm_dir) else {
         return;
     };
     let Some(object) = payload.as_object_mut() else {
@@ -5010,7 +5439,7 @@ pub(crate) fn persist_hot_removed_device(vm_dir: &Path, device_id: &str) {
     if disks.len() == before {
         return;
     }
-    if let Err(error) = std::fs::write(&path, payload.to_string()) {
+    if let Err(error) = write_vm_config_file_confined(vm_dir, &payload.to_string()) {
         warn!(vm_dir = %vm_dir.display(), device_id, error = %error, "hot-removed device not persisted: vm-config.json write failed");
     }
 }
@@ -6633,7 +7062,9 @@ impl ProcessCloudHypervisorAdapter {
         // the projection-less orphan pass mistake an adopted directory for a
         // post-start create.
         let mut options = std::fs::OpenOptions::new();
-        options.create(true);
+        options
+            .create(true)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC);
         match mode {
             ConsoleLogMode::Fresh => {
                 options.truncate(true).write(true);
@@ -6979,8 +7410,12 @@ impl ProcessCloudHypervisorAdapter {
         // unlink it by parsing that payload once (a VM without the
         // device has no file to leak, and the parse is the payload we
         // read below anyway).
-        let _ = tokio::fs::remove_file(&api_socket).await;
-        let _ = tokio::fs::remove_file(vm_dir.join("serial.sock")).await;
+        remove_confined_socket_best_effort(&api_socket, vm_id, "stale api socket");
+        remove_confined_socket_best_effort(
+            &vm_dir.join("serial.sock"),
+            vm_id,
+            "stale serial socket",
+        );
         // The payload read is blocking I/O from this async context —
         // run it on the blocking pool like its reboot-path sibling.
         {
@@ -6993,7 +7428,11 @@ impl ProcessCloudHypervisorAdapter {
                 warn!(error = %e, "vsock: persisted payload read task failed");
                 None
             }) {
-                let _ = tokio::fs::remove_file(&vsock_socket).await;
+                remove_confined_socket_best_effort(
+                    std::path::Path::new(&vsock_socket),
+                    vm_id,
+                    "stale vsock socket",
+                );
             }
         }
 
@@ -7037,11 +7476,7 @@ impl ProcessCloudHypervisorAdapter {
             .arg(&api_socket);
         cmd.stdout(Stdio::null());
         let stderr_log_path = vm_dir.join("cloud-hypervisor.stderr.log");
-        match std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&stderr_log_path)
-        {
+        match open_append_log_nofollow(&stderr_log_path) {
             Ok(f) => {
                 cmd.stderr(Stdio::from(f));
             }
@@ -7074,7 +7509,13 @@ impl ProcessCloudHypervisorAdapter {
         // hand-off.
         let mut child = ChildGuard::new(child);
         if let Some(pid) = child.id() {
-            let _ = std::fs::write(vm_pid_file(&vm_dir), format!("{pid}"));
+            if let Err(error) = write_vm_pid_file_confined(&vm_dir, pid) {
+                warn!(
+                    vm_id = %vm_id,
+                    error = %error,
+                    "failed to persist ch.pid safely during vm re-spawn"
+                );
+            }
         }
 
         if let Err(e) = Self::wait_for_socket(&api_socket, std::time::Duration::from_secs(10)).await
@@ -7308,7 +7749,11 @@ impl ProcessCloudHypervisorAdapter {
                 warn!(error = %e, "vsock: persisted payload read task failed");
                 None
             }) {
-                let _ = tokio::fs::remove_file(&vsock_socket).await;
+                remove_confined_socket_best_effort(
+                    std::path::Path::new(&vsock_socket),
+                    vm_id,
+                    "reboot vsock socket",
+                );
             }
         }
 
@@ -7599,6 +8044,950 @@ enum StartVmAction {
     Boot,
 }
 
+impl ProcessCloudHypervisorAdapter {
+    fn map_marker_error(error: MarkerReadError) -> ChvError {
+        match error {
+            MarkerReadError::Invalid(reason) => ChvError::Precondition {
+                code: "RESTORE_MARKER_INVALID".to_string(),
+                reason,
+            },
+            MarkerReadError::Io(io) => ChvError::Internal {
+                reason: format!("restore marker I/O error: {io}"),
+            },
+        }
+    }
+
+    fn marker_precondition(code: &str, reason: impl Into<String>) -> ChvError {
+        ChvError::Precondition {
+            code: code.to_string(),
+            reason: reason.into(),
+        }
+    }
+
+    fn restore_marker_vm_dir(&self, vm_id: &str) -> Option<PathBuf> {
+        if !is_safe_resource_id(vm_id) {
+            return None;
+        }
+        let root = self
+            .vms_root
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()?;
+        Some(vm_runtime_dir(&root, vm_id))
+    }
+
+    fn read_restore_marker_for_vm(
+        &self,
+        vm_id: &str,
+    ) -> Result<Option<(PathBuf, RestoreMarker)>, ChvError> {
+        let Some(vm_dir) = self.restore_marker_vm_dir(vm_id) else {
+            return Ok(None);
+        };
+        match restore_marker::read_marker(&vm_dir) {
+            Ok(Some(marker)) => Ok(Some((vm_dir, marker))),
+            Ok(None) => Ok(None),
+            Err(error) => Err(Self::map_marker_error(error)),
+        }
+    }
+
+    fn write_restore_marker(
+        &self,
+        vm_dir: &Path,
+        phase: RestorePhase,
+        snapshot_path: &str,
+    ) -> Result<(), ChvError> {
+        let marker = RestoreMarker {
+            phase,
+            snapshot_path: snapshot_path.to_string(),
+        };
+        restore_marker::write_marker(vm_dir, &marker).map_err(Self::map_marker_error)
+    }
+
+    fn clear_restore_marker_for_vm(&self, vm_id: &str) -> Result<(), ChvError> {
+        let Some(vm_dir) = self.restore_marker_vm_dir(vm_id) else {
+            return Ok(());
+        };
+        restore_marker::clear_marker(&vm_dir).map_err(Self::map_marker_error)
+    }
+
+    async fn vm_state_status(api_socket: &Path) -> Result<String, ChvError> {
+        let (status, body) =
+            Self::ch_api_request_with_body(api_socket, "GET", "/api/v1/vm.info", None).await?;
+        if status != 200 {
+            return Err(ChvError::Internal {
+                reason: format!("vm.info returned unexpected status {status}: {body}"),
+            });
+        }
+        let info: serde_json::Value =
+            serde_json::from_str(&body).map_err(|error| ChvError::Internal {
+                reason: format!("failed to parse vm.info response: {error}: {body}"),
+            })?;
+        info.get("state")
+            .and_then(|value| value.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| ChvError::Internal {
+                reason: format!("vm.info response is missing state: {body}"),
+            })
+    }
+
+    async fn restored_vm_boot_observation(&self, vm_id: &str, vm_dir: &Path) -> BootObservation {
+        if Self::console_capture_enabled(vm_dir).await {
+            BootObservation::AlreadyRunning
+        } else {
+            self.warn_unobservable_liveness_once(vm_id);
+            BootObservation::Unobservable
+        }
+    }
+
+    fn revalidate_marker_snapshot(
+        &self,
+        vm_id: &str,
+        vm_dir: &Path,
+        snapshot_path: &str,
+    ) -> Result<String, ChvError> {
+        let Some(vms_root) = self
+            .vms_root
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        else {
+            return Err(Self::marker_precondition(
+                "RESTORE_RUNTIME_ROOT_UNAVAILABLE",
+                "cannot revalidate restore marker snapshot: runtime root is not recorded",
+            ));
+        };
+        let inspected = restore_marker::inspect_confined_snapshot(&vms_root, vm_id, snapshot_path)
+            .map_err(|reason| {
+                Self::marker_precondition("RESTORE_MARKER_SNAPSHOT_INVALID", reason)
+            })?;
+        if inspected.canonical_path != Path::new(snapshot_path) {
+            return Err(Self::marker_precondition(
+                "RESTORE_MARKER_SNAPSHOT_INVALID",
+                "restore marker snapshot_path is not the canonical confined path",
+            ));
+        }
+        let persisted = restore_marker::read_vm_config_json(vm_dir)
+            .map_err(|reason| Self::marker_precondition("RESTORE_CONFIG_INVALID", reason))?;
+        restore_marker::validate_snapshot_config_against_persisted(
+            &inspected.config,
+            &persisted,
+            vm_dir,
+        )
+        .map_err(|reason| Self::marker_precondition("RESTORE_MARKER_SNAPSHOT_INVALID", reason))?;
+        inspected
+            .canonical_path
+            .to_str()
+            .map(str::to_string)
+            .ok_or_else(|| {
+                Self::marker_precondition(
+                    "RESTORE_MARKER_SNAPSHOT_INVALID",
+                    "resolved snapshot path is not valid UTF-8",
+                )
+            })
+    }
+
+    async fn liveness_for_marker_vm(
+        &self,
+        vm_id: &str,
+        vm_dir: &Path,
+    ) -> Result<Liveness, ChvError> {
+        let api_socket = vm_api_socket(vm_dir);
+        let tracked = {
+            let mut vms = self.vms.write().await;
+            if let Some(proc) = vms.get_mut(vm_id) {
+                Some(proc.child.prove_exited(&api_socket))
+            } else {
+                None
+            }
+        };
+        if let Some(liveness) = tracked {
+            return Ok(liveness);
+        }
+        match scan_live_vmm_on_socket(&api_socket) {
+            UntrackedVmmScan::Found(_) => Ok(Liveness::Alive),
+            UntrackedVmmScan::Unreadable(error) => Ok(Liveness::Unknown(error)),
+            UntrackedVmmScan::None => {
+                if api_socket.exists()
+                    && Self::ch_api_request(&api_socket, "GET", "/api/v1/vm.info", None)
+                        .await
+                        .is_ok()
+                {
+                    Ok(Liveness::Alive)
+                } else {
+                    Ok(Liveness::Exited)
+                }
+            }
+        }
+    }
+
+    async fn resume_restored_vm_locked(
+        &self,
+        vm_id: &str,
+        vm_dir: &Path,
+        snapshot_path: &str,
+        operation_id: Option<&str>,
+    ) -> Result<BootObservation, ChvError> {
+        let api_socket = vm_api_socket(vm_dir);
+        if !self.vms.read().await.contains_key(vm_id) {
+            return Err(ChvError::NotFound {
+                resource: "vm".to_string(),
+                id: vm_id.to_string(),
+            });
+        }
+        let state = Self::vm_state_status(&api_socket).await?;
+        if state != "Paused" {
+            return Err(Self::marker_precondition(
+                "RESTORE_STATE_UNEXPECTED",
+                format!("cannot resume restored vm {vm_id}: state is {state}, expected Paused"),
+            ));
+        }
+        // Durable phase transition BEFORE the mutating request so a crash
+        // between resume and verification is classified as `resuming`.
+        self.write_restore_marker(vm_dir, RestorePhase::Resuming, snapshot_path)?;
+        info!(
+            vm_id = %vm_id,
+            op = operation_id.unwrap_or("-"),
+            "resuming restored snapshot vm via ch api"
+        );
+        let (status, body) =
+            Self::ch_api_request_with_body(&api_socket, "PUT", "/api/v1/vm.resume", None).await?;
+        if status != 200 && status != 204 {
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "vm.resume returned status {status} for restored vm {vm_id}: {body}"
+                ),
+            });
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let state = Self::vm_state_status(&api_socket).await?;
+            if state == "Running" {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(Self::marker_precondition(
+                    "RESTORE_STATE_UNEXPECTED",
+                    format!(
+                        "restored vm {vm_id} did not reach Running after resume (state={state})"
+                    ),
+                ));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        Self::confirm_boot_outcome(vm_id, &api_socket, None).await?;
+        restore_marker::clear_marker(vm_dir).map_err(Self::map_marker_error)?;
+        self.ensure_vsock_relay(vm_id, Some(vm_dir)).await;
+        Ok(self.restored_vm_boot_observation(vm_id, vm_dir).await)
+    }
+
+    async fn restore_snapshot_fresh_locked(
+        &self,
+        vm_id: &str,
+        snapshot_dir: &str,
+        operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
+        if !restore_marker::is_safe_vm_id(vm_id) {
+            return Err(ChvError::InvalidArgument {
+                field: "vm_id".to_string(),
+                reason: "vm_id is not safe for a runtime path".to_string(),
+            });
+        }
+        let Some(vms_root) = self
+            .vms_root
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        else {
+            return Err(Self::marker_precondition(
+                "RESTORE_RUNTIME_ROOT_UNAVAILABLE",
+                "cannot restore fresh snapshot: runtime root is not recorded",
+            ));
+        };
+        let vm_dir = vm_runtime_dir(&vms_root, vm_id);
+        let vm_dir_meta = std::fs::symlink_metadata(&vm_dir).map_err(|error| {
+            Self::marker_precondition(
+                "RESTORE_VM_DIR_INVALID",
+                format!(
+                    "vm runtime dir {} is unavailable: {error}",
+                    vm_dir.display()
+                ),
+            )
+        })?;
+        if vm_dir_meta.file_type().is_symlink() || !vm_dir_meta.file_type().is_dir() {
+            return Err(Self::marker_precondition(
+                "RESTORE_VM_DIR_INVALID",
+                format!(
+                    "vm runtime dir {} is not a real directory",
+                    vm_dir.display()
+                ),
+            ));
+        }
+        let confined_vm_dir = Arc::new(
+            restore_marker::ConfinedVmDir::open(&vm_dir)
+                .map_err(|reason| Self::marker_precondition("RESTORE_VM_DIR_INVALID", reason))?,
+        );
+
+        // Persisted, authorized create payload is mandatory and is NEVER
+        // rewritten by restore.
+        let persisted = restore_marker::read_vm_config_json(&vm_dir)
+            .map_err(|reason| Self::marker_precondition("RESTORE_CONFIG_INVALID", reason))?;
+        // Validate any existing marker before staging or spawning. A
+        // corrupted, symlinked, or path-mismatched marker must fail closed
+        // instead of being overwritten by a fresh restore.
+        let previous_marker =
+            restore_marker::read_marker(&vm_dir).map_err(Self::map_marker_error)?;
+
+        // Resolve the confined snapshot directory through pinned no-follow fds
+        // FIRST, then validate the existing marker path/phase before reading or
+        // staging any snapshot artifact. A mismatched or resuming marker must
+        // not create a staging copy (or any other side effect).
+        let canonical_path =
+            restore_marker::resolve_confined_snapshot_path(&vms_root, vm_id, snapshot_dir)
+                .map_err(|reason| ChvError::InvalidArgument {
+                    field: "snapshot_dir".to_string(),
+                    reason,
+                })?;
+        let canonical_snapshot_str = canonical_path
+            .to_str()
+            .ok_or_else(|| ChvError::InvalidArgument {
+                field: "snapshot_dir".to_string(),
+                reason: "canonical snapshot path must be valid UTF-8".to_string(),
+            })?
+            .to_string();
+        restore_marker::validate_snapshot_path(&canonical_snapshot_str).map_err(|error| {
+            ChvError::InvalidArgument {
+                field: "snapshot_dir".to_string(),
+                reason: error.to_string(),
+            }
+        })?;
+        if let Some(marker) = &previous_marker {
+            if marker.snapshot_path != canonical_snapshot_str {
+                return Err(Self::marker_precondition(
+                    "RESTORE_MARKER_INVALID",
+                    format!(
+                        "existing restore marker records a different snapshot path than {}",
+                        canonical_snapshot_str
+                    ),
+                ));
+            }
+            if marker.phase == RestorePhase::Resuming {
+                return Err(Self::marker_precondition(
+                    "RESTORE_MARKER_INVALID",
+                    "refusing fresh restore over a resuming restore marker",
+                ));
+            }
+        }
+
+        // Validate the confined snapshot artifacts and cross-check the
+        // snapshot config against the persisted authorized config BEFORE
+        // staging. Then copy exactly the three artifacts into a private
+        // staging directory; the VMM reads only the private staging copy and
+        // the marker records the canonical original artifact path.
+        let inspected = restore_marker::inspect_confined_snapshot(&vms_root, vm_id, snapshot_dir)
+            .map_err(|reason| ChvError::InvalidArgument {
+            field: "snapshot_dir".to_string(),
+            reason,
+        })?;
+        restore_marker::validate_snapshot_config_against_persisted(
+            &inspected.config,
+            &persisted,
+            &vm_dir,
+        )
+        .map_err(|reason| ChvError::InvalidArgument {
+            field: "snapshot_dir".to_string(),
+            reason,
+        })?;
+        let staged = restore_marker::stage_confined_snapshot(&vms_root, vm_id, snapshot_dir)
+            .map_err(|reason| ChvError::InvalidArgument {
+                field: "snapshot_dir".to_string(),
+                reason,
+            })?;
+        if staged.canonical_path != canonical_path {
+            return Err(ChvError::InvalidArgument {
+                field: "snapshot_dir".to_string(),
+                reason: "staged snapshot canonical path changed unexpectedly".to_string(),
+            });
+        }
+        restore_marker::validate_snapshot_config_against_persisted(
+            &staged.config,
+            &persisted,
+            &vm_dir,
+        )
+        .map_err(|reason| ChvError::InvalidArgument {
+            field: "snapshot_dir".to_string(),
+            reason,
+        })?;
+        let staging_snapshot_str = staged
+            .staging_path
+            .to_str()
+            .ok_or_else(|| ChvError::InvalidArgument {
+                field: "snapshot_dir".to_string(),
+                reason: "staged snapshot path must be valid UTF-8".to_string(),
+            })?
+            .to_string();
+
+        let serial_mode = persisted
+            .pointer("/serial/mode")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(chv_common::hypervisor::DEFAULT_SERIAL_MODE);
+        let serial_off = matches!(serial_mode, "Off" | "Null");
+        let serial_uses_socket =
+            serial_mode == chv_common::hypervisor::DEFAULT_SERIAL_MODE || serial_mode == "Socket";
+        let serial_socket_path = if serial_uses_socket {
+            Some(
+                persisted
+                    .pointer("/serial/socket")
+                    .and_then(serde_json::Value::as_str)
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| vm_dir.join("serial.sock")),
+            )
+        } else {
+            None
+        };
+        let serial_transport = match serial_socket_path.as_ref() {
+            Some(path) => SerialTransport::Socket(path.clone()),
+            None => SerialTransport::Pty,
+        };
+        let vsock_socket_path = persisted
+            .pointer("/vsock/socket")
+            .and_then(serde_json::Value::as_str)
+            .map(PathBuf::from);
+
+        let api_socket = vm_api_socket(&vm_dir);
+        // Prove no live VMM owns this runtime dir before unlinking stale
+        // sockets or spawning a fresh process. Fail closed on live/unreadable.
+        if let Some(pid) = confined_vm_dir.read_pid_file(VM_PID_FILE_NAME) {
+            if pid_is_cloud_hypervisor(pid, &api_socket, self.expected_vmm_exe()) {
+                return Err(Self::marker_precondition(
+                    "RESTORE_VMM_ALREADY_RUNNING",
+                    format!(
+                        "cannot restore vm {vm_id}: cloud-hypervisor (pid {pid}) is still running for this vm"
+                    ),
+                ));
+            }
+        }
+        match scan_live_vmm_on_socket(&api_socket) {
+            UntrackedVmmScan::None => {}
+            UntrackedVmmScan::Found(pid) => {
+                return Err(Self::marker_precondition(
+                    "RESTORE_VMM_ALREADY_RUNNING",
+                    format!(
+                        "cannot restore vm {vm_id}: a live cloud-hypervisor process (pid {pid}) owns {}",
+                        api_socket.display()
+                    ),
+                ));
+            }
+            UntrackedVmmScan::Unreadable(reason) => {
+                return Err(ChvError::Internal {
+                    reason: format!(
+                        "cannot prove no live VMM owns {} for vm {vm_id}: {reason}",
+                        api_socket.display()
+                    ),
+                });
+            }
+        }
+        if api_socket.exists()
+            && Self::ch_api_request(&api_socket, "GET", "/api/v1/vm.info", None)
+                .await
+                .is_ok()
+        {
+            return Err(Self::marker_precondition(
+                "RESTORE_VMM_ALREADY_RUNNING",
+                format!(
+                    "cannot restore vm {vm_id}: its api socket {} is answered by a running cloud-hypervisor",
+                    api_socket.display()
+                ),
+            ));
+        }
+        let stale_tracked = {
+            let mut vms = self.vms.write().await;
+            if let Some(proc) = vms.get_mut(vm_id) {
+                Some(proc.child.prove_exited(&api_socket))
+            } else {
+                None
+            }
+        };
+        match stale_tracked {
+            Some(Liveness::Alive) => {
+                return Err(Self::marker_precondition(
+                    "RESTORE_VMM_ALREADY_RUNNING",
+                    format!(
+                        "cannot restore vm {vm_id}: a tracked cloud-hypervisor process is still running"
+                    ),
+                ));
+            }
+            Some(Liveness::Unknown(reason)) => {
+                return Err(ChvError::Internal {
+                    reason: format!(
+                        "cannot determine VMM liveness for vm {vm_id} before restore: {reason}"
+                    ),
+                });
+            }
+            Some(Liveness::Exited) => {
+                // Retire the dead generation's console producer/writer before
+                // installing the fresh restore generation.
+                let retired = self.retire_console_generation(vm_id).await?;
+                drop(retired);
+            }
+            None => {}
+        }
+
+        // Only after the liveness proof: remove stale api/serial/vsock socket
+        // files left by a dead VMM (best-effort; a missing file is fine).
+        let mut stale_sockets = BTreeSet::new();
+        stale_sockets.insert(api_socket.clone());
+        if let Some(path) = &serial_socket_path {
+            stale_sockets.insert(path.clone());
+        }
+        if let Some(path) = &vsock_socket_path {
+            stale_sockets.insert(path.clone());
+        }
+        for socket in &stale_sockets {
+            match confined_vm_dir.remove_unix_socket(socket) {
+                Ok(
+                    restore_marker::ConfinedSocketCleanup::Removed
+                    | restore_marker::ConfinedSocketCleanup::Missing
+                    | restore_marker::ConfinedSocketCleanup::NotSocket,
+                ) => {}
+                Err(reason) => {
+                    return Err(Self::marker_precondition(
+                        "RESTORE_VM_DIR_INVALID",
+                        format!(
+                            "cannot safely clean stale socket {} for vm {vm_id}: {reason}",
+                            socket.display()
+                        ),
+                    ));
+                }
+            }
+        }
+        if let Err(reason) = confined_vm_dir.remove_regular_file_if_present(VM_PID_FILE_NAME) {
+            return Err(Self::marker_precondition(
+                "RESTORE_VM_DIR_INVALID",
+                format!("cannot safely remove stale pidfile for vm {vm_id}: {reason}"),
+            ));
+        }
+
+        let mut cmd = tokio::process::Command::new(&self.chv_binary);
+        cmd.arg("--no-shutdown")
+            .arg("--api-socket")
+            .arg(&api_socket);
+        cmd.stdout(Stdio::null());
+        let stderr_log_path = vm_dir.join("cloud-hypervisor.stderr.log");
+        match open_append_log_nofollow(&stderr_log_path) {
+            Ok(file) => {
+                cmd.stderr(Stdio::from(file));
+            }
+            Err(error) => {
+                warn!(
+                    vm_id = %vm_id,
+                    error = %error,
+                    path = %stderr_log_path.display(),
+                    "failed to open stderr log for fresh restore, falling back to null"
+                );
+                cmd.stderr(Stdio::null());
+            }
+        }
+        info!(
+            vm_id = %vm_id,
+            socket = %api_socket.display(),
+            snapshot = %canonical_snapshot_str,
+            staged_snapshot = %staging_snapshot_str,
+            binary = %self.chv_binary.display(),
+            op = operation_id.unwrap_or("-"),
+            "spawning fresh cloud-hypervisor for snapshot restore"
+        );
+        let child = cmd.spawn().map_err(|error| ChvError::Io {
+            path: self.chv_binary.to_string_lossy().to_string(),
+            source: error,
+        })?;
+        let marker_rollback = RestoreMarkerRollback {
+            vm_dir: vm_dir.clone(),
+            previous: previous_marker,
+        };
+        let cleanup_paths: Vec<PathBuf> = stale_sockets.into_iter().collect();
+        let mut restore_guard = FreshRestoreGuard::new(
+            ChildGuard::new(child),
+            cleanup_paths,
+            confined_vm_dir.clone(),
+            marker_rollback,
+        );
+        if let Some(pid) = restore_guard.pid() {
+            if let Err(error) = confined_vm_dir.write_pid_file_atomic(VM_PID_FILE_NAME, pid) {
+                restore_guard.teardown().await;
+                return Err(ChvError::Io {
+                    path: vm_pid_file(&vm_dir).to_string_lossy().to_string(),
+                    source: error,
+                });
+            }
+        }
+        if let Err(error) =
+            Self::wait_for_socket(&api_socket, std::time::Duration::from_secs(10)).await
+        {
+            let stderr_hint = read_stderr_tail(&stderr_log_path);
+            restore_guard.teardown().await;
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "failed to start cloud-hypervisor for vm {vm_id} restore: {error} stderr: {stderr_hint}"
+                ),
+            });
+        }
+        if let Some(child) = restore_guard.child_mut() {
+            if let Ok(Some(exit_status)) = child.try_wait() {
+                let stderr_hint = read_stderr_tail(&stderr_log_path);
+                restore_guard.teardown().await;
+                return Err(ChvError::Internal {
+                    reason: format!(
+                        "cloud-hypervisor exited immediately for vm {vm_id} restore with {exit_status}: {stderr_hint}"
+                    ),
+                });
+            }
+        }
+
+        let restore_body = serde_json::json!({
+            "source_url": format!("file://{staging_snapshot_str}"),
+            "resume": false,
+        })
+        .to_string();
+        let restore_response = Self::ch_api_request_with_body(
+            &api_socket,
+            "PUT",
+            "/api/v1/vm.restore",
+            Some(&restore_body),
+        )
+        .await;
+        let (restore_status, restore_body_response) = match restore_response {
+            Ok(response) => response,
+            Err(error) => {
+                restore_guard.teardown().await;
+                return Err(error);
+            }
+        };
+        if restore_status != 200 && restore_status != 204 {
+            restore_guard.teardown().await;
+            return Err(ChvError::Internal {
+                reason: format!(
+                    "vm.restore returned status {restore_status} for vm {vm_id}: {restore_body_response}"
+                ),
+            });
+        }
+
+        // Acquire the guest serial console from the persisted serial mode:
+        // Socket connects to the listener restore bound, Pty opens the pty
+        // slave from vm.info, Off/Null get the honest no-console placeholder.
+        let console_result: Result<OwnedFd, ChvError> = if serial_off {
+            Self::eof_placeholder_fd()
+        } else {
+            let Some(child) = restore_guard.child_mut() else {
+                restore_guard.teardown().await;
+                return Err(ChvError::Internal {
+                    reason: format!("fresh restore child for vm {vm_id} is missing"),
+                });
+            };
+            match &serial_transport {
+                SerialTransport::Socket(path) => {
+                    Self::connect_serial_socket(path, child, vm_id, operation_id).await
+                }
+                SerialTransport::Pty => {
+                    Self::open_serial_pty(&api_socket, child, vm_id, operation_id).await
+                }
+            }
+        };
+        let console_io = match console_result {
+            Ok(console_io) => console_io,
+            Err(error) => {
+                restore_guard.teardown().await;
+                return Err(error);
+            }
+        };
+
+        // Restore MUST leave the VM paused for the supervised resume in
+        // `start_vm`; Created and every other state are refused fail-closed.
+        let state = match Self::vm_state_status(&api_socket).await {
+            Ok(state) => state,
+            Err(error) => {
+                restore_guard.teardown().await;
+                return Err(error);
+            }
+        };
+        if state != "Paused" {
+            restore_guard.teardown().await;
+            return Err(Self::marker_precondition(
+                "RESTORE_STATE_UNEXPECTED",
+                format!("vm.restore left vm {vm_id} in state {state}; expected Paused"),
+            ));
+        }
+
+        // Durable phase transition BEFORE success/registration: if this write
+        // fails, tear the fresh VMM down fail-closed (no untracked child).
+        if let Err(error) = self.write_restore_marker(
+            &vm_dir,
+            RestorePhase::RestoredPaused,
+            &canonical_snapshot_str,
+        ) {
+            restore_guard.teardown().await;
+            return Err(error);
+        }
+
+        let current_generation = Arc::new(AtomicU64::new(1));
+        let (fanout, log_rx) =
+            ConsoleFanout::with_generation(Vec::new(), current_generation.clone());
+        let broadcaster_fd = if serial_off {
+            None
+        } else {
+            Self::dup_cloexec(&console_io).ok()
+        };
+        let broadcaster_alive = BroadcasterLifecycle::pending(broadcaster_fd.is_some());
+        let mut map = self.vms.write().await;
+        let Some(child) = restore_guard.into_child() else {
+            return Err(ChvError::Internal {
+                reason: format!("fresh restore child for vm {vm_id} is missing"),
+            });
+        };
+        map.insert(
+            vm_id.to_string(),
+            VmProcess {
+                api_socket: api_socket.clone(),
+                child: VmmChild::Owned(child),
+                console_io,
+                serial_transport: serial_transport.clone(),
+                console_fanout: fanout.clone(),
+                broadcaster: broadcaster_alive.clone(),
+                cpu_ticks: chv_monitoring_core::CounterState::new(),
+                last_cpu_at: None,
+                boot_watermark: AtomicU64::new(0),
+            },
+        );
+        drop(map);
+
+        if let Some(broadcaster_fd) = broadcaster_fd {
+            Self::spawn_pty_broadcaster(
+                self.vms.clone(),
+                vm_id.to_string(),
+                broadcaster_fd,
+                serial_transport,
+                fanout.clone(),
+                broadcaster_alive,
+                self.console_draining.clone(),
+            );
+        }
+        Self::spawn_console_log_writer(
+            vm_id,
+            log_rx,
+            vm_console_log(&vm_dir),
+            ConsoleLogMode::Fresh,
+            current_generation,
+        );
+        if !fanout.flush(CONSOLE_LOG_FLUSH_TIMEOUT).await {
+            warn!(
+                vm_id = %vm_id,
+                "fresh restore console.log writer did not acknowledge its initial generation barrier"
+            );
+        }
+        self.ensure_vsock_relay(vm_id, Some(&vm_dir)).await;
+        info!(
+            vm_id = %vm_id,
+            snapshot = %canonical_snapshot_str,
+            state = %state,
+            op = operation_id.unwrap_or("-"),
+            "fresh snapshot restore completed (vm left paused for supervised resume)"
+        );
+        drop(staged);
+        Ok(())
+    }
+
+    async fn start_vm_from_restore_marker(
+        &self,
+        vm_id: &str,
+        vm_dir: &Path,
+        marker: &RestoreMarker,
+        operation_id: Option<&str>,
+        guard: &mut VmOpGuard,
+    ) -> Result<BootObservation, ChvError> {
+        let preconditions = |code: &str, reason: String| -> ChvError {
+            ChvError::Precondition {
+                code: code.to_string(),
+                reason,
+            }
+        };
+        match marker.phase {
+            RestorePhase::RestoreIntent => {
+                match self.liveness_for_marker_vm(vm_id, vm_dir).await? {
+                    Liveness::Alive => {
+                        return Err(preconditions(
+                            "RESTORE_MARKER_UNEXPECTED_LIVE",
+                            format!(
+                                "restore_intent marker for vm {vm_id} found a live VMM; refusing to boot or re-restore over it"
+                            ),
+                        ));
+                    }
+                    Liveness::Unknown(error) => {
+                        return Err(ChvError::Internal {
+                            reason: format!(
+                                "cannot determine VMM liveness for restore_intent marker of vm {vm_id}: {error}"
+                            ),
+                        });
+                    }
+                    Liveness::Exited => {}
+                }
+                let resolved =
+                    self.revalidate_marker_snapshot(vm_id, vm_dir, &marker.snapshot_path)?;
+                self.restore_snapshot_fresh_locked(vm_id, &resolved, operation_id)
+                    .await?;
+                let observation = self
+                    .resume_restored_vm_locked(vm_id, vm_dir, &marker.snapshot_path, operation_id)
+                    .await?;
+                guard.succeeded = true;
+                Ok(observation)
+            }
+            RestorePhase::RestoredPaused => {
+                if !self.vms.read().await.contains_key(vm_id) {
+                    self.readopt_stopped_vm(vm_id, operation_id).await?;
+                }
+                let (api_socket, liveness) = {
+                    let mut vms = self.vms.write().await;
+                    let proc = vms.get_mut(vm_id).ok_or_else(|| ChvError::NotFound {
+                        resource: "vm".to_string(),
+                        id: vm_id.to_string(),
+                    })?;
+                    let api_socket = proc.api_socket.clone();
+                    let liveness = proc.child.prove_exited(&api_socket);
+                    (api_socket, liveness)
+                };
+                match liveness {
+                    Liveness::Alive => {
+                        self.revalidate_marker_snapshot(vm_id, vm_dir, &marker.snapshot_path)?;
+                        let state = Self::vm_state_status(&api_socket).await?;
+                        if state != "Paused" {
+                            return Err(preconditions(
+                                "RESTORE_STATE_UNEXPECTED",
+                                format!(
+                                    "restored_paused marker for vm {vm_id} but live VMM is in state {state}; expected Paused"
+                                ),
+                            ));
+                        }
+                        let observation = self
+                            .resume_restored_vm_locked(
+                                vm_id,
+                                vm_dir,
+                                &marker.snapshot_path,
+                                operation_id,
+                            )
+                            .await?;
+                        guard.succeeded = true;
+                        Ok(observation)
+                    }
+                    Liveness::Unknown(error) => Err(ChvError::Internal {
+                        reason: format!(
+                            "cannot determine VMM liveness for restored_paused marker of vm {vm_id}: {error}"
+                        ),
+                    }),
+                    Liveness::Exited => {
+                        let resolved = self.revalidate_marker_snapshot(
+                            vm_id,
+                            vm_dir,
+                            &marker.snapshot_path,
+                        )?;
+                        self.restore_snapshot_fresh_locked(vm_id, &resolved, operation_id)
+                            .await?;
+                        let observation = self
+                            .resume_restored_vm_locked(
+                                vm_id,
+                                vm_dir,
+                                &marker.snapshot_path,
+                                operation_id,
+                            )
+                            .await?;
+                        guard.succeeded = true;
+                        Ok(observation)
+                    }
+                }
+            }
+            RestorePhase::Resuming => {
+                if !self.vms.read().await.contains_key(vm_id) {
+                    match self.readopt_stopped_vm(vm_id, operation_id).await {
+                        Ok(()) => {}
+                        Err(ChvError::NotFound { .. }) => {
+                            return Err(preconditions(
+                                "RESTORE_MARKER_RESUMING_DEAD",
+                                format!(
+                                    "resuming marker for vm {vm_id} but no live VMM or persisted config exists"
+                                ),
+                            ));
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                let (api_socket, liveness) = {
+                    let mut vms = self.vms.write().await;
+                    let proc = vms.get_mut(vm_id).ok_or_else(|| ChvError::NotFound {
+                        resource: "vm".to_string(),
+                        id: vm_id.to_string(),
+                    })?;
+                    let api_socket = proc.api_socket.clone();
+                    let liveness = proc.child.prove_exited(&api_socket);
+                    (api_socket, liveness)
+                };
+                match liveness {
+                    Liveness::Exited => Err(preconditions(
+                        "RESTORE_MARKER_RESUMING_DEAD",
+                        format!(
+                            "resuming marker for vm {vm_id} but the VMM is dead; refusing to cold boot or re-create"
+                        ),
+                    )),
+                    Liveness::Unknown(error) => Err(ChvError::Internal {
+                        reason: format!(
+                            "cannot determine VMM liveness for resuming marker of vm {vm_id}: {error}"
+                        ),
+                    }),
+                    Liveness::Alive => {
+                        let state = Self::vm_state_status(&api_socket).await?;
+                        match state.as_str() {
+                            "Running" => {
+                                self.revalidate_marker_snapshot(
+                                    vm_id,
+                                    vm_dir,
+                                    &marker.snapshot_path,
+                                )?;
+                                Self::confirm_boot_outcome(vm_id, &api_socket, None).await?;
+                                restore_marker::clear_marker(vm_dir)
+                                    .map_err(Self::map_marker_error)?;
+                                self.ensure_vsock_relay(vm_id, Some(vm_dir)).await;
+                                let observation =
+                                    self.restored_vm_boot_observation(vm_id, vm_dir).await;
+                                guard.succeeded = true;
+                                Ok(observation)
+                            }
+                            "Paused" => {
+                                self.revalidate_marker_snapshot(
+                                    vm_id,
+                                    vm_dir,
+                                    &marker.snapshot_path,
+                                )?;
+                                let observation = self
+                                    .resume_restored_vm_locked(
+                                        vm_id,
+                                        vm_dir,
+                                        &marker.snapshot_path,
+                                        operation_id,
+                                    )
+                                    .await?;
+                                guard.succeeded = true;
+                                Ok(observation)
+                            }
+                            _ => Err(preconditions(
+                                "RESTORE_STATE_UNEXPECTED",
+                                format!(
+                                    "resuming marker for vm {vm_id} but live VMM is in state {state}; expected Running or Paused"
+                                ),
+                            )),
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn start_vm_action(state: &str) -> StartVmAction {
     match state {
         "Running" | "Paused" => StartVmAction::AlreadyRunning,
@@ -7653,20 +9042,37 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
             });
         }
         self.ensure_no_live_vmm(config).await?;
-        if config.api_socket_path.exists() {
-            tokio::fs::remove_file(&config.api_socket_path)
-                .await
-                .map_err(|e| ChvError::Io {
+        match remove_confined_unix_socket(&config.api_socket_path) {
+            Ok(
+                restore_marker::ConfinedSocketCleanup::Removed
+                | restore_marker::ConfinedSocketCleanup::Missing,
+            ) => {}
+            Ok(restore_marker::ConfinedSocketCleanup::NotSocket) => {
+                return Err(ChvError::Io {
                     path: config.api_socket_path.to_string_lossy().to_string(),
-                    source: e,
-                })?;
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "refusing to remove non-socket stale api socket",
+                    ),
+                });
+            }
+            Err(reason) => {
+                return Err(ChvError::Io {
+                    path: config.api_socket_path.to_string_lossy().to_string(),
+                    source: std::io::Error::new(std::io::ErrorKind::InvalidInput, reason),
+                });
+            }
         }
         // A SIGKILLed VMM leaves its serial socket file behind (clean exit
         // removes it); a stale file would make cloud-hypervisor's
         // `vm.create` listener bind fail with EADDRINUSE. Best-effort: the
         // file can only exist when no live VMM owns it.
         if let Some(vm_dir) = config.api_socket_path.parent() {
-            let _ = tokio::fs::remove_file(vm_dir.join("serial.sock")).await;
+            remove_confined_socket_best_effort(
+                &vm_dir.join("serial.sock"),
+                &config.vm_id,
+                "stale serial socket",
+            );
         }
         // The vsock device socket has the same stale-file hazard: the
         // VMM's vsock muxer binds it at device construction and unlinks
@@ -7676,7 +9082,11 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         // the same reason as serial.sock: the file can only exist when
         // no live VMM owns it (ensure_no_live_vmm ran above).
         if let Some(vsock) = &config.vsock {
-            let _ = tokio::fs::remove_file(&vsock.socket_path).await;
+            remove_confined_socket_best_effort(
+                &vsock.socket_path,
+                &config.vm_id,
+                "stale vsock socket",
+            );
         }
 
         let mut cmd = tokio::process::Command::new(&self.chv_binary);
@@ -7726,10 +9136,7 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         cmd.stdout(Stdio::null());
 
         let stderr_log_path = vm_runtime_dir.join("cloud-hypervisor.stderr.log");
-        let stderr_file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&stderr_log_path);
+        let stderr_file = open_append_log_nofollow(&stderr_log_path);
         match stderr_file {
             Ok(f) => {
                 cmd.stderr(Stdio::from(f));
@@ -7788,12 +9195,18 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         // this VM is skipped; without the config, a later start degrades
         // to a clear re-create-required error.
         if let Some(pid) = child.id() {
-            let _ = std::fs::write(vm_pid_file(vm_runtime_dir), format!("{pid}"));
+            if let Err(error) = write_vm_pid_file_confined(vm_runtime_dir, pid) {
+                warn!(
+                    vm_id = %config.vm_id,
+                    error = %error,
+                    "failed to persist ch.pid safely; adoption after a VMM exit may require re-create"
+                );
+            }
         }
-        if let Err(e) = std::fs::write(vm_config_file(vm_runtime_dir), &body) {
+        if let Err(error) = write_vm_config_file_confined(vm_runtime_dir, &body) {
             warn!(
                 vm_id = %config.vm_id,
-                error = %e,
+                error = %error,
                 "failed to persist vm-config.json; vm restart after a VMM exit will require re-create"
             );
         }
@@ -7819,7 +9232,11 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
 
         if let Ok(Some(exit_status)) = child.try_wait() {
             let stderr_hint = read_stderr_tail(&stderr_log_path);
-            let _ = tokio::fs::remove_file(&config.api_socket_path).await;
+            remove_confined_socket_best_effort(
+                &config.api_socket_path,
+                &config.vm_id,
+                "api socket cleanup after immediate exit",
+            );
             return Err(ChvError::Internal {
                 reason: format!(
                     "cloud-hypervisor exited immediately for vm {} with {}: {}",
@@ -7839,7 +9256,11 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         if create_status != 200 && create_status != 204 {
             let _ = child.start_kill();
             let _ = child.wait().await;
-            let _ = tokio::fs::remove_file(&config.api_socket_path).await;
+            remove_confined_socket_best_effort(
+                &config.api_socket_path,
+                &config.vm_id,
+                "api socket cleanup after vm.create refusal",
+            );
             return Err(ChvError::Internal {
                 reason: format!(
                     "vm.create returned status {} for vm {}: {}",
@@ -7987,6 +9408,15 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         // `lifecycle_locks`): two concurrent starts over an exited VMM
         // must never both re-spawn a process for it.
         let _lifecycle = self.vm_op_lock(vm_id).lock_owned().await;
+        // Row 4: a durable restore marker intercepts the normal start path so
+        // a restored-paused VM is resumed (never cold-booted), a dead restore
+        // is re-restored from the confined snapshot (never `/vm.create`), and
+        // a malformed/inconsistent marker fails closed.
+        if let Some((vm_dir, marker)) = self.read_restore_marker_for_vm(vm_id)? {
+            return self
+                .start_vm_from_restore_marker(vm_id, &vm_dir, &marker, operation_id, &mut __guard)
+                .await;
+        }
 
         // Clean guest poweroff normally leaves the VMM alive under
         // `--no-shutdown`, so the start contract is met with `/vm.boot` on
@@ -8496,6 +9926,9 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         if let Some(teardown) = &mut removed_teardown {
             teardown.complete();
         }
+        // Only after the stop is proven complete: a failed stop keeps the
+        // restore marker (fail-closed) so it cannot pretend the VM is clean.
+        self.clear_restore_marker_for_vm(vm_id)?;
         __guard.succeeded = true;
         Ok(())
     }
@@ -8552,13 +9985,27 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
         // and the lifecycle guard rides along with it.
         let mut teardown = RemovedVmmTeardown::new(self, vm_id, proc, None, lifecycle);
         self.shutdown_removed_vmm_or_kill(&mut teardown).await?;
+        // The VMM is proven dead: clear the restore marker before removing the
+        // persisted config so a marker-clear failure leaves enough on-disk
+        // evidence for a retry (the untracked delete path also clears it).
+        self.clear_restore_marker_for_vm(vm_id)?;
         // Remove the runtime artifacts this adapter owns: the api socket,
         // the pid file and the persisted creation payload. Disk images and
         // the VM directory itself belong to the storage/authority layers.
-        let _ = tokio::fs::remove_file(&api_socket).await;
+        remove_confined_socket_best_effort(&api_socket, vm_id, "deleted vm api socket");
         if let Some(vm_dir) = vm_dir {
-            let _ = tokio::fs::remove_file(vm_pid_file(&vm_dir)).await;
-            let _ = tokio::fs::remove_file(vm_config_file(&vm_dir)).await;
+            remove_confined_regular_file_best_effort(
+                &vm_dir,
+                VM_PID_FILE_NAME,
+                vm_id,
+                "deleted vm pidfile",
+            );
+            remove_confined_regular_file_best_effort(
+                &vm_dir,
+                VM_CONFIG_FILE_NAME,
+                vm_id,
+                "deleted vm config",
+            );
         }
         // G5: the VM (and with it the vsock device and its host-side
         // relay endpoint) is gone.
@@ -8951,6 +10398,23 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
             Self::ch_api_request(&api_socket, "PUT", "/api/v1/vm.restore", Some(&body)).await?;
         Self::expect_status(status, "vm.restore")?;
         Ok(())
+    }
+
+    async fn restore_snapshot_fresh(
+        &self,
+        vm_id: &str,
+        snapshot_dir: &str,
+        operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
+        let mut __guard = VmOpGuard::new("restore");
+        let _lifecycle = self.vm_op_lock(vm_id).lock_owned().await;
+        let result = self
+            .restore_snapshot_fresh_locked(vm_id, snapshot_dir, operation_id)
+            .await;
+        if result.is_ok() {
+            __guard.succeeded = true;
+        }
+        result
     }
 
     async fn pause_vm(&self, vm_id: &str, operation_id: Option<&str>) -> Result<(), ChvError> {
@@ -9946,9 +11410,7 @@ impl ProcessCloudHypervisorAdapter {
             {
                 Some(config) => {
                     if let Some(vm_dir) = api_socket.parent() {
-                        if let Err(e) =
-                            tokio::fs::write(vm_config_file(vm_dir), config.to_string()).await
-                        {
+                        if let Err(e) = write_vm_config_file_confined(vm_dir, &config.to_string()) {
                             warn!(
                                 vm_id = %vm_id,
                                 error = %e,
@@ -10351,12 +11813,25 @@ impl ProcessCloudHypervisorAdapter {
             }
         }
 
+        // The VMM is proven absent/reaped; a failed clear must not claim the
+        // delete completed.
+        restore_marker::clear_marker(&vm_dir).map_err(Self::map_marker_error)?;
         // The same adapter-owned artifact set as the tracked path; disk
         // images and the VM directory itself belong to the
         // storage/authority layers.
-        let _ = tokio::fs::remove_file(&api_socket).await;
-        let _ = tokio::fs::remove_file(vm_pid_file(&vm_dir)).await;
-        let _ = tokio::fs::remove_file(vm_config_file(&vm_dir)).await;
+        remove_confined_socket_best_effort(&api_socket, vm_id, "deleted untracked vm api socket");
+        remove_confined_regular_file_best_effort(
+            &vm_dir,
+            VM_PID_FILE_NAME,
+            vm_id,
+            "deleted untracked vm pidfile",
+        );
+        remove_confined_regular_file_best_effort(
+            &vm_dir,
+            VM_CONFIG_FILE_NAME,
+            vm_id,
+            "deleted untracked vm config",
+        );
         info!(
             vm_id = %vm_id,
             op = operation_id.unwrap_or("-"),
@@ -10450,9 +11925,7 @@ impl ProcessCloudHypervisorAdapter {
                 continue;
             }
 
-            let pid = std::fs::read_to_string(vm_pid_file(&vm_dir))
-                .ok()
-                .and_then(|raw| raw.trim().parse::<u32>().ok());
+            let pid = read_vm_pid_file(&vm_dir);
             let Some(pid) = pid else {
                 warn!(
                     vm_id = %vm_id,
@@ -20433,7 +21906,7 @@ mod tests {
         let vm_dir = dir.path().join("vm-del");
         std::fs::create_dir_all(&vm_dir).unwrap();
         let api_socket = vm_dir.join("vm.sock");
-        std::fs::write(&api_socket, b"").unwrap();
+        drop(std::os::unix::net::UnixListener::bind(&api_socket).unwrap());
         std::fs::write(vm_dir.join("ch.pid"), "12345").unwrap();
         std::fs::write(vm_dir.join("vm-config.json"), "{}").unwrap();
 
@@ -22842,7 +24315,7 @@ mod tests {
         let vm_dir = dir.path().join("vm-del-refused");
         std::fs::create_dir_all(&vm_dir).unwrap();
         let api_socket = vm_dir.join("vm.sock");
-        std::fs::write(&api_socket, b"").unwrap();
+        drop(std::os::unix::net::UnixListener::bind(&api_socket).unwrap());
         std::fs::write(vm_dir.join("ch.pid"), "12345").unwrap();
         std::fs::write(vm_dir.join("vm-config.json"), "{}").unwrap();
 
@@ -22948,7 +24421,7 @@ mod tests {
         let vm_dir = dir.path().join("vm-del-dead");
         std::fs::create_dir_all(&vm_dir).unwrap();
         let api_socket = vm_dir.join("vm.sock");
-        std::fs::write(&api_socket, b"").unwrap();
+        drop(std::os::unix::net::UnixListener::bind(&api_socket).unwrap());
         std::fs::write(vm_dir.join("ch.pid"), "12345").unwrap();
         std::fs::write(vm_dir.join("vm-config.json"), "{}").unwrap();
 
@@ -23006,7 +24479,7 @@ mod tests {
         let vm_dir = dir.path().join("vm-del-dead-handle");
         std::fs::create_dir_all(&vm_dir).unwrap();
         let api_socket = vm_dir.join("vm.sock");
-        std::fs::write(&api_socket, b"").unwrap();
+        drop(std::os::unix::net::UnixListener::bind(&api_socket).unwrap());
         std::fs::write(vm_dir.join("ch.pid"), "12345").unwrap();
         std::fs::write(vm_dir.join("vm-config.json"), "{}").unwrap();
 
@@ -23644,5 +25117,2938 @@ mod tests {
         );
 
         reap_shell_standin(&mut stand_in, pid).await;
+    }
+
+    // ---------------------------------------------------------------------
+    // Row 4: fresh snapshot restore + durable restore-marker state machine
+    // ---------------------------------------------------------------------
+
+    const FAKE_CH_SCRIPT: &str = r##"#!/usr/bin/python3
+import json
+import os
+import socket
+import sys
+import threading
+import time
+
+args = sys.argv[1:]
+api_socket = None
+i = 0
+while i < len(args):
+    if args[i] == "--api-socket" and i + 1 < len(args):
+        api_socket = args[i + 1]
+        i += 2
+        continue
+    i += 1
+if api_socket is None:
+    sys.stderr.write("missing --api-socket\n")
+    sys.exit(2)
+
+vm_dir = os.path.dirname(api_socket)
+log_path = os.path.join(vm_dir, "fake-ch-requests.log")
+mode_path = os.path.join(vm_dir, "fake-ch-mode.json")
+log_lock = threading.Lock()
+state_lock = threading.Lock()
+
+
+def load_mode():
+    try:
+        with open(mode_path, "r") as handle:
+            return json.load(handle)
+    except Exception:
+        return {}
+
+
+def log(entry):
+    with log_lock:
+        with open(log_path, "a") as handle:
+            handle.write(json.dumps(entry) + "\n")
+
+
+initial_mode = load_mode()
+if initial_mode.get("exit_immediately"):
+    sys.exit(3)
+if initial_mode.get("sleep_before_bind"):
+    time.sleep(float(initial_mode.get("sleep_before_bind")))
+state = {"value": initial_mode.get("initial_state", "Created")}
+
+if os.path.exists(api_socket):
+    try:
+        os.unlink(api_socket)
+    except OSError:
+        pass
+server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+server.bind(api_socket)
+server.listen(32)
+log({"event": "started", "pid": os.getpid(), "argv": sys.argv})
+
+serial_conns = []
+try:
+    with open(os.path.join(vm_dir, "vm-config.json"), "r") as handle:
+        persisted = json.load(handle)
+    serial_cfg = persisted.get("serial") or {}
+    serial_path = serial_cfg.get("socket") if serial_cfg.get("mode") == "Socket" else None
+    vsock_cfg = persisted.get("vsock") or {}
+    vsock_path = vsock_cfg.get("socket")
+except Exception:
+    serial_path = None
+    vsock_path = None
+if serial_path and not initial_mode.get("skip_serial"):
+    try:
+        if os.path.exists(serial_path):
+            os.unlink(serial_path)
+        serial_server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        serial_server.bind(serial_path)
+        serial_server.listen(8)
+
+        def serial_accept_loop(srv):
+            while True:
+                try:
+                    conn, _ = srv.accept()
+                    serial_conns.append(conn)
+                except Exception:
+                    break
+
+        threading.Thread(target=serial_accept_loop, args=(serial_server,), daemon=True).start()
+    except Exception as exc:
+        log({"event": "serial-bind-error", "error": str(exc)})
+if vsock_path and not initial_mode.get("skip_vsock"):
+    try:
+        if os.path.exists(vsock_path):
+            os.unlink(vsock_path)
+        vsock_server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        vsock_server.bind(vsock_path)
+        vsock_server.listen(8)
+
+        def vsock_accept_loop(srv):
+            while True:
+                try:
+                    conn, _ = srv.accept()
+                    conn.close()
+                except Exception:
+                    break
+
+        threading.Thread(target=vsock_accept_loop, args=(vsock_server,), daemon=True).start()
+        log({"event": "vsock-bound", "path": vsock_path})
+    except Exception as exc:
+        log({"event": "vsock-bind-error", "error": str(exc)})
+
+
+def handle(conn):
+    try:
+        data = b""
+        while b"\r\n\r\n" not in data:
+            chunk = conn.recv(4096)
+            if not chunk:
+                return
+            data += chunk
+        header, rest = data.split(b"\r\n\r\n", 1)
+        lines = header.decode(errors="replace").split("\r\n")
+        parts = lines[0].split(" ", 2)
+        if len(parts) < 2:
+            return
+        method, path = parts[0], parts[1]
+        headers = {}
+        for line in lines[1:]:
+            if ":" in line:
+                key, value = line.split(":", 1)
+                headers[key.strip().lower()] = value.strip()
+        try:
+            content_length = int(headers.get("content-length", "0") or "0")
+        except ValueError:
+            content_length = 0
+        while len(rest) < content_length:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            rest += chunk
+        body = rest[:content_length].decode(errors="replace")
+        request_entry = {
+            "event": "request",
+            "method": method,
+            "path": path,
+            "body": body,
+        }
+        if path == "/api/v1/vm.restore" and method == "PUT":
+            try:
+                restore_body = json.loads(body)
+                source_url = restore_body.get("source_url", "")
+                if isinstance(source_url, str) and source_url.startswith("file://"):
+                    source_path = source_url[len("file://"):]
+                    request_entry["restore_source"] = {
+                        "path": source_path,
+                        "config_exists": os.path.isfile(
+                            os.path.join(source_path, "config.json")
+                        ),
+                        "state_exists": os.path.isfile(
+                            os.path.join(source_path, "state.json")
+                        ),
+                        "memory_ranges_exists": os.path.isfile(
+                            os.path.join(source_path, "memory-ranges")
+                        ),
+                    }
+            except Exception:
+                pass
+        log(request_entry)
+        mode = load_mode()
+        status = 200
+        reason = "OK"
+        resp_body = "{}"
+        if path == "/api/v1/vm.info" and method == "GET":
+            with state_lock:
+                current = state["value"]
+            resp_body = json.dumps({
+                "state": current,
+                "config": {
+                    "net": [],
+                    "disks": [],
+                    "serial": {"file": mode.get("pty_file", "/dev/null")},
+                },
+                "device_tree": {"ioapic0": {"id": "ioapic0", "children": []}},
+            })
+        elif path == "/api/v1/vm.restore" and method == "PUT":
+            if mode.get("symlink_marker_after_restore"):
+                marker_path = os.path.join(vm_dir, "restore-marker.json")
+                marker_target = os.path.join(vm_dir, "marker-target.json")
+                try:
+                    os.symlink(marker_target, marker_path)
+                except FileExistsError:
+                    pass
+            if mode.get("restore_delay"):
+                time.sleep(float(mode.get("restore_delay")))
+            status = int(mode.get("restore_status", 200))
+            if status == 200 or status == 204:
+                with state_lock:
+                    state["value"] = mode.get("restore_state_after", "Paused")
+            else:
+                reason = "Error"
+        elif path == "/api/v1/vm.resume" and method == "PUT":
+            status = int(mode.get("resume_status", 200))
+            if status == 200 or status == 204:
+                with state_lock:
+                    state["value"] = mode.get("resume_state_after", "Running")
+            else:
+                reason = "Error"
+        elif path == "/api/v1/vm.boot" and method == "PUT":
+            status = int(mode.get("boot_status", 200))
+            if status == 200 or status == 204:
+                with state_lock:
+                    state["value"] = mode.get("boot_state_after", "Running")
+            else:
+                reason = "Error"
+        elif path == "/api/v1/vm.create" and method == "PUT":
+            status = int(mode.get("create_status", 200))
+            if status == 200 or status == 204:
+                with state_lock:
+                    state["value"] = "Created"
+            else:
+                reason = "Error"
+        elif path.endswith("/vmm.shutdown"):
+            status = int(mode.get("shutdown_status", 200))
+            if status != 200 and status != 204:
+                reason = "Error"
+            elif mode.get("exit_on_shutdown", True):
+                def delayed_exit():
+                    time.sleep(0.05)
+                    os._exit(0)
+                threading.Thread(target=delayed_exit, daemon=True).start()
+        else:
+            status = 404
+            reason = "Not Found"
+        payload = resp_body.encode()
+        response = (
+            "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n"
+            % (status, reason, len(payload))
+        ).encode() + payload
+        conn.sendall(response)
+        if path == "/api/v1/vm.restore" and mode.get("exit_after_restore"):
+            os._exit(0)
+    except Exception as exc:
+        log({"event": "handler-error", "error": str(exc)})
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+while True:
+    try:
+        conn, _ = server.accept()
+    except Exception as exc:
+        log({"event": "accept-error", "error": str(exc)})
+        break
+    threading.Thread(target=handle, args=(conn,), daemon=True).start()
+"##;
+
+    fn write_fake_ch_binary(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = dir.join("cloud-hypervisor");
+        std::fs::write(&bin, FAKE_CH_SCRIPT).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    }
+
+    struct RestoreFixture {
+        _dir: tempfile::TempDir,
+        runtime_root: PathBuf,
+        vm_dir: PathBuf,
+        snapshot_dir: PathBuf,
+        adapter: ProcessCloudHypervisorAdapter,
+        bin: PathBuf,
+    }
+
+    fn restore_config(vm_dir: &Path, serial_socket: bool) -> serde_json::Value {
+        let serial = if serial_socket {
+            serde_json::json!({
+                "mode": "Socket",
+                "socket": vm_dir.join("serial.sock").to_string_lossy(),
+            })
+        } else {
+            serde_json::json!({ "mode": "Off" })
+        };
+        serde_json::json!({
+            "cpus": { "boot_vcpus": 1, "max_vcpus": 1 },
+            "memory": { "size": 1024 },
+            "payload": { "kernel": "/kernel" },
+            "disks": [],
+            "net": [],
+            "serial": serial,
+            "console": { "mode": "Off" },
+        })
+    }
+
+    async fn restore_fixture(vm_id: &str, serial_socket: bool) -> RestoreFixture {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let runtime_root = base.join("runtime");
+        let vm_dir = runtime_root.join("vms").join(vm_id);
+        let snapshot_dir = vm_dir.join("snapshots").join("snap-1");
+        std::fs::create_dir_all(&snapshot_dir).unwrap();
+        let bin = write_fake_ch_binary(&base);
+        let adapter = ProcessCloudHypervisorAdapter::new(bin.clone());
+        adapter.adopt_running_vms(&runtime_root).await.unwrap();
+        let config = restore_config(&vm_dir, serial_socket);
+        std::fs::write(
+            vm_config_file(&vm_dir),
+            serde_json::to_vec(&config).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            snapshot_dir.join("config.json"),
+            serde_json::to_vec(&config).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(snapshot_dir.join("state.json"), br#"{"vcpus":{}}"#).unwrap();
+        std::fs::write(snapshot_dir.join("memory-ranges"), b"").unwrap();
+        RestoreFixture {
+            _dir: dir,
+            runtime_root,
+            vm_dir,
+            snapshot_dir,
+            adapter,
+            bin,
+        }
+    }
+
+    fn canonical_snapshot_text(fixture: &RestoreFixture) -> String {
+        std::fs::canonicalize(&fixture.snapshot_dir)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn assert_staged_source_url(source_url: &str, vm_dir: &Path, canonical: &str) -> String {
+        let staged = source_url
+            .strip_prefix("file://")
+            .unwrap_or_else(|| panic!("source_url must be file:// URL, got {source_url:?}"));
+        assert_ne!(
+            staged, canonical,
+            "VMM must read the private staged copy, never the canonical snapshot dir"
+        );
+        let path = Path::new(staged);
+        let canonical_vm_dir = std::fs::canonicalize(vm_dir).unwrap();
+        assert_eq!(
+            path.parent(),
+            Some(canonical_vm_dir.as_path()),
+            "staging dir must live directly under the vm runtime dir"
+        );
+        let name = path.file_name().unwrap().to_str().unwrap();
+        assert!(
+            name.starts_with(".restore-staging-"),
+            "unexpected staging directory name {name:?}"
+        );
+        staged.to_string()
+    }
+
+    fn staging_entries(vm_dir: &Path) -> Vec<String> {
+        std::fs::read_dir(vm_dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".restore-staging-"))
+            .collect()
+    }
+
+    fn rewrite_restore_configs(
+        fixture: &RestoreFixture,
+        mutate: impl FnOnce(&mut serde_json::Value),
+    ) {
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(vm_config_file(&fixture.vm_dir)).unwrap())
+                .unwrap();
+        mutate(&mut config);
+        let bytes = serde_json::to_vec(&config).unwrap();
+        std::fs::write(vm_config_file(&fixture.vm_dir), &bytes).unwrap();
+        std::fs::write(fixture.snapshot_dir.join("config.json"), &bytes).unwrap();
+    }
+
+    fn write_fake_mode(vm_dir: &Path, mode: serde_json::Value) {
+        std::fs::write(
+            vm_dir.join("fake-ch-mode.json"),
+            serde_json::to_vec(&mode).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn fake_log_entries(vm_dir: &Path) -> Vec<serde_json::Value> {
+        let raw = std::fs::read_to_string(vm_dir.join("fake-ch-requests.log")).unwrap_or_default();
+        raw.lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .collect()
+    }
+
+    fn fake_requests(vm_dir: &Path) -> Vec<(String, String, String)> {
+        fake_log_entries(vm_dir)
+            .into_iter()
+            .filter(|entry| entry.get("event").and_then(|e| e.as_str()) == Some("request"))
+            .map(|entry| {
+                (
+                    entry["method"].as_str().unwrap_or("").to_string(),
+                    entry["path"].as_str().unwrap_or("").to_string(),
+                    entry["body"].as_str().unwrap_or("").to_string(),
+                )
+            })
+            .collect()
+    }
+
+    fn fake_started_pids(vm_dir: &Path) -> Vec<u32> {
+        fake_log_entries(vm_dir)
+            .into_iter()
+            .filter(|entry| entry.get("event").and_then(|e| e.as_str()) == Some("started"))
+            .filter_map(|entry| entry.get("pid").and_then(|p| p.as_u64()))
+            .map(|pid| pid as u32)
+            .collect()
+    }
+
+    async fn wait_for_fake_socket(socket: &Path) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if tokio::net::UnixStream::connect(socket).await.is_ok() {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "fake CH socket {} never came up",
+                socket.display()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn spawn_external_fake_ch(fixture: &RestoreFixture) -> tokio::process::Child {
+        let socket = super::vm_api_socket(&fixture.vm_dir);
+        let child = tokio::process::Command::new(&fixture.bin)
+            .arg("--no-shutdown")
+            .arg("--api-socket")
+            .arg(&socket)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        wait_for_fake_socket(&socket).await;
+        child
+    }
+
+    async fn cleanup_adapter_vm(adapter: &ProcessCloudHypervisorAdapter, vm_id: &str) {
+        let proc = adapter.vms.write().await.remove(vm_id);
+        if let Some(proc) = proc {
+            match proc.child {
+                VmmChild::Owned(mut child) => {
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                }
+                VmmChild::Adopted(pid) => {
+                    let _ = nix::sys::signal::kill(
+                        nix::unistd::Pid::from_raw(pid as i32),
+                        nix::sys::signal::Signal::SIGKILL,
+                    );
+                }
+                VmmChild::Dead => {}
+            }
+        }
+    }
+
+    fn write_restore_marker(
+        vm_dir: &Path,
+        phase: crate::restore_marker::RestorePhase,
+        snapshot_path: &str,
+    ) {
+        crate::restore_marker::write_marker(
+            vm_dir,
+            &crate::restore_marker::RestoreMarker {
+                phase,
+                snapshot_path: snapshot_path.to_string(),
+            },
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn restore_snapshot_fresh_spawns_restores_paused_and_registers_owned_child() {
+        let fixture = restore_fixture("vm-fresh-happy", false).await;
+        let canonical = canonical_snapshot_text(&fixture);
+        let config_before = std::fs::read(vm_config_file(&fixture.vm_dir)).unwrap();
+
+        let result = fixture
+            .adapter
+            .restore_snapshot_fresh("vm-fresh-happy", &canonical, Some("op-fresh"))
+            .await;
+        let cleanup_id = "vm-fresh-happy";
+        assert!(result.is_ok(), "fresh restore must succeed: {result:?}");
+
+        // The exact restore request, and never vm.create/vm.boot/vm.resume.
+        let requests = fake_requests(&fixture.vm_dir);
+        let restore_requests: Vec<_> = requests
+            .iter()
+            .filter(|(_, path, _)| path == "/api/v1/vm.restore")
+            .collect();
+        assert_eq!(
+            restore_requests.len(),
+            1,
+            "exactly one vm.restore expected: {requests:?}"
+        );
+        let (method, _, body) = restore_requests[0];
+        assert_eq!(method, "PUT");
+        let body_json: serde_json::Value = serde_json::from_str(body).unwrap();
+        let staged = assert_staged_source_url(
+            body_json["source_url"].as_str().unwrap(),
+            &fixture.vm_dir,
+            &canonical,
+        );
+        assert_eq!(body_json["resume"], false);
+        let restore_entry = fake_log_entries(&fixture.vm_dir)
+            .into_iter()
+            .find(|entry| {
+                entry.get("event").and_then(|e| e.as_str()) == Some("request")
+                    && entry.get("path").and_then(|p| p.as_str()) == Some("/api/v1/vm.restore")
+            })
+            .expect("restore request entry");
+        let source = &restore_entry["restore_source"];
+        assert_eq!(source["path"], staged);
+        assert_eq!(source["config_exists"], true);
+        assert_eq!(source["state_exists"], true);
+        assert_eq!(source["memory_ranges_exists"], true);
+        assert!(
+            !requests
+                .iter()
+                .any(|(_, path, _)| path.contains("vm.create")
+                    || path.contains("vm.boot")
+                    || path.contains("vm.resume")),
+            "fresh restore must never create/boot/resume: {requests:?}"
+        );
+
+        assert_eq!(
+            crate::restore_marker::read_marker(&fixture.vm_dir).unwrap(),
+            Some(crate::restore_marker::RestoreMarker {
+                phase: crate::restore_marker::RestorePhase::RestoredPaused,
+                snapshot_path: canonical.clone(),
+            })
+        );
+        assert_eq!(
+            std::fs::read(vm_config_file(&fixture.vm_dir)).unwrap(),
+            config_before,
+            "restore must never overwrite the authorized vm-config.json"
+        );
+        assert!(
+            staging_entries(&fixture.vm_dir).is_empty(),
+            "private staging copy must be removed after restore completes"
+        );
+        let pid_text = std::fs::read_to_string(vm_pid_file(&fixture.vm_dir)).unwrap();
+        let pid: u32 = pid_text.trim().parse().unwrap();
+        assert_eq!(fake_started_pids(&fixture.vm_dir), vec![pid]);
+        {
+            let vms = fixture.adapter.vms.read().await;
+            let proc = vms
+                .get("vm-fresh-happy")
+                .expect("fresh restore must register the VMM");
+            assert!(matches!(proc.child, VmmChild::Owned(_)));
+            assert_eq!(proc.api_socket, super::vm_api_socket(&fixture.vm_dir));
+        }
+        assert_eq!(
+            fixture
+                .adapter
+                .vm_info("vm-fresh-happy")
+                .await
+                .unwrap()
+                .state,
+            "Paused"
+        );
+
+        cleanup_adapter_vm(&fixture.adapter, cleanup_id).await;
+        assert!(!super::pid_exists(pid), "cleanup reaps the fake VMM");
+    }
+
+    #[tokio::test]
+    async fn restore_snapshot_fresh_acquires_socket_console_when_configured() {
+        let fixture = restore_fixture("vm-fresh-socket", true).await;
+        let canonical = canonical_snapshot_text(&fixture);
+        let result = fixture
+            .adapter
+            .restore_snapshot_fresh("vm-fresh-socket", &canonical, Some("op-socket"))
+            .await;
+        assert!(
+            result.is_ok(),
+            "socket-console fresh restore must connect and succeed: {result:?}"
+        );
+        assert_eq!(
+            crate::restore_marker::read_marker(&fixture.vm_dir).unwrap(),
+            Some(crate::restore_marker::RestoreMarker {
+                phase: crate::restore_marker::RestorePhase::RestoredPaused,
+                snapshot_path: canonical,
+            })
+        );
+        {
+            let vms = fixture.adapter.vms.read().await;
+            let proc = vms.get("vm-fresh-socket").unwrap();
+            assert!(matches!(proc.child, VmmChild::Owned(_)));
+            assert!(matches!(
+                proc.serial_transport,
+                SerialTransport::Socket(ref path) if path == &fixture.vm_dir.join("serial.sock")
+            ));
+        }
+        cleanup_adapter_vm(&fixture.adapter, "vm-fresh-socket").await;
+    }
+
+    #[tokio::test]
+    async fn restore_snapshot_fresh_refuses_live_untracked_vmm_before_side_effects() {
+        let fixture = restore_fixture("vm-fresh-live", false).await;
+        let canonical = canonical_snapshot_text(&fixture);
+        let mut live = spawn_external_fake_ch(&fixture).await;
+        let live_pid = live.id().unwrap();
+        let config_before = std::fs::read(vm_config_file(&fixture.vm_dir)).unwrap();
+
+        let result = fixture
+            .adapter
+            .restore_snapshot_fresh("vm-fresh-live", &canonical, Some("op-live"))
+            .await;
+        match result {
+            Err(ChvError::Precondition { code, .. }) => {
+                assert_eq!(code, "RESTORE_VMM_ALREADY_RUNNING")
+            }
+            other => panic!("live VMM must fail closed as Precondition, got {other:?}"),
+        }
+        assert_eq!(
+            fake_started_pids(&fixture.vm_dir),
+            vec![live_pid],
+            "no second VMM may be spawned"
+        );
+        assert!(
+            fake_requests(&fixture.vm_dir).is_empty(),
+            "no restore request may be sent over the existing live VMM"
+        );
+        assert_eq!(
+            crate::restore_marker::read_marker(&fixture.vm_dir).unwrap(),
+            None,
+            "no restored_paused marker after a refusal"
+        );
+        assert_eq!(
+            std::fs::read(vm_config_file(&fixture.vm_dir)).unwrap(),
+            config_before
+        );
+        assert!(super::pid_exists(live_pid), "live VMM must be untouched");
+        assert!(
+            fixture.adapter.vms.read().await.is_empty(),
+            "refusal must not register anything"
+        );
+
+        let _ = live.kill().await;
+        let _ = live.wait().await;
+    }
+
+    #[tokio::test]
+    async fn restore_snapshot_fresh_requires_runtime_root_and_authorized_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let bin = write_fake_ch_binary(&base);
+        let adapter = ProcessCloudHypervisorAdapter::new(bin);
+        let snapshot = base.join("snap-1");
+        std::fs::create_dir_all(&snapshot).unwrap();
+        let result = adapter
+            .restore_snapshot_fresh("vm-no-root", &snapshot.to_string_lossy(), Some("op"))
+            .await;
+        match result {
+            Err(ChvError::Precondition { code, .. }) => {
+                assert_eq!(code, "RESTORE_RUNTIME_ROOT_UNAVAILABLE")
+            }
+            other => panic!("missing vms_root must fail closed, got {other:?}"),
+        }
+
+        let fixture = restore_fixture("vm-fresh-config", false).await;
+        let canonical = canonical_snapshot_text(&fixture);
+        std::fs::remove_file(vm_config_file(&fixture.vm_dir)).unwrap();
+        let result = fixture
+            .adapter
+            .restore_snapshot_fresh("vm-fresh-config", &canonical, Some("op"))
+            .await;
+        match result {
+            Err(ChvError::Precondition { code, .. }) => assert_eq!(code, "RESTORE_CONFIG_INVALID"),
+            other => panic!("missing persisted config must fail closed, got {other:?}"),
+        }
+        assert!(fake_started_pids(&fixture.vm_dir).is_empty());
+        assert!(fake_requests(&fixture.vm_dir).is_empty());
+        assert_eq!(
+            crate::restore_marker::read_marker(&fixture.vm_dir).unwrap(),
+            None
+        );
+
+        // A mismatched snapshot config is rejected before any spawn.
+        let fixture = restore_fixture("vm-fresh-tampered", false).await;
+        let canonical = canonical_snapshot_text(&fixture);
+        let mut snapshot_config: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(fixture.snapshot_dir.join("config.json")).unwrap(),
+        )
+        .unwrap();
+        snapshot_config["disks"] =
+            serde_json::json!([{ "path": "/var/lib/chv/vms/other/disk.img" }]);
+        std::fs::write(
+            fixture.snapshot_dir.join("config.json"),
+            serde_json::to_vec(&snapshot_config).unwrap(),
+        )
+        .unwrap();
+        let result = fixture
+            .adapter
+            .restore_snapshot_fresh("vm-fresh-tampered", &canonical, Some("op"))
+            .await;
+        assert!(
+            matches!(result, Err(ChvError::InvalidArgument { .. })),
+            "tampered snapshot config must be refused as InvalidArgument, got {result:?}"
+        );
+        assert!(fake_started_pids(&fixture.vm_dir).is_empty());
+        assert!(fake_requests(&fixture.vm_dir).is_empty());
+        assert_eq!(
+            crate::restore_marker::read_marker(&fixture.vm_dir).unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_snapshot_fresh_failure_tears_down_child_socket_and_pidfile() {
+        let fixture = restore_fixture("vm-fresh-fail", false).await;
+        let canonical = canonical_snapshot_text(&fixture);
+        write_fake_mode(
+            &fixture.vm_dir,
+            serde_json::json!({ "restore_status": 500 }),
+        );
+
+        let result = fixture
+            .adapter
+            .restore_snapshot_fresh("vm-fresh-fail", &canonical, Some("op"))
+            .await;
+        assert!(
+            matches!(result, Err(ChvError::Internal { .. })),
+            "vm.restore 500 must fail as Internal, got {result:?}"
+        );
+        let started = fake_started_pids(&fixture.vm_dir);
+        assert_eq!(started.len(), 1, "fresh child was spawned once");
+        for pid in started {
+            assert!(
+                !super::pid_exists(pid),
+                "failed fresh restore must kill and reap child pid {pid}"
+            );
+        }
+        assert!(!super::vm_api_socket(&fixture.vm_dir).exists());
+        assert!(!vm_pid_file(&fixture.vm_dir).exists());
+        assert!(
+            fixture.adapter.vms.read().await.is_empty(),
+            "failed restore must not register a VMM"
+        );
+        assert_eq!(
+            crate::restore_marker::read_marker(&fixture.vm_dir).unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_snapshot_fresh_refuses_unexpected_restored_state_and_tears_down() {
+        let fixture = restore_fixture("vm-fresh-running", false).await;
+        let canonical = canonical_snapshot_text(&fixture);
+        write_fake_mode(
+            &fixture.vm_dir,
+            serde_json::json!({ "restore_state_after": "Running" }),
+        );
+
+        let result = fixture
+            .adapter
+            .restore_snapshot_fresh("vm-fresh-running", &canonical, Some("op"))
+            .await;
+        match result {
+            Err(ChvError::Precondition { code, .. }) => {
+                assert_eq!(code, "RESTORE_STATE_UNEXPECTED")
+            }
+            other => panic!("restored Running state must fail closed, got {other:?}"),
+        }
+        for pid in fake_started_pids(&fixture.vm_dir) {
+            assert!(!super::pid_exists(pid), "child pid {pid} must be reaped");
+        }
+        assert!(!super::vm_api_socket(&fixture.vm_dir).exists());
+        assert!(!vm_pid_file(&fixture.vm_dir).exists());
+        assert!(fixture.adapter.vms.read().await.is_empty());
+        assert_eq!(
+            crate::restore_marker::read_marker(&fixture.vm_dir).unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_snapshot_fresh_console_failure_kills_tears_down_and_does_not_register() {
+        let fixture = restore_fixture("vm-fresh-console-fail", true).await;
+        let canonical = canonical_snapshot_text(&fixture);
+        write_fake_mode(&fixture.vm_dir, serde_json::json!({ "skip_serial": true }));
+
+        let result = fixture
+            .adapter
+            .restore_snapshot_fresh("vm-fresh-console-fail", &canonical, Some("op"))
+            .await;
+        assert!(
+            matches!(result, Err(ChvError::Io { .. })),
+            "missing serial listener must fail the fresh restore, got {result:?}"
+        );
+        for pid in fake_started_pids(&fixture.vm_dir) {
+            assert!(!super::pid_exists(pid), "child pid {pid} must be reaped");
+        }
+        assert!(!super::vm_api_socket(&fixture.vm_dir).exists());
+        assert!(!fixture.vm_dir.join("serial.sock").exists());
+        assert!(!vm_pid_file(&fixture.vm_dir).exists());
+        assert!(fixture.adapter.vms.read().await.is_empty());
+        assert_eq!(
+            crate::restore_marker::read_marker(&fixture.vm_dir).unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_snapshot_fresh_marker_write_failure_tears_down_child_fail_closed() {
+        let fixture = restore_fixture("vm-fresh-marker-fail", false).await;
+        let canonical = canonical_snapshot_text(&fixture);
+        let target = fixture.vm_dir.join("marker-target.json");
+        std::fs::write(&target, b"untouched").unwrap();
+        write_fake_mode(
+            &fixture.vm_dir,
+            serde_json::json!({ "symlink_marker_after_restore": true }),
+        );
+
+        let result = fixture
+            .adapter
+            .restore_snapshot_fresh("vm-fresh-marker-fail", &canonical, Some("op"))
+            .await;
+        match result {
+            Err(ChvError::Precondition { code, .. }) => assert_eq!(code, "RESTORE_MARKER_INVALID"),
+            other => panic!("marker write failure must fail closed, got {other:?}"),
+        }
+        let started = fake_started_pids(&fixture.vm_dir);
+        assert_eq!(
+            started.len(),
+            1,
+            "fresh child was spawned before marker write"
+        );
+        for pid in started {
+            assert!(!super::pid_exists(pid), "child pid {pid} must be reaped");
+        }
+        assert_eq!(
+            fake_requests(&fixture.vm_dir)
+                .iter()
+                .filter(|(_, path, _)| path == "/api/v1/vm.restore")
+                .count(),
+            1,
+            "restore must have been sent before the marker write failed"
+        );
+        assert!(!super::vm_api_socket(&fixture.vm_dir).exists());
+        assert!(!vm_pid_file(&fixture.vm_dir).exists());
+        assert!(staging_entries(&fixture.vm_dir).is_empty());
+        assert!(fixture.adapter.vms.read().await.is_empty());
+        assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+        assert!(
+            std::fs::symlink_metadata(crate::restore_marker::marker_path(&fixture.vm_dir))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "fail-closed rollback must not follow or overwrite the planted symlink"
+        );
+        assert!(crate::restore_marker::read_marker(&fixture.vm_dir).is_err());
+    }
+
+    #[tokio::test]
+    async fn restore_snapshot_fresh_rejects_unexpected_created_state_and_tears_down() {
+        let fixture = restore_fixture("vm-fresh-created", false).await;
+        let canonical = canonical_snapshot_text(&fixture);
+        write_fake_mode(
+            &fixture.vm_dir,
+            serde_json::json!({ "restore_state_after": "Created" }),
+        );
+
+        let result = fixture
+            .adapter
+            .restore_snapshot_fresh("vm-fresh-created", &canonical, Some("op"))
+            .await;
+        match result {
+            Err(ChvError::Precondition { code, .. }) => {
+                assert_eq!(code, "RESTORE_STATE_UNEXPECTED")
+            }
+            other => panic!("restored Created state must fail closed, got {other:?}"),
+        }
+        for pid in fake_started_pids(&fixture.vm_dir) {
+            assert!(!super::pid_exists(pid), "child pid {pid} must be reaped");
+        }
+        assert!(!super::vm_api_socket(&fixture.vm_dir).exists());
+        assert!(!vm_pid_file(&fixture.vm_dir).exists());
+        assert!(staging_entries(&fixture.vm_dir).is_empty());
+        assert!(fixture.adapter.vms.read().await.is_empty());
+        assert_eq!(
+            crate::restore_marker::read_marker(&fixture.vm_dir).unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_snapshot_fresh_rejects_invalid_existing_marker_before_spawn() {
+        let fixture = restore_fixture("vm-fresh-bad-marker", false).await;
+        let canonical = canonical_snapshot_text(&fixture);
+        let marker_path = crate::restore_marker::marker_path(&fixture.vm_dir);
+
+        // Mismatched snapshot path is refused before any spawn.
+        let other_path = fixture
+            .vm_dir
+            .join("snapshots")
+            .join("snap-2")
+            .to_string_lossy()
+            .into_owned();
+        write_restore_marker(
+            &fixture.vm_dir,
+            crate::restore_marker::RestorePhase::RestoreIntent,
+            &other_path,
+        );
+        let result = fixture
+            .adapter
+            .restore_snapshot_fresh("vm-fresh-bad-marker", &canonical, Some("op"))
+            .await;
+        match result {
+            Err(ChvError::Precondition { code, .. }) => assert_eq!(code, "RESTORE_MARKER_INVALID"),
+            other => panic!("mismatched marker path must fail closed, got {other:?}"),
+        }
+        assert!(fake_started_pids(&fixture.vm_dir).is_empty());
+        assert!(fake_requests(&fixture.vm_dir).is_empty());
+        assert!(fixture.adapter.vms.read().await.is_empty());
+
+        // A resuming marker is never overwritten by a fresh restore.
+        write_restore_marker(
+            &fixture.vm_dir,
+            crate::restore_marker::RestorePhase::Resuming,
+            &canonical,
+        );
+        let result = fixture
+            .adapter
+            .restore_snapshot_fresh("vm-fresh-bad-marker", &canonical, Some("op"))
+            .await;
+        match result {
+            Err(ChvError::Precondition { code, .. }) => assert_eq!(code, "RESTORE_MARKER_INVALID"),
+            other => panic!("resuming marker must fail closed, got {other:?}"),
+        }
+        assert!(fake_started_pids(&fixture.vm_dir).is_empty());
+        assert!(fixture.adapter.vms.read().await.is_empty());
+
+        // A malformed marker fails closed before spawn.
+        std::fs::write(&marker_path, b"not-json").unwrap();
+        let result = fixture
+            .adapter
+            .restore_snapshot_fresh("vm-fresh-bad-marker", &canonical, Some("op"))
+            .await;
+        match result {
+            Err(ChvError::Precondition { code, .. }) => assert_eq!(code, "RESTORE_MARKER_INVALID"),
+            other => panic!("malformed marker must fail closed, got {other:?}"),
+        }
+        assert!(fake_started_pids(&fixture.vm_dir).is_empty());
+        assert!(fixture.adapter.vms.read().await.is_empty());
+        assert_eq!(std::fs::read_to_string(&marker_path).unwrap(), "not-json");
+    }
+
+    #[tokio::test]
+    async fn restore_snapshot_fresh_custom_nested_serial_and_vsock_paths_used_and_cleaned_up() {
+        // Success path: custom nested serial socket is used by the console
+        // transport and the vsock socket is bound at the persisted path.
+        let fixture = restore_fixture("vm-fresh-custom-ok", true).await;
+        let custom_dir = fixture.vm_dir.join("custom").join("run");
+        std::fs::create_dir_all(&custom_dir).unwrap();
+        let serial_path = custom_dir.join("serial.sock");
+        let vsock_path = custom_dir.join("vsock.sock");
+        let serial_path_str = serial_path.to_string_lossy().into_owned();
+        let vsock_path_str = vsock_path.to_string_lossy().into_owned();
+        rewrite_restore_configs(&fixture, |config| {
+            config["serial"] = serde_json::json!({
+                "mode": "Socket",
+                "socket": serial_path_str,
+            });
+            config["vsock"] = serde_json::json!({
+                "cid": 3,
+                "socket": vsock_path_str,
+            });
+        });
+        let canonical = canonical_snapshot_text(&fixture);
+        let result = fixture
+            .adapter
+            .restore_snapshot_fresh("vm-fresh-custom-ok", &canonical, Some("op"))
+            .await;
+        assert!(
+            result.is_ok(),
+            "custom nested socket fresh restore must succeed: {result:?}"
+        );
+        assert!(
+            serial_path.exists(),
+            "fake CH must bind the custom serial socket"
+        );
+        assert!(
+            vsock_path.exists(),
+            "fake CH must bind the custom vsock socket"
+        );
+        {
+            let vms = fixture.adapter.vms.read().await;
+            let proc = vms.get("vm-fresh-custom-ok").unwrap();
+            assert!(
+                matches!(
+                    proc.serial_transport,
+                    SerialTransport::Socket(ref path) if path == &serial_path
+                ),
+                "adapter must connect to the persisted custom serial socket path"
+            );
+        }
+        assert!(staging_entries(&fixture.vm_dir).is_empty());
+        cleanup_adapter_vm(&fixture.adapter, "vm-fresh-custom-ok").await;
+
+        // Failure path: the cleanup guard removes exactly both custom socket
+        // files plus the api socket and pidfile.
+        let fixture = restore_fixture("vm-fresh-custom-fail", true).await;
+        let custom_dir = fixture.vm_dir.join("custom").join("run");
+        std::fs::create_dir_all(&custom_dir).unwrap();
+        let serial_path = custom_dir.join("serial.sock");
+        let vsock_path = custom_dir.join("vsock.sock");
+        let serial_path_str = serial_path.to_string_lossy().into_owned();
+        let vsock_path_str = vsock_path.to_string_lossy().into_owned();
+        rewrite_restore_configs(&fixture, |config| {
+            config["serial"] = serde_json::json!({
+                "mode": "Socket",
+                "socket": serial_path_str,
+            });
+            config["vsock"] = serde_json::json!({
+                "cid": 3,
+                "socket": vsock_path_str,
+            });
+        });
+        std::fs::write(&serial_path, b"stale serial socket").unwrap();
+        std::fs::write(&vsock_path, b"stale vsock socket").unwrap();
+        write_fake_mode(
+            &fixture.vm_dir,
+            serde_json::json!({ "restore_status": 500 }),
+        );
+        let canonical = canonical_snapshot_text(&fixture);
+        let result = fixture
+            .adapter
+            .restore_snapshot_fresh("vm-fresh-custom-fail", &canonical, Some("op"))
+            .await;
+        assert!(
+            matches!(result, Err(ChvError::Internal { .. })),
+            "got {result:?}"
+        );
+        for pid in fake_started_pids(&fixture.vm_dir) {
+            assert!(!super::pid_exists(pid), "child pid {pid} must be reaped");
+        }
+        assert!(!super::vm_api_socket(&fixture.vm_dir).exists());
+        assert!(
+            !serial_path.exists(),
+            "custom serial socket must be cleaned up"
+        );
+        assert!(
+            !vsock_path.exists(),
+            "custom vsock socket must be cleaned up"
+        );
+        assert!(!vm_pid_file(&fixture.vm_dir).exists());
+        assert!(staging_entries(&fixture.vm_dir).is_empty());
+        assert!(fixture.adapter.vms.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn restore_snapshot_fresh_cancellation_tears_down_child_artifacts_and_staging() {
+        let fixture = restore_fixture("vm-fresh-cancel", false).await;
+        let canonical = canonical_snapshot_text(&fixture);
+        write_restore_marker(
+            &fixture.vm_dir,
+            crate::restore_marker::RestorePhase::RestoreIntent,
+            &canonical,
+        );
+        write_fake_mode(&fixture.vm_dir, serde_json::json!({ "restore_delay": 10 }));
+        let mut future = Box::pin(fixture.adapter.restore_snapshot_fresh(
+            "vm-fresh-cancel",
+            &canonical,
+            Some("op-cancel"),
+        ));
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            tokio::select! {
+                result = &mut future => {
+                    panic!("restore future should still be in vm.restore, got {result:?}");
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+            }
+            if fake_requests(&fixture.vm_dir)
+                .iter()
+                .any(|(method, path, _)| method == "PUT" && path == "/api/v1/vm.restore")
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "restore request never reached fake CH"
+            );
+        }
+        let started = fake_started_pids(&fixture.vm_dir);
+        assert_eq!(
+            started.len(),
+            1,
+            "child must be running before cancellation"
+        );
+        assert!(
+            !staging_entries(&fixture.vm_dir).is_empty(),
+            "staging copy exists while vm.restore is in flight"
+        );
+
+        drop(future);
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while super::pid_exists(started[0]) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "cancelled fresh restore child pid {} must be killed and reaped",
+                started[0]
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(!super::vm_api_socket(&fixture.vm_dir).exists());
+        assert!(!vm_pid_file(&fixture.vm_dir).exists());
+        assert!(staging_entries(&fixture.vm_dir).is_empty());
+        assert!(fixture.adapter.vms.read().await.is_empty());
+        assert_eq!(
+            crate::restore_marker::read_marker(&fixture.vm_dir).unwrap(),
+            Some(crate::restore_marker::RestoreMarker {
+                phase: crate::restore_marker::RestorePhase::RestoreIntent,
+                snapshot_path: canonical,
+            }),
+            "cancellation must roll the durable marker back to restore_intent"
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_snapshot_fresh_retires_stale_tracked_console_generation() {
+        let fixture = restore_fixture("vm-fresh-retire", false).await;
+        let canonical = canonical_snapshot_text(&fixture);
+        let (fanout, log_rx) = super::ConsoleFanout::new(Vec::new());
+        super::ProcessCloudHypervisorAdapter::spawn_console_log_writer(
+            "vm-fresh-retire",
+            log_rx,
+            super::vm_console_log(&fixture.vm_dir),
+            super::ConsoleLogMode::Append,
+            fanout.current_generation_handle(),
+        );
+        let console_io: std::os::fd::OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
+        let mut dead = tokio::process::Command::new("true").spawn().unwrap();
+        let _ = dead.wait().await;
+        fixture.adapter.vms.write().await.insert(
+            "vm-fresh-retire".to_string(),
+            super::VmProcess {
+                api_socket: super::vm_api_socket(&fixture.vm_dir),
+                child: super::VmmChild::Owned(dead),
+                console_io,
+                serial_transport: super::SerialTransport::Pty,
+                console_fanout: fanout.clone(),
+                broadcaster: super::BroadcasterLifecycle::exited(),
+                cpu_ticks: chv_monitoring_core::CounterState::new(),
+                last_cpu_at: None,
+                boot_watermark: std::sync::atomic::AtomicU64::new(0),
+            },
+        );
+
+        let result = fixture
+            .adapter
+            .restore_snapshot_fresh("vm-fresh-retire", &canonical, Some("op-retire"))
+            .await;
+        assert!(
+            result.is_ok(),
+            "fresh restore over a dead tracked generation must retire it and succeed: {result:?}"
+        );
+        assert!(
+            fanout.is_retired(),
+            "the stale tracked console generation must be retired before restore"
+        );
+        {
+            let vms = fixture.adapter.vms.read().await;
+            let proc = vms.get("vm-fresh-retire").unwrap();
+            assert!(matches!(proc.child, super::VmmChild::Owned(_)));
+            assert!(
+                !proc.console_fanout.is_retired(),
+                "new generation is not retired"
+            );
+        }
+        assert_eq!(
+            crate::restore_marker::read_marker(&fixture.vm_dir).unwrap(),
+            Some(crate::restore_marker::RestoreMarker {
+                phase: crate::restore_marker::RestorePhase::RestoredPaused,
+                snapshot_path: canonical,
+            })
+        );
+        cleanup_adapter_vm(&fixture.adapter, "vm-fresh-retire").await;
+    }
+
+    #[tokio::test]
+    async fn restore_snapshot_fresh_does_not_follow_stderr_log_pidfile_or_console_symlinks() {
+        let fixture = restore_fixture("vm-fresh-nofollow", false).await;
+        let canonical = canonical_snapshot_text(&fixture);
+        let outside = fixture.vm_dir.join("outside-target");
+        let stderr_target = outside.join("stderr-target");
+        let pid_target = outside.join("pid-target");
+        let console_target = outside.join("console-target");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(&stderr_target, b"stderr-untouched").unwrap();
+        std::fs::write(&pid_target, b"pid-untouched").unwrap();
+        std::fs::write(&console_target, b"console-untouched").unwrap();
+        std::os::unix::fs::symlink(
+            &stderr_target,
+            fixture.vm_dir.join("cloud-hypervisor.stderr.log"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&pid_target, vm_pid_file(&fixture.vm_dir)).unwrap();
+        std::os::unix::fs::symlink(&console_target, super::vm_console_log(&fixture.vm_dir))
+            .unwrap();
+
+        let result = fixture
+            .adapter
+            .restore_snapshot_fresh("vm-fresh-nofollow", &canonical, Some("op"))
+            .await;
+        assert!(
+            result.is_ok(),
+            "symlinked runtime logs/pidfile are not followed and restore stays fail-safe: {result:?}"
+        );
+        assert_eq!(std::fs::read(&stderr_target).unwrap(), b"stderr-untouched");
+        assert_eq!(std::fs::read(&pid_target).unwrap(), b"pid-untouched");
+        assert_eq!(
+            std::fs::read(&console_target).unwrap(),
+            b"console-untouched"
+        );
+        let pid_metadata = std::fs::symlink_metadata(vm_pid_file(&fixture.vm_dir)).unwrap();
+        assert!(
+            pid_metadata.file_type().is_file(),
+            "atomic pidfile write replaces the symlink entry with a regular file"
+        );
+        let pid: u32 = std::fs::read_to_string(vm_pid_file(&fixture.vm_dir))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(fake_started_pids(&fixture.vm_dir), vec![pid]);
+        cleanup_adapter_vm(&fixture.adapter, "vm-fresh-nofollow").await;
+    }
+
+    #[tokio::test]
+    async fn restore_snapshot_fresh_rejects_unconfined_paths_before_spawn() {
+        let fixture = restore_fixture("vm-fresh-confined", false).await;
+        let canonical = canonical_snapshot_text(&fixture);
+
+        // Cross-VM absolute snapshot path.
+        let other_vm = fixture.runtime_root.join("vms").join("vm-other");
+        let other_snapshot = other_vm.join("snapshots").join("snap-1");
+        std::fs::create_dir_all(&other_snapshot).unwrap();
+        std::fs::write(
+            other_snapshot.join("config.json"),
+            serde_json::to_vec(&restore_config(&other_vm, false)).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(other_snapshot.join("state.json"), br#"{"vcpus":{}}"#).unwrap();
+        std::fs::write(other_snapshot.join("memory-ranges"), b"").unwrap();
+        let other_canonical = std::fs::canonicalize(&other_snapshot)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        // Traversal path spelling.
+        let traversal = format!(
+            "{}/snapshots/../snapshots/snap-1",
+            std::fs::canonicalize(&fixture.vm_dir)
+                .unwrap()
+                .to_string_lossy()
+        );
+        // Backslash separator spelling.
+        let backslash = format!(r"{}\snap-1", canonical);
+        // Symlinked snapshot directory escaping the root.
+        let outside = fixture
+            .runtime_root
+            .join("vms")
+            .join("vm-fresh-confined")
+            .join("outside-snapshot");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(
+            outside.join("config.json"),
+            std::fs::read(fixture.snapshot_dir.join("config.json")).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(outside.join("state.json"), br#"{"vcpus":{}}"#).unwrap();
+        std::fs::write(outside.join("memory-ranges"), b"").unwrap();
+        let symlink_snapshot = fixture.snapshot_dir.parent().unwrap().join("sym-snap");
+        std::os::unix::fs::symlink(&outside, &symlink_snapshot).unwrap();
+        let symlink_path = symlink_snapshot.to_string_lossy().into_owned();
+
+        for bad in [other_canonical, traversal, backslash, symlink_path] {
+            let result = fixture
+                .adapter
+                .restore_snapshot_fresh("vm-fresh-confined", &bad, Some("op"))
+                .await;
+            assert!(
+                matches!(result, Err(ChvError::InvalidArgument { .. })),
+                "unconfined snapshot path {bad:?} must be InvalidArgument, got {result:?}"
+            );
+        }
+        assert!(
+            fake_started_pids(&fixture.vm_dir).is_empty(),
+            "no VMM may spawn for unconfined snapshot paths"
+        );
+        assert!(fake_requests(&fixture.vm_dir).is_empty());
+        assert!(fixture.adapter.vms.read().await.is_empty());
+        assert!(staging_entries(&fixture.vm_dir).is_empty());
+
+        // Non-regular artifact inside an otherwise confined snapshot dir.
+        let target = fixture.vm_dir.join("outside-state.json");
+        std::fs::write(&target, b"{}").unwrap();
+        std::fs::remove_file(fixture.snapshot_dir.join("state.json")).unwrap();
+        std::os::unix::fs::symlink(&target, fixture.snapshot_dir.join("state.json")).unwrap();
+        let result = fixture
+            .adapter
+            .restore_snapshot_fresh("vm-fresh-confined", &canonical, Some("op"))
+            .await;
+        assert!(
+            matches!(result, Err(ChvError::InvalidArgument { .. })),
+            "symlinked snapshot artifact must be InvalidArgument, got {result:?}"
+        );
+        assert!(fake_started_pids(&fixture.vm_dir).is_empty());
+        assert!(fixture.adapter.vms.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn restore_marker_rollback_restores_previous_marker_or_clears() {
+        let fixture = restore_fixture("vm-marker-rollback", false).await;
+        let canonical = canonical_snapshot_text(&fixture);
+        let previous = crate::restore_marker::RestoreMarker {
+            phase: crate::restore_marker::RestorePhase::RestoreIntent,
+            snapshot_path: canonical.clone(),
+        };
+        write_restore_marker(
+            &fixture.vm_dir,
+            crate::restore_marker::RestorePhase::RestoredPaused,
+            &canonical,
+        );
+        super::RestoreMarkerRollback {
+            vm_dir: fixture.vm_dir.clone(),
+            previous: Some(previous.clone()),
+        }
+        .apply();
+        assert_eq!(
+            crate::restore_marker::read_marker(&fixture.vm_dir).unwrap(),
+            Some(previous)
+        );
+        super::RestoreMarkerRollback {
+            vm_dir: fixture.vm_dir.clone(),
+            previous: None,
+        }
+        .apply();
+        assert_eq!(
+            crate::restore_marker::read_marker(&fixture.vm_dir).unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn start_vm_resumes_restored_paused_live_vmm_and_clears_marker() {
+        let fixture = restore_fixture("vm-resume-live", false).await;
+        let canonical = canonical_snapshot_text(&fixture);
+        write_restore_marker(
+            &fixture.vm_dir,
+            crate::restore_marker::RestorePhase::RestoredPaused,
+            &canonical,
+        );
+        write_fake_mode(
+            &fixture.vm_dir,
+            serde_json::json!({
+                "initial_state": "Paused",
+                "resume_state_after": "Running"
+            }),
+        );
+        let live = spawn_external_fake_ch(&fixture).await;
+        let live_pid = live.id().unwrap();
+        insert_vm_process(
+            &fixture.adapter,
+            "vm-resume-live",
+            super::vm_api_socket(&fixture.vm_dir),
+            VmmChild::Owned(live),
+        )
+        .await;
+
+        let result = fixture
+            .adapter
+            .start_vm("vm-resume-live", Some("op-resume"))
+            .await;
+        assert!(
+            matches!(result, Ok(BootObservation::Unobservable)),
+            "serial Off resumed restore must report Unobservable: {result:?}"
+        );
+        let requests = fake_requests(&fixture.vm_dir);
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|(method, path, _)| method == "PUT" && path == "/api/v1/vm.resume")
+                .count(),
+            1,
+            "exactly one vm.resume expected: {requests:?}"
+        );
+        assert!(
+            !requests
+                .iter()
+                .any(|(_, path, _)| path.contains("vm.boot") || path.contains("vm.create")),
+            "restored_paused resume must never boot/create: {requests:?}"
+        );
+        assert_eq!(
+            crate::restore_marker::read_marker(&fixture.vm_dir).unwrap(),
+            None,
+            "successful resume clears the marker"
+        );
+        assert_eq!(
+            fixture
+                .adapter
+                .vm_info("vm-resume-live")
+                .await
+                .unwrap()
+                .state,
+            "Running"
+        );
+        assert!(super::pid_exists(live_pid));
+        cleanup_adapter_vm(&fixture.adapter, "vm-resume-live").await;
+    }
+
+    #[tokio::test]
+    async fn start_vm_restored_paused_live_wrong_state_fails_closed() {
+        let fixture = restore_fixture("vm-resume-wrong-state", false).await;
+        let canonical = canonical_snapshot_text(&fixture);
+        write_restore_marker(
+            &fixture.vm_dir,
+            crate::restore_marker::RestorePhase::RestoredPaused,
+            &canonical,
+        );
+        write_fake_mode(
+            &fixture.vm_dir,
+            serde_json::json!({ "initial_state": "Running" }),
+        );
+        let live = spawn_external_fake_ch(&fixture).await;
+        let live_pid = live.id().unwrap();
+        insert_vm_process(
+            &fixture.adapter,
+            "vm-resume-wrong-state",
+            super::vm_api_socket(&fixture.vm_dir),
+            VmmChild::Owned(live),
+        )
+        .await;
+
+        let result = fixture
+            .adapter
+            .start_vm("vm-resume-wrong-state", Some("op-wrong-state"))
+            .await;
+        match result {
+            Err(ChvError::Precondition { code, .. }) => {
+                assert_eq!(code, "RESTORE_STATE_UNEXPECTED")
+            }
+            other => panic!("restored_paused live Running must fail closed, got {other:?}"),
+        }
+        assert_eq!(
+            crate::restore_marker::read_marker(&fixture.vm_dir).unwrap(),
+            Some(crate::restore_marker::RestoreMarker {
+                phase: crate::restore_marker::RestorePhase::RestoredPaused,
+                snapshot_path: canonical,
+            })
+        );
+        assert!(
+            fake_requests(&fixture.vm_dir)
+                .iter()
+                .all(|(method, path, _)| {
+                    !(method == "PUT"
+                        || path.contains("vm.resume")
+                        || path.contains("vm.boot")
+                        || path.contains("vm.create"))
+                }),
+            "wrong-state restored_paused must not issue mutating requests"
+        );
+        assert!(super::pid_exists(live_pid));
+        cleanup_adapter_vm(&fixture.adapter, "vm-resume-wrong-state").await;
+    }
+
+    #[tokio::test]
+    async fn start_vm_reports_already_running_for_capture_enabled_restored_resume() {
+        let fixture = restore_fixture("vm-resume-capture", true).await;
+        let canonical = canonical_snapshot_text(&fixture);
+        write_restore_marker(
+            &fixture.vm_dir,
+            crate::restore_marker::RestorePhase::RestoredPaused,
+            &canonical,
+        );
+        write_fake_mode(
+            &fixture.vm_dir,
+            serde_json::json!({
+                "initial_state": "Paused",
+                "resume_state_after": "Running"
+            }),
+        );
+        let live = spawn_external_fake_ch(&fixture).await;
+        insert_vm_process(
+            &fixture.adapter,
+            "vm-resume-capture",
+            super::vm_api_socket(&fixture.vm_dir),
+            VmmChild::Owned(live),
+        )
+        .await;
+
+        let result = fixture
+            .adapter
+            .start_vm("vm-resume-capture", Some("op-capture"))
+            .await;
+        assert!(
+            matches!(result, Ok(BootObservation::AlreadyRunning)),
+            "capture-enabled resumed restore reports AlreadyRunning without a banner gate: {result:?}"
+        );
+        assert_eq!(
+            crate::restore_marker::read_marker(&fixture.vm_dir).unwrap(),
+            None
+        );
+        assert!(
+            !fake_requests(&fixture.vm_dir)
+                .iter()
+                .any(|(_, path, _)| path.contains("vm.boot") || path.contains("vm.create")),
+            "capture-enabled resume must not cold boot"
+        );
+        cleanup_adapter_vm(&fixture.adapter, "vm-resume-capture").await;
+    }
+
+    #[tokio::test]
+    async fn start_vm_resume_failure_leaves_resuming_marker_and_retries_on_live_paused() {
+        let fixture = restore_fixture("vm-resume-fail", false).await;
+        let canonical = canonical_snapshot_text(&fixture);
+        write_restore_marker(
+            &fixture.vm_dir,
+            crate::restore_marker::RestorePhase::RestoredPaused,
+            &canonical,
+        );
+        write_fake_mode(
+            &fixture.vm_dir,
+            serde_json::json!({
+                "initial_state": "Paused",
+                "resume_status": 500,
+                "resume_state_after": "Running"
+            }),
+        );
+        let live = spawn_external_fake_ch(&fixture).await;
+        let live_pid = live.id().unwrap();
+        insert_vm_process(
+            &fixture.adapter,
+            "vm-resume-fail",
+            super::vm_api_socket(&fixture.vm_dir),
+            VmmChild::Owned(live),
+        )
+        .await;
+
+        let first = fixture
+            .adapter
+            .start_vm("vm-resume-fail", Some("op-r1"))
+            .await;
+        assert!(
+            matches!(first, Err(ChvError::Internal { .. })),
+            "failed vm.resume must error: {first:?}"
+        );
+        assert_eq!(
+            crate::restore_marker::read_marker(&fixture.vm_dir).unwrap(),
+            Some(crate::restore_marker::RestoreMarker {
+                phase: crate::restore_marker::RestorePhase::Resuming,
+                snapshot_path: canonical.clone(),
+            }),
+            "resuming must be durable before vm.resume and stay on failure"
+        );
+
+        // Retry with the VMM still live and Paused: resuming marker retries
+        // the resume (never cold boots/creates).
+        write_fake_mode(
+            &fixture.vm_dir,
+            serde_json::json!({
+                "initial_state": "Paused",
+                "resume_status": 200,
+                "resume_state_after": "Running"
+            }),
+        );
+        let retry = fixture
+            .adapter
+            .start_vm("vm-resume-fail", Some("op-r2"))
+            .await;
+        assert!(
+            matches!(retry, Ok(BootObservation::Unobservable)),
+            "resuming live Paused retry must succeed: {retry:?}"
+        );
+        assert_eq!(
+            crate::restore_marker::read_marker(&fixture.vm_dir).unwrap(),
+            None
+        );
+        let requests = fake_requests(&fixture.vm_dir);
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|(method, path, _)| method == "PUT" && path == "/api/v1/vm.resume")
+                .count(),
+            2
+        );
+        assert!(!requests
+            .iter()
+            .any(|(_, path, _)| path.contains("vm.boot") || path.contains("vm.create")));
+        assert!(super::pid_exists(live_pid));
+        cleanup_adapter_vm(&fixture.adapter, "vm-resume-fail").await;
+    }
+
+    #[tokio::test]
+    async fn start_vm_restored_paused_dead_vmm_safely_re_restores_then_resumes() {
+        let fixture = restore_fixture("vm-paused-dead", false).await;
+        let canonical = canonical_snapshot_text(&fixture);
+        write_restore_marker(
+            &fixture.vm_dir,
+            crate::restore_marker::RestorePhase::RestoredPaused,
+            &canonical,
+        );
+
+        let result = fixture
+            .adapter
+            .start_vm("vm-paused-dead", Some("op-dead"))
+            .await;
+        assert!(
+            matches!(result, Ok(BootObservation::Unobservable)),
+            "dead restored_paused VMM must re-restore and resume: {result:?}"
+        );
+        let requests = fake_requests(&fixture.vm_dir);
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|(method, path, _)| method == "PUT" && path == "/api/v1/vm.restore")
+                .count(),
+            1,
+            "dead restored_paused must re-restore from snapshot: {requests:?}"
+        );
+        let restore = requests
+            .iter()
+            .find(|(_, path, _)| path == "/api/v1/vm.restore")
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_str(&restore.2).unwrap();
+        assert_staged_source_url(
+            body["source_url"].as_str().unwrap(),
+            &fixture.vm_dir,
+            &canonical,
+        );
+        assert_eq!(body["resume"], false);
+        assert!(staging_entries(&fixture.vm_dir).is_empty());
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|(method, path, _)| method == "PUT" && path == "/api/v1/vm.resume")
+                .count(),
+            1
+        );
+        assert!(
+            !requests
+                .iter()
+                .any(|(_, path, _)| path.contains("vm.create") || path.contains("vm.boot")),
+            "dead restored VMM must never cold boot/create: {requests:?}"
+        );
+        assert_eq!(
+            crate::restore_marker::read_marker(&fixture.vm_dir).unwrap(),
+            None
+        );
+        assert_eq!(
+            fixture
+                .adapter
+                .vm_info("vm-paused-dead")
+                .await
+                .unwrap()
+                .state,
+            "Running"
+        );
+        cleanup_adapter_vm(&fixture.adapter, "vm-paused-dead").await;
+    }
+
+    #[tokio::test]
+    async fn start_vm_restore_intent_dead_re_restores_and_live_fails_closed() {
+        let fixture = restore_fixture("vm-intent-dead", false).await;
+        let canonical = canonical_snapshot_text(&fixture);
+        write_restore_marker(
+            &fixture.vm_dir,
+            crate::restore_marker::RestorePhase::RestoreIntent,
+            &canonical,
+        );
+        let result = fixture
+            .adapter
+            .start_vm("vm-intent-dead", Some("op-intent-dead"))
+            .await;
+        assert!(
+            matches!(result, Ok(BootObservation::Unobservable)),
+            "dead restore_intent must re-restore then resume: {result:?}"
+        );
+        let requests = fake_requests(&fixture.vm_dir);
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|(method, path, _)| method == "PUT" && path == "/api/v1/vm.restore")
+                .count(),
+            1
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|(method, path, _)| method == "PUT" && path == "/api/v1/vm.resume")
+                .count(),
+            1
+        );
+        assert!(!requests
+            .iter()
+            .any(|(_, path, _)| path.contains("vm.create") || path.contains("vm.boot")));
+        assert_eq!(
+            crate::restore_marker::read_marker(&fixture.vm_dir).unwrap(),
+            None
+        );
+        cleanup_adapter_vm(&fixture.adapter, "vm-intent-dead").await;
+
+        // Live VMM under restore_intent is unexpected and fails closed.
+        let fixture = restore_fixture("vm-intent-live", false).await;
+        let canonical = canonical_snapshot_text(&fixture);
+        write_restore_marker(
+            &fixture.vm_dir,
+            crate::restore_marker::RestorePhase::RestoreIntent,
+            &canonical,
+        );
+        write_fake_mode(
+            &fixture.vm_dir,
+            serde_json::json!({ "initial_state": "Paused" }),
+        );
+        let live = spawn_external_fake_ch(&fixture).await;
+        let live_pid = live.id().unwrap();
+        insert_vm_process(
+            &fixture.adapter,
+            "vm-intent-live",
+            super::vm_api_socket(&fixture.vm_dir),
+            VmmChild::Owned(live),
+        )
+        .await;
+        let result = fixture
+            .adapter
+            .start_vm("vm-intent-live", Some("op-intent-live"))
+            .await;
+        match result {
+            Err(ChvError::Precondition { code, .. }) => {
+                assert_eq!(code, "RESTORE_MARKER_UNEXPECTED_LIVE")
+            }
+            other => panic!("live restore_intent must fail closed, got {other:?}"),
+        }
+        assert_eq!(
+            crate::restore_marker::read_marker(&fixture.vm_dir).unwrap(),
+            Some(crate::restore_marker::RestoreMarker {
+                phase: crate::restore_marker::RestorePhase::RestoreIntent,
+                snapshot_path: canonical,
+            })
+        );
+        assert!(
+            fake_requests(&fixture.vm_dir).is_empty(),
+            "live restore_intent must not issue restore/resume requests"
+        );
+        assert!(super::pid_exists(live_pid));
+        cleanup_adapter_vm(&fixture.adapter, "vm-intent-live").await;
+    }
+
+    #[tokio::test]
+    async fn start_vm_resuming_marker_states_fail_closed_or_converge() {
+        // Dead VMM: fail closed typed, no cold boot.
+        let fixture = restore_fixture("vm-resuming-dead", false).await;
+        let canonical = canonical_snapshot_text(&fixture);
+        write_restore_marker(
+            &fixture.vm_dir,
+            crate::restore_marker::RestorePhase::Resuming,
+            &canonical,
+        );
+        let result = fixture
+            .adapter
+            .start_vm("vm-resuming-dead", Some("op-resuming-dead"))
+            .await;
+        match result {
+            Err(ChvError::Precondition { code, .. }) => {
+                assert_eq!(code, "RESTORE_MARKER_RESUMING_DEAD")
+            }
+            other => panic!("dead resuming marker must fail closed, got {other:?}"),
+        }
+        assert!(
+            fake_started_pids(&fixture.vm_dir).is_empty(),
+            "resuming dead must not spawn a VMM"
+        );
+        assert_eq!(
+            crate::restore_marker::read_marker(&fixture.vm_dir).unwrap(),
+            Some(crate::restore_marker::RestoreMarker {
+                phase: crate::restore_marker::RestorePhase::Resuming,
+                snapshot_path: canonical.clone(),
+            })
+        );
+        // readopt_stopped_vm may have inserted a Dead entry.
+        if let Some(proc) = fixture.adapter.vms.write().await.remove("vm-resuming-dead") {
+            assert!(matches!(proc.child, VmmChild::Dead));
+        }
+
+        // Live Running: idempotent success and clear marker, no resume/boot.
+        let fixture = restore_fixture("vm-resuming-running", false).await;
+        let canonical = canonical_snapshot_text(&fixture);
+        write_restore_marker(
+            &fixture.vm_dir,
+            crate::restore_marker::RestorePhase::Resuming,
+            &canonical,
+        );
+        write_fake_mode(
+            &fixture.vm_dir,
+            serde_json::json!({ "initial_state": "Running" }),
+        );
+        let live = spawn_external_fake_ch(&fixture).await;
+        insert_vm_process(
+            &fixture.adapter,
+            "vm-resuming-running",
+            super::vm_api_socket(&fixture.vm_dir),
+            VmmChild::Owned(live),
+        )
+        .await;
+        let result = fixture
+            .adapter
+            .start_vm("vm-resuming-running", Some("op-resuming-running"))
+            .await;
+        assert!(
+            matches!(result, Ok(BootObservation::Unobservable)),
+            "resuming live Running must converge idempotently: {result:?}"
+        );
+        assert_eq!(
+            crate::restore_marker::read_marker(&fixture.vm_dir).unwrap(),
+            None
+        );
+        let requests = fake_requests(&fixture.vm_dir);
+        assert!(
+            !requests
+                .iter()
+                .any(|(_, path, _)| path.contains("vm.resume")
+                    || path.contains("vm.boot")
+                    || path.contains("vm.create")),
+            "live Running convergence must not mutate/reboot: {requests:?}"
+        );
+        cleanup_adapter_vm(&fixture.adapter, "vm-resuming-running").await;
+
+        // Live Paused: retry resume and clear marker.
+        let fixture = restore_fixture("vm-resuming-paused", false).await;
+        let canonical = canonical_snapshot_text(&fixture);
+        write_restore_marker(
+            &fixture.vm_dir,
+            crate::restore_marker::RestorePhase::Resuming,
+            &canonical,
+        );
+        write_fake_mode(
+            &fixture.vm_dir,
+            serde_json::json!({
+                "initial_state": "Paused",
+                "resume_state_after": "Running"
+            }),
+        );
+        let live = spawn_external_fake_ch(&fixture).await;
+        insert_vm_process(
+            &fixture.adapter,
+            "vm-resuming-paused",
+            super::vm_api_socket(&fixture.vm_dir),
+            VmmChild::Owned(live),
+        )
+        .await;
+        let result = fixture
+            .adapter
+            .start_vm("vm-resuming-paused", Some("op-resuming-paused"))
+            .await;
+        assert!(
+            matches!(result, Ok(BootObservation::Unobservable)),
+            "resuming live Paused must retry resume: {result:?}"
+        );
+        assert_eq!(
+            crate::restore_marker::read_marker(&fixture.vm_dir).unwrap(),
+            None
+        );
+        assert_eq!(
+            fake_requests(&fixture.vm_dir)
+                .iter()
+                .filter(|(method, path, _)| method == "PUT" && path == "/api/v1/vm.resume")
+                .count(),
+            1
+        );
+        cleanup_adapter_vm(&fixture.adapter, "vm-resuming-paused").await;
+
+        // Live other state (Created): fail closed and preserve marker.
+        let fixture = restore_fixture("vm-resuming-created", false).await;
+        let canonical = canonical_snapshot_text(&fixture);
+        write_restore_marker(
+            &fixture.vm_dir,
+            crate::restore_marker::RestorePhase::Resuming,
+            &canonical,
+        );
+        write_fake_mode(
+            &fixture.vm_dir,
+            serde_json::json!({ "initial_state": "Created" }),
+        );
+        let live = spawn_external_fake_ch(&fixture).await;
+        insert_vm_process(
+            &fixture.adapter,
+            "vm-resuming-created",
+            super::vm_api_socket(&fixture.vm_dir),
+            VmmChild::Owned(live),
+        )
+        .await;
+        let result = fixture
+            .adapter
+            .start_vm("vm-resuming-created", Some("op-resuming-created"))
+            .await;
+        match result {
+            Err(ChvError::Precondition { code, .. }) => {
+                assert_eq!(code, "RESTORE_STATE_UNEXPECTED")
+            }
+            other => panic!("resuming in Created must fail closed, got {other:?}"),
+        }
+        assert_eq!(
+            crate::restore_marker::read_marker(&fixture.vm_dir).unwrap(),
+            Some(crate::restore_marker::RestoreMarker {
+                phase: crate::restore_marker::RestorePhase::Resuming,
+                snapshot_path: canonical,
+            })
+        );
+        assert!(
+            fake_requests(&fixture.vm_dir)
+                .iter()
+                .all(|(method, path, _)| {
+                    !(method == "PUT"
+                        || path.contains("vm.resume")
+                        || path.contains("vm.boot")
+                        || path.contains("vm.create"))
+                }),
+            "unexpected resuming state must not issue mutating requests"
+        );
+        cleanup_adapter_vm(&fixture.adapter, "vm-resuming-created").await;
+    }
+
+    #[tokio::test]
+    async fn start_vm_malformed_or_unknown_marker_fails_closed_without_spawn() {
+        let fixture = restore_fixture("vm-marker-malformed", false).await;
+        let marker_path = crate::restore_marker::marker_path(&fixture.vm_dir);
+        for bad in [
+            "not-json",
+            "{}",
+            r#"{"phase":"unknown","snapshot_path":"/a/b"}"#,
+            r#"{"phase":"restored_paused","snapshot_path":"relative"}"#,
+        ] {
+            std::fs::write(&marker_path, bad).unwrap();
+            let result = fixture
+                .adapter
+                .start_vm("vm-marker-malformed", Some("op-malformed"))
+                .await;
+            match result {
+                Err(ChvError::Precondition { code, .. }) => {
+                    assert_eq!(code, "RESTORE_MARKER_INVALID", "bad marker {bad:?}")
+                }
+                other => panic!("malformed marker {bad:?} must fail closed, got {other:?}"),
+            }
+            assert_eq!(std::fs::read_to_string(&marker_path).unwrap(), bad);
+        }
+        assert!(fake_started_pids(&fixture.vm_dir).is_empty());
+        assert!(fake_requests(&fixture.vm_dir).is_empty());
+        assert!(fixture.adapter.vms.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn start_vm_normal_paused_without_marker_keeps_existing_noop_behavior() {
+        let fixture = restore_fixture("vm-normal-paused", false).await;
+        write_fake_mode(
+            &fixture.vm_dir,
+            serde_json::json!({ "initial_state": "Paused" }),
+        );
+        let live = spawn_external_fake_ch(&fixture).await;
+        insert_vm_process(
+            &fixture.adapter,
+            "vm-normal-paused",
+            super::vm_api_socket(&fixture.vm_dir),
+            VmmChild::Owned(live),
+        )
+        .await;
+        let result = fixture
+            .adapter
+            .start_vm("vm-normal-paused", Some("op-normal"))
+            .await;
+        assert!(
+            matches!(result, Ok(BootObservation::Unobservable)),
+            "normal paused no-marker start must stay idempotent no-op: {result:?}"
+        );
+        assert!(
+            fake_requests(&fixture.vm_dir)
+                .iter()
+                .all(|(method, path, _)| {
+                    !(method == "PUT" && (path == "/api/v1/vm.resume" || path == "/api/v1/vm.boot"))
+                }),
+            "normal paused no-marker must not resume or boot"
+        );
+        assert_eq!(
+            crate::restore_marker::read_marker(&fixture.vm_dir).unwrap(),
+            None
+        );
+        cleanup_adapter_vm(&fixture.adapter, "vm-normal-paused").await;
+    }
+
+    #[tokio::test]
+    async fn start_vm_restored_paused_live_revalidates_marker_snapshot_before_resume() {
+        let fixture = restore_fixture("vm-resume-revalidate", false).await;
+        let canonical = canonical_snapshot_text(&fixture);
+        write_restore_marker(
+            &fixture.vm_dir,
+            crate::restore_marker::RestorePhase::RestoredPaused,
+            &canonical,
+        );
+        write_fake_mode(
+            &fixture.vm_dir,
+            serde_json::json!({
+                "initial_state": "Paused",
+                "resume_state_after": "Running"
+            }),
+        );
+        let live = spawn_external_fake_ch(&fixture).await;
+        let live_pid = live.id().unwrap();
+        insert_vm_process(
+            &fixture.adapter,
+            "vm-resume-revalidate",
+            super::vm_api_socket(&fixture.vm_dir),
+            VmmChild::Owned(live),
+        )
+        .await;
+        // Remove the snapshot after the marker was written: live resume must
+        // revalidate the marker path and fail closed before any mutation.
+        std::fs::remove_dir_all(&fixture.snapshot_dir).unwrap();
+
+        let result = fixture
+            .adapter
+            .start_vm("vm-resume-revalidate", Some("op-revalidate"))
+            .await;
+        match result {
+            Err(ChvError::Precondition { code, .. }) => {
+                assert_eq!(code, "RESTORE_MARKER_SNAPSHOT_INVALID")
+            }
+            other => panic!("missing marker snapshot must fail closed, got {other:?}"),
+        }
+        assert!(
+            fake_requests(&fixture.vm_dir)
+                .iter()
+                .all(|(method, path, _)| { !(method == "PUT" && path == "/api/v1/vm.resume") }),
+            "no vm.resume may be sent before marker snapshot revalidation"
+        );
+        assert_eq!(
+            crate::restore_marker::read_marker(&fixture.vm_dir).unwrap(),
+            Some(crate::restore_marker::RestoreMarker {
+                phase: crate::restore_marker::RestorePhase::RestoredPaused,
+                snapshot_path: canonical,
+            })
+        );
+        assert!(super::pid_exists(live_pid));
+        cleanup_adapter_vm(&fixture.adapter, "vm-resume-revalidate").await;
+    }
+
+    #[tokio::test]
+    async fn start_vm_resuming_live_revalidates_tampered_marker_snapshot() {
+        let fixture = restore_fixture("vm-resuming-revalidate", false).await;
+        let canonical = canonical_snapshot_text(&fixture);
+        write_restore_marker(
+            &fixture.vm_dir,
+            crate::restore_marker::RestorePhase::Resuming,
+            &canonical,
+        );
+        write_fake_mode(
+            &fixture.vm_dir,
+            serde_json::json!({ "initial_state": "Running" }),
+        );
+        let live = spawn_external_fake_ch(&fixture).await;
+        let live_pid = live.id().unwrap();
+        insert_vm_process(
+            &fixture.adapter,
+            "vm-resuming-revalidate",
+            super::vm_api_socket(&fixture.vm_dir),
+            VmmChild::Owned(live),
+        )
+        .await;
+        // Tamper the snapshot config after restore: convergence must fail
+        // closed instead of clearing the durable marker.
+        let mut snapshot_config: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(fixture.snapshot_dir.join("config.json")).unwrap(),
+        )
+        .unwrap();
+        snapshot_config["disks"] =
+            serde_json::json!([{ "path": "/var/lib/chv/vms/other/disk.img" }]);
+        std::fs::write(
+            fixture.snapshot_dir.join("config.json"),
+            serde_json::to_vec(&snapshot_config).unwrap(),
+        )
+        .unwrap();
+
+        let result = fixture
+            .adapter
+            .start_vm("vm-resuming-revalidate", Some("op-resuming-revalidate"))
+            .await;
+        match result {
+            Err(ChvError::Precondition { code, .. }) => {
+                assert_eq!(code, "RESTORE_MARKER_SNAPSHOT_INVALID")
+            }
+            other => panic!("tampered marker snapshot must fail closed, got {other:?}"),
+        }
+        assert_eq!(
+            crate::restore_marker::read_marker(&fixture.vm_dir).unwrap(),
+            Some(crate::restore_marker::RestoreMarker {
+                phase: crate::restore_marker::RestorePhase::Resuming,
+                snapshot_path: canonical,
+            })
+        );
+        assert!(super::pid_exists(live_pid));
+        cleanup_adapter_vm(&fixture.adapter, "vm-resuming-revalidate").await;
+    }
+
+    #[tokio::test]
+    async fn stop_and_delete_clear_marker_only_after_proven_completion() {
+        // Successful force stop clears the marker.
+        let fixture = restore_fixture("vm-stop-clear", false).await;
+        let canonical = canonical_snapshot_text(&fixture);
+        fixture
+            .adapter
+            .restore_snapshot_fresh("vm-stop-clear", &canonical, Some("op-restore"))
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::restore_marker::read_marker(&fixture.vm_dir)
+                .unwrap()
+                .unwrap()
+                .phase,
+            crate::restore_marker::RestorePhase::RestoredPaused
+        );
+        fixture
+            .adapter
+            .stop_vm("vm-stop-clear", true, Some("op-stop"))
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::restore_marker::read_marker(&fixture.vm_dir).unwrap(),
+            None
+        );
+
+        // A failed force stop (kill refused for an unproven adopted pid) must
+        // not pretend the marker was cleared.
+        let fixture = restore_fixture("vm-stop-fail", false).await;
+        let canonical = canonical_snapshot_text(&fixture);
+        write_restore_marker(
+            &fixture.vm_dir,
+            crate::restore_marker::RestorePhase::RestoredPaused,
+            &canonical,
+        );
+        write_fake_mode(
+            &fixture.vm_dir,
+            serde_json::json!({
+                "initial_state": "Paused",
+                "shutdown_status": 500,
+                "exit_on_shutdown": false
+            }),
+        );
+        let live = spawn_external_fake_ch(&fixture).await;
+        let live_pid = live.id().unwrap();
+        insert_vm_process(
+            &fixture.adapter,
+            "vm-stop-fail",
+            super::vm_api_socket(&fixture.vm_dir),
+            VmmChild::Adopted(live_pid),
+        )
+        .await;
+        let result = fixture
+            .adapter
+            .stop_vm("vm-stop-fail", true, Some("op-stop-fail"))
+            .await;
+        assert!(
+            matches!(result, Err(ChvError::Internal { .. })),
+            "kill refused for adopted pid must fail the stop: {result:?}"
+        );
+        assert_eq!(
+            crate::restore_marker::read_marker(&fixture.vm_dir).unwrap(),
+            Some(crate::restore_marker::RestoreMarker {
+                phase: crate::restore_marker::RestorePhase::RestoredPaused,
+                snapshot_path: canonical,
+            }),
+            "failed stop must preserve the marker"
+        );
+        assert!(super::pid_exists(live_pid));
+        // The failed stop restored the live entry; drop our external handle.
+        let mut live = live;
+        let _ = live.kill().await;
+        let _ = live.wait().await;
+        fixture.adapter.vms.write().await.remove("vm-stop-fail");
+
+        // Tracked delete clears the marker and adapter artifacts.
+        let fixture = restore_fixture("vm-delete-clear", false).await;
+        let canonical = canonical_snapshot_text(&fixture);
+        fixture
+            .adapter
+            .restore_snapshot_fresh("vm-delete-clear", &canonical, Some("op-restore"))
+            .await
+            .unwrap();
+        fixture
+            .adapter
+            .delete_vm("vm-delete-clear", Some("op-delete"))
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::restore_marker::read_marker(&fixture.vm_dir).unwrap(),
+            None
+        );
+        assert!(!vm_config_file(&fixture.vm_dir).exists());
+        assert!(!vm_pid_file(&fixture.vm_dir).exists());
+        assert!(!super::vm_api_socket(&fixture.vm_dir).exists());
+
+        // A failed delete (kill refused for an unproven adopted pid) must
+        // preserve the marker just like a failed stop.
+        let fixture = restore_fixture("vm-delete-fail", false).await;
+        let canonical = canonical_snapshot_text(&fixture);
+        write_restore_marker(
+            &fixture.vm_dir,
+            crate::restore_marker::RestorePhase::RestoredPaused,
+            &canonical,
+        );
+        write_fake_mode(
+            &fixture.vm_dir,
+            serde_json::json!({
+                "initial_state": "Paused",
+                "shutdown_status": 500,
+                "exit_on_shutdown": false
+            }),
+        );
+        let live = spawn_external_fake_ch(&fixture).await;
+        let live_pid = live.id().unwrap();
+        insert_vm_process(
+            &fixture.adapter,
+            "vm-delete-fail",
+            super::vm_api_socket(&fixture.vm_dir),
+            VmmChild::Adopted(live_pid),
+        )
+        .await;
+        let result = fixture
+            .adapter
+            .delete_vm("vm-delete-fail", Some("op-delete-fail"))
+            .await;
+        assert!(
+            matches!(result, Err(ChvError::Internal { .. })),
+            "kill refused for adopted pid must fail the delete: {result:?}"
+        );
+        assert_eq!(
+            crate::restore_marker::read_marker(&fixture.vm_dir).unwrap(),
+            Some(crate::restore_marker::RestoreMarker {
+                phase: crate::restore_marker::RestorePhase::RestoredPaused,
+                snapshot_path: canonical,
+            }),
+            "failed delete must preserve the marker"
+        );
+        assert!(super::pid_exists(live_pid));
+        let mut live = live;
+        let _ = live.kill().await;
+        let _ = live.wait().await;
+        fixture.adapter.vms.write().await.remove("vm-delete-fail");
+
+        // Untracked delete also clears a durable marker.
+        let fixture = restore_fixture("vm-untracked-delete", false).await;
+        let canonical = canonical_snapshot_text(&fixture);
+        write_restore_marker(
+            &fixture.vm_dir,
+            crate::restore_marker::RestorePhase::RestoredPaused,
+            &canonical,
+        );
+        fixture
+            .adapter
+            .delete_vm("vm-untracked-delete", Some("op-untracked-delete"))
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::restore_marker::read_marker(&fixture.vm_dir).unwrap(),
+            None
+        );
+        assert!(!vm_config_file(&fixture.vm_dir).exists());
+
+        // Adoption preserves an existing restore marker.
+        let fixture = restore_fixture("vm-adopt-marker", false).await;
+        let canonical = canonical_snapshot_text(&fixture);
+        write_restore_marker(
+            &fixture.vm_dir,
+            crate::restore_marker::RestorePhase::RestoredPaused,
+            &canonical,
+        );
+        let live = spawn_external_fake_ch(&fixture).await;
+        let live_pid = live.id().unwrap();
+        std::fs::write(vm_pid_file(&fixture.vm_dir), format!("{live_pid}")).unwrap();
+        let adopter = ProcessCloudHypervisorAdapter::new(fixture.bin.clone());
+        adopter
+            .adopt_running_vms(&fixture.runtime_root)
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::restore_marker::read_marker(&fixture.vm_dir).unwrap(),
+            Some(crate::restore_marker::RestoreMarker {
+                phase: crate::restore_marker::RestorePhase::RestoredPaused,
+                snapshot_path: canonical,
+            }),
+            "adoption must preserve the restore marker"
+        );
+        let mut live = live;
+        let _ = live.kill().await;
+        let _ = live.wait().await;
+        cleanup_adapter_vm(&adopter, "vm-adopt-marker").await;
+    }
+    #[tokio::test]
+    async fn restore_snapshot_fresh_cleanup_preserves_regular_files_at_socket_paths() {
+        let fixture = restore_fixture("vm-fresh-regular-sockets", true).await;
+        let custom_dir = fixture.vm_dir.join("custom").join("run");
+        std::fs::create_dir_all(&custom_dir).unwrap();
+        let serial_path = custom_dir.join("serial.sock");
+        let vsock_path = custom_dir.join("vsock.sock");
+        let serial_path_str = serial_path.to_string_lossy().into_owned();
+        let vsock_path_str = vsock_path.to_string_lossy().into_owned();
+        rewrite_restore_configs(&fixture, |config| {
+            config["serial"] = serde_json::json!({
+                "mode": "Socket",
+                "socket": serial_path_str,
+            });
+            config["vsock"] = serde_json::json!({
+                "cid": 3,
+                "socket": vsock_path_str,
+            });
+        });
+        // Regular files at socket paths must be left untouched by both stale
+        // cleanup and failure teardown; only actual S_IFSOCK entries may be
+        // unlinked.
+        std::fs::write(&serial_path, b"regular-serial-preserved").unwrap();
+        std::fs::write(&vsock_path, b"regular-vsock-preserved").unwrap();
+        write_fake_mode(
+            &fixture.vm_dir,
+            serde_json::json!({
+                "skip_serial": true,
+                "skip_vsock": true,
+                "restore_status": 500,
+            }),
+        );
+        let canonical = canonical_snapshot_text(&fixture);
+        let result = fixture
+            .adapter
+            .restore_snapshot_fresh("vm-fresh-regular-sockets", &canonical, Some("op"))
+            .await;
+        assert!(
+            matches!(result, Err(ChvError::Internal { .. })),
+            "restore failure expected, got {result:?}"
+        );
+        for pid in fake_started_pids(&fixture.vm_dir) {
+            assert!(!super::pid_exists(pid), "child pid {pid} must be reaped");
+        }
+        assert!(
+            !super::vm_api_socket(&fixture.vm_dir).exists(),
+            "real api socket must still be removed"
+        );
+        assert_eq!(
+            std::fs::read(&serial_path).unwrap(),
+            b"regular-serial-preserved",
+            "cleanup must not unlink a regular file at the serial socket path"
+        );
+        assert_eq!(
+            std::fs::read(&vsock_path).unwrap(),
+            b"regular-vsock-preserved",
+            "cleanup must not unlink a regular file at the vsock socket path"
+        );
+        assert!(!vm_pid_file(&fixture.vm_dir).exists());
+        assert!(staging_entries(&fixture.vm_dir).is_empty());
+        assert!(fixture.adapter.vms.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn restore_snapshot_fresh_validates_marker_before_staging_artifacts() {
+        let fixture = restore_fixture("vm-fresh-order", false).await;
+        let canonical = canonical_snapshot_text(&fixture);
+
+        // Mismatched marker wins over broken snapshot artifacts: no staging,
+        // no spawn, and the marker is unchanged.
+        let other_path = fixture
+            .vm_dir
+            .join("snapshots")
+            .join("snap-2")
+            .to_string_lossy()
+            .into_owned();
+        write_restore_marker(
+            &fixture.vm_dir,
+            crate::restore_marker::RestorePhase::RestoreIntent,
+            &other_path,
+        );
+        std::fs::remove_file(fixture.snapshot_dir.join("state.json")).unwrap();
+        let result = fixture
+            .adapter
+            .restore_snapshot_fresh("vm-fresh-order", &canonical, Some("op-order-1"))
+            .await;
+        match result {
+            Err(ChvError::Precondition { code, .. }) => assert_eq!(code, "RESTORE_MARKER_INVALID"),
+            other => panic!("marker mismatch must win over artifact errors, got {other:?}"),
+        }
+        assert!(staging_entries(&fixture.vm_dir).is_empty());
+        assert!(fake_started_pids(&fixture.vm_dir).is_empty());
+        assert!(fake_requests(&fixture.vm_dir).is_empty());
+        assert_eq!(
+            crate::restore_marker::read_marker(&fixture.vm_dir).unwrap(),
+            Some(crate::restore_marker::RestoreMarker {
+                phase: crate::restore_marker::RestorePhase::RestoreIntent,
+                snapshot_path: other_path,
+            })
+        );
+
+        // Resuming marker wins over a missing snapshot config.
+        write_restore_marker(
+            &fixture.vm_dir,
+            crate::restore_marker::RestorePhase::Resuming,
+            &canonical,
+        );
+        std::fs::remove_file(fixture.snapshot_dir.join("config.json")).unwrap();
+        let result = fixture
+            .adapter
+            .restore_snapshot_fresh("vm-fresh-order", &canonical, Some("op-order-2"))
+            .await;
+        match result {
+            Err(ChvError::Precondition { code, .. }) => assert_eq!(code, "RESTORE_MARKER_INVALID"),
+            other => panic!("resuming marker must win over artifact errors, got {other:?}"),
+        }
+        assert!(staging_entries(&fixture.vm_dir).is_empty());
+        assert!(fake_started_pids(&fixture.vm_dir).is_empty());
+        assert_eq!(
+            crate::restore_marker::read_marker(&fixture.vm_dir).unwrap(),
+            Some(crate::restore_marker::RestoreMarker {
+                phase: crate::restore_marker::RestorePhase::Resuming,
+                snapshot_path: canonical,
+            })
+        );
+
+        // A malformed marker retains priority even over an invalid snapshot
+        // path, and is never rewritten.
+        let marker_path = crate::restore_marker::marker_path(&fixture.vm_dir);
+        std::fs::write(&marker_path, b"not-json").unwrap();
+        let result = fixture
+            .adapter
+            .restore_snapshot_fresh("vm-fresh-order", "../escape", Some("op-order-3"))
+            .await;
+        match result {
+            Err(ChvError::Precondition { code, .. }) => assert_eq!(code, "RESTORE_MARKER_INVALID"),
+            other => panic!("malformed marker must retain priority, got {other:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(&marker_path).unwrap(), "not-json");
+        assert!(staging_entries(&fixture.vm_dir).is_empty());
+        assert!(fake_started_pids(&fixture.vm_dir).is_empty());
+
+        // With no marker, artifact validation still precedes staging/spawn.
+        let fixture = restore_fixture("vm-fresh-order-artifacts", false).await;
+        let canonical = canonical_snapshot_text(&fixture);
+        let memory = std::fs::File::create(fixture.snapshot_dir.join("memory-ranges")).unwrap();
+        memory.set_len(512 * 1024 * 1024).unwrap();
+        let result = fixture
+            .adapter
+            .restore_snapshot_fresh("vm-fresh-order-artifacts", &canonical, Some("op-order-4"))
+            .await;
+        assert!(
+            matches!(result, Err(ChvError::InvalidArgument { .. })),
+            "oversized memory-ranges must fail validation, got {result:?}"
+        );
+        assert!(staging_entries(&fixture.vm_dir).is_empty());
+        assert!(fake_started_pids(&fixture.vm_dir).is_empty());
+        assert!(fake_requests(&fixture.vm_dir).is_empty());
+    }
+
+    #[test]
+    fn fresh_restore_guard_drop_without_runtime_reaps_and_cleans() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let vm_dir = base.join("vms").join("vm-guard-drop");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let child = runtime.block_on(async {
+            tokio::process::Command::new("sleep")
+                .arg("60")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        });
+        let pid = child.id().expect("child pid");
+        // Drop the runtime before the guard: the synchronous Drop cleanup and
+        // detached reaper must not depend on a Tokio runtime being present.
+        drop(runtime);
+
+        let api_socket = super::vm_api_socket(&vm_dir);
+        drop(std::os::unix::net::UnixListener::bind(&api_socket).unwrap());
+        let serial_regular = vm_dir.join("serial.sock");
+        std::fs::write(&serial_regular, b"regular-preserved").unwrap();
+        std::fs::write(vm_pid_file(&vm_dir), format!("{pid}")).unwrap();
+
+        let canonical = "/snapshots/snap-1";
+        let previous = crate::restore_marker::RestoreMarker {
+            phase: crate::restore_marker::RestorePhase::RestoreIntent,
+            snapshot_path: canonical.to_string(),
+        };
+        write_restore_marker(
+            &vm_dir,
+            crate::restore_marker::RestorePhase::RestoredPaused,
+            canonical,
+        );
+        let confined = Arc::new(crate::restore_marker::ConfinedVmDir::open(&vm_dir).unwrap());
+        let guard = super::FreshRestoreGuard::new(
+            super::ChildGuard::new(child),
+            vec![api_socket.clone(), serial_regular.clone()],
+            confined,
+            super::RestoreMarkerRollback {
+                vm_dir: vm_dir.clone(),
+                previous: Some(previous.clone()),
+            },
+        );
+        drop(guard);
+
+        let proc_entry = std::path::PathBuf::from(format!("/proc/{pid}"));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        // `/proc/<pid>` disappears only after the child is actually reaped
+        // (`pid_exists` alone treats a zombie as gone while `/proc` remains).
+        while proc_entry.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "guard drop without a runtime must reap child pid {pid} and remove /proc/{pid}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!api_socket.exists(), "real socket artifact must be removed");
+        assert_eq!(
+            std::fs::read(&serial_regular).unwrap(),
+            b"regular-preserved",
+            "regular file at a socket path must be preserved"
+        );
+        assert!(!vm_pid_file(&vm_dir).exists());
+        assert_eq!(
+            crate::restore_marker::read_marker(&vm_dir).unwrap(),
+            Some(previous),
+            "guard drop must roll back the marker"
+        );
+    }
+
+    #[tokio::test]
+    async fn fresh_restore_guard_cancelled_teardown_still_cleans_artifacts_and_reaps() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let vm_dir = base.join("vms").join("vm-guard-cancel");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+
+        let child = tokio::process::Command::new("sleep")
+            .arg("60")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let pid = child.id().expect("child pid");
+
+        let api_socket = super::vm_api_socket(&vm_dir);
+        drop(std::os::unix::net::UnixListener::bind(&api_socket).unwrap());
+        let serial_regular = vm_dir.join("serial.sock");
+        std::fs::write(&serial_regular, b"regular-preserved").unwrap();
+        std::fs::write(vm_pid_file(&vm_dir), format!("{pid}")).unwrap();
+
+        let canonical = "/snapshots/snap-cancel";
+        let previous = crate::restore_marker::RestoreMarker {
+            phase: crate::restore_marker::RestorePhase::RestoreIntent,
+            snapshot_path: canonical.to_string(),
+        };
+        write_restore_marker(
+            &vm_dir,
+            crate::restore_marker::RestorePhase::RestoredPaused,
+            canonical,
+        );
+        let confined = Arc::new(crate::restore_marker::ConfinedVmDir::open(&vm_dir).unwrap());
+        let mut guard = super::FreshRestoreGuard::new(
+            super::ChildGuard::new(child),
+            vec![api_socket.clone(), serial_regular.clone()],
+            confined,
+            super::RestoreMarkerRollback {
+                vm_dir: vm_dir.clone(),
+                previous: Some(previous.clone()),
+            },
+        );
+
+        // Cancel teardown immediately; Drop must still own the child, reap it,
+        // remove only validated socket artifacts, and roll the marker back.
+        let _ = tokio::time::timeout(std::time::Duration::ZERO, guard.teardown()).await;
+        drop(guard);
+
+        let proc_entry = std::path::PathBuf::from(format!("/proc/{pid}"));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while proc_entry.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "cancelled teardown must reap child pid {pid} and remove /proc/{pid}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!api_socket.exists(), "real socket artifact must be removed");
+        assert_eq!(
+            std::fs::read(&serial_regular).unwrap(),
+            b"regular-preserved",
+            "regular file at a socket path must be preserved"
+        );
+        assert!(!vm_pid_file(&vm_dir).exists());
+        assert_eq!(
+            crate::restore_marker::read_marker(&vm_dir).unwrap(),
+            Some(previous),
+            "cancelled teardown must roll back the marker"
+        );
+    }
+
+    #[test]
+    fn confined_vm_artifact_helpers_do_not_follow_symlinks() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let vm_dir = base.join("vms").join("vm-confined-helpers");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let pid_target = outside.join("pid-target");
+        let config_target = outside.join("config-target");
+        let socket_target = outside.join("socket-target");
+        std::fs::write(&pid_target, b"pid-untouched").unwrap();
+        std::fs::write(&config_target, b"config-untouched").unwrap();
+        std::fs::write(&socket_target, b"socket-untouched").unwrap();
+
+        std::os::unix::fs::symlink(&pid_target, vm_dir.join("ch.pid")).unwrap();
+        std::os::unix::fs::symlink(&config_target, vm_dir.join("vm-config.json")).unwrap();
+        super::write_vm_pid_file_confined(&vm_dir, 4242).unwrap();
+        super::write_vm_config_file_confined(&vm_dir, r#"{"cpus":1}"#).unwrap();
+        assert_eq!(std::fs::read(&pid_target).unwrap(), b"pid-untouched");
+        assert_eq!(std::fs::read(&config_target).unwrap(), b"config-untouched");
+        let pid_meta = std::fs::symlink_metadata(vm_dir.join("ch.pid")).unwrap();
+        assert!(pid_meta.file_type().is_file());
+        assert_eq!(
+            std::fs::read_to_string(vm_dir.join("ch.pid")).unwrap(),
+            "4242"
+        );
+        let cfg_meta = std::fs::symlink_metadata(vm_dir.join("vm-config.json")).unwrap();
+        assert!(cfg_meta.file_type().is_file());
+        assert_eq!(
+            std::fs::read_to_string(vm_dir.join("vm-config.json")).unwrap(),
+            r#"{"cpus":1}"#
+        );
+
+        // A symlinked VM directory is refused as a whole.
+        let vms_link = base.join("vms-link");
+        std::os::unix::fs::symlink(base.join("vms"), &vms_link).unwrap();
+        assert!(
+            super::write_vm_pid_file_confined(&vms_link.join("vm-confined-helpers"), 1).is_err()
+        );
+        assert!(super::remove_confined_unix_socket(
+            &vms_link.join("vm-confined-helpers").join("vm.sock")
+        )
+        .is_err());
+
+        // A real socket is removed; regular files are preserved; symlink
+        // leaves and symlinked parent dirs are refused without touching the
+        // target.
+        let api_socket = vm_dir.join("vm.sock");
+        drop(std::os::unix::net::UnixListener::bind(&api_socket).unwrap());
+        assert_eq!(
+            super::remove_confined_unix_socket(&api_socket).unwrap(),
+            crate::restore_marker::ConfinedSocketCleanup::Removed
+        );
+        assert!(!api_socket.exists());
+        std::fs::write(&api_socket, b"regular-preserved").unwrap();
+        assert_eq!(
+            super::remove_confined_unix_socket(&api_socket).unwrap(),
+            crate::restore_marker::ConfinedSocketCleanup::NotSocket
+        );
+        assert_eq!(std::fs::read(&api_socket).unwrap(), b"regular-preserved");
+        std::fs::remove_file(&api_socket).unwrap();
+        std::os::unix::fs::symlink(&socket_target, &api_socket).unwrap();
+        assert!(super::remove_confined_unix_socket(&api_socket).is_err());
+        assert_eq!(std::fs::read(&socket_target).unwrap(), b"socket-untouched");
+        let regular_cleanup_target = vm_dir.join("ch.pid");
+        std::fs::remove_file(&regular_cleanup_target).unwrap();
+        std::os::unix::fs::symlink(&pid_target, &regular_cleanup_target).unwrap();
+        super::remove_confined_regular_file_best_effort(
+            &vm_dir,
+            "ch.pid",
+            "vm-confined-helpers",
+            "test cleanup",
+        );
+        assert!(
+            std::fs::symlink_metadata(&regular_cleanup_target)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "regular-file cleanup must preserve a symlink leaf"
+        );
+        assert_eq!(std::fs::read(&pid_target).unwrap(), b"pid-untouched");
+        std::fs::remove_file(&regular_cleanup_target).unwrap();
+        std::fs::write(&regular_cleanup_target, b"123").unwrap();
+        super::remove_confined_regular_file_best_effort(
+            &vm_dir,
+            "ch.pid",
+            "vm-confined-helpers",
+            "test cleanup",
+        );
+        assert!(!regular_cleanup_target.exists());
+        let nested_socket = vm_dir.join("custom").join("run").join("serial.sock");
+        assert_eq!(
+            super::remove_confined_unix_socket(&nested_socket).unwrap(),
+            crate::restore_marker::ConfinedSocketCleanup::Missing
+        );
+        let custom_link = vm_dir.join("custom-link");
+        std::os::unix::fs::symlink(&outside, &custom_link).unwrap();
+        assert!(
+            super::remove_confined_unix_socket(&custom_link.join("vm.sock")).is_err(),
+            "symlinked parent directory must be refused"
+        );
+        assert!(
+            super::remove_confined_unix_socket(&custom_link.join("missing-run").join("vm.sock"))
+                .is_err(),
+            "missing path under a symlinked ancestor must not be treated as absent"
+        );
+        assert_eq!(std::fs::read(&socket_target).unwrap(), b"socket-untouched");
+    }
+
+    #[test]
+    fn persist_hot_removed_device_refuses_symlinked_config_and_preserves_target() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let vm_dir = base.join("vm-hot-remove-confined");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let target = base.join("outside-config.json");
+        let original = r#"{"disks":[{"id":"vol-hot"}]}"#;
+        std::fs::write(&target, original).unwrap();
+        std::os::unix::fs::symlink(&target, vm_dir.join("vm-config.json")).unwrap();
+
+        super::persist_hot_removed_device(&vm_dir, "vol-hot");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), original);
+        assert!(
+            std::fs::symlink_metadata(vm_dir.join("vm-config.json"))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "confined hot-remove must not follow or replace a symlinked config"
+        );
+    }
+
+    #[tokio::test]
+    async fn adopt_received_vm_config_write_does_not_follow_symlink() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let vm_dir = base.join("vm-adopt-confined");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let target = base.join("outside-adopt-config.json");
+        std::fs::write(&target, b"old-config").unwrap();
+        std::os::unix::fs::symlink(&target, vm_dir.join("vm-config.json")).unwrap();
+        let api_socket = vm_dir.join("vm.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&api_socket).unwrap();
+        let body = serde_json::json!({ "config": { "cpus": 2 } }).to_string();
+        let response_body = body.clone();
+        let server = std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut request = [0u8; 1024];
+            let _ = conn.read(&mut request);
+            write!(
+                conn,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                response_body.len(),
+                response_body
+            )
+            .unwrap();
+        });
+        let adapter = super::ProcessCloudHypervisorAdapter::new(base.join("chv"));
+        adapter
+            .adopt_received_vm("vm-adopt-confined", &api_socket)
+            .await;
+        server.join().unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"old-config");
+        let metadata = std::fs::symlink_metadata(vm_dir.join("vm-config.json")).unwrap();
+        assert!(
+            metadata.file_type().is_file(),
+            "adopt must atomically replace the symlink leaf with a regular file"
+        );
+        assert_eq!(
+            std::fs::read_to_string(vm_dir.join("vm-config.json")).unwrap(),
+            serde_json::json!({ "cpus": 2 }).to_string()
+        );
+    }
+
+    #[test]
+    fn read_vm_pid_file_rejects_symlinks_nonregular_and_oversized() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let real_vms = base.join("vms");
+        let vm_dir = real_vms.join("vm-1");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+
+        let target = base.join("pid-target");
+        std::fs::write(&target, b"4242").unwrap();
+        let pid_path = vm_dir.join("ch.pid");
+        std::os::unix::fs::symlink(&target, &pid_path).unwrap();
+        assert_eq!(super::read_vm_pid_file(&vm_dir), None);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "4242");
+
+        let vms_link = base.join("vms-link");
+        std::os::unix::fs::symlink(&real_vms, &vms_link).unwrap();
+        assert_eq!(
+            super::read_vm_pid_file(&vms_link.join("vm-1")),
+            None,
+            "symlinked directory ancestors must be rejected"
+        );
+
+        std::fs::remove_file(&pid_path).unwrap();
+        let pid_c = std::ffi::CString::new(pid_path.to_str().unwrap()).unwrap();
+        // SAFETY: `pid_c` is a valid NUL-terminated path in an existing dir.
+        let rc = unsafe { nix::libc::mkfifo(pid_c.as_ptr(), 0o600 as nix::libc::mode_t) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+        assert_eq!(
+            super::read_vm_pid_file(&vm_dir),
+            None,
+            "non-regular FIFO pidfile must be rejected without blocking"
+        );
+        std::fs::remove_file(&pid_path).unwrap();
+
+        std::fs::create_dir(&pid_path).unwrap();
+        assert_eq!(super::read_vm_pid_file(&vm_dir), None);
+        std::fs::remove_dir(&pid_path).unwrap();
+
+        std::fs::write(&pid_path, format!("4321{}", " ".repeat(80))).unwrap();
+        assert_eq!(
+            super::read_vm_pid_file(&vm_dir),
+            None,
+            "oversized pidfile must be rejected by the bounded read"
+        );
+
+        std::fs::write(&pid_path, b"4321\n").unwrap();
+        assert_eq!(super::read_vm_pid_file(&vm_dir), Some(4321));
+    }
+
+    #[tokio::test]
+    async fn adopt_running_vms_skips_symlinked_pidfile_without_following() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let runtime_root = base.join("runtime");
+        let vm_dir = runtime_root.join("vms").join("vm-symlink-pid");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        let api_socket = vm_dir.join("vm.sock");
+        let mut standin = spawn_shell_standin("sleep 15; true", &api_socket);
+        let pid = standin.id().expect("stand-in pid");
+        wait_for_cmdline_containing(pid, &api_socket.to_string_lossy()).await;
+
+        let target = base.join("outside-pid");
+        std::fs::write(&target, format!("{pid}")).unwrap();
+        std::os::unix::fs::symlink(&target, vm_dir.join("ch.pid")).unwrap();
+        let exe = std::fs::read_link(format!("/proc/{pid}/exe")).unwrap();
+        let adapter = ProcessCloudHypervisorAdapter::new(exe);
+        adapter.adopt_running_vms(&runtime_root).await.unwrap();
+        assert!(
+            !adapter.vms.read().await.contains_key("vm-symlink-pid"),
+            "adoption must not follow a symlinked ch.pid"
+        );
+        assert!(std::fs::symlink_metadata(vm_dir.join("ch.pid"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), format!("{pid}"));
+
+        reap_shell_standin(&mut standin, pid).await;
+    }
+
+    #[tokio::test]
+    async fn ensure_no_live_vmm_fails_closed_on_symlink_dir_and_ignores_symlink_pidfile() {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let real_vms = base.join("vms");
+        let real_vm_dir = real_vms.join("vm-real");
+        std::fs::create_dir_all(&real_vm_dir).unwrap();
+        let vms_link = base.join("vms-link");
+        std::os::unix::fs::symlink(&real_vms, &vms_link).unwrap();
+
+        let adapter = ProcessCloudHypervisorAdapter::new(base.join("chv"));
+        let linked_cfg = VmConfig {
+            vm_id: "vm-real".to_string(),
+            cpus: 1,
+            memory_bytes: 512 * 1024 * 1024,
+            kernel_path: base.join("kernel"),
+            firmware_path: None,
+            disks: vec![],
+            nics: vec![],
+            api_socket_path: vms_link.join("vm-real").join("vm.sock"),
+            cloud_init_userdata: None,
+            hypervisor_overrides: None,
+            vsock: None,
+        };
+        match adapter.ensure_no_live_vmm(&linked_cfg).await {
+            Err(ChvError::Internal { reason }) => assert!(
+                reason.contains("cannot safely inspect"),
+                "unexpected error: {reason}"
+            ),
+            other => panic!("symlinked runtime dir must fail closed, got {other:?}"),
+        }
+
+        let api_socket = real_vm_dir.join("vm.sock");
+        let mut standin = spawn_shell_standin("sleep 15; true", &api_socket);
+        let pid = standin.id().expect("stand-in pid");
+        wait_for_cmdline_containing(pid, &api_socket.to_string_lossy()).await;
+        let target = base.join("outside-pid");
+        std::fs::write(&target, format!("{pid}")).unwrap();
+        let pid_path = real_vm_dir.join("ch.pid");
+        std::os::unix::fs::symlink(&target, &pid_path).unwrap();
+        let exe = std::fs::read_link(format!("/proc/{pid}/exe")).unwrap();
+        let adapter = ProcessCloudHypervisorAdapter::new(exe);
+        let cfg = VmConfig {
+            api_socket_path: api_socket.clone(),
+            ..linked_cfg
+        };
+        adapter.ensure_no_live_vmm(&cfg).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), format!("{pid}"));
+
+        std::fs::remove_file(&pid_path).unwrap();
+        std::fs::write(&pid_path, format!("{pid}{}", " ".repeat(80))).unwrap();
+        adapter.ensure_no_live_vmm(&cfg).await.unwrap();
+
+        reap_shell_standin(&mut standin, pid).await;
     }
 }

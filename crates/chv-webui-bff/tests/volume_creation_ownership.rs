@@ -119,6 +119,7 @@ impl MutationService for RecordingMutations {
         &self,
         _vm_id: String,
         _source: String,
+        _expected_generation: Option<u64>,
         _requested_by: String,
     ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVmResponse, BffError> {
         unreachable!("no VM mutations in these tests")

@@ -1,18 +1,76 @@
 # Runbook: VM Snapshot Restore
 
 **Severity:** SEV-2 (data unavailability) / SEV-3 (planned rollback)  
-**Automation Level:** Fully automated via API and web UI  
+**Automation Level:** API automated on legacy; Core-managed requires an API
+caller to supply `expected_generation` from an independent authoritative
+source. The shipped Web UI and `chvctl` do not supply it, and no supported
+BFF/CLI read endpoint currently exposes a VM's `desired_generation`, so
+Core-managed restore is not operator-usable through the shipped UI/CLI in this
+slice. Core-managed UI restore fails closed. See
+[Authority Modes and Qualification](#authority-modes-and-qualification).
 **Estimated Time:** 2–5 minutes  
 **Prerequisites:**
-- Target VM exists and is registered in CHV
-- At least one snapshot exists for the VM
-- Target VM must be **stopped** before restore (enforced by API)
+- Target VM exists and is registered in CHV, and the caller is authorized as
+  the VM owner (or admin)
+- At least one snapshot exists for the VM (the BFF derives the VM from the
+  stored snapshot row)
+- Target VM must be **stopped** before restore (enforced by the API: Core
+  requires desired power `Stopped`/`Created` and observed runtime absent or
+  `Stopped`/`Created`/`Shutdown`; the BFF also rejects `health_status =
+  "Unknown"` and `Running`/`Starting`/`Resuming`)
+- On **Core-managed** nodes, API callers must supply a positive
+  `expected_generation` matching the VM's current desired generation. The Web
+  UI sends none and fails closed; no supported BFF/CLI endpoint currently
+  exposes VM `desired_generation`, so do not guess or scrape it. Only a caller
+  with an authoritative value (for example an internal automation client that
+  already tracks it) can use the Core-managed path in this slice
+
+---
+
+## Authority Modes and Qualification
+
+On post-rc.23 `main` (not in `v0.4.0-rc.22` or `v0.4.0-rc.23`), VM snapshot
+restore behavior depends on the node's durable `authority_mode` for the VM's
+placement:
+
+- **`legacy`:** the unchanged historical direct Cloud Hypervisor restore path.
+  Authorization uses the durable VM authority; request-node acceptance is
+  preserved at admission, and dispatch targets the VM's effective durable
+  placement node (`operations.dispatch_node_id` NULL falls back to
+  `vm_desired_state.target_node_id`, then `live_vms.node_id`).
+  `expected_generation` is ignored and
+  journaled as `NULL`. This path preserves its prior behavior.
+- **`core-managed`:** a narrow **Row 4** Core-journaled `RestoreSnapshot` path
+  for a stopped VM only. It requires a positive `expected_generation` fitting
+  `1..=i64::MAX` and matching the VM's current desired generation, a strict
+  safe VM id, and a structurally valid snapshot path. The runtime confines the
+  snapshot under `{runtime_dir}/vms/{vm_id}/snapshots` through pinned
+  no-follow fds, requires strict bounded JSON `config.json`/`state.json` and
+  bounded regular `memory-ranges` with no symlink ancestors/leaf, and
+  cross-checks the snapshot config against the persisted `vm-config.json`
+  through a strict Cloud Hypervisor v53 allowlisted normalizer (defaults,
+  ranges, device IDs, disk/payload/device sections, authorized paths, and
+  symlink-free path components) before any marker write or VMM effect.
+- **Missing/NULL/`core-native`/unknown authority:** the control plane fails
+  closed before journaling or side effects.
+
+**Qualification caveat:** Row 4 is **Open — narrow stopped-VM artifact
+qualification**. Artifact validation is structural/config cross-check only; no
+snapshot-integrity, guest-memory, device, or firmware compatibility
+qualification is claimed, and no KVM/lab/release qualification is claimed. A
+Core-managed fresh restore must leave the restored VM exactly `Paused`;
+`Created` or any other state is refused and torn down. The controlled
+resume/start path is required before the guest runs. Do not assume a restored
+guest boots successfully until you verify it.
 
 ---
 
 ## 1. Verify VM State
 
-The restore API rejects requests for VMs in `Running`, `Starting`, or `Resuming` states.
+The restore API rejects requests for VMs in `Running`, `Starting`, or
+`Resuming` states, and for `health_status = "Unknown"`. Core-managed accept
+also requires the desired power state to be `Stopped` or `Created` and the
+observed runtime status to be absent/NULL or `Stopped`/`Created`/`Shutdown`.
 
 ### Via chvctl
 
@@ -26,11 +84,17 @@ Look for `status: Stopped`. If the VM is running, stop it first:
 chvctl vm stop <VM_ID>
 ```
 
+Stopping (or deleting) the VM also clears any stale restore marker on the
+node.
+
 ### Via API
 
 ```bash
-curl -s https://controlplane.example.com/v1/vms/<VM_ID> \
-  -H "Authorization: Bearer $TOKEN" | jq '.status'
+curl -s -X POST https://controlplane.example.com/v1/vms/get \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"vm_id": "<VM_ID>"}' \
+  | jq '.summary | {power_state, desired_power_state, observed_power_state, power_state_source, health}'
 ```
 
 ---
@@ -40,22 +104,24 @@ curl -s https://controlplane.example.com/v1/vms/<VM_ID> \
 ### Via API
 
 ```bash
-curl -s https://controlplane.example.com/v1/vms/<VM_ID>/snapshots \
-  -H "Authorization: Bearer $TOKEN" | jq '.snapshots[] | {id, created_at, name}'
+curl -s -X POST https://controlplane.example.com/v1/vms/snapshots \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"vm_id": "<VM_ID>"}' \
+  | jq '.items[] | {snapshot_id, created_at, name}'
 ```
 
-Note the `snapshot_id` you want to restore.
+Note the `snapshot_id` you want to restore. For a Core-managed restore the
+caller must already know the VM's current `desired_generation` from an
+authoritative source: `/v1/vms`, `/v1/vms/get`, `/v1/tasks`, `/v1/tasks/get`,
+and `chvctl` do not expose VM `desired_generation` (only volume summaries
+expose a volume's `desired_generation`). Do not guess it or derive it from
+stale operation rows. If you cannot obtain the authoritative value, leave the
+VM on the legacy path and do not attempt a Core-managed restore.
 
 ---
 
 ## 3. Execute Restore
-
-### Via Web UI
-
-1. Navigate to **Default Cloud → Hosts → Instances → `<VM_NAME>`**
-2. Click the **Snapshots** tab
-3. Find the target snapshot and click **Restore**
-4. Confirm the warning: the current VM state will be replaced
 
 ### Via API
 
@@ -68,10 +134,36 @@ curl -X POST https://controlplane.example.com/v1/vms/snapshots/restore \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
-    "vm_id": "<VM_ID>",
-    "snapshot_id": "<SNAPSHOT_ID>"
+    "snapshot_id": "<SNAPSHOT_ID>",
+    "expected_generation": <DESIRED_GENERATION>
   }' | jq
 ```
+
+- The route is `POST` and reads `snapshot_id` plus optional
+  `expected_generation` from the payload. It does **not** read `vm_id`; the
+  VM is derived from the stored `vm_snapshots` row.
+- On a **Core-managed** node, `expected_generation` is required to be a
+  positive integer matching the VM's current desired generation. Absent/null
+  is forwarded as zero and the Core accept fails closed; malformed or
+  out-of-range values are `BadRequest`. Because no supported BFF/CLI read
+  endpoint exposes VM `desired_generation` in this slice, only callers with an
+  independently authoritative value can execute this path; the Web UI cannot.
+- On a **legacy** node the field is optional and ignored by the legacy
+  direct-CH path.
+- A final artifact symlink is refused for restore.
+
+### Via Web UI
+
+1. Navigate to **Default Cloud → Hosts → Instances → `<VM_NAME>`**
+2. Click the **Snapshots** tab
+3. Find the target snapshot and click **Restore**
+4. Confirm the warning: the current VM state will be replaced
+
+> **Caveat:** the Web UI currently sends only `vm_id` and `snapshot_id`, with
+> no `expected_generation`. **On a Core-managed node the UI restore therefore
+> fails closed**; use the API call above with the positive matching
+> `expected_generation`. The UI path works only where the unchanged legacy
+> authority path is selected.
 
 ---
 
@@ -80,10 +172,63 @@ curl -X POST https://controlplane.example.com/v1/vms/snapshots/restore \
 Restore is dispatched as a `RestoreSnapshot` operation. Monitor via:
 
 ```bash
-# Poll operation status
-curl -s "https://controlplane.example.com/v1/operations?vm_id=<VM_ID>" \
-  -H "Authorization: Bearer $TOKEN" | jq '.operations[] | select(.operation_type == "RestoreSnapshot") | {operation_id, status, completed_at, error}'
+# List tasks and select this VM's RestoreSnapshot operation
+curl -s -X POST https://controlplane.example.com/v1/tasks \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"page": 1, "page_size": 200, "filters": {}}' \
+  | jq '.items[] | select(.operation == "RestoreSnapshot" and .resource_id == "<VM_ID>") | {task_id, status, operation, resource_id, started_unix_ms, finished_unix_ms, error_code, error_message}'
+
+# Or fetch one task by its id
+curl -s -X POST https://controlplane.example.com/v1/tasks/get \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"task_id": "<TASK_ID>"}' | jq '.detail'
 ```
+
+On a Core-managed node a lost terminal ack is reconciled from the node's Core
+journal through `GetOperationStatus` (no redispatch); a restart-interrupted
+operation becomes `InspectRequired` under the ordinary policy. Runtime retry
+and process recovery use the durable `restore-marker.json` phases
+`restore_intent`, `restored_paused`, and `resuming`:
+
+- `restore_intent`: a retry re-validates and re-runs the fresh restore when no
+  live VMM exists; a live VMM under `restore_intent` is refused
+  (`RESTORE_MARKER_UNEXPECTED_LIVE`).
+- `restored_paused`: a live paused VM is accepted idempotently; a live wrong
+  state conflicts. A dead/absent VMM re-validates and re-runs the fresh
+  restore (returning to `Paused`) on retry. `start_vm` recovery re-validates
+  the marker snapshot path/config before resuming a live paused VM, and
+  re-validates and re-restores a dead restored VM before resuming.
+- `resuming`: a live paused VMM retries resume; live running converges by
+  confirming boot, clearing the marker, and ensuring vsock; a dead or
+  missing-config VMM is refused (`RESTORE_MARKER_RESUMING_DEAD`) without cold
+  booting or `/vm.create`.
+
+The fresh Core restore path validates any existing marker before snapshot
+artifact/persisted-config validation (so malformed, mismatched, or `resuming`
+markers are not masked) and validates the persisted config before staging,
+copies the three artifacts into a private staging directory (mode 0700/0400),
+and spawns a fresh VMM with `--no-shutdown --api-socket` and no `/vm.create`.
+It proves no live VMM before stale-socket cleanup
+(`RESTORE_VMM_ALREADY_RUNNING`), retires a dead tracked console generation,
+uses no-follow stderr logs, an atomic no-follow `ch.pid` write (it reads and
+validates but never writes `vm-config.json`), and confined socket cleanup that
+unlinks only Unix sockets (regular files and symlinks are refused/preserved;
+shared create/re-spawn/reboot-vsock/tracked-and-untracked-delete/orphan-cleanup/
+hot-remove/migration-adoption paths use the confined helpers for the
+pidfile/config/socket operations each performs; compute-update/attach-
+persistence config writers and vsock relay socket cleanup remain pre-existing
+and are not claimed as confined in this slice), calls
+`PUT /api/v1/vm.restore` with `{source_url: "file://<private staged copy>",
+resume: false}` (the marker stores the canonical original snapshot path), and
+requires the restored VMM to be exactly `Paused`. A controlled resume
+(writing `Resuming` before `vm.resume`) waits up to 5 s for `Running`,
+confirms boot, clears the marker, and ensures vsock. `Resuming` start recovery
+converges a live `Running`/`Paused` VMM only after revalidating the marker
+snapshot path/config. Failure or cancellation tears down the child (reaped or
+retained by a detached reaper until reaped), exact sockets, pidfile, staging
+copy, and rolls the marker back to its previous phase.
 
 Or check the agent logs:
 
@@ -95,26 +240,35 @@ sudo journalctl -u chv-agent -f | grep -i restore
 
 ## 5. Verify Restore
 
-### Start the VM
+### Start (or resume) the VM
 
 ```bash
 chvctl vm start <VM_ID>
 ```
 
+For a Core-managed restored VM this is the controlled resume path. A normal
+paused VM without a restore marker is unchanged.
+
 ### Verify guest health
 
-Connect to the VM via SSH or the configured console. Verify data integrity: filesystems, running services, and application state.
+Connect to the VM via SSH or the configured console. Verify data integrity:
+filesystems, running services, and application state. Remember that Row 4
+qualifies only structural artifact confinement and configuration cross-check;
+verify guest memory, devices, and firmware behavior yourself.
 
 ---
 
 ## 6. Rollback of a Restore (if needed)
 
-If the restored snapshot is corrupt or incorrect, you can restore a different snapshot. Each restore operation overwrites the VM's current disk state with the snapshot contents. There is no automatic "undo" — ensure you have multiple snapshots before performing a restore on a production VM.
+If the restored snapshot is corrupt or incorrect, you can restore a different
+snapshot. A restore replaces the VM's current runtime state with the snapshot
+artifact contents on the selected path. There is no automatic "undo" — ensure
+you have multiple snapshots before performing a restore on a production VM.
 
 **Best practice:** Create a new snapshot immediately before any restore:
 
 ```bash
-curl -X POST https://controlplane.example.com/v1/vms/snapshots \
+curl -X POST https://controlplane.example.com/v1/vms/snapshots/create \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
   -d '{"vm_id": "<VM_ID>", "name": "pre-restore-safety"}'
@@ -126,20 +280,52 @@ curl -X POST https://controlplane.example.com/v1/vms/snapshots \
 
 | Symptom | Diagnostic | Resolution |
 |---------|-----------|------------|
-| `VM must be stopped before restore` | VM is running | Stop the VM first (`chvctl vm stop`) |
-| `RestoreSnapshot operation failed` | Check agent logs | `journalctl -u chv-agent -n 200` — look for Cloud Hypervisor API errors |
-| `Snapshot not found` | Snapshot was deleted by retention | Check `backup_jobs` table for shipped artifact; follow [Backup Artifact Restore](backup-artifact-restore.md) |
-| VM won't start after restore | Cloud Hypervisor restore may have left partial state | Stop VM, delete `disk.qcow2`, restore from backup artifact manually |
+| `VM must be stopped before restore` or running-state refusal | VM is running/starting/resuming, or Core desired/observed state is not stopped (`Stopped`/`Created`, observed absent/`Stopped`/`Created`/`Shutdown`) | Stop the VM first (`chvctl vm stop`) and wait for `Stopped` |
+| `FailedPrecondition` during accept | VM has no owning node, unknown/missing authority, or missing desired-state row | Check placement/authority mode and VM desired state; do not bypass by editing files |
+| `BadRequest` for `expected_generation` | Malformed, non-unsigned-integer, or out-of-`i64` value | Supply a positive integer matching the VM's current desired generation |
+| Core-managed request rejected for missing generation | UI sent no `expected_generation`, or API omitted it (forwarded as zero) | Use the API with the positive matching `expected_generation` |
+| `RESTORE_VMM_ALREADY_RUNNING` | A live Cloud Hypervisor still answers the VM socket | Verify the real VM/process state; do not delete sockets blindly |
+| `RESTORE_CONFIG_INVALID`, `RESTORE_MARKER_SNAPSHOT_INVALID`, `RESTORE_VM_DIR_INVALID`, `RESTORE_RUNTIME_ROOT_UNAVAILABLE` | Snapshot artifact/config failed confinement, strict v53 normalization/range checks, or persisted-config cross-check (including live marker revalidation) | Verify the snapshot directory is a regular, non-symlink artifact under `{runtime_dir}/vms/{vm_id}/snapshots`, with valid strict `config.json`/`state.json`/`memory-ranges` matching the persisted config |
+| `RESTORE_MARKER_INVALID` | Malformed/mismatched marker, symlink/non-regular marker, non-real VM runtime directory, or existing marker against a fresh restore path that does not match/is `resuming` | Inspect the VM runtime dir; do not follow or replace symlinks |
+| `RESTORE_MARKER_UNEXPECTED_LIVE` | `restore_intent` marker with a live VMM | Inspect the live VMM; recovery must not boot or re-restore over it |
+| `RESTORE_MARKER_RESUMING_DEAD` | `resuming` marker but the VMM is dead or config is missing | Do not cold boot via this path; inspect logs/state and follow operation recovery |
+| `RESTORE_STATE_UNEXPECTED` | Restored VMM came up in an unexpected state | Check agent logs and Cloud Hypervisor state; stop/delete clears the marker |
+| `RestoreSnapshot operation failed` | Check agent logs | `journalctl -u chv-agent -n 200` — look for Cloud Hypervisor API errors and the `RESTORE_*` code |
+| `Snapshot not found` | Snapshot was deleted by retention or not present for this VM | Check the VM's snapshot list; follow [Backup Artifact Restore](backup-artifact-restore.md) only for externally produced artifacts |
+| VM won't start after restore | Cloud Hypervisor restore may have left partial state or the guest snapshot may be incompatible | Preserve logs and the runtime/marker state for diagnosis; stop the VM (clears the marker) and restore from a known-good artifact or follow [Backup Artifact Restore](backup-artifact-restore.md) |
 
 ## What Happens Under the Hood
 
-1. The backend-for-frontend (BFF) validates that the VM is stopped
-2. The BFF dispatches `RestoreSnapshot` to the `chv-agent` on the node hosting the VM
-3. `chv-agent` calls the Cloud Hypervisor API: `PUT /api/v1/vm.restore` with `source_url=file:///var/lib/chv/agent/vms/{vm_id}/snapshots/{snapshot_id}`
-4. Cloud Hypervisor loads the snapshot state and disk image
-5. The BFF marks the operation `Succeeded` or `Failed`
+1. The backend-for-frontend (BFF) verifies ownership/authorization, the
+   stopped/runtime/health gate, `snapshot_id`, and optional
+   `expected_generation` (against the stored snapshot row's VM), and resolves
+   the snapshot artifact path (refusing a final symlink for restore).
+2. The control plane resolves the VM's durable placement and authority:
+   - **legacy:** dispatches `RestoreSnapshot` through durable VM placement to
+     the effective node's `chv-agent` (`operations.dispatch_node_id` NULL falls
+     back to `vm_desired_state.target_node_id`, then `live_vms.node_id`;
+     historical request-node acceptance is preserved at admission), which calls the Cloud Hypervisor
+     API with the snapshot source path (unchanged historical behavior;
+     `expected_generation` ignored).
+   - **core-managed:** validates a positive matching `expected_generation`,
+     strict VM id/path, desired power `Stopped`/`Created`, and observed
+     runtime absent/`Stopped`/`Created`/`Shutdown`; journals a VM-subject
+     Core `RestoreSnapshot` operation (journal-only, no desired-state or
+     generation change) with durable replay/authority/dispatch-node fences;
+     the orchestrator dispatches it to the node's Core executor and observes
+     the result through the Core journal/`GetOperationStatus`.
+3. On the Core executor, the runtime re-validates the command/journal binding,
+   confines and cross-checks the snapshot artifact/config, writes the durable
+   restore marker, stages a private 0700 copy, spawns a fresh VMM without
+   `/vm.create`, calls `PUT /api/v1/vm.restore` with `resume: false` against the
+   staged copy, requires exact `Paused`, and registers ownership; the
+   controlled resume/start path writes `Resuming`, calls `vm.resume`, confirms
+   `Running`/boot, clears the marker, and ensures vsock.
+4. The control plane marks the operation `Succeeded` or `Failed` from the
+   terminal ack or reconciled Core journal status; `stop`/`delete` clear a
+   restore marker.
 
 ## Related Runbooks
 
-- [Backup Artifact Restore](backup-artifact-restore.md) — When the local snapshot has been pruned
+- [Backup Artifact Restore](backup-artifact-restore.md) — When the local snapshot has been pruned or the artifact came from outside CHV
 - [Volume Snapshot Restore](volume-snapshot-restore.md) — For volume-level (not VM-level) recovery

@@ -396,7 +396,7 @@ For detailed step-by-step procedures covering VM snapshot restore, volume snapsh
 
 | Runbook | Scenario |
 |---------|----------|
-| [VM Snapshot Restore](runbooks/vm-snapshot-restore.md) | Restore a VM from a local snapshot (automated) |
+| [VM Snapshot Restore](runbooks/vm-snapshot-restore.md) | Restore a stopped VM from a local snapshot (API automated; Core-managed requires API-supplied `expected_generation` from an independently authoritative source; no shipped UI/CLI read path exposes VM `desired_generation`; legacy/UI caveats in the runbook) |
 | [Volume Snapshot Restore](runbooks/volume-snapshot-restore.md) | Restore a volume from a local snapshot (local/Ceph automated; LVM/iSCSI manual) |
 | [Backup Artifact Restore](runbooks/backup-artifact-restore.md) | Restore a VM from an externally produced S3/NFS disk artifact (manual; CHV creates none) |
 | [Control Plane DR](runbooks/control-plane-dr.md) | Recover the control plane after host failure or DB corruption |
@@ -485,7 +485,7 @@ ack/observation/status path and are never offloaded to the legacy copy lane,
 even if the node later downgrades to `legacy`. Legacy `RestoreVolume` rows
 (durable NULL `expected_generation`) remain eligible only on an explicit
 legacy node with the copy capability. `SnapshotVm`, `DeleteVolumeSnapshot`,
-and administrative RPCs are never offloaded.
+`RestoreSnapshot`, and administrative RPCs are never offloaded.
 
 ### Queue, concurrency, and deadlines
 
@@ -687,6 +687,72 @@ that require a session or export identity keep the refusals above and the
 #376 cross-restart handle caveat. Re-verify the end-to-end lifecycle after the
 upgrade with a detached local volume: snapshot → restore (carrier holds the
 snapshot bytes) → delete-snapshot (artifact gone, carrier intact).
+
+---
+
+## VM Snapshot Restore on Core-Managed Nodes (Row 4, narrow qualification)
+
+On post-rc.23 `main` (not in `v0.4.0-rc.22` or `v0.4.0-rc.23`), VM snapshot
+restore has a narrow Core-managed path for a **stopped VM only**. It is
+**Open — narrow stopped-VM artifact qualification**; no snapshot-integrity,
+memory, device, or firmware compatibility qualification and no KVM/lab/release
+qualification is claimed.
+
+- **Authority and request shape.** Exact `core-managed` authority routes
+  through Core; exact `legacy` keeps the historic direct-CH path and ignores
+  the additive field (journals `expected_generation = NULL`); missing/NULL/
+  `core-native`/unknown authority fails closed. The BFF
+  `POST /v1/vms/snapshots/restore` reads `snapshot_id` and optional
+  `expected_generation` (it does not read `vm_id`; the VM is derived from the
+  stored snapshot row). The Core accept requires a positive
+  `expected_generation` (≤`i64::MAX`) matching the VM's current desired
+  generation; absent/null is forwarded as zero and fails Core accept closed,
+  malformed/out-of-range values are `BadRequest`; mutation-service
+  `BadRequest`/`Conflict` errors propagate typed (HTTP 400/409), and a final
+  artifact symlink is refused for restore.
+- **Stop gate and UI caveat.** Core accept requires desired power
+  `Stopped`/`Created` and observed runtime absent/NULL or `Stopped`/`Created`/
+  `Shutdown`; the BFF independently rejects `health_status = "Unknown"` and
+  `Running`/`Starting`/`Resuming`. The Web UI currently sends no
+  `expected_generation`, so Core-managed UI restore fails closed; API callers
+  must supply the positive matching value. No supported BFF/CLI read endpoint
+  currently exposes VM `desired_generation`, so only a caller with an
+  independently authoritative value can use the Core-managed path in this
+  slice.
+- **Artifact and marker behavior.** Before writing any marker or touching a
+  VMM, the runtime confines the snapshot under
+  `{runtime_dir}/vms/{vm_id}/snapshots` (no symlink ancestors/leaf, bounded
+  regular `config.json`/`state.json`/`memory-ranges`, strict
+  duplicate-key-free JSON) and cross-checks the snapshot config against the
+  persisted `vm-config.json` through a strict Cloud Hypervisor v53 allowlisted
+  normalizer (defaults/ranges, disk/payload/device sections, authorized paths,
+  and symlink-free path components). This is structural/config validation
+  only. A durable `restore-marker.json` (`restore_intent`/`restored_paused`/
+  `resuming`) makes retries explicit: the three artifacts are copied into a
+  private staging directory (0700/0400), a fresh VMM is spawned with
+  `--no-shutdown --api-socket` and no `/vm.create`, `PUT /api/v1/vm.restore`
+  uses `resume: false` against the staged copy, and the restored VM must be
+  exactly `Paused` (`Created` or any other state is refused and torn down)
+  before a controlled resume writes `resuming`, calls `vm.resume`, waits up to
+  5 s for `Running`, confirms boot, clears the marker, and ensures vsock.
+  Failure or cancellation tears down the child, sockets, pidfile, staging, and
+  rolls the marker back. Start recovery re-validates live marker snapshot
+  path/config before resume/convergence, re-validates and re-restores dead
+  phases, and refuses dead `resuming` (`RESTORE_MARKER_RESUMING_DEAD`) without
+  cold-booting; stop/delete clear the marker. Normal paused VMs without a
+  marker are unchanged.
+- **Troubleshooting codes.** Look for `RESTORE_RUNTIME_ROOT_UNAVAILABLE`,
+  `RESTORE_VM_DIR_INVALID`, `RESTORE_CONFIG_INVALID`, `RESTORE_MARKER_INVALID`,
+  `RESTORE_MARKER_SNAPSHOT_INVALID`, `RESTORE_STATE_UNEXPECTED`,
+  `RESTORE_VMM_ALREADY_RUNNING`, `RESTORE_MARKER_UNEXPECTED_LIVE`, and
+  `RESTORE_MARKER_RESUMING_DEAD` in operation status/agent logs. A dead
+  `restored_paused` marker re-validates and re-runs the fresh restore on a
+  Core restore-operation retry (returning to `Paused`); a live wrong state
+  still conflicts. `start_vm` recovery likewise re-adopts/revalidates and
+  re-restores before resuming.
+
+See the [VM Snapshot Restore runbook](runbooks/vm-snapshot-restore.md) and the
+[Row 4 design writeup](design/row-4-vm-snapshot-restore.md).
 
 ---
 
@@ -1839,9 +1905,11 @@ was observed and how it was verified — it is recorded in the journal.
 
 ### Lost Terminal Ack (automatic Core journal reconciliation, #947)
 
-`SnapshotVolume`, `CloneVolume`, `DeleteVolume` (#1080), `SnapshotVm`, and
-qualified Core `ResizeVolume` execute asynchronously in the node's Core
-executor, so the dispatch ack only reports `in_progress`. If the
+`SnapshotVolume`, `CloneVolume`, `DeleteVolume` (#1080), `SnapshotVm`,
+narrowly implemented Core `RestoreSnapshot` (row 4; **Open — narrow
+stopped-VM artifact qualification**), and qualified Core `ResizeVolume`
+execute asynchronously in the node's Core executor, so the dispatch ack only
+reports `in_progress`. If the
 terminal ack is lost (agent crash, dropped connection, control-plane restart),
 the operation used to stay `RetryPending` with its `snapshot_op` marker set
 forever. The execution poll now reads the node's journal through the read-only
@@ -1903,6 +1971,28 @@ forever. The execution poll now reads the node's journal through the read-only
   the fast guard's early refusal and this store-binding refusal are
   non-terminalising; only the per-volume live-owner refusal terminalises the
   refused operation as `Failed/INTENT_PERSISTENCE_FAILED`.
+- **Row 4 restore-snapshot specifics.** Core-managed `RestoreSnapshot` rows
+  are identified by a durable positive `expected_generation`; legacy rows
+  (durable NULL) authorize via durable VM authority, preserve historical
+  request-node acceptance, dispatch to the effective VM placement node
+  (`dispatch_node_id` NULL falls back to `vm_desired_state.target_node_id`,
+  then `live_vms.node_id`) on the historical direct-CH path, and are not in the
+  Core observation family.
+  The control plane journals the durable VM node and
+  caller-observed generation, stores the bare source dispatch payload in
+  `operations.correlation_id`, uses the generation-derived idempotency key
+  `RestoreSnapshot:<node>:<vm>:<generation>:source=<source>` and natural
+  observation `(vm, source, expected_generation)` (ambiguity conflicts), and validates replay type/resource/source/expected generation/
+  desired generation/dispatch node before probes or power gates. A terminal
+  `Succeeded` replay returns the original operation without probes/writes;
+  `Failed/NODE_REMOVED` is refused; retryable statuses reuse the journaled
+  operation/key; other terminal statuses conflict. A lost Core restore
+  response reconciles through `GetOperationStatus` without redispatch, and an
+  empty ack is polled. A restart-interrupted Core restore uses the ordinary
+  `InspectRequired` policy; runtime `restore-marker.json` phases make a retry
+  or start recovery explicit (see the row 4 section above). Pre-send
+  refusals and store-read errors stay in the bounded retry arm; Core restore
+  rows are excluded from the legacy copy lane.
 - **Non-terminal** (`accepted`/`running`), **not found**, **identity
   mismatch**, **observation unsupported**, an **old agent** that predates the
   RPC (gRPC `UNIMPLEMENTED`), or any timeout/transport failure: the row keeps

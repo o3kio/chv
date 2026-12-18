@@ -15238,6 +15238,1039 @@ async fn delete_volume_snapshot_accepts_legacy_and_threads_snapshot_name() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// Row 4: Core-managed VM RestoreSnapshot lifecycle tests
+// ---------------------------------------------------------------------------
+
+fn restore_snapshot_request(node: &str, vm: &str) -> proto::RestoreSnapshotRequest {
+    proto::RestoreSnapshotRequest {
+        meta: Some(snapshot_family_meta(node)),
+        node_id: node.into(),
+        vm_id: vm.into(),
+        source: "vm-snap-1".into(),
+        expected_generation: 0,
+    }
+}
+
+fn core_restore_snapshot_request(
+    node: &str,
+    vm: &str,
+    expected_generation: u64,
+) -> proto::RestoreSnapshotRequest {
+    let mut request = restore_snapshot_request(node, vm);
+    request.expected_generation = expected_generation;
+    request
+}
+
+async fn seed_restore_snapshot_vm(pool: &StorePool, vm_id: &str, node_id: &str) {
+    sqlx::query("INSERT INTO vms (vm_id, display_name, node_id) VALUES (?, ?, ?)")
+        .bind(vm_id)
+        .bind(vm_id)
+        .bind(node_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO vm_desired_state \
+         (vm_id, desired_generation, desired_power_state, target_node_id) \
+         VALUES (?, 1, 'Stopped', ?)",
+    )
+    .bind(vm_id)
+    .bind(node_id)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO vm_observed_state \
+         (vm_id, observed_generation, runtime_status, health_status, node_id) \
+         VALUES (?, 1, 'Stopped', 'healthy', ?)",
+    )
+    .bind(vm_id)
+    .bind(node_id)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn vm_desired_power_and_generation(pool: &StorePool, vm_id: &str) -> (i64, Option<String>) {
+    sqlx::query_as(
+        "SELECT desired_generation, desired_power_state \
+         FROM vm_desired_state WHERE vm_id = ?",
+    )
+    .bind(vm_id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+async fn assert_nothing_journaled_vm(pool: &StorePool, vm_id: &str) {
+    let ops = operation_count(pool).await;
+    assert_eq!(ops, 0, "a rejected request must not journal an operation");
+    assert_eq!(
+        vm_desired_power_and_generation(pool, vm_id).await,
+        (1, Some("Stopped".to_string())),
+        "a rejected VM restore must not mutate vm_desired_state"
+    );
+}
+
+#[tokio::test]
+async fn restore_snapshot_accepts_legacy_and_threads_source() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_with_authority_mode(&pool, "node-vm-home", Some("legacy")).await;
+    seed_node_with_authority_mode(&pool, "node-request", Some("legacy")).await;
+    seed_restore_snapshot_vm(&pool, "vm-leg-1", "node-vm-home").await;
+
+    let mut request = restore_snapshot_request("node-request", "vm-leg-1");
+    request.source = "snap-legacy-1".into();
+    request.expected_generation = 0;
+    let ack = service
+        .restore_snapshot(request, None)
+        .await
+        .expect("legacy VM snapshot restore must be accepted");
+    assert_eq!(ack.result.expect("ack result").status, "OK");
+
+    let (operation_type, status, expected_generation, correlation, dispatch_node): (
+        String,
+        String,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "SELECT operation_type, status, expected_generation, correlation_id, dispatch_node_id \
+         FROM operations WHERE operation_type = 'RestoreSnapshot'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(operation_type, "RestoreSnapshot");
+    assert_eq!(status, "Accepted");
+    assert_eq!(
+        expected_generation, None,
+        "legacy restore must preserve the historical E=NULL journal"
+    );
+    assert_eq!(
+        correlation.as_deref(),
+        Some("snap-legacy-1"),
+        "the accepted legacy restore must carry its raw source in correlation_id"
+    );
+    assert_eq!(
+        dispatch_node, None,
+        "legacy acceptance keeps the historical generic-create NULL dispatch node"
+    );
+    assert_eq!(
+        vm_desired_power_and_generation(&pool, "vm-leg-1").await,
+        (1, Some("Stopped".to_string()))
+    );
+}
+
+#[tokio::test]
+async fn restore_snapshot_fails_closed_without_explicit_authority() {
+    for case in [
+        "null_authority",
+        "no_inventory",
+        "core_native_authority",
+        "unknown_authority",
+    ] {
+        let (service, pool) = snapshot_family_test_service().await;
+        let node_id = "node-rs-auth";
+        let vm_id = "vm-rs-auth";
+        match case {
+            "null_authority" => {
+                seed_node_with_authority_mode(&pool, node_id, None).await;
+            }
+            "no_inventory" => {
+                seed_node_without_inventory(&pool, node_id).await;
+            }
+            "core_native_authority" => {
+                seed_node_with_authority_mode(&pool, node_id, Some("core-native")).await;
+            }
+            "unknown_authority" => {
+                seed_node_with_authority_mode(&pool, node_id, Some("future-mode")).await;
+            }
+            _ => unreachable!(),
+        }
+        seed_restore_snapshot_vm(&pool, vm_id, node_id).await;
+
+        let result = service
+            .restore_snapshot(restore_snapshot_request(node_id, vm_id), None)
+            .await;
+        assert!(
+            matches!(result, Err(ControlPlaneServiceError::FailedPrecondition(_))),
+            "{case}: non-explicit VM restore authority must fail closed, got {result:?}"
+        );
+        assert_nothing_journaled_vm(&pool, vm_id).await;
+    }
+}
+
+type RestoreSnapshotOperationRow = (
+    String,
+    String,
+    Option<String>,
+    Option<i64>,
+    Option<i64>,
+    Option<String>,
+    String,
+);
+
+#[tokio::test]
+async fn restore_snapshot_accepts_core_managed_vm() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_with_authority_mode(&pool, "node-cm", Some("core-managed")).await;
+    seed_restore_snapshot_vm(&pool, "vm-cm-1", "node-cm").await;
+
+    let mut request = core_restore_snapshot_request("node-advisory", "vm-cm-1", 1);
+    request.source = "snap-vm-1".into();
+    request.meta.as_mut().unwrap().operation_id = "op-core-restore-snapshot-1".into();
+    request.meta.as_mut().unwrap().desired_state_version = "auto".into();
+    let ack = service
+        .restore_snapshot(request, None)
+        .await
+        .expect("Core-managed VM snapshot restore must be accepted");
+    let operation_id = ack.result.expect("ack result").operation_id;
+
+    let (
+        resource_kind,
+        operation_type,
+        journal_node,
+        stored_e,
+        stored_g,
+        correlation,
+        idempotency_key,
+    ): RestoreSnapshotOperationRow = sqlx::query_as(
+        "SELECT resource_kind, operation_type, dispatch_node_id, expected_generation, \
+                desired_generation, correlation_id, idempotency_key \
+         FROM operations WHERE operation_id = ?",
+    )
+    .bind(&operation_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(resource_kind, "vm");
+    assert_eq!(operation_type, "RestoreSnapshot");
+    assert_eq!(
+        journal_node.as_deref(),
+        Some("node-cm"),
+        "Core dispatch must bind the durable VM node, not the advisory request node"
+    );
+    assert_eq!(stored_e, Some(1));
+    assert!(
+        stored_g.is_some_and(|generation| generation > 1),
+        "auto-reserved dispatch generation must be distinct from E: {stored_g:?}"
+    );
+    assert_eq!(correlation.as_deref(), Some("snap-vm-1"));
+    assert_eq!(idempotency_key, "request:op-core-restore-snapshot-1");
+    assert_eq!(
+        vm_desired_power_and_generation(&pool, "vm-cm-1").await,
+        (1, Some("Stopped".to_string())),
+        "VM snapshot restore is journal-only and must not write/bump desired state"
+    );
+}
+
+#[tokio::test]
+async fn restore_snapshot_core_replays_success_without_writes() {
+    for caller_operation_id in [Some("op-core-rs-replay-success"), None] {
+        let (service, pool) = snapshot_family_test_service().await;
+        seed_node_with_authority_mode(&pool, "node-cm", Some("core-managed")).await;
+        seed_restore_snapshot_vm(&pool, "vm-cm-1", "node-cm").await;
+
+        let mut request = core_restore_snapshot_request("node-cm", "vm-cm-1", 1);
+        request.meta.as_mut().unwrap().desired_state_version = "auto".into();
+        request.meta.as_mut().unwrap().operation_id =
+            caller_operation_id.unwrap_or_default().into();
+        let first = service
+            .restore_snapshot(request.clone(), None)
+            .await
+            .expect("the first Core restore is accepted");
+        let operation_id = first.result.expect("ack result").operation_id;
+        sqlx::query(
+            "UPDATE operations SET status = 'Succeeded', error_code = NULL, \
+             error_message = NULL WHERE operation_id = ?",
+        )
+        .bind(&operation_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        // Advance the VM state after success to prove replay precedes the
+        // accept-time generation/power gates and performs no writes.
+        sqlx::query(
+            "UPDATE vm_desired_state SET desired_generation = 2, \
+             desired_power_state = 'Running' WHERE vm_id = 'vm-cm-1'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let state_before = vm_desired_power_and_generation(&pool, "vm-cm-1").await;
+        let operations_before = operation_count(&pool).await;
+        let events_before = operation_event_count(&pool, &operation_id).await;
+
+        let replay = service
+            .restore_snapshot(request, None)
+            .await
+            .expect("a response-loss retry must replay the recorded success");
+        assert_eq!(
+            replay.result.expect("ack result").operation_id,
+            operation_id
+        );
+        assert_eq!(operation_count(&pool).await, operations_before);
+        assert_eq!(
+            operation_event_count(&pool, &operation_id).await,
+            events_before,
+            "a successful replay must not append a fresh dispatch event"
+        );
+        assert_eq!(
+            vm_desired_power_and_generation(&pool, "vm-cm-1").await,
+            state_before,
+            "a successful replay must not mutate vm_desired_state"
+        );
+    }
+}
+
+#[tokio::test]
+async fn restore_snapshot_core_replay_after_legacy_downgrade_is_refused_without_mutation() {
+    for caller_operation_id in [Some("op-core-rs-downgrade"), None] {
+        let (service, pool) = snapshot_family_test_service().await;
+        seed_node_with_authority_mode(&pool, "node-cm", Some("core-managed")).await;
+        seed_restore_snapshot_vm(&pool, "vm-cm-1", "node-cm").await;
+
+        let mut request = core_restore_snapshot_request("node-cm", "vm-cm-1", 1);
+        request.meta.as_mut().unwrap().desired_state_version = "auto".into();
+        request.meta.as_mut().unwrap().operation_id =
+            caller_operation_id.unwrap_or_default().into();
+        let first = service
+            .restore_snapshot(request.clone(), None)
+            .await
+            .expect("the Core restore is accepted");
+        let operation_id = first.result.expect("ack result").operation_id;
+
+        sqlx::query(
+            "UPDATE node_inventory SET authority_mode = 'legacy' WHERE node_id = 'node-cm'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let operation_before: (String, Option<i64>, Option<i64>, Option<String>, String) =
+            sqlx::query_as(
+                "SELECT status, desired_generation, expected_generation, correlation_id, \
+                        idempotency_key FROM operations WHERE operation_id = ?",
+            )
+            .bind(&operation_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let state_before = vm_desired_power_and_generation(&pool, "vm-cm-1").await;
+        let events_before = operation_event_count(&pool, &operation_id).await;
+
+        let result = service.restore_snapshot(request.clone(), None).await;
+        assert!(
+            matches!(result, Err(ControlPlaneServiceError::Conflict(ref message))
+                if message.contains("Core-managed") && message.contains("legacy")),
+            "downgraded Core restore replay must fail closed, got {result:?}"
+        );
+        assert_eq!(operation_count(&pool).await, 1);
+        assert_eq!(
+            operation_event_count(&pool, &operation_id).await,
+            events_before,
+            "the refused replay must not append an operation event"
+        );
+        let operation_after: (String, Option<i64>, Option<i64>, Option<String>, String) =
+            sqlx::query_as(
+                "SELECT status, desired_generation, expected_generation, correlation_id, \
+                        idempotency_key FROM operations WHERE operation_id = ?",
+            )
+            .bind(&operation_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(operation_after, operation_before);
+        assert_eq!(
+            vm_desired_power_and_generation(&pool, "vm-cm-1").await,
+            state_before
+        );
+
+        // Dropping E to 0 while keeping the caller operation id must not
+        // bypass the downgrade refusal into a fresh legacy accept. An auto
+        // request without an operation id has no stable identity at E=0 and
+        // retains the Row 3 residual caveat documented in the helper.
+        if caller_operation_id.is_some() {
+            let mut zero_e = request;
+            zero_e.expected_generation = 0;
+            let result = service.restore_snapshot(zero_e, None).await;
+            assert!(
+                matches!(result, Err(ControlPlaneServiceError::Conflict(ref message))
+                    if message.contains("Core-managed") && message.contains("legacy")),
+                "downgraded Core operation must stay fenced even with E=0, got {result:?}"
+            );
+            assert_eq!(operation_count(&pool).await, 1);
+            assert_eq!(
+                vm_desired_power_and_generation(&pool, "vm-cm-1").await,
+                state_before
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn restore_snapshot_downgrade_refusal_uses_durable_vm_node_for_explicit_generation_key() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_with_authority_mode(&pool, "node-cm", Some("core-managed")).await;
+    seed_restore_snapshot_vm(&pool, "vm-cm-1", "node-cm").await;
+
+    // Explicit desired_state_version + empty operation id journals under the
+    // durable VM node key, while the caller supplies an unrelated request node.
+    let mut request = core_restore_snapshot_request("node-advisory", "vm-cm-1", 1);
+    request.meta.as_mut().unwrap().operation_id = String::new();
+    request.meta.as_mut().unwrap().desired_state_version = "1".into();
+    let first = service
+        .restore_snapshot(request.clone(), None)
+        .await
+        .expect("the Core restore is accepted");
+    let operation_id = first.result.expect("ack result").operation_id;
+    let key: String =
+        sqlx::query_scalar("SELECT idempotency_key FROM operations WHERE operation_id = ?")
+            .bind(&operation_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        key, "RestoreSnapshot:node-cm:vm-cm-1:1:source=vm-snap-1",
+        "explicit-generation key must bind the durable VM node"
+    );
+
+    sqlx::query("UPDATE node_inventory SET authority_mode = 'legacy' WHERE node_id = 'node-cm'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let state_before = vm_desired_power_and_generation(&pool, "vm-cm-1").await;
+    let events_before = operation_event_count(&pool, &operation_id).await;
+
+    // E drops to 0 on the downgraded retry, so the observation fallback
+    // cannot identify the Core row; the explicit-generation key must still
+    // find it using the durable VM node rather than the caller's request node.
+    let mut downgraded = request;
+    downgraded.expected_generation = 0;
+    let result = service.restore_snapshot(downgraded, None).await;
+    assert!(
+        matches!(result, Err(ControlPlaneServiceError::Conflict(ref message))
+            if message.contains("Core-managed") && message.contains("legacy")),
+        "downgraded Core restore replay must fail closed for a mismatched request node, got {result:?}"
+    );
+    assert_eq!(operation_count(&pool).await, 1);
+    assert_eq!(
+        operation_event_count(&pool, &operation_id).await,
+        events_before,
+        "the refused replay must not append an operation event"
+    );
+    assert_eq!(
+        vm_desired_power_and_generation(&pool, "vm-cm-1").await,
+        state_before
+    );
+}
+
+#[tokio::test]
+async fn restore_snapshot_core_retry_failed_reuses_journal_identity() {
+    for caller_operation_id in [Some("op-core-rs-retry-failed"), None] {
+        let (service, pool) = snapshot_family_test_service().await;
+        seed_node_with_authority_mode(&pool, "node-cm", Some("core-managed")).await;
+        seed_restore_snapshot_vm(&pool, "vm-cm-1", "node-cm").await;
+
+        let mut request = core_restore_snapshot_request("node-cm", "vm-cm-1", 1);
+        request.meta.as_mut().unwrap().desired_state_version = "auto".into();
+        request.meta.as_mut().unwrap().operation_id =
+            caller_operation_id.unwrap_or_default().into();
+        let first = service
+            .restore_snapshot(request.clone(), None)
+            .await
+            .expect("the first Core restore is accepted");
+        let operation_id = first.result.expect("ack result").operation_id;
+        let operation_before: (Option<i64>, Option<i64>, Option<String>, String) = sqlx::query_as(
+            "SELECT desired_generation, expected_generation, correlation_id, idempotency_key \
+             FROM operations WHERE operation_id = ?",
+        )
+        .bind(&operation_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE operations SET status = 'Failed', error_code = 'AGENT_UNAVAILABLE' \
+             WHERE operation_id = ?",
+        )
+        .bind(&operation_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let retry = service
+            .restore_snapshot(request, None)
+            .await
+            .expect("a retryable failure must reuse the journaled operation");
+        assert_eq!(retry.result.expect("ack result").operation_id, operation_id);
+        assert_eq!(operation_count(&pool).await, 1);
+        let (status, desired_generation, expected_generation, correlation, idempotency_key): (
+            String,
+            Option<i64>,
+            Option<i64>,
+            Option<String>,
+            String,
+        ) = sqlx::query_as(
+            "SELECT status, desired_generation, expected_generation, correlation_id, \
+                    idempotency_key FROM operations WHERE operation_id = ?",
+        )
+        .bind(&operation_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(status, "Accepted");
+        assert_eq!(
+            (
+                desired_generation,
+                expected_generation,
+                correlation,
+                idempotency_key
+            ),
+            operation_before
+        );
+        assert_eq!(
+            vm_desired_power_and_generation(&pool, "vm-cm-1").await,
+            (1, Some("Stopped".to_string()))
+        );
+    }
+}
+
+#[tokio::test]
+async fn restore_snapshot_core_replay_refuses_terminal_non_success() {
+    for (status, error_code) in [
+        ("Failed", Some("NODE_REMOVED")),
+        ("Rejected", None),
+        ("Cancelled", None),
+        ("Stale", None),
+        ("Conflict", None),
+    ] {
+        let (service, pool) = snapshot_family_test_service().await;
+        seed_node_with_authority_mode(&pool, "node-cm", Some("core-managed")).await;
+        seed_restore_snapshot_vm(&pool, "vm-cm-1", "node-cm").await;
+
+        let mut request = core_restore_snapshot_request("node-cm", "vm-cm-1", 1);
+        request.meta.as_mut().unwrap().desired_state_version = "auto".into();
+        request.meta.as_mut().unwrap().operation_id =
+            format!("op-rs-terminal-{}", status.to_ascii_lowercase());
+        let first = service
+            .restore_snapshot(request.clone(), None)
+            .await
+            .expect("the first Core restore is accepted");
+        let operation_id = first.result.expect("ack result").operation_id;
+        sqlx::query("UPDATE operations SET status = ?, error_code = ? WHERE operation_id = ?")
+            .bind(status)
+            .bind(error_code)
+            .bind(&operation_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let events_before = operation_event_count(&pool, &operation_id).await;
+
+        let result = service.restore_snapshot(request, None).await;
+        assert!(
+            result.is_err(),
+            "{status}/{error_code:?} must not acknowledge a terminal non-success: {result:?}"
+        );
+        if status == "Failed" && error_code == Some("NODE_REMOVED") {
+            assert!(
+                matches!(
+                    &result,
+                    Err(ControlPlaneServiceError::ClusterApi { code, message, .. })
+                        if code == "NODE_NOT_FOUND" && message.contains("removed")
+                ),
+                "NODE_REMOVED keeps its dedicated admission refusal: {result:?}"
+            );
+        }
+        assert_eq!(operation_count(&pool).await, 1);
+        assert_eq!(
+            operation_event_count(&pool, &operation_id).await,
+            events_before,
+            "{status}/{error_code:?} must not append a dispatch event"
+        );
+        let stored_status: String =
+            sqlx::query_scalar("SELECT status FROM operations WHERE operation_id = ?")
+                .bind(&operation_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stored_status, status);
+        assert_eq!(
+            vm_desired_power_and_generation(&pool, "vm-cm-1").await,
+            (1, Some("Stopped".to_string()))
+        );
+    }
+}
+
+#[tokio::test]
+async fn restore_snapshot_core_replay_conflicts_on_mismatched_identity() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_with_authority_mode(&pool, "node-cm", Some("core-managed")).await;
+    seed_restore_snapshot_vm(&pool, "vm-cm-1", "node-cm").await;
+
+    let mut first_request = core_restore_snapshot_request("node-cm", "vm-cm-1", 1);
+    first_request.meta.as_mut().unwrap().desired_state_version = "auto".into();
+    first_request.meta.as_mut().unwrap().operation_id = "op-core-rs-replay-identity".into();
+    service
+        .restore_snapshot(first_request.clone(), None)
+        .await
+        .expect("the first Core restore is accepted");
+    let events_before = operation_event_count(&pool, "op-core-rs-replay-identity").await;
+
+    let mut wrong_source = first_request.clone();
+    wrong_source.source = "snap-other".into();
+    let result = service.restore_snapshot(wrong_source, None).await;
+    assert!(
+        matches!(result, Err(ControlPlaneServiceError::Conflict(_))),
+        "same caller operation id with another source must conflict: {result:?}"
+    );
+
+    let mut wrong_generation = first_request;
+    wrong_generation.expected_generation = 2;
+    let result = service.restore_snapshot(wrong_generation, None).await;
+    assert!(
+        matches!(result, Err(ControlPlaneServiceError::Conflict(_))),
+        "same caller operation id with another observed generation must conflict: {result:?}"
+    );
+    assert_eq!(operation_count(&pool).await, 1);
+    assert_eq!(
+        operation_event_count(&pool, "op-core-rs-replay-identity").await,
+        events_before,
+        "identity conflicts must be decided from the journal before accepting"
+    );
+    assert_eq!(
+        vm_desired_power_and_generation(&pool, "vm-cm-1").await,
+        (1, Some("Stopped".to_string()))
+    );
+}
+
+#[tokio::test]
+async fn restore_snapshot_core_replay_rejects_mismatched_dispatch_generation() {
+    for replayed_generation in [4_u64, 6] {
+        let (service, pool) = snapshot_family_test_service().await;
+        seed_node_with_authority_mode(&pool, "node-cm", Some("core-managed")).await;
+        seed_restore_snapshot_vm(&pool, "vm-cm-1", "node-cm").await;
+
+        let mut first_request = core_restore_snapshot_request("node-cm", "vm-cm-1", 1);
+        first_request.meta.as_mut().unwrap().operation_id =
+            format!("op-core-rs-dispatch-generation-{replayed_generation}");
+        first_request.meta.as_mut().unwrap().desired_state_version = "5".into();
+        let first = service
+            .restore_snapshot(first_request.clone(), None)
+            .await
+            .expect("the explicitly-generated Core restore is accepted");
+        let operation_id = first.result.expect("ack result").operation_id;
+
+        let operation_before: (String, Option<i64>, Option<i64>, String) = sqlx::query_as(
+            "SELECT status, desired_generation, expected_generation, idempotency_key \
+             FROM operations WHERE operation_id = ?",
+        )
+        .bind(&operation_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(operation_before.1, Some(5));
+        assert_eq!(operation_before.2, Some(1));
+        let events_before = operation_event_count(&pool, &operation_id).await;
+        let state_before = vm_desired_power_and_generation(&pool, "vm-cm-1").await;
+
+        let mut replay = first_request;
+        replay.meta.as_mut().unwrap().desired_state_version = replayed_generation.to_string();
+        let result = service.restore_snapshot(replay, None).await;
+        assert!(
+            matches!(result, Err(ControlPlaneServiceError::Conflict(ref message))
+                if message.contains("desired_generation")),
+            "a replay with G={replayed_generation} must conflict instead of mutating the \
+             accepted operation: {result:?}"
+        );
+        assert_eq!(operation_count(&pool).await, 1);
+        assert_eq!(
+            operation_event_count(&pool, &operation_id).await,
+            events_before,
+            "a mismatched-G replay must not append an operation event"
+        );
+        let operation_after: (String, Option<i64>, Option<i64>, String) = sqlx::query_as(
+            "SELECT status, desired_generation, expected_generation, idempotency_key \
+             FROM operations WHERE operation_id = ?",
+        )
+        .bind(&operation_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(operation_after, operation_before);
+        assert_eq!(
+            vm_desired_power_and_generation(&pool, "vm-cm-1").await,
+            state_before
+        );
+    }
+}
+
+#[tokio::test]
+async fn restore_snapshot_core_replay_accepts_matching_explicit_generation() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_with_authority_mode(&pool, "node-cm", Some("core-managed")).await;
+    seed_restore_snapshot_vm(&pool, "vm-cm-1", "node-cm").await;
+
+    let mut request = core_restore_snapshot_request("node-cm", "vm-cm-1", 1);
+    request.meta.as_mut().unwrap().operation_id = "op-core-rs-matching-g".into();
+    request.meta.as_mut().unwrap().desired_state_version = "5".into();
+    let first = service
+        .restore_snapshot(request.clone(), None)
+        .await
+        .expect("the first explicit-generation Core restore is accepted");
+    let operation_id = first.result.expect("ack result").operation_id;
+
+    let replay = service
+        .restore_snapshot(request, None)
+        .await
+        .expect("the same explicit dispatch generation must replay");
+    assert_eq!(
+        replay.result.expect("ack result").operation_id,
+        operation_id
+    );
+    assert_eq!(operation_count(&pool).await, 1);
+    let operation: (Option<i64>, Option<i64>) = sqlx::query_as(
+        "SELECT desired_generation, expected_generation FROM operations \
+         WHERE operation_id = ?",
+    )
+    .bind(&operation_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(operation, (Some(5), Some(1)));
+    assert_eq!(
+        vm_desired_power_and_generation(&pool, "vm-cm-1").await,
+        (1, Some("Stopped".to_string()))
+    );
+}
+
+#[tokio::test]
+async fn restore_snapshot_core_auto_replay_refuses_ambiguous_natural_key() {
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_with_authority_mode(&pool, "node-cm", Some("core-managed")).await;
+    seed_restore_snapshot_vm(&pool, "vm-cm-1", "node-cm").await;
+
+    for (operation_id, key, generation, correlation) in [
+        (
+            "op-rs-ambiguous-a",
+            "request:rs-ambiguous-a",
+            2_i64,
+            "vm-snap-1",
+        ),
+        (
+            "op-rs-ambiguous-b",
+            "request:rs-ambiguous-b",
+            3_i64,
+            "source=vm-snap-1",
+        ),
+    ] {
+        sqlx::query(
+            "INSERT INTO operations (operation_id, idempotency_key, resource_kind, \
+             resource_id, operation_type, status, desired_generation, \
+             expected_generation, correlation_id, dispatch_node_id) \
+             VALUES (?, ?, 'vm', 'vm-cm-1', 'RestoreSnapshot', 'Failed', \
+                     ?, 1, ?, 'node-cm')",
+        )
+        .bind(operation_id)
+        .bind(key)
+        .bind(generation)
+        .bind(correlation)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let mut request = core_restore_snapshot_request("node-cm", "vm-cm-1", 1);
+    request.meta.as_mut().unwrap().desired_state_version = "auto".into();
+    request.meta.as_mut().unwrap().operation_id = String::new();
+    let result = service.restore_snapshot(request, None).await;
+    assert!(
+        matches!(result, Err(ControlPlaneServiceError::Conflict(_))),
+        "ambiguous natural replay identity must fail closed: {result:?}"
+    );
+    assert_eq!(operation_count(&pool).await, 2);
+    assert_eq!(
+        vm_desired_power_and_generation(&pool, "vm-cm-1").await,
+        (1, Some("Stopped".to_string()))
+    );
+}
+
+#[tokio::test]
+async fn restore_snapshot_core_pre_journal_refusals() {
+    for case in [
+        "zero_expected_generation",
+        "unpersistable_expected_generation",
+        "stale_expected_generation",
+        "missing_vm_record",
+        "vm_without_owning_node",
+        "missing_desired_state",
+        "vm_running",
+        "desired_stopped_observed_running",
+        "missing_authority",
+        "no_inventory",
+        "core_native_authority",
+        "unknown_authority",
+    ] {
+        let (service, pool) = snapshot_family_test_service().await;
+        let node_id = "node-rs-refusal";
+        let vm_id = "vm-rs-refusal";
+        match case {
+            "missing_authority" => {
+                seed_node_with_authority_mode(&pool, node_id, None).await;
+            }
+            "no_inventory" => {
+                seed_node_without_inventory(&pool, node_id).await;
+            }
+            "core_native_authority" => {
+                seed_node_with_authority_mode(&pool, node_id, Some("core-native")).await;
+            }
+            "unknown_authority" => {
+                seed_node_with_authority_mode(&pool, node_id, Some("future-mode")).await;
+            }
+            _ => {
+                seed_node_with_authority_mode(&pool, node_id, Some("core-managed")).await;
+            }
+        }
+        seed_restore_snapshot_vm(&pool, vm_id, node_id).await;
+        let mut request = core_restore_snapshot_request(node_id, vm_id, 1);
+        request.meta.as_mut().unwrap().operation_id = format!("op-rs-refusal-{case}");
+
+        match case {
+            "zero_expected_generation" => request.expected_generation = 0,
+            "unpersistable_expected_generation" => {
+                request.expected_generation = i64::MAX as u64 + 1;
+            }
+            "stale_expected_generation" => request.expected_generation = 2,
+            "missing_vm_record" => {
+                sqlx::query("DELETE FROM vms WHERE vm_id = ?")
+                    .bind(vm_id)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            "vm_without_owning_node" => {
+                sqlx::query("UPDATE vms SET node_id = NULL WHERE vm_id = ?")
+                    .bind(vm_id)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                sqlx::query("UPDATE vm_desired_state SET target_node_id = NULL WHERE vm_id = ?")
+                    .bind(vm_id)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            "missing_desired_state" => {
+                sqlx::query("DELETE FROM vm_desired_state WHERE vm_id = ?")
+                    .bind(vm_id)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            "vm_running" => {
+                sqlx::query(
+                    "UPDATE vm_desired_state SET desired_power_state = 'Running' \
+                     WHERE vm_id = ?",
+                )
+                .bind(vm_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+                sqlx::query(
+                    "UPDATE vm_observed_state SET runtime_status = 'Running' WHERE vm_id = ?",
+                )
+                .bind(vm_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            "desired_stopped_observed_running" => {
+                sqlx::query(
+                    "UPDATE vm_observed_state SET runtime_status = 'Running' WHERE vm_id = ?",
+                )
+                .bind(vm_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            "missing_authority" => {
+                sqlx::query("UPDATE node_inventory SET authority_mode = NULL WHERE node_id = ?")
+                    .bind(node_id)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            "core_native_authority" => {
+                sqlx::query(
+                    "UPDATE node_inventory SET authority_mode = 'core-native' \
+                     WHERE node_id = ?",
+                )
+                .bind(node_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            "unknown_authority" => {
+                sqlx::query(
+                    "UPDATE node_inventory SET authority_mode = 'future-mode' \
+                     WHERE node_id = ?",
+                )
+                .bind(node_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+            _ => {}
+        }
+
+        let result = service.restore_snapshot(request, None).await;
+        let expected_case = match case {
+            "zero_expected_generation"
+            | "unpersistable_expected_generation"
+            | "missing_vm_record" => "InvalidArgument",
+            "stale_expected_generation" => "Conflict",
+            _ => "FailedPrecondition",
+        };
+        let actual_case = match &result {
+            Err(ControlPlaneServiceError::InvalidArgument(_)) => "InvalidArgument",
+            Err(ControlPlaneServiceError::Conflict(_)) => "Conflict",
+            Err(ControlPlaneServiceError::FailedPrecondition(_)) => "FailedPrecondition",
+            other => panic!("{case}: unexpected result {other:?}"),
+        };
+        assert_eq!(actual_case, expected_case, "{case}: {result:?}");
+        assert_eq!(
+            operation_count(&pool).await,
+            0,
+            "{case}: a rejected request must not journal an operation"
+        );
+        match case {
+            "missing_vm_record" => {
+                let vm_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM vms")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                assert_eq!(vm_rows, 0);
+            }
+            "missing_desired_state" => {
+                let desired_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM vm_desired_state")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                assert_eq!(desired_rows, 0);
+            }
+            "vm_running"
+            | "desired_stopped_observed_running"
+            | "missing_authority"
+            | "no_inventory"
+            | "core_native_authority"
+            | "unknown_authority" => {
+                // The VM desired power is either intentionally Running or
+                // still Stopped depending on the case; generation must not
+                // move and no restore side effect may appear.
+                let generation: i64 = sqlx::query_scalar(
+                    "SELECT desired_generation FROM vm_desired_state WHERE vm_id = ?",
+                )
+                .bind(vm_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+                assert_eq!(generation, 1, "{case}: desired_generation must not move");
+            }
+            _ => {
+                assert_eq!(
+                    vm_desired_power_and_generation(&pool, vm_id).await,
+                    (1, Some("Stopped".to_string())),
+                    "{case}: refusal must not mutate desired state"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn restore_snapshot_core_validates_source_path_structurally() {
+    // Valid relative and absolute sources are accepted (path structure only;
+    // the node agent owns filesystem existence).
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_with_authority_mode(&pool, "node-cm", Some("core-managed")).await;
+    seed_restore_snapshot_vm(&pool, "vm-cm-1", "node-cm").await;
+    for (index, source) in [
+        "snap-1",
+        "vm.snapshot_1",
+        "/var/lib/chv/snapshots/vm-snap-1.bin",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut request = core_restore_snapshot_request("node-cm", "vm-cm-1", 1);
+        request.source = source.into();
+        request.meta.as_mut().unwrap().operation_id = format!("op-rs-valid-source-{index}");
+        service
+            .restore_snapshot(request, None)
+            .await
+            .unwrap_or_else(|e| panic!("{source}: structurally valid source refused: {e:?}"));
+    }
+    let boundary_source = format!("/{}/b", "a".repeat(4093));
+    assert_eq!(boundary_source.len(), 4096);
+    let mut request = core_restore_snapshot_request("node-cm", "vm-cm-1", 1);
+    request.source = boundary_source;
+    request.meta.as_mut().unwrap().operation_id = "op-rs-valid-source-boundary".into();
+    service
+        .restore_snapshot(request, None)
+        .await
+        .expect("exact 4096-byte source path must be accepted");
+    assert_eq!(operation_count(&pool).await, 4);
+    assert_eq!(
+        vm_desired_power_and_generation(&pool, "vm-cm-1").await,
+        (1, Some("Stopped".to_string()))
+    );
+
+    // Each invalid shape refuses pre-journal with InvalidArgument.
+    let (service, pool) = snapshot_family_test_service().await;
+    seed_node_with_authority_mode(&pool, "node-cm", Some("core-managed")).await;
+    seed_restore_snapshot_vm(&pool, "vm-cm-1", "node-cm").await;
+    let long_source = "a".repeat(4097);
+    let over_boundary_source = format!("/{}/b", "a".repeat(4094));
+    assert_eq!(over_boundary_source.len(), 4097);
+    let invalid_sources: Vec<(&str, String)> = vec![
+        ("empty", String::new()),
+        ("too_long", long_source),
+        ("over_boundary", over_boundary_source),
+        ("nul", "snap\0bad".into()),
+        ("backslash_separator", "snap\\evil".into()),
+        ("absolute_backslash_separator", "/var\\snap".into()),
+        ("trailing_slash", "/var/lib/snap/".into()),
+        ("root_only", "/".into()),
+        ("relative_multi", "snap/evil".into()),
+        ("cur_dir", "./snap".into()),
+        ("parent_dir", "snap/../evil".into()),
+        ("double_slash", "/var//snap".into()),
+        ("dot_segment", "/var/./snap".into()),
+        ("final_dotdot_substring", "/var/lib/snap..bad".into()),
+        ("final_space", "/var/lib/bad name".into()),
+        ("final_colon", "/var/lib/bad:name".into()),
+        ("final_dot_only", "/var/lib/.".into()),
+    ];
+    for (index, (case, source)) in invalid_sources.into_iter().enumerate() {
+        let mut request = core_restore_snapshot_request("node-cm", "vm-cm-1", 1);
+        request.source = source;
+        request.meta.as_mut().unwrap().operation_id = format!("op-rs-invalid-source-{index}");
+        let result = service.restore_snapshot(request, None).await;
+        assert!(
+            matches!(result, Err(ControlPlaneServiceError::InvalidArgument(_))),
+            "{case}: invalid source path must be refused pre-journal: {result:?}"
+        );
+    }
+    assert_eq!(operation_count(&pool).await, 0);
+    assert_eq!(
+        vm_desired_power_and_generation(&pool, "vm-cm-1").await,
+        (1, Some("Stopped".to_string()))
+    );
+}
+
 #[tokio::test]
 async fn clone_volume_accepts_core_managed_placement_node() {
     // E04: clone is a Core execution operation on the placement node (the

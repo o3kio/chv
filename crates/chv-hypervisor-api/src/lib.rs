@@ -480,6 +480,26 @@ pub trait HypervisorAdapter: Send + Sync + 'static {
         operation_id: Option<&str>,
     ) -> Result<(), ChvError>;
 
+    /// Restore a snapshot directory into a freshly spawned VM process,
+    /// leaving the VM paused for a supervised resume.
+    ///
+    /// This is distinct from [`Self::restore_snapshot`] (the legacy tracked
+    /// VMM `vm.restore` path): a Core-managed fresh restore must never issue
+    /// `vm.create` or cold-boot; it starts a new VMM bound to the VM's
+    /// runtime directory, restores the snapshot into it, and reports failure
+    /// closed. Adapters that have not implemented it fail closed with a typed
+    /// `Unimplemented`.
+    async fn restore_snapshot_fresh(
+        &self,
+        _vm_id: &str,
+        _snapshot_dir: &str,
+        _operation_id: Option<&str>,
+    ) -> Result<(), ChvError> {
+        Err(ChvError::Unimplemented {
+            reason: "fresh snapshot restore is unsupported by this hypervisor adapter".to_string(),
+        })
+    }
+
     // --- Migration ---
     /// Initiate sending VM memory/state to a destination.
     /// Calls PUT /api/v1/vm.send-migration with {"destination_url": "tcp://{host}:{port}"}

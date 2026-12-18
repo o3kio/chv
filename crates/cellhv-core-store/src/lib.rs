@@ -46,6 +46,8 @@ const RESIZE_VOLUME_OPERATION_MIGRATION_SQL: &str =
     include_str!("../migrations/0011_resize_volume_operation.sql");
 const RESTORE_VOLUME_OPERATION_MIGRATION_SQL: &str =
     include_str!("../migrations/0012_restore_volume_operation.sql");
+const RESTORE_SNAPSHOT_OPERATION_MIGRATION_SQL: &str =
+    include_str!("../migrations/0013_restore_snapshot_operation.sql");
 const MAX_RECOVERY_EVIDENCE_BYTES: usize = 16 * 1024;
 static STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -354,6 +356,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 12,
         name: "restore_volume_operation",
         sql: RESTORE_VOLUME_OPERATION_MIGRATION_SQL,
+    },
+    Migration {
+        version: 13,
+        name: "restore_snapshot_operation",
+        sql: RESTORE_SNAPSHOT_OPERATION_MIGRATION_SQL,
     },
 ];
 
@@ -3413,10 +3420,11 @@ fn persist_accepted_desired_state(
             }
             Ok(accepted)
         }
-        // E04: snapshot/clone operations are journal-only. They never write
-        // the VM desired-state row, never bump a resource version, and never
-        // require a desired VM. A volume-subject operation has no VM to
-        // advance; a VM snapshot leaves the VM definition untouched.
+        // E04/row-4: snapshot/clone/restore/delete operations are journal-only.
+        // They never write the VM desired-state row, never bump a resource
+        // version, and never require a desired VM. A volume-subject operation
+        // has no VM to advance; a VM snapshot or VM snapshot restore leaves
+        // the VM definition untouched.
         OperationKind::SnapshotVolume
         | OperationKind::CloneVolume
         | OperationKind::DeleteVolume
@@ -3424,25 +3432,30 @@ fn persist_accepted_desired_state(
         | OperationKind::CreateVolume
         | OperationKind::ResizeVolume
         | OperationKind::RestoreVolume
-        | OperationKind::SnapshotVm => {
+        | OperationKind::SnapshotVm
+        | OperationKind::RestoreSnapshot => {
             if request.desired_vm.is_some() {
                 return Err(StoreError::InvalidDomain(
-                    "snapshot/clone/delete must not include desired VM state".to_owned(),
+                    "journal-only operation must not include desired VM state".to_owned(),
                 ));
             }
             match operation.subject {
                 OperationSubject::Vm(_) => {
                     let expected = request.expected_vm_version.ok_or_else(|| {
                         StoreError::InvalidDomain(
-                            "VM snapshot requires an expected VM resource version".to_owned(),
+                            "journal-only VM operation requires an expected VM resource version"
+                                .to_owned(),
                         )
                     })?;
-                    // Snapshotting writes nothing, but it must still refuse a
-                    // missing VM or a stale expected version: accepting an
-                    // operation against a generation that does not exist
-                    // makes the journal lie about what was snapshotted.
+                    // Snapshot/restore writes nothing, but it must still
+                    // refuse a missing VM or a stale expected version:
+                    // accepting an operation against a generation that does
+                    // not exist makes the journal lie about what was
+                    // snapshotted or restored.
                     let vm_id = operation.vm_id().ok_or_else(|| {
-                        StoreError::InvalidDomain("VM snapshot requires a VM subject".to_owned())
+                        StoreError::InvalidDomain(
+                            "journal-only VM operation requires a VM subject".to_owned(),
+                        )
                     })?;
                     let current = vm_version(conn, vm_id)?;
                     if current != expected {
@@ -3453,7 +3466,7 @@ fn persist_accepted_desired_state(
                 OperationSubject::Volume(_) => {
                     if request.expected_vm_version.is_some() {
                         return Err(StoreError::InvalidDomain(
-                            "volume snapshot/clone must not carry an expected VM version"
+                            "journal-only volume operation must not carry an expected VM version"
                                 .to_owned(),
                         ));
                     }
@@ -4029,6 +4042,7 @@ fn operation_kind_text(value: OperationKind) -> &'static str {
         OperationKind::ResizeVolume => "resize_volume",
         OperationKind::RestoreVolume => "restore_volume",
         OperationKind::SnapshotVm => "snapshot_vm",
+        OperationKind::RestoreSnapshot => "restore_snapshot",
     }
 }
 fn parse_operation_kind(value: &str) -> Result<OperationKind> {
@@ -4051,6 +4065,7 @@ fn parse_operation_kind(value: &str) -> Result<OperationKind> {
         "resize_volume" => Ok(OperationKind::ResizeVolume),
         "restore_volume" => Ok(OperationKind::RestoreVolume),
         "snapshot_vm" => Ok(OperationKind::SnapshotVm),
+        "restore_snapshot" => Ok(OperationKind::RestoreSnapshot),
         _ => Err(StoreError::Schema(format!(
             "unknown operation kind {value}"
         ))),
@@ -4474,6 +4489,31 @@ mod tests {
         .unwrap();
         tx.execute_batch(
             "DELETE FROM schema_migrations WHERE version>=12; PRAGMA user_version=11;",
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+    }
+
+    /// Rewinds a freshly-created latest-schema store to the exact version-12
+    /// shape so migration 0013 can be exercised from its real predecessor.
+    fn rewind_to_version_twelve(path: &Path) {
+        let mut conn = Connection::open(path).unwrap();
+        configure(&conn).unwrap();
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        tx.execute_batch(RESTORE_VOLUME_OPERATION_MIGRATION_SQL)
+            .unwrap();
+        let fingerprint = schema_fingerprint(&tx).unwrap();
+        tx.execute(
+            "UPDATE schema_migrations SET schema_fingerprint=?1 WHERE version=12",
+            params![fingerprint],
+        )
+        .unwrap();
+        tx.execute_batch(
+            "DELETE FROM schema_migrations WHERE version>=13; PRAGMA user_version=12;",
         )
         .unwrap();
         tx.commit().unwrap();
@@ -8118,7 +8158,7 @@ mod tests {
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
         assert_eq!(user_version, MIGRATIONS.last().unwrap().version);
-        assert_eq!(user_version, 12);
+        assert_eq!(user_version, 13);
 
         let ordered: Vec<(String, String, Option<String>)> = store
             .conn
@@ -8852,7 +8892,7 @@ mod tests {
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
         assert_eq!(user_version, MIGRATIONS.last().unwrap().version);
-        assert_eq!(user_version, 12);
+        assert_eq!(user_version, 13);
 
         let ordered: Vec<String> = store
             .conn
@@ -9021,6 +9061,317 @@ mod tests {
         );
         assert_eq!(entry.operation.status, OperationStatus::Succeeded);
         assert_eq!(entry.request, request);
+    }
+
+    #[test]
+    fn migration_0013_preserves_rows_indexes_and_checks_restore_snapshot_kind() {
+        let (_directory, path, store) = new_store();
+        drop(store);
+        rewind_to_version_twelve(&path);
+
+        let conn = Connection::open(&path).unwrap();
+        configure(&conn).unwrap();
+        let definition = vm("vm-legacy", 1);
+        conn.execute(
+            "INSERT INTO vms (vm_id,definition_json,requested_power_state,observed_power_state,resource_version) VALUES (?1,?2,'stopped','unknown',1)",
+            params![definition.id.as_str(), serde_json::to_string(&definition).unwrap()],
+        )
+        .unwrap();
+        insert_attachments(&conn, &definition).unwrap();
+        let insert_operation = |id: &str,
+                                kind: &str,
+                                vm_id: Option<&str>,
+                                volume_id: Option<&str>,
+                                accepted_at: &str| {
+            let request = serde_json::json!({"operation": id});
+            conn.execute(
+                "INSERT INTO operations \
+                 (operation_id,kind,vm_id,volume_id,request_fingerprint,request_json,\
+                  status,retry_count,max_retries,accepted_at) \
+                 VALUES (?1,?2,?3,?4,?5,?6,'accepted',0,3,?7)",
+                params![
+                    id,
+                    kind,
+                    vm_id,
+                    volume_id,
+                    canonical_request_fingerprint(&request).unwrap(),
+                    canonical_json(&request).unwrap(),
+                    accepted_at
+                ],
+            )
+            .unwrap();
+        };
+        insert_operation(
+            "op-v12-vm",
+            "create_vm",
+            Some("vm-legacy"),
+            None,
+            "2026-01-02T00:00:00Z",
+        );
+        insert_operation(
+            "op-v12-restore-volume",
+            "restore_volume",
+            None,
+            Some("vol-restore"),
+            "2026-01-01T00:00:00Z",
+        );
+        insert_operation(
+            "op-v12-snapshot-vm",
+            "snapshot_vm",
+            Some("vm-legacy"),
+            None,
+            "2026-01-03T00:00:00Z",
+        );
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+        drop(conn);
+
+        let store = CoreStore::open_existing(&path).unwrap();
+        let user_version: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(user_version, MIGRATIONS.last().unwrap().version);
+        assert_eq!(user_version, 13);
+
+        let ordered: Vec<String> = store
+            .conn
+            .prepare("SELECT operation_id FROM operations ORDER BY rowid")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            ordered,
+            vec!["op-v12-vm", "op-v12-restore-volume", "op-v12-snapshot-vm"]
+        );
+
+        let index_names: Vec<String> = store
+            .conn
+            .prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='operations' AND sql IS NOT NULL ORDER BY name")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            index_names,
+            vec![
+                "operations_listing_idx",
+                "operations_recovery_idx",
+                "operations_vm_id_idx",
+                "operations_volume_id_idx",
+                "operations_volume_recovery_idx",
+            ]
+        );
+
+        let empty_request = serde_json::json!({});
+        let empty_fingerprint = canonical_request_fingerprint(&empty_request).unwrap();
+        let empty_request_json = canonical_json(&empty_request).unwrap();
+        let insert_subject =
+            |op_id: &str, kind: &str, vm_id: Option<&str>, volume_id: Option<&str>| {
+                store.conn.execute(
+                    "INSERT INTO operations \
+                 (operation_id,kind,vm_id,volume_id,request_fingerprint,request_json,\
+                  status,retry_count,max_retries) \
+                 VALUES (?1,?2,?3,?4,?5,?6,'accepted',0,3)",
+                    params![
+                        op_id,
+                        kind,
+                        vm_id,
+                        volume_id,
+                        empty_fingerprint,
+                        empty_request_json
+                    ],
+                )
+            };
+        assert!(
+            insert_subject(
+                "op-restore-snapshot-ok",
+                "restore_snapshot",
+                Some("vm-legacy"),
+                None
+            )
+            .is_ok(),
+            "restore_snapshot with a VM subject must satisfy the 0013 CHECK"
+        );
+        assert!(
+            insert_subject(
+                "op-restore-snapshot-volume",
+                "restore_snapshot",
+                None,
+                Some("vol-legacy")
+            )
+            .is_err(),
+            "restore_snapshot with a volume subject must be rejected"
+        );
+        assert!(
+            insert_subject(
+                "op-restore-snapshot-both",
+                "restore_snapshot",
+                Some("vm-legacy"),
+                Some("vol-legacy")
+            )
+            .is_err(),
+            "restore_snapshot with both subjects must be rejected"
+        );
+        assert!(
+            insert_subject(
+                "op-restore-snapshot-neither",
+                "restore_snapshot",
+                None,
+                None
+            )
+            .is_err(),
+            "restore_snapshot with neither subject must be rejected"
+        );
+        assert!(
+            insert_subject(
+                "op-restore-volume-still-ok",
+                "restore_volume",
+                None,
+                Some("vol-restore")
+            )
+            .is_ok(),
+            "restore_volume from 0012 must remain accepted"
+        );
+        assert!(
+            insert_subject(
+                "op-snapshot-vm-still-ok",
+                "snapshot_vm",
+                Some("vm-legacy"),
+                None
+            )
+            .is_ok(),
+            "snapshot_vm from prior migrations must remain accepted"
+        );
+        assert!(
+            insert_subject("op-bogus", "bogus_operation", Some("vm-legacy"), None).is_err(),
+            "an unrecognized operation kind must be rejected"
+        );
+        drop(store);
+        CoreStore::open_existing(&path).unwrap();
+    }
+
+    #[test]
+    fn restore_snapshot_operation_roundtrips_claims_and_reopens() {
+        let (_directory, path, mut store) = new_store();
+        let original = vm("vm-restore", 1);
+        store.create_vm(&original).unwrap();
+        let request = serde_json::json!({
+            "command": {
+                "command": "restore_snapshot",
+                "vm_id": "vm-restore",
+                "snapshot_path": "/var/lib/chv/runtime/vms/vm-restore/snapshots/snap-1",
+                "expected_generation": 1
+            },
+            "expected_vm_version": 1
+        });
+        let operation = Operation {
+            id: OperationId::new("op-restore-snapshot-store").unwrap(),
+            kind: OperationKind::RestoreSnapshot,
+            subject: OperationSubject::Vm(VmId::new("vm-restore").unwrap()),
+            status: OperationStatus::Accepted,
+            request_fingerprint: canonical_request_fingerprint(&request).unwrap(),
+            attempt_count: 0,
+            max_attempts: 3,
+        };
+        let accepted = store
+            .accept_operation(&AcceptOperation {
+                operation: &operation,
+                request: &request,
+                desired_vm: None,
+                metadata: &test_metadata(),
+                idempotency_scope: "vm-restore-tests",
+                idempotency_key: &IdempotencyKey::new("restore-snapshot").unwrap(),
+                expected_vm_version: Some(version(1)),
+            })
+            .unwrap();
+        assert_eq!(accepted.disposition, Acceptance::Accepted);
+        assert_eq!(accepted.operation.kind, OperationKind::RestoreSnapshot);
+        assert_eq!(
+            accepted.operation.subject,
+            OperationSubject::Vm(VmId::new("vm-restore").unwrap())
+        );
+        assert_eq!(
+            accepted.operation.vm_id(),
+            Some(&VmId::new("vm-restore").unwrap())
+        );
+        // Journal-only: no desired VM state write or version bump.
+        assert_eq!(store.get_vm(&original.id).unwrap(), original);
+        store
+            .claim_operation(&operation.id, "restore-snapshot-attempt")
+            .unwrap();
+        store
+            .persist_terminal_operation(
+                &operation.id,
+                "restore-snapshot-attempt",
+                OperationStatus::Succeeded,
+                None,
+                None,
+            )
+            .unwrap();
+        drop(store);
+
+        let reopened = CoreStore::open_existing(&path).unwrap();
+        let entry = reopened
+            .operation_entry(&OperationId::new("op-restore-snapshot-store").unwrap())
+            .unwrap();
+        assert_eq!(entry.operation.kind, OperationKind::RestoreSnapshot);
+        assert_eq!(
+            entry.operation.subject,
+            OperationSubject::Vm(VmId::new("vm-restore").unwrap())
+        );
+        assert_eq!(entry.operation.status, OperationStatus::Succeeded);
+        assert_eq!(entry.request, request);
+    }
+
+    #[test]
+    fn restore_snapshot_version_is_checked_at_acceptance() {
+        let (_directory, _path, mut store) = new_store();
+        store.create_vm(&vm("vm-1", 1)).unwrap();
+        let request = serde_json::json!({
+            "command": {
+                "command": "restore_snapshot",
+                "vm_id": "vm-1",
+                "snapshot_path": "snap-1",
+                "expected_generation": 2
+            },
+            "expected_vm_version": 2,
+        });
+        let operation = Operation {
+            id: OperationId::new("op-restore-snapshot-stale").unwrap(),
+            kind: OperationKind::RestoreSnapshot,
+            subject: OperationSubject::Vm(VmId::new("vm-1").unwrap()),
+            status: OperationStatus::Accepted,
+            request_fingerprint: canonical_request_fingerprint(&request).unwrap(),
+            attempt_count: 0,
+            max_attempts: 3,
+        };
+        let error = store
+            .accept_operation(&AcceptOperation {
+                operation: &operation,
+                request: &request,
+                desired_vm: None,
+                metadata: &test_metadata(),
+                idempotency_scope: "restore-snapshot-tests",
+                idempotency_key: &IdempotencyKey::new("restore-snapshot-stale").unwrap(),
+                expected_vm_version: Some(version(2)),
+            })
+            .expect_err("a stale restore snapshot version must be refused");
+        assert!(
+            matches!(
+                error,
+                StoreError::StaleVersion {
+                    kind: "vm",
+                    expected: 2,
+                    actual: 1,
+                    ..
+                }
+            ),
+            "unexpected error: {error:?}"
+        );
     }
 
     #[test]

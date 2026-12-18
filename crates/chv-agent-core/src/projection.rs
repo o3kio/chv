@@ -290,6 +290,7 @@ impl ProjectingCoreRuntime {
             MutationCommand::AttachNetwork { .. }
             | MutationCommand::DetachNetwork { .. }
             | MutationCommand::SnapshotVm { .. }
+            | MutationCommand::RestoreSnapshot { .. }
             | MutationCommand::SnapshotVolume { .. }
             | MutationCommand::CloneVolume { .. }
             | MutationCommand::DeleteVolume { .. }
@@ -1295,6 +1296,63 @@ mod tests {
         wrapper.execute(wrong_envelope).await.unwrap();
         assert_eq!(stub.calls(), 2);
         assert!(!f.cache_path.exists());
+    }
+
+    #[tokio::test]
+    async fn restore_snapshot_projection_is_a_vm_subject_noop() {
+        let matching = entry(
+            OperationKind::RestoreSnapshot,
+            "vm-a",
+            envelope(MutationCommand::RestoreSnapshot {
+                vm_id: VmId::new("vm-a").unwrap(),
+                snapshot_path: "snap-1".to_owned(),
+                expected_generation: ResourceVersion::ONE,
+            }),
+        );
+        assert!(matching.operation.validate().is_ok());
+
+        // A RestoreSnapshot journaled against a volume subject is structurally
+        // invalid and must never project.
+        let wrong_class = volume_entry(
+            OperationKind::RestoreSnapshot,
+            "vol-a",
+            envelope(MutationCommand::RestoreSnapshot {
+                vm_id: VmId::new("vm-a").unwrap(),
+                snapshot_path: "snap-1".to_owned(),
+                expected_generation: ResourceVersion::ONE,
+            }),
+        );
+        assert!(wrong_class.operation.validate().is_err());
+
+        // A matching VM subject still skips projection when the envelope names
+        // a different VM; neither path writes to the VM cache.
+        let wrong_envelope = entry(
+            OperationKind::RestoreSnapshot,
+            "vm-a",
+            envelope(MutationCommand::RestoreSnapshot {
+                vm_id: VmId::new("vm-b").unwrap(),
+                snapshot_path: "snap-1".to_owned(),
+                expected_generation: ResourceVersion::ONE,
+            }),
+        );
+        let f = fixture();
+        let stub = Arc::new(StubRuntime::new(vec![Ok(None), Ok(None), Ok(None)]));
+        let wrapper = Arc::new(ProjectingCoreRuntime::new(
+            stub.clone(),
+            f.cache.clone(),
+            f.cache_path.clone(),
+        ));
+        assert!(wrapper.execute(matching).await.unwrap().is_none());
+        wrapper.execute(wrong_class).await.unwrap();
+        wrapper.execute(wrong_envelope).await.unwrap();
+        assert_eq!(stub.calls(), 3);
+        assert!(
+            !f.cache_path.exists(),
+            "journal-only restore projection must not save the VM cache"
+        );
+        let cache = f.cache.lock().await;
+        assert!(cache.get_fragment("vm", "vm-a").is_none());
+        assert!(cache.get_generation("vm", "vm-a").is_none());
     }
 
     fn volume_fragment(volume_id: &str, generation: &str) -> crate::cache::DesiredStateFragment {

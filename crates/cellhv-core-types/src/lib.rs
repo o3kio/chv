@@ -208,6 +208,7 @@ pub enum OperationKind {
     ResizeVolume,
     RestoreVolume,
     SnapshotVm,
+    RestoreSnapshot,
 }
 
 impl OperationKind {
@@ -2550,6 +2551,33 @@ mod tests {
         let mut mismatched = operation_json("start_vm");
         mismatched["volume_id"] = serde_json::json!("vol-a");
         assert!(serde_json::from_value::<Operation>(mismatched).is_err());
+    }
+
+    #[test]
+    fn restore_snapshot_is_vm_subject_and_restart_is_in_doubt() {
+        let restore = Operation {
+            id: OperationId::new("op-vm-restore").unwrap(),
+            kind: OperationKind::RestoreSnapshot,
+            subject: OperationSubject::Vm(VmId::new("vm-a").unwrap()),
+            status: OperationStatus::Running,
+            request_fingerprint: "sha256:value".to_owned(),
+            attempt_count: 1,
+            max_attempts: 3,
+        };
+        assert!(!OperationKind::RestoreSnapshot.is_volume_subject());
+        assert!(restore.validate().is_ok());
+        // RestoreSnapshot keeps the ordinary running-interrupted restart
+        // policy: never resumed as a paused VM snapshot, always inspected.
+        assert_eq!(
+            restore.restart_policy(true, true),
+            OperationRestartPolicy::InspectRequired
+        );
+        // A volume subject is rejected for a VM-kind restore.
+        let mismatched = Operation {
+            subject: OperationSubject::Volume(VolumeId::new("vol-a").unwrap()),
+            ..restore
+        };
+        assert!(mismatched.validate().is_err());
     }
 
     #[test]

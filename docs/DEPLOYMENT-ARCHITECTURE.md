@@ -832,8 +832,14 @@ found it.
   superseded: snapshot-create/clone use the Core-journaled stopped-volume E04
   path, and post-rc.23 local-only Core slices cover standalone create, resize,
   delete-snapshot, and restore (post-cut on `main`, not in rc.22/rc.23).
-  Non-local, attached, and export-linked cases remain refused and legacy-only;
-  current boundaries are authoritative in
+  Non-local, attached, and export-linked cases remain refused and legacy-only.
+  Separately, VM snapshot restore (row 4) has a narrow post-rc.23 Core-managed
+  path for stopped VMs only via a Core-journaled `RestoreSnapshot` with a
+  positive matching `expected_generation`, confined structural artifact/config
+  validation, and durable restore markers; the Web UI sends no
+  `expected_generation` and fails closed on Core-managed nodes, and no
+  snapshot-integrity/memory/device/firmware or KVM/lab/release qualification is
+  claimed. Current boundaries are authoritative in
   [`docs/specs/ops/mode-feature-matrix.md`](specs/ops/mode-feature-matrix.md)
   and
   [`docs/specs/ops/legacy-authority-retirement.md`](specs/ops/legacy-authority-retirement.md).

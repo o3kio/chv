@@ -230,6 +230,30 @@ dispatch failure keeps the failed row as a retryable pointer. The BFF
 (artifact removal runs first, so a crash in between leaves the row and
 its cleanup pointer intact).
 
+**Row 4 Core-managed VM snapshot restore specifics.** For a Core-managed
+node (exact `core-managed` authority resolved from durable VM placement),
+the BFF `/v1/vms/snapshots/restore` route parses `snapshot_id` and optional
+`expected_generation` before dispatch, rejecting malformed/out-of-range
+generations as `BadRequest` and resolving the VM from the stored snapshot
+row (it does not read `vm_id`). The control plane still commits the operation
+acceptance with `accept_if_pending_adopted`/`accept_operation_adopted`: the
+operation row and `OperationStarted` commit earlier, and acceptance/enqueue is
+one `BEGIN IMMEDIATE` transaction. A pure already-`Accepted` Core restore
+replay writes no acceptance update and enqueues no evidence (recorded once on
+the direct path), and a terminal `Succeeded` replay returns the original
+operation without probes or writes. Core restores journal
+`expected_generation`, `desired_generation`, and `dispatch_node_id`, store the
+bare source dispatch payload in `operations.correlation_id`, and use the
+generation-derived idempotency key (`source=<source>` discriminator) with the
+operation-id/natural-observation replay keys, and are excluded from the legacy
+copy lane. The runtime's durable
+`restore-marker.json` phases are agent-local recovery state and do not create
+extra outbox rows. A definite dispatch rejection follows the existing
+failed-row behavior; an ambiguous/lost Core dispatch response reconciles via
+the Core journal/`GetOperationStatus` without redispatch and preserves
+evidence. Legacy-authority restore keeps the unchanged direct-CH path
+(`expected_generation = NULL`).
+
 **Remaining lifecycle and network specifics (#1056).** `CreateVm`,
 `ResizeVm`, `PowerButtonVm`, `StartNetwork`, `StopNetwork`, and
 `RestartNetwork` commit the outbox row with the **desired-state intent**

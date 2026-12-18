@@ -334,6 +334,7 @@ impl MutationService for RecordingMutations {
         &self,
         vm_id: String,
         source: String,
+        _expected_generation: Option<u64>,
         _requested_by: String,
     ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVmResponse, BffError> {
         self.record(format!("restore_snapshot:{vm_id}:{source}"));

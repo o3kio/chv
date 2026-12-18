@@ -20,7 +20,7 @@ use cellhv_core_types::{
     RequestedPowerState, ResourceVersion, VmDefinition, VmId, VolumeId, LEGACY_OPERATION_ID_PREFIX,
 };
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Component, Path};
 use thiserror::Error;
 
 const DEFAULT_MAX_ATTEMPTS: u32 = 3;
@@ -239,6 +239,22 @@ pub enum MutationCommand {
         vm_id: VmId,
         snapshot_name: String,
     },
+    /// Restore one VM snapshot onto the VM.
+    ///
+    /// The operation subject is the VM. Journal-only: it never writes the VM
+    /// desired-state row or bumps its resource version. `snapshot_path` is
+    /// validated structurally here; the runtime confines its canonical parent
+    /// to `{runtime_dir}/vms/{vm_id}/snapshots`. `expected_generation` is the
+    /// caller-observed VM generation the restore is fenced on; it is part of
+    /// the canonical request fingerprint so a retry with a different positive
+    /// generation conflicts instead of replaying.
+    RestoreSnapshot {
+        vm_id: VmId,
+        snapshot_path: String,
+        /// Caller-observed VM generation the restore is fenced on. Must be
+        /// positive and match the submission's expected VM version.
+        expected_generation: ResourceVersion,
+    },
 }
 
 impl MutationCommand {
@@ -260,7 +276,8 @@ impl MutationCommand {
             | Self::DetachVolume { vm_id, .. }
             | Self::AttachNetwork { vm_id, .. }
             | Self::DetachNetwork { vm_id, .. }
-            | Self::SnapshotVm { vm_id, .. } => OperationSubject::Vm(vm_id.clone()),
+            | Self::SnapshotVm { vm_id, .. }
+            | Self::RestoreSnapshot { vm_id, .. } => OperationSubject::Vm(vm_id.clone()),
             Self::SnapshotVolume { volume_id, .. }
             | Self::DeleteVolume { volume_id, .. }
             | Self::DeleteVolumeSnapshot { volume_id, .. }
@@ -286,7 +303,8 @@ impl MutationCommand {
             | Self::DetachVolume { vm_id, .. }
             | Self::AttachNetwork { vm_id, .. }
             | Self::DetachNetwork { vm_id, .. }
-            | Self::SnapshotVm { vm_id, .. } => Some(vm_id),
+            | Self::SnapshotVm { vm_id, .. }
+            | Self::RestoreSnapshot { vm_id, .. } => Some(vm_id),
             Self::SnapshotVolume { .. }
             | Self::CloneVolume { .. }
             | Self::DeleteVolume { .. }
@@ -400,6 +418,7 @@ impl MutationCommand {
             Self::ResizeVolume { .. } => OperationKind::ResizeVolume,
             Self::RestoreVolume { .. } => OperationKind::RestoreVolume,
             Self::SnapshotVm { .. } => OperationKind::SnapshotVm,
+            Self::RestoreSnapshot { .. } => OperationKind::RestoreSnapshot,
         }
     }
 }
@@ -1245,6 +1264,46 @@ impl OperationService {
                 }
                 Ok(None)
             }
+            MutationCommand::RestoreSnapshot {
+                vm_id,
+                snapshot_path,
+                expected_generation,
+            } => {
+                require_strict_safe_id(vm_id.as_str(), "vm_id")?;
+                validate_restore_snapshot_path(snapshot_path)?;
+                if expected_generation.get() == 0 {
+                    return Err(OperationServiceError::Invalid(
+                        "expected_generation must be greater than zero".to_owned(),
+                    ));
+                }
+                if i64::try_from(expected_generation.get()).is_err() {
+                    return Err(OperationServiceError::Invalid(format!(
+                        "expected_generation must fit the signed journal column (1..={})",
+                        i64::MAX
+                    )));
+                }
+                if expected_generation != &expected {
+                    return Err(OperationServiceError::Invalid(
+                        "restore_snapshot expected_generation must match expected_vm_version"
+                            .to_owned(),
+                    ));
+                }
+                // Restoring a snapshot does not change desired state or the
+                // VM resource version, but the journal must not accept a
+                // stale or missing generation: the store re-checks the same
+                // predicate while holding its write lock.
+                let current = self.store.get_vm(vm_id)?;
+                if current.resource_version != expected {
+                    return Err(cellhv_core_store::StoreError::StaleVersion {
+                        kind: "vm",
+                        id: vm_id.to_string(),
+                        expected: expected.get(),
+                        actual: current.resource_version.get(),
+                    }
+                    .into());
+                }
+                Ok(None)
+            }
             MutationCommand::SnapshotVolume { .. }
             | MutationCommand::CloneVolume { .. }
             | MutationCommand::DeleteVolume { .. }
@@ -1291,6 +1350,118 @@ fn require_strict_safe_id(value: &str, field: &str) -> Result<()> {
             "{field} must be a safe ASCII identifier (letters, digits, '.', '_', '-'; no '..')"
         )));
     }
+    Ok(())
+}
+
+/// Validate a Core-managed VM snapshot restore path before journaling.
+///
+/// The final filename must be a strict safe identifier. A relative path must
+/// be exactly one normal component (no directories); an absolute path is
+/// structurally allowed because the runtime confines its canonical parent to
+/// `{runtime_dir}/vms/{vm_id}/snapshots`. Parent traversal, prefixes, dot
+/// segments, NUL bytes, trailing slashes, and malformed separators are refused.
+fn validate_restore_snapshot_path(snapshot_path: &str) -> Result<()> {
+    if snapshot_path.is_empty() {
+        return Err(OperationServiceError::Invalid(
+            "snapshot_path must not be empty".to_owned(),
+        ));
+    }
+    if snapshot_path.len() > 4096 {
+        return Err(OperationServiceError::Invalid(
+            "snapshot_path must be at most 4096 bytes".to_owned(),
+        ));
+    }
+    if snapshot_path.contains('\0') {
+        return Err(OperationServiceError::Invalid(
+            "snapshot_path must not contain NUL bytes".to_owned(),
+        ));
+    }
+    if snapshot_path.contains('\\') {
+        return Err(OperationServiceError::Invalid(
+            "snapshot_path must not contain backslash separators".to_owned(),
+        ));
+    }
+    if snapshot_path.ends_with('/') {
+        return Err(OperationServiceError::Invalid(
+            "snapshot_path must not end with a slash".to_owned(),
+        ));
+    }
+    let path = Path::new(snapshot_path);
+    let absolute = path.is_absolute();
+    // Reject raw dot segments and malformed separators that `Components`
+    // would otherwise normalize away (for example `/a/./b` or `/a//b`).
+    for (index, segment) in snapshot_path.split('/').enumerate() {
+        if absolute && index == 0 && segment.is_empty() {
+            continue;
+        }
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(OperationServiceError::Invalid(
+                "snapshot_path must contain only non-empty non-dot path components".to_owned(),
+            ));
+        }
+    }
+    let mut normal_components = 0usize;
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) => {
+                return Err(OperationServiceError::Invalid(
+                    "snapshot_path must not contain a path prefix".to_owned(),
+                ));
+            }
+            Component::ParentDir => {
+                return Err(OperationServiceError::Invalid(
+                    "snapshot_path must not contain '..'".to_owned(),
+                ));
+            }
+            Component::CurDir => {
+                return Err(OperationServiceError::Invalid(
+                    "snapshot_path must not contain '.' components".to_owned(),
+                ));
+            }
+            Component::RootDir => {
+                if !absolute {
+                    return Err(OperationServiceError::Invalid(
+                        "snapshot_path root component is inconsistent".to_owned(),
+                    ));
+                }
+            }
+            Component::Normal(part) => {
+                let Some(part) = part.to_str() else {
+                    return Err(OperationServiceError::Invalid(
+                        "snapshot_path must be valid UTF-8".to_owned(),
+                    ));
+                };
+                if part.is_empty() || part == "." || part == ".." {
+                    return Err(OperationServiceError::Invalid(
+                        "snapshot_path must contain only normal components".to_owned(),
+                    ));
+                }
+                normal_components += 1;
+            }
+        }
+    }
+    if normal_components == 0 {
+        return Err(OperationServiceError::Invalid(
+            "snapshot_path must name a snapshot file".to_owned(),
+        ));
+    }
+    if !absolute && normal_components != 1 {
+        return Err(OperationServiceError::Invalid(
+            "relative snapshot_path must be a single file name".to_owned(),
+        ));
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            OperationServiceError::Invalid("snapshot_path must end in a file name".to_owned())
+        })?;
+    if file_name.is_empty() || file_name == "." || file_name == ".." {
+        return Err(OperationServiceError::Invalid(
+            "snapshot_path final filename must be a safe ASCII identifier".to_owned(),
+        ));
+    }
+    require_strict_safe_id(file_name, "snapshot_path")?;
     Ok(())
 }
 
@@ -1727,6 +1898,32 @@ fn validate_submission_subject(submission: &SubmitMutation) -> Result<()> {
                 return Err(OperationServiceError::Invalid(
                     "VM operations require an expected VM resource version".to_owned(),
                 ));
+            }
+            if let MutationCommand::RestoreSnapshot {
+                vm_id,
+                snapshot_path,
+                expected_generation,
+            } = &submission.command
+            {
+                require_strict_safe_id(vm_id.as_str(), "vm_id")?;
+                validate_restore_snapshot_path(snapshot_path)?;
+                if expected_generation.get() == 0 {
+                    return Err(OperationServiceError::Invalid(
+                        "expected_generation must be greater than zero".to_owned(),
+                    ));
+                }
+                if i64::try_from(expected_generation.get()).is_err() {
+                    return Err(OperationServiceError::Invalid(format!(
+                        "expected_generation must fit the signed journal column (1..={})",
+                        i64::MAX
+                    )));
+                }
+                if submission.expected_vm_version != Some(*expected_generation) {
+                    return Err(OperationServiceError::Invalid(
+                        "restore_snapshot expected_generation must match expected_vm_version"
+                            .to_owned(),
+                    ));
+                }
             }
         }
         OperationSubject::Volume(_) => {
@@ -4885,6 +5082,309 @@ mod tests {
             ))
             .expect_err("nfs spec");
         assert!(matches!(error, OperationServiceError::Invalid(_)));
+    }
+
+    fn restore_snapshot_command(
+        vm_id: &str,
+        snapshot_path: &str,
+        expected_generation: ResourceVersion,
+    ) -> MutationCommand {
+        MutationCommand::RestoreSnapshot {
+            vm_id: VmId::new(vm_id).unwrap(),
+            snapshot_path: snapshot_path.to_owned(),
+            expected_generation,
+        }
+    }
+
+    #[test]
+    fn restore_snapshot_command_is_vm_subject_and_validates_paths() {
+        let (_dir, _path, mut service) = service();
+        service
+            .submit(submission(
+                MutationCommand::CreateVm {
+                    definition: vm("vm-restore"),
+                },
+                "create-vm-restore",
+                "create-vm-restore-key",
+                1,
+            ))
+            .unwrap();
+        let command = restore_snapshot_command("vm-restore", "snap-1", version(1));
+        assert_eq!(
+            command.subject(),
+            OperationSubject::Vm(VmId::new("vm-restore").unwrap())
+        );
+        assert_eq!(command.vm_id(), Some(&VmId::new("vm-restore").unwrap()));
+        assert_eq!(command.kind(), OperationKind::RestoreSnapshot);
+        assert_eq!(command.source_generation(), None);
+        assert_eq!(
+            command.lock_subjects(),
+            vec![OperationSubject::Vm(VmId::new("vm-restore").unwrap())]
+        );
+
+        let accepted = service
+            .submit(submission(
+                command.clone(),
+                "restore-snapshot-1",
+                "restore-snapshot-key",
+                1,
+            ))
+            .unwrap();
+        assert_eq!(accepted.disposition, Acceptance::Accepted);
+        assert_eq!(accepted.operation.kind, OperationKind::RestoreSnapshot);
+        assert_eq!(
+            accepted.operation.subject,
+            OperationSubject::Vm(VmId::new("vm-restore").unwrap())
+        );
+        assert_eq!(accepted.operation.status, OperationStatus::Accepted);
+        // Journal-only: desired VM state and resource version are untouched.
+        let current = service.vm(&VmId::new("vm-restore").unwrap()).unwrap();
+        assert_eq!(current.resource_version, version(1));
+        assert_eq!(current, vm("vm-restore"));
+
+        let replay = service
+            .submit(submission(
+                command.clone(),
+                "restore-snapshot-retry",
+                "restore-snapshot-key",
+                1,
+            ))
+            .unwrap();
+        assert_eq!(replay.disposition, Acceptance::Replay);
+        assert_eq!(replay.operation.id, accepted.operation.id);
+
+        let entry = service.operation(&accepted.operation.id).unwrap();
+        let parsed = CanonicalRequest::try_from_value(&entry.request)
+            .unwrap()
+            .expect("restore snapshot request must be a canonical envelope");
+        assert_eq!(parsed.command, command);
+        assert_eq!(parsed.expected_vm_version, serde_json::json!(1));
+
+        // The expected generation is bound into both the persisted command and
+        // the canonical fingerprint: retrying the same idempotency key with a
+        // different positive generation conflicts instead of replaying.
+        let changed = restore_snapshot_command("vm-restore", "snap-1", version(2));
+        let error = service
+            .submit(submission(
+                changed,
+                "restore-snapshot-changed-e",
+                "restore-snapshot-key",
+                2,
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                OperationServiceError::Store(StoreError::IdempotencyConflict { .. })
+            ),
+            "expected idempotency conflict from expected_generation change, got {error:?}"
+        );
+
+        // The command generation must also agree with the submission's expected
+        // VM version; a mismatch is refused before journaling.
+        let mismatch = restore_snapshot_command("vm-restore", "snap-1", version(2));
+        let error = service
+            .submit(submission(
+                mismatch,
+                "restore-snapshot-mismatched-e",
+                "restore-snapshot-mismatched-e-key",
+                1,
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(error, OperationServiceError::Invalid(_)),
+            "mismatched expected_generation/expected_vm_version must be refused, got {error:?}"
+        );
+
+        // Zero is rejected at the domain deserialization boundary.
+        let mut zero =
+            serde_json::to_value(restore_snapshot_command("vm-restore", "snap-1", version(1)))
+                .unwrap();
+        zero["expected_generation"] = serde_json::json!(0);
+        assert!(
+            serde_json::from_value::<MutationCommand>(zero).is_err(),
+            "zero expected_generation must be rejected"
+        );
+
+        // The signed journal column rejects values above i64::MAX before any
+        // write even though ResourceVersion can represent them.
+        let overflow = ResourceVersion::new((i64::MAX as u64) + 1).unwrap();
+        let error = service
+            .submit(submission(
+                restore_snapshot_command("vm-restore", "snap-1", overflow),
+                "restore-snapshot-overflow-e",
+                "restore-snapshot-overflow-e-key",
+                overflow.get(),
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(error, OperationServiceError::Invalid(_)),
+            "overflow expected_generation must be refused, got {error:?}"
+        );
+
+        // A single normal relative filename and a structurally valid absolute
+        // path are both accepted; runtime later confines the absolute parent.
+        let valid_paths = [
+            "snap_1.raw",
+            "/var/lib/chv/runtime/vms/vm-restore/snapshots/snap-1",
+        ];
+        for (index, path) in valid_paths.into_iter().enumerate() {
+            let op = format!("restore-snapshot-valid-{index}");
+            let key = format!("restore-snapshot-valid-key-{index}");
+            let accepted = service
+                .submit(submission(
+                    restore_snapshot_command("vm-restore", path, version(1)),
+                    &op,
+                    &key,
+                    1,
+                ))
+                .unwrap();
+            assert_eq!(accepted.operation.kind, OperationKind::RestoreSnapshot);
+        }
+
+        let boundary_path = format!("/{}/b", "a".repeat(4093));
+        assert_eq!(boundary_path.len(), 4096);
+        let accepted = service
+            .submit(submission(
+                restore_snapshot_command("vm-restore", &boundary_path, version(1)),
+                "restore-snapshot-boundary",
+                "restore-snapshot-boundary-key",
+                1,
+            ))
+            .unwrap();
+        assert_eq!(accepted.operation.kind, OperationKind::RestoreSnapshot);
+
+        let over_boundary_path = format!("/{}/b", "a".repeat(4094));
+        assert_eq!(over_boundary_path.len(), 4097);
+        let long_path = format!("/{}/snap", "a".repeat(4095));
+        let invalid_paths = [
+            ("empty", String::new()),
+            ("nul", "snap\0-1".to_owned()),
+            ("backslash separator", "dir\\snap".to_owned()),
+            ("absolute backslash separator", "/var\\snap".to_owned()),
+            ("over boundary", over_boundary_path),
+            ("too long", long_path),
+            ("parent", "../snap".to_owned()),
+            ("nested parent", "dir/../snap".to_owned()),
+            ("absolute parent", "/var/lib/../snap".to_owned()),
+            ("relative multi-component", "dir/snap".to_owned()),
+            ("leading dot", "./snap".to_owned()),
+            ("interior dot", "/var/./snap".to_owned()),
+            ("trailing slash", "snap/".to_owned()),
+            ("absolute trailing slash", "/var/snap/".to_owned()),
+            ("double slash", "/var//snap".to_owned()),
+            ("root only", "/".to_owned()),
+            ("dot filename", ".".to_owned()),
+            ("dotdot filename", "..".to_owned()),
+            ("unsafe filename space", "snap name".to_owned()),
+            ("unsafe filename slash", "snap/escape".to_owned()),
+            ("unsafe filename semicolon", "snap;1".to_owned()),
+            ("unsafe filename non-ascii", "snap-é".to_owned()),
+            ("unsafe filename double dot", "snap..1".to_owned()),
+            ("unsafe absolute filename", "/var/snap name".to_owned()),
+        ];
+        for (index, (label, path)) in invalid_paths.into_iter().enumerate() {
+            let op = format!("restore-snapshot-invalid-{index}");
+            let key = format!("restore-snapshot-invalid-key-{index}");
+            let error = service
+                .submit(submission(
+                    restore_snapshot_command("vm-restore", &path, version(1)),
+                    &op,
+                    &key,
+                    1,
+                ))
+                .expect_err(label);
+            assert!(
+                matches!(error, OperationServiceError::Invalid(_)),
+                "{label} must fail validation, got {error:?}"
+            );
+            assert!(
+                service.operation(&OperationId::new(&op).unwrap()).is_err(),
+                "{label} must not be journaled"
+            );
+        }
+
+        for (index, vm_id) in ["../vm", "vm/a", "vm-é"].into_iter().enumerate() {
+            let op = format!("restore-snapshot-bad-vm-{index}");
+            let key = format!("restore-snapshot-bad-vm-key-{index}");
+            let error = service
+                .submit(submission(
+                    restore_snapshot_command(vm_id, "snap-1", version(1)),
+                    &op,
+                    &key,
+                    1,
+                ))
+                .expect_err(vm_id);
+            assert!(
+                matches!(error, OperationServiceError::Invalid(_)),
+                "unsafe vm_id {vm_id:?} must fail validation, got {error:?}"
+            );
+            assert!(
+                service.operation(&OperationId::new(&op).unwrap()).is_err(),
+                "unsafe vm_id {vm_id:?} must not be journaled"
+            );
+        }
+    }
+
+    #[test]
+    fn restore_snapshot_rejects_stale_or_missing_vm_before_journaling() {
+        let (_dir, _path, mut service) = service();
+        service
+            .submit(submission(
+                MutationCommand::CreateVm {
+                    definition: vm("a"),
+                },
+                "create-1",
+                "create-key",
+                1,
+            ))
+            .unwrap();
+
+        let stale = service
+            .submit(submission(
+                restore_snapshot_command("a", "snap-1", version(2)),
+                "restore-stale",
+                "restore-stale-key",
+                2,
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(
+                stale,
+                OperationServiceError::Store(StoreError::StaleVersion {
+                    kind: "vm",
+                    expected: 2,
+                    actual: 1,
+                    ..
+                })
+            ),
+            "expected stale-version rejection, got {stale:?}"
+        );
+
+        let missing = service
+            .submit(submission(
+                restore_snapshot_command("missing", "snap-1", version(1)),
+                "restore-missing",
+                "restore-missing-key",
+                1,
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(
+                missing,
+                OperationServiceError::Store(StoreError::NotFound { kind: "vm", .. })
+            ),
+            "expected missing-VM rejection, got {missing:?}"
+        );
+
+        for operation in ["restore-stale", "restore-missing"] {
+            assert!(
+                service
+                    .operation(&OperationId::new(operation).unwrap())
+                    .is_err(),
+                "{operation} must not be journaled after a subject check failure"
+            );
+        }
     }
 
     fn adapt_nfs_delete_command(spec: &serde_json::Value) -> MutationCommand {

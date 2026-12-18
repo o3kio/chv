@@ -1,0 +1,6750 @@
+//! Durable, fail-closed restore marker and confined snapshot validation for
+//! the Row 4 Core-managed VM snapshot restore.
+//!
+//! The marker is a small JSON record in the VM runtime directory that tracks
+//! the three crash-sensitive phases of a restore:
+//!
+//! - `restore_intent` — written before spawning a fresh VMM / issuing
+//!   `vm.restore`;
+//! - `restored_paused` — written after the fresh VMM restored the snapshot
+//!   into a paused state;
+//! - `resuming` — written before issuing `/vm.resume`.
+//!
+//! Every marker operation traverses `vm_dir` with no-follow directory file
+//! descriptors and operates on the marker entry relative to the pinned
+//! directory fd. Snapshot artifacts are resolved and read entirely through
+//! pinned directory fds; snapshot configs are validated with a strict,
+//! duplicate-key-rejecting JSON parser and an allowlisted Cloud Hypervisor
+//! `VmConfig` normalizer before they are compared with the persisted
+//! authorized `vm-config.json`.
+
+use nix::libc;
+use serde::de::{self, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+#[cfg(test)]
+use std::cell::Cell;
+use std::collections::BTreeSet;
+use std::ffi::CString;
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+
+/// Marker file name inside `{runtime_dir}/vms/{vm_id}`.
+pub const RESTORE_MARKER_FILE: &str = "restore-marker.json";
+/// Maximum accepted marker file size. The record is two short fields; any
+/// larger file is malformed (and bounded reads keep a hostile file from
+/// exhausting memory).
+const MAX_MARKER_BYTES: u64 = 16 * 1024;
+/// Maximum snapshot path length recorded in the marker (mirrors the boundary
+/// validator).
+const MAX_SNAPSHOT_PATH_BYTES: usize = 4096;
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RestorePhase {
+    RestoreIntent,
+    RestoredPaused,
+    Resuming,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestoreMarker {
+    pub phase: RestorePhase,
+    pub snapshot_path: String,
+}
+
+#[derive(Debug)]
+pub enum MarkerReadError {
+    Io(io::Error),
+    Invalid(String),
+}
+
+impl std::fmt::Display for MarkerReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "restore marker I/O error: {e}"),
+            Self::Invalid(reason) => write!(f, "invalid restore marker: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for MarkerReadError {}
+
+pub fn marker_path(vm_dir: &Path) -> PathBuf {
+    vm_dir.join(RESTORE_MARKER_FILE)
+}
+
+/// Structural validation of a recorded snapshot directory path. The marker
+/// always records the canonical absolute directory resolved by the runtime;
+/// this re-check rejects every traversal, relative, empty, non-UTF-8, or
+/// malformed-separator form before any caller acts on the path.
+pub fn validate_snapshot_path(snapshot_path: &str) -> Result<(), MarkerReadError> {
+    if snapshot_path.is_empty() {
+        return Err(MarkerReadError::Invalid(
+            "snapshot_path must not be empty".to_string(),
+        ));
+    }
+    if snapshot_path.len() > MAX_SNAPSHOT_PATH_BYTES {
+        return Err(MarkerReadError::Invalid(
+            "snapshot_path is too long".to_string(),
+        ));
+    }
+    if snapshot_path.contains('\0') {
+        return Err(MarkerReadError::Invalid(
+            "snapshot_path must not contain NUL".to_string(),
+        ));
+    }
+    if snapshot_path.contains('\\') {
+        return Err(MarkerReadError::Invalid(
+            "snapshot_path must not contain backslash separators".to_string(),
+        ));
+    }
+    if snapshot_path.ends_with('/') {
+        return Err(MarkerReadError::Invalid(
+            "snapshot_path must not end with a slash".to_string(),
+        ));
+    }
+    let path = Path::new(snapshot_path);
+    if !path.is_absolute() {
+        return Err(MarkerReadError::Invalid(
+            "snapshot_path must be absolute".to_string(),
+        ));
+    }
+    for (index, segment) in snapshot_path.split('/').enumerate() {
+        if index == 0 && segment.is_empty() {
+            continue;
+        }
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(MarkerReadError::Invalid(
+                "snapshot_path contains an invalid path component".to_string(),
+            ));
+        }
+    }
+    let mut normal = 0usize;
+    for component in path.components() {
+        match component {
+            Component::RootDir => {}
+            Component::Normal(part) => {
+                let Some(part) = part.to_str() else {
+                    return Err(MarkerReadError::Invalid(
+                        "snapshot_path must be valid UTF-8".to_string(),
+                    ));
+                };
+                if part.is_empty() || part == "." || part == ".." {
+                    return Err(MarkerReadError::Invalid(
+                        "snapshot_path contains an invalid path component".to_string(),
+                    ));
+                }
+                normal += 1;
+            }
+            Component::CurDir | Component::ParentDir | Component::Prefix(_) => {
+                return Err(MarkerReadError::Invalid(
+                    "snapshot_path contains a traversal or prefix component".to_string(),
+                ));
+            }
+        }
+    }
+    if normal == 0 {
+        return Err(MarkerReadError::Invalid(
+            "snapshot_path must name a snapshot directory".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate a marker record's shape and path.
+pub fn validate_marker(marker: &RestoreMarker) -> Result<(), MarkerReadError> {
+    validate_snapshot_path(&marker.snapshot_path)
+}
+
+// ---------------------------------------------------------------------------
+// No-follow directory/file descriptor primitives
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+enum DirOpenError {
+    NotFound,
+    Invalid(String),
+    Io(io::Error),
+}
+
+fn map_dir_open_error(error: io::Error, what: &str) -> DirOpenError {
+    match error.raw_os_error() {
+        Some(libc::ENOENT) => DirOpenError::NotFound,
+        Some(libc::ELOOP) => DirOpenError::Invalid(format!("{what} must not be a symlink")),
+        Some(libc::ENOTDIR) => DirOpenError::Invalid(format!(
+            "{what} must be a real directory (not a symlink or non-directory)"
+        )),
+        _ => DirOpenError::Io(error),
+    }
+}
+
+fn dir_open_error_to_string(error: DirOpenError, label: &str) -> String {
+    match error {
+        DirOpenError::NotFound => format!("{label} is unavailable: no such file or directory"),
+        DirOpenError::Invalid(reason) => format!("{label}: {reason}"),
+        DirOpenError::Io(error) => format!("{label} is unavailable: {error}"),
+    }
+}
+
+fn cstring_name(name: &str) -> Result<CString, io::Error> {
+    CString::new(name).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "name contains NUL"))
+}
+
+fn open_root_or_cwd(absolute: bool) -> io::Result<File> {
+    let base = if absolute { c"/" } else { c"." };
+    // SAFETY: `base` is a valid NUL-terminated C string literal and `open`
+    // only reads it during this call.
+    let fd = unsafe {
+        libc::open(
+            base.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `open` returned a fresh owned descriptor transferred once.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+fn openat_dir_child_raw(parent: RawFd, name: &str) -> io::Result<File> {
+    let cname = cstring_name(name)?;
+    // SAFETY: `parent` is a live directory fd and `cname` is NUL-terminated
+    // and valid for the duration of the call.
+    let fd = unsafe {
+        libc::openat(
+            parent,
+            cname.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `openat` returned a fresh owned descriptor transferred once.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+/// Open `path` component-by-component from `/` (absolute) or the current
+/// working directory (relative) with `O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC`.
+/// Missing components return `NotFound`; symlinks and non-directory
+/// components return `Invalid`.
+fn open_dir_chain_detailed(path: &Path) -> Result<File, DirOpenError> {
+    if path.as_os_str().is_empty() {
+        return Err(DirOpenError::Invalid(
+            "directory path must not be empty".to_string(),
+        ));
+    }
+    let mut current = open_root_or_cwd(path.is_absolute())
+        .map_err(|e| map_dir_open_error(e, "directory root"))?;
+    for component in path.components() {
+        match component {
+            Component::RootDir | Component::CurDir => continue,
+            Component::Normal(part) => {
+                let name = part.to_str().ok_or_else(|| {
+                    DirOpenError::Invalid("directory path is not valid UTF-8".to_string())
+                })?;
+                if name.is_empty() || name == "." || name == ".." {
+                    return Err(DirOpenError::Invalid(
+                        "directory path contains an invalid component".to_string(),
+                    ));
+                }
+                let next = openat_dir_child_raw(current.as_raw_fd(), name)
+                    .map_err(|e| map_dir_open_error(e, &format!("component {name:?}")))?;
+                current = next;
+            }
+            Component::ParentDir | Component::Prefix(_) => {
+                return Err(DirOpenError::Invalid(
+                    "directory path contains a traversal or prefix component".to_string(),
+                ));
+            }
+        }
+    }
+    Ok(current)
+}
+
+fn open_dir_path_no_follow(path: &Path, label: &str) -> Result<File, String> {
+    open_dir_chain_detailed(path).map_err(|e| dir_open_error_to_string(e, label))
+}
+
+fn openat_child_dir_no_follow(parent: RawFd, name: &str, label: &str) -> Result<File, String> {
+    openat_dir_child_raw(parent, name)
+        .map_err(|e| dir_open_error_to_string(map_dir_open_error(e, label), label))
+}
+
+fn fstatat_nofollow(dir_fd: RawFd, name: &str) -> io::Result<Option<libc::stat>> {
+    let cname = cstring_name(name)?;
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `dir_fd` is an open directory, `cname` is NUL-terminated, and
+    // `stat` is writable storage for one `libc::stat` initialized on success.
+    let rc = unsafe {
+        libc::fstatat(
+            dir_fd,
+            cname.as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc == 0 {
+        // SAFETY: `fstatat` succeeded, initializing the complete `stat`.
+        Ok(Some(unsafe { stat.assume_init() }))
+    } else {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ENOENT) {
+            Ok(None)
+        } else {
+            Err(error)
+        }
+    }
+}
+
+fn stat_is_type(stat: &libc::stat, file_type: libc::mode_t) -> bool {
+    (stat.st_mode & libc::S_IFMT) == file_type
+}
+
+fn stat_size(stat: &libc::stat) -> u64 {
+    if stat.st_size < 0 {
+        0
+    } else {
+        stat.st_size as u64
+    }
+}
+
+fn sync_dir(dir: &File, #[cfg(test)] fail_hook: impl FnOnce() -> bool) -> io::Result<()> {
+    #[cfg(test)]
+    if fail_hook() {
+        return Err(io::Error::from_raw_os_error(libc::EIO));
+    }
+    dir.sync_all()
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_MARKER_DIR_FSYNC: Cell<bool> = const { Cell::new(false) };
+}
+
+fn sync_marker_dir(dir: &File) -> io::Result<()> {
+    #[cfg(test)]
+    {
+        sync_dir(dir, || FAIL_MARKER_DIR_FSYNC.with(|flag| flag.get()))
+    }
+    #[cfg(not(test))]
+    {
+        sync_dir(dir)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Restore marker read/write/clear
+// ---------------------------------------------------------------------------
+
+fn open_marker_dir(vm_dir: &Path) -> Result<File, DirOpenError> {
+    open_dir_chain_detailed(vm_dir)
+}
+
+fn validate_existing_marker_entry(dir_fd: RawFd) -> Result<Option<libc::stat>, MarkerReadError> {
+    let stat = fstatat_nofollow(dir_fd, RESTORE_MARKER_FILE).map_err(MarkerReadError::Io)?;
+    if let Some(stat) = &stat {
+        if stat_is_type(stat, libc::S_IFLNK) {
+            return Err(MarkerReadError::Invalid(
+                "marker path is a symlink".to_string(),
+            ));
+        }
+        if !stat_is_type(stat, libc::S_IFREG) {
+            return Err(MarkerReadError::Invalid(
+                "marker path is not a regular file".to_string(),
+            ));
+        }
+    }
+    Ok(stat)
+}
+
+/// Read the restore marker for `vm_dir`.
+///
+/// `Ok(None)` means the marker file (or the vm directory itself) does not
+/// exist (the normal no-restore state). Every other failure — including a
+/// symlink ancestor/leaf, non-regular file, oversized file, invalid JSON,
+/// unknown phase/field, or invalid snapshot path — is returned so callers
+/// fail closed.
+pub fn read_marker(vm_dir: &Path) -> Result<Option<RestoreMarker>, MarkerReadError> {
+    let dir = match open_marker_dir(vm_dir) {
+        Ok(dir) => dir,
+        Err(DirOpenError::NotFound) => return Ok(None),
+        Err(DirOpenError::Invalid(reason)) => return Err(MarkerReadError::Invalid(reason)),
+        Err(DirOpenError::Io(error)) => return Err(MarkerReadError::Io(error)),
+    };
+    let Some(stat) = validate_existing_marker_entry(dir.as_raw_fd())? else {
+        return Ok(None);
+    };
+    if stat_size(&stat) > MAX_MARKER_BYTES {
+        return Err(MarkerReadError::Invalid(
+            "marker file exceeds size limit".to_string(),
+        ));
+    }
+    let cname = cstring_name(RESTORE_MARKER_FILE).map_err(MarkerReadError::Io)?;
+    // SAFETY: `dir` is a live directory fd and `cname` is NUL-terminated.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            cname.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if fd < 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ELOOP) {
+            return Err(MarkerReadError::Invalid(
+                "marker path is a symlink".to_string(),
+            ));
+        }
+        return Err(MarkerReadError::Io(error));
+    }
+    // SAFETY: `openat` returned a fresh owned descriptor transferred once.
+    let mut file = unsafe { File::from_raw_fd(fd) };
+    let metadata = file.metadata().map_err(MarkerReadError::Io)?;
+    if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+        return Err(MarkerReadError::Invalid(
+            "marker path is not a regular file".to_string(),
+        ));
+    }
+    if metadata.len() > MAX_MARKER_BYTES {
+        return Err(MarkerReadError::Invalid(
+            "marker file exceeds size limit".to_string(),
+        ));
+    }
+    let mut bytes = Vec::new();
+    let mut limited = (&mut file).take(MAX_MARKER_BYTES + 1);
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(MarkerReadError::Io)?;
+    if bytes.len() as u64 > MAX_MARKER_BYTES {
+        return Err(MarkerReadError::Invalid(
+            "marker file exceeds size limit".to_string(),
+        ));
+    }
+    if bytes.is_empty() {
+        return Err(MarkerReadError::Invalid("marker file is empty".to_string()));
+    }
+    let marker: RestoreMarker = serde_json::from_slice(&bytes)
+        .map_err(|e| MarkerReadError::Invalid(format!("malformed marker JSON: {e}")))?;
+    validate_marker(&marker)?;
+    Ok(Some(marker))
+}
+
+/// Atomically write `marker` to `vm_dir/restore-marker.json`.
+///
+/// `vm_dir` is traversed no-follow; the temp file is created with
+/// `O_CREAT|O_EXCL|O_NOFOLLOW`, written, fsynced, and renamed over the marker
+/// relative to the pinned directory fd; the directory is fsynced afterwards.
+/// An existing marker symlink or non-regular entry is refused.
+pub fn write_marker(vm_dir: &Path, marker: &RestoreMarker) -> Result<(), MarkerReadError> {
+    validate_marker(marker)?;
+    let dir = match open_marker_dir(vm_dir) {
+        Ok(dir) => dir,
+        Err(DirOpenError::NotFound) => {
+            return Err(MarkerReadError::Io(io::Error::new(
+                io::ErrorKind::NotFound,
+                "vm runtime directory does not exist",
+            )));
+        }
+        Err(DirOpenError::Invalid(reason)) => return Err(MarkerReadError::Invalid(reason)),
+        Err(DirOpenError::Io(error)) => return Err(MarkerReadError::Io(error)),
+    };
+    let _ = validate_existing_marker_entry(dir.as_raw_fd())?;
+    let bytes = serde_json::to_vec(marker)
+        .map_err(|e| MarkerReadError::Invalid(format!("serialize marker: {e}")))?;
+    if bytes.len() as u64 > MAX_MARKER_BYTES {
+        return Err(MarkerReadError::Invalid(
+            "serialized marker exceeds size limit".to_string(),
+        ));
+    }
+    let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temp_name = format!(
+        ".{RESTORE_MARKER_FILE}.{}.{}.tmp",
+        std::process::id(),
+        counter
+    );
+    let temp_c = cstring_name(&temp_name).map_err(MarkerReadError::Io)?;
+    let marker_c = cstring_name(RESTORE_MARKER_FILE).map_err(MarkerReadError::Io)?;
+    // SAFETY: `dir` is a live directory fd and `temp_c` is NUL-terminated.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            temp_c.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600u32,
+        )
+    };
+    if fd < 0 {
+        return Err(MarkerReadError::Io(io::Error::last_os_error()));
+    }
+    // SAFETY: `openat` returned a fresh owned descriptor transferred once.
+    let mut temp = unsafe { File::from_raw_fd(fd) };
+    let write_result = (|| -> io::Result<()> {
+        temp.write_all(&bytes)?;
+        temp.sync_all()?;
+        drop(temp);
+        // SAFETY: both fds are the same live directory and both names are
+        // NUL-terminated C strings valid for the call.
+        let rc = unsafe {
+            libc::renameat(
+                dir.as_raw_fd(),
+                temp_c.as_ptr(),
+                dir.as_raw_fd(),
+                marker_c.as_ptr(),
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        sync_marker_dir(&dir)?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        // SAFETY: `dir` is a live directory fd and `temp_c` is NUL-terminated;
+        // best-effort cleanup of the temporary entry we created.
+        unsafe {
+            libc::unlinkat(dir.as_raw_fd(), temp_c.as_ptr(), 0);
+        }
+    }
+    write_result.map_err(MarkerReadError::Io)
+}
+
+/// Clear the restore marker. A missing vm directory or marker is already
+/// clear (`Ok`); a symlink ancestor/leaf or non-regular marker fails closed
+/// instead of unlinking something unexpected.
+///
+/// The vm directory is opened before any unlink. Once the marker unlink
+/// succeeds the clear is logically complete: a subsequent directory fsync
+/// failure is logged and treated as success so callers do not report a failed
+/// stop/delete/start after the marker is already gone.
+pub fn clear_marker(vm_dir: &Path) -> Result<(), MarkerReadError> {
+    let dir = match open_marker_dir(vm_dir) {
+        Ok(dir) => dir,
+        Err(DirOpenError::NotFound) => return Ok(()),
+        Err(DirOpenError::Invalid(reason)) => return Err(MarkerReadError::Invalid(reason)),
+        Err(DirOpenError::Io(error)) => return Err(MarkerReadError::Io(error)),
+    };
+    if validate_existing_marker_entry(dir.as_raw_fd())?.is_none() {
+        return Ok(());
+    }
+    let marker_c = cstring_name(RESTORE_MARKER_FILE).map_err(MarkerReadError::Io)?;
+    // SAFETY: `dir` is a live directory fd and `marker_c` is NUL-terminated;
+    // unlinkat removes the validated directory entry without following links.
+    let rc = unsafe { libc::unlinkat(dir.as_raw_fd(), marker_c.as_ptr(), 0) };
+    if rc != 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ENOENT) {
+            return Ok(());
+        }
+        return Err(MarkerReadError::Io(error));
+    }
+    if let Err(error) = sync_marker_dir(&dir) {
+        tracing::warn!(
+            error = %error,
+            vm_dir = %vm_dir.display(),
+            "restore marker removed but directory fsync failed; treating clear as complete"
+        );
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Snapshot artifacts, strict JSON parsing, and pinned confinement
+// ---------------------------------------------------------------------------
+
+/// Snapshot artifact file names required by Cloud Hypervisor restore.
+pub const SNAPSHOT_CONFIG_FILE: &str = "config.json";
+pub const SNAPSHOT_STATE_FILE: &str = "state.json";
+pub const SNAPSHOT_MEMORY_RANGES_FILE: &str = "memory-ranges";
+/// Bounded read limit for snapshot JSON artifacts.
+pub const MAX_SNAPSHOT_JSON_BYTES: u64 = 4 * 1024 * 1024;
+/// Bound on the opaque memory-ranges metadata file.
+pub const MAX_SNAPSHOT_MEMORY_RANGES_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_SNAPSHOT_PATH_BYTES_FOR_RESOLVE: usize = 4096;
+const SNAPSHOT_ARTIFACTS: [(&str, u64, &str); 3] = [
+    (
+        SNAPSHOT_CONFIG_FILE,
+        MAX_SNAPSHOT_JSON_BYTES,
+        "snapshot config.json",
+    ),
+    (
+        SNAPSHOT_STATE_FILE,
+        MAX_SNAPSHOT_JSON_BYTES,
+        "snapshot state.json",
+    ),
+    (
+        SNAPSHOT_MEMORY_RANGES_FILE,
+        MAX_SNAPSHOT_MEMORY_RANGES_BYTES,
+        "snapshot memory-ranges",
+    ),
+];
+
+/// Strict single-component VM id validation: ASCII alphanumerics plus `.`,
+/// `_`, `-`, no `..`, no `.`, and non-empty.
+pub fn is_safe_vm_id(value: &str) -> bool {
+    chv_common::is_safe_id(value) && value != "."
+}
+
+struct StrictJson(serde_json::Value);
+
+struct StrictJsonVisitor;
+
+impl<'de> Visitor<'de> for StrictJsonVisitor {
+    type Value = StrictJson;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON value without duplicate object keys")
+    }
+
+    fn visit_bool<E: de::Error>(self, value: bool) -> Result<Self::Value, E> {
+        Ok(StrictJson(serde_json::Value::Bool(value)))
+    }
+
+    fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
+        Ok(StrictJson(serde_json::Value::Number(value.into())))
+    }
+
+    fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(StrictJson(serde_json::Value::Number(value.into())))
+    }
+
+    fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
+        let number = serde_json::Number::from_f64(value)
+            .ok_or_else(|| E::custom("non-finite JSON number"))?;
+        Ok(StrictJson(serde_json::Value::Number(number)))
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(StrictJson(serde_json::Value::String(value.to_string())))
+    }
+
+    fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+        Ok(StrictJson(serde_json::Value::String(value)))
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(StrictJson(serde_json::Value::Null))
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(StrictJson(serde_json::Value::Null))
+    }
+
+    fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        StrictJson::deserialize(deserializer)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
+        let mut items = Vec::new();
+        while let Some(item) = access.next_element::<StrictJson>()? {
+            items.push(item.0);
+        }
+        Ok(StrictJson(serde_json::Value::Array(items)))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
+        let mut map = serde_json::Map::new();
+        while let Some(key) = access.next_key::<String>()? {
+            if map.contains_key(&key) {
+                return Err(de::Error::custom(format!("duplicate object key {key:?}")));
+            }
+            let value = access.next_value::<StrictJson>()?.0;
+            map.insert(key, value);
+        }
+        Ok(StrictJson(serde_json::Value::Object(map)))
+    }
+}
+
+impl<'de> Deserialize<'de> for StrictJson {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(StrictJsonVisitor)
+    }
+}
+
+/// Parse bounded JSON while rejecting duplicate object keys at every nesting
+/// level and rejecting trailing data.
+pub fn parse_strict_json(bytes: &[u8], label: &str) -> Result<serde_json::Value, String> {
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Err(format!("{label} is empty"));
+    }
+    let mut deserializer = serde_json::Deserializer::from_slice(bytes);
+    let parsed = StrictJson::deserialize(&mut deserializer)
+        .map_err(|error| format!("{label} is not valid JSON: {error}"))?;
+    deserializer
+        .end()
+        .map_err(|error| format!("{label} has trailing data: {error}"))?;
+    Ok(parsed.0)
+}
+
+/// Read a regular, non-symlink file with a hard size bound. Refuses symlinks
+/// at open time too (`O_NOFOLLOW`) so a race cannot turn a validated artifact
+/// into a link to a host file. Retained for non-snapshot callers; snapshot and
+/// marker loading use fd-relative reads instead.
+pub fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let metadata =
+        fs::symlink_metadata(path).map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
+    if metadata.file_type().is_symlink() {
+        return Err(format!("{} must not be a symlink", path.display()));
+    }
+    if !metadata.file_type().is_file() {
+        return Err(format!("{} must be a regular file", path.display()));
+    }
+    if metadata.len() > max_bytes {
+        return Err(format!(
+            "{} exceeds the {} byte limit",
+            path.display(),
+            max_bytes
+        ));
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    let opened = file
+        .metadata()
+        .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
+    if !opened.file_type().is_file() {
+        return Err(format!("{} must be a regular file", path.display()));
+    }
+    if opened.len() > max_bytes {
+        return Err(format!(
+            "{} exceeds the {} byte limit",
+            path.display(),
+            max_bytes
+        ));
+    }
+    let mut bytes = Vec::new();
+    let mut limited = (&file).take(max_bytes.saturating_add(1));
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!(
+            "{} exceeds the {} byte limit",
+            path.display(),
+            max_bytes
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Open one named regular file relative to a pinned directory fd, failing
+/// closed on symlinks, non-regular files, and size limits before reading.
+fn open_named_regular_file(
+    dir_fd: RawFd,
+    name: &str,
+    max_bytes: u64,
+    label: &str,
+) -> Result<(File, u64), String> {
+    let cname = cstring_name(name).map_err(|e| format!("{label} name is invalid: {e}"))?;
+    // SAFETY: `dir_fd` is a live directory fd and `cname` is NUL-terminated;
+    // `openat` reads no memory beyond those arguments.
+    let fd = unsafe {
+        libc::openat(
+            dir_fd,
+            cname.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if fd < 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ELOOP) {
+            return Err(format!("{label} must not be a symlink"));
+        }
+        if error.raw_os_error() == Some(libc::ENOENT) {
+            return Err(format!("{label} is missing"));
+        }
+        return Err(format!("cannot open {label}: {error}"));
+    }
+    // SAFETY: `openat` returned a fresh owned descriptor transferred once.
+    let file = unsafe { File::from_raw_fd(fd) };
+    let metadata = file
+        .metadata()
+        .map_err(|e| format!("cannot stat {label}: {e}"))?;
+    if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+        return Err(format!("{label} must be a regular file"));
+    }
+    if metadata.len() > max_bytes {
+        return Err(format!("{label} exceeds the {max_bytes} byte limit"));
+    }
+    Ok((file, metadata.len()))
+}
+
+/// Read one named regular file relative to a pinned directory fd, failing
+/// closed on symlinks, non-regular files, and size limits before reading.
+fn read_named_regular_file(
+    dir_fd: RawFd,
+    name: &str,
+    max_bytes: u64,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    let (file, _len) = open_named_regular_file(dir_fd, name, max_bytes, label)?;
+    let mut bytes = Vec::new();
+    let mut limited = (&file).take(max_bytes.saturating_add(1));
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("cannot read {label}: {e}"))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!("{label} exceeds the {max_bytes} byte limit"));
+    }
+    Ok(bytes)
+}
+
+/// Validate that a named entry is an existing regular file within `max_bytes`
+/// without reading its contents into memory.
+fn validate_named_regular_file(
+    dir_fd: RawFd,
+    name: &str,
+    max_bytes: u64,
+    label: &str,
+) -> Result<(), String> {
+    let (_file, _len) = open_named_regular_file(dir_fd, name, max_bytes, label)?;
+    Ok(())
+}
+
+fn validate_clean_snapshot_request(requested: &str) -> Result<PathBuf, String> {
+    if requested.is_empty() {
+        return Err("snapshot_path must not be empty".to_string());
+    }
+    if requested.len() > MAX_SNAPSHOT_PATH_BYTES_FOR_RESOLVE {
+        return Err("snapshot_path is too long".to_string());
+    }
+    if requested.contains('\0') {
+        return Err("snapshot_path must not contain NUL".to_string());
+    }
+    if requested.contains('\\') {
+        return Err("snapshot_path must not contain backslash separators".to_string());
+    }
+    if requested.ends_with('/') {
+        return Err("snapshot_path must not end with a slash".to_string());
+    }
+    let absolute = requested.starts_with('/');
+    let segments: Vec<&str> = requested.split('/').collect();
+    if absolute {
+        if segments.first().copied() != Some("") {
+            return Err("snapshot_path must be absolute or a single relative name".to_string());
+        }
+        if segments.len() < 2 {
+            return Err("snapshot_path must name a snapshot directory".to_string());
+        }
+        for segment in segments.iter().skip(1) {
+            if segment.is_empty()
+                || *segment == "."
+                || *segment == ".."
+                || segment.chars().any(char::is_control)
+            {
+                return Err("snapshot_path contains an invalid path component".to_string());
+            }
+        }
+        let leaf = segments
+            .last()
+            .copied()
+            .ok_or_else(|| "snapshot_path must name a snapshot directory".to_string())?;
+        if !is_safe_vm_id(leaf) {
+            return Err("snapshot_path leaf name is unsafe".to_string());
+        }
+    } else {
+        if segments.len() != 1 || segments[0].is_empty() {
+            return Err(
+                "relative snapshot_path must be a single snapshot directory name".to_string(),
+            );
+        }
+        if !is_safe_vm_id(segments[0]) {
+            return Err("relative snapshot_path name is unsafe".to_string());
+        }
+    }
+    let path = PathBuf::from(requested);
+    for component in path.components() {
+        match component {
+            Component::RootDir | Component::Normal(_) => {}
+            Component::CurDir | Component::ParentDir | Component::Prefix(_) => {
+                return Err("snapshot_path contains a traversal or prefix component".to_string())
+            }
+        }
+    }
+    Ok(path)
+}
+
+fn absolute_clean_path(path: &Path, label: &str) -> Result<PathBuf, String> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("{label} cannot determine current directory: {e}"))?
+            .join(path)
+    };
+    let mut out = PathBuf::from("/");
+    for component in absolute.components() {
+        match component {
+            Component::RootDir | Component::CurDir => {}
+            Component::Normal(part) => out.push(part),
+            Component::ParentDir | Component::Prefix(_) => {
+                return Err(format!("{label} contains an invalid path component"));
+            }
+        }
+    }
+    Ok(out)
+}
+
+struct PinnedSnapshot {
+    canonical_path: PathBuf,
+    canonical_vm_dir: PathBuf,
+    vm_dir_fd: File,
+    leaf_fd: File,
+}
+
+fn pin_confined_snapshot(
+    runtime_dir: &Path,
+    vm_id: &str,
+    requested: &str,
+) -> Result<PinnedSnapshot, String> {
+    if !is_safe_vm_id(vm_id) {
+        return Err("unsafe vm_id for snapshot restore".to_string());
+    }
+    let runtime_fd = open_dir_path_no_follow(runtime_dir, "runtime dir")?;
+    let canonical_runtime = absolute_clean_path(runtime_dir, "runtime dir")?;
+    let vms_fd = openat_child_dir_no_follow(runtime_fd.as_raw_fd(), "vms", "vms root")?;
+    let vm_dir_fd = openat_child_dir_no_follow(vms_fd.as_raw_fd(), vm_id, "vm runtime dir")?;
+    let snapshots_fd =
+        openat_child_dir_no_follow(vm_dir_fd.as_raw_fd(), "snapshots", "snapshot root")?;
+    let canonical_vm_dir = canonical_runtime.join("vms").join(vm_id);
+    let canonical_root = canonical_vm_dir.join("snapshots");
+
+    let requested_path = validate_clean_snapshot_request(requested)?;
+    let leaf_name = if requested_path.is_absolute() {
+        let parent = requested_path
+            .parent()
+            .ok_or_else(|| "snapshot_path has no parent directory".to_string())?;
+        if parent != canonical_root {
+            return Err(
+                "absolute snapshot_path must be directly under the snapshot root".to_string(),
+            );
+        }
+        requested_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| "snapshot_path must end in a snapshot directory name".to_string())?
+            .to_string()
+    } else {
+        requested_path
+            .to_str()
+            .ok_or_else(|| "relative snapshot_path must be valid UTF-8".to_string())?
+            .to_string()
+    };
+    if !is_safe_vm_id(&leaf_name) {
+        return Err("snapshot_path leaf name is unsafe".to_string());
+    }
+    let leaf_fd =
+        openat_child_dir_no_follow(snapshots_fd.as_raw_fd(), &leaf_name, "snapshot directory")?;
+    let leaf_metadata = leaf_fd
+        .metadata()
+        .map_err(|e| format!("cannot stat snapshot directory: {e}"))?;
+    if !leaf_metadata.is_dir() {
+        return Err("snapshot leaf must be a directory".to_string());
+    }
+    Ok(PinnedSnapshot {
+        canonical_path: canonical_root.join(&leaf_name),
+        canonical_vm_dir,
+        vm_dir_fd,
+        leaf_fd,
+    })
+}
+
+fn read_snapshot_artifact(
+    leaf_fd: RawFd,
+    name: &str,
+    max_bytes: u64,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    read_named_regular_file(leaf_fd, name, max_bytes, label)
+}
+
+fn validate_snapshot_artifacts(
+    config_bytes: &[u8],
+    state_bytes: &[u8],
+) -> Result<serde_json::Value, String> {
+    let config = parse_strict_json(config_bytes, "snapshot config.json")?;
+    if !config.is_object() {
+        return Err("snapshot config.json must be a JSON object".to_string());
+    }
+    let state = parse_strict_json(state_bytes, "snapshot state.json")?;
+    if state.is_null() {
+        return Err("snapshot state.json must describe snapshot state".to_string());
+    }
+    Ok(config)
+}
+
+/// Result of inspecting confined snapshot artifacts through pinned fds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InspectedSnapshot {
+    pub canonical_path: PathBuf,
+    pub config: serde_json::Value,
+}
+
+/// Resolve and validate all three snapshot artifacts under
+/// `{runtime_dir}/vms/{vm_id}/snapshots` entirely through pinned, no-follow
+/// directory descriptors and return the canonical snapshot path plus its
+/// strict-parsed config.
+pub fn inspect_confined_snapshot(
+    runtime_dir: &Path,
+    vm_id: &str,
+    requested: &str,
+) -> Result<InspectedSnapshot, String> {
+    let pinned = pin_confined_snapshot(runtime_dir, vm_id, requested)?;
+    let config_bytes = read_snapshot_artifact(
+        pinned.leaf_fd.as_raw_fd(),
+        SNAPSHOT_CONFIG_FILE,
+        MAX_SNAPSHOT_JSON_BYTES,
+        "snapshot config.json",
+    )?;
+    let state_bytes = read_snapshot_artifact(
+        pinned.leaf_fd.as_raw_fd(),
+        SNAPSHOT_STATE_FILE,
+        MAX_SNAPSHOT_JSON_BYTES,
+        "snapshot state.json",
+    )?;
+    validate_named_regular_file(
+        pinned.leaf_fd.as_raw_fd(),
+        SNAPSHOT_MEMORY_RANGES_FILE,
+        MAX_SNAPSHOT_MEMORY_RANGES_BYTES,
+        "snapshot memory-ranges",
+    )?;
+    let config = validate_snapshot_artifacts(&config_bytes, &state_bytes)?;
+    Ok(InspectedSnapshot {
+        canonical_path: pinned.canonical_path,
+        config,
+    })
+}
+
+/// Resolve the confined snapshot directory through pinned no-follow directory
+/// descriptors and return its canonical path without reading any artifact.
+/// This lets callers reject marker/path mismatches before validating or
+/// staging snapshot contents.
+pub fn resolve_confined_snapshot_path(
+    runtime_dir: &Path,
+    vm_id: &str,
+    requested: &str,
+) -> Result<PathBuf, String> {
+    pin_confined_snapshot(runtime_dir, vm_id, requested).map(|pinned| pinned.canonical_path)
+}
+
+/// Resolve and validate the confined snapshot directory, returning only its
+/// canonical path. Thin wrapper around [`inspect_confined_snapshot`].
+pub fn resolve_confined_snapshot(
+    runtime_dir: &Path,
+    vm_id: &str,
+    requested: &str,
+) -> Result<PathBuf, String> {
+    inspect_confined_snapshot(runtime_dir, vm_id, requested).map(|snapshot| snapshot.canonical_path)
+}
+
+/// Read and parse a snapshot directory's `config.json` via no-follow directory
+/// traversal and an fd-relative bounded read with strict duplicate-key
+/// detection.
+pub fn read_snapshot_config_json(snapshot_dir: &Path) -> Result<serde_json::Value, String> {
+    let dir_fd = open_dir_path_no_follow(snapshot_dir, "snapshot directory")?;
+    let config_bytes = read_named_regular_file(
+        dir_fd.as_raw_fd(),
+        SNAPSHOT_CONFIG_FILE,
+        MAX_SNAPSHOT_JSON_BYTES,
+        "snapshot config.json",
+    )?;
+    let value = parse_strict_json(&config_bytes, "snapshot config.json")?;
+    if !value.is_object() {
+        return Err("snapshot config.json must be a JSON object".to_string());
+    }
+    Ok(value)
+}
+
+/// Read and strict-parse the persisted authorized `vm-config.json` under a
+/// no-follow-traversed `vm_dir`, requiring a JSON object.
+pub fn read_vm_config_json(vm_dir: &Path) -> Result<serde_json::Value, String> {
+    let dir_fd = open_dir_path_no_follow(vm_dir, "vm runtime dir")?;
+    let bytes = read_named_regular_file(
+        dir_fd.as_raw_fd(),
+        "vm-config.json",
+        MAX_SNAPSHOT_JSON_BYTES,
+        "persisted vm-config.json",
+    )?;
+    let value = parse_strict_json(&bytes, "persisted vm-config.json")?;
+    if !value.is_object() {
+        return Err("persisted vm-config.json must be a JSON object".to_string());
+    }
+    Ok(value)
+}
+
+/// Outcome of a confined stale-socket cleanup attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfinedSocketCleanup {
+    /// The leaf existed as a Unix socket and was unlinked.
+    Removed,
+    /// No entry existed at the path (including a missing parent directory).
+    Missing,
+    /// An entry existed, but it was not a socket; it was left untouched.
+    NotSocket,
+}
+
+/// Outcome of a confined regular-file cleanup attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfinedRegularFileCleanup {
+    /// The entry existed as a regular file and was unlinked.
+    Removed,
+    /// No entry existed with that name.
+    Missing,
+    /// An entry existed, but was not a regular file; it was left untouched.
+    NotRegular,
+}
+
+/// A pinned, no-follow handle to a VM runtime directory plus its clean
+/// canonical path. All helper operations are resolved relative to the held
+/// directory fd, so a symlink swapped in on an ancestor path after opening
+/// cannot redirect cleanup or pidfile I/O.
+#[derive(Debug)]
+pub struct ConfinedVmDir {
+    dir_fd: File,
+    canonical_path: PathBuf,
+}
+
+/// Bound for the numeric `ch.pid` file; a legitimate pid is at most 20 digits.
+const MAX_PID_FILE_BYTES: u64 = 64;
+
+impl ConfinedVmDir {
+    /// Open `vm_dir` component-by-component with no-follow directory opens.
+    pub fn open(vm_dir: &Path) -> Result<Self, String> {
+        let dir_fd = open_dir_path_no_follow(vm_dir, "vm runtime dir")?;
+        let canonical_path = absolute_clean_path(vm_dir, "vm runtime dir")?;
+        Ok(Self {
+            dir_fd,
+            canonical_path,
+        })
+    }
+
+    /// Clean absolute path of the pinned VM runtime directory.
+    pub fn canonical_path(&self) -> &Path {
+        &self.canonical_path
+    }
+
+    /// Remove a stale Unix-domain socket confined under the pinned vm dir.
+    ///
+    /// Rejects paths outside the canonical vm dir and any symlink or
+    /// non-directory ancestor. The leaf is lstat'ed with `AT_SYMLINK_NOFOLLOW`
+    /// and removed only when it is `S_IFSOCK`; regular files, directories, and
+    /// symlinks are never unlinked (a symlink leaf is rejected as invalid).
+    pub fn remove_unix_socket(&self, socket_path: &Path) -> Result<ConfinedSocketCleanup, String> {
+        let socket_text = socket_path
+            .to_str()
+            .ok_or_else(|| "socket path must be valid UTF-8".to_string())?;
+        if !is_clean_absolute_path(socket_text) {
+            return Err(format!(
+                "socket path {socket_text:?} must be a clean absolute path"
+            ));
+        }
+        let clean = absolute_clean_path(socket_path, "socket path")?;
+        let suffix = clean.strip_prefix(&self.canonical_path).map_err(|_| {
+            format!(
+                "socket path {} is outside the vm runtime dir {}",
+                socket_path.display(),
+                self.canonical_path.display()
+            )
+        })?;
+        let mut components: Vec<&str> = Vec::new();
+        for component in suffix.components() {
+            match component {
+                Component::Normal(part) => components.push(part.to_str().ok_or_else(|| {
+                    format!("socket path {} is not valid UTF-8", socket_path.display())
+                })?),
+                _ => {
+                    return Err(format!(
+                        "socket path {} contains an invalid component",
+                        socket_path.display()
+                    ));
+                }
+            }
+        }
+        if components.is_empty() {
+            return Err(format!(
+                "socket path {} must name an entry under the vm runtime dir",
+                socket_path.display()
+            ));
+        }
+        let last_index = components.len() - 1;
+        let mut opened_dirs: Vec<File> = Vec::new();
+        let mut parent_fd = self.dir_fd.as_raw_fd();
+        for name in &components[..last_index] {
+            match openat_dir_child_raw(parent_fd, name) {
+                Ok(next) => {
+                    parent_fd = next.as_raw_fd();
+                    opened_dirs.push(next);
+                }
+                Err(error) if error.raw_os_error() == Some(libc::ENOENT) => {
+                    return Ok(ConfinedSocketCleanup::Missing);
+                }
+                Err(error)
+                    if matches!(
+                        error.raw_os_error(),
+                        Some(libc::ELOOP) | Some(libc::ENOTDIR)
+                    ) =>
+                {
+                    return Err(format!(
+                        "socket path {} traverses a symlink or non-directory component",
+                        socket_path.display()
+                    ));
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "cannot verify socket path {}: {error}",
+                        socket_path.display()
+                    ));
+                }
+            }
+        }
+        let leaf = components[last_index];
+        match fstatat_nofollow(parent_fd, leaf) {
+            Ok(None) => Ok(ConfinedSocketCleanup::Missing),
+            Ok(Some(stat)) => {
+                if stat_is_type(&stat, libc::S_IFLNK) {
+                    return Err(format!(
+                        "socket path {} leaf must not be a symlink",
+                        socket_path.display()
+                    ));
+                }
+                if !stat_is_type(&stat, libc::S_IFSOCK) {
+                    return Ok(ConfinedSocketCleanup::NotSocket);
+                }
+                let cname =
+                    cstring_name(leaf).map_err(|e| format!("socket path leaf is invalid: {e}"))?;
+                // SAFETY: `parent_fd` is a live directory fd and `cname` is a
+                // NUL-terminated single entry name; unlinkat removes only the
+                // already-validated socket entry without following links.
+                let rc = unsafe { libc::unlinkat(parent_fd, cname.as_ptr(), 0) };
+                if rc != 0 {
+                    let error = io::Error::last_os_error();
+                    if error.raw_os_error() == Some(libc::ENOENT) {
+                        return Ok(ConfinedSocketCleanup::Missing);
+                    }
+                    return Err(format!(
+                        "cannot remove stale socket {}: {error}",
+                        socket_path.display()
+                    ));
+                }
+                Ok(ConfinedSocketCleanup::Removed)
+            }
+            Err(error) => Err(format!(
+                "cannot verify socket path {}: {error}",
+                socket_path.display()
+            )),
+        }
+    }
+
+    /// Read `name` as a bounded numeric pidfile relative to the pinned dir,
+    /// never following a symlink leaf or reading unbounded content.
+    pub fn read_pid_file(&self, name: &str) -> Option<u32> {
+        let cname = cstring_name(name).ok()?;
+        // SAFETY: `dir_fd` is a live directory fd and `cname` is
+        // NUL-terminated; O_NOFOLLOW refuses a symlink leaf.
+        let fd = unsafe {
+            libc::openat(
+                self.dir_fd.as_raw_fd(),
+                cname.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            )
+        };
+        if fd < 0 {
+            return None;
+        }
+        // SAFETY: `openat` returned a fresh owned descriptor transferred once.
+        let file = unsafe { File::from_raw_fd(fd) };
+        let metadata = file.metadata().ok()?;
+        if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+            return None;
+        }
+        if metadata.len() > MAX_PID_FILE_BYTES {
+            return None;
+        }
+        let mut raw = String::new();
+        let mut limited = (&file).take(MAX_PID_FILE_BYTES + 1);
+        limited.read_to_string(&mut raw).ok()?;
+        if raw.len() as u64 > MAX_PID_FILE_BYTES {
+            return None;
+        }
+        raw.trim().parse::<u32>().ok()
+    }
+
+    /// Atomically write `pid` to `name` relative to the pinned dir via
+    /// `openat`+`renameat`. A pre-existing symlink entry is replaced itself,
+    /// never followed.
+    pub fn write_pid_file_atomic(&self, name: &str, pid: u32) -> io::Result<()> {
+        self.write_file_atomic(name, pid.to_string().as_bytes())
+    }
+
+    /// Atomically write `contents` to `name` relative to the pinned dir via
+    /// `openat`+`renameat`. A pre-existing symlink entry is replaced itself,
+    /// never followed.
+    pub fn write_file_atomic(&self, name: &str, contents: &[u8]) -> io::Result<()> {
+        let leaf_c = cstring_name(name)?;
+        let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let temp_name = format!(".{name}.{}.{}.tmp", std::process::id(), counter);
+        let temp_c = cstring_name(&temp_name)?;
+        // SAFETY: `dir_fd` is a live directory fd and `temp_c` is
+        // NUL-terminated; O_CREAT|O_EXCL|O_NOFOLLOW creates a fresh private
+        // file relative to it.
+        let fd = unsafe {
+            libc::openat(
+                self.dir_fd.as_raw_fd(),
+                temp_c.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600u32,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `openat` returned a fresh owned descriptor transferred once.
+        let mut temp = unsafe { File::from_raw_fd(fd) };
+        let write_result = (|| -> io::Result<()> {
+            temp.write_all(contents)?;
+            temp.sync_all()?;
+            Ok(())
+        })();
+        drop(temp);
+        if let Err(error) = write_result {
+            // SAFETY: best-effort cleanup of the temporary entry we created.
+            unsafe {
+                libc::unlinkat(self.dir_fd.as_raw_fd(), temp_c.as_ptr(), 0);
+            }
+            return Err(error);
+        }
+        // SAFETY: both fds are the same live directory and both names are
+        // NUL-terminated C strings valid for the call; renameat atomically
+        // replaces the leaf entry itself without following a symlink leaf.
+        let rc = unsafe {
+            libc::renameat(
+                self.dir_fd.as_raw_fd(),
+                temp_c.as_ptr(),
+                self.dir_fd.as_raw_fd(),
+                leaf_c.as_ptr(),
+            )
+        };
+        if rc != 0 {
+            let error = io::Error::last_os_error();
+            // SAFETY: best-effort cleanup of the temporary entry we created.
+            unsafe {
+                libc::unlinkat(self.dir_fd.as_raw_fd(), temp_c.as_ptr(), 0);
+            }
+            return Err(error);
+        }
+        self.dir_fd.sync_all()
+    }
+
+    /// Remove `name` only when the leaf is a regular file; missing entries and
+    /// symlinks/non-regular leaves are left untouched and never followed.
+    pub fn remove_regular_file_if_present(&self, name: &str) -> Result<(), String> {
+        self.remove_regular_file_checked(name).map(|_| ())
+    }
+
+    /// Like [`Self::remove_regular_file_if_present`], but reports whether the
+    /// entry was removed, absent, or a non-regular entry that was preserved.
+    pub fn remove_regular_file_checked(
+        &self,
+        name: &str,
+    ) -> Result<ConfinedRegularFileCleanup, String> {
+        match fstatat_nofollow(self.dir_fd.as_raw_fd(), name)
+            .map_err(|e| format!("cannot stat {name}: {e}"))?
+        {
+            None => Ok(ConfinedRegularFileCleanup::Missing),
+            Some(stat) if stat_is_type(&stat, libc::S_IFREG) => {
+                let cname = cstring_name(name).map_err(|e| format!("{name} is invalid: {e}"))?;
+                // SAFETY: `dir_fd` is a live directory fd and `cname` is a
+                // NUL-terminated single entry name; unlinkat removes only the
+                // validated regular-file entry.
+                let rc = unsafe { libc::unlinkat(self.dir_fd.as_raw_fd(), cname.as_ptr(), 0) };
+                if rc != 0 {
+                    let error = io::Error::last_os_error();
+                    if error.raw_os_error() == Some(libc::ENOENT) {
+                        return Ok(ConfinedRegularFileCleanup::Missing);
+                    }
+                    return Err(format!("cannot remove {name}: {error}"));
+                }
+                Ok(ConfinedRegularFileCleanup::Removed)
+            }
+            Some(_) => Ok(ConfinedRegularFileCleanup::NotRegular),
+        }
+    }
+}
+
+/// Private staging directory handle. Cleanup only removes the three known
+/// artifact names relative to the held staging directory fd and then removes
+/// the known staging directory entry relative to the pinned vm dir fd; it
+/// never follows links or recurses.
+#[derive(Debug)]
+struct StagingHandle {
+    vm_dir_fd: File,
+    staging_dir_fd: File,
+    staging_name: String,
+}
+
+impl StagingHandle {
+    fn cleanup(&self) {
+        let dir_fd = self.staging_dir_fd.as_raw_fd();
+        for (name, _max, _label) in SNAPSHOT_ARTIFACTS {
+            let Ok(cname) = cstring_name(name) else {
+                continue;
+            };
+            // SAFETY: `dir_fd` is a live directory fd and `cname` is
+            // NUL-terminated; unlinkat removes only this known entry.
+            let rc = unsafe { libc::unlinkat(dir_fd, cname.as_ptr(), 0) };
+            if rc != 0 {
+                let error = io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::ENOENT) {
+                    tracing::warn!(
+                        error = %error,
+                        name,
+                        "failed to remove staged snapshot artifact"
+                    );
+                }
+            }
+        }
+        let _ = self.staging_dir_fd.sync_all();
+        let Ok(cname) = cstring_name(&self.staging_name) else {
+            return;
+        };
+        // SAFETY: `vm_dir_fd` is the live pinned parent directory fd and
+        // `cname` is a NUL-terminated single entry name; AT_REMOVEDIR removes
+        // only that staging directory entry, never recursively.
+        let rc = unsafe {
+            libc::unlinkat(
+                self.vm_dir_fd.as_raw_fd(),
+                cname.as_ptr(),
+                libc::AT_REMOVEDIR,
+            )
+        };
+        if rc != 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ENOENT) {
+                tracing::warn!(
+                    error = %error,
+                    staging_name = %self.staging_name,
+                    "failed to remove staged snapshot directory"
+                );
+            }
+        }
+    }
+}
+
+/// Agent-owned private copy of the three snapshot artifacts ready for a fresh
+/// VMM restore. `cleanup` (also invoked on drop) removes only the staging
+/// directory and its three known artifact files.
+#[derive(Debug)]
+pub struct StagedSnapshot {
+    pub canonical_path: PathBuf,
+    pub staging_path: PathBuf,
+    pub config: serde_json::Value,
+    cleanup_state: Mutex<Option<StagingHandle>>,
+}
+
+impl StagedSnapshot {
+    /// Idempotent best-effort cleanup of the private staging copy.
+    pub fn cleanup(&self) {
+        let mut guard = self
+            .cleanup_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(handle) = guard.take() {
+            handle.cleanup();
+        }
+    }
+}
+
+impl Drop for StagedSnapshot {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+const STAGE_COPY_CHUNK_BYTES: usize = 64 * 1024;
+
+fn create_exclusive_staged_file(dir_fd: RawFd, name: &str, label: &str) -> Result<File, String> {
+    let cname = cstring_name(name).map_err(|e| format!("{label} name is invalid: {e}"))?;
+    // SAFETY: `dir_fd` is a live private directory fd and `cname` is
+    // NUL-terminated; O_CREAT|O_EXCL|O_NOFOLLOW creates a fresh exclusive file.
+    let fd = unsafe {
+        libc::openat(
+            dir_fd,
+            cname.as_ptr(),
+            libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600u32,
+        )
+    };
+    if fd < 0 {
+        return Err(format!(
+            "cannot create staged {label}: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: `openat` returned a fresh owned descriptor transferred once.
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+/// Stream one pinned source artifact into a fresh private staged file in
+/// bounded chunks and verify the copy without ever holding the whole artifact
+/// in memory. When `expected_bytes` is supplied (the already-validated small
+/// JSON artifacts), verification compares the staged bytes against those
+/// exact bytes; otherwise (the opaque memory-ranges artifact) it re-reads both
+/// the source and staged fds in fixed-size chunks.
+fn stage_artifact_streamed(
+    source_dir_fd: RawFd,
+    staged_dir_fd: RawFd,
+    name: &str,
+    max_bytes: u64,
+    label: &str,
+    expected_bytes: Option<&[u8]>,
+) -> Result<(), String> {
+    let (mut source, source_len) = open_named_regular_file(source_dir_fd, name, max_bytes, label)?;
+    if let Some(expected) = expected_bytes {
+        if source_len != expected.len() as u64 {
+            return Err(format!("staged {label} copy verification failed"));
+        }
+    }
+    let mut staged = create_exclusive_staged_file(staged_dir_fd, name, label)?;
+    let mut buffer = vec![0u8; STAGE_COPY_CHUNK_BYTES];
+    let mut total = 0u64;
+    loop {
+        let read = source
+            .read(&mut buffer)
+            .map_err(|e| format!("cannot read {label}: {e}"))?;
+        if read == 0 {
+            break;
+        }
+        total = total
+            .checked_add(read as u64)
+            .ok_or_else(|| format!("{label} exceeds the {max_bytes} byte limit"))?;
+        if total > max_bytes {
+            return Err(format!("{label} exceeds the {max_bytes} byte limit"));
+        }
+        staged
+            .write_all(&buffer[..read])
+            .map_err(|e| format!("cannot write staged {label}: {e}"))?;
+    }
+    let expected_len = expected_bytes
+        .map(|bytes| bytes.len() as u64)
+        .unwrap_or(source_len);
+    if total != expected_len {
+        return Err(format!("staged {label} copy verification failed"));
+    }
+    staged
+        .sync_all()
+        .map_err(|e| format!("cannot fsync staged {label}: {e}"))?;
+    staged
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| format!("cannot seek staged {label}: {e}"))?;
+
+    if let Some(expected) = expected_bytes {
+        let mut offset = 0usize;
+        loop {
+            let read = staged
+                .read(&mut buffer)
+                .map_err(|e| format!("cannot read staged {label}: {e}"))?;
+            if read == 0 {
+                break;
+            }
+            let end = offset
+                .checked_add(read)
+                .ok_or_else(|| format!("staged {label} copy verification failed"))?;
+            if end > expected.len() || buffer[..read] != expected[offset..end] {
+                return Err(format!("staged {label} copy verification failed"));
+            }
+            offset = end;
+        }
+        if offset != expected.len() {
+            return Err(format!("staged {label} copy verification failed"));
+        }
+    } else {
+        source
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| format!("cannot seek {label}: {e}"))?;
+        let mut source_buffer = vec![0u8; STAGE_COPY_CHUNK_BYTES];
+        let mut compared = 0u64;
+        loop {
+            let source_read = source
+                .read(&mut source_buffer)
+                .map_err(|e| format!("cannot read {label}: {e}"))?;
+            let staged_read = staged
+                .read(&mut buffer)
+                .map_err(|e| format!("cannot read staged {label}: {e}"))?;
+            if source_read != staged_read || source_buffer[..source_read] != buffer[..staged_read] {
+                return Err(format!("staged {label} copy verification failed"));
+            }
+            if source_read == 0 {
+                break;
+            }
+            compared = compared
+                .checked_add(source_read as u64)
+                .ok_or_else(|| format!("{label} exceeds the {max_bytes} byte limit"))?;
+            if compared > max_bytes {
+                return Err(format!("{label} exceeds the {max_bytes} byte limit"));
+            }
+        }
+        if compared != total {
+            return Err(format!("staged {label} copy verification failed"));
+        }
+    }
+    staged
+        .set_permissions(fs::Permissions::from_mode(0o400))
+        .map_err(|e| format!("cannot chmod staged {label}: {e}"))?;
+    Ok(())
+}
+
+fn make_staging_dir(vm_dir_fd: RawFd) -> Result<(File, String), String> {
+    for _ in 0..128 {
+        let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let name = format!(".restore-staging-{}.{}", std::process::id(), counter);
+        let cname = cstring_name(&name).map_err(|e| format!("staging name is invalid: {e}"))?;
+        // SAFETY: `vm_dir_fd` is a live pinned vm directory fd and `cname` is
+        // NUL-terminated; mkdirat creates a new directory entry mode 0700.
+        let rc = unsafe { libc::mkdirat(vm_dir_fd, cname.as_ptr(), 0o700u32) };
+        if rc == 0 {
+            let dir = match openat_dir_child_raw(vm_dir_fd, &name) {
+                Ok(dir) => dir,
+                Err(error) => {
+                    remove_staging_dir_entry(vm_dir_fd, &name);
+                    return Err(format!("cannot open staging directory {name}: {error}"));
+                }
+            };
+            let metadata = match dir.metadata() {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    drop(dir);
+                    remove_staging_dir_entry(vm_dir_fd, &name);
+                    return Err(format!("cannot stat staging directory {name}: {error}"));
+                }
+            };
+            if metadata.permissions().mode() & 0o077 != 0 {
+                drop(dir);
+                remove_staging_dir_entry(vm_dir_fd, &name);
+                return Err("staging directory is not private (mode 0700)".to_string());
+            }
+            return Ok((dir, name));
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::EEXIST) {
+            continue;
+        }
+        return Err(format!("cannot create staging directory {name}: {error}"));
+    }
+    Err("cannot allocate a unique staging directory".to_string())
+}
+
+fn remove_staging_dir_entry(vm_dir_fd: RawFd, name: &str) {
+    let Ok(cname) = cstring_name(name) else {
+        return;
+    };
+    // SAFETY: `vm_dir_fd` is a live directory fd and `cname` is
+    // NUL-terminated; AT_REMOVEDIR best-effort removes the empty entry.
+    unsafe {
+        libc::unlinkat(vm_dir_fd, cname.as_ptr(), libc::AT_REMOVEDIR);
+    }
+}
+
+/// Resolve a confined snapshot and copy exactly the three required artifacts
+/// into a fresh private hidden staging directory under the pinned real
+/// `{runtime_dir}/vms/{vm_id}` directory. Source artifacts are read only from
+/// pinned source fds; staged copies are verified byte-for-byte before return.
+/// Any failure removes the staging directory/files before returning.
+pub fn stage_confined_snapshot(
+    runtime_dir: &Path,
+    vm_id: &str,
+    requested: &str,
+) -> Result<StagedSnapshot, String> {
+    let pinned = pin_confined_snapshot(runtime_dir, vm_id, requested)?;
+    // Validate the two small JSON artifacts and the memory-ranges file shape
+    // before creating any staging directory; artifact bytes for memory-ranges
+    // are never buffered in memory.
+    let config_bytes = read_snapshot_artifact(
+        pinned.leaf_fd.as_raw_fd(),
+        SNAPSHOT_CONFIG_FILE,
+        MAX_SNAPSHOT_JSON_BYTES,
+        "snapshot config.json",
+    )?;
+    let state_bytes = read_snapshot_artifact(
+        pinned.leaf_fd.as_raw_fd(),
+        SNAPSHOT_STATE_FILE,
+        MAX_SNAPSHOT_JSON_BYTES,
+        "snapshot state.json",
+    )?;
+    validate_named_regular_file(
+        pinned.leaf_fd.as_raw_fd(),
+        SNAPSHOT_MEMORY_RANGES_FILE,
+        MAX_SNAPSHOT_MEMORY_RANGES_BYTES,
+        "snapshot memory-ranges",
+    )?;
+    validate_snapshot_artifacts(&config_bytes, &state_bytes)?;
+
+    let (staging_dir_fd, staging_name) = make_staging_dir(pinned.vm_dir_fd.as_raw_fd())?;
+    let handle = StagingHandle {
+        vm_dir_fd: pinned.vm_dir_fd,
+        staging_dir_fd,
+        staging_name: staging_name.clone(),
+    };
+    let staging_path = pinned.canonical_vm_dir.join(&staging_name);
+    let result = (|| -> Result<serde_json::Value, String> {
+        for (name, max_bytes, label) in SNAPSHOT_ARTIFACTS {
+            let expected = match name {
+                SNAPSHOT_CONFIG_FILE => Some(config_bytes.as_slice()),
+                SNAPSHOT_STATE_FILE => Some(state_bytes.as_slice()),
+                _ => None,
+            };
+            stage_artifact_streamed(
+                pinned.leaf_fd.as_raw_fd(),
+                handle.staging_dir_fd.as_raw_fd(),
+                name,
+                max_bytes,
+                label,
+                expected,
+            )?;
+        }
+        handle
+            .staging_dir_fd
+            .sync_all()
+            .map_err(|e| format!("cannot fsync staging directory: {e}"))?;
+        let copied_config = read_named_regular_file(
+            handle.staging_dir_fd.as_raw_fd(),
+            SNAPSHOT_CONFIG_FILE,
+            MAX_SNAPSHOT_JSON_BYTES,
+            "snapshot config.json",
+        )?;
+        let config = parse_strict_json(&copied_config, "snapshot config.json")?;
+        if !config.is_object() {
+            return Err("snapshot config.json must be a JSON object".to_string());
+        }
+        Ok(config)
+    })();
+    match result {
+        Ok(config) => Ok(StagedSnapshot {
+            canonical_path: pinned.canonical_path,
+            staging_path,
+            config,
+            cleanup_state: Mutex::new(Some(handle)),
+        }),
+        Err(error) => {
+            handle.cleanup();
+            remove_staging_dir_entry(handle.vm_dir_fd.as_raw_fd(), &handle.staging_name);
+            Err(error)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Strict snapshot config allowlist normalization
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfigSource {
+    Snapshot,
+    Persisted,
+}
+
+const UNSUPPORTED_SECTIONS: &[&str] = &[
+    "rate_limit_groups",
+    "balloon",
+    "generic_vhost_user",
+    "fs",
+    "pmem",
+    "devices",
+    "user_devices",
+    "vdpa",
+    "numa",
+    "rtc",
+    "pci_segments",
+    "landlock_rules",
+    "pvmemcontrol",
+    "ivshmem",
+];
+
+fn as_object<'a>(
+    value: &'a serde_json::Value,
+    path: &str,
+) -> Result<&'a serde_json::Map<String, serde_json::Value>, String> {
+    value
+        .as_object()
+        .ok_or_else(|| format!("{path} must be a JSON object"))
+}
+
+fn reject_unknown_keys(
+    object: &serde_json::Map<String, serde_json::Value>,
+    allowed: &[&str],
+    path: &str,
+) -> Result<(), String> {
+    for key in object.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(format!("{path}: unknown key {key:?}"));
+        }
+    }
+    Ok(())
+}
+
+fn expect_bool(value: &serde_json::Value, path: &str) -> Result<bool, String> {
+    value
+        .as_bool()
+        .ok_or_else(|| format!("{path} must be a boolean"))
+}
+
+fn expect_u64(value: &serde_json::Value, path: &str) -> Result<u64, String> {
+    value
+        .as_u64()
+        .ok_or_else(|| format!("{path} must be a non-negative integer"))
+}
+
+fn expect_string<'a>(value: &'a serde_json::Value, path: &str) -> Result<&'a str, String> {
+    value
+        .as_str()
+        .ok_or_else(|| format!("{path} must be a string"))
+}
+
+fn optional_string(value: &serde_json::Value, path: &str) -> Result<Option<String>, String> {
+    match value {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::String(text) => Ok(Some(text.clone())),
+        _ => Err(format!("{path} must be a string or null")),
+    }
+}
+
+fn is_clean_absolute_path(text: &str) -> bool {
+    if text.is_empty() || text.len() > MAX_SNAPSHOT_PATH_BYTES_FOR_RESOLVE {
+        return false;
+    }
+    if text.contains('\0') || text.contains('\\') || text.contains("//") {
+        return false;
+    }
+    if text.chars().any(char::is_control) {
+        return false;
+    }
+    if !text.starts_with('/') {
+        return false;
+    }
+    if text == "/" {
+        return true;
+    }
+    if text.ends_with('/') {
+        return false;
+    }
+    for segment in text.split('/').skip(1) {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return false;
+        }
+    }
+    let path = Path::new(text);
+    matches!(path.components().next(), Some(Component::RootDir))
+        && !path.components().any(|component| {
+            matches!(
+                component,
+                Component::CurDir | Component::ParentDir | Component::Prefix(_)
+            )
+        })
+}
+
+fn require_clean_path_value(value: &serde_json::Value, path: &str) -> Result<String, String> {
+    let text = expect_string(value, path)?;
+    if !is_clean_absolute_path(text) {
+        return Err(format!(
+            "{path} must be a clean absolute path without traversal or malformed separators"
+        ));
+    }
+    Ok(text.to_string())
+}
+
+fn optional_clean_path(value: &serde_json::Value, path: &str) -> Result<Option<String>, String> {
+    match value {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::String(text) => {
+            if !is_clean_absolute_path(text) {
+                return Err(format!(
+                    "{path} must be a clean absolute path without traversal or malformed separators"
+                ));
+            }
+            Ok(Some(text.clone()))
+        }
+        _ => Err(format!("{path} must be a path string or null")),
+    }
+}
+
+fn optional_u8(value: &serde_json::Value, path: &str) -> Result<Option<u8>, String> {
+    match value {
+        serde_json::Value::Null => Ok(None),
+        _ => {
+            let number = expect_u64(value, path)?;
+            let narrowed = u8::try_from(number)
+                .map_err(|_| format!("{path} must fit in an unsigned 8-bit integer"))?;
+            Ok(Some(narrowed))
+        }
+    }
+}
+
+fn optional_i32(value: &serde_json::Value, path: &str) -> Result<Option<i32>, String> {
+    match value {
+        serde_json::Value::Null => Ok(None),
+        _ => {
+            let number = value
+                .as_i64()
+                .ok_or_else(|| format!("{path} must be a signed integer or null"))?;
+            let narrowed = i32::try_from(number)
+                .map_err(|_| format!("{path} must fit in a signed 32-bit integer"))?;
+            Ok(Some(narrowed))
+        }
+    }
+}
+
+fn expect_u8(value: &serde_json::Value, path: &str) -> Result<u8, String> {
+    let number = expect_u64(value, path)?;
+    u8::try_from(number).map_err(|_| format!("{path} must fit in an unsigned 8-bit integer"))
+}
+
+fn expect_usize(value: &serde_json::Value, path: &str) -> Result<usize, String> {
+    let number = expect_u64(value, path)?;
+    usize::try_from(number).map_err(|_| format!("{path} must fit in a usize"))
+}
+
+fn expect_u16(value: &serde_json::Value, path: &str) -> Result<u16, String> {
+    let number = expect_u64(value, path)?;
+    u16::try_from(number).map_err(|_| format!("{path} must fit in an unsigned 16-bit integer"))
+}
+
+fn expect_u32(value: &serde_json::Value, path: &str) -> Result<u32, String> {
+    let number = expect_u64(value, path)?;
+    u32::try_from(number).map_err(|_| format!("{path} must fit in an unsigned 32-bit integer"))
+}
+
+fn normalize_ip_addr(value: &serde_json::Value, path: &str) -> Result<Option<String>, String> {
+    let Some(text) = optional_string(value, path)? else {
+        return Ok(None);
+    };
+    let address = text
+        .parse::<std::net::IpAddr>()
+        .map_err(|_| format!("{path} must be a valid IP address"))?;
+    Ok(Some(address.to_string()))
+}
+
+fn normalized_bool(
+    object: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    default: bool,
+) -> bool {
+    object
+        .get(key)
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(default)
+}
+
+fn normalized_u64(
+    object: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    default: u64,
+) -> u64 {
+    object
+        .get(key)
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(default)
+}
+
+fn expect_allowed_string<'a>(
+    value: &'a serde_json::Value,
+    path: &str,
+    allowed: &[&str],
+) -> Result<&'a str, String> {
+    let text = expect_string(value, path)?;
+    if !allowed.contains(&text) {
+        return Err(format!("{path} has an unsupported value {text:?}"));
+    }
+    Ok(text)
+}
+
+fn normalize_mac_string(value: &serde_json::Value, path: &str) -> Result<Option<String>, String> {
+    let Some(text) = optional_string(value, path)? else {
+        return Ok(None);
+    };
+    Ok(Some(normalize_mac_text(&text, path)?))
+}
+
+fn is_valid_mac_string(text: &str) -> bool {
+    let parts: Vec<&str> = text.split(':').collect();
+    parts.len() == 6
+        && parts
+            .iter()
+            .all(|part| part.len() == 2 && part.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn normalize_mac_text(text: &str, path: &str) -> Result<String, String> {
+    if !is_valid_mac_string(text) {
+        return Err(format!("{path} must be a colon-separated MAC address"));
+    }
+    Ok(text
+        .split(':')
+        .map(str::to_ascii_lowercase)
+        .collect::<Vec<_>>()
+        .join(":"))
+}
+
+fn normalize_host_cpu_list(
+    value: &serde_json::Value,
+    path: &str,
+) -> Result<Vec<serde_json::Value>, String> {
+    let items = value
+        .as_array()
+        .ok_or_else(|| format!("{path} must be an array"))?;
+    let mut out = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let item_path = format!("{path}[{index}]");
+        let cpu = expect_usize(item, &item_path)?;
+        let stored = u64::try_from(cpu)
+            .map_err(|_| format!("{item_path} must fit in an unsigned 64-bit integer"))?;
+        out.push(serde_json::Value::Number(stored.into()));
+    }
+    Ok(out)
+}
+
+fn normalize_cpu_affinity(
+    value: &serde_json::Value,
+    path: &str,
+) -> Result<Option<serde_json::Value>, String> {
+    match value {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::Array(items) if items.is_empty() => Ok(None),
+        serde_json::Value::Array(items) => {
+            let mut normalized = Vec::with_capacity(items.len());
+            for (index, item) in items.iter().enumerate() {
+                let item_path = format!("{path}[{index}]");
+                let object = as_object(item, &item_path)?;
+                reject_unknown_keys(object, &["vcpu", "host_cpus"], &item_path)?;
+                let vcpu = object
+                    .get("vcpu")
+                    .ok_or_else(|| format!("{item_path}.vcpu is required"))
+                    .and_then(|v| expect_u64(v, &format!("{item_path}.vcpu")))?;
+                if vcpu > u32::MAX as u64 {
+                    return Err(format!(
+                        "{item_path}.vcpu must fit in an unsigned 32-bit integer"
+                    ));
+                }
+                let host_cpus = object
+                    .get("host_cpus")
+                    .ok_or_else(|| format!("{item_path}.host_cpus is required"))
+                    .and_then(|v| normalize_host_cpu_list(v, &format!("{item_path}.host_cpus")))?;
+                let mut entry = serde_json::Map::new();
+                entry.insert("vcpu".to_string(), serde_json::Value::Number(vcpu.into()));
+                entry.insert("host_cpus".to_string(), serde_json::Value::Array(host_cpus));
+                normalized.push(serde_json::Value::Object(entry));
+            }
+            Ok(Some(serde_json::Value::Array(normalized)))
+        }
+        _ => Err(format!("{path} must be an array or null")),
+    }
+}
+
+fn normalize_queue_affinity(
+    value: &serde_json::Value,
+    path: &str,
+) -> Result<Option<serde_json::Value>, String> {
+    match value {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::Array(items) if items.is_empty() => Ok(None),
+        serde_json::Value::Array(items) => {
+            let mut normalized = Vec::with_capacity(items.len());
+            for (index, item) in items.iter().enumerate() {
+                let item_path = format!("{path}[{index}]");
+                let object = as_object(item, &item_path)?;
+                reject_unknown_keys(object, &["queue_index", "host_cpus"], &item_path)?;
+                let queue_index = object
+                    .get("queue_index")
+                    .ok_or_else(|| format!("{item_path}.queue_index is required"))
+                    .and_then(|v| expect_u64(v, &format!("{item_path}.queue_index")))?;
+                if queue_index > u16::MAX as u64 {
+                    return Err(format!(
+                        "{item_path}.queue_index must fit in an unsigned 16-bit integer"
+                    ));
+                }
+                let host_cpus = object
+                    .get("host_cpus")
+                    .ok_or_else(|| format!("{item_path}.host_cpus is required"))
+                    .and_then(|v| normalize_host_cpu_list(v, &format!("{item_path}.host_cpus")))?;
+                let mut entry = serde_json::Map::new();
+                entry.insert(
+                    "queue_index".to_string(),
+                    serde_json::Value::Number(queue_index.into()),
+                );
+                entry.insert("host_cpus".to_string(), serde_json::Value::Array(host_cpus));
+                normalized.push(serde_json::Value::Object(entry));
+            }
+            Ok(Some(serde_json::Value::Array(normalized)))
+        }
+        _ => Err(format!("{path} must be an array or null")),
+    }
+}
+
+fn normalize_token_bucket(
+    value: &serde_json::Value,
+    path: &str,
+) -> Result<Option<serde_json::Value>, String> {
+    match value {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::Object(object) => {
+            reject_unknown_keys(object, &["size", "one_time_burst", "refill_time"], path)?;
+            let size = object
+                .get("size")
+                .ok_or_else(|| format!("{path}.size is required"))
+                .and_then(|v| expect_u64(v, &format!("{path}.size")))?;
+            let refill_time = object
+                .get("refill_time")
+                .ok_or_else(|| format!("{path}.refill_time is required"))
+                .and_then(|v| expect_u64(v, &format!("{path}.refill_time")))?;
+            let mut out = serde_json::Map::new();
+            out.insert("size".to_string(), serde_json::Value::Number(size.into()));
+            if let Some(value) = object.get("one_time_burst") {
+                match value {
+                    serde_json::Value::Null => {}
+                    _ => {
+                        let burst = expect_u64(value, &format!("{path}.one_time_burst"))?;
+                        out.insert(
+                            "one_time_burst".to_string(),
+                            serde_json::Value::Number(burst.into()),
+                        );
+                    }
+                }
+            }
+            out.insert(
+                "refill_time".to_string(),
+                serde_json::Value::Number(refill_time.into()),
+            );
+            Ok(Some(serde_json::Value::Object(out)))
+        }
+        _ => Err(format!("{path} must be an object or null")),
+    }
+}
+
+fn normalize_rate_limiter_config(
+    value: &serde_json::Value,
+    path: &str,
+) -> Result<Option<serde_json::Value>, String> {
+    match value {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::Object(object) => {
+            reject_unknown_keys(object, &["bandwidth", "ops"], path)?;
+            let mut out = serde_json::Map::new();
+            for key in ["bandwidth", "ops"] {
+                if let Some(value) = object.get(key) {
+                    if let Some(bucket) = normalize_token_bucket(value, &format!("{path}.{key}"))? {
+                        out.insert(key.to_string(), bucket);
+                    }
+                }
+            }
+            // Preserve presence for vhost-user validation: serde parses an
+            // empty object as `Some(RateLimiterConfig::default())`, which v53
+            // rejects on vhost-user devices even when both buckets are empty.
+            Ok(Some(serde_json::Value::Object(out)))
+        }
+        _ => Err(format!("{path} must be an object or null")),
+    }
+}
+
+fn insert_bool_with_default(
+    out: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    value: &serde_json::Value,
+    default: bool,
+    path: &str,
+) -> Result<(), String> {
+    let actual = expect_bool(value, path)?;
+    if actual != default {
+        out.insert(key.to_string(), serde_json::Value::Bool(actual));
+    }
+    Ok(())
+}
+
+fn insert_usize_with_default(
+    out: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    value: &serde_json::Value,
+    default: usize,
+    path: &str,
+) -> Result<(), String> {
+    let actual = expect_usize(value, path)?;
+    if actual != default {
+        let stored = u64::try_from(actual)
+            .map_err(|_| format!("{path} must fit in an unsigned 64-bit integer"))?;
+        out.insert(key.to_string(), serde_json::Value::Number(stored.into()));
+    }
+    Ok(())
+}
+
+fn insert_u16_with_default(
+    out: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    value: &serde_json::Value,
+    default: u16,
+    path: &str,
+) -> Result<(), String> {
+    let actual = expect_u16(value, path)?;
+    if actual != default {
+        out.insert(key.to_string(), serde_json::Value::Number(actual.into()));
+    }
+    Ok(())
+}
+
+fn insert_u8_with_default(
+    out: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    value: &serde_json::Value,
+    default: u8,
+    path: &str,
+) -> Result<(), String> {
+    let actual = expect_u8(value, path)?;
+    if actual != default {
+        out.insert(key.to_string(), serde_json::Value::Number(actual.into()));
+    }
+    Ok(())
+}
+
+// Cloud Hypervisor v53 `vmm/src/config.rs` caps vCPUs at 8192 with the KVM
+// feature on x86_64 Linux, and at 255 on all other supported targets.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+const MAX_SUPPORTED_CPUS: u32 = 8192;
+#[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+const MAX_SUPPORTED_CPUS: u32 = 255;
+
+fn normalize_cpus(value: &serde_json::Value, label: &str) -> Result<serde_json::Value, String> {
+    let path = format!("{label}.cpus");
+    let object = as_object(value, &path)?;
+    reject_unknown_keys(
+        object,
+        &[
+            "boot_vcpus",
+            "max_vcpus",
+            "topology",
+            "kvm_hyperv",
+            "max_phys_bits",
+            "affinity",
+            "features",
+            "nested",
+            "core_scheduling",
+            "profile",
+        ],
+        &path,
+    )?;
+    let boot_vcpus = object
+        .get("boot_vcpus")
+        .ok_or_else(|| format!("{path}.boot_vcpus is required"))
+        .and_then(|value| expect_u32(value, &format!("{path}.boot_vcpus")))?;
+    let max_vcpus = object
+        .get("max_vcpus")
+        .ok_or_else(|| format!("{path}.max_vcpus is required"))
+        .and_then(|value| expect_u32(value, &format!("{path}.max_vcpus")))?;
+    if max_vcpus < boot_vcpus {
+        return Err(format!(
+            "{path}.max_vcpus must be greater than or equal to boot_vcpus"
+        ));
+    }
+    if max_vcpus > MAX_SUPPORTED_CPUS {
+        return Err(format!(
+            "{path}.max_vcpus must not exceed {MAX_SUPPORTED_CPUS}"
+        ));
+    }
+    let mut out = serde_json::Map::new();
+    out.insert(
+        "boot_vcpus".to_string(),
+        serde_json::Value::Number(boot_vcpus.into()),
+    );
+    out.insert(
+        "max_vcpus".to_string(),
+        serde_json::Value::Number(max_vcpus.into()),
+    );
+    if let Some(topology) = object.get("topology") {
+        match topology {
+            serde_json::Value::Null => {}
+            serde_json::Value::Object(map) => {
+                let topology_path = format!("{path}.topology");
+                reject_unknown_keys(
+                    map,
+                    &[
+                        "threads_per_core",
+                        "cores_per_die",
+                        "dies_per_package",
+                        "packages",
+                    ],
+                    &topology_path,
+                )?;
+                let threads = map
+                    .get("threads_per_core")
+                    .ok_or_else(|| format!("{topology_path}.threads_per_core is required"))
+                    .and_then(|v| expect_u16(v, &format!("{topology_path}.threads_per_core")))?;
+                let cores = map
+                    .get("cores_per_die")
+                    .ok_or_else(|| format!("{topology_path}.cores_per_die is required"))
+                    .and_then(|v| expect_u16(v, &format!("{topology_path}.cores_per_die")))?;
+                let dies = map
+                    .get("dies_per_package")
+                    .ok_or_else(|| format!("{topology_path}.dies_per_package is required"))
+                    .and_then(|v| expect_u16(v, &format!("{topology_path}.dies_per_package")))?;
+                let packages = map
+                    .get("packages")
+                    .ok_or_else(|| format!("{topology_path}.packages is required"))
+                    .and_then(|v| expect_u16(v, &format!("{topology_path}.packages")))?;
+                // Cloud Hypervisor v53 `VmConfig::validate` topology checks.
+                if threads == 0 || cores == 0 || dies == 0 || packages == 0 {
+                    return Err(format!("{topology_path} parts must all be non-zero"));
+                }
+                #[cfg(target_arch = "x86_64")]
+                if threads > 2 {
+                    return Err(format!(
+                        "{topology_path}.threads_per_core must not exceed 2 on x86_64"
+                    ));
+                }
+                #[cfg(target_arch = "aarch64")]
+                if dies != 1 {
+                    return Err(format!(
+                        "{topology_path}.dies_per_package must be 1 on aarch64"
+                    ));
+                }
+                let total =
+                    u64::from(threads) * u64::from(cores) * u64::from(dies) * u64::from(packages);
+                if total != u64::from(max_vcpus) {
+                    return Err(format!(
+                        "{topology_path} must multiply to max_vcpus ({max_vcpus})"
+                    ));
+                }
+                let derived_default = threads == 1
+                    && u64::from(cores) == u64::from(max_vcpus)
+                    && dies == 1
+                    && packages == 1;
+                if !derived_default {
+                    let mut normalized = serde_json::Map::new();
+                    normalized.insert(
+                        "threads_per_core".to_string(),
+                        serde_json::Value::Number(threads.into()),
+                    );
+                    normalized.insert(
+                        "cores_per_die".to_string(),
+                        serde_json::Value::Number(cores.into()),
+                    );
+                    normalized.insert(
+                        "dies_per_package".to_string(),
+                        serde_json::Value::Number(dies.into()),
+                    );
+                    normalized.insert(
+                        "packages".to_string(),
+                        serde_json::Value::Number(packages.into()),
+                    );
+                    out.insert(
+                        "topology".to_string(),
+                        serde_json::Value::Object(normalized),
+                    );
+                }
+            }
+            _ => return Err(format!("{path}.topology must be an object or null")),
+        }
+    }
+    if let Some(value) = object.get("kvm_hyperv") {
+        insert_bool_with_default(
+            &mut out,
+            "kvm_hyperv",
+            value,
+            false,
+            &format!("{path}.kvm_hyperv"),
+        )?;
+    }
+    if let Some(value) = object.get("max_phys_bits") {
+        insert_u8_with_default(
+            &mut out,
+            "max_phys_bits",
+            value,
+            46,
+            &format!("{path}.max_phys_bits"),
+        )?;
+    }
+    if let Some(value) = object.get("affinity") {
+        if let Some(affinity) = normalize_cpu_affinity(value, &format!("{path}.affinity"))? {
+            out.insert("affinity".to_string(), affinity);
+        }
+    }
+    if let Some(value) = object.get("features") {
+        match value {
+            serde_json::Value::Null => {}
+            serde_json::Value::Object(features) => {
+                let features_path = format!("{path}.features");
+                reject_unknown_keys(features, &["amx"], &features_path)?;
+                if let Some(amx_value) = features.get("amx") {
+                    if expect_bool(amx_value, &format!("{features_path}.amx"))? {
+                        let mut normalized = serde_json::Map::new();
+                        normalized.insert("amx".to_string(), serde_json::Value::Bool(true));
+                        out.insert(
+                            "features".to_string(),
+                            serde_json::Value::Object(normalized),
+                        );
+                    }
+                }
+            }
+            _ => return Err(format!("{path}.features must be an object or null")),
+        }
+    }
+    if let Some(value) = object.get("nested") {
+        insert_bool_with_default(&mut out, "nested", value, true, &format!("{path}.nested"))?;
+    }
+    if let Some(value) = object.get("core_scheduling") {
+        let scheduling = expect_allowed_string(
+            value,
+            &format!("{path}.core_scheduling"),
+            &["Vm", "Vcpu", "Off"],
+        )?;
+        if scheduling != "Vm" {
+            out.insert(
+                "core_scheduling".to_string(),
+                serde_json::Value::String(scheduling.to_string()),
+            );
+        }
+    }
+    if let Some(value) = object.get("profile") {
+        let profile = expect_allowed_string(value, &format!("{path}.profile"), &["Host"])?;
+        if profile != "Host" {
+            out.insert(
+                "profile".to_string(),
+                serde_json::Value::String(profile.to_string()),
+            );
+        }
+    }
+    Ok(serde_json::Value::Object(out))
+}
+
+fn normalize_memory(value: &serde_json::Value, label: &str) -> Result<serde_json::Value, String> {
+    let path = format!("{label}.memory");
+    let object = as_object(value, &path)?;
+    reject_unknown_keys(
+        object,
+        &[
+            "size",
+            "mergeable",
+            "hotplug_method",
+            "hotplug_size",
+            "hotplugged_size",
+            "shared",
+            "hugepages",
+            "hugepage_size",
+            "prefault",
+            "reserve",
+            "thp",
+        ],
+        &path,
+    )?;
+    let size = object
+        .get("size")
+        .ok_or_else(|| format!("{path}.size is required"))
+        .and_then(|value| expect_u64(value, &format!("{path}.size")))?;
+    let mut out = serde_json::Map::new();
+    out.insert("size".to_string(), serde_json::Value::Number(size.into()));
+    for (key, default) in [
+        ("mergeable", false),
+        ("shared", false),
+        ("hugepages", false),
+        ("prefault", false),
+        ("reserve", false),
+        ("thp", true),
+    ] {
+        if let Some(value) = object.get(key) {
+            insert_bool_with_default(&mut out, key, value, default, &format!("{path}.{key}"))?;
+        }
+    }
+    if let Some(value) = object.get("hotplug_method") {
+        let method = expect_string(value, &format!("{path}.hotplug_method"))?;
+        if !matches!(method, "Acpi" | "VirtioMem") {
+            return Err(format!("{path}.hotplug_method has an unsupported value"));
+        }
+        if method != "Acpi" {
+            out.insert(
+                "hotplug_method".to_string(),
+                serde_json::Value::String(method.to_string()),
+            );
+        }
+    }
+    for key in ["hotplug_size", "hotplugged_size", "hugepage_size"] {
+        if let Some(value) = object.get(key) {
+            match value {
+                serde_json::Value::Null => {}
+                _ => {
+                    let number = expect_u64(value, &format!("{path}.{key}"))?;
+                    out.insert(key.to_string(), serde_json::Value::Number(number.into()));
+                }
+            }
+        }
+    }
+    // Cloud Hypervisor v53 `VmConfig::validate` memory cross-field checks.
+    if let Some(hugepage_size) = out.get("hugepage_size").and_then(serde_json::Value::as_u64) {
+        if !normalized_bool(&out, "hugepages", false) {
+            return Err(format!(
+                "{path}.hugepage_size requires {path}.hugepages to be true"
+            ));
+        }
+        if !hugepage_size.is_power_of_two() {
+            return Err(format!("{path}.hugepage_size must be a power of two"));
+        }
+    }
+    if normalized_bool(&out, "shared", false) && normalized_bool(&out, "mergeable", false) {
+        return Err(format!(
+            "{path}.shared and {path}.mergeable must not both be true"
+        ));
+    }
+    Ok(serde_json::Value::Object(out))
+}
+
+fn normalize_payload(
+    value: &serde_json::Value,
+    label: &str,
+) -> Result<Option<serde_json::Value>, String> {
+    let path = format!("{label}.payload");
+    if value.is_null() {
+        return Ok(None);
+    }
+    let object = as_object(value, &path)?;
+    reject_unknown_keys(
+        object,
+        &["kernel", "firmware", "cmdline", "initramfs"],
+        &path,
+    )?;
+    let mut out = serde_json::Map::new();
+    for key in ["kernel", "firmware", "initramfs"] {
+        if let Some(value) = object.get(key) {
+            match value {
+                serde_json::Value::Null => {}
+                _ => {
+                    let path_value = require_clean_path_value(value, &format!("{path}.{key}"))?;
+                    out.insert(key.to_string(), serde_json::Value::String(path_value));
+                }
+            }
+        }
+    }
+    if let Some(value) = object.get("cmdline") {
+        match value {
+            serde_json::Value::Null => {}
+            serde_json::Value::String(cmdline) => {
+                out.insert(
+                    "cmdline".to_string(),
+                    serde_json::Value::String(cmdline.clone()),
+                );
+            }
+            _ => return Err(format!("{path}.cmdline must be a string or null")),
+        }
+    }
+    if out.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(serde_json::Value::Object(out)))
+    }
+}
+
+fn normalize_disks(
+    value: &serde_json::Value,
+    label: &str,
+) -> Result<Vec<serde_json::Value>, String> {
+    let path = format!("{label}.disks");
+    match value {
+        serde_json::Value::Null => Ok(Vec::new()),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| normalize_disk(item, &format!("{path}[{index}]")))
+            .collect(),
+        _ => Err(format!("{path} must be an array or null")),
+    }
+}
+
+fn normalize_disk(value: &serde_json::Value, path: &str) -> Result<serde_json::Value, String> {
+    let object = as_object(value, path)?;
+    let mut out = serde_json::Map::new();
+    for (key, value) in object {
+        let field_path = format!("{path}.{key}");
+        match key.as_str() {
+            "path" => {
+                if let Some(path_value) = optional_clean_path(value, &field_path)? {
+                    out.insert("path".to_string(), serde_json::Value::String(path_value));
+                }
+            }
+            "id" | "serial" | "rate_limit_group" => {
+                if let Some(text) = optional_string(value, &field_path)? {
+                    out.insert(key.clone(), serde_json::Value::String(text));
+                }
+            }
+            "pci_device_id" => {
+                if let Some(value) = optional_u8(value, &field_path)? {
+                    out.insert(key.clone(), serde_json::Value::Number(value.into()));
+                }
+            }
+            "vhost_socket" => {
+                if let Some(text) = optional_clean_path(value, &field_path)? {
+                    out.insert(key.clone(), serde_json::Value::String(text));
+                }
+            }
+            "readonly" => insert_bool_with_default(&mut out, key, value, false, &field_path)?,
+            "direct" => insert_bool_with_default(&mut out, key, value, false, &field_path)?,
+            "vhost_user" => insert_bool_with_default(&mut out, key, value, false, &field_path)?,
+            "disable_io_uring" => {
+                insert_bool_with_default(&mut out, key, value, false, &field_path)?
+            }
+            "disable_aio" => insert_bool_with_default(&mut out, key, value, false, &field_path)?,
+            "backing_files" => insert_bool_with_default(&mut out, key, value, false, &field_path)?,
+            "sparse" => insert_bool_with_default(&mut out, key, value, true, &field_path)?,
+            "iommu" => insert_bool_with_default(&mut out, key, value, false, &field_path)?,
+            "num_queues" => insert_usize_with_default(&mut out, key, value, 1, &field_path)?,
+            "queue_size" => insert_u16_with_default(&mut out, key, value, 128, &field_path)?,
+            "pci_segment" => insert_u16_with_default(&mut out, key, value, 0, &field_path)?,
+            "image_type" => {
+                let image_type = expect_allowed_string(
+                    value,
+                    &field_path,
+                    &["Raw", "Qcow2", "FixedVhd", "Vhdx", "Unknown"],
+                )?;
+                if image_type != "Unknown" {
+                    out.insert(
+                        key.clone(),
+                        serde_json::Value::String(image_type.to_string()),
+                    );
+                }
+            }
+            "lock_granularity" => {
+                let granularity =
+                    expect_allowed_string(value, &field_path, &["ByteRange", "Full"])?;
+                if granularity != "ByteRange" {
+                    out.insert(
+                        key.clone(),
+                        serde_json::Value::String(granularity.to_string()),
+                    );
+                }
+            }
+            "queue_affinity" => {
+                if let Some(affinity) = normalize_queue_affinity(value, &field_path)? {
+                    out.insert(key.clone(), affinity);
+                }
+            }
+            "rate_limiter_config" => {
+                if let Some(config) = normalize_rate_limiter_config(value, &field_path)? {
+                    out.insert(key.clone(), config);
+                }
+            }
+            _ => return Err(format!("{path}: unknown key {key:?}")),
+        }
+    }
+    Ok(serde_json::Value::Object(out))
+}
+
+fn normalize_net(value: &serde_json::Value, label: &str) -> Result<Vec<serde_json::Value>, String> {
+    let path = format!("{label}.net");
+    match value {
+        serde_json::Value::Null => Ok(Vec::new()),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| normalize_net_nic(item, &format!("{path}[{index}]")))
+            .collect(),
+        _ => Err(format!("{path} must be an array or null")),
+    }
+}
+
+fn normalize_net_nic(value: &serde_json::Value, path: &str) -> Result<serde_json::Value, String> {
+    let object = as_object(value, path)?;
+    let mut out = serde_json::Map::new();
+    for (key, value) in object {
+        let field_path = format!("{path}.{key}");
+        match key.as_str() {
+            "fds" => {
+                // Cloud Hypervisor v53 does not serialize net fds and its
+                // deserializer turns any non-null value into invalid `-1`
+                // descriptors, so no non-null fds are valid for restore.
+                if !value.is_null() {
+                    return Err(format!("{field_path} is unsupported"));
+                }
+            }
+            "id" | "tap" => {
+                if let Some(text) = optional_string(value, &field_path)? {
+                    out.insert(key.clone(), serde_json::Value::String(text));
+                }
+            }
+            "ip" | "mask" => {
+                if let Some(text) = normalize_ip_addr(value, &field_path)? {
+                    out.insert(key.clone(), serde_json::Value::String(text));
+                }
+            }
+            "mac" | "host_mac" => {
+                if let Some(text) = normalize_mac_string(value, &field_path)? {
+                    out.insert(key.clone(), serde_json::Value::String(text));
+                }
+            }
+            "pci_device_id" => {
+                if let Some(value) = optional_u8(value, &field_path)? {
+                    out.insert(key.clone(), serde_json::Value::Number(value.into()));
+                }
+            }
+            "vhost_socket" => {
+                if let Some(text) = optional_clean_path(value, &field_path)? {
+                    out.insert(key.clone(), serde_json::Value::String(text));
+                }
+            }
+            "mtu" => match value {
+                serde_json::Value::Null => {}
+                _ => {
+                    let mtu = expect_u16(value, &field_path)?;
+                    out.insert(key.clone(), serde_json::Value::Number(mtu.into()));
+                }
+            },
+            "num_queues" => insert_usize_with_default(&mut out, key, value, 2, &field_path)?,
+            "queue_size" => insert_u16_with_default(&mut out, key, value, 256, &field_path)?,
+            "pci_segment" => insert_u16_with_default(&mut out, key, value, 0, &field_path)?,
+            "vhost_user" => insert_bool_with_default(&mut out, key, value, false, &field_path)?,
+            "iommu" => insert_bool_with_default(&mut out, key, value, false, &field_path)?,
+            "offload_tso" => insert_bool_with_default(&mut out, key, value, true, &field_path)?,
+            "offload_ufo" => insert_bool_with_default(&mut out, key, value, true, &field_path)?,
+            "offload_csum" => insert_bool_with_default(&mut out, key, value, true, &field_path)?,
+            "vhost_mode" => {
+                let mode = expect_allowed_string(value, &field_path, &["Client", "Server"])?;
+                if mode != "Client" {
+                    out.insert(key.clone(), serde_json::Value::String(mode.to_string()));
+                }
+            }
+            "rate_limiter_config" => {
+                if let Some(config) = normalize_rate_limiter_config(value, &field_path)? {
+                    out.insert(key.clone(), config);
+                }
+            }
+            _ => return Err(format!("{path}: unknown key {key:?}")),
+        }
+    }
+    Ok(serde_json::Value::Object(out))
+}
+
+fn normalize_console(
+    name: &str,
+    value: &serde_json::Value,
+    label: &str,
+) -> Result<Option<serde_json::Value>, String> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let path = format!("{label}.{name}");
+    let object = as_object(value, &path)?;
+    // Cloud Hypervisor v53 `SerialConfig` flattens only CommonConsoleConfig
+    // (`mode`, `file`, `socket`); it is not a PCI device. `ConsoleConfig`
+    // additionally flattens PciDeviceCommonConfig (`id`, `iommu`,
+    // `pci_segment`, `pci_device_id`).
+    let serial = name == "serial";
+    let allowed: &[&str] = if serial {
+        &["mode", "file", "socket"]
+    } else {
+        &[
+            "mode",
+            "file",
+            "socket",
+            "iommu",
+            "pci_segment",
+            "pci_device_id",
+            "id",
+        ]
+    };
+    reject_unknown_keys(object, allowed, &path)?;
+    let mode = object
+        .get("mode")
+        .ok_or_else(|| format!("{path}.mode is required"))
+        .and_then(|value| expect_string(value, &format!("{path}.mode")))?;
+    if !matches!(mode, "Off" | "Pty" | "File" | "Socket" | "Tty" | "Null") {
+        return Err(format!("{path}.mode has an unsupported value"));
+    }
+    let file = match object.get("file") {
+        Some(value) => optional_clean_path(value, &format!("{path}.file"))?,
+        None => None,
+    };
+    let socket = match object.get("socket") {
+        Some(value) => optional_clean_path(value, &format!("{path}.socket"))?,
+        None => None,
+    };
+    match mode {
+        "Socket" => {
+            if socket.is_none() {
+                return Err(format!("{path}.socket is required for Socket mode"));
+            }
+        }
+        "File" if file.is_none() => {
+            return Err(format!("{path}.file is required for File mode"));
+        }
+        "File" => {}
+        _ => {}
+    }
+    let mut out = serde_json::Map::new();
+    out.insert(
+        "mode".to_string(),
+        serde_json::Value::String(mode.to_string()),
+    );
+    if let Some(file) = file {
+        out.insert("file".to_string(), serde_json::Value::String(file));
+    }
+    if let Some(socket) = socket {
+        out.insert("socket".to_string(), serde_json::Value::String(socket));
+    }
+    if serial {
+        return Ok(Some(serde_json::Value::Object(out)));
+    }
+    if let Some(value) = object.get("iommu") {
+        insert_bool_with_default(&mut out, "iommu", value, false, &format!("{path}.iommu"))?;
+    }
+    if let Some(value) = object.get("pci_segment") {
+        insert_u16_with_default(
+            &mut out,
+            "pci_segment",
+            value,
+            0,
+            &format!("{path}.pci_segment"),
+        )?;
+    }
+    if let Some(value) = object.get("pci_device_id") {
+        if let Some(number) = optional_u8(value, &format!("{path}.pci_device_id"))? {
+            out.insert(
+                "pci_device_id".to_string(),
+                serde_json::Value::Number(number.into()),
+            );
+        }
+    }
+    if let Some(value) = object.get("id") {
+        if let Some(text) = optional_string(value, &format!("{path}.id"))? {
+            out.insert("id".to_string(), serde_json::Value::String(text));
+        }
+    }
+    Ok(Some(serde_json::Value::Object(out)))
+}
+
+fn normalize_vsock(
+    value: &serde_json::Value,
+    label: &str,
+) -> Result<Option<serde_json::Value>, String> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let path = format!("{label}.vsock");
+    let object = as_object(value, &path)?;
+    reject_unknown_keys(
+        object,
+        &[
+            "cid",
+            "socket",
+            "iommu",
+            "pci_segment",
+            "pci_device_id",
+            "id",
+        ],
+        &path,
+    )?;
+    let cid = object
+        .get("cid")
+        .ok_or_else(|| format!("{path}.cid is required"))
+        .and_then(|value| expect_u32(value, &format!("{path}.cid")))?;
+    // Cloud Hypervisor v53 `VmConfig::validate` rejects the reserved CIDs
+    // `u32::MAX`, 0, 1, and 2.
+    if matches!(cid, u32::MAX | 0 | 1 | 2) {
+        return Err(format!("{path}.cid uses a reserved vsock context id"));
+    }
+    let socket = object
+        .get("socket")
+        .ok_or_else(|| format!("{path}.socket is required"))
+        .and_then(|value| require_clean_path_value(value, &format!("{path}.socket")))?;
+    let mut out = serde_json::Map::new();
+    out.insert("cid".to_string(), serde_json::Value::Number(cid.into()));
+    out.insert("socket".to_string(), serde_json::Value::String(socket));
+    if let Some(value) = object.get("iommu") {
+        insert_bool_with_default(&mut out, "iommu", value, false, &format!("{path}.iommu"))?;
+    }
+    if let Some(value) = object.get("pci_segment") {
+        insert_u16_with_default(
+            &mut out,
+            "pci_segment",
+            value,
+            0,
+            &format!("{path}.pci_segment"),
+        )?;
+    }
+    if let Some(value) = object.get("pci_device_id") {
+        if let Some(number) = optional_u8(value, &format!("{path}.pci_device_id"))? {
+            out.insert(
+                "pci_device_id".to_string(),
+                serde_json::Value::Number(number.into()),
+            );
+        }
+    }
+    if let Some(value) = object.get("id") {
+        if let Some(text) = optional_string(value, &format!("{path}.id"))? {
+            out.insert("id".to_string(), serde_json::Value::String(text));
+        }
+    }
+    Ok(Some(serde_json::Value::Object(out)))
+}
+
+fn normalize_tpm(
+    value: &serde_json::Value,
+    source: ConfigSource,
+    label: &str,
+) -> Result<Option<serde_json::Value>, String> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let path = format!("{label}.tpm");
+    let object = as_object(value, &path)?;
+    let mut out = serde_json::Map::new();
+    for (key, value) in object {
+        let field_path = format!("{path}.{key}");
+        match key.as_str() {
+            "socket" => {
+                let socket = require_clean_path_value(value, &field_path)?;
+                out.insert("socket".to_string(), serde_json::Value::String(socket));
+            }
+            "type" if source == ConfigSource::Persisted => {
+                if !value.is_string() {
+                    return Err(format!("{field_path} must be a string"));
+                }
+                // Legacy persisted `type` is inert and dropped for comparison.
+            }
+            _ => return Err(format!("{path}: unknown key {key:?}")),
+        }
+    }
+    if !out.contains_key("socket") {
+        return Err(format!("{path}.socket is required"));
+    }
+    Ok(Some(serde_json::Value::Object(out)))
+}
+
+fn normalize_rng(
+    value: &serde_json::Value,
+    label: &str,
+) -> Result<Option<serde_json::Value>, String> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let path = format!("{label}.rng");
+    let object = as_object(value, &path)?;
+    reject_unknown_keys(
+        object,
+        &["src", "iommu", "pci_segment", "pci_device_id", "id"],
+        &path,
+    )?;
+    let src = match object.get("src") {
+        None => return Err(format!("{path}.src is required")),
+        Some(serde_json::Value::Null) => return Err(format!("{path}.src must be a path string")),
+        Some(value) => require_clean_path_value(value, &format!("{path}.src"))?,
+    };
+    let mut pci = serde_json::Map::new();
+    if let Some(value) = object.get("iommu") {
+        insert_bool_with_default(&mut pci, "iommu", value, false, &format!("{path}.iommu"))?;
+    }
+    if let Some(value) = object.get("pci_segment") {
+        insert_u16_with_default(
+            &mut pci,
+            "pci_segment",
+            value,
+            0,
+            &format!("{path}.pci_segment"),
+        )?;
+    }
+    if let Some(value) = object.get("pci_device_id") {
+        if let Some(number) = optional_u8(value, &format!("{path}.pci_device_id"))? {
+            pci.insert(
+                "pci_device_id".to_string(),
+                serde_json::Value::Number(number.into()),
+            );
+        }
+    }
+    if let Some(value) = object.get("id") {
+        if let Some(text) = optional_string(value, &format!("{path}.id"))? {
+            pci.insert("id".to_string(), serde_json::Value::String(text));
+        }
+    }
+    if src == "/dev/urandom" && pci.is_empty() {
+        return Ok(None);
+    }
+    let mut out = serde_json::Map::new();
+    out.insert("src".to_string(), serde_json::Value::String(src));
+    for (key, value) in pci {
+        out.insert(key, value);
+    }
+    Ok(Some(serde_json::Value::Object(out)))
+}
+
+fn normalize_platform(
+    value: &serde_json::Value,
+    source: ConfigSource,
+    label: &str,
+) -> Result<Option<serde_json::Value>, String> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let path = format!("{label}.platform");
+    let object = as_object(value, &path)?;
+    let mut out = serde_json::Map::new();
+    let mut seen: BTreeSet<&'static str> = BTreeSet::new();
+    for (key, value) in object {
+        let field_path = format!("{path}.{key}");
+        let canonical = match key.as_str() {
+            "num_pci_segments" => "num_pci_segments",
+            "iommu_segments" => "iommu_segments",
+            "iommu_address_width_bits" => "iommu_address_width_bits",
+            "system_serial_number" | "serial_number" => "system_serial_number",
+            "system_uuid" | "uuid" => "system_uuid",
+            "oem_strings" | "smbios_oem_strings" => "oem_strings",
+            "system_manufacturer" => "system_manufacturer",
+            "system_product_name" => "system_product_name",
+            "system_version" => "system_version",
+            "system_family" => "system_family",
+            "system_sku_number" => "system_sku_number",
+            "chassis_asset_tag" => "chassis_asset_tag",
+            "tdx" => "tdx",
+            "sev_snp" => "sev_snp",
+            "iommufd" => "iommufd",
+            "iommufd_fd" => "iommufd_fd",
+            "vfio_p2p_dma" => "vfio_p2p_dma",
+            "kvm_hyperv" if source == ConfigSource::Persisted => "kvm_hyperv",
+            _ => return Err(format!("{path}: unknown key {key:?}")),
+        };
+        if !seen.insert(canonical) {
+            return Err(format!(
+                "{path} must not specify multiple aliases for {canonical}"
+            ));
+        }
+        match canonical {
+            "num_pci_segments" => {
+                let segments = expect_u16(value, &field_path)?;
+                if segments == 0 || segments > 96 {
+                    return Err(format!(
+                        "{field_path} must be between 1 and 96 PCI segments"
+                    ));
+                }
+                if segments != 1 {
+                    out.insert(
+                        canonical.to_string(),
+                        serde_json::Value::Number(segments.into()),
+                    );
+                }
+            }
+            "iommu_segments" => match value {
+                serde_json::Value::Null => {}
+                serde_json::Value::Array(items) => {
+                    if !items.is_empty() {
+                        let mut normalized = Vec::with_capacity(items.len());
+                        for (index, item) in items.iter().enumerate() {
+                            let segment = expect_u16(item, &format!("{field_path}[{index}]"))?;
+                            normalized.push(serde_json::Value::Number(segment.into()));
+                        }
+                        out.insert(canonical.to_string(), serde_json::Value::Array(normalized));
+                    }
+                }
+                _ => return Err(format!("{field_path} must be an array or null")),
+            },
+            "iommu_address_width_bits" => {
+                let bits = expect_u8(value, &field_path)?;
+                if bits > 64 {
+                    return Err(format!(
+                        "{field_path} must not exceed 64 address width bits"
+                    ));
+                }
+                if bits != 64 {
+                    out.insert(
+                        canonical.to_string(),
+                        serde_json::Value::Number(bits.into()),
+                    );
+                }
+            }
+            "system_serial_number"
+            | "system_uuid"
+            | "system_manufacturer"
+            | "system_product_name"
+            | "system_version"
+            | "system_family"
+            | "system_sku_number"
+            | "chassis_asset_tag" => match value {
+                serde_json::Value::Null => {}
+                serde_json::Value::String(text) => {
+                    out.insert(
+                        canonical.to_string(),
+                        serde_json::Value::String(text.clone()),
+                    );
+                }
+                _ => return Err(format!("{field_path} must be a string or null")),
+            },
+            "oem_strings" => match value {
+                serde_json::Value::Null => {}
+                serde_json::Value::Array(items) => {
+                    if !items.is_empty() {
+                        let mut normalized = Vec::with_capacity(items.len());
+                        for (index, item) in items.iter().enumerate() {
+                            let text = expect_string(item, &format!("{field_path}[{index}]"))?;
+                            normalized.push(serde_json::Value::String(text.to_string()));
+                        }
+                        out.insert(canonical.to_string(), serde_json::Value::Array(normalized));
+                    }
+                }
+                _ => return Err(format!("{field_path} must be an array or null")),
+            },
+            "tdx" | "sev_snp" | "iommufd" => {
+                insert_bool_with_default(&mut out, canonical, value, false, &field_path)?
+            }
+            "vfio_p2p_dma" => {
+                insert_bool_with_default(&mut out, canonical, value, true, &field_path)?
+            }
+            "iommufd_fd" => {
+                if let Some(fd) = optional_i32(value, &field_path)? {
+                    out.insert(canonical.to_string(), serde_json::Value::Number(fd.into()));
+                }
+            }
+            "kvm_hyperv" => {
+                let _ = expect_bool(value, &field_path)?;
+                // Legacy persisted platform.kvm_hyperv is dropped for comparison.
+            }
+            _ => unreachable!("platform canonical key is exhaustive"),
+        }
+    }
+    // Cloud Hypervisor v53 `PlatformConfig::validate` cross-field checks.
+    let num_pci_segments = out
+        .get("num_pci_segments")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(1);
+    if let Some(serde_json::Value::Array(items)) = out.get("iommu_segments") {
+        for (index, item) in items.iter().enumerate() {
+            let segment = item.as_u64().unwrap_or(u64::MAX);
+            if segment >= num_pci_segments {
+                return Err(format!(
+                    "{path}.iommu_segments[{index}] must be less than {path}.num_pci_segments ({num_pci_segments})"
+                ));
+            }
+        }
+    }
+    if out.contains_key("iommufd_fd") && !normalized_bool(&out, "iommufd", false) {
+        return Err(format!(
+            "{path}.iommufd_fd requires {path}.iommufd to be true"
+        ));
+    }
+    if out.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(serde_json::Value::Object(out)))
+    }
+}
+
+fn validate_debug_console(value: &serde_json::Value, label: &str) -> Result<(), String> {
+    if value.is_null() {
+        return Ok(());
+    }
+    let path = format!("{label}.debug_console");
+    let object = as_object(value, &path)?;
+    reject_unknown_keys(object, &["file", "mode", "iobase"], &path)?;
+    if let Some(file) = object.get("file") {
+        match file {
+            serde_json::Value::Null => {}
+            _ => return Err(format!("{path}.file must be absent or null for restore")),
+        }
+    }
+    let mode = object
+        .get("mode")
+        .ok_or_else(|| format!("{path}.mode is required"))
+        .and_then(|mode| expect_string(mode, &format!("{path}.mode")))?;
+    if mode != "Off" {
+        return Err(format!("{path}.mode must be \"Off\" for restore"));
+    }
+    // Cloud Hypervisor v53 `DebugConsoleConfig::default()` sets `iobase` to
+    // `Some(devices::debug_console::DEFAULT_PORT as u16)` where
+    // DEFAULT_PORT = 0xe9 (233). `None`/absent also resolves to 233 in
+    // device_manager. Any other explicit port (notably the old 1016 value) is
+    // rejected for restore.
+    if let Some(iobase) = object.get("iobase") {
+        match iobase {
+            serde_json::Value::Null => {}
+            _ => {
+                let iobase = expect_u16(iobase, &format!("{path}.iobase"))?;
+                if iobase != 233 {
+                    return Err(format!(
+                        "{path}.iobase must be the Cloud Hypervisor v53 default 233 (0xe9) for restore"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// virtio-bindings 0.2.6 / virtio_blk.h: VIRTIO_BLK_ID_BYTES.
+const VIRTIO_BLK_ID_BYTES: usize = 20;
+// Cloud Hypervisor v53 `devices::net::MIN_MTU` (virtio-devices/src/net.rs).
+const MIN_NET_MTU: u64 = 1280;
+
+fn validate_pci_common_fields(
+    object: &serde_json::Map<String, serde_json::Value>,
+    path: &str,
+    num_pci_segments: u64,
+    iommu_segments: &[u64],
+) -> Result<(), String> {
+    let segment = normalized_u64(object, "pci_segment", 0);
+    if segment >= num_pci_segments {
+        return Err(format!(
+            "{path}.pci_segment ({segment}) must be less than the number of PCI segments ({num_pci_segments})"
+        ));
+    }
+    if iommu_segments.contains(&segment) && !normalized_bool(object, "iommu", false) {
+        return Err(format!(
+            "{path}.iommu must be true because pci_segment {segment} is in platform.iommu_segments"
+        ));
+    }
+    if let Some(device_id) = object
+        .get("pci_device_id")
+        .and_then(serde_json::Value::as_u64)
+    {
+        // Cloud Hypervisor v53 `validate_pci_device_id`: ids are 0..32 with
+        // 0 reserved for the PCI root device.
+        if device_id == 0 || device_id >= 32 {
+            return Err(format!(
+                "{path}.pci_device_id must be in the range 1..=31 (0 is reserved for the root device)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_config_semantics(
+    config: &serde_json::Map<String, serde_json::Value>,
+    label: &str,
+) -> Result<(), String> {
+    let cpus = config
+        .get("cpus")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| format!("{label}.cpus must be an object"))?;
+    let boot_vcpus = normalized_u64(cpus, "boot_vcpus", 0);
+
+    let memory = config
+        .get("memory")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| format!("{label}.memory must be an object"))?;
+    let memory_shared = normalized_bool(memory, "shared", false);
+    let memory_hugepages = normalized_bool(memory, "hugepages", false);
+    // Cloud Hypervisor v53 `VmConfig::backed_by_shared_memory`: zones are
+    // unsupported on this restore path, so only shared/hugepages apply.
+    let backed_by_shared_memory = memory_shared || memory_hugepages;
+
+    // Cloud Hypervisor v53 `PayloadConfig::validate`: exactly one of firmware
+    // or kernel is required. Firmware boots mutate/clear cmdline and initramfs
+    // during validation, so reject that non-canonical form rather than
+    // accepting a persisted/snapshot mismatch.
+    let payload = config
+        .get("payload")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| format!("{label}.payload is required"))?;
+    let has_firmware = payload.contains_key("firmware");
+    let has_kernel = payload.contains_key("kernel");
+    match (has_firmware, has_kernel) {
+        (true, true) => {
+            return Err(format!(
+                "{label}.payload must not specify both firmware and kernel"
+            ));
+        }
+        (false, false) => {
+            return Err(format!(
+                "{label}.payload must specify either firmware or kernel"
+            ));
+        }
+        _ => {}
+    }
+    if has_firmware && (payload.contains_key("cmdline") || payload.contains_key("initramfs")) {
+        return Err(format!(
+            "{label}.payload must not combine firmware with cmdline or initramfs (Cloud Hypervisor v53 clears them during validation)"
+        ));
+    }
+
+    let platform = config
+        .get("platform")
+        .and_then(serde_json::Value::as_object);
+    let num_pci_segments = platform
+        .map(|platform| normalized_u64(platform, "num_pci_segments", 1))
+        .unwrap_or(1);
+    let iommu_segments: Vec<u64> = platform
+        .and_then(|platform| platform.get("iommu_segments"))
+        .and_then(serde_json::Value::as_array)
+        .map(|items| items.iter().filter_map(serde_json::Value::as_u64).collect())
+        .unwrap_or_default();
+
+    if let Some(disks) = config.get("disks").and_then(serde_json::Value::as_array) {
+        for (index, disk) in disks.iter().enumerate() {
+            let path = format!("{label}.disks[{index}]");
+            let disk = disk
+                .as_object()
+                .ok_or_else(|| format!("{path} must be an object"))?;
+            validate_pci_common_fields(disk, &path, num_pci_segments, &iommu_segments)?;
+            let has_path = disk.contains_key("path");
+            let has_socket = disk.contains_key("vhost_socket");
+            if has_path && has_socket {
+                return Err(format!(
+                    "{path} must not specify both path and vhost_socket"
+                ));
+            }
+            let vhost_user = normalized_bool(disk, "vhost_user", false);
+            if disk.contains_key("rate_limit_group") {
+                return Err(format!(
+                    "{path}.rate_limit_group is invalid because rate_limit_groups are unsupported on this restore path"
+                ));
+            }
+            if vhost_user {
+                if !has_socket {
+                    return Err(format!(
+                        "{path}.vhost_socket is required when vhost_user is true"
+                    ));
+                }
+                if has_path {
+                    return Err(format!(
+                        "{path}.path must not be set when vhost_user is true"
+                    ));
+                }
+                if !backed_by_shared_memory {
+                    return Err(format!(
+                        "{path}.vhost_user requires shared or hugepage memory"
+                    ));
+                }
+                if normalized_bool(disk, "iommu", false) {
+                    return Err(format!(
+                        "{path}.iommu is not supported with vhost_user disks"
+                    ));
+                }
+                if disk.contains_key("rate_limiter_config") {
+                    return Err(format!(
+                        "{path}.rate_limiter_config is not supported with vhost_user disks"
+                    ));
+                }
+            } else if !has_path {
+                if has_socket {
+                    return Err(format!(
+                        "{path}.vhost_socket requires vhost_user to be true"
+                    ));
+                }
+                return Err(format!("{path}.path is required"));
+            }
+            let num_queues = normalized_u64(disk, "num_queues", 1);
+            if num_queues > boot_vcpus {
+                return Err(format!(
+                    "{path}.num_queues ({num_queues}) must not exceed boot_vcpus ({boot_vcpus})"
+                ));
+            }
+            let queue_size = normalized_u64(disk, "queue_size", 128);
+            if queue_size == 0 || !queue_size.is_power_of_two() {
+                return Err(format!("{path}.queue_size must be a power of two"));
+            }
+            if queue_size <= 2 {
+                return Err(format!(
+                    "{path}.queue_size must be greater than the minimum block queue size (2)"
+                ));
+            }
+            if let Some(serial) = disk.get("serial").and_then(serde_json::Value::as_str) {
+                if serial.len() > VIRTIO_BLK_ID_BYTES {
+                    return Err(format!(
+                        "{path}.serial must not exceed {VIRTIO_BLK_ID_BYTES} bytes"
+                    ));
+                }
+            }
+        }
+    }
+
+    if let Some(nets) = config.get("net").and_then(serde_json::Value::as_array) {
+        for (index, net) in nets.iter().enumerate() {
+            let path = format!("{label}.net[{index}]");
+            let net = net
+                .as_object()
+                .ok_or_else(|| format!("{path} must be an object"))?;
+            validate_pci_common_fields(net, &path, num_pci_segments, &iommu_segments)?;
+            let num_queues = normalized_u64(net, "num_queues", 2);
+            if num_queues < 2 {
+                return Err(format!(
+                    "{path}.num_queues must be at least 2 for virtio-net"
+                ));
+            }
+            // Cloud Hypervisor v53 does not serialize net fds and any
+            // deserialized non-null value becomes invalid `-1` descriptors;
+            // normalization rejects non-null `fds` outright.
+            if (num_queues / 2) > boot_vcpus {
+                return Err(format!(
+                    "{path}.num_queues/2 ({}) must not exceed boot_vcpus ({boot_vcpus})",
+                    num_queues / 2
+                ));
+            }
+            let queue_size = normalized_u64(net, "queue_size", 256);
+            if queue_size == 0 || !queue_size.is_power_of_two() {
+                return Err(format!("{path}.queue_size must be a power of two"));
+            }
+            let vhost_user = normalized_bool(net, "vhost_user", false);
+            if vhost_user {
+                if !backed_by_shared_memory {
+                    return Err(format!(
+                        "{path}.vhost_user requires shared or hugepage memory"
+                    ));
+                }
+                if !net.contains_key("vhost_socket") {
+                    return Err(format!(
+                        "{path}.vhost_socket is required when vhost_user is true"
+                    ));
+                }
+                if normalized_bool(net, "iommu", false) {
+                    return Err(format!(
+                        "{path}.iommu is not supported with vhost_user interfaces"
+                    ));
+                }
+                if net.contains_key("rate_limiter_config") {
+                    return Err(format!(
+                        "{path}.rate_limiter_config is not supported with vhost_user interfaces"
+                    ));
+                }
+            }
+            if let Some(mtu) = net.get("mtu").and_then(serde_json::Value::as_u64) {
+                if mtu < MIN_NET_MTU {
+                    return Err(format!("{path}.mtu must be at least {MIN_NET_MTU}"));
+                }
+            }
+            let offload_csum = normalized_bool(net, "offload_csum", true);
+            let offload_tso = normalized_bool(net, "offload_tso", true);
+            let offload_ufo = normalized_bool(net, "offload_ufo", true);
+            if !offload_csum && (offload_tso || offload_ufo) {
+                return Err(format!(
+                    "{path}.offload_csum=false requires offload_tso=false and offload_ufo=false"
+                ));
+            }
+            let has_ip = net.contains_key("ip");
+            let has_mask = net.contains_key("mask");
+            if has_mask && !has_ip {
+                return Err(format!(
+                    "{path}.mask requires {path}.ip to also be provided"
+                ));
+            }
+            if has_ip && !has_mask {
+                return Err(format!(
+                    "{path}.ip requires {path}.mask to also be provided"
+                ));
+            }
+        }
+    }
+
+    // `rng` and `console` have non-Option defaults in v53 (`/dev/urandom` and
+    // console Tty on PCI segment 0), so validate their PCI placement even
+    // when normalization dropped the default-valued section.
+    let empty_pci_defaults = serde_json::Map::new();
+    let rng = config
+        .get("rng")
+        .and_then(serde_json::Value::as_object)
+        .unwrap_or(&empty_pci_defaults);
+    validate_pci_common_fields(
+        rng,
+        &format!("{label}.rng"),
+        num_pci_segments,
+        &iommu_segments,
+    )?;
+    let console = config
+        .get("console")
+        .and_then(serde_json::Value::as_object)
+        .unwrap_or(&empty_pci_defaults);
+    validate_pci_common_fields(
+        console,
+        &format!("{label}.console"),
+        num_pci_segments,
+        &iommu_segments,
+    )?;
+    if let Some(vsock) = config.get("vsock").and_then(serde_json::Value::as_object) {
+        validate_pci_common_fields(
+            vsock,
+            &format!("{label}.vsock"),
+            num_pci_segments,
+            &iommu_segments,
+        )?;
+    }
+    Ok(())
+}
+
+fn ensure_unsupported_empty(path: &str, value: &serde_json::Value) -> Result<(), String> {
+    let empty = match value {
+        serde_json::Value::Null => true,
+        serde_json::Value::Bool(flag) => !flag,
+        serde_json::Value::String(text) => text.is_empty(),
+        serde_json::Value::Array(items) => items.is_empty(),
+        serde_json::Value::Object(map) => map.is_empty(),
+        _ => false,
+    };
+    if empty {
+        Ok(())
+    } else {
+        Err(format!(
+            "{path} is not supported for the confined snapshot restore path"
+        ))
+    }
+}
+
+fn normalize_config(
+    value: &serde_json::Value,
+    source: ConfigSource,
+    label: &str,
+) -> Result<serde_json::Value, String> {
+    let object = as_object(value, label)?;
+    if source == ConfigSource::Persisted
+        && object.contains_key("landlock")
+        && object.contains_key("landlock_enable")
+    {
+        return Err(format!(
+            "{label} must not specify both legacy landlock and landlock_enable"
+        ));
+    }
+    let mut out = serde_json::Map::new();
+    for (key, value) in object {
+        match key.as_str() {
+            "cpus" => {
+                let normalized = normalize_cpus(value, label)?;
+                out.insert(key.clone(), normalized);
+            }
+            "memory" => {
+                let normalized = normalize_memory(value, label)?;
+                out.insert(key.clone(), normalized);
+            }
+            "payload" => {
+                if let Some(normalized) = normalize_payload(value, label)? {
+                    out.insert(key.clone(), normalized);
+                }
+            }
+            "disks" => {
+                let normalized = normalize_disks(value, label)?;
+                if !normalized.is_empty() {
+                    out.insert(key.clone(), serde_json::Value::Array(normalized));
+                }
+            }
+            "net" => {
+                let normalized = normalize_net(value, label)?;
+                if !normalized.is_empty() {
+                    out.insert(key.clone(), serde_json::Value::Array(normalized));
+                }
+            }
+            "serial" => {
+                if let Some(normalized) = normalize_console("serial", value, label)? {
+                    out.insert(key.clone(), normalized);
+                }
+            }
+            "console" => {
+                if let Some(normalized) = normalize_console("console", value, label)? {
+                    out.insert(key.clone(), normalized);
+                }
+            }
+            "rng" => {
+                if let Some(normalized) = normalize_rng(value, label)? {
+                    out.insert(key.clone(), normalized);
+                }
+            }
+            "vsock" => {
+                if let Some(normalized) = normalize_vsock(value, label)? {
+                    out.insert(key.clone(), normalized);
+                }
+            }
+            "tpm" => {
+                if let Some(normalized) = normalize_tpm(value, source, label)? {
+                    out.insert(key.clone(), normalized);
+                }
+            }
+            "platform" => {
+                if let Some(normalized) = normalize_platform(value, source, label)? {
+                    out.insert(key.clone(), normalized);
+                }
+            }
+            "debug_console" => validate_debug_console(value, label)?,
+            "iommu" | "watchdog" | "pvpanic" | "landlock_enable" | "gdb" => {
+                let flag = expect_bool(value, &format!("{label}.{key}"))?;
+                if flag {
+                    out.insert(key.clone(), serde_json::Value::Bool(true));
+                }
+            }
+            "landlock" if source == ConfigSource::Persisted => {
+                let flag = expect_bool(value, &format!("{label}.landlock"))?;
+                if flag {
+                    out.insert("landlock_enable".to_string(), serde_json::Value::Bool(true));
+                }
+            }
+            other if UNSUPPORTED_SECTIONS.contains(&other) => {
+                ensure_unsupported_empty(&format!("{label}.{other}"), value)?;
+            }
+            other => return Err(format!("{label}: unknown top-level key {other:?}")),
+        }
+    }
+    if !out.contains_key("cpus") {
+        return Err(format!("{label}.cpus is required"));
+    }
+    if !out.contains_key("memory") {
+        return Err(format!("{label}.memory is required"));
+    }
+    validate_config_semantics(&out, label)?;
+    let _ = collect_explicit_device_ids(&out, label)?;
+    Ok(serde_json::Value::Object(out))
+}
+
+fn insert_explicit_device_id(
+    ids: &mut BTreeSet<String>,
+    id: &str,
+    location: &str,
+) -> Result<(), String> {
+    if id.starts_with("__") {
+        return Err(format!(
+            "{location} has invalid device identifier {id:?}: identifiers starting with \"__\" are reserved"
+        ));
+    }
+    if !ids.insert(id.to_string()) {
+        return Err(format!("{location} has duplicate device identifier {id:?}"));
+    }
+    Ok(())
+}
+
+/// Collect explicit device identifiers in the same validation pass order as
+/// Cloud Hypervisor v53 `VmConfig::validate`, rejecting reserved and duplicate
+/// identifiers.
+fn collect_explicit_device_ids(
+    config: &serde_json::Map<String, serde_json::Value>,
+    label: &str,
+) -> Result<BTreeSet<String>, String> {
+    let mut ids = BTreeSet::new();
+    for section in ["disks", "net"] {
+        if let Some(items) = config.get(section).and_then(serde_json::Value::as_array) {
+            for (index, item) in items.iter().enumerate() {
+                let Some(id) = item.get("id").and_then(serde_json::Value::as_str) else {
+                    continue;
+                };
+                insert_explicit_device_id(&mut ids, id, &format!("{label}.{section}[{index}].id"))?;
+            }
+        }
+    }
+    for section in ["rng", "console", "vsock"] {
+        let Some(id) = config
+            .get(section)
+            .and_then(|section| section.get("id"))
+            .and_then(serde_json::Value::as_str)
+        else {
+            continue;
+        };
+        insert_explicit_device_id(&mut ids, id, &format!("{label}.{section}.id"))?;
+    }
+    Ok(ids)
+}
+
+fn next_auto_device_id(
+    prefix: &str,
+    counter: &mut usize,
+    explicit_ids: &BTreeSet<String>,
+) -> Result<String, String> {
+    loop {
+        let candidate = format!("{prefix}{counter}");
+        *counter = counter
+            .checked_add(1)
+            .ok_or_else(|| "device identifier counter overflowed".to_string())?;
+        if !explicit_ids.contains(&candidate) {
+            return Ok(candidate);
+        }
+    }
+}
+
+fn reconcile_array_auto_ids(
+    snapshot: &mut serde_json::Map<String, serde_json::Value>,
+    persisted: &serde_json::Map<String, serde_json::Value>,
+    section: &str,
+    prefix: &str,
+    counter: &mut usize,
+    explicit_ids: &BTreeSet<String>,
+) -> Result<(), String> {
+    let Some(persisted_items) = persisted.get(section).and_then(serde_json::Value::as_array) else {
+        return Ok(());
+    };
+    let Some(snapshot_items) = snapshot
+        .get_mut(section)
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return Ok(());
+    };
+    if snapshot_items.len() != persisted_items.len() {
+        return Ok(());
+    }
+    for (index, (snapshot_item, persisted_item)) in snapshot_items
+        .iter_mut()
+        .zip(persisted_items.iter())
+        .enumerate()
+    {
+        let persisted_object = persisted_item
+            .as_object()
+            .ok_or_else(|| format!("persisted vm config.{section}[{index}] must be an object"))?;
+        if persisted_object.contains_key("id") {
+            continue;
+        }
+        let expected = next_auto_device_id(prefix, counter, explicit_ids)?;
+        let snapshot_object = snapshot_item
+            .as_object_mut()
+            .ok_or_else(|| format!("snapshot config.{section}[{index}] must be an object"))?;
+        match snapshot_object.get("id") {
+            None => {}
+            Some(serde_json::Value::String(actual)) if actual == &expected => {
+                snapshot_object.remove("id");
+            }
+            Some(actual) => {
+                return Err(format!(
+                    "snapshot config.{section}[{index}].id {actual} does not match the Cloud Hypervisor v53 generated identifier {expected:?}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn reconcile_vsock_auto_id(
+    snapshot: &mut serde_json::Map<String, serde_json::Value>,
+    persisted: &serde_json::Map<String, serde_json::Value>,
+    counter: &mut usize,
+    explicit_ids: &BTreeSet<String>,
+) -> Result<(), String> {
+    let Some(persisted_object) = persisted
+        .get("vsock")
+        .and_then(serde_json::Value::as_object)
+    else {
+        return Ok(());
+    };
+    if persisted_object.contains_key("id") {
+        return Ok(());
+    }
+    let Some(snapshot_object) = snapshot
+        .get_mut("vsock")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return Ok(());
+    };
+    let expected = next_auto_device_id("_vsock", counter, explicit_ids)?;
+    match snapshot_object.get("id") {
+        None => {}
+        Some(serde_json::Value::String(actual)) if actual == &expected => {
+            snapshot_object.remove("id");
+        }
+        Some(actual) => {
+            return Err(format!(
+                "snapshot config.vsock.id {actual} does not match the Cloud Hypervisor v53 generated identifier {expected:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn reconcile_net_host_mac(
+    snapshot: &mut serde_json::Map<String, serde_json::Value>,
+    persisted: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), String> {
+    let Some(persisted_items) = persisted.get("net").and_then(serde_json::Value::as_array) else {
+        return Ok(());
+    };
+    let Some(snapshot_items) = snapshot
+        .get_mut("net")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return Ok(());
+    };
+    if snapshot_items.len() != persisted_items.len() {
+        return Ok(());
+    }
+    for (index, (snapshot_item, persisted_item)) in snapshot_items
+        .iter_mut()
+        .zip(persisted_items.iter())
+        .enumerate()
+    {
+        let persisted_object = persisted_item
+            .as_object()
+            .ok_or_else(|| format!("persisted vm config.net[{index}] must be an object"))?;
+        if persisted_object.contains_key("host_mac") {
+            continue;
+        }
+        let snapshot_object = snapshot_item
+            .as_object_mut()
+            .ok_or_else(|| format!("snapshot config.net[{index}] must be an object"))?;
+        let vhost_user = persisted_object
+            .get("vhost_user")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        if vhost_user {
+            if snapshot_object.contains_key("host_mac") {
+                return Err(format!(
+                    "snapshot config.net[{index}].host_mac must not be synthesized for a vhost-user interface"
+                ));
+            }
+        } else {
+            // Cloud Hypervisor v53 fills `host_mac` from the tap device when
+            // the persisted config leaves it unset. It is host-generated
+            // runtime state, so accept a syntactically valid value (already
+            // normalized) and compare the rest of the interface strictly.
+            snapshot_object.remove("host_mac");
+        }
+    }
+    Ok(())
+}
+
+fn reconcile_disk_live_mutations(
+    snapshot: &mut serde_json::Map<String, serde_json::Value>,
+    persisted: &serde_json::Map<String, serde_json::Value>,
+) -> Result<(), String> {
+    let Some(persisted_items) = persisted.get("disks").and_then(serde_json::Value::as_array) else {
+        return Ok(());
+    };
+    let Some(snapshot_items) = snapshot
+        .get_mut("disks")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return Ok(());
+    };
+    if snapshot_items.len() != persisted_items.len() {
+        return Ok(());
+    }
+    for (index, (snapshot_item, persisted_item)) in snapshot_items
+        .iter_mut()
+        .zip(persisted_items.iter())
+        .enumerate()
+    {
+        let persisted_object = persisted_item
+            .as_object()
+            .ok_or_else(|| format!("persisted vm config.disks[{index}] must be an object"))?;
+        let snapshot_object = snapshot_item
+            .as_object_mut()
+            .ok_or_else(|| format!("snapshot config.disks[{index}] must be an object"))?;
+        // An explicit persisted image_type is never auto-detected or mutated
+        // by Cloud Hypervisor v53; keep it exact-match along with
+        // backing_files.
+        if persisted_object.contains_key("image_type") {
+            continue;
+        }
+        let persisted_vhost_user = normalized_bool(persisted_object, "vhost_user", false);
+        let snapshot_vhost_user = normalized_bool(snapshot_object, "vhost_user", false);
+        // Cloud Hypervisor v53 only autodetects image_type in the non-vhost
+        // disk path (`make_virtio_block_device`). A vhost-user disk keeps
+        // ImageType::Unknown (normalized away) and never mutates
+        // backing_files, so an explicit snapshot image_type there is a
+        // mismatch.
+        if persisted_vhost_user || snapshot_vhost_user {
+            continue;
+        }
+        let Some(snapshot_image_type) = snapshot_object
+            .get("image_type")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        let persisted_backing = normalized_bool(persisted_object, "backing_files", false);
+        let snapshot_backing = normalized_bool(snapshot_object, "backing_files", false);
+        if snapshot_image_type == "Qcow2" {
+            if persisted_backing {
+                if snapshot_backing {
+                    return Err(format!(
+                        "snapshot config.disks[{index}].backing_files was not cleared even though Cloud Hypervisor v53 disables backing_files when autodetecting a Qcow2 image"
+                    ));
+                }
+                // Reconcile the live mutation back to the persisted shape:
+                // autodetection changed Unknown->Qcow2 and true->false.
+                snapshot_object.insert("backing_files".to_string(), serde_json::Value::Bool(true));
+            } else if snapshot_backing {
+                return Err(format!(
+                    "snapshot config.disks[{index}].backing_files must be false when the image_type is autodetected as Qcow2"
+                ));
+            }
+        } else if persisted_backing != snapshot_backing {
+            return Err(format!(
+                "snapshot config.disks[{index}].backing_files does not match persisted config for autodetected image_type {snapshot_image_type}"
+            ));
+        }
+        snapshot_object.remove("image_type");
+    }
+    Ok(())
+}
+
+/// Reconcile the narrow set of runtime-only mutations Cloud Hypervisor v53
+/// makes to its live `VmConfig` before writing `config.json` on snapshot:
+/// auto-generated disk/net/vsock identifiers, tap-derived `net.host_mac`, and
+/// disk `image_type`/`backing_files` autodetection. Explicit persisted
+/// identifiers, host MACs, and disk image types remain exact-match.
+fn reconcile_live_snapshot_mutations(
+    snapshot: &mut serde_json::Value,
+    persisted: &serde_json::Value,
+) -> Result<(), String> {
+    let persisted_object = persisted
+        .as_object()
+        .ok_or_else(|| "persisted vm config must be a JSON object".to_string())?;
+    let snapshot_object = snapshot
+        .as_object_mut()
+        .ok_or_else(|| "snapshot config must be a JSON object".to_string())?;
+    let explicit_ids = collect_explicit_device_ids(persisted_object, "persisted vm config")?;
+    let mut counter = 0usize;
+    reconcile_array_auto_ids(
+        snapshot_object,
+        persisted_object,
+        "disks",
+        "_disk",
+        &mut counter,
+        &explicit_ids,
+    )?;
+    reconcile_array_auto_ids(
+        snapshot_object,
+        persisted_object,
+        "net",
+        "_net",
+        &mut counter,
+        &explicit_ids,
+    )?;
+    reconcile_vsock_auto_id(
+        snapshot_object,
+        persisted_object,
+        &mut counter,
+        &explicit_ids,
+    )?;
+    reconcile_disk_live_mutations(snapshot_object, persisted_object)?;
+    reconcile_net_host_mac(snapshot_object, persisted_object)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Path authorization / symlink component verification
+// ---------------------------------------------------------------------------
+
+const KNOWN_DEFAULT_PATH_STRINGS: &[&str] = &["/dev/urandom"];
+
+fn key_is_path_bearing(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    if lower == "profile" {
+        return false;
+    }
+    matches!(
+        lower.as_str(),
+        "kernel" | "firmware" | "initramfs" | "src" | "vhost_socket"
+    ) || lower.contains("path")
+        || lower.contains("socket")
+        || lower.contains("file")
+        || lower.contains("dir")
+}
+
+fn string_is_path_like(text: &str) -> bool {
+    text.starts_with('/')
+        || text.starts_with("./")
+        || text.starts_with("../")
+        || text.contains("://")
+}
+
+fn collect_path_strings(
+    value: &serde_json::Value,
+    location: &str,
+    path_context: bool,
+    out: &mut BTreeSet<String>,
+) -> Result<(), String> {
+    match value {
+        serde_json::Value::String(text) => {
+            if path_context || string_is_path_like(text) {
+                if !is_clean_absolute_path(text) {
+                    return Err(format!(
+                        "{location}: relative or malformed path string {text:?} is not allowed"
+                    ));
+                }
+                out.insert(text.clone());
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                collect_path_strings(item, &format!("{location}[{index}]"), path_context, out)?;
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (key, child) in map {
+                collect_path_strings(
+                    child,
+                    &format!("{location}.{key}"),
+                    path_context || key_is_path_bearing(key),
+                    out,
+                )?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn check_path_components_within_vm_dir(
+    vm_dir_fd: &File,
+    canonical_vm_dir: &Path,
+    path_text: &str,
+) -> Result<(), String> {
+    let path = Path::new(path_text);
+    let Ok(suffix) = path.strip_prefix(canonical_vm_dir) else {
+        return Ok(());
+    };
+    let mut components: Vec<&str> = Vec::new();
+    for component in suffix.components() {
+        match component {
+            Component::Normal(part) => components.push(
+                part.to_str()
+                    .ok_or_else(|| format!("path {path_text:?} component is not valid UTF-8"))?,
+            ),
+            _ => {
+                return Err(format!(
+                    "path {path_text:?} contains an invalid component under the vm directory"
+                ));
+            }
+        }
+    }
+    if components.is_empty() {
+        return Ok(());
+    }
+    let last_index = components.len() - 1;
+    let mut opened_dirs: Vec<File> = Vec::new();
+    let mut parent_fd = vm_dir_fd.as_raw_fd();
+    for (index, name) in components.iter().enumerate() {
+        if index < last_index {
+            match openat_dir_child_raw(parent_fd, name) {
+                Ok(next) => {
+                    parent_fd = next.as_raw_fd();
+                    opened_dirs.push(next);
+                }
+                Err(error) if error.raw_os_error() == Some(libc::ENOENT) => return Ok(()),
+                Err(error)
+                    if matches!(
+                        error.raw_os_error(),
+                        Some(libc::ELOOP) | Some(libc::ENOTDIR)
+                    ) =>
+                {
+                    return Err(format!(
+                        "path {path_text:?} traverses a symlink or non-directory component"
+                    ));
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "cannot verify path component for {path_text:?}: {error}"
+                    ));
+                }
+            }
+        } else {
+            match fstatat_nofollow(parent_fd, name) {
+                Ok(Some(stat)) => {
+                    if stat_is_type(&stat, libc::S_IFLNK) {
+                        return Err(format!("path {path_text:?} leaf must not be a symlink"));
+                    }
+                    if !(stat_is_type(&stat, libc::S_IFREG) || stat_is_type(&stat, libc::S_IFSOCK))
+                    {
+                        return Err(format!(
+                            "path {path_text:?} leaf must be a regular file, socket, or absent"
+                        ));
+                    }
+                }
+                Ok(None) => return Ok(()),
+                Err(error) => {
+                    return Err(format!("cannot verify path {path_text:?}: {error}"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Cross-check a restored snapshot's `config.json` against the VM's authorized
+/// persisted `vm-config.json`.
+///
+/// Both configurations are parsed through a strict allowlisted Cloud
+/// Hypervisor `VmConfig` normalizer (defaults stripped, unsupported sections
+/// rejected, unknown keys rejected) and must be semantically equal. Every
+/// path-bearing string must be a clean absolute path authorized by the
+/// persisted config or a known normalized default, and every path under the
+/// real VM runtime directory is checked component-by-component for symlinks
+/// through a pinned vm directory fd.
+pub fn validate_snapshot_config_against_persisted(
+    snapshot_config: &serde_json::Value,
+    persisted_config: &serde_json::Value,
+    vm_dir: &Path,
+) -> Result<(), String> {
+    if !snapshot_config.is_object() {
+        return Err("snapshot config must be a JSON object".to_string());
+    }
+    if !persisted_config.is_object() {
+        return Err("persisted vm config must be a JSON object".to_string());
+    }
+    let normalized_snapshot =
+        normalize_config(snapshot_config, ConfigSource::Snapshot, "snapshot config")?;
+    let normalized_persisted = normalize_config(
+        persisted_config,
+        ConfigSource::Persisted,
+        "persisted vm config",
+    )?;
+    let mut normalized_snapshot = normalized_snapshot;
+    reconcile_live_snapshot_mutations(&mut normalized_snapshot, &normalized_persisted)?;
+    if normalized_snapshot != normalized_persisted {
+        return Err(format!(
+            "snapshot config does not match persisted authorized config after strict normalization: snapshot={normalized_snapshot} persisted={normalized_persisted}"
+        ));
+    }
+
+    let vm_dir_fd = open_dir_chain_detailed(vm_dir)
+        .map_err(|error| dir_open_error_to_string(error, "vm runtime dir"))?;
+    let canonical_vm_dir = absolute_clean_path(vm_dir, "vm runtime dir")?;
+
+    let mut snapshot_paths = BTreeSet::new();
+    collect_path_strings(
+        snapshot_config,
+        "snapshot config",
+        false,
+        &mut snapshot_paths,
+    )?;
+    let mut persisted_paths = BTreeSet::new();
+    collect_path_strings(
+        persisted_config,
+        "persisted vm config",
+        false,
+        &mut persisted_paths,
+    )?;
+    let mut allowed = persisted_paths.clone();
+    for known in KNOWN_DEFAULT_PATH_STRINGS {
+        allowed.insert((*known).to_string());
+    }
+    for path in &snapshot_paths {
+        if !allowed.contains(path) {
+            return Err(format!(
+                "snapshot config references an unauthorized path {path:?}"
+            ));
+        }
+    }
+    for path in snapshot_paths.iter().chain(persisted_paths.iter()) {
+        check_path_components_within_vm_dir(&vm_dir_fd, &canonical_vm_dir, path)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::os::unix::fs::symlink;
+
+    fn temp_vm_dir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        std::fs::create_dir_all(dir.path().join("vm")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn write_read_clear_round_trip_is_atomic_and_durable() {
+        let dir = temp_vm_dir();
+        let vm_dir = dir.path().join("vm");
+        assert_eq!(read_marker(&vm_dir).unwrap(), None);
+        let marker = RestoreMarker {
+            phase: RestorePhase::RestoreIntent,
+            snapshot_path: "/var/lib/chv/vms/vm-1/snapshots/snap-1".to_string(),
+        };
+        write_marker(&vm_dir, &marker).unwrap();
+        assert_eq!(read_marker(&vm_dir).unwrap(), Some(marker.clone()));
+        let names: Vec<_> = std::fs::read_dir(&vm_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec![RESTORE_MARKER_FILE.to_string()]);
+        let next = RestoreMarker {
+            phase: RestorePhase::RestoredPaused,
+            snapshot_path: marker.snapshot_path.clone(),
+        };
+        write_marker(&vm_dir, &next).unwrap();
+        assert_eq!(read_marker(&vm_dir).unwrap(), Some(next));
+        clear_marker(&vm_dir).unwrap();
+        assert_eq!(read_marker(&vm_dir).unwrap(), None);
+        clear_marker(&vm_dir).unwrap();
+    }
+
+    #[test]
+    fn malformed_unknown_and_oversized_markers_fail_closed() {
+        let dir = temp_vm_dir();
+        let vm_dir = dir.path().join("vm");
+        let path = marker_path(&vm_dir);
+        for bad in [
+            "",
+            "not json",
+            "{}",
+            r#"{"phase":"unknown","snapshot_path":"/a/b"}"#,
+            r#"{"phase":"restore_intent","snapshot_path":"/a/b","extra":1}"#,
+            r#"{"phase":"restore_intent","snapshot_path":"relative"}"#,
+            r#"{"phase":"restore_intent","snapshot_path":"/a/../b"}"#,
+            r#"{"phase":"restore_intent","snapshot_path":"/a//b"}"#,
+            r#"{"phase":"restore_intent","snapshot_path":"/a/"}"#,
+            r#"{"phase":"restore_intent","snapshot_path":"/var\\foo/snap"}"#,
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            assert!(
+                matches!(read_marker(&vm_dir), Err(MarkerReadError::Invalid(_))),
+                "malformed marker {bad:?} must be rejected"
+            );
+        }
+        let huge = vec![b'x'; MAX_MARKER_BYTES as usize + 1];
+        std::fs::write(&path, huge).unwrap();
+        assert!(matches!(
+            read_marker(&vm_dir),
+            Err(MarkerReadError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn symlink_marker_is_rejected_not_followed() {
+        let dir = temp_vm_dir();
+        let vm_dir = dir.path().join("vm");
+        let target = dir.path().join("target.json");
+        let original = r#"{"phase":"restored_paused","snapshot_path":"/a/b"}"#;
+        std::fs::write(&target, original).unwrap();
+        symlink(&target, marker_path(&vm_dir)).unwrap();
+        assert!(matches!(
+            read_marker(&vm_dir),
+            Err(MarkerReadError::Invalid(_))
+        ));
+        assert!(matches!(
+            write_marker(
+                &vm_dir,
+                &RestoreMarker {
+                    phase: RestorePhase::RestoreIntent,
+                    snapshot_path: "/a/b".to_string()
+                }
+            ),
+            Err(MarkerReadError::Invalid(_))
+        ));
+        assert!(matches!(
+            clear_marker(&vm_dir),
+            Err(MarkerReadError::Invalid(_))
+        ));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), original);
+    }
+
+    #[test]
+    fn marker_requires_a_real_vm_directory() {
+        let dir = temp_vm_dir();
+        let link = dir.path().join("vm-link");
+        symlink(dir.path().join("vm"), &link).unwrap();
+        let marker = RestoreMarker {
+            phase: RestorePhase::Resuming,
+            snapshot_path: "/a/b".to_string(),
+        };
+        assert!(matches!(
+            write_marker(&link, &marker),
+            Err(MarkerReadError::Invalid(_))
+        ));
+        assert!(matches!(
+            read_marker(&link),
+            Err(MarkerReadError::Invalid(_))
+        ));
+        assert!(matches!(
+            clear_marker(&link),
+            Err(MarkerReadError::Invalid(_))
+        ));
+    }
+
+    fn real_temp_dir() -> tempfile::TempDir {
+        tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap()
+    }
+
+    fn base_persisted(vm_dir: &Path) -> serde_json::Value {
+        json!({
+            "cpus": { "boot_vcpus": 1, "max_vcpus": 1 },
+            "memory": { "size": 1024 },
+            "payload": { "kernel": "/kernel" },
+            "disks": [],
+            "net": [],
+            "serial": {
+                "mode": "Socket",
+                "socket": vm_dir.join("serial.sock").to_string_lossy(),
+            },
+            "console": { "mode": "Off" },
+        })
+    }
+
+    fn full_ch_default_config(vm_dir: &Path) -> serde_json::Value {
+        json!({
+            "cpus": {
+                "boot_vcpus": 1,
+                "max_vcpus": 1,
+                "topology": {
+                    "threads_per_core": 1,
+                    "cores_per_die": 1,
+                    "dies_per_package": 1,
+                    "packages": 1,
+                },
+                "kvm_hyperv": false,
+                "max_phys_bits": 46,
+                "features": { "amx": false },
+                "nested": true,
+                "core_scheduling": "Vm",
+                "profile": "Host",
+            },
+            "memory": {
+                "size": 1024,
+                "mergeable": false,
+                "hotplug_method": "Acpi",
+                "shared": false,
+                "hugepages": false,
+                "prefault": false,
+                "reserve": false,
+                "thp": true,
+            },
+            "payload": { "kernel": "/kernel" },
+            "disks": [],
+            "net": [],
+            "rng": { "pci_segment": 0, "src": "/dev/urandom" },
+            "serial": {
+                "mode": "Socket",
+                "socket": vm_dir.join("serial.sock").to_string_lossy(),
+            },
+            "console": { "mode": "Off", "pci_segment": 0 },
+            "debug_console": { "mode": "Off", "iobase": 233 },
+            "pvpanic": false,
+            "iommu": false,
+            "watchdog": false,
+            "landlock_enable": false,
+        })
+    }
+
+    fn config_vm_fixture() -> (tempfile::TempDir, PathBuf) {
+        let dir = real_temp_dir();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let vm_dir = base.join("runtime").join("vms").join("vm-1");
+        fs::create_dir_all(&vm_dir).unwrap();
+        (dir, vm_dir)
+    }
+
+    struct SnapshotCtx {
+        _dir: tempfile::TempDir,
+        runtime: PathBuf,
+        vm_dir: PathBuf,
+        snapshot: PathBuf,
+    }
+
+    fn snapshot_ctx(vm_id: &str) -> SnapshotCtx {
+        let dir = real_temp_dir();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let runtime = base.join("runtime");
+        let vm_dir = runtime.join("vms").join(vm_id);
+        let snapshot = vm_dir.join("snapshots").join("snap-1");
+        fs::create_dir_all(&snapshot).unwrap();
+        let config = base_persisted(&vm_dir);
+        fs::write(
+            snapshot.join(SNAPSHOT_CONFIG_FILE),
+            serde_json::to_vec(&config).unwrap(),
+        )
+        .unwrap();
+        fs::write(snapshot.join(SNAPSHOT_STATE_FILE), br#"{"vcpus":{}}"#).unwrap();
+        fs::write(snapshot.join(SNAPSHOT_MEMORY_RANGES_FILE), b"memory").unwrap();
+        SnapshotCtx {
+            _dir: dir,
+            runtime,
+            vm_dir,
+            snapshot,
+        }
+    }
+
+    #[test]
+    fn is_safe_vm_id_is_strict() {
+        for good in ["vm-1", "a_b.c", "VM_2.test", "vm.3-x"] {
+            assert!(is_safe_vm_id(good), "{good:?} should be accepted");
+        }
+        for bad in [
+            "", " ", "a b", "a\nb", "a\tb", "a/b", "a\\b", "..", ".", "a..b", "aéb", "a:b",
+        ] {
+            assert!(!is_safe_vm_id(bad), "{bad:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn validate_snapshot_path_rejects_backslash_and_malformed_separators() {
+        assert!(validate_snapshot_path("/var/foo/snap").is_ok());
+        for bad in [
+            "",
+            "relative/snap",
+            "\\snap",
+            "/var\\foo/snap",
+            "/var//foo/snap",
+            "/var/./foo",
+            "/var/../foo",
+            "/var/foo/",
+            "/",
+            "/var/foo\0snap",
+        ] {
+            assert!(
+                matches!(
+                    validate_snapshot_path(bad),
+                    Err(MarkerReadError::Invalid(_))
+                ),
+                "{bad:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_clean_snapshot_request_uses_strict_leaf_ids() {
+        assert!(validate_clean_snapshot_request("snap-1").is_ok());
+        assert!(validate_clean_snapshot_request("/var/lib/chv/snapshots/snap-1").is_ok());
+        for bad in [
+            "",
+            " ",
+            "bad name",
+            "bad\nname",
+            "a..b",
+            "aéb",
+            ".",
+            "..",
+            "../x",
+            "a/b",
+            "a\\b",
+            "snap/",
+            "/var/lib/chv/snapshots/bad name",
+            "/var/lib/chv/snapshots/a..b",
+            "/var/lib/chv/snapshots/../escape",
+            "/var/lib/chv/snapshots/a\\b",
+        ] {
+            assert!(
+                validate_clean_snapshot_request(bad).is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_strict_json_rejects_duplicate_keys_and_trailing_data() {
+        assert_eq!(
+            parse_strict_json(br#"{"a":1,"b":[{"c":true}]}"#, "test").unwrap(),
+            json!({"a": 1, "b": [{"c": true}]})
+        );
+        for bad in [
+            r#"{"disks":[],"disks":[]}"#,
+            r#"{"cpus":{"boot_vcpus":1,"boot_vcpus":2}}"#,
+            r#"{"disks":[{"path":"/a","path":"/b"}]}"#,
+            r#"{"serial":{"mode":"Off","mode":"Off"}}"#,
+            r#"{"a":1} trailing"#,
+            r#"{"a":1}{"b":2}"#,
+        ] {
+            assert!(
+                parse_strict_json(bad.as_bytes(), "test").is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
+        assert!(parse_strict_json(b"   ", "test").is_err());
+    }
+
+    #[test]
+    fn marker_rejects_symlinked_ancestor_dirs_without_following() {
+        let dir = real_temp_dir();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let real_vms = base.join("real-vms");
+        let real_vm = real_vms.join("vm-1");
+        fs::create_dir_all(&real_vm).unwrap();
+        symlink(&real_vms, base.join("vms")).unwrap();
+        let vm_dir = base.join("vms").join("vm-1");
+        let marker = RestoreMarker {
+            phase: RestorePhase::RestoreIntent,
+            snapshot_path: "/a/b".to_string(),
+        };
+        write_marker(&real_vm, &marker).unwrap();
+        assert!(matches!(
+            read_marker(&vm_dir),
+            Err(MarkerReadError::Invalid(_))
+        ));
+        assert!(matches!(
+            write_marker(&vm_dir, &marker),
+            Err(MarkerReadError::Invalid(_))
+        ));
+        assert!(matches!(
+            clear_marker(&vm_dir),
+            Err(MarkerReadError::Invalid(_))
+        ));
+        assert_eq!(read_marker(&real_vm).unwrap(), Some(marker));
+    }
+
+    #[test]
+    fn marker_rejects_symlinked_vm_dir_without_following() {
+        let dir = real_temp_dir();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let vms = base.join("vms");
+        let target = vms.join("target");
+        fs::create_dir_all(&target).unwrap();
+        symlink(&target, vms.join("vm-link")).unwrap();
+        let vm_dir = vms.join("vm-link");
+        let marker = RestoreMarker {
+            phase: RestorePhase::RestoreIntent,
+            snapshot_path: "/a/b".to_string(),
+        };
+        write_marker(&target, &marker).unwrap();
+        assert!(matches!(
+            read_marker(&vm_dir),
+            Err(MarkerReadError::Invalid(_))
+        ));
+        assert!(matches!(
+            write_marker(&vm_dir, &marker),
+            Err(MarkerReadError::Invalid(_))
+        ));
+        assert!(matches!(
+            clear_marker(&vm_dir),
+            Err(MarkerReadError::Invalid(_))
+        ));
+        assert_eq!(read_marker(&target).unwrap(), Some(marker));
+    }
+
+    #[test]
+    fn marker_missing_vm_dir_semantics() {
+        let dir = real_temp_dir();
+        let vm_dir = dir.path().join("vms").join("missing");
+        assert_eq!(read_marker(&vm_dir).unwrap(), None);
+        clear_marker(&vm_dir).unwrap();
+        let marker = RestoreMarker {
+            phase: RestorePhase::RestoreIntent,
+            snapshot_path: "/a/b".to_string(),
+        };
+        match write_marker(&vm_dir, &marker) {
+            Err(MarkerReadError::Io(error)) => {
+                assert_eq!(error.kind(), io::ErrorKind::NotFound);
+            }
+            other => panic!("expected NotFound IO error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clear_marker_is_complete_even_if_dir_fsync_fails_after_unlink() {
+        let dir = temp_vm_dir();
+        let vm_dir = dir.path().join("vm");
+        let marker = RestoreMarker {
+            phase: RestorePhase::RestoredPaused,
+            snapshot_path: "/a/b".to_string(),
+        };
+        write_marker(&vm_dir, &marker).unwrap();
+        FAIL_MARKER_DIR_FSYNC.with(|flag| flag.set(true));
+        let result = clear_marker(&vm_dir);
+        FAIL_MARKER_DIR_FSYNC.with(|flag| flag.set(false));
+        assert!(result.is_ok(), "fsync failure after unlink must not error");
+        assert_eq!(read_marker(&vm_dir).unwrap(), None);
+    }
+
+    #[test]
+    fn inspect_confined_snapshot_accepts_valid_relative_and_absolute_paths() {
+        let ctx = snapshot_ctx("vm-1");
+        let canonical = fs::canonicalize(&ctx.snapshot).unwrap();
+        let relative = inspect_confined_snapshot(&ctx.runtime, "vm-1", "snap-1").unwrap();
+        assert_eq!(relative.canonical_path, canonical);
+        assert_eq!(relative.config, base_persisted(&ctx.vm_dir));
+        let absolute_text = canonical.to_string_lossy().into_owned();
+        let absolute = inspect_confined_snapshot(&ctx.runtime, "vm-1", &absolute_text).unwrap();
+        assert_eq!(absolute, relative);
+        assert!(resolve_confined_snapshot(&ctx.runtime, "vm-1", "snap-1").is_ok());
+    }
+
+    #[test]
+    fn inspect_confined_snapshot_rejects_symlink_ancestors_and_leaf() {
+        // Symlinked runtime_dir itself.
+        let ctx = snapshot_ctx("vm-1");
+        let base = ctx.runtime.parent().unwrap().to_path_buf();
+        let runtime_link = base.join("runtime-link");
+        symlink(&ctx.runtime, &runtime_link).unwrap();
+        assert!(inspect_confined_snapshot(&runtime_link, "vm-1", "snap-1").is_err());
+
+        // Symlinked vms ancestor.
+        let ctx = snapshot_ctx("vm-1");
+        let runtime = &ctx.runtime;
+        let real_vms = runtime.join("real-vms");
+        fs::rename(runtime.join("vms"), &real_vms).unwrap();
+        symlink(&real_vms, runtime.join("vms")).unwrap();
+        assert!(inspect_confined_snapshot(runtime, "vm-1", "snap-1").is_err());
+
+        // Symlinked vm_id ancestor.
+        let ctx = snapshot_ctx("vm-1");
+        symlink(
+            ctx.runtime.join("vms").join("vm-1"),
+            ctx.runtime.join("vms").join("vm-2"),
+        )
+        .unwrap();
+        assert!(inspect_confined_snapshot(&ctx.runtime, "vm-2", "snap-1").is_err());
+
+        // Symlinked snapshots ancestor.
+        let ctx = snapshot_ctx("vm-1");
+        let real_snapshots = ctx.runtime.join("real-snapshots");
+        fs::rename(ctx.vm_dir.join("snapshots"), &real_snapshots).unwrap();
+        symlink(&real_snapshots, ctx.vm_dir.join("snapshots")).unwrap();
+        assert!(inspect_confined_snapshot(&ctx.runtime, "vm-1", "snap-1").is_err());
+
+        // Symlinked leaf snapshot directory.
+        let ctx = snapshot_ctx("vm-1");
+        symlink(
+            &ctx.snapshot,
+            ctx.vm_dir.join("snapshots").join("snap-link"),
+        )
+        .unwrap();
+        assert!(inspect_confined_snapshot(&ctx.runtime, "vm-1", "snap-link").is_err());
+
+        // Absolute requested path outside the snapshot root.
+        assert!(inspect_confined_snapshot(&ctx.runtime, "vm-1", "/etc").is_err());
+        let sibling = ctx.vm_dir.join("snapshots").join("snap-1");
+        let outside = format!("{}-other", sibling.to_string_lossy());
+        assert!(inspect_confined_snapshot(&ctx.runtime, "vm-1", &outside).is_err());
+    }
+
+    #[test]
+    fn inspect_confined_snapshot_rejects_symlink_and_oversized_artifacts() {
+        for artifact in [
+            SNAPSHOT_CONFIG_FILE,
+            SNAPSHOT_STATE_FILE,
+            SNAPSHOT_MEMORY_RANGES_FILE,
+        ] {
+            let ctx = snapshot_ctx("vm-1");
+            let target = ctx.runtime.join("outside-target");
+            fs::write(&target, b"{}").unwrap();
+            let path = ctx.snapshot.join(artifact);
+            fs::remove_file(&path).unwrap();
+            symlink(&target, &path).unwrap();
+            assert!(
+                inspect_confined_snapshot(&ctx.runtime, "vm-1", "snap-1").is_err(),
+                "symlinked {artifact} must be rejected"
+            );
+        }
+
+        // Oversized JSON artifacts (sparse file exceeds fstat bound).
+        for artifact in [SNAPSHOT_CONFIG_FILE, SNAPSHOT_STATE_FILE] {
+            let ctx = snapshot_ctx("vm-1");
+            let file = File::create(ctx.snapshot.join(artifact)).unwrap();
+            file.set_len(MAX_SNAPSHOT_JSON_BYTES + 1).unwrap();
+            assert!(inspect_confined_snapshot(&ctx.runtime, "vm-1", "snap-1").is_err());
+        }
+        let ctx = snapshot_ctx("vm-1");
+        let file = File::create(ctx.snapshot.join(SNAPSHOT_MEMORY_RANGES_FILE)).unwrap();
+        file.set_len(MAX_SNAPSHOT_MEMORY_RANGES_BYTES + 1).unwrap();
+        assert!(inspect_confined_snapshot(&ctx.runtime, "vm-1", "snap-1").is_err());
+
+        // Duplicate/bad JSON in config or state.
+        let ctx = snapshot_ctx("vm-1");
+        fs::write(
+            ctx.snapshot.join(SNAPSHOT_CONFIG_FILE),
+            br#"{"cpus":{},"cpus":{}}"#,
+        )
+        .unwrap();
+        assert!(inspect_confined_snapshot(&ctx.runtime, "vm-1", "snap-1").is_err());
+        let ctx = snapshot_ctx("vm-1");
+        fs::write(
+            ctx.snapshot.join(SNAPSHOT_STATE_FILE),
+            br#"{"vcpus":{},"vcpus":{}}"#,
+        )
+        .unwrap();
+        assert!(inspect_confined_snapshot(&ctx.runtime, "vm-1", "snap-1").is_err());
+    }
+
+    #[test]
+    fn stage_confined_snapshot_copies_privately_and_cleans_up() {
+        let ctx = snapshot_ctx("vm-1");
+        let original_config = fs::read(ctx.snapshot.join(SNAPSHOT_CONFIG_FILE)).unwrap();
+        let original_state = fs::read(ctx.snapshot.join(SNAPSHOT_STATE_FILE)).unwrap();
+        let original_memory = fs::read(ctx.snapshot.join(SNAPSHOT_MEMORY_RANGES_FILE)).unwrap();
+        let staged = stage_confined_snapshot(&ctx.runtime, "vm-1", "snap-1").unwrap();
+        assert_eq!(
+            staged.canonical_path,
+            fs::canonicalize(&ctx.snapshot).unwrap()
+        );
+        assert_eq!(staged.staging_path.parent().unwrap(), ctx.vm_dir);
+        let staging_name = staged
+            .staging_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(staging_name.starts_with('.'));
+        assert_eq!(staged.config, base_persisted(&ctx.vm_dir));
+        let dir_mode = fs::symlink_metadata(&staged.staging_path)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(dir_mode & 0o077, 0, "staging dir must be private 0700");
+        for name in [
+            SNAPSHOT_CONFIG_FILE,
+            SNAPSHOT_STATE_FILE,
+            SNAPSHOT_MEMORY_RANGES_FILE,
+        ] {
+            let path = staged.staging_path.join(name);
+            let mode = fs::symlink_metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "staged {name} must be private");
+        }
+        assert_eq!(
+            fs::read(staged.staging_path.join(SNAPSHOT_CONFIG_FILE)).unwrap(),
+            original_config
+        );
+        assert_eq!(
+            fs::read(staged.staging_path.join(SNAPSHOT_STATE_FILE)).unwrap(),
+            original_state
+        );
+        assert_eq!(
+            fs::read(staged.staging_path.join(SNAPSHOT_MEMORY_RANGES_FILE)).unwrap(),
+            original_memory
+        );
+        // The staging copy is independent of future source changes.
+        fs::write(ctx.snapshot.join(SNAPSHOT_CONFIG_FILE), b"{}").unwrap();
+        assert_eq!(
+            fs::read(staged.staging_path.join(SNAPSHOT_CONFIG_FILE)).unwrap(),
+            original_config
+        );
+        let staging_path = staged.staging_path.clone();
+        staged.cleanup();
+        staged.cleanup();
+        assert!(!staging_path.exists());
+        assert!(
+            ctx.snapshot.exists(),
+            "cleanup must not remove source snapshot"
+        );
+        drop(staged);
+    }
+
+    #[test]
+    fn staged_snapshot_drop_cleans_up_and_failure_leaves_no_staging() {
+        let ctx = snapshot_ctx("vm-1");
+        let staging_path = {
+            let staged = stage_confined_snapshot(&ctx.runtime, "vm-1", "snap-1").unwrap();
+            let path = staged.staging_path.clone();
+            assert!(path.exists());
+            path
+        };
+        assert!(!staging_path.exists(), "drop must clean staging copy");
+
+        // Bad artifact fails before/without leaving staging directories.
+        let ctx = snapshot_ctx("vm-1");
+        fs::write(
+            ctx.snapshot.join(SNAPSHOT_CONFIG_FILE),
+            br#"{"cpus":{},"cpus":{}}"#,
+        )
+        .unwrap();
+        assert!(stage_confined_snapshot(&ctx.runtime, "vm-1", "snap-1").is_err());
+        let leftovers: Vec<_> = fs::read_dir(&ctx.vm_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".restore-staging-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "failed staging must leave no staging dirs: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn read_vm_config_json_is_strict_and_no_follow() {
+        let (_dir, vm_dir) = config_vm_fixture();
+        fs::write(
+            vm_dir.join("vm-config.json"),
+            serde_json::to_vec(&base_persisted(&vm_dir)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            read_vm_config_json(&vm_dir).unwrap(),
+            base_persisted(&vm_dir)
+        );
+
+        fs::write(vm_dir.join("vm-config.json"), br#"{"cpus":{},"cpus":{}}"#).unwrap();
+        assert!(read_vm_config_json(&vm_dir).is_err());
+
+        fs::write(vm_dir.join("vm-config.json"), b"[]").unwrap();
+        assert!(read_vm_config_json(&vm_dir).is_err());
+
+        let target = vm_dir.join("real-config.json");
+        fs::write(
+            &target,
+            serde_json::to_vec(&base_persisted(&vm_dir)).unwrap(),
+        )
+        .unwrap();
+        fs::remove_file(vm_dir.join("vm-config.json")).unwrap();
+        symlink(&target, vm_dir.join("vm-config.json")).unwrap();
+        assert!(read_vm_config_json(&vm_dir).is_err());
+
+        let link_vm_dir = vm_dir.parent().unwrap().join("vm-link");
+        symlink(&vm_dir, &link_vm_dir).unwrap();
+        assert!(read_vm_config_json(&link_vm_dir).is_err());
+    }
+
+    #[test]
+    fn full_ch_snapshot_config_normalizes_equal_to_persisted_subset() {
+        let (_dir, vm_dir) = config_vm_fixture();
+        let mut persisted = base_persisted(&vm_dir);
+        let mut snapshot = full_ch_default_config(&vm_dir);
+        assert_eq!(
+            validate_snapshot_config_against_persisted(&snapshot, &persisted, &vm_dir),
+            Ok(())
+        );
+        // Persisted legacy/default representations normalize to the same form.
+        persisted["landlock"] = json!(false);
+        persisted["platform"] = json!({ "kvm_hyperv": true });
+        persisted["rng"] = json!({ "src": "/dev/urandom" });
+        persisted["cpus"]["nested"] = json!(true);
+        persisted["cpus"]["max_phys_bits"] = json!(46);
+        persisted["memory"]["hotplug_method"] = json!("Acpi");
+        snapshot["landlock_enable"] = json!(false);
+        assert_eq!(
+            validate_snapshot_config_against_persisted(&snapshot, &persisted, &vm_dir),
+            Ok(())
+        );
+        // Console PCI defaults are stripped; serial is not a PCI device.
+        snapshot["console"] = json!({
+            "mode": "Off",
+            "pci_segment": 0,
+            "iommu": false,
+            "pci_device_id": null,
+        });
+        assert_eq!(
+            validate_snapshot_config_against_persisted(&snapshot, &persisted, &vm_dir),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn unknown_top_level_and_nested_keys_are_rejected() {
+        let (_dir, vm_dir) = config_vm_fixture();
+        let persisted = base_persisted(&vm_dir);
+        let snapshot = full_ch_default_config(&vm_dir);
+
+        let mut bad_snapshot = snapshot.clone();
+        bad_snapshot["extra"] = json!(true);
+        assert!(
+            validate_snapshot_config_against_persisted(&bad_snapshot, &persisted, &vm_dir).is_err()
+        );
+
+        let mut bad_persisted = persisted.clone();
+        bad_persisted["extra"] = json!(true);
+        assert!(
+            validate_snapshot_config_against_persisted(&snapshot, &bad_persisted, &vm_dir).is_err()
+        );
+
+        let mut bad_snapshot = snapshot.clone();
+        bad_snapshot["cpus"]["mystery"] = json!(1);
+        assert!(
+            validate_snapshot_config_against_persisted(&bad_snapshot, &persisted, &vm_dir).is_err()
+        );
+
+        let mut bad_snapshot = snapshot.clone();
+        bad_snapshot["memory"]["mystery"] = json!(1);
+        assert!(
+            validate_snapshot_config_against_persisted(&bad_snapshot, &persisted, &vm_dir).is_err()
+        );
+
+        let mut bad_snapshot = snapshot.clone();
+        bad_snapshot["serial"]["mystery"] = json!(1);
+        assert!(
+            validate_snapshot_config_against_persisted(&bad_snapshot, &persisted, &vm_dir).is_err()
+        );
+
+        let mut bad_snapshot = snapshot.clone();
+        bad_snapshot["payload"]["mystery"] = json!(1);
+        assert!(
+            validate_snapshot_config_against_persisted(&bad_snapshot, &persisted, &vm_dir).is_err()
+        );
+
+        let mut bad_snapshot = snapshot.clone();
+        bad_snapshot["cpus"]["features"]["mystery"] = json!(true);
+        assert!(
+            validate_snapshot_config_against_persisted(&bad_snapshot, &persisted, &vm_dir).is_err()
+        );
+    }
+
+    #[test]
+    fn unsupported_sections_must_be_absent_null_or_empty() {
+        let (_dir, vm_dir) = config_vm_fixture();
+        let mut persisted = base_persisted(&vm_dir);
+        let mut snapshot = full_ch_default_config(&vm_dir);
+        snapshot["fs"] = json!([]);
+        snapshot["pmem"] = serde_json::Value::Null;
+        snapshot["balloon"] = json!({});
+        persisted["nvme_absent?"] = json!(null);
+        persisted.as_object_mut().unwrap().remove("nvme_absent?");
+        assert_eq!(
+            validate_snapshot_config_against_persisted(&snapshot, &persisted, &vm_dir),
+            Ok(())
+        );
+
+        for section in [
+            "rate_limit_groups",
+            "balloon",
+            "generic_vhost_user",
+            "fs",
+            "pmem",
+            "devices",
+            "user_devices",
+            "vdpa",
+            "numa",
+            "rtc",
+            "pci_segments",
+            "landlock_rules",
+            "pvmemcontrol",
+            "ivshmem",
+        ] {
+            let mut bad_snapshot = full_ch_default_config(&vm_dir);
+            bad_snapshot[section] = json!([{ "unsupported": true }]);
+            assert!(
+                validate_snapshot_config_against_persisted(
+                    &bad_snapshot,
+                    &base_persisted(&vm_dir),
+                    &vm_dir
+                )
+                .is_err(),
+                "snapshot section {section} must be rejected"
+            );
+            let mut bad_persisted = base_persisted(&vm_dir);
+            bad_persisted[section] = json!([{ "unsupported": true }]);
+            assert!(
+                validate_snapshot_config_against_persisted(
+                    &full_ch_default_config(&vm_dir),
+                    &bad_persisted,
+                    &vm_dir
+                )
+                .is_err(),
+                "persisted section {section} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn disks_are_ordered_exact_and_attributes_are_enforced() {
+        let (_dir, vm_dir) = config_vm_fixture();
+        let disk_a = vm_dir.join("disk-a.img").to_string_lossy().into_owned();
+        let disk_b = vm_dir.join("disk-b.img").to_string_lossy().into_owned();
+        let mut persisted = base_persisted(&vm_dir);
+        persisted["disks"] = json!([
+            { "id": "disk-a", "path": disk_a, "readonly": true, "image_type": "Raw" },
+            { "path": disk_b }
+        ]);
+        let mut snapshot = full_ch_default_config(&vm_dir);
+        snapshot["disks"] = json!([
+            {
+                "id": "disk-a",
+                "path": disk_a,
+                "readonly": true,
+                "direct": false,
+                "num_queues": 1,
+                "queue_size": 128,
+                "vhost_user": false,
+                "disable_io_uring": false,
+                "disable_aio": false,
+                "backing_files": false,
+                "sparse": true,
+                "image_type": "Raw",
+                "lock_granularity": "ByteRange",
+                "iommu": false,
+                "pci_segment": 0,
+                "serial": null,
+                "vhost_socket": null
+            },
+            {
+                "path": disk_b,
+                "readonly": false,
+                "direct": false,
+                "num_queues": 1,
+                "queue_size": 128,
+                "vhost_user": false,
+                "disable_io_uring": false,
+                "disable_aio": false,
+                "backing_files": false,
+                "sparse": true,
+                "image_type": "Unknown",
+                "lock_granularity": "ByteRange",
+                "iommu": false,
+                "pci_segment": 0
+            }
+        ]);
+        assert_eq!(
+            validate_snapshot_config_against_persisted(&snapshot, &persisted, &vm_dir),
+            Ok(())
+        );
+
+        let mut reordered = snapshot.clone();
+        reordered["disks"] = json!([persisted["disks"][1], persisted["disks"][0]]);
+        assert!(
+            validate_snapshot_config_against_persisted(&reordered, &persisted, &vm_dir).is_err()
+        );
+
+        let mut duplicated = persisted.clone();
+        duplicated["disks"] = json!([persisted["disks"][0], persisted["disks"][0]]);
+        assert!(
+            validate_snapshot_config_against_persisted(&snapshot, &duplicated, &vm_dir).is_err()
+        );
+
+        for (key, value) in [
+            ("readonly", json!(false)),
+            ("direct", json!(true)),
+            ("num_queues", json!(2)),
+            ("queue_size", json!(64)),
+            ("serial", json!("disk-serial")),
+            ("pci_segment", json!(1)),
+            ("sparse", json!(false)),
+            ("image_type", json!("Qcow2")),
+            ("lock_granularity", json!("Sector")),
+        ] {
+            let mut changed = snapshot.clone();
+            changed["disks"][0][key] = value;
+            assert!(
+                validate_snapshot_config_against_persisted(&changed, &persisted, &vm_dir).is_err(),
+                "changing disk.{key} must be rejected"
+            );
+        }
+
+        let mut changed_path = snapshot.clone();
+        changed_path["disks"][0]["path"] = json!("/unauthorized/disk.img");
+        assert!(
+            validate_snapshot_config_against_persisted(&changed_path, &persisted, &vm_dir).is_err()
+        );
+
+        let mut unknown_key = snapshot.clone();
+        unknown_key["disks"][0]["mystery"] = json!(true);
+        assert!(
+            validate_snapshot_config_against_persisted(&unknown_key, &persisted, &vm_dir).is_err()
+        );
+
+        let mut relative_path = snapshot.clone();
+        relative_path["disks"][0]["path"] = json!("relative/disk.img");
+        assert!(
+            validate_snapshot_config_against_persisted(&relative_path, &persisted, &vm_dir)
+                .is_err()
+        );
+
+        // Null/absent/empty disk lists normalize equal.
+        let mut empty_snapshot = full_ch_default_config(&vm_dir);
+        empty_snapshot["disks"] = serde_json::Value::Null;
+        let mut empty_persisted = base_persisted(&vm_dir);
+        empty_persisted.as_object_mut().unwrap().remove("disks");
+        assert_eq!(
+            validate_snapshot_config_against_persisted(&empty_snapshot, &empty_persisted, &vm_dir),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn net_and_payload_mismatches_are_rejected() {
+        let (_dir, vm_dir) = config_vm_fixture();
+        let mut persisted = base_persisted(&vm_dir);
+        persisted["net"] = json!([{ "tap": "tap0", "mac": "02:00:00:00:00:01" }]);
+        let mut snapshot = full_ch_default_config(&vm_dir);
+        snapshot["net"] = json!([{
+            "tap": "tap0",
+            "mac": "02:00:00:00:00:01",
+            "num_queues": 2,
+            "queue_size": 256,
+            "vhost_user": false,
+            "vhost_mode": "Client",
+            "vhost_socket": null,
+            "fds": null,
+            "offload_tso": true,
+            "offload_ufo": true,
+            "offload_csum": true,
+            "iommu": false,
+            "pci_segment": 0
+        }]);
+        assert_eq!(
+            validate_snapshot_config_against_persisted(&snapshot, &persisted, &vm_dir),
+            Ok(())
+        );
+
+        let mut extra_nic = persisted.clone();
+        extra_nic["net"] = json!([
+            { "tap": "tap0", "mac": "02:00:00:00:00:01" },
+            { "tap": "tap1", "mac": "02:00:00:00:00:02" }
+        ]);
+        assert!(
+            validate_snapshot_config_against_persisted(&snapshot, &extra_nic, &vm_dir).is_err()
+        );
+
+        let mut changed = snapshot.clone();
+        changed["net"][0]["mac"] = json!("02:00:00:00:00:99");
+        assert!(validate_snapshot_config_against_persisted(&changed, &persisted, &vm_dir).is_err());
+
+        let mut fds = snapshot.clone();
+        fds["net"][0]["fds"] = json!([]);
+        assert!(validate_snapshot_config_against_persisted(&fds, &persisted, &vm_dir).is_err());
+
+        let mut relative_vhost = snapshot.clone();
+        relative_vhost["net"][0]["vhost_socket"] = json!("relative/vhost.sock");
+        assert!(
+            validate_snapshot_config_against_persisted(&relative_vhost, &persisted, &vm_dir)
+                .is_err()
+        );
+
+        let mut unknown_net = snapshot.clone();
+        unknown_net["net"][0]["mystery"] = json!(1);
+        assert!(
+            validate_snapshot_config_against_persisted(&unknown_net, &persisted, &vm_dir).is_err()
+        );
+
+        // Payload mismatches and path-like cmdline rejection.
+        let clean_persisted = base_persisted(&vm_dir);
+        let clean_snapshot = full_ch_default_config(&vm_dir);
+        let mut kernel_mismatch = clean_snapshot.clone();
+        kernel_mismatch["payload"]["kernel"] = json!("/other-kernel");
+        assert!(validate_snapshot_config_against_persisted(
+            &kernel_mismatch,
+            &clean_persisted,
+            &vm_dir
+        )
+        .is_err());
+
+        let mut added_firmware = clean_snapshot.clone();
+        added_firmware["payload"]["firmware"] = json!("/firmware");
+        assert!(validate_snapshot_config_against_persisted(
+            &added_firmware,
+            &clean_persisted,
+            &vm_dir
+        )
+        .is_err());
+
+        let mut null_payload = clean_snapshot.clone();
+        null_payload["payload"]["initramfs"] = serde_json::Value::Null;
+        null_payload["payload"]["cmdline"] = serde_json::Value::Null;
+        assert_eq!(
+            validate_snapshot_config_against_persisted(&null_payload, &clean_persisted, &vm_dir),
+            Ok(())
+        );
+
+        let mut relative_cmdline_persisted = clean_persisted.clone();
+        relative_cmdline_persisted["payload"]["cmdline"] = json!("./evil");
+        let mut relative_cmdline_snapshot = clean_snapshot.clone();
+        relative_cmdline_snapshot["payload"]["cmdline"] = json!("./evil");
+        assert!(validate_snapshot_config_against_persisted(
+            &relative_cmdline_snapshot,
+            &relative_cmdline_persisted,
+            &vm_dir
+        )
+        .is_err());
+
+        let mut url_cmdline_persisted = clean_persisted.clone();
+        url_cmdline_persisted["payload"]["cmdline"] = json!("file:///etc/passwd");
+        let mut url_cmdline_snapshot = clean_snapshot.clone();
+        url_cmdline_snapshot["payload"]["cmdline"] = json!("file:///etc/passwd");
+        assert!(validate_snapshot_config_against_persisted(
+            &url_cmdline_snapshot,
+            &url_cmdline_persisted,
+            &vm_dir
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn serial_and_console_modes_require_paths_and_match_exactly() {
+        let (_dir, vm_dir) = config_vm_fixture();
+        let persisted = base_persisted(&vm_dir);
+        let snapshot = full_ch_default_config(&vm_dir);
+        assert_eq!(
+            validate_snapshot_config_against_persisted(&snapshot, &persisted, &vm_dir),
+            Ok(())
+        );
+
+        // Socket missing on either side.
+        let mut missing_snapshot = snapshot.clone();
+        missing_snapshot["serial"] = json!({ "mode": "Socket" });
+        assert!(
+            validate_snapshot_config_against_persisted(&missing_snapshot, &persisted, &vm_dir)
+                .is_err()
+        );
+        let mut missing_persisted = persisted.clone();
+        missing_persisted["serial"] = json!({ "mode": "Socket" });
+        assert!(
+            validate_snapshot_config_against_persisted(&snapshot, &missing_persisted, &vm_dir)
+                .is_err()
+        );
+
+        // Socket mismatch / relative.
+        let mut mismatch = snapshot.clone();
+        mismatch["serial"]["socket"] = json!(vm_dir.join("other.sock").to_string_lossy());
+        assert!(
+            validate_snapshot_config_against_persisted(&mismatch, &persisted, &vm_dir).is_err()
+        );
+        let mut relative = snapshot.clone();
+        relative["serial"]["socket"] = json!("serial.sock");
+        assert!(
+            validate_snapshot_config_against_persisted(&relative, &persisted, &vm_dir).is_err()
+        );
+
+        // File mode missing file on either side is rejected.
+        let mut file_persisted = persisted.clone();
+        file_persisted["serial"] = json!({ "mode": "File" });
+        let mut file_snapshot = snapshot.clone();
+        file_snapshot["serial"] = json!({ "mode": "File" });
+        assert!(validate_snapshot_config_against_persisted(
+            &file_snapshot,
+            &file_persisted,
+            &vm_dir
+        )
+        .is_err());
+
+        file_persisted["serial"] = json!({ "mode": "File", "file": "/var/log/serial.log" });
+        file_snapshot["serial"] = json!({
+            "mode": "File",
+            "file": "/var/log/serial.log",
+            "file_check": null
+        });
+        // Unknown snapshot key is still rejected even with matching file.
+        assert!(validate_snapshot_config_against_persisted(
+            &file_snapshot,
+            &file_persisted,
+            &vm_dir
+        )
+        .is_err());
+        // Cloud Hypervisor v53 SerialConfig only flattens
+        // CommonConsoleConfig; PCI fields are not part of serial config.
+        for pci_field in [
+            ("iommu", json!(false)),
+            ("pci_segment", json!(0)),
+            ("pci_device_id", json!(1)),
+            ("id", json!("serial0")),
+        ] {
+            let mut serial_with_pci = snapshot.clone();
+            serial_with_pci["serial"] = json!({
+                "mode": "File",
+                "file": "/var/log/serial.log",
+                pci_field.0: pci_field.1
+            });
+            assert!(
+                validate_snapshot_config_against_persisted(
+                    &serial_with_pci,
+                    &file_persisted,
+                    &vm_dir
+                )
+                .is_err(),
+                "serial must reject PCI field {}",
+                pci_field.0
+            );
+        }
+        let mut missing_file_snapshot = snapshot.clone();
+        missing_file_snapshot["serial"] = json!({ "mode": "File" });
+        assert!(validate_snapshot_config_against_persisted(
+            &missing_file_snapshot,
+            &file_persisted,
+            &vm_dir
+        )
+        .is_err());
+
+        // Console File mode missing file.
+        let mut console_file_persisted = persisted.clone();
+        console_file_persisted["console"] = json!({ "mode": "File" });
+        let mut console_file_snapshot = snapshot.clone();
+        console_file_snapshot["console"] = json!({ "mode": "File" });
+        assert!(validate_snapshot_config_against_persisted(
+            &console_file_snapshot,
+            &console_file_persisted,
+            &vm_dir
+        )
+        .is_err());
+
+        // A snapshot cannot add a runtime-owned socket under vm_dir that was
+        // not in the persisted config (persisted serial is Off).
+        let mut serial_off_persisted = persisted.clone();
+        serial_off_persisted["serial"] = json!({ "mode": "Off" });
+        let mut added_socket = snapshot.clone();
+        added_socket["serial"] = json!({
+            "mode": "Socket",
+            "socket": vm_dir.join("serial.sock").to_string_lossy()
+        });
+        assert!(validate_snapshot_config_against_persisted(
+            &added_socket,
+            &serial_off_persisted,
+            &vm_dir
+        )
+        .is_err());
+
+        // Console pci defaults strip, non-default iommu must match.
+        let mut console_iommu = snapshot.clone();
+        console_iommu["console"] = json!({ "mode": "Off", "iommu": true });
+        assert!(
+            validate_snapshot_config_against_persisted(&console_iommu, &persisted, &vm_dir)
+                .is_err()
+        );
+        let mut console_iommu_persisted = persisted.clone();
+        console_iommu_persisted["console"] = json!({ "mode": "Off", "iommu": true });
+        assert_eq!(
+            validate_snapshot_config_against_persisted(
+                &console_iommu,
+                &console_iommu_persisted,
+                &vm_dir
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn vsock_tpm_rng_and_boolean_sections_match_strictly() {
+        let (_dir, vm_dir) = config_vm_fixture();
+        let vsock_socket = vm_dir.join("vsock.sock").to_string_lossy().into_owned();
+        let mut persisted = base_persisted(&vm_dir);
+        persisted["vsock"] = json!({ "cid": 3, "socket": vsock_socket });
+        let mut snapshot = full_ch_default_config(&vm_dir);
+        snapshot["vsock"] = json!({
+            "cid": 3,
+            "socket": vsock_socket,
+            "iommu": false,
+            "pci_segment": 0
+        });
+        assert_eq!(
+            validate_snapshot_config_against_persisted(&snapshot, &persisted, &vm_dir),
+            Ok(())
+        );
+        let mut bad_cid = snapshot.clone();
+        bad_cid["vsock"]["cid"] = json!(4);
+        assert!(validate_snapshot_config_against_persisted(&bad_cid, &persisted, &vm_dir).is_err());
+        let mut bad_socket = snapshot.clone();
+        bad_socket["vsock"]["socket"] = json!(vm_dir.join("other.sock").to_string_lossy());
+        assert!(
+            validate_snapshot_config_against_persisted(&bad_socket, &persisted, &vm_dir).is_err()
+        );
+        let mut relative_socket = snapshot.clone();
+        relative_socket["vsock"]["socket"] = json!("vsock.sock");
+        assert!(
+            validate_snapshot_config_against_persisted(&relative_socket, &persisted, &vm_dir)
+                .is_err()
+        );
+        let mut unknown_vsock = snapshot.clone();
+        unknown_vsock["vsock"]["mystery"] = json!(true);
+        assert!(
+            validate_snapshot_config_against_persisted(&unknown_vsock, &persisted, &vm_dir)
+                .is_err()
+        );
+        assert!(validate_snapshot_config_against_persisted(
+            &snapshot,
+            &base_persisted(&vm_dir),
+            &vm_dir
+        )
+        .is_err());
+
+        // TPM: persisted legacy `type` allowed/dropped, snapshot `type` rejected.
+        let tpm_socket = vm_dir.join("tpm.sock").to_string_lossy().into_owned();
+        let mut tpm_persisted = base_persisted(&vm_dir);
+        tpm_persisted["tpm"] = json!({ "type": "Tpm2", "socket": tpm_socket });
+        let mut tpm_snapshot = full_ch_default_config(&vm_dir);
+        tpm_snapshot["tpm"] = json!({ "socket": tpm_socket });
+        assert_eq!(
+            validate_snapshot_config_against_persisted(&tpm_snapshot, &tpm_persisted, &vm_dir),
+            Ok(())
+        );
+        let mut tpm_with_type = tpm_snapshot.clone();
+        tpm_with_type["tpm"]["type"] = json!("Tpm2");
+        assert!(validate_snapshot_config_against_persisted(
+            &tpm_with_type,
+            &tpm_persisted,
+            &vm_dir
+        )
+        .is_err());
+        let mut tpm_bad_socket = tpm_snapshot.clone();
+        tpm_bad_socket["tpm"]["socket"] = json!(vm_dir.join("other-tpm.sock").to_string_lossy());
+        assert!(validate_snapshot_config_against_persisted(
+            &tpm_bad_socket,
+            &tpm_persisted,
+            &vm_dir
+        )
+        .is_err());
+
+        // RNG: default source normalizes equal to absent; non-default is exact.
+        let rng_persisted = base_persisted(&vm_dir);
+        let mut default_rng_snapshot = full_ch_default_config(&vm_dir);
+        default_rng_snapshot["rng"] = json!({ "src": "/dev/urandom", "pci_segment": 0 });
+        assert_eq!(
+            validate_snapshot_config_against_persisted(
+                &default_rng_snapshot,
+                &rng_persisted,
+                &vm_dir
+            ),
+            Ok(())
+        );
+        let mut extra_rng = default_rng_snapshot.clone();
+        extra_rng["rng"]["src"] = json!("/etc/urandom");
+        assert!(
+            validate_snapshot_config_against_persisted(&extra_rng, &rng_persisted, &vm_dir)
+                .is_err()
+        );
+        let mut custom_rng_persisted = rng_persisted.clone();
+        custom_rng_persisted["platform"] = json!({ "num_pci_segments": 3 });
+        custom_rng_persisted["rng"] = json!({ "src": "/dev/random", "pci_segment": 2 });
+        let mut custom_rng_snapshot = default_rng_snapshot.clone();
+        custom_rng_snapshot["platform"] = json!({ "num_pci_segments": 3 });
+        custom_rng_snapshot["rng"] =
+            json!({ "src": "/dev/random", "pci_segment": 2, "iommu": false });
+        assert_eq!(
+            validate_snapshot_config_against_persisted(
+                &custom_rng_snapshot,
+                &custom_rng_persisted,
+                &vm_dir
+            ),
+            Ok(())
+        );
+        let mut changed_pci = custom_rng_snapshot.clone();
+        changed_pci["rng"]["pci_segment"] = json!(1);
+        assert!(validate_snapshot_config_against_persisted(
+            &changed_pci,
+            &custom_rng_persisted,
+            &vm_dir
+        )
+        .is_err());
+        let mut out_of_range_rng = custom_rng_persisted.clone();
+        out_of_range_rng["rng"]["pci_segment"] = json!(3);
+        assert!(validate_snapshot_config_against_persisted(
+            &out_of_range_rng,
+            &out_of_range_rng,
+            &vm_dir
+        )
+        .is_err());
+        let mut relative_rng = default_rng_snapshot;
+        relative_rng["rng"]["src"] = json!("dev/urandom");
+        assert!(
+            validate_snapshot_config_against_persisted(&relative_rng, &rng_persisted, &vm_dir)
+                .is_err()
+        );
+
+        // Booleans default false and reject non-bools.
+        let base_persisted_config = base_persisted(&vm_dir);
+        let mut booleans = full_ch_default_config(&vm_dir);
+        booleans["gdb"] = json!(false);
+        booleans["pvpanic"] = json!(false);
+        assert_eq!(
+            validate_snapshot_config_against_persisted(&booleans, &base_persisted_config, &vm_dir),
+            Ok(())
+        );
+        let mut true_watchdog = booleans.clone();
+        true_watchdog["watchdog"] = json!(true);
+        assert!(validate_snapshot_config_against_persisted(
+            &true_watchdog,
+            &base_persisted_config,
+            &vm_dir
+        )
+        .is_err());
+        let mut watchdog_persisted = base_persisted_config.clone();
+        watchdog_persisted["watchdog"] = json!(true);
+        assert_eq!(
+            validate_snapshot_config_against_persisted(
+                &true_watchdog,
+                &watchdog_persisted,
+                &vm_dir
+            ),
+            Ok(())
+        );
+        let mut non_bool = booleans.clone();
+        non_bool["iommu"] = json!("no");
+        assert!(validate_snapshot_config_against_persisted(
+            &non_bool,
+            &base_persisted_config,
+            &vm_dir
+        )
+        .is_err());
+
+        // Legacy landlock persisted key maps to landlock_enable; snapshot
+        // cannot inject the legacy key.
+        let mut legacy_landlock = base_persisted_config.clone();
+        legacy_landlock["landlock"] = json!(true);
+        let mut landlock_snapshot = full_ch_default_config(&vm_dir);
+        landlock_snapshot["landlock_enable"] = json!(true);
+        assert_eq!(
+            validate_snapshot_config_against_persisted(
+                &landlock_snapshot,
+                &legacy_landlock,
+                &vm_dir
+            ),
+            Ok(())
+        );
+        let mut landlock_false = landlock_snapshot.clone();
+        landlock_false["landlock_enable"] = json!(false);
+        assert!(validate_snapshot_config_against_persisted(
+            &landlock_false,
+            &legacy_landlock,
+            &vm_dir
+        )
+        .is_err());
+        let mut snapshot_legacy = full_ch_default_config(&vm_dir);
+        snapshot_legacy["landlock"] = json!(true);
+        assert!(validate_snapshot_config_against_persisted(
+            &snapshot_legacy,
+            &base_persisted_config,
+            &vm_dir
+        )
+        .is_err());
+        let mut both_legacy = base_persisted_config.clone();
+        both_legacy["landlock"] = json!(false);
+        both_legacy["landlock_enable"] = json!(false);
+        assert!(validate_snapshot_config_against_persisted(
+            &full_ch_default_config(&vm_dir),
+            &both_legacy,
+            &vm_dir
+        )
+        .is_err());
+
+        // Platform legacy kvm_hyperv dropped on persisted only; defaults strip.
+        let mut platform_persisted = base_persisted_config.clone();
+        platform_persisted["platform"] = json!({ "kvm_hyperv": true });
+        let mut platform_snapshot = full_ch_default_config(&vm_dir);
+        platform_snapshot["platform"] = json!({
+            "num_pci_segments": 1,
+            "iommu_address_width_bits": 64,
+            "vfio_p2p_dma": true,
+            "smbios_oem_strings": [],
+            "iommu_segments": []
+        });
+        assert_eq!(
+            validate_snapshot_config_against_persisted(
+                &platform_snapshot,
+                &platform_persisted,
+                &vm_dir
+            ),
+            Ok(())
+        );
+        let mut platform_changed = platform_snapshot;
+        platform_changed["platform"]["num_pci_segments"] = json!(2);
+        assert!(validate_snapshot_config_against_persisted(
+            &platform_changed,
+            &platform_persisted,
+            &vm_dir
+        )
+        .is_err());
+        let mut platform_changed_persisted = platform_persisted;
+        platform_changed_persisted["platform"] = json!({ "num_pci_segments": 2 });
+        assert_eq!(
+            validate_snapshot_config_against_persisted(
+                &platform_changed,
+                &platform_changed_persisted,
+                &vm_dir
+            ),
+            Ok(())
+        );
+        let mut snapshot_platform_kvm = full_ch_default_config(&vm_dir);
+        snapshot_platform_kvm["platform"] = json!({ "kvm_hyperv": true });
+        assert!(validate_snapshot_config_against_persisted(
+            &snapshot_platform_kvm,
+            &base_persisted(&vm_dir),
+            &vm_dir
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn debug_console_cpus_and_memory_defaults_are_strict() {
+        let (_dir, vm_dir) = config_vm_fixture();
+        let persisted = base_persisted(&vm_dir);
+        let snapshot = full_ch_default_config(&vm_dir);
+        assert_eq!(
+            validate_snapshot_config_against_persisted(&snapshot, &persisted, &vm_dir),
+            Ok(())
+        );
+
+        let mut default_debug = snapshot.clone();
+        default_debug["debug_console"] = json!({ "mode": "Off", "iobase": 233, "file": null });
+        assert_eq!(
+            validate_snapshot_config_against_persisted(&default_debug, &persisted, &vm_dir),
+            Ok(())
+        );
+        for good_debug in [
+            json!({ "mode": "Off" }),
+            json!({ "mode": "Off", "iobase": null }),
+            json!({ "mode": "Off", "iobase": 233 }),
+            json!({ "mode": "Off", "iobase": 233, "file": null }),
+            serde_json::Value::Null,
+        ] {
+            let mut good = snapshot.clone();
+            good["debug_console"] = good_debug;
+            assert_eq!(
+                validate_snapshot_config_against_persisted(&good, &persisted, &vm_dir),
+                Ok(())
+            );
+        }
+        for bad_debug in [
+            json!({ "iobase": 233 }),
+            json!({ "mode": "Off", "iobase": 1016 }),
+            json!({ "mode": "Off", "iobase": 0 }),
+            json!({ "mode": "Off", "iobase": 65536 }),
+            json!({ "mode": "Tty" }),
+            json!({ "mode": "Serial", "iobase": 233 }),
+            json!({ "mode": "Off", "iobase": 233, "file": "/tmp/debug.log" }),
+            json!({ "mode": "Off", "iobase": 233, "extra": 1 }),
+        ] {
+            let mut bad = snapshot.clone();
+            bad["debug_console"] = bad_debug;
+            assert!(validate_snapshot_config_against_persisted(&bad, &persisted, &vm_dir).is_err());
+        }
+
+        let mut nested_false = snapshot.clone();
+        nested_false["cpus"]["nested"] = json!(false);
+        assert!(
+            validate_snapshot_config_against_persisted(&nested_false, &persisted, &vm_dir).is_err()
+        );
+        let mut missing_boot = snapshot.clone();
+        missing_boot["cpus"]
+            .as_object_mut()
+            .unwrap()
+            .remove("boot_vcpus");
+        assert!(
+            validate_snapshot_config_against_persisted(&missing_boot, &persisted, &vm_dir).is_err()
+        );
+        let mut amx = snapshot.clone();
+        amx["cpus"]["features"]["amx"] = json!(true);
+        assert!(validate_snapshot_config_against_persisted(&amx, &persisted, &vm_dir).is_err());
+        let mut topology = snapshot.clone();
+        topology["cpus"]["topology"]["cores_per_die"] = json!(2);
+        assert!(
+            validate_snapshot_config_against_persisted(&topology, &persisted, &vm_dir).is_err()
+        );
+        let mut shared = snapshot.clone();
+        shared["memory"]["shared"] = json!(true);
+        assert!(validate_snapshot_config_against_persisted(&shared, &persisted, &vm_dir).is_err());
+        let mut thp_false = snapshot.clone();
+        thp_false["memory"]["thp"] = json!(false);
+        assert!(
+            validate_snapshot_config_against_persisted(&thp_false, &persisted, &vm_dir).is_err()
+        );
+        let mut memory_optional = snapshot;
+        memory_optional["memory"]["hotplug_size"] = serde_json::Value::Null;
+        memory_optional["memory"]["hugepage_size"] = serde_json::Value::Null;
+        assert_eq!(
+            validate_snapshot_config_against_persisted(&memory_optional, &persisted, &vm_dir),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn symlinked_child_components_and_leaves_under_vm_dir_are_rejected() {
+        // Symlinked child directory under vm_dir pointing outside.
+        let (dir, vm_dir) = config_vm_fixture();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let outside = base.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, vm_dir.join("linkdir")).unwrap();
+        let socket_path = vm_dir.join("linkdir").join("serial.sock");
+        let mut persisted = base_persisted(&vm_dir);
+        persisted["serial"] = json!({ "mode": "Socket", "socket": socket_path });
+        let mut snapshot = full_ch_default_config(&vm_dir);
+        snapshot["serial"] = json!({ "mode": "Socket", "socket": socket_path });
+        assert!(
+            validate_snapshot_config_against_persisted(&snapshot, &persisted, &vm_dir).is_err(),
+            "symlinked child dir under vm_dir must be rejected"
+        );
+
+        // Symlinked child pointing to another VM runtime dir.
+        let (_dir2, vm_dir2) = config_vm_fixture();
+        let base2 = fs::canonicalize(_dir2.path()).unwrap();
+        let other_vm = base2.join("runtime").join("vms").join("vm-2");
+        fs::create_dir_all(&other_vm).unwrap();
+        symlink(&other_vm, vm_dir2.join("shared")).unwrap();
+        let other_socket = vm_dir2.join("shared").join("serial.sock");
+        let mut persisted2 = base_persisted(&vm_dir2);
+        persisted2["serial"] = json!({ "mode": "Socket", "socket": other_socket });
+        let mut snapshot2 = full_ch_default_config(&vm_dir2);
+        snapshot2["serial"] = json!({ "mode": "Socket", "socket": other_socket });
+        assert!(
+            validate_snapshot_config_against_persisted(&snapshot2, &persisted2, &vm_dir2).is_err(),
+            "symlinked child pointing at another vm dir must be rejected"
+        );
+
+        // Symlinked leaf file under vm_dir.
+        let (_dir3, vm_dir3) = config_vm_fixture();
+        let target = vm_dir3.join("real-serial.sock");
+        fs::write(&target, b"").unwrap();
+        symlink(&target, vm_dir3.join("serial.sock")).unwrap();
+        let persisted3 = base_persisted(&vm_dir3);
+        let snapshot3 = full_ch_default_config(&vm_dir3);
+        assert!(
+            validate_snapshot_config_against_persisted(&snapshot3, &persisted3, &vm_dir3).is_err(),
+            "symlinked leaf under vm_dir must be rejected"
+        );
+    }
+
+    #[test]
+    fn malformed_paths_and_symlinked_vm_dir_ancestor_are_rejected() {
+        let (_dir, vm_dir) = config_vm_fixture();
+        let persisted = base_persisted(&vm_dir);
+        let snapshot = full_ch_default_config(&vm_dir);
+
+        for bad_path in [
+            format!("{}/../escape", vm_dir.display()),
+            format!("{}//double", vm_dir.display()),
+            format!("{}/./dot", vm_dir.display()),
+            format!("{}/back\\slash", vm_dir.display()),
+            format!("{}/trailing/", vm_dir.display()),
+            format!("{}/nul\0byte", vm_dir.display()),
+            format!("{}/{}", vm_dir.display(), "a".repeat(4096)),
+            "relative/path".to_string(),
+        ] {
+            let mut bad_persisted = persisted.clone();
+            bad_persisted["disks"] = json!([{ "path": bad_path }]);
+            let mut bad_snapshot = snapshot.clone();
+            bad_snapshot["disks"] = json!([{ "path": bad_path }]);
+            assert!(
+                validate_snapshot_config_against_persisted(&bad_snapshot, &bad_persisted, &vm_dir)
+                    .is_err(),
+                "bad path {bad_path:?} must be rejected"
+            );
+        }
+
+        // A vm_dir reached through a symlinked ancestor must fail closed.
+        let dir = real_temp_dir();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let real_root = base.join("real-root");
+        let vm_dir_real = real_root.join("vms").join("vm-1");
+        fs::create_dir_all(&vm_dir_real).unwrap();
+        let link_root = base.join("link-root");
+        symlink(&real_root, &link_root).unwrap();
+        let vm_dir_link = link_root.join("vms").join("vm-1");
+        let persisted = base_persisted(&vm_dir_real);
+        let snapshot = full_ch_default_config(&vm_dir_real);
+        assert!(
+            validate_snapshot_config_against_persisted(&snapshot, &persisted, &vm_dir_link)
+                .is_err(),
+            "symlinked vm_dir ancestor must be rejected"
+        );
+    }
+
+    fn assert_schema_patch(
+        vm_dir: &Path,
+        name: &str,
+        expect_ok: bool,
+        patch: &dyn Fn(&mut serde_json::Value),
+    ) {
+        let mut persisted = base_persisted(vm_dir);
+        let mut snapshot = full_ch_default_config(vm_dir);
+        patch(&mut persisted);
+        patch(&mut snapshot);
+        let result = validate_snapshot_config_against_persisted(&snapshot, &persisted, vm_dir);
+        assert_eq!(result.is_ok(), expect_ok, "{name}: result={result:?}");
+    }
+
+    #[test]
+    fn ch_v53_schema_types_ranges_and_cross_field_checks_are_enforced() {
+        let (_dir, vm_dir) = config_vm_fixture();
+        let check = |name: &str, expect_ok: bool, patch: &dyn Fn(&mut serde_json::Value)| {
+            assert_schema_patch(&vm_dir, name, expect_ok, patch);
+        };
+
+        // CPUs: u32 boot/max, CH v53 max cap, topology u16 and cross-field
+        // constraints, plus typed affinity/max_phys_bits fields.
+        check("cpu boot exceeds max", false, &|v| {
+            v["cpus"]["boot_vcpus"] = json!(2);
+            v["cpus"]["max_vcpus"] = json!(1);
+        });
+        check("cpu max exceeds 8192 cap", false, &|v| {
+            v["cpus"]["max_vcpus"] = json!(8193);
+        });
+        check("cpu max 8192 with topology", true, &|v| {
+            v["cpus"]["max_vcpus"] = json!(8192);
+            v["cpus"]["topology"] = json!({
+                "threads_per_core": 1,
+                "cores_per_die": 8192,
+                "dies_per_package": 1,
+                "packages": 1
+            });
+        });
+        check("cpu boot/max u32 overflow", false, &|v| {
+            v["cpus"]["boot_vcpus"] = json!(4_294_967_296u64);
+            v["cpus"]["max_vcpus"] = json!(4_294_967_296u64);
+        });
+        check("cpu topology zero part", false, &|v| {
+            v["cpus"]["topology"]["cores_per_die"] = json!(0);
+        });
+        check("cpu topology u16 overflow", false, &|v| {
+            v["cpus"]["topology"]["threads_per_core"] = json!(65536);
+        });
+        check("cpu topology product mismatch", false, &|v| {
+            v["cpus"]["max_vcpus"] = json!(2);
+        });
+        #[cfg(target_arch = "x86_64")]
+        check("cpu x86 threads_per_core > 2", false, &|v| {
+            v["cpus"]["topology"]["threads_per_core"] = json!(3);
+            v["cpus"]["topology"]["cores_per_die"] = json!(1);
+            v["cpus"]["max_vcpus"] = json!(3);
+            v["cpus"]["boot_vcpus"] = json!(1);
+        });
+        check("cpu max_phys_bits u8 overflow", false, &|v| {
+            v["cpus"]["max_phys_bits"] = json!(256);
+        });
+        check("cpu affinity vcpu u32 overflow", false, &|v| {
+            v["cpus"]["affinity"] = json!([{ "vcpu": 4_294_967_296u64, "host_cpus": [0] }]);
+        });
+        check("cpu affinity negative host cpu", false, &|v| {
+            v["cpus"]["affinity"] = json!([{ "vcpu": 0, "host_cpus": [-1] }]);
+        });
+        check("cpu affinity valid", true, &|v| {
+            v["cpus"]["affinity"] = json!([{ "vcpu": 0, "host_cpus": [0, 1, 3] }]);
+        });
+
+        // Memory: singular hugepage_size, hugepages dependency, power-of-two,
+        // shared/mergeable exclusivity, typed fields.
+        check("memory plural hugepages_size key", false, &|v| {
+            v["memory"]["hugepages_size"] = json!(2_097_152);
+        });
+        check("memory hugepage_size without hugepages", false, &|v| {
+            v["memory"]["hugepage_size"] = json!(2_097_152);
+        });
+        check("memory hugepage_size not power of two", false, &|v| {
+            v["memory"]["hugepages"] = json!(true);
+            v["memory"]["hugepage_size"] = json!(3_145_728);
+        });
+        check("memory hugepages with valid hugepage_size", true, &|v| {
+            v["memory"]["hugepages"] = json!(true);
+            v["memory"]["hugepage_size"] = json!(2_097_152);
+        });
+        check("memory shared and mergeable", false, &|v| {
+            v["memory"]["shared"] = json!(true);
+            v["memory"]["mergeable"] = json!(true);
+        });
+        check("memory invalid hotplug_method", false, &|v| {
+            v["memory"]["hotplug_method"] = json!("Bogus");
+        });
+        check("memory negative size", false, &|v| {
+            v["memory"]["size"] = json!(-1);
+        });
+
+        // Payload: exactly one boot item; firmware + cmdline/initramfs is
+        // rejected fail-closed instead of accepting CH's cleared mutation.
+        check("payload firmware alone", true, &|v| {
+            v["payload"] = json!({ "firmware": "/firmware" });
+        });
+        check("payload firmware plus cmdline", false, &|v| {
+            v["payload"] = json!({ "firmware": "/firmware", "cmdline": "console=ttyS0" });
+        });
+        check("payload firmware plus initramfs", false, &|v| {
+            v["payload"] = json!({ "firmware": "/firmware", "initramfs": "/initrd" });
+        });
+        check("payload firmware and kernel", false, &|v| {
+            v["payload"] = json!({ "firmware": "/firmware", "kernel": "/kernel" });
+        });
+        check("payload missing boot item", false, &|v| {
+            v["payload"] = json!({});
+        });
+        check("payload null", false, &|v| {
+            v["payload"] = serde_json::Value::Null;
+        });
+        check("payload kernel with cmdline and initramfs", true, &|v| {
+            v["payload"]["cmdline"] = json!("console=ttyS0");
+            v["payload"]["initramfs"] = json!("/initrd");
+        });
+
+        // Platform: segment bounds, iommu segment range, address width, fd
+        // dependency, and boolean typing.
+        check("platform zero pci segments", false, &|v| {
+            v["platform"] = json!({ "num_pci_segments": 0 });
+        });
+        check("platform too many pci segments", false, &|v| {
+            v["platform"] = json!({ "num_pci_segments": 97 });
+        });
+        check("platform 96 pci segments", true, &|v| {
+            v["platform"] = json!({ "num_pci_segments": 96 });
+        });
+        check("platform iommu segment out of range", false, &|v| {
+            v["platform"] = json!({ "num_pci_segments": 2, "iommu_segments": [2] });
+        });
+        check("platform iommu segment valid", true, &|v| {
+            v["platform"] = json!({ "num_pci_segments": 2, "iommu_segments": [1] });
+        });
+        check("platform iommu width > 64", false, &|v| {
+            v["platform"] = json!({ "iommu_address_width_bits": 65 });
+        });
+        check("platform iommu width u8 overflow", false, &|v| {
+            v["platform"] = json!({ "iommu_address_width_bits": 256 });
+        });
+        check("platform iommufd_fd without iommufd", false, &|v| {
+            v["platform"] = json!({ "iommufd_fd": 5 });
+        });
+        check("platform iommufd_fd with iommufd", true, &|v| {
+            v["platform"] = json!({ "iommufd": true, "iommufd_fd": 5 });
+        });
+        check("platform iommufd_fd i32 overflow", false, &|v| {
+            v["platform"] = json!({ "iommufd": true, "iommufd_fd": 2_147_483_648u64 });
+        });
+        check("platform vfio_p2p_dma non-bool", false, &|v| {
+            v["platform"] = json!({ "vfio_p2p_dma": "yes" });
+        });
+        check("platform tdx non-bool", false, &|v| {
+            v["platform"] = json!({ "tdx": 1 });
+        });
+        check("platform sev_snp non-bool", false, &|v| {
+            v["platform"] = json!({ "sev_snp": "yes" });
+        });
+        check(
+            "platform iommu segment 0 rejects default rng/console",
+            false,
+            &|v| {
+                v["platform"] = json!({ "iommu_segments": [0] });
+            },
+        );
+
+        // Console and RNG PCI common validation.
+        check("console pci_device_id 0", false, &|v| {
+            v["console"] = json!({ "mode": "Off", "pci_device_id": 0 });
+        });
+        check("console pci_device_id 32", false, &|v| {
+            v["console"] = json!({ "mode": "Off", "pci_device_id": 32 });
+        });
+        check("console pci_segment out of range", false, &|v| {
+            v["console"] = json!({ "mode": "Off", "pci_segment": 1 });
+        });
+        check("console iommu segment without iommu", false, &|v| {
+            v["platform"] = json!({ "num_pci_segments": 2, "iommu_segments": [1] });
+            v["console"] = json!({ "mode": "Off", "pci_segment": 1 });
+        });
+        check("console iommu segment with iommu", true, &|v| {
+            v["platform"] = json!({ "num_pci_segments": 2, "iommu_segments": [1] });
+            v["console"] = json!({ "mode": "Off", "pci_segment": 1, "iommu": true });
+        });
+        check("rng pci_device_id 0", false, &|v| {
+            v["rng"] = json!({ "src": "/dev/urandom", "pci_device_id": 0 });
+        });
+        check("rng missing src", false, &|v| {
+            v["rng"] = json!({ "pci_segment": 0 });
+        });
+    }
+
+    #[test]
+    fn vsock_cid_and_pci_checks_match_ch_v53() {
+        let (_dir, vm_dir) = config_vm_fixture();
+        let socket = vm_dir.join("vsock.sock").to_string_lossy().into_owned();
+        let check = |name: &str, expect_ok: bool, patch: &dyn Fn(&mut serde_json::Value)| {
+            let _ = &socket;
+            assert_schema_patch(&vm_dir, name, expect_ok, patch);
+        };
+        check("vsock cid 3 valid", true, &|v| {
+            v["vsock"] = json!({ "cid": 3, "socket": socket });
+        });
+        for cid in [0u32, 1, 2, u32::MAX] {
+            check(&format!("vsock reserved cid {cid}"), false, &|v| {
+                v["vsock"] = json!({ "cid": cid, "socket": socket });
+            });
+        }
+        check("vsock cid u32 overflow", false, &|v| {
+            v["vsock"] = json!({ "cid": 4_294_967_296u64, "socket": socket });
+        });
+        check("vsock missing socket", false, &|v| {
+            v["vsock"] = json!({ "cid": 3 });
+        });
+        check("vsock null socket", false, &|v| {
+            v["vsock"] = json!({ "cid": 3, "socket": null });
+        });
+        check("vsock pci_device_id 0", false, &|v| {
+            v["vsock"] = json!({ "cid": 3, "socket": socket, "pci_device_id": 0 });
+        });
+        check("vsock pci_segment out of range", false, &|v| {
+            v["vsock"] = json!({ "cid": 3, "socket": socket, "pci_segment": 1 });
+        });
+    }
+
+    #[test]
+    fn disk_schema_and_cross_field_checks_match_ch_v53() {
+        let (_dir, vm_dir) = config_vm_fixture();
+        let check = |name: &str, expect_ok: bool, patch: &dyn Fn(&mut serde_json::Value)| {
+            assert_schema_patch(&vm_dir, name, expect_ok, patch);
+        };
+
+        check("disk path baseline", true, &|v| {
+            v["disks"] = json!([{ "path": "/disk.img" }]);
+        });
+        check("disk path and vhost socket", false, &|v| {
+            v["disks"] = json!([{ "path": "/disk.img", "vhost_socket": "/vhost.sock" }]);
+        });
+        check("disk path with null vhost socket", true, &|v| {
+            v["disks"] = json!([{ "path": "/disk.img", "vhost_socket": null }]);
+        });
+        check("disk missing path", false, &|v| {
+            v["disks"] = json!([{}]);
+        });
+        check("disk vhost socket without vhost_user", false, &|v| {
+            v["disks"] = json!([{ "vhost_socket": "/vhost.sock" }]);
+        });
+        check("disk vhost_user missing socket", false, &|v| {
+            v["memory"]["shared"] = json!(true);
+            v["disks"] = json!([{ "vhost_user": true }]);
+        });
+        check("disk vhost_user with path and socket", false, &|v| {
+            v["memory"]["shared"] = json!(true);
+            v["disks"] = json!([{
+                "path": "/disk.img",
+                "vhost_user": true,
+                "vhost_socket": "/vhost.sock"
+            }]);
+        });
+        check("disk vhost_user requires shared memory", false, &|v| {
+            v["disks"] = json!([{
+                "vhost_user": true,
+                "vhost_socket": "/vhost.sock"
+            }]);
+        });
+        check("disk vhost_user with shared memory", true, &|v| {
+            v["memory"]["shared"] = json!(true);
+            v["disks"] = json!([{
+                "vhost_user": true,
+                "vhost_socket": "/vhost.sock"
+            }]);
+        });
+        check("disk vhost_user with hugepage memory", true, &|v| {
+            v["memory"]["hugepages"] = json!(true);
+            v["disks"] = json!([{
+                "vhost_user": true,
+                "vhost_socket": "/vhost.sock"
+            }]);
+        });
+        check("disk vhost_user rejects iommu", false, &|v| {
+            v["memory"]["shared"] = json!(true);
+            v["disks"] = json!([{
+                "vhost_user": true,
+                "vhost_socket": "/vhost.sock",
+                "iommu": true
+            }]);
+        });
+        check(
+            "disk vhost_user rejects rate limiter presence",
+            false,
+            &|v| {
+                v["memory"]["shared"] = json!(true);
+                v["disks"] = json!([{
+                    "vhost_user": true,
+                    "vhost_socket": "/vhost.sock",
+                    "rate_limiter_config": {}
+                }]);
+            },
+        );
+        check("disk vhost_user allows null rate limiter", true, &|v| {
+            v["memory"]["shared"] = json!(true);
+            v["disks"] = json!([{
+                "vhost_user": true,
+                "vhost_socket": "/vhost.sock",
+                "rate_limiter_config": null
+            }]);
+        });
+        check("disk non-vhost rate_limit_group unsupported", false, &|v| {
+            v["disks"] = json!([{ "path": "/disk.img", "rate_limit_group": "group0" }]);
+        });
+        check("disk num_queues exceeds boot_vcpus", false, &|v| {
+            v["disks"] = json!([{ "path": "/disk.img", "num_queues": 2 }]);
+        });
+        check("disk non-power-of-two queue_size", false, &|v| {
+            v["disks"] = json!([{ "path": "/disk.img", "queue_size": 3 }]);
+        });
+        check("disk zero queue_size", false, &|v| {
+            v["disks"] = json!([{ "path": "/disk.img", "queue_size": 0 }]);
+        });
+        check("disk minimum block queue_size", false, &|v| {
+            v["disks"] = json!([{ "path": "/disk.img", "queue_size": 2 }]);
+        });
+        check("disk queue_size u16 overflow", false, &|v| {
+            v["disks"] = json!([{ "path": "/disk.img", "queue_size": 65536 }]);
+        });
+        check("disk valid queue_size", true, &|v| {
+            v["disks"] = json!([{ "path": "/disk.img", "queue_size": 4 }]);
+        });
+        check("disk serial 20 bytes", true, &|v| {
+            v["disks"] = json!([{ "path": "/disk.img", "serial": "12345678901234567890" }]);
+        });
+        check("disk serial 21 bytes", false, &|v| {
+            v["disks"] = json!([{ "path": "/disk.img", "serial": "123456789012345678901" }]);
+        });
+        check("disk invalid image_type", false, &|v| {
+            v["disks"] = json!([{ "path": "/disk.img", "image_type": "Bogus" }]);
+        });
+        check("disk FixedVhd image_type", true, &|v| {
+            v["disks"] = json!([{ "path": "/disk.img", "image_type": "FixedVhd" }]);
+        });
+        check("disk invalid lock_granularity", false, &|v| {
+            v["disks"] = json!([{ "path": "/disk.img", "lock_granularity": "Sector" }]);
+        });
+        check("disk Full lock_granularity", true, &|v| {
+            v["disks"] = json!([{ "path": "/disk.img", "lock_granularity": "Full" }]);
+        });
+        check("disk pci_device_id 0", false, &|v| {
+            v["disks"] = json!([{ "path": "/disk.img", "pci_device_id": 0 }]);
+        });
+        check("disk pci_device_id 32", false, &|v| {
+            v["disks"] = json!([{ "path": "/disk.img", "pci_device_id": 32 }]);
+        });
+        check("disk pci_device_id 31", true, &|v| {
+            v["disks"] = json!([{ "path": "/disk.img", "pci_device_id": 31 }]);
+        });
+        check("disk pci segment out of range", false, &|v| {
+            v["disks"] = json!([{ "path": "/disk.img", "pci_segment": 1 }]);
+        });
+        check("disk pci segment valid on second segment", true, &|v| {
+            v["platform"] = json!({ "num_pci_segments": 2 });
+            v["disks"] = json!([{ "path": "/disk.img", "pci_segment": 1 }]);
+        });
+        check("disk iommu segment without iommu", false, &|v| {
+            v["platform"] = json!({ "num_pci_segments": 2, "iommu_segments": [1] });
+            v["disks"] = json!([{ "path": "/disk.img", "pci_segment": 1 }]);
+        });
+        check("disk iommu segment with iommu", true, &|v| {
+            v["platform"] = json!({ "num_pci_segments": 2, "iommu_segments": [1] });
+            v["disks"] = json!([{ "path": "/disk.img", "pci_segment": 1, "iommu": true }]);
+        });
+        check(
+            "disk queue_affinity queue_index u16 overflow",
+            false,
+            &|v| {
+                v["disks"] = json!([{
+                    "path": "/disk.img",
+                    "queue_affinity": [{ "queue_index": 65536, "host_cpus": [0] }]
+                }]);
+            },
+        );
+        check("disk queue_affinity valid", true, &|v| {
+            v["disks"] = json!([{
+                "path": "/disk.img",
+                "queue_affinity": [{ "queue_index": 0, "host_cpus": [0] }]
+            }]);
+        });
+        check("disk token bucket missing refill_time", false, &|v| {
+            v["disks"] = json!([{
+                "path": "/disk.img",
+                "rate_limiter_config": { "bandwidth": { "size": 1 } }
+            }]);
+        });
+        check("disk valid rate limiter", true, &|v| {
+            v["disks"] = json!([{
+                "path": "/disk.img",
+                "rate_limiter_config": {
+                    "bandwidth": { "size": 1, "one_time_burst": null, "refill_time": 1 }
+                }
+            }]);
+        });
+    }
+
+    #[test]
+    fn net_schema_and_cross_field_checks_match_ch_v53() {
+        let (_dir, vm_dir) = config_vm_fixture();
+        let check = |name: &str, expect_ok: bool, patch: &dyn Fn(&mut serde_json::Value)| {
+            assert_schema_patch(&vm_dir, name, expect_ok, patch);
+        };
+        let nic = || json!({ "tap": "tap0", "mac": "02:00:00:00:00:01" });
+
+        check("net baseline", true, &|v| {
+            v["net"] = json!([nic()]);
+        });
+        check("net non-null empty fds rejected", false, &|v| {
+            v["net"] = json!([{ "tap": "tap0", "mac": "02:00:00:00:00:01", "fds": [] }]);
+        });
+        check("net non-null fds rejected", false, &|v| {
+            v["net"] = json!([{ "tap": "tap0", "mac": "02:00:00:00:00:01", "fds": [3, 4] }]);
+        });
+        check("net null fds accepted", true, &|v| {
+            v["net"] = json!([{ "tap": "tap0", "mac": "02:00:00:00:00:01", "fds": null }]);
+        });
+        check("net num_queues below 2", false, &|v| {
+            v["net"] = json!([{ "tap": "tap0", "mac": "02:00:00:00:00:01", "num_queues": 1 }]);
+        });
+        check("net num_queues/2 exceeds boot_vcpus", false, &|v| {
+            v["net"] = json!([{ "tap": "tap0", "mac": "02:00:00:00:00:01", "num_queues": 4 }]);
+        });
+        check("net queue_size non-power-of-two", false, &|v| {
+            v["net"] = json!([{ "tap": "tap0", "mac": "02:00:00:00:00:01", "queue_size": 3 }]);
+        });
+        check("net queue_size zero", false, &|v| {
+            v["net"] = json!([{ "tap": "tap0", "mac": "02:00:00:00:00:01", "queue_size": 0 }]);
+        });
+        check("net queue_size u16 overflow", false, &|v| {
+            v["net"] = json!([{ "tap": "tap0", "mac": "02:00:00:00:00:01", "queue_size": 65536 }]);
+        });
+        check("net queue_size valid", true, &|v| {
+            v["net"] = json!([{ "tap": "tap0", "mac": "02:00:00:00:00:01", "queue_size": 4 }]);
+        });
+        check("net mtu too small", false, &|v| {
+            v["net"] = json!([{ "tap": "tap0", "mac": "02:00:00:00:00:01", "mtu": 1279 }]);
+        });
+        check("net mtu minimum", true, &|v| {
+            v["net"] = json!([{ "tap": "tap0", "mac": "02:00:00:00:00:01", "mtu": 1280 }]);
+        });
+        check("net mtu u16 overflow", false, &|v| {
+            v["net"] = json!([{ "tap": "tap0", "mac": "02:00:00:00:00:01", "mtu": 65536 }]);
+        });
+        check("net csum off with tso/ufo on", false, &|v| {
+            v["net"] = json!([{
+                "tap": "tap0",
+                "mac": "02:00:00:00:00:01",
+                "offload_csum": false
+            }]);
+        });
+        check("net all offloads disabled", true, &|v| {
+            v["net"] = json!([{
+                "tap": "tap0",
+                "mac": "02:00:00:00:00:01",
+                "offload_csum": false,
+                "offload_tso": false,
+                "offload_ufo": false
+            }]);
+        });
+        check("net ip without mask", false, &|v| {
+            v["net"] = json!([{
+                "tap": "tap0",
+                "mac": "02:00:00:00:00:01",
+                "ip": "192.168.1.10"
+            }]);
+        });
+        check("net mask without ip", false, &|v| {
+            v["net"] = json!([{
+                "tap": "tap0",
+                "mac": "02:00:00:00:00:01",
+                "mask": "255.255.255.0"
+            }]);
+        });
+        check("net ip and mask valid", true, &|v| {
+            v["net"] = json!([{
+                "tap": "tap0",
+                "mac": "02:00:00:00:00:01",
+                "ip": "192.168.1.10",
+                "mask": "255.255.255.0"
+            }]);
+        });
+        check("net malformed ip", false, &|v| {
+            v["net"] = json!([{
+                "tap": "tap0",
+                "mac": "02:00:00:00:00:01",
+                "ip": "192.168.1.999",
+                "mask": "255.255.255.0"
+            }]);
+        });
+        check("net invalid vhost_mode", false, &|v| {
+            v["net"] = json!([{
+                "tap": "tap0",
+                "mac": "02:00:00:00:00:01",
+                "vhost_mode": "Peer"
+            }]);
+        });
+        check("net vhost_mode Server", true, &|v| {
+            v["net"] = json!([{
+                "tap": "tap0",
+                "mac": "02:00:00:00:00:01",
+                "vhost_mode": "Server"
+            }]);
+        });
+        check("net vhost_user missing socket", false, &|v| {
+            v["memory"]["shared"] = json!(true);
+            v["net"] = json!([{
+                "tap": "tap0",
+                "mac": "02:00:00:00:00:01",
+                "vhost_user": true
+            }]);
+        });
+        check("net vhost_user requires shared memory", false, &|v| {
+            v["net"] = json!([{
+                "tap": "tap0",
+                "mac": "02:00:00:00:00:01",
+                "vhost_user": true,
+                "vhost_socket": "/vhost.sock"
+            }]);
+        });
+        check("net vhost_user with shared memory", true, &|v| {
+            v["memory"]["shared"] = json!(true);
+            v["net"] = json!([{
+                "tap": "tap0",
+                "mac": "02:00:00:00:00:01",
+                "vhost_user": true,
+                "vhost_socket": "/vhost.sock"
+            }]);
+        });
+        check("net vhost_user rejects iommu", false, &|v| {
+            v["memory"]["shared"] = json!(true);
+            v["net"] = json!([{
+                "tap": "tap0",
+                "mac": "02:00:00:00:00:01",
+                "vhost_user": true,
+                "vhost_socket": "/vhost.sock",
+                "iommu": true
+            }]);
+        });
+        check(
+            "net vhost_user rejects rate limiter presence",
+            false,
+            &|v| {
+                v["memory"]["shared"] = json!(true);
+                v["net"] = json!([{
+                    "tap": "tap0",
+                    "mac": "02:00:00:00:00:01",
+                    "vhost_user": true,
+                    "vhost_socket": "/vhost.sock",
+                    "rate_limiter_config": {}
+                }]);
+            },
+        );
+        check("net vhost_user allows null rate limiter", true, &|v| {
+            v["memory"]["shared"] = json!(true);
+            v["net"] = json!([{
+                "tap": "tap0",
+                "mac": "02:00:00:00:00:01",
+                "vhost_user": true,
+                "vhost_socket": "/vhost.sock",
+                "rate_limiter_config": null
+            }]);
+        });
+        check("net pci_device_id 0", false, &|v| {
+            v["net"] = json!([{
+                "tap": "tap0",
+                "mac": "02:00:00:00:00:01",
+                "pci_device_id": 0
+            }]);
+        });
+        check("net pci segment out of range", false, &|v| {
+            v["net"] = json!([{
+                "tap": "tap0",
+                "mac": "02:00:00:00:00:01",
+                "pci_segment": 1
+            }]);
+        });
+    }
+
+    #[test]
+    fn disk_live_image_type_and_backing_files_reconciliation_is_conservative() {
+        let (_dir, vm_dir) = config_vm_fixture();
+        let disk = |image_type: Option<&str>, backing_files: Option<bool>| {
+            let mut disk = json!({ "id": "disk0", "path": "/disk.img" });
+            if let Some(image_type) = image_type {
+                disk["image_type"] = json!(image_type);
+            }
+            if let Some(backing_files) = backing_files {
+                disk["backing_files"] = json!(backing_files);
+            }
+            disk
+        };
+        let vhost_disk = |image_type: Option<&str>| {
+            let mut disk = json!({
+                "id": "vhost0",
+                "vhost_user": true,
+                "vhost_socket": "/vhost.sock"
+            });
+            if let Some(image_type) = image_type {
+                disk["image_type"] = json!(image_type);
+            }
+            disk
+        };
+        let check = |name: &str,
+                     expect_ok: bool,
+                     persisted_disk: serde_json::Value,
+                     snapshot_disk: serde_json::Value,
+                     shared_memory: bool| {
+            let mut persisted = base_persisted(&vm_dir);
+            let mut snapshot = full_ch_default_config(&vm_dir);
+            if shared_memory {
+                persisted["memory"]["shared"] = json!(true);
+                snapshot["memory"]["shared"] = json!(true);
+            }
+            persisted["disks"] = serde_json::Value::Array(vec![persisted_disk]);
+            snapshot["disks"] = serde_json::Value::Array(vec![snapshot_disk]);
+            let result = validate_snapshot_config_against_persisted(&snapshot, &persisted, &vm_dir);
+            assert_eq!(result.is_ok(), expect_ok, "{name}: result={result:?}");
+        };
+
+        check(
+            "absent image_type matches absent",
+            true,
+            disk(None, None),
+            disk(None, None),
+            false,
+        );
+        check(
+            "absent image_type reconciles Raw",
+            true,
+            disk(None, None),
+            disk(Some("Raw"), None),
+            false,
+        );
+        check(
+            "absent image_type reconciles Qcow2",
+            true,
+            disk(None, None),
+            disk(Some("Qcow2"), None),
+            false,
+        );
+        check(
+            "absent image_type backing true reconciles Qcow2 backing false",
+            true,
+            disk(None, Some(true)),
+            disk(Some("Qcow2"), Some(false)),
+            false,
+        );
+        check(
+            "absent image_type backing true rejects snapshot Qcow2 backing true",
+            false,
+            disk(None, Some(true)),
+            disk(Some("Qcow2"), Some(true)),
+            false,
+        );
+        check(
+            "absent image_type backing false rejects snapshot Qcow2 backing true",
+            false,
+            disk(None, Some(false)),
+            disk(Some("Qcow2"), Some(true)),
+            false,
+        );
+        check(
+            "absent image_type backing true reconciles Raw backing true",
+            true,
+            disk(None, Some(true)),
+            disk(Some("Raw"), Some(true)),
+            false,
+        );
+        check(
+            "absent image_type backing false rejects snapshot Raw backing true",
+            false,
+            disk(None, Some(false)),
+            disk(Some("Raw"), Some(true)),
+            false,
+        );
+        check(
+            "explicit Raw matches Raw",
+            true,
+            disk(Some("Raw"), None),
+            disk(Some("Raw"), None),
+            false,
+        );
+        check(
+            "explicit Raw rejects Qcow2",
+            false,
+            disk(Some("Raw"), None),
+            disk(Some("Qcow2"), None),
+            false,
+        );
+        check(
+            "explicit Raw rejects absent snapshot type",
+            false,
+            disk(Some("Raw"), None),
+            disk(None, None),
+            false,
+        );
+        check(
+            "explicit Raw backing true matches same backing",
+            true,
+            disk(Some("Raw"), Some(true)),
+            disk(Some("Raw"), Some(true)),
+            false,
+        );
+        check(
+            "explicit Qcow2 backing true matches same backing",
+            true,
+            disk(Some("Qcow2"), Some(true)),
+            disk(Some("Qcow2"), Some(true)),
+            false,
+        );
+        check(
+            "explicit Qcow2 backing true rejects snapshot cleared backing",
+            false,
+            disk(Some("Qcow2"), Some(true)),
+            disk(Some("Qcow2"), Some(false)),
+            false,
+        );
+        check(
+            "vhost_user disk never synthesizes image_type",
+            false,
+            vhost_disk(None),
+            vhost_disk(Some("Raw")),
+            true,
+        );
+        check(
+            "vhost_user disk absent image_type matches absent",
+            true,
+            vhost_disk(None),
+            vhost_disk(None),
+            true,
+        );
+    }
+
+    #[test]
+    fn live_snapshot_mutations_reconcile_auto_ids_and_host_mac() {
+        let (_dir, vm_dir) = config_vm_fixture();
+        let mut persisted = base_persisted(&vm_dir);
+        persisted["disks"] = json!([{ "path": "/disk.img" }]);
+        persisted["net"] = json!([{ "tap": "tap0", "mac": "02:00:00:00:00:01" }]);
+        let mut snapshot = full_ch_default_config(&vm_dir);
+        snapshot["disks"] = json!([{ "path": "/disk.img", "id": "_disk0" }]);
+        snapshot["net"] = json!([{
+            "tap": "tap0",
+            "mac": "02:00:00:00:00:01",
+            "id": "_net1",
+            "host_mac": "02:00:00:00:00:aa"
+        }]);
+        assert_eq!(
+            validate_snapshot_config_against_persisted(&snapshot, &persisted, &vm_dir),
+            Ok(())
+        );
+
+        // The shared device-id counter means the auto net id is _net1 after
+        // _disk0, not _net0.
+        let mut wrong_auto_id = snapshot.clone();
+        wrong_auto_id["net"][0]["id"] = json!("_net0");
+        assert!(
+            validate_snapshot_config_against_persisted(&wrong_auto_id, &persisted, &vm_dir)
+                .is_err()
+        );
+
+        // An explicit persisted host_mac stays exact-match.
+        let mut explicit_host = persisted.clone();
+        explicit_host["net"][0]["host_mac"] = json!("02:00:00:00:00:bb");
+        assert!(
+            validate_snapshot_config_against_persisted(&snapshot, &explicit_host, &vm_dir).is_err()
+        );
+
+        // vhost-user interfaces never synthesize host_mac.
+        let mut vhost_persisted = base_persisted(&vm_dir);
+        vhost_persisted["memory"]["shared"] = json!(true);
+        vhost_persisted["net"] = json!([{
+            "id": "net0",
+            "tap": "tap0",
+            "mac": "02:00:00:00:00:01",
+            "vhost_user": true,
+            "vhost_socket": "/vhost.sock"
+        }]);
+        let mut vhost_snapshot = full_ch_default_config(&vm_dir);
+        vhost_snapshot["memory"]["shared"] = json!(true);
+        vhost_snapshot["net"] = json!([{
+            "id": "net0",
+            "tap": "tap0",
+            "mac": "02:00:00:00:00:01",
+            "vhost_user": true,
+            "vhost_socket": "/vhost.sock",
+            "host_mac": "02:00:00:00:00:aa"
+        }]);
+        assert!(validate_snapshot_config_against_persisted(
+            &vhost_snapshot,
+            &vhost_persisted,
+            &vm_dir
+        )
+        .is_err());
+    }
+    #[test]
+    fn confined_vm_dir_removes_only_confined_real_sockets() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let vm_dir = base.join("vms").join("vm-1");
+        let nested = vm_dir.join("custom").join("run");
+        fs::create_dir_all(&nested).unwrap();
+        let api_socket = vm_dir.join("vm.sock");
+        let serial_socket = nested.join("serial.sock");
+        drop(std::os::unix::net::UnixListener::bind(&api_socket).unwrap());
+        drop(std::os::unix::net::UnixListener::bind(&serial_socket).unwrap());
+        let regular_socket_path = vm_dir.join("regular.sock");
+        fs::write(&regular_socket_path, b"regular-preserved").unwrap();
+        let outside_dir = base.join("outside");
+        fs::create_dir_all(&outside_dir).unwrap();
+        let outside_socket = outside_dir.join("outside.sock");
+        drop(std::os::unix::net::UnixListener::bind(&outside_socket).unwrap());
+        let outside_regular = base.join("outside-regular.sock");
+        fs::write(&outside_regular, b"outside-preserved").unwrap();
+        let link_leaf = vm_dir.join("link.sock");
+        symlink(&outside_regular, &link_leaf).unwrap();
+        let link_dir = vm_dir.join("linkdir");
+        symlink(&outside_dir, &link_dir).unwrap();
+
+        let vms_link = base.join("vms-link");
+        symlink(base.join("vms"), &vms_link).unwrap();
+        assert!(
+            ConfinedVmDir::open(&vms_link.join("vm-1")).is_err(),
+            "a symlinked ancestor must be rejected when pinning the vm dir"
+        );
+
+        let confined = ConfinedVmDir::open(&vm_dir).unwrap();
+        assert_eq!(confined.canonical_path(), vm_dir.as_path());
+        assert_eq!(
+            confined.remove_unix_socket(&api_socket).unwrap(),
+            ConfinedSocketCleanup::Removed
+        );
+        assert!(!api_socket.exists());
+        assert_eq!(
+            confined.remove_unix_socket(&serial_socket).unwrap(),
+            ConfinedSocketCleanup::Removed,
+            "nested custom sockets under the pinned vm dir must be removable"
+        );
+        assert!(!serial_socket.exists());
+        assert_eq!(
+            confined.remove_unix_socket(&regular_socket_path).unwrap(),
+            ConfinedSocketCleanup::NotSocket
+        );
+        assert_eq!(
+            fs::read(&regular_socket_path).unwrap(),
+            b"regular-preserved",
+            "cleanup must never unlink a regular file at a socket path"
+        );
+        assert_eq!(
+            confined
+                .remove_unix_socket(&vm_dir.join("missing.sock"))
+                .unwrap(),
+            ConfinedSocketCleanup::Missing
+        );
+        assert_eq!(
+            confined
+                .remove_unix_socket(&vm_dir.join("missing-dir").join("x.sock"))
+                .unwrap(),
+            ConfinedSocketCleanup::Missing
+        );
+        assert!(
+            confined.remove_unix_socket(&outside_socket).is_err(),
+            "a socket path outside the canonical vm dir must fail closed"
+        );
+        assert!(outside_socket.exists());
+        assert!(confined.remove_unix_socket(&outside_regular).is_err());
+        assert!(outside_regular.exists());
+        assert!(
+            confined.remove_unix_socket(&link_leaf).is_err(),
+            "a symlink leaf must fail closed, not be unlinked or followed"
+        );
+        assert!(link_leaf.exists());
+        assert_eq!(fs::read(&outside_regular).unwrap(), b"outside-preserved");
+        assert!(
+            confined
+                .remove_unix_socket(&link_dir.join("outside.sock"))
+                .is_err(),
+            "a symlink ancestor must fail closed"
+        );
+        assert!(outside_socket.exists());
+        assert!(confined
+            .remove_unix_socket(Path::new("relative.sock"))
+            .is_err());
+        assert!(confined.remove_unix_socket(&vm_dir).is_err());
+        assert!(confined
+            .remove_unix_socket(&base.join("vms").join("vm-1-other").join("x.sock"))
+            .is_err());
+    }
+
+    #[test]
+    fn confined_vm_dir_pidfile_io_is_bounded_nofollow_and_atomic() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = real_temp_dir();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let vm_dir = base.join("vms").join("vm-1");
+        fs::create_dir_all(&vm_dir).unwrap();
+        let confined = ConfinedVmDir::open(&vm_dir).unwrap();
+        let pid_path = vm_dir.join("ch.pid");
+        assert_eq!(confined.read_pid_file("ch.pid"), None);
+
+        confined.write_pid_file_atomic("ch.pid", 4242).unwrap();
+        assert_eq!(confined.read_pid_file("ch.pid"), Some(4242));
+        let mode = fs::symlink_metadata(&pid_path)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "pidfile must be private");
+
+        // A symlink leaf is never followed for reads; an atomic write must
+        // replace the symlink entry itself and leave its target untouched.
+        let target = base.join("pid-target");
+        fs::write(&target, b"9999").unwrap();
+        fs::remove_file(&pid_path).unwrap();
+        symlink(&target, &pid_path).unwrap();
+        assert_eq!(confined.read_pid_file("ch.pid"), None);
+        assert_eq!(fs::read(&target).unwrap(), b"9999");
+        confined.write_pid_file_atomic("ch.pid", 777).unwrap();
+        assert_eq!(confined.read_pid_file("ch.pid"), Some(777));
+        assert!(fs::symlink_metadata(&pid_path)
+            .unwrap()
+            .file_type()
+            .is_file());
+        assert_eq!(fs::read(&target).unwrap(), b"9999");
+
+        // Regular-file removal refuses a symlink leaf (target intact), then
+        // removes a genuine regular pidfile.
+        fs::remove_file(&pid_path).unwrap();
+        symlink(&target, &pid_path).unwrap();
+        confined.remove_regular_file_if_present("ch.pid").unwrap();
+        assert!(fs::symlink_metadata(&pid_path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read(&target).unwrap(), b"9999");
+        fs::remove_file(&pid_path).unwrap();
+        fs::write(&pid_path, b"1").unwrap();
+        confined.remove_regular_file_if_present("ch.pid").unwrap();
+        assert!(!pid_path.exists());
+        confined.remove_regular_file_if_present("ch.pid").unwrap();
+
+        // Reads are bounded: a pid followed by enough whitespace to parse
+        // under trim() is still rejected when the file exceeds the byte cap.
+        let oversized = format!("4242{}", " ".repeat(MAX_PID_FILE_BYTES as usize + 1));
+        fs::write(&pid_path, oversized).unwrap();
+        assert_eq!(confined.read_pid_file("ch.pid"), None);
+        fs::write(&pid_path, b"not-a-pid").unwrap();
+        assert_eq!(confined.read_pid_file("ch.pid"), None);
+        fs::remove_file(&pid_path).unwrap();
+        assert_eq!(confined.read_pid_file("ch.pid"), None);
+
+        let vms_link = base.join("vms-link");
+        symlink(base.join("vms"), &vms_link).unwrap();
+        assert!(
+            ConfinedVmDir::open(&vms_link.join("vm-1")).is_err(),
+            "symlinked pid directory ancestors must be rejected"
+        );
+    }
+
+    #[test]
+    fn stage_confined_snapshot_streams_memory_ranges_across_chunks() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let ctx = snapshot_ctx("vm-1");
+        let len = STAGE_COPY_CHUNK_BYTES * 2 + 123;
+        let memory: Vec<u8> = (0..len).map(|index| (index % 251) as u8).collect();
+        fs::write(ctx.snapshot.join(SNAPSHOT_MEMORY_RANGES_FILE), &memory).unwrap();
+
+        let inspected = inspect_confined_snapshot(&ctx.runtime, "vm-1", "snap-1").unwrap();
+        assert_eq!(inspected.config, base_persisted(&ctx.vm_dir));
+        let staged = stage_confined_snapshot(&ctx.runtime, "vm-1", "snap-1").unwrap();
+        assert_eq!(
+            fs::read(staged.staging_path.join(SNAPSHOT_MEMORY_RANGES_FILE)).unwrap(),
+            memory,
+            "streamed memory-ranges copy must match across chunk boundaries"
+        );
+        for (name, _max, _label) in SNAPSHOT_ARTIFACTS {
+            let mode = fs::symlink_metadata(staged.staging_path.join(name))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(
+                mode & 0o777,
+                0o400,
+                "staged {name} must be readable-only 0400"
+            );
+        }
+        let staging_path = staged.staging_path.clone();
+        staged.cleanup();
+        assert!(!staging_path.exists());
+
+        // A sparse file at the exact 256 MiB bound is accepted by metadata
+        // validation without buffering its contents.
+        let ctx = snapshot_ctx("vm-1");
+        let memory_file = File::create(ctx.snapshot.join(SNAPSHOT_MEMORY_RANGES_FILE)).unwrap();
+        memory_file
+            .set_len(MAX_SNAPSHOT_MEMORY_RANGES_BYTES)
+            .unwrap();
+        assert!(inspect_confined_snapshot(&ctx.runtime, "vm-1", "snap-1").is_ok());
+
+        // A multi-megabyte sparse memory-ranges streams through the fixed
+        // chunk buffer into an independent staged copy and cleans up.
+        let ctx = snapshot_ctx("vm-1");
+        let large_len = (STAGE_COPY_CHUNK_BYTES * 64) as u64;
+        let memory_path = ctx.snapshot.join(SNAPSHOT_MEMORY_RANGES_FILE);
+        let mut source = OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&memory_path)
+            .unwrap();
+        source.set_len(large_len).unwrap();
+        source.seek(SeekFrom::Start(0)).unwrap();
+        source.write_all(b"head-marker").unwrap();
+        source.seek(SeekFrom::Start(large_len - 11)).unwrap();
+        source.write_all(b"tail-marker").unwrap();
+        source.sync_all().unwrap();
+        let staged = stage_confined_snapshot(&ctx.runtime, "vm-1", "snap-1").unwrap();
+        let staged_memory = staged.staging_path.join(SNAPSHOT_MEMORY_RANGES_FILE);
+        assert_eq!(fs::metadata(&staged_memory).unwrap().len(), large_len);
+        let mut staged_file = File::open(&staged_memory).unwrap();
+        let mut head = [0u8; 11];
+        staged_file.read_exact(&mut head).unwrap();
+        assert_eq!(&head, b"head-marker");
+        staged_file.seek(SeekFrom::Start(large_len - 11)).unwrap();
+        let mut tail = [0u8; 11];
+        staged_file.read_exact(&mut tail).unwrap();
+        assert_eq!(&tail, b"tail-marker");
+        let staging_path = staged.staging_path.clone();
+        staged.cleanup();
+        assert!(!staging_path.exists());
+
+        // Oversized memory-ranges fails before leaving any staging dir behind.
+        let ctx = snapshot_ctx("vm-1");
+        let memory_file = File::create(ctx.snapshot.join(SNAPSHOT_MEMORY_RANGES_FILE)).unwrap();
+        memory_file
+            .set_len(MAX_SNAPSHOT_MEMORY_RANGES_BYTES + 1)
+            .unwrap();
+        assert!(stage_confined_snapshot(&ctx.runtime, "vm-1", "snap-1").is_err());
+        let leftovers: Vec<_> = fs::read_dir(&ctx.vm_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".restore-staging-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "rejected oversized memory-ranges must leave no staging dirs: {leftovers:?}"
+        );
+    }
+}

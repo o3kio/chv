@@ -134,7 +134,26 @@ impl ControlPlaneMutationService {
             ControlPlaneServiceError::NotFound(msg) => BffError::NotFound(msg),
             ControlPlaneServiceError::InvalidArgument(msg) => BffError::BadRequest(msg),
             ControlPlaneServiceError::Unauthorized(msg) => BffError::Unauthorized(msg),
+            ControlPlaneServiceError::PermissionDenied(msg) => BffError::Forbidden(msg),
             ControlPlaneServiceError::Conflict(msg) => BffError::Conflict(msg),
+            // A well-formed, authenticated mutation that fails a lifecycle
+            // precondition (missing/invalid authority or placement, missing
+            // desired-state row, VM power gate, malformed replay provenance)
+            // is a conflict with current server state (HTTP 409), never a
+            // masked internal error (HTTP 500). This matches the gRPC
+            // FAILED_PRECONDITION -> 409 contract and the BFF's typed error
+            // mapping for cluster mutations.
+            ControlPlaneServiceError::FailedPrecondition(msg) => BffError::Conflict(msg),
+            ControlPlaneServiceError::StaleGeneration { expected, received } => BffError::Conflict(
+                format!("stale generation: expected {expected}, received {received}"),
+            ),
+            ControlPlaneServiceError::NodeUnavailable(msg) => BffError::ClusterApi {
+                status: 503,
+                code: "NODE_UNAVAILABLE".to_string(),
+                message: msg,
+            },
+            ControlPlaneServiceError::LeaseRefused { message, .. } => BffError::Conflict(message),
+            ControlPlaneServiceError::Unsupported(msg) => BffError::NotImplemented(msg),
             ControlPlaneServiceError::ClusterApi {
                 status,
                 code,
@@ -1285,9 +1304,17 @@ impl ControlPlaneMutationService {
         &self,
         vm_id: String,
         source: String,
+        expected_generation: Option<u64>,
         requested_by: String,
         audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
     ) -> Result<MutateVmResponse, BffError> {
+        if let Some(expected) = expected_generation {
+            if i64::try_from(expected).is_err() {
+                return Err(BffError::BadRequest(format!(
+                    "expected_generation {expected} must fit in a signed 64-bit integer"
+                )));
+            }
+        }
         let mut insert = None;
         let coupling = build_coupling(audit, &mut insert);
         let node_id =
@@ -1308,6 +1335,7 @@ impl ControlPlaneMutationService {
                     node_id: node_id.clone(),
                     vm_id: vm_id.clone(),
                     source,
+                    expected_generation: expected_generation.unwrap_or(0),
                 },
                 coupling.as_ref(),
             )
@@ -1576,9 +1604,10 @@ impl MutationService for ControlPlaneMutationService {
         &self,
         vm_id: String,
         source: String,
+        expected_generation: Option<u64>,
         requested_by: String,
     ) -> Result<MutateVmResponse, BffError> {
-        self.restore_snapshot_inner(vm_id, source, requested_by, None)
+        self.restore_snapshot_inner(vm_id, source, expected_generation, requested_by, None)
             .await
     }
 
@@ -1586,10 +1615,11 @@ impl MutationService for ControlPlaneMutationService {
         &self,
         vm_id: String,
         source: String,
+        expected_generation: Option<u64>,
         requested_by: String,
         audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
     ) -> Result<MutateVmResponse, BffError> {
-        self.restore_snapshot_inner(vm_id, source, requested_by, audit)
+        self.restore_snapshot_inner(vm_id, source, expected_generation, requested_by, audit)
             .await
     }
 
@@ -1978,6 +2008,7 @@ impl ControlPlaneMutationService {
 mod tests {
     use super::*;
     use crate::node_client::volume_attach_spec_json;
+    use axum::response::IntoResponse;
 
     /// #379 PR 2 (A8/A9 shared producer): the attach spec_json is
     /// `{"backend_class": …}` — and ONLY that key — when the volume
@@ -2044,6 +2075,11 @@ mod tests {
         detach_calls: std::sync::Arc<std::sync::Mutex<Vec<proto::DetachVolumeRequest>>>,
         migrate_calls: std::sync::Arc<std::sync::Mutex<Vec<proto::MigrateVmRequest>>>,
         resize_calls: std::sync::Arc<std::sync::Mutex<Vec<proto::ResizeVolumeRequest>>>,
+        restore_snapshot_calls:
+            std::sync::Arc<std::sync::Mutex<Vec<proto::RestoreSnapshotRequest>>>,
+        /// When set, `restore_snapshot` returns this typed lifecycle error
+        /// instead of an OK ack (drives map_ack typed-error tests).
+        restore_snapshot_error: Option<String>,
     }
 
     fn ok_ack(operation_id: String) -> proto::AckResponse {
@@ -2269,10 +2305,21 @@ mod tests {
         }
         async fn restore_snapshot(
             &self,
-            _request: proto::RestoreSnapshotRequest,
+            request: proto::RestoreSnapshotRequest,
             _audit: Option<&crate::audit_coupling::AdoptedAudit<'_>>,
         ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
-            unreachable!("no restore_snapshot in the A9 tests")
+            let operation_id = request
+                .meta
+                .as_ref()
+                .map(|m| m.operation_id.clone())
+                .unwrap_or_default();
+            self.restore_snapshot_calls.lock().unwrap().push(request);
+            if let Some(message) = &self.restore_snapshot_error {
+                return Err(ControlPlaneServiceError::FailedPrecondition(
+                    message.clone(),
+                ));
+            }
+            Ok(ok_ack(operation_id))
         }
         async fn coredump_vm(
             &self,
@@ -2359,6 +2406,8 @@ mod tests {
                 detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 migrate_calls: migrate_calls.clone(),
                 resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                restore_snapshot_error: None,
             }),
         );
 
@@ -2414,6 +2463,8 @@ mod tests {
                 detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 migrate_calls: migrate_calls.clone(),
                 resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                restore_snapshot_error: None,
             }),
         );
 
@@ -2470,6 +2521,8 @@ mod tests {
                 detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 migrate_calls: migrate_calls.clone(),
                 resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                restore_snapshot_error: None,
             }),
         );
 
@@ -2509,6 +2562,8 @@ mod tests {
                 detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 migrate_calls: migrate_calls.clone(),
                 resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                restore_snapshot_error: None,
             }),
         );
 
@@ -2574,6 +2629,8 @@ mod tests {
                     detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                     migrate_calls: migrate_calls.clone(),
                     resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                    restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                    restore_snapshot_error: None,
                 }),
             )
         };
@@ -2747,6 +2804,8 @@ mod tests {
                 detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                restore_snapshot_error: None,
             }),
         );
 
@@ -2841,6 +2900,8 @@ mod tests {
                 detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                restore_snapshot_error: None,
             }),
         );
 
@@ -2963,6 +3024,8 @@ mod tests {
                 detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                restore_snapshot_error: None,
             }),
         );
         service
@@ -3057,6 +3120,8 @@ mod tests {
                 detach_calls: detach_calls.clone(),
                 migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                restore_snapshot_error: None,
             }),
         );
 
@@ -3594,6 +3659,8 @@ mod tests {
                 detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 resize_calls: resize_calls.clone(),
+                restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                restore_snapshot_error: None,
             }),
         );
 
@@ -4206,6 +4273,202 @@ mod tests {
         assert_eq!(outbox_rows(&pool).await, 0);
     }
 
+    /// Row 4: the BFF restore-snapshot seam forwards the optional observed VM
+    /// desired generation into the proto request verbatim (`Some(1)` -> 1) and
+    /// keeps legacy callers compatible (`None` -> 0). The lifecycle resolves
+    /// authority/provenance and decides whether a positive value is required.
+    #[tokio::test]
+    async fn restore_snapshot_forwards_expected_generation() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        sqlx::query(
+            "INSERT INTO nodes (node_id, hostname, display_name) \
+             VALUES ('node-bff-restore-snapshot', 'host', 'host')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO vms (vm_id, display_name, node_id) \
+             VALUES ('vm-bff-restore-snapshot', 'vm', 'node-bff-restore-snapshot')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let restore_snapshot_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let service = ControlPlaneMutationService::new(
+            pool.clone(),
+            std::sync::Arc::new(RecordingLifecycle {
+                attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                restore_snapshot_calls: restore_snapshot_calls.clone(),
+                restore_snapshot_error: None,
+            }),
+        );
+
+        for requested in [Some(1), None, Some(7)] {
+            let response = service
+                .restore_snapshot(
+                    "vm-bff-restore-snapshot".into(),
+                    "/var/lib/chv/vms/vm-bff-restore-snapshot/snapshots/snap-1".into(),
+                    requested,
+                    "user-1".into(),
+                )
+                .await
+                .unwrap_or_else(|e| panic!("restore with {requested:?} must dispatch: {e:?}"));
+            assert!(response.accepted);
+            assert_eq!(response.vm_id, "vm-bff-restore-snapshot");
+        }
+
+        let calls = restore_snapshot_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 3, "all restores dispatched: {calls:?}");
+        let expected = [1, 0, 7];
+        for (call, forwarded) in calls.iter().zip(expected) {
+            assert_eq!(call.expected_generation, forwarded);
+            assert_eq!(call.node_id, "node-bff-restore-snapshot");
+            assert_eq!(call.vm_id, "vm-bff-restore-snapshot");
+            assert_eq!(
+                call.source,
+                "/var/lib/chv/vms/vm-bff-restore-snapshot/snapshots/snap-1"
+            );
+            let meta = call.meta.as_ref().expect("request meta");
+            assert_eq!(meta.target_node_id, "node-bff-restore-snapshot");
+            assert_eq!(meta.requested_by, "user-1");
+        }
+        let operations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            operations, 0,
+            "recording lifecycle performs no journal writes"
+        );
+        assert_eq!(outbox_rows(&pool).await, 0);
+    }
+
+    /// Row 4: a lifecycle stub returning `FailedPrecondition` reaches the
+    /// mutation-service caller as a typed 409 `Conflict`, not a 500 Internal.
+    /// This exercises the production `ControlPlaneMutationService::map_ack`
+    /// path that the route tests (which stub `MutationService` directly) do
+    /// not cover.
+    #[tokio::test]
+    async fn restore_snapshot_failed_precondition_surfaces_as_conflict() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        sqlx::query(
+            "INSERT INTO nodes (node_id, hostname, display_name) \
+             VALUES ('node-bff-restore-precondition', 'host', 'host')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO vms (vm_id, display_name, node_id) \
+             VALUES ('vm-bff-restore-precondition', 'vm', 'node-bff-restore-precondition')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let restore_snapshot_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let service = ControlPlaneMutationService::new(
+            pool.clone(),
+            std::sync::Arc::new(RecordingLifecycle {
+                attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                restore_snapshot_calls: restore_snapshot_calls.clone(),
+                restore_snapshot_error: Some(
+                    "vm vm-bff-restore-precondition has no owning node; \
+                     snapshot restore authority cannot be proven"
+                        .into(),
+                ),
+            }),
+        );
+
+        let err = service
+            .restore_snapshot(
+                "vm-bff-restore-precondition".into(),
+                "/var/lib/chv/vms/vm-bff-restore-precondition/snapshots/snap-1".into(),
+                Some(1),
+                "user-1".into(),
+            )
+            .await
+            .expect_err("FailedPrecondition must surface as a typed error");
+        match &err {
+            BffError::Conflict(message) => assert!(
+                message.contains("no owning node"),
+                "typed message must survive map_ack: {message}"
+            ),
+            other => panic!("expected BffError::Conflict, got {other:?}"),
+        }
+        assert_eq!(
+            restore_snapshot_calls.lock().unwrap().len(),
+            1,
+            "the lifecycle RPC was dispatched exactly once"
+        );
+        let response = err.into_response();
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::CONFLICT,
+            "failed precondition must be HTTP 409, not 500"
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("response body");
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("json body");
+        assert_eq!(body["code"], serde_json::json!("CONFLICT"));
+    }
+
+    /// Row 4: values that cannot fit the durable signed journal column are a
+    /// caller error at the BFF seam, before any lookup, journal row, outbox
+    /// row, or lifecycle dispatch.
+    #[tokio::test]
+    async fn restore_snapshot_rejects_unrepresentable_expected_generation() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        let restore_snapshot_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let service = ControlPlaneMutationService::new(
+            pool.clone(),
+            std::sync::Arc::new(RecordingLifecycle {
+                attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                restore_snapshot_calls: restore_snapshot_calls.clone(),
+                restore_snapshot_error: None,
+            }),
+        );
+
+        let err = service
+            .restore_snapshot(
+                "vm-bff-restore-overflow".into(),
+                "/var/lib/chv/vms/vm-bff-restore-overflow/snapshots/snap-1".into(),
+                Some(u64::MAX),
+                "user-1".into(),
+            )
+            .await
+            .expect_err("u64::MAX cannot be journaled as i64");
+        match err {
+            BffError::BadRequest(message) => assert!(
+                message.contains("signed 64-bit"),
+                "unexpected message: {message}"
+            ),
+            other => panic!("expected BadRequest, got {other:?}"),
+        }
+        assert!(
+            restore_snapshot_calls.lock().unwrap().is_empty(),
+            "an unrepresentable generation must not dispatch a lifecycle RPC"
+        );
+        let operations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(operations, 0, "no operation row");
+        assert_eq!(outbox_rows(&pool).await, 0);
+    }
+
     #[tokio::test]
     async fn clone_volume_commits_the_ticket_with_the_target_transaction() {
         let pool = chv_controlplane_store::test_util::create_test_pool().await;
@@ -4346,6 +4609,31 @@ mod tests {
             }
             other => panic!("expected BffError::BadRequest, got {other:?}"),
         }
+    }
+
+    /// Row 4: a lifecycle `FailedPrecondition` (missing/invalid authority or
+    /// owning node, missing desired-state row, VM power gate, malformed replay
+    /// provenance) must surface as a typed 409 `Conflict`, never a masked
+    /// internal error. The HTTP response carries the stable `CONFLICT` code.
+    #[test]
+    fn map_ack_failed_precondition_maps_to_bff_conflict() {
+        let err = ControlPlaneServiceError::FailedPrecondition(
+            "vm vm-1 must be stopped before restore snapshot".into(),
+        );
+        let mapped = ControlPlaneMutationService::map_ack(Err(err))
+            .expect_err("FailedPrecondition must map to an error");
+        match &mapped {
+            BffError::Conflict(msg) => {
+                assert!(msg.contains("must be stopped"), "got: {msg}");
+            }
+            other => panic!("expected BffError::Conflict, got {other:?}"),
+        }
+        let response = mapped.into_response();
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::CONFLICT,
+            "FailedPrecondition must be HTTP 409 at the BFF boundary"
+        );
     }
 
     /// E07 BLOCKER 3/4 test fixture: one linked NFS volume on a node with
@@ -4499,6 +4787,8 @@ mod tests {
                 detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                restore_snapshot_error: None,
             }),
         );
 
@@ -4718,6 +5008,8 @@ mod tests {
                 detach_calls: detach_calls.clone(),
                 migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                restore_snapshot_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                restore_snapshot_error: None,
             }),
         );
         let detach = || {

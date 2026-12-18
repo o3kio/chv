@@ -15,7 +15,7 @@ This directory contains operational runbooks for backup, restore, disaster recov
 
 | Runbook | Scenario | Automation Level | Time to Execute |
 |---------|----------|------------------|-----------------|
-| [VM Snapshot Restore](vm-snapshot-restore.md) | Restore a VM from a local snapshot | Fully automated via API/UI | 2–5 min |
+| [VM Snapshot Restore](vm-snapshot-restore.md) | Restore a stopped VM from a local snapshot | API automated on legacy and Core-managed (Core-managed needs API-supplied `expected_generation`; Core-managed UI fails closed) | 2–5 min |
 | [Volume Snapshot Restore](volume-snapshot-restore.md) | Restore a volume from a local snapshot | Automated (local/Ceph); manual steps for LVM/iSCSI | 2–10 min |
 | [Backup Artifact Restore](backup-artifact-restore.md) | Restore a VM from an externally produced S3/NFS disk artifact | **Manual** — no CHV backup engine | 10–30 min |
 | [Control Plane DR](control-plane-dr.md) | Recover the control plane after a host failure | Partially automated + manual steps | 15–30 min |
@@ -54,7 +54,7 @@ All runbooks assume:
 | Scheduled VM backups with S3/NFS shipping | ❌ Fenced (`501 NOT_IMPLEMENTED`) | Not available — use your own tooling |
 | On-demand VM backup | ❌ Fenced (`501 NOT_IMPLEMENTED`) | Not available — use your own tooling |
 | Retention enforcement for CHV backup rows | ❌ Inert (no new jobs are created) | Pre-fence rows are drained and failed, never deleted silently |
-| VM snapshot restore (local) | ✅ Automated | UI: Default Cloud → Hosts → Instances → `<VM_NAME>` → Snapshots → Restore |
+| VM snapshot restore (local) | ⚠️ Automated, authority-dependent | API `POST /v1/vms/snapshots/restore` with `snapshot_id`; Core-managed nodes also require a positive matching `expected_generation` (UI sends none, so Core-managed UI fails closed; see [VM Snapshot Restore](vm-snapshot-restore.md)) |
 | Volume snapshot restore (local/Ceph) | ✅ Automated | API `POST /v1/volumes/restore-snapshot` |
 | Volume snapshot restore (LVM/iSCSI) | ❌ Not implemented | Manual disk replacement required |
 | Restore from an external S3/NFS artifact | ❌ No CHV worker | Follow [Backup Artifact Restore](backup-artifact-restore.md); artifacts must come from outside CHV |

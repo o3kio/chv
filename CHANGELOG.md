@@ -113,6 +113,104 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `docs/design/issue-378-accept-time-volume-op-rejection.md` and
   `docs/analysis/2026-12-08-smb-vmware-exit-chv-assessment.md`.
   This entry makes no KVM or release-qualification claim.
+- **Core-managed VM snapshot restore — row 4, narrow stopped-VM artifact
+  qualification.** This post-cut work is on `main` after the rc.23 cut and is
+  **not in `v0.4.0-rc.22` or `v0.4.0-rc.23`**. `RestoreSnapshot`
+  (`POST /v1/vms/snapshots/restore` / legacy lifecycle `RestoreSnapshot` RPC)
+  now has a Core-journaled VM-subject path for a **stopped VM only**: desired
+  power `Stopped`/`Created`, observed runtime absent/NULL or exact
+  `Stopped`/`Created`/`Shutdown`, a positive caller-observed
+  `expected_generation` fitting `1..=i64::MAX` and matching the VM's current
+  desired generation, strict safe VM id, structurally validated snapshot path,
+  and a confined snapshot artifact directory. The operation is journal-only
+  (no desired-state or generation bump) and records `expected_generation`,
+  `desired_generation`, and `dispatch_node_id`. Authority is explicit and
+  fail-closed: exact `legacy` authorizes via durable VM authority, preserves
+  historical request-node acceptance, and dispatches to the effective VM
+  placement node (`dispatch_node_id` NULL falls back to
+  `vm_desired_state.target_node_id`, then `live_vms.node_id`) on the historic
+  direct-CH path while
+  journaling `expected_generation = NULL` (the additive field is ignored
+  there and the legacy stale-generation check is preserved), exact
+  `core-managed` enters the Core path, and missing/NULL/`core-native`/unknown
+  authority refuses before journaling or side effects; replay lookup precedes
+  validation/probes/power gates, uses the operation-id and natural
+  `(vm, source, expected_generation)` keys with ambiguity conflict, returns
+  terminal `Succeeded` without probes/writes, refuses `Failed/NODE_REMOVED`,
+  reuses retryable operations, and conflicts other terminal states. The BFF
+  route reads `snapshot_id` and optional `expected_generation` (not `vm_id`;
+  the VM is derived from the stored snapshot row), rejects malformed/
+  out-of-range values before dispatch, propagates mutation-service
+  `BadRequest`/`Conflict` errors typed (HTTP 400/409), rejects a final
+  artifact symlink for restore, and keeps the owner/health/running gates
+  (`health_status = "Unknown"` and `Running`/`Starting`/`Resuming`
+  rejected). **The Web UI sends
+  no `expected_generation`, so Core-managed UI restore fails closed; API
+  callers must supply the positive matching value.** Additive proto fields
+  add `RestoreSnapshotRequest.expected_generation = 5` and
+  `CORE_OPERATION_KIND_RESTORE_SNAPSHOT = 10`; the Core model adds VM-subject
+  `OperationKind::RestoreSnapshot` (ordinary running-interrupted
+  `InspectRequired` policy) and journal-only `MutationCommand::RestoreSnapshot`
+  with additive migration `0013_restore_snapshot_operation.sql` (preserves
+  existing rows/order and five indexes; immutable-migration fixture hash
+  updated; no standalone Core snapshot table). The agent handler validates
+  target node/expected generation/safe VM id, adapts to Core with a
+  replay-stable expected version, submits/waits for the terminal ack, maps
+  `GetOperationStatus` to a VM subject, and projects the operation as a
+  journal-only VM no-op. The orchestrator resolves restore-snapshot authority
+  fail-closed, refuses mode mismatches and non-empty-source violations, passes
+  `expected_generation`, reconciles lost Core responses without redispatch,
+  polls empty acks, keeps pre-send/store-read refusals in bounded retry, and
+  keeps Core restore rows in the Core observation family and out of the legacy
+  copy lane. At runtime, the snapshot artifact under
+  `{runtime_dir}/vms/{vm_id}/snapshots` is confined with no symlink ancestors/
+  leaf and bounded regular `config.json`/`state.json`/`memory-ranges`, and the
+  snapshot config is cross-checked against the persisted `vm-config.json`
+  through a strict duplicate-key-free Cloud Hypervisor v53 allowlisted
+  normalizer (defaults/ranges, device IDs, disk/payload/device sections,
+  authorized absolute paths, and symlink-free path components) before any
+  marker write or VMM effect. Durable atomically-written `restore-marker.json`
+  phases (`restore_intent`, `restored_paused`, `resuming`, strict JSON,
+  symlink-refusing reads/writes) make retries/start recovery explicit; the
+  runtime validates persisted config/existing marker, stages a private
+  0700/0400 copy of the three artifacts, spawns a fresh VMM with
+  `--no-shutdown --api-socket` and no `/vm.create`, proves no live VMM before
+  stale-socket cleanup (`RESTORE_VMM_ALREADY_RUNNING`), retires a dead tracked
+  console generation, uses no-follow stderr logs and an atomic no-follow
+  pidfile, calls `PUT /api/v1/vm.restore` with `resume: false` against the
+  staged copy (marker stores the canonical original path), requires exact
+  `Paused` (`Created`/other states are refused), acquires the console, writes
+  `restored_paused` before registering ownership, and removes the staging
+  copy; failure or cancellation tears down child/socket/pid/staging and rolls
+  the marker back, leaving `restore_intent` retryable. Controlled resume writes
+  `Resuming` before `vm.resume`, waits up to 5 s for `Running`, confirms boot,
+  clears the marker, and ensures vsock; start recovery revalidates live marker
+  snapshot path/config before resume/convergence, re-validates/re-restores
+  dead phases, and refuses dead `resuming` (`RESTORE_MARKER_RESUMING_DEAD`)
+  without cold-booting; stop/delete clear the marker. **This is structural/config validation only: no snapshot-integrity,
+  memory, device, or firmware compatibility qualification and no KVM/lab/
+  release qualification is claimed.** Tests cover Core validation/store/
+  migration/fixture, adapter/handler/status/projection/legacy-preservation,
+  control-plane lifecycle authority/replay/qualification/refusal/stopped and
+  power gates, orchestrator dispatch/provenance/pre-send/response-loss/status/
+  copy-lane, CP store replay, BFF generation/path validation, and runtime
+  marker/fresh-restore/recovery/resume/stop-delete-clear paths (including
+  private staging cleanup, exact-`Paused`/`Created` rejection, custom
+  serial/vsock cleanup, cancellation rollback/teardown, stale console
+  retirement, no-follow log/pidfile behavior, unconfined/invalid-marker
+  refusal, and live marker snapshot revalidation). Docs: added
+  `docs/design/row-4-vm-snapshot-restore.md`; updated
+  `docs/specs/ops/legacy-authority-retirement.md` (row 4 remains
+  **Open — narrow stopped-VM artifact qualification**),
+  `docs/specs/ops/mode-feature-matrix.md`,
+  `docs/specs/adr/050-retire-legacy-authority.md`,
+  `docs/specs/cellhv-core-journal-executor.md`, `docs/OPERATIONS.md`,
+  `docs/runbooks/vm-snapshot-restore.md`, `docs/runbooks/audit-outbox.md`,
+  `docs/runbooks/README.md`, `docs/runbooks/backup-artifact-restore.md`,
+  `docs/DEPLOYMENT-ARCHITECTURE.md`, `docs/release/current-status.md`, and
+  historical qualifiers in
+  `docs/design/issue-378-accept-time-volume-op-rejection.md` and
+  `docs/analysis/2026-12-08-smb-vmware-exit-chv-assessment.md`.
 - **Core-managed standalone volume snapshot delete (#1103).** Detached,
   lease-clean standalone `data` volumes on the local carrier family can delete
   named snapshots through a Core-journaled `DeleteVolumeSnapshot` operation

@@ -65,7 +65,29 @@ uncertainty (`OutcomeUnknown`/`Timeout`) maps to `RuntimeFailure::Ambiguous`,
 which leaves the operation non-terminal for inspection/quarantine instead of
 terminal `Failed` or automatic retry. Attach/detach are supported (M3): the
 runtime opens under the lease, hot-plugs/removes the device, and persists the
-disk for the next respawn.
+disk for the next respawn. Row 4 `RestoreSnapshot` is a journal-only VM-subject
+restore for a stopped VM: before any marker write or hypervisor effect it
+re-validates the command/journal binding, safe VM id, confined snapshot
+artifact under `{runtime_dir}/vms/{vm_id}/snapshots` (pinned no-follow
+resolution, strict bounded `config.json`/`state.json` and regular
+`memory-ranges`, no symlink ancestors/leaf), and a strict Cloud Hypervisor v53
+allowlisted config cross-check against the persisted `vm-config.json`. It then
+uses durable `restore-marker.json` phases (`restore_intent`, `restored_paused`,
+`resuming`): fresh VMM restore validates persisted config/existing marker,
+stages a private 0700/0400 artifact copy, spawns `--no-shutdown --api-socket`
+with no `/vm.create`, proves no live VMM before stale-socket cleanup, issues
+`PUT /api/v1/vm.restore` with `resume: false` against the staged copy, requires
+exact `Paused` (not `Created`), acquires the console, records the
+`restored_paused` marker before registration, and registers ownership; failure
+or cancellation tears down the child/socket/pid/staging and rolls the marker
+back, leaving `restore_intent` retryable. Retries re-restore dead
+`restore_intent` after revalidation, accept live paused `restored_paused`
+idempotently, revalidate and re-run the fresh restore for a dead/absent
+`restored_paused`, and conflict on mismatch/wrong state/`resuming`; live
+recovery revalidates the marker snapshot path/config before
+resume/convergence. This is structural/config validation only, not snapshot-integrity,
+memory, device, or firmware compatibility qualification, and it claims no
+KVM/lab/release qualification.
 
 - **Request envelope.** The journaled `operation.request` is the canonical
   envelope `{"command": {...}, "expected_vm_version": N}`. The effector
@@ -148,6 +170,8 @@ derived from Core execution** — never an independent authority.
   projects onto the VM axis; `ResizeVolume` records the observed volume
   generation while preserving any cached handle/fragment and never projects
   onto the VM axis;
+  `RestoreSnapshot` is a journal-only VM no-op (it saves no cache fragment,
+  handle, or generation);
   `UpdateVm` projects compute into the existing VmSpec fragment and generation
   while preserving per-disk attachment generations and never regressing the
   observed generation; network attach/detach remain no-ops because the executor
@@ -184,7 +208,9 @@ derived from Core execution** — never an independent authority.
   (row 3; non-local classes, qcow2/unknown images, attached volumes, and
   live/ambiguous leases refused), detached local raw growth-only
   `resize_volume` (row 16; non-local classes, qcow2/unknown images, and attached
-  volumes refused), and compute-only `UpdateVm` via `resize_vm` and
+  volumes refused), `restore_snapshot` (row 4 narrow stopped-VM artifact
+  qualification; on `main` after the rc.23 cut, not in rc.22/rc.23), and
+  compute-only `UpdateVm` via `resize_vm` and
   `apply_vm_desired_state` generation ≥ 2 are also core-routed; the current
   parity-gap inventory is
   [`legacy-authority-retirement.md`](ops/legacy-authority-retirement.md).)*
@@ -292,6 +318,38 @@ derived from Core execution** — never an independent authority.
   **Open — local detached raw growth-only qualification**; see
   [`legacy-authority-retirement.md`](ops/legacy-authority-retirement.md) row
   16 and [`row-16-volume-resize.md`](../design/row-16-volume-resize.md).)*
+  *(Dated note, 2026-12-18 — Row 4 narrow stopped-VM artifact qualification:
+  `restore_snapshot` is core-routed in core-managed mode as a VM-subject
+  journal-only Core operation (`RestoreSnapshot`, additive migration
+  `0013_restore_snapshot_operation.sql`, `CORE_OPERATION_KIND_RESTORE_SNAPSHOT
+  = 10`) **only** for a stopped VM (desired `Stopped`/`Created`, observed
+  runtime absent/`Stopped`/`Created`/`Shutdown`) with a positive matching
+  `expected_generation` (≤`i64::MAX`), strict safe VM id/path, and a confined
+  structural snapshot artifact/config cross-check. Exact `legacy` authorizes
+  via durable VM authority, preserves historical request-node acceptance, and
+  dispatches to the effective VM placement node (`dispatch_node_id` NULL falls
+  back to `vm_desired_state.target_node_id`, then `live_vms.node_id`) on the
+  unchanged direct-CH path
+  while journaling `expected_generation = NULL`; missing/NULL/`core-native`/
+  unknown authority fails closed. The BFF
+  route reads `snapshot_id` and optional `expected_generation` (not `vm_id`),
+  rejects malformed/out-of-range values and final artifact symlinks, and the
+  **Web UI sends no `expected_generation`, so Core-managed UI restore fails
+  closed while API callers supply it**. The runtime uses durable
+  `restore_intent`/`restored_paused`/`resuming` markers around a fresh VMM
+  restore (`--no-shutdown`, no `/vm.create`, private staging copy,
+  `vm.restore` `resume: false`, exact `Paused`) and controlled resume; failure
+  or cancellation rolls the marker back, live recovery revalidates the marker
+  snapshot path/config, process start recovery re-validates/re-restores dead
+  phases and refuses dead `resuming` without cold-booting; stop/delete clear
+  the marker. Projection treats it as a journal-only VM no-op. This is
+  structural/config validation only — no snapshot-integrity, memory, device,
+  or firmware compatibility claim and no KVM/lab/release qualification; it is
+  on `main` after the rc.23 cut and not in rc.22/rc.23. Status:
+  **Open — narrow stopped-VM artifact qualification**; see
+  [`legacy-authority-retirement.md`](ops/legacy-authority-retirement.md) row
+  4 and
+  [`row-4-vm-snapshot-restore.md`](../design/row-4-vm-snapshot-restore.md).)*
 - **Power-op generation staleness residual.** `StartVm`/`StopVm`/`RebootVm`
   project only the desired-state patch (`update_vm_desired_state`); the VM's
   fragment `generation` and attachments are NOT re-projected by these power
