@@ -545,6 +545,29 @@ impl CloudHypervisorCoreRuntime {
         }
     }
 
+    /// Map an update-compute effector failure to the closed public-safe
+    /// [`RuntimeFailure`] set without conflating a deterministic unsupported
+    /// refusal with a post-side-effect ambiguous outcome.
+    fn map_update_err(e: ChvError) -> RuntimeFailure {
+        match e {
+            ChvError::Unimplemented { .. } | ChvError::FeatureDisabled { .. } => {
+                warn!(
+                    error = ?e,
+                    "vm compute update is unsupported by the hypervisor adapter"
+                );
+                RuntimeFailure::Unsupported
+            }
+            ChvError::OutcomeUnknown { .. } | ChvError::Timeout { .. } => {
+                warn!(
+                    error = ?e,
+                    "vm compute update outcome is ambiguous; leaving it for inspection"
+                );
+                RuntimeFailure::Ambiguous
+            }
+            other => Self::map_err(other),
+        }
+    }
+
     async fn create_vm(
         &self,
         operation: &OperationJournalEntry,
@@ -2344,6 +2367,57 @@ impl CloudHypervisorCoreRuntime {
         Ok(None)
     }
 
+    /// Apply a compute-only desired-definition update.
+    ///
+    /// The adapter owns the per-VM lifecycle lock across inspection,
+    /// persisted next-boot config convergence, and any VMM side effect. A
+    /// stopped/non-running VM persists the target compute atomically; a
+    /// running VM already at the target converges without a VMM call; a
+    /// running VM needing a live change is refused typed (`Unsupported`)
+    /// before any side effect. Ambiguous post-effect failures map to
+    /// `RuntimeFailure::Ambiguous` so the executor keeps the operation
+    /// inspect-required instead of terminally failing or blindly retrying.
+    async fn update_vm(
+        &self,
+        operation: &OperationJournalEntry,
+        op_id: &str,
+    ) -> Result<Option<serde_json::Value>, RuntimeFailure> {
+        let MutationCommand::UpdateVm { definition } = Self::request_command(&operation.request)?
+        else {
+            return Err(RuntimeFailure::InvalidRequest);
+        };
+        let vm_id = definition.id.as_str();
+        if !is_safe_resource_id(vm_id) {
+            return Err(RuntimeFailure::InvalidRequest);
+        }
+        let journal_vm_id = operation
+            .operation
+            .require_vm_id()
+            .map_err(|_| RuntimeFailure::InvalidRequest)?;
+        if journal_vm_id != &definition.id {
+            return Err(RuntimeFailure::InvalidRequest);
+        }
+        let outcome = self
+            .adapter
+            .update_vm_compute(
+                vm_id,
+                definition.compute.vcpus,
+                definition.compute.memory_bytes,
+                Some(op_id),
+            )
+            .await
+            .map_err(Self::map_update_err)?;
+        info!(
+            vm_id,
+            operation_id = op_id,
+            cpus = definition.compute.vcpus,
+            memory_bytes = definition.compute.memory_bytes,
+            outcome = ?outcome,
+            "vm compute update converged"
+        );
+        Ok(None)
+    }
+
     /// Execute a standalone data-volume snapshot delete.
     ///
     /// The caller has already journaled the operation and its durable volume
@@ -2610,9 +2684,10 @@ impl CoreVmRuntime for CloudHypervisorCoreRuntime {
             // half and the snapshot/clone kinds remain journal-only here.
             OperationKind::AttachVolume => self.attach_volume(&operation, op_id).await,
             OperationKind::DetachVolume => self.detach_volume(&operation, op_id).await,
-            OperationKind::UpdateVm
-            | OperationKind::AttachNetwork
-            | OperationKind::DetachNetwork => Err(RuntimeFailure::Unsupported),
+            OperationKind::UpdateVm => self.update_vm(&operation, op_id).await,
+            OperationKind::AttachNetwork | OperationKind::DetachNetwork => {
+                Err(RuntimeFailure::Unsupported)
+            }
         }
     }
 }

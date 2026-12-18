@@ -89,6 +89,21 @@ impl CloudHypervisorApiClient {
     ) -> Result<(u16, String), ChvError> {
         legacy_request_with_body(socket, method, path, body).await
     }
+
+    /// Compatibility transport for a mutating request whose reply loss after
+    /// the request was written leaves the outcome ambiguous. Connection
+    /// failures stay pre-send `Io`; write/read/timeout/malformed-response
+    /// failures are reported as `OutcomeUnknown` with `operation`.
+    pub(crate) async fn request_with_body_post_send_unknown(
+        &self,
+        socket: &Path,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+        operation: &str,
+    ) -> Result<(u16, String), ChvError> {
+        legacy_request_with_body_inner(socket, method, path, body, Some(operation)).await
+    }
 }
 
 // Phase C evidence collection is deliberately production-unwired; retain the
@@ -238,8 +253,32 @@ async fn legacy_request_with_body(
     path: &str,
     body: Option<&str>,
 ) -> Result<(u16, String), ChvError> {
+    legacy_request_with_body_inner(socket, method, path, body, None).await
+}
+
+fn post_send_ambiguity(socket: &Path, operation: Option<&str>, error: ChvError) -> ChvError {
+    match operation {
+        Some(operation) => ChvError::OutcomeUnknown {
+            operation: operation.to_string(),
+            reason: format!(
+                "request was sent to {} but its outcome is unknown: {error}",
+                socket.display()
+            ),
+        },
+        None => error,
+    }
+}
+
+async fn legacy_request_with_body_inner(
+    socket: &Path,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    post_send_operation: Option<&str>,
+) -> Result<(u16, String), ChvError> {
     // Compatibility-only: preserve the historical unbounded response handling
     // and permissive parsing until lifecycle callers migrate under a later ADR.
+    // Connection failure is pre-send and stays an `Io` error for every caller.
     let mut stream = UnixStream::connect(socket)
         .await
         .map_err(|e| io(socket, e))?;
@@ -247,7 +286,7 @@ async fn legacy_request_with_body(
     stream
         .write_all(request.as_bytes())
         .await
-        .map_err(|e| io(socket, e))?;
+        .map_err(|e| post_send_ambiguity(socket, post_send_operation, io(socket, e)))?;
     let mut response = Vec::new();
     let mut chunk = [0_u8; 4096];
     let read = async {
@@ -272,16 +311,35 @@ async fn legacy_request_with_body(
         }
         Ok::<(), ChvError>(())
     };
-    tokio::time::timeout(DEFAULT_TIMEOUT, read)
-        .await
-        .map_err(|_| {
-            io(
+    match tokio::time::timeout(DEFAULT_TIMEOUT, read).await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            return Err(post_send_ambiguity(socket, post_send_operation, error));
+        }
+        Err(_) => {
+            return Err(post_send_ambiguity(
                 socket,
-                std::io::Error::new(std::io::ErrorKind::TimedOut, "socket read timed out"),
-            )
-        })??;
+                post_send_operation,
+                io(
+                    socket,
+                    std::io::Error::new(std::io::ErrorKind::TimedOut, "socket read timed out"),
+                ),
+            ));
+        }
+    }
     let raw = String::from_utf8_lossy(&response);
-    let status = parse_http_status(&response).unwrap_or(0);
+    let parsed_status = parse_http_status(&response);
+    if post_send_operation.is_some() && parsed_status.is_none() {
+        return Err(post_send_ambiguity(
+            socket,
+            post_send_operation,
+            invalid_label(
+                "Cloud Hypervisor API response",
+                "response had no parseable HTTP status",
+            ),
+        ));
+    }
+    let status = parsed_status.unwrap_or(0);
     let body = raw
         .find("\r\n\r\n")
         .map_or_else(String::new, |end| raw[end + 4..].to_string());
@@ -683,5 +741,122 @@ mod tests {
         // instead of trickling forever.
         drop(client);
         peer.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn post_send_reply_loss_is_outcome_unknown_while_connect_failure_is_io() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = CloudHypervisorApiClient::default();
+        let missing = dir.path().join("missing.sock");
+        let error = client
+            .request_with_body_post_send_unknown(
+                &missing,
+                "PUT",
+                "/api/v1/vm.resize",
+                Some("{}"),
+                "vm.resize",
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ChvError::Io { .. }),
+            "connect failure is pre-send and must stay Io, got {error:?}"
+        );
+
+        let socket = dir.path().join("drop.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 256];
+            let _ = peer.read(&mut request).await.unwrap();
+            drop(peer);
+        });
+        let error = client
+            .request_with_body_post_send_unknown(
+                &socket,
+                "PUT",
+                "/api/v1/vm.resize",
+                Some("{}"),
+                "vm.resize",
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ChvError::OutcomeUnknown { ref operation, .. } if operation == "vm.resize"),
+            "reply loss after send must be OutcomeUnknown, got {error:?}"
+        );
+        server.await.unwrap();
+
+        // Existing compatibility callers keep their historical permissive
+        // handling (an empty reply parses as status 0, not a new error kind).
+        let legacy_socket = dir.path().join("drop-legacy.sock");
+        let listener = UnixListener::bind(&legacy_socket).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 256];
+            let _ = peer.read(&mut request).await.unwrap();
+            drop(peer);
+        });
+        let (status, body) = client
+            .request_with_body(&legacy_socket, "PUT", "/api/v1/vm.resize", Some("{}"))
+            .await
+            .expect("legacy request classification must not change");
+        assert_eq!(status, 0);
+        assert!(body.is_empty());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn post_send_malformed_response_is_outcome_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("garbage.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 256];
+            let _ = peer.read(&mut request).await.unwrap();
+            peer.write_all(b"not an http response\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let error = CloudHypervisorApiClient::default()
+            .request_with_body_post_send_unknown(
+                &socket,
+                "PUT",
+                "/api/v1/vm.resize",
+                Some("{}"),
+                "vm.resize",
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ChvError::OutcomeUnknown { .. }),
+            "unparseable response after send must be OutcomeUnknown, got {error:?}"
+        );
+        server.await.unwrap();
+
+        let ok_socket = dir.path().join("ok.sock");
+        let listener = UnixListener::bind(&ok_socket).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 256];
+            let _ = peer.read(&mut request).await.unwrap();
+            peer.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let (status, body) = CloudHypervisorApiClient::default()
+            .request_with_body_post_send_unknown(
+                &ok_socket,
+                "PUT",
+                "/api/v1/vm.resize",
+                Some("{}"),
+                "vm.resize",
+            )
+            .await
+            .expect("a valid response must still be returned");
+        assert_eq!(status, 204);
+        assert!(body.is_empty());
+        server.await.unwrap();
     }
 }

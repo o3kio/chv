@@ -431,6 +431,31 @@ async fn operation_rows(state: &AppState, idempotency_key: &str) -> i64 {
         .expect("count operation rows")
 }
 
+/// Row 7: compute resize is gated on the VM being stopped. The BFF creates
+/// VMs with desired power state `Running`, so accepted-resize tests first
+/// mark both the desired and observed state as stopped.
+async fn mark_vm_stopped(state: &AppState, vm_id: &str) {
+    sqlx::query("UPDATE vm_desired_state SET desired_power_state = 'Stopped' WHERE vm_id = ?")
+        .bind(vm_id)
+        .execute(&state.pool)
+        .await
+        .expect("mark vm desired power state stopped");
+    sqlx::query(
+        r#"
+        INSERT INTO vm_observed_state
+            (vm_id, observed_generation, runtime_status, last_transition_at)
+        VALUES (?, 1, 'Stopped', strftime('%Y-%m-%dT%H:%M:%SZ','now'))
+        ON CONFLICT(vm_id) DO UPDATE SET
+            runtime_status = 'Stopped',
+            last_transition_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
+        "#,
+    )
+    .bind(vm_id)
+    .execute(&state.pool)
+    .await
+    .expect("mark vm observed runtime status stopped");
+}
+
 /// #1001: the persisted `(cpu_count, memory_bytes)` pair a partial resize
 /// must leave untouched on the dimension it did not name.
 async fn desired_resources(state: &AppState, vm_id: &str) -> (i64, i64) {
@@ -503,6 +528,7 @@ async fn resize_on_a_removed_node_is_refused_and_journals_nothing() {
     seed_node(&state).await;
     let net_id = create_network(&state, &token, "net-gone", "10.98.0.0/24").await;
     let vm_id = create_vm_on_network(&state, &token, &net_id).await;
+    mark_vm_stopped(&state, &vm_id).await;
 
     sqlx::query("UPDATE nodes SET removed_at = '2026-01-01T00:00:00Z' WHERE node_id = 'n-1'")
         .execute(&state.pool)
@@ -548,6 +574,7 @@ async fn resize_checks_the_dispatch_target_not_the_recorded_placement() {
     .expect("seed second node");
     let net_id = create_network(&state, &token, "net-target", "10.96.0.0/24").await;
     let vm_id = create_vm_on_network(&state, &token, &net_id).await;
+    mark_vm_stopped(&state, &vm_id).await;
 
     // The recorded placement says n-2 (live), but the desired target — the
     // node the orchestrator dispatches to — is n-1 (removed).
@@ -778,6 +805,7 @@ async fn retried_resize_replays_recorded_outcome_not_500() {
     seed_node(&state).await;
     let net_id = create_network(&state, &token, "net-b", "10.88.1.0/24").await;
     let vm_id = create_vm_on_network(&state, &token, &net_id).await;
+    mark_vm_stopped(&state, &vm_id).await;
 
     // First resize: accepted.
     let (status, body) = resize_vm(&state, &token, &vm_id, 4, 2048).await;
@@ -874,6 +902,7 @@ async fn partial_resize_cpu_only_keeps_memory_and_keys_on_resolved_values() {
     seed_node(&state).await;
     let net_id = create_network(&state, &token, "net-partial-cpu", "10.94.1.0/24").await;
     let vm_id = create_vm_on_network(&state, &token, &net_id).await;
+    mark_vm_stopped(&state, &vm_id).await;
     let (old_cpu, old_memory) = desired_resources(&state, &vm_id).await;
     let new_cpu = old_cpu + 2;
 
@@ -913,6 +942,7 @@ async fn partial_resize_memory_only_keeps_cpu_and_keys_on_resolved_values() {
     seed_node(&state).await;
     let net_id = create_network(&state, &token, "net-partial-mem", "10.94.2.0/24").await;
     let vm_id = create_vm_on_network(&state, &token, &net_id).await;
+    mark_vm_stopped(&state, &vm_id).await;
     let (old_cpu, old_memory) = desired_resources(&state, &vm_id).await;
     let new_memory = old_memory + 512 * 1024 * 1024;
 
@@ -952,6 +982,7 @@ async fn full_resize_still_moves_both_dimensions_and_names_both() {
     seed_node(&state).await;
     let net_id = create_network(&state, &token, "net-full", "10.94.3.0/24").await;
     let vm_id = create_vm_on_network(&state, &token, &net_id).await;
+    mark_vm_stopped(&state, &vm_id).await;
     let (old_cpu, old_memory) = desired_resources(&state, &vm_id).await;
     let new_cpu = old_cpu + 1;
     let new_memory = old_memory + 1024 * 1024 * 1024;
@@ -982,6 +1013,130 @@ async fn full_resize_still_moves_both_dimensions_and_names_both() {
     );
 }
 
+/// Row 7: a fresh create leaves the VM desired `Running` with no observed
+/// state yet; compute resize must refuse it with 409 and mutate nothing.
+#[tokio::test]
+async fn resize_running_vm_is_refused_with_conflict_and_no_mutation() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state).await;
+    let net_id = create_network(&state, &token, "net-resize-running", "10.94.5.0/24").await;
+    let vm_id = create_vm_on_network(&state, &token, &net_id).await;
+    let before = desired_resources(&state, &vm_id).await;
+    let generation_before = desired_generation(&state, &vm_id).await;
+
+    let (status, body) = resize_vm(&state, &token, &vm_id, 4, 2048).await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "a running VM resize must be refused: {body}"
+    );
+    assert_eq!(body["code"], "CONFLICT");
+    assert!(
+        body["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("must be stopped before resize")),
+        "refusal must name the power-state precondition: {body}"
+    );
+    assert_eq!(
+        desired_resources(&state, &vm_id).await,
+        before,
+        "a refused resize must not touch resources"
+    );
+    assert_eq!(
+        desired_generation(&state, &vm_id).await,
+        generation_before,
+        "a refused resize must not bump the generation"
+    );
+    let operation_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM operations WHERE resource_id = ? AND operation_type = 'ResizeVm'",
+    )
+    .bind(&vm_id)
+    .fetch_one(&state.pool)
+    .await
+    .expect("count resize operations");
+    assert_eq!(
+        operation_count, 0,
+        "a refused resize must journal no operation"
+    );
+}
+
+/// Row 7: an observed state that is not quiescent (Running) or is
+/// unrecognized also fails closed with 409 and no mutation.
+#[tokio::test]
+async fn resize_refuses_observed_running_and_unknown_states() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state).await;
+    let net_id = create_network(&state, &token, "net-resize-observed", "10.94.6.0/24").await;
+    let vm_id = create_vm_on_network(&state, &token, &net_id).await;
+    mark_vm_stopped(&state, &vm_id).await;
+    let before = desired_resources(&state, &vm_id).await;
+    let generation_before = desired_generation(&state, &vm_id).await;
+
+    for runtime_status in ["Running", "Exploded"] {
+        sqlx::query("UPDATE vm_observed_state SET runtime_status = ? WHERE vm_id = ?")
+            .bind(runtime_status)
+            .bind(&vm_id)
+            .execute(&state.pool)
+            .await
+            .expect("set observed runtime status");
+        let (status, body) = resize_vm(&state, &token, &vm_id, 4, 2048).await;
+        assert_eq!(
+            status,
+            StatusCode::CONFLICT,
+            "observed {runtime_status} must fail closed: {body}"
+        );
+        assert_eq!(body["code"], "CONFLICT");
+        assert_eq!(desired_resources(&state, &vm_id).await, before);
+        assert_eq!(desired_generation(&state, &vm_id).await, generation_before);
+    }
+    let operation_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM operations WHERE resource_id = ? AND operation_type = 'ResizeVm'",
+    )
+    .bind(&vm_id)
+    .fetch_one(&state.pool)
+    .await
+    .expect("count resize operations");
+    assert_eq!(operation_count, 0);
+}
+
+/// Row 7: missing desired power state is not treated as stopped.
+#[tokio::test]
+async fn resize_refuses_missing_desired_power_state() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state).await;
+    let net_id = create_network(&state, &token, "net-resize-missing", "10.94.7.0/24").await;
+    let vm_id = create_vm_on_network(&state, &token, &net_id).await;
+    mark_vm_stopped(&state, &vm_id).await;
+    sqlx::query("UPDATE vm_desired_state SET desired_power_state = NULL WHERE vm_id = ?")
+        .bind(&vm_id)
+        .execute(&state.pool)
+        .await
+        .expect("clear desired power state");
+    let before = desired_resources(&state, &vm_id).await;
+    let generation_before = desired_generation(&state, &vm_id).await;
+
+    let (status, body) = resize_vm(&state, &token, &vm_id, 4, 2048).await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "missing desired power state must fail closed: {body}"
+    );
+    assert_eq!(body["code"], "CONFLICT");
+    assert_eq!(desired_resources(&state, &vm_id).await, before);
+    assert_eq!(desired_generation(&state, &vm_id).await, generation_before);
+    let operation_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM operations WHERE resource_id = ? AND operation_type = 'ResizeVm'",
+    )
+    .bind(&vm_id)
+    .fetch_one(&state.pool)
+    .await
+    .expect("count resize operations");
+    assert_eq!(operation_count, 0);
+}
+
 /// #1001: a payload with neither dimension is a 400 before any transaction:
 /// no row change, no generation bump, no operation row.
 #[tokio::test]
@@ -991,6 +1146,7 @@ async fn resize_without_any_dimension_is_bad_request_and_journals_nothing() {
     seed_node(&state).await;
     let net_id = create_network(&state, &token, "net-neither", "10.94.4.0/24").await;
     let vm_id = create_vm_on_network(&state, &token, &net_id).await;
+    mark_vm_stopped(&state, &vm_id).await;
     let before = desired_resources(&state, &vm_id).await;
     let generation_before = desired_generation(&state, &vm_id).await;
 
@@ -1423,6 +1579,7 @@ async fn resize_and_control_plane_reservations_share_one_sequence() {
     seed_node(&state).await;
     let net_id = create_network(&state, &token, "net-mono", "10.88.2.0/24").await;
     let vm_id = create_vm_on_network(&state, &token, &net_id).await;
+    mark_vm_stopped(&state, &vm_id).await;
 
     let (_receipt, before) = state
         .operation_repo
@@ -1492,4 +1649,85 @@ async fn resize_and_control_plane_reservations_share_one_sequence() {
         i64::try_from(later.get()).unwrap() > resize_generation,
         "a later CP acceptance must reserve above the resize"
     );
+}
+
+/// Row 7: a resize response only acknowledges acceptance of the `ResizeVm`
+/// operation. The operation remains `Accepted` (with no completion) until
+/// the executor converges it, and a same-args retry replays that recorded
+/// state without inserting a second operation or bumping the generation.
+#[tokio::test]
+async fn resize_does_not_succeed_before_executor_completion_and_retry_replays_acceptance() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state).await;
+    let net_id = create_network(&state, &token, "net-row7-resize", "10.97.0.0/24").await;
+    let vm_id = create_vm_on_network(&state, &token, &net_id).await;
+    mark_vm_stopped(&state, &vm_id).await;
+
+    let (status, body) = resize_vm(&state, &token, &vm_id, 4, 2048).await;
+    assert_eq!(status, StatusCode::OK, "resize body: {body}");
+    assert_eq!(body["accepted"], serde_json::json!(true));
+    assert!(
+        body["recorded_status"].is_null(),
+        "fresh resize must not claim a recorded terminal outcome: {body}"
+    );
+    let task_id = body["task_id"].as_str().expect("task_id").to_string();
+    let generation_after_first = desired_generation(&state, &vm_id).await;
+
+    let (op_type, op_status, completed_at): (String, String, Option<String>) = sqlx::query_as(
+        "SELECT operation_type, status, completed_at FROM operations WHERE operation_id = ?",
+    )
+    .bind(&task_id)
+    .fetch_one(&state.pool)
+    .await
+    .expect("resize operation row");
+    assert_eq!(op_type, "ResizeVm");
+    assert_eq!(
+        op_status, "Accepted",
+        "accept must not mark the resize succeeded before the executor runs"
+    );
+    assert_eq!(completed_at, None);
+    let operation_generation: i64 =
+        sqlx::query_scalar("SELECT desired_generation FROM operations WHERE operation_id = ?")
+            .bind(&task_id)
+            .fetch_one(&state.pool)
+            .await
+            .expect("operation generation");
+    assert_eq!(operation_generation, generation_after_first);
+
+    // Retrying while the executor has not completed replays the recorded
+    // Accepted outcome: no second row, no generation bump.
+    let (status, body) = resize_vm(&state, &token, &vm_id, 4, 2048).await;
+    assert_eq!(status, StatusCode::OK, "retry body: {body}");
+    assert_eq!(body["task_id"].as_str(), Some(task_id.as_str()));
+    assert_eq!(
+        body["recorded_status"], "Accepted",
+        "retry must disclose the still-nonterminal accepted state: {body}"
+    );
+    assert_eq!(
+        desired_generation(&state, &vm_id).await,
+        generation_after_first
+    );
+    let key = format!("resize-vm-{vm_id}-4-{}", 2048i64 * 1024 * 1024);
+    assert_eq!(operation_rows(&state, &key).await, 1);
+
+    // Once the executor completes the journaled operation, a retry replays
+    // the terminal outcome without re-running the mutation.
+    sqlx::query(
+        "UPDATE operations SET status = 'Succeeded', \
+         completed_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE operation_id = ?",
+    )
+    .bind(&task_id)
+    .execute(&state.pool)
+    .await
+    .expect("simulate executor completion");
+    let (status, body) = resize_vm(&state, &token, &vm_id, 4, 2048).await;
+    assert_eq!(status, StatusCode::OK, "completed retry body: {body}");
+    assert_eq!(body["task_id"].as_str(), Some(task_id.as_str()));
+    assert_eq!(body["recorded_status"], "Succeeded");
+    assert_eq!(
+        desired_generation(&state, &vm_id).await,
+        generation_after_first
+    );
+    assert_eq!(operation_rows(&state, &key).await, 1);
 }

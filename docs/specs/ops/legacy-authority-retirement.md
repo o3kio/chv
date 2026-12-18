@@ -45,15 +45,16 @@ symbol names are the contract.
 Compatibility-routed to Core in `core-managed` (translate and submit through
 `legacy_core_adapter`): `create_vm`, `start_vm`, `stop_vm`, `reboot_vm`,
 `delete_vm`, `delete_volume`, `attach_volume`, `detach_volume`,
-`snapshot_volume`, `clone_volume`, `snapshot_vm`, and the create/update half
-of `apply_vm_desired_state` (creation only; generations ≥ 2 are refused).
+`snapshot_volume`, `clone_volume`, `snapshot_vm`, `resize_vm`, and
+`apply_vm_desired_state` (generation 1 creates; generations ≥ 2 are
+compute-only `UpdateVm` desired-definition updates).
 
 Fail closed as gRPC `unimplemented` in `core-managed`, with the legacy
 effector still present for `legacy`: `apply_node_desired_state`,
 `apply_volume_desired_state`, `apply_network_desired_state`, `create_volume`,
-`resize_vm`, `resize_volume`, `restore_volume`, `delete_volume_snapshot`,
-`pause_vm`, `resume_vm`, `power_button_vm`, `add_disk`, `remove_device`,
-`add_net`, `resize_disk`, `restore_snapshot`, `coredump_vm`, `start_network`,
+`resize_volume`, `restore_volume`, `delete_volume_snapshot`, `pause_vm`,
+`resume_vm`, `power_button_vm`, `add_disk`, `remove_device`, `add_net`,
+`resize_disk`, `restore_snapshot`, `coredump_vm`, `start_network`,
 `stop_network`, `restart_network`, `migrate_vm`, `update_overlay`,
 `send_gratuitous_arp`, and `cancel_migration`.
 
@@ -73,12 +74,13 @@ is the inverse gate: available only in core-managed mode.
 ### Legacy-to-Core compatibility adapter
 
 - `crates/chv-agent-core/src/legacy_core_adapter.rs` — lossless mapping for
-  the supported subset (`Create`, `Start`, `Stop`, `Reboot`, `Delete` for VMs;
-  `AttachVolume`/`DetachVolume`; volume `Delete`, `Snapshot`, `Clone`; VM
-  `Snapshot`), deterministic namespaced operation IDs/idempotency mapping,
-  durable audit metadata, and fail-closed refusal of forced actions and
-  unmapped legacy fields. This module is retained in `core-managed` until the
-  Controller gRPC surface itself is retired or replaced.
+  the supported subset (`Create`, `Start`, `Stop`, `Reboot`, `Delete`,
+  compute-only `UpdateVm` for VMs; `AttachVolume`/`DetachVolume`; volume
+  `Delete`, `Snapshot`, `Clone`; VM `Snapshot`), deterministic namespaced
+  operation IDs/idempotency mapping, durable audit metadata, and fail-closed
+  refusal of forced actions and unmapped or immutable legacy fields. This
+  module is retained in `core-managed` until the Controller gRPC surface itself
+  is retired or replaced.
 
 ### Legacy copy replay and CP copy lane
 
@@ -163,7 +165,7 @@ evidence plus an updated mode-matrix/checklist row; do not close by prose.
 | 4 | VM snapshot restore (`restore_snapshot`) | Legacy effector; agent returns `unimplemented` in core-managed (`snapshot_vm` itself is routed to Core) | Implement Core restore or explicitly scope out/snapshot-restore-disallow with call-path removal | **Open** |
 | 5 | Live migration (`migrate_vm`/`MigrateVm`) | Core-managed agent returns `unimplemented`; CP migration state machine has no core-managed lane; E09 lane ran legacy (lane deviation); #1050 fence now refuses `migration.live` on legacy | Add Core migration/re-homing commands, executor state machine and CP orchestration; qualify in core-managed and record evidence (no qualification claim now) | **Open** |
 | 6 | Drain semantics / CP-driven re-homing | Legacy reconciler requests migrations and tracks drain; core-managed blocks drain + raises `drain_blocked`, no re-home path implemented | Implement CP-driven re-home/evacuation for core-managed nodes (and its failure/rollback semantics), or record explicit operator procedure and verify no supported deployment relies on auto-evacuation; align docs/tests | **Open** |
-| 7 | VM spec update/resize (`UpdateVm`, `ApplyVmDesiredState` gen ≥ 2) | Legacy reconciler/AgentServer updates; core-managed desired-state gen ≥ 2 refused; executor `UpdateVm` returns `Unsupported`; native PATCH journals but executor unsupported | Implement executor `UpdateVm` (including resize semantics) or explicitly scope out and fence/remove the supported resize call paths | **Open** |
+| 7 | VM spec update/resize (`UpdateVm`, `ApplyVmDesiredState` gen ≥ 2, direct `resize_vm`) | Implemented: Core `UpdateVm` is a compute-only desired-definition update; legacy desired-state generation ≥ 2 and direct `resize_vm` route to Core; stopped/non-running VMs atomically persist verified next-boot compute config; running VMs already at target converge without a VMM side effect; running VMs needing a live compute change are refused typed (`Unsupported`) before any config write/VMM side effect and are never implicitly restarted. Native `PATCH` journals compute-only updates; CP observes `ResizeVm` through `GetOperationStatus` (`CORE_OPERATION_KIND_UPDATE_VM = 6`); NodeCache projection preserves attachment generations and never regresses generation. Live CPU/memory resize is not implemented or advertised (`live_update_vcpus=false`, `live_update_memory=false`). Evidence: `update_vm_is_compute_only_and_rejects_every_immutable_field`, `update_vm_acceptance_cas_replay_and_topology_preservation`, `update_vm_compute_*`/`legacy_resize_persists_next_boot_compute`, `update_vm_*` runtime tests, `update_vm_projection_preserves_attachment_generations_and_monotonic_generation`, `resize_vm_in_progress_ack_polls_core_update_journal`, `native_update_vm_persists_compute_only_and_rejects_immutable_changes`, `resize_does_not_succeed_before_executor_completion_and_retry_replays_acceptance` | Retain evidence; stopped/next-boot compute updates are supported, while running live compute changes remain explicitly rejected typed until create-time hotplug reservation and guest qualification exist | **Closed** |
 | 8 | Network attach/detach and legacy network handlers (`AttachNetwork`/`DetachNetwork`, `add_net`, `remove_device`, `start_network`, `stop_network`, `restart_network`, `apply_network_desired_state`) | Executor returns `Unsupported` for AttachNetwork/DetachNetwork; AgentServer network handlers `unimplemented` in core-managed; legacy reconcile network mutation arms exist. `apply_network_policy` is an explicit core-managed carve-out accepted by #355 M2.2b (pinned by `apply_network_policy_accepted_in_core_managed_mode`) | Implement Core network attachment/operation model or explicitly retire/unsupported-document the affected call paths; confirm no supported network lifecycle depends on them. Retain `apply_network_policy` as shared/core-managed behavior and do not delete it blindly during removal | **Open** |
 | 9 | Other legacy-only AgentServer effectors: `pause_vm`, `resume_vm`, `power_button_vm`, `add_disk`, `resize_disk`, `coredump_vm`, `update_overlay`, `send_gratuitous_arp`, `cancel_migration`, `apply_node_desired_state`, `apply_volume_desired_state` | Fail closed `unimplemented` in core-managed; legacy implementations remain | For each: replace with Core operation/API, or record intentional unsupported disposition and remove the handler/caller before deleting legacy code | **Disposition required** |
 | 10 | Legacy copy replay / supervised copy lane (`legacy_copy_replay.rs`, `legacy_copy_replay_v1`, CP `SupervisedLegacyCopy`, `[orchestrator.legacy_copy]`) | Still used for copy-operation admission/replay/observation; core-managed copy RPCs submit to Core but the legacy replay/capability lane remains | Move copy dispatch/replay/observation to Core-native operation projection/status; then remove legacy replay fence, capability advertisement, CP lane and metrics; keep wire/schema compatibility per ADR-014 | **Open** |
@@ -184,11 +186,12 @@ map to this checklist as follows:
    verify every supported topology/installer lane and keep this criterion open
    until recorded.
 2. No supported deployment depends on legacy mutation/AgentServer-only RPCs —
-   blocked by checklist rows 1, 3–10, 13, and 16.
+   blocked by checklist rows 1, 3–6, 8–10, 13, and 16.
 3. Compatibility adapter paths have replacement or documented intentionally
-   unsupported status — blocked by rows 1, 3–10, and 16.
+   unsupported status — blocked by rows 1, 3–6, 8–10, and 16.
 4. Remaining Core executor gaps implemented or explicitly out of scope —
-   blocked by rows 7–8 and the standalone volume-resize gap in row 16.
+   blocked by row 8 (network attach/detach), the standalone volume-resize gap
+   in row 16, and the other open lifecycle parity gaps.
 5. Deprecation announcement and migration guidance shipped in CHANGELOG and
    release notes for at least one published minor release — #1050 adds the
    unreleased announcement; a released minor still must ship it.
@@ -212,6 +215,13 @@ Changed:
 - recorded the #1080 `DeleteVolume` closure, the standalone volume-resize gap
   (`mutate_volume` `action = "resize"` / `resize_volume`), the
   `apply_network_policy` core-managed carve-out, and the remaining open gaps.
+
+Subsequent Row 7 closure (not part of #1050) added compute-only Core
+`UpdateVm` execution, legacy desired-state generation ≥ 2 and direct
+`resize_vm` routing, CP `GetOperationStatus` observation, NodeCache projection,
+and native API/BFF tests. It supports stopped/non-running next-boot compute
+updates and refuses running live compute changes with a typed unsupported
+error; it does not claim live vCPU/memory resize support.
 
 Not changed (intentionally, because removal is not yet safe):
 

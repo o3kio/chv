@@ -2980,6 +2980,49 @@ impl LifecycleServiceImplementation {
             }
         }
     }
+
+    /// Row 7: compute resize is only accepted while the VM is not running.
+    /// The check runs before journaling an operation or mutating desired
+    /// state. Missing/unrecognized states fail closed with
+    /// `FailedPrecondition`.
+    async fn ensure_vm_stopped_for_compute_resize(
+        &self,
+        vm_id: &ResourceId,
+    ) -> Result<(), ControlPlaneServiceError> {
+        let power_state: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+            r#"
+            SELECT vds.desired_power_state, vos.runtime_status
+            FROM vm_desired_state vds
+            LEFT JOIN vm_observed_state vos ON vos.vm_id = vds.vm_id
+            WHERE vds.vm_id = ?
+            "#,
+        )
+        .bind(vm_id.as_str())
+        .fetch_optional(self.operation_repo.pool())
+        .await
+        .map_err(|e| {
+            ControlPlaneServiceError::Internal(format!(
+                "failed to check power state for vm {vm_id}: {e}"
+            ))
+        })?;
+        let Some((desired_power_state, observed_runtime_status)) = power_state else {
+            return Err(ControlPlaneServiceError::FailedPrecondition(format!(
+                "vm {vm_id} has no desired state and cannot be resized"
+            )));
+        };
+        let desired_stopped = matches!(desired_power_state.as_deref(), Some("Stopped" | "Created"));
+        let observed_stopped = matches!(
+            observed_runtime_status.as_deref(),
+            None | Some("Stopped" | "Created" | "Shutdown")
+        );
+        if !desired_stopped || !observed_stopped {
+            return Err(ControlPlaneServiceError::FailedPrecondition(format!(
+                "vm {vm_id} must be stopped before resize (desired_power_state={:?}, runtime_status={:?})",
+                desired_power_state, observed_runtime_status
+            )));
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -3403,6 +3446,8 @@ impl LifecycleService for LifecycleServiceImplementation {
         let meta = self.meta_from_request(request.meta)?;
         let node_id = Self::parse_node_id(request.node_id)?;
         let vm_id = Self::parse_vm_id(request.vm_id)?;
+
+        self.ensure_vm_stopped_for_compute_resize(&vm_id).await?;
 
         let (operation_id, desired_generation, _operation_created) = self
             .create_operation_and_emit(

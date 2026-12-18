@@ -1182,9 +1182,10 @@ message ResolveInspectRequiredOperationRequest {
 //
 // The control plane cannot read an agent's Core journal over the normal ack
 // path, so a lost terminal ack leaves a `SnapshotVolume`/`CloneVolume`/
-// `DeleteVolume`/`DeleteVolumeSnapshot`/`SnapshotVm` operation non-terminal
-// indefinitely. `GetOperationStatus` closes that observation gap for exactly
-// these five operation kinds.
+// `DeleteVolume`/`DeleteVolumeSnapshot`/`SnapshotVm` or a legacy desired-state
+// VM update (`ResizeVm`) operation non-terminal indefinitely.
+// `GetOperationStatus` closes that observation gap for exactly these operation
+// kinds.
 //
 // The caller supplies the same persisted identity the dispatch used — the
 // control-plane operation id (`meta.operation_id`), the target node
@@ -1201,6 +1202,10 @@ enum CoreOperationKind {
   CORE_OPERATION_KIND_SNAPSHOT_VM = 3;
   CORE_OPERATION_KIND_DELETE_VOLUME = 4;
   CORE_OPERATION_KIND_DELETE_VOLUME_SNAPSHOT = 5;
+  // Compute-only desired-definition update (`MutationCommand::UpdateVm`),
+  // submitted by the legacy desired-state VM update shim (for example
+  // `ResizeVm`) and by the native PATCH endpoint.
+  CORE_OPERATION_KIND_UPDATE_VM = 6;
 }
 
 // Journal-derived state of one Core operation.
@@ -1243,7 +1248,7 @@ message GetOperationStatusRequest {
   // Journal subject, matching the dispatch's journaling subject exactly: the
   // SOURCE volume for `SNAPSHOT_VOLUME`, the TARGET volume for
   // `CLONE_VOLUME` (never the clone source), the deleted volume for
-  // `DELETE_VOLUME`, and the VM for `SNAPSHOT_VM`.
+  // `DELETE_VOLUME`, and the VM for `SNAPSHOT_VM` and `UPDATE_VM`.
   // The Core operation id is derived from it in the agent; it is never
   // accepted from the caller.
   string subject_id = 3;

@@ -815,6 +815,16 @@ impl Harness {
         .expect("seed vm desired state");
     }
 
+    /// Move a seeded VM's desired power state to `Stopped` for compute
+    /// resize rows (Row 7 refuses running-VM resize).
+    async fn seed_vm_stopped(&self, vm_id: &str) {
+        sqlx::query("UPDATE vm_desired_state SET desired_power_state = 'Stopped' WHERE vm_id = ?")
+            .bind(vm_id)
+            .execute(&self.pool)
+            .await
+            .expect("mark vm desired state stopped");
+    }
+
     /// A volume owned by the seeded operator, on node `n-1` (the
     /// `volume_snapshot_clone.rs` seeding shape).
     async fn seed_volume(&self, volume_id: &str) {
@@ -1698,6 +1708,7 @@ async fn vm_resize_row() {
     h.seed_node().await;
     h.seed_vm("vm-1").await;
     h.seed_vm_desired_state("vm-1").await;
+    h.seed_vm_stopped("vm-1").await;
     let token = h.seed_jwt_as("operator").await;
 
     vm::execute(
@@ -1725,6 +1736,7 @@ async fn vm_resize_cpu_only_row() {
     h.seed_node().await;
     h.seed_vm("vm-1").await;
     h.seed_vm_desired_state("vm-1").await;
+    h.seed_vm_stopped("vm-1").await;
     let token = h.seed_jwt_as("operator").await;
 
     vm::execute(
@@ -1791,6 +1803,7 @@ async fn vm_resize_memory_only_row() {
     h.seed_node().await;
     h.seed_vm("vm-1").await;
     h.seed_vm_desired_state("vm-1").await;
+    h.seed_vm_stopped("vm-1").await;
     let token = h.seed_jwt_as("operator").await;
 
     vm::execute(

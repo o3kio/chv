@@ -100,9 +100,12 @@ operation journal and `chv_agent_journal_*` metrics are not the legacy path.
 
 **In `core-native` mode**, the native power endpoints deliberately return a
 structured `422 unsupported`; they do not enter the executor. Create/delete
-are accepted through the native CRUD surface and executed by the composed
-journal executor; `UpdateVm` is `unsupported` there. The legacy metrics
-listener and console are absent. Do not expect a legacy task record.
+and compute-only `PATCH` updates are accepted through the native CRUD surface
+and executed by the composed journal executor. A stopped/non-running VM update
+persists next-boot config; a running VM needing a live compute change is
+refused typed `unsupported` before side effects, and live resize is not
+advertised. The legacy metrics listener and console are absent. Do not expect
+a legacy task record.
 
 ## 3. Check the component named by the failure
 
@@ -228,9 +231,13 @@ listener and console are absent. Do not expect a legacy task record.
    liveness exemption with a one-time warning, and observed health stays
    `Unknown`. A `resume` never clears a prior `Unhealthy` verdict.
 5. **`unsupported`:** do not retry. Use the supported lifecycle surface for
-   the mode. In `core-managed`, resize/spec updates are refused until the
-   executor implements `UpdateVm`; in `core-native`, power actions are
-   deliberately unsupported in v1.
+   the mode. Compute-only VM updates (`UpdateVm`) are supported for stopped or
+   non-running VMs as next-boot config persistence; a running VM that needs a
+   live compute change is refused typed `unsupported` before any VMM side
+   effect. Stop the VM and retry the update if next-boot application is
+   acceptable (no implicit restart occurs). Live vCPU/memory resize is not
+   implemented or advertised. In `core-native`, power actions are deliberately
+   unsupported in v1.
 6. **InspectRequired:** verify the real-world VM state, then resolve with the
    matching disposition (`succeeded` when the intent happened, `failed` when
    it did not). Follow

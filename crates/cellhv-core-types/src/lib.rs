@@ -270,10 +270,17 @@ pub struct HostIdentity {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HostCapabilities {
+    /// Whether the full executable VM-definition CRUD/power surface is
+    /// available. Compute-only `UpdateVm` (`PATCH /v1/vms/{vm_id}`) is
+    /// executable without this flag; it only converges stopped/next-boot
+    /// compute config and refuses running live changes. This flag stays
+    /// false until the remaining definition and power surfaces are wired.
     pub vm_definitions: bool,
     pub power_start: bool,
     pub power_stop: bool,
     pub power_reboot: bool,
+    /// Live CPU/memory hot-update capability. Stopped/next-boot compute
+    /// convergence via `UpdateVm` does not make either flag true.
     pub live_update_vcpus: bool,
     pub live_update_memory: bool,
     pub event_watch: bool,
