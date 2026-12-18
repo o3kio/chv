@@ -20993,7 +20993,7 @@ mod tests {
     /// replayed verbatim by the next start/respawn.
     #[tokio::test]
     async fn update_vm_compute_stopped_persists_full_next_boot_payload() {
-        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
         let runtime_root = dir.path();
         let vm_id = "vm-update-stopped";
         let vm_dir = runtime_root.join("vms").join(vm_id);
@@ -21050,7 +21050,7 @@ mod tests {
     /// left behind.
     #[tokio::test]
     async fn update_vm_compute_stopped_rejects_unverifiable_config_without_writing() {
-        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
         let runtime_root = dir.path();
         let adapter = ProcessCloudHypervisorAdapter::new(dir.path().join("chv"));
         adapter.adopt_running_vms(runtime_root).await.unwrap();
@@ -21096,7 +21096,7 @@ mod tests {
     /// reports spare hotplug capacity: live resize is not qualified).
     #[tokio::test]
     async fn update_vm_compute_running_changed_refuses_before_side_effects() {
-        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
         let vm_id = "vm-update-running";
         let (adapter, mock, _console_peer, vm_dir) =
             hotplug_test_adapter(dir.path(), vm_id, vec![], 4).await;
@@ -21137,7 +21137,7 @@ mod tests {
     /// effect while still converging the persisted next-boot payload.
     #[tokio::test]
     async fn update_vm_compute_running_converged_updates_persisted_config_only() {
-        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
         let vm_id = "vm-update-converged";
         let (adapter, mock, _console_peer, vm_dir) =
             hotplug_test_adapter(dir.path(), vm_id, vec![], 4).await;
@@ -21568,7 +21568,7 @@ mod tests {
     /// state or touching the persisted config.
     #[tokio::test]
     async fn update_vm_compute_waits_for_lifecycle_lock() {
-        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
         let vm_id = "vm-update-lock";
         let (adapter, mock, _console_peer, vm_dir) =
             hotplug_test_adapter(dir.path(), vm_id, vec![], 4).await;
