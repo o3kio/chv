@@ -226,6 +226,13 @@ ON CONFLICT (volume_id) DO UPDATE SET
         THEN volume_desired_state.attachment_operation_id
         ELSE NULL
     END,
+    -- Row 16: preserve the resize operation owner while the patch leaves the
+    -- resize marker unchanged; clear it when the fragment changes the value.
+    resize_operation_id = CASE
+        WHEN volume_desired_state.resize_to_bytes IS EXCLUDED.resize_to_bytes
+        THEN volume_desired_state.resize_operation_id
+        ELSE NULL
+    END,
     requested_at = EXCLUDED.requested_at,
     updated_at = EXCLUDED.updated_at
 WHERE volume_desired_state.desired_generation <= EXCLUDED.desired_generation
@@ -474,6 +481,7 @@ INSERT INTO volume_desired_state (
     requested_by,
     updated_by,
     resize_to_bytes,
+    resize_operation_id,
     requested_at,
     updated_at
 )
@@ -484,6 +492,7 @@ VALUES (
     $4,
     $5,
     $6,
+    $8,
     strftime('%Y-%m-%dT%H:%M:%SZ', $7 / 1000.0, 'unixepoch'),
     strftime('%Y-%m-%dT%H:%M:%SZ', $7 / 1000.0, 'unixepoch')
 )
@@ -493,6 +502,7 @@ ON CONFLICT (volume_id) DO UPDATE SET
     requested_by = EXCLUDED.requested_by,
     updated_by = EXCLUDED.updated_by,
     resize_to_bytes = EXCLUDED.resize_to_bytes,
+    resize_operation_id = EXCLUDED.resize_operation_id,
     requested_at = EXCLUDED.requested_at,
     updated_at = EXCLUDED.updated_at
 WHERE volume_desired_state.desired_generation <= EXCLUDED.desired_generation
@@ -502,6 +512,13 @@ WHERE volume_desired_state.desired_generation <= EXCLUDED.desired_generation
   -- 'Deleting' on a volume whose backing the delete is concurrently
   -- reclaiming.
   AND volume_desired_state.desired_status IS NOT 'Deleting'
+  -- Row 16: a resize patch may claim an unowned marker or rewrite its own
+  -- marker, but can never overwrite/clear a different owning operation's
+  -- marker (including a legacy NULL patch clobbering an in-flight Core op).
+  AND (
+      volume_desired_state.resize_operation_id IS NULL
+      OR volume_desired_state.resize_operation_id = EXCLUDED.resize_operation_id
+  )
 "#;
 
 const PATCH_VOLUME_SNAPSHOT_SQL: &str = r#"
@@ -1040,12 +1057,21 @@ impl DesiredStateRepository {
 
     /// Persist a volume resize intent.
     ///
+    /// Row 16 mirrors the snapshot-family serialisation for Core-managed
+    /// resize: a non-retryable terminal operation replay writes nothing, and
+    /// a second live resize owner for the same volume is refused with a
+    /// conflict. Legacy patches (`resize_operation_id = None`) keep their
+    /// historical generation-fenced upsert.
+    ///
+    /// Returns `true` when the patch was written (including an idempotent
+    /// same-owner rewrite) and `false` for a non-retryable terminal replay.
+    ///
     /// `audit` follows [`Self::set_volume_attachment`].
     pub async fn set_volume_resize(
         &self,
         input: &VolumeResizePatchInput,
         audit: Option<&AuditOutboxInsert>,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         match audit {
             None => {
                 let mut conn = self.pool.acquire().await?;
@@ -1053,10 +1079,12 @@ impl DesiredStateRepository {
             }
             Some(audit) => {
                 let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
-                Self::set_volume_resize_on(&mut tx, input).await?;
-                enqueue_adopted_row(&mut tx, audit).await?;
+                let written = Self::set_volume_resize_on(&mut tx, input).await?;
+                if written {
+                    enqueue_adopted_row(&mut tx, audit).await?;
+                }
                 tx.commit().await?;
-                Ok(())
+                Ok(written)
             }
         }
     }
@@ -1064,8 +1092,62 @@ impl DesiredStateRepository {
     async fn set_volume_resize_on(
         conn: &mut sqlx::SqliteConnection,
         input: &VolumeResizePatchInput,
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         let generation = generation_to_i64(input.desired_generation)?;
+        if let Some(owner) = input.resize_operation_id.as_deref() {
+            let row: Option<(String, Option<String>)> =
+                sqlx::query_as("SELECT status, error_code FROM operations WHERE operation_id = ?1")
+                    .bind(owner)
+                    .fetch_optional(&mut *conn)
+                    .await?;
+            if let Some((status, error_code)) = row {
+                let not_retryable = matches!(
+                    status.as_str(),
+                    "Succeeded" | "Rejected" | "Cancelled" | "Stale" | "Conflict"
+                ) || (status == "Failed"
+                    && error_code.as_deref() == Some("NODE_REMOVED"));
+                if not_retryable {
+                    return Ok(false);
+                }
+            }
+            // Only one live resize owner per volume. A legacy NULL owner is
+            // not this operation and is refused rather than silently
+            // re-owned; a same-owner retry is an idempotent rewrite.
+            let marker: Option<Option<String>> = sqlx::query_scalar(
+                "SELECT resize_operation_id FROM volume_desired_state WHERE volume_id = ?1",
+            )
+            .bind(input.volume_id.as_str())
+            .fetch_optional(&mut *conn)
+            .await?;
+            if let Some(Some(existing_owner)) = marker {
+                if existing_owner != owner {
+                    return Err(StoreError::Conflict {
+                        entity: "volume",
+                        id: input.volume_id.to_string(),
+                        reason: "a resize operation is already in flight for this volume".into(),
+                    });
+                }
+            }
+        } else {
+            // A legacy resize has no operation owner. It keeps historical
+            // last-writer-wins legacy semantics, but must not clear or take
+            // over a Core-managed operation's durable marker.
+            let marker: Option<Option<String>> = sqlx::query_scalar(
+                "SELECT resize_operation_id FROM volume_desired_state WHERE volume_id = ?1",
+            )
+            .bind(input.volume_id.as_str())
+            .fetch_optional(&mut *conn)
+            .await?;
+            if let Some(Some(existing_owner)) = marker {
+                return Err(StoreError::Conflict {
+                    entity: "volume",
+                    id: input.volume_id.to_string(),
+                    reason: format!(
+                        "resize operation {existing_owner} is already in flight for this volume"
+                    ),
+                });
+            }
+        }
         let result = sqlx::query(PATCH_VOLUME_RESIZE_SQL)
             .bind(input.volume_id.as_str())
             .bind(generation)
@@ -1074,6 +1156,7 @@ impl DesiredStateRepository {
             .bind(&input.updated_by)
             .bind(input.resize_to_bytes)
             .bind(input.requested_unix_ms)
+            .bind(&input.resize_operation_id)
             .execute(&mut *conn)
             .await
             .map_err(|e| match &e {
@@ -1086,14 +1169,35 @@ impl DesiredStateRepository {
                 _ => StoreError::from(e),
             })?;
         if result.rows_affected() == 0 {
+            // Row 16: distinguish a competing resize marker owner from a stale
+            // generation or delete tombstone. The SQL fence above guarantees
+            // the marker was not clobbered either way.
+            let existing_owner: Option<Option<String>> = sqlx::query_scalar(
+                "SELECT resize_operation_id FROM volume_desired_state WHERE volume_id = ?1",
+            )
+            .bind(input.volume_id.as_str())
+            .fetch_optional(&mut *conn)
+            .await?;
+            if let Some(Some(existing_owner)) = existing_owner {
+                if input.resize_operation_id.as_deref() != Some(existing_owner.as_str()) {
+                    return Err(StoreError::Conflict {
+                        entity: "volume",
+                        id: input.volume_id.to_string(),
+                        reason: format!(
+                            "resize operation {existing_owner} is already in flight for this volume"
+                        ),
+                    });
+                }
+            }
             // #522 (review S1): a 'Deleting' tombstone blocks the
             // conflict arm (see the SQL) — refuse loudly instead of
             // reporting a stale generation. Same-connection check (see
             // `set_volume_attachment_on`).
             return Self::refuse_volume_patch_if_deleting_on(conn, &input.volume_id, generation)
-                .await;
+                .await
+                .map(|()| true);
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Persist a volume snapshot-family intent fragment (create, restore,
@@ -1869,6 +1973,9 @@ pub struct VolumeResizePatchInput {
     pub requested_by: Option<String>,
     pub updated_by: Option<String>,
     pub resize_to_bytes: Option<i64>,
+    /// Row 16: the `operations.operation_id` owning this resize marker.
+    /// `None` is the historical legacy path.
+    pub resize_operation_id: Option<String>,
     pub requested_unix_ms: i64,
 }
 

@@ -2614,6 +2614,237 @@ impl StorageBackend for LocalFileBackend {
         Ok(())
     }
 
+    /// Row 16: detached, session-free local raw growth-only resize.
+    ///
+    /// Validates the canonical `{volume_id}.img` carrier, local class,
+    /// raw-only options, exact expected old size, and growth-only bound, then
+    /// opens the carrier with `O_NOFOLLOW`, re-checks identity/size/magic on
+    /// the opened descriptor, grows it, and fsyncs before returning. Never
+    /// creates a session or handle.
+    async fn resize_at_locator(
+        &self,
+        volume_id: &str,
+        locator: &BackendLocator,
+        expected_old_size_bytes: u64,
+        new_size_bytes: u64,
+    ) -> Result<(), ChvError> {
+        if !matches!(
+            locator.backend_class.as_str(),
+            "local" | "local-file" | "localdisk"
+        ) {
+            return Err(ChvError::InvalidArgument {
+                field: "backend_class".to_string(),
+                reason: format!(
+                    "local locator resize only qualifies local classes, got '{}'",
+                    locator.backend_class
+                ),
+            });
+        }
+        Self::require_safe_name(volume_id, "volume_id")?;
+        let expected_locator = format!("{volume_id}.img");
+        if locator.locator != expected_locator {
+            return Err(ChvError::InvalidArgument {
+                field: "locator".to_string(),
+                reason: format!(
+                    "local locator resize requires the canonical carrier locator '{expected_locator}', got '{}'",
+                    locator.locator
+                ),
+            });
+        }
+        for key in locator.options.keys() {
+            if key.contains("nfs") {
+                return Err(ChvError::InvalidArgument {
+                    field: key.clone(),
+                    reason: "local locator resize must not carry NFS export fields".to_string(),
+                });
+            }
+            if !matches!(key.as_str(), "image_type" | "migratable") {
+                return Err(ChvError::InvalidArgument {
+                    field: key.clone(),
+                    reason: format!(
+                        "local locator resize does not accept option '{key}' (only image_type and migratable)"
+                    ),
+                });
+            }
+        }
+        let declared = declared_image_type_for_open(locator, None)?;
+        match declared {
+            None | Some(DeclaredImageType::Raw) => {}
+            Some(DeclaredImageType::Qcow2) => {
+                return Err(ChvError::InvalidArgument {
+                    field: "image_type".to_string(),
+                    reason: "core-managed local locator resize only qualifies raw artifacts; qcow2 is unsupported"
+                        .to_string(),
+                });
+            }
+        }
+        match locator.options.get("migratable").map(|raw| raw.trim()) {
+            None | Some("true") | Some("false") => {}
+            Some(_) => {
+                return Err(ChvError::InvalidArgument {
+                    field: "migratable".to_string(),
+                    reason: "migratable must be 'true' or 'false'".to_string(),
+                })
+            }
+        }
+        let max = chv_hypervisor_api::resources::MAX_VOLUME_BYTES as u64;
+        if expected_old_size_bytes == 0 || new_size_bytes == 0 {
+            return Err(ChvError::InvalidArgument {
+                field: "size_bytes".to_string(),
+                reason: "expected_old_size_bytes and new_size_bytes must be greater than zero"
+                    .to_string(),
+            });
+        }
+        if expected_old_size_bytes > max
+            || new_size_bytes > max
+            || i64::try_from(expected_old_size_bytes).is_err()
+            || i64::try_from(new_size_bytes).is_err()
+        {
+            return Err(ChvError::InvalidArgument {
+                field: "size_bytes".to_string(),
+                reason: format!("resize sizes must be at most {max} bytes"),
+            });
+        }
+        if new_size_bytes <= expected_old_size_bytes {
+            return Err(ChvError::InvalidArgument {
+                field: "new_size_bytes".to_string(),
+                reason: "local locator resize is growth-only: new_size_bytes must be greater than expected_old_size_bytes"
+                    .to_string(),
+            });
+        }
+
+        let path = self.resolve_path(locator);
+        let volume_id_owned = volume_id.to_string();
+        let handle = format!("local-{}-{}", volume_id, locator.locator);
+        tokio::task::spawn_blocking(move || -> Result<(), ChvError> {
+            use std::io::{Read as _, Seek as _, SeekFrom};
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&path)
+                .map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::NotFound {
+                        ChvError::NotFound {
+                            resource: "path".to_string(),
+                            id: path.to_string_lossy().to_string(),
+                        }
+                    } else if error.kind() == std::io::ErrorKind::InvalidInput
+                        || error.raw_os_error() == Some(libc::ELOOP)
+                    {
+                        ChvError::InvalidArgument {
+                            field: "locator".to_string(),
+                            reason: format!(
+                                "refusing to resize non-regular or symlink carrier {}",
+                                path.display()
+                            ),
+                        }
+                    } else {
+                        ChvError::BackendUnavailable {
+                            backend: "local".to_string(),
+                            reason: format!("failed to open carrier {} for resize: {error}", path.display()),
+                        }
+                    }
+                })?;
+            let metadata = file.metadata().map_err(|error| ChvError::BackendUnavailable {
+                backend: "local".to_string(),
+                reason: format!("failed to stat carrier {}: {error}", path.display()),
+            })?;
+            if !metadata.file_type().is_file() {
+                return Err(ChvError::InvalidArgument {
+                    field: "locator".to_string(),
+                    reason: format!("carrier {} is not a regular file", path.display()),
+                });
+            }
+            let actual_old = metadata.len();
+            if actual_old != expected_old_size_bytes {
+                return Err(ChvError::Conflict {
+                    resource: "volume resize operation".to_string(),
+                    id: format!(
+                        "carrier {} has size {actual_old}, expected old size {expected_old_size_bytes}",
+                        path.display()
+                    ),
+                });
+            }
+            let mut magic_reader = &file;
+            magic_reader.seek(SeekFrom::Start(0)).map_err(|error| {
+                ChvError::BackendUnavailable {
+                    backend: "local".to_string(),
+                    reason: format!("failed to seek carrier {}: {error}", path.display()),
+                }
+            })?;
+            let mut magic = [0u8; 4];
+            let read_len = magic_reader.read(&mut magic).unwrap_or(0);
+            if read_len == 4 && &magic == b"QFI\xfb" {
+                return Err(ChvError::InvalidArgument {
+                    field: "image_type".to_string(),
+                    reason: format!(
+                        "carrier {} is a qcow2 image; core-managed local resize qualifies raw artifacts only",
+                        path.display()
+                    ),
+                });
+            }
+            file.set_len(new_size_bytes)
+                .map_err(|error| ChvError::BackendUnavailable {
+                    backend: "local".to_string(),
+                    reason: format!("failed to grow carrier {}: {error}", path.display()),
+                })?;
+            file.sync_all().map_err(|error| ChvError::BackendUnavailable {
+                backend: "local".to_string(),
+                reason: format!("failed to sync resized carrier {}: {error}", path.display()),
+            })?;
+            drop(file);
+            if let Some(parent) = path.parent() {
+                let parent_file = std::fs::File::open(parent).map_err(|error| {
+                    ChvError::BackendUnavailable {
+                        backend: "local".to_string(),
+                        reason: format!(
+                            "failed to open carrier directory {} for sync: {error}",
+                            parent.display()
+                        ),
+                    }
+                })?;
+                parent_file.sync_all().map_err(|error| {
+                    ChvError::BackendUnavailable {
+                        backend: "local".to_string(),
+                        reason: format!(
+                            "failed to sync carrier directory {}: {error}",
+                            parent.display()
+                        ),
+                    }
+                })?;
+            }
+            info!(
+                volume_id = %volume_id_owned,
+                path = %path.display(),
+                expected_old_size_bytes,
+                new_size_bytes,
+                "resized detached local raw volume carrier"
+            );
+            Ok(())
+        })
+        .await
+        .map_err(|error| ChvError::BackendUnavailable {
+            backend: "local".to_string(),
+            reason: format!("spawn_blocking join error: {error}"),
+        })??;
+
+        if let Some(tracker) = self.dirty_trackers.write().await.get_mut(&handle) {
+            tracker.volume_size = new_size_bytes;
+            let needed_bytes = new_size_bytes.div_ceil(tracker.block_size).div_ceil(8) as usize;
+            if tracker.bitmap.len() < needed_bytes {
+                tracker.bitmap.resize(needed_bytes, 0);
+            }
+        }
+        self.record_volume_class(volume_id, "local").await;
+        self.clear_degraded(volume_id).await;
+        Ok(())
+    }
+
+    fn supports_locator_resize(&self, backend_class: &str) -> bool {
+        matches!(backend_class, "local" | "local-file" | "localdisk")
+    }
+
     fn serves_detached_local_carrier(&self) -> bool {
         // `local`/`local-file`/`localdisk` carriers are `{volume_id}.img`
         // under `runtime_dir`, so a detached standalone volume is resolvable
@@ -2653,7 +2884,11 @@ impl StorageBackend for LocalFileBackend {
             .unwrap_or_else(|| self.runtime_dir.clone());
 
         tokio::task::spawn_blocking(move || {
-            let (exists, size_bytes) = match std::fs::metadata(&path) {
+            // Never follow a symlink here: the resize path opens the carrier
+            // with O_NOFOLLOW, so a symlink must not be observable as a
+            // "published" artifact (in particular during pending-claim
+            // recovery, where it could otherwise prove a false exact size).
+            let (exists, size_bytes) = match std::fs::symlink_metadata(&path) {
                 Ok(meta) if meta.file_type().is_file() => (true, meta.len()),
                 Ok(_) => (false, 0),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => (false, 0),
@@ -7118,6 +7353,180 @@ mod tests {
         assert!(stat.part_in_flight);
         assert_eq!(stat.size_bytes, 0);
         assert!(part.exists(), "the probe must not delete a .part sibling");
+    }
+
+    /// Row 16: detached local locator resize grows a raw carrier in place on
+    /// an exact old-size match, without creating a session.
+    #[tokio::test]
+    async fn local_backend_resize_at_locator_grows_raw_carrier_without_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vol-loc.img");
+        std::fs::write(&path, vec![0u8; 4096]).unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        let mut locator = artifact_locator("vol-loc.img");
+        locator
+            .options
+            .insert("image_type".to_string(), "raw".to_string());
+        locator
+            .options
+            .insert("migratable".to_string(), "true".to_string());
+        assert!(backend.supports_locator_resize("local"));
+        assert!(backend.supports_locator_resize("local-file"));
+        assert!(backend.supports_locator_resize("localdisk"));
+        assert!(!backend.supports_locator_resize("lvm"));
+
+        backend
+            .resize_at_locator("vol-loc", &locator, 4096, 8192)
+            .await
+            .expect("raw carrier growth succeeds");
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 8192);
+        assert!(dir_entries(dir.path()) == vec!["vol-loc.img".to_string()]);
+    }
+
+    /// Row 16: locator resize refuses wrong class/locator/options/format,
+    /// invalid or non-growth sizes, stale old size, missing artifact, qcow2
+    /// magic, and symlink following without mutating anything.
+    #[tokio::test]
+    async fn local_backend_resize_at_locator_refuses_unqualified_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = LocalFileBackend::new(dir.path().to_path_buf());
+        let path = dir.path().join("vol-bad.img");
+        std::fs::write(&path, vec![0u8; 4096]).unwrap();
+        let max_plus_one = chv_hypervisor_api::resources::MAX_VOLUME_BYTES as u64 + 1;
+
+        let base = || artifact_locator("vol-bad.img");
+        let mut cases: Vec<(&str, BackendLocator, u64, u64, bool)> = Vec::new();
+        let mut push = |label: &'static str,
+                        mutate: fn(&mut BackendLocator),
+                        old: u64,
+                        new: u64,
+                        expect_conflict: bool| {
+            let mut locator = base();
+            mutate(&mut locator);
+            cases.push((label, locator, old, new, expect_conflict));
+        };
+        push(
+            "non-local class",
+            |l| l.backend_class = "lvm".into(),
+            4096,
+            8192,
+            false,
+        );
+        push(
+            "non-canonical locator",
+            |l| l.locator = "other.img".into(),
+            4096,
+            8192,
+            false,
+        );
+        push(
+            "nfs option",
+            |l| {
+                l.options.insert("nfs_mount_path".into(), "/mnt/x".into());
+            },
+            4096,
+            8192,
+            false,
+        );
+        push(
+            "unknown option",
+            |l| {
+                l.options.insert("unexpected".into(), "1".into());
+            },
+            4096,
+            8192,
+            false,
+        );
+        push(
+            "declared qcow2",
+            |l| {
+                l.options.insert("image_type".into(), "qcow2".into());
+            },
+            4096,
+            8192,
+            false,
+        );
+        push(
+            "invalid migratable",
+            |l| {
+                l.options.insert("migratable".into(), "maybe".into());
+            },
+            4096,
+            8192,
+            false,
+        );
+        push("zero old", |_| {}, 0, 8192, false);
+        push("zero new", |_| {}, 4096, 0, false);
+        push("equal", |_| {}, 4096, 4096, false);
+        push("shrink", |_| {}, 4096, 2048, false);
+        push(
+            "oversized old",
+            |_| {},
+            max_plus_one,
+            max_plus_one + 1,
+            false,
+        );
+        push("oversized new", |_| {}, 4096, max_plus_one, false);
+        push("stale old size", |_| {}, 2048, 8192, true);
+        for (label, locator, old, new, expect_conflict) in cases {
+            let error = backend
+                .resize_at_locator("vol-bad", &locator, old, new)
+                .await
+                .expect_err(label);
+            if expect_conflict {
+                assert!(
+                    matches!(error, ChvError::Conflict { .. }),
+                    "{label} must be Conflict, got {error:?}"
+                );
+            } else {
+                assert!(
+                    matches!(error, ChvError::InvalidArgument { .. }),
+                    "{label} must be InvalidArgument, got {error:?}"
+                );
+            }
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().len(),
+                4096,
+                "{label} must not mutate the carrier"
+            );
+        }
+
+        let missing = backend
+            .resize_at_locator(
+                "vol-missing",
+                &artifact_locator("vol-missing.img"),
+                4096,
+                8192,
+            )
+            .await
+            .expect_err("missing carrier");
+        assert!(matches!(missing, ChvError::NotFound { .. }));
+
+        let qcow_path = dir.path().join("vol-qcow.img");
+        let mut qcow = vec![0u8; 4096];
+        qcow[..4].copy_from_slice(b"QFI\xfb");
+        std::fs::write(&qcow_path, qcow).unwrap();
+        let error = backend
+            .resize_at_locator("vol-qcow", &artifact_locator("vol-qcow.img"), 4096, 8192)
+            .await
+            .expect_err("qcow2 magic");
+        assert!(matches!(error, ChvError::InvalidArgument { .. }));
+        assert_eq!(std::fs::metadata(&qcow_path).unwrap().len(), 4096);
+
+        let target = dir.path().join("target.img");
+        std::fs::write(&target, vec![0u8; 4096]).unwrap();
+        std::os::unix::fs::symlink(&target, dir.path().join("vol-link.img")).unwrap();
+        let error = backend
+            .resize_at_locator("vol-link", &artifact_locator("vol-link.img"), 4096, 8192)
+            .await
+            .expect_err("symlink carrier");
+        assert!(matches!(error, ChvError::InvalidArgument { .. }));
+        assert_eq!(std::fs::metadata(&target).unwrap().len(), 4096);
+        let stat = backend
+            .stat_artifact("vol-link", &artifact_locator("vol-link.img"))
+            .await
+            .unwrap();
+        assert!(!stat.exists, "stat must not follow a symlink carrier");
     }
 
     /// #990: a non-local class is never interpreted as a local path by the

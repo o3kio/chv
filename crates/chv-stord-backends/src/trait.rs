@@ -211,6 +211,41 @@ pub trait StorageBackend: Send + Sync + 'static {
         new_size_bytes: u64,
     ) -> Result<(), ChvError>;
 
+    /// Row 16: operation-scoped, session-free resize of a detached volume at
+    /// an explicit canonical backend locator.
+    ///
+    /// The qualified Core path is local raw only. Implementations MUST
+    /// validate class/locator/options/format, verify the existing artifact
+    /// has exactly `expected_old_size_bytes` before mutating (no-follow open
+    /// for local), reject shrink/equal sizes, grow only to
+    /// `new_size_bytes`, sync the data/metadata before returning success, and
+    /// never invent a session or handle. The default is a typed capability
+    /// refusal so a backend without a safe detached path cannot be mistaken
+    /// for success.
+    async fn resize_at_locator(
+        &self,
+        volume_id: &str,
+        _locator: &BackendLocator,
+        _expected_old_size_bytes: u64,
+        _new_size_bytes: u64,
+    ) -> Result<(), ChvError> {
+        Err(ChvError::InvalidArgument {
+            field: "backend_class".to_string(),
+            reason: format!(
+                "detached locator-based resize is not supported by the {} backend for volume {}",
+                self.backend_id(),
+                volume_id
+            ),
+        })
+    }
+
+    /// Whether this backend supports detached locator-based resize for the
+    /// wire backend class. The handler refuses non-qualified classes before
+    /// any durable claim or artifact mutation.
+    fn supports_locator_resize(&self, _backend_class: &str) -> bool {
+        false
+    }
+
     async fn prepare_snapshot(
         &self,
         volume_id: &str,
@@ -607,6 +642,22 @@ impl StorageBackend for Box<dyn StorageBackend> {
         new_size_bytes: u64,
     ) -> Result<(), ChvError> {
         (**self).resize(volume_id, handle, new_size_bytes).await
+    }
+
+    async fn resize_at_locator(
+        &self,
+        volume_id: &str,
+        locator: &BackendLocator,
+        expected_old_size_bytes: u64,
+        new_size_bytes: u64,
+    ) -> Result<(), ChvError> {
+        (**self)
+            .resize_at_locator(volume_id, locator, expected_old_size_bytes, new_size_bytes)
+            .await
+    }
+
+    fn supports_locator_resize(&self, backend_class: &str) -> bool {
+        (**self).supports_locator_resize(backend_class)
     }
 
     async fn prepare_snapshot(

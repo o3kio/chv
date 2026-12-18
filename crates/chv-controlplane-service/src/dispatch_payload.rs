@@ -20,6 +20,26 @@ pub(crate) fn resize_size_discriminator(bytes: u64) -> String {
     format!("{RESIZE_SIZE_PREFIX}{bytes}")
 }
 
+/// Row 16: decode a `ResizeVolume` dispatch payload, tolerating the optional
+/// `;volume-resize-authority=<legacy|core-managed>` marker appended after the
+/// historical `size=<bytes>` token. Legacy bytes stay exact `size=<bytes>`.
+pub(crate) fn resize_payload_size_and_authority(value: &str) -> Option<(u64, Option<&str>)> {
+    let rest = value.strip_prefix(RESIZE_SIZE_PREFIX)?;
+    let (size, authority) = match rest.split_once(';') {
+        None => (rest, None),
+        Some((size, marker)) => {
+            let authority =
+                marker.strip_prefix(chv_controlplane_store::VOLUME_RESIZE_AUTHORITY_PREFIX)?;
+            if authority.contains(';') || authority.is_empty() {
+                return None;
+            }
+            (size, Some(authority))
+        }
+    };
+    let bytes = size.parse::<u64>().ok()?;
+    Some((bytes, authority))
+}
+
 /// The accept discriminator for a `RebootVm` request.
 pub(crate) fn reboot_force_discriminator(force: bool) -> String {
     format!("{REBOOT_FORCE_PREFIX}{force}")

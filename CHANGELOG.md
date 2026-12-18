@@ -91,6 +91,65 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `docs/specs/adr/050-retire-legacy-authority.md`,
   `docs/OPERATIONS.md`, `docs/specs/ops/chvctl-cli-spec.md`, and
   `docs/release/current-status.md`.
+- **Core-managed standalone volume resize — row 16, local detached raw
+  growth-only qualification.** Standalone `ResizeVolume` (`POST /v1/volumes/mutate`
+  `action = "resize"` / legacy lifecycle `ResizeVolume` RPC) on a core-managed
+  node is now routed through a Core-journaled operation instead of being
+  accepted and refused at the agent. Qualified **only** for detached local raw
+  `data` standalone volumes with no NFS export linkage, safe volume/owner IDs,
+  positive bounded growth-only sizes (`new_size_bytes > current capacity_bytes`),
+  and a positive caller `expected_generation`; status: **Open — local detached
+  raw growth-only qualification**. **Non-local classes (`lvm`, `ceph`,
+  `iscsi`, `nfs`), qcow2/unknown images, and attached volumes remain refused
+  on core-managed nodes and legacy-only** — this is not all-class/all-case
+  retirement and the legacy resize path preserves those behaviors unchanged.
+  The BFF mutation trait/resize route accept optional `expected_generation`
+  (required positive for Core, optional for legacy) and refuse
+  unqualified/stale requests before any journal, marker, or capacity side
+  effect; the control plane resolves missing/NULL authority fail-open as
+  `legacy` (pre-#378 compatibility) and recognizes explicit `legacy`/
+  `core-managed` authority (explicit unknown/`core-native` authority and mode
+  changes refuse before journaling/dispatch), derives provenance only from
+  durable `volumes`/desired-state/node facts, and re-validates
+  class/raw/detached/no-export/data/growth/generation before dispatch. CP
+  migration `0102_volume_resize_operation_identity.sql` adds
+  `resize_operation_id` to `volume_desired_state`; resize acceptance/replay
+  persists and revalidates `expected_generation`, `set_volume_resize`/PATCH
+  guards prevent stale or other-operation acks from clearing/overwriting newer
+  markers or capacity, and owner-guarded completion updates capacity only
+  monotonically on matching success. Additive proto fields carry durable
+  provenance to the node; Core additive migration
+  `0011_resize_volume_operation.sql` extends operation kind/subject CHECKs for
+  `ResizeVolume` with no standalone Core volume table. The agent adapter maps
+  `ResizeVolume` to Core `MutationCommand::ResizeVolume` pre-journal, the
+  handler submits/waits for terminal ack, `GetOperationStatus` maps the new
+  kind, and the Core runtime re-validates subject/provenance/class/size/
+  growth/generation oracles/durable attachment before calling
+  `HostResourceController::resize_volume`; projection records the observed
+  volume generation without creating a VM-axis projection/session. Stord
+  reuses durable `volume_mutation_claims` kind `resize` with a per-volume
+  mutation gate and parameter digest binding operation + volume + locator +
+  expected old size + new size + canonical options; it rejects open/ambiguous
+  sessions, validates the canonical local `{volume_id}.img` locator with
+  no-follow semantics, probes exact old size on first attempt, grows only to
+  exactly the requested size with file+parent sync/durability, commits pending
+  recovery only on exact new-size artifact with no `.part` sibling (otherwise
+  fails closed), and aborts the pending claim on reported backend failure. The
+  legacy session-first attached resize path is unchanged when additive Core
+  fields are absent. Tests cover Core validation/migration/fixtures and
+  migration rewrite preservation, BFF/CP qualification/refusal/expected-
+  generation/accepted operation/outbox/marker/stale-ack guards, orchestrator
+  dispatch provenance/backfill/failure/authority-mode/durable-qualification
+  refusal, agent adapter/handler/status/projection/runtime/mock, stord
+  claim/digest/concurrency/open-session/`.part`/pending-recovery/backend-
+  failure/detached-local resize and legacy preservation, route boundary
+  parsing, and immutable migration checksums. Docs: updated
+  `docs/specs/ops/legacy-authority-retirement.md` (row 16 remains
+  **Open — local detached raw growth-only qualification**),
+  `docs/specs/ops/mode-feature-matrix.md`,
+  `docs/specs/cellhv-core-journal-executor.md`,
+  `docs/specs/adr/050-retire-legacy-authority.md`,
+  `docs/design/row-16-volume-resize.md`, and `docs/OPERATIONS.md`.
 
 ### Fixed
 - **Qualification recovery expectations after rc.22 (#1100).** The `main`

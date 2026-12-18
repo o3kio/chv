@@ -2464,6 +2464,167 @@ impl CloudHypervisorCoreRuntime {
         Ok(None)
     }
 
+    /// Execute a detached standalone data-volume resize (row 16).
+    ///
+    /// Defense in depth: even a pre-journaled row that bypassed the Core
+    /// authority validator must carry safe provenance, a `data` kind, the
+    /// expected old/new sizes in growth-only bounded order, local-only class,
+    /// raw/coherent format metadata, no NFS fields, a matching observed
+    /// generation, and no attachment or handle evidence before any resize
+    /// reaches stord. A successful resize never creates a stord session or
+    /// VM-axis projection.
+    async fn resize_volume(
+        &self,
+        operation: &OperationJournalEntry,
+        op_id: &str,
+    ) -> Result<Option<serde_json::Value>, RuntimeFailure> {
+        use chv_hypervisor_api::resources::{
+            is_known_backend_class, VolumeResizeRequest, MAX_VOLUME_BYTES,
+        };
+        let MutationCommand::ResizeVolume {
+            volume_id,
+            source_generation,
+            expected_generation,
+            backend_class,
+            size_bytes,
+            current_size_bytes,
+            image_type,
+            migratable,
+            nfs_mount_path,
+            nfs_fsid,
+            owner_id,
+            volume_kind,
+        } = Self::request_command(&operation.request)?
+        else {
+            return Err(RuntimeFailure::InvalidRequest);
+        };
+        let subject_volume = operation
+            .operation
+            .volume_id()
+            .ok_or(RuntimeFailure::InvalidRequest)?;
+        if subject_volume.as_str() != volume_id.as_str() {
+            return Err(RuntimeFailure::InvalidRequest);
+        }
+        cellhv_core_types::require_safe_id(volume_id.as_str(), "volume_id")
+            .map_err(|_| RuntimeFailure::InvalidRequest)?;
+        cellhv_core_types::require_safe_id(&owner_id, "owner_id")
+            .map_err(|_| RuntimeFailure::InvalidRequest)?;
+        if volume_kind != "data" || source_generation.get() == 0 || expected_generation.get() == 0 {
+            return Err(RuntimeFailure::InvalidRequest);
+        }
+        if !is_known_backend_class(&backend_class) {
+            return Err(RuntimeFailure::InvalidRequest);
+        }
+        if backend_class != "local" {
+            warn!(
+                volume_id = volume_id.as_str(),
+                backend_class = %backend_class,
+                operation_id = op_id,
+                "refusing core-managed volume resize: only backend class local is qualified"
+            );
+            return Err(RuntimeFailure::Unsupported);
+        }
+        if nfs_mount_path.is_some() || nfs_fsid.is_some() {
+            return Err(RuntimeFailure::InvalidRequest);
+        }
+        let max = MAX_VOLUME_BYTES as u64;
+        for value in [current_size_bytes, size_bytes] {
+            if value == 0 || value > max || i64::try_from(value).is_err() {
+                return Err(RuntimeFailure::InvalidRequest);
+            }
+        }
+        if size_bytes <= current_size_bytes {
+            return Err(RuntimeFailure::InvalidRequest);
+        }
+        let mut options = HashMap::new();
+        if let Some(declared) = image_type.as_deref() {
+            let normalized = declared_image_type(Some(declared)).map_err(Self::map_err)?;
+            let Some(normalized) = normalized else {
+                return Err(RuntimeFailure::InvalidRequest);
+            };
+            if normalized != "raw" {
+                return Err(RuntimeFailure::InvalidRequest);
+            }
+            options.insert("image_type".to_string(), normalized.to_string());
+        }
+        if let Some(migratable) = migratable {
+            options.insert("migratable".to_string(), migratable.to_string());
+        }
+        let expected = expected_generation.get();
+        match self
+            .volume_generation
+            .observed_generation(volume_id.as_str())
+            .await
+        {
+            Some(observed) if observed > 0 && observed == expected => {}
+            Some(observed) => {
+                warn!(
+                    volume_id = volume_id.as_str(),
+                    expected_generation = expected,
+                    observed_generation = observed,
+                    operation_id = op_id,
+                    "refusing volume resize: expected_generation does not match the last observed generation"
+                );
+                return Err(RuntimeFailure::VolumeGenerationMismatch);
+            }
+            None => {
+                warn!(
+                    volume_id = volume_id.as_str(),
+                    expected_generation = expected,
+                    operation_id = op_id,
+                    "refusing volume resize: this node has no authoritative generation observation"
+                );
+                return Err(RuntimeFailure::VolumeGenerationMismatch);
+            }
+        }
+        if let Some(owner) = self.volume_in_use.any_attachment(volume_id.as_str()).await {
+            warn!(
+                volume_id = volume_id.as_str(),
+                owner = %owner,
+                operation_id = op_id,
+                "refusing volume resize: durable attachment or handle evidence exists"
+            );
+            return Err(RuntimeFailure::VolumeInUse);
+        }
+        let in_memory_attachment = match self.side_effects.lock() {
+            Ok(map) => map.iter().find_map(|(vm_id, effects)| {
+                effects
+                    .volumes
+                    .iter()
+                    .any(|(id, _, _)| id == volume_id.as_str())
+                    .then(|| vm_id.clone())
+            }),
+            Err(_) => Some("<unknown>".to_string()),
+        };
+        if let Some(vm_id) = in_memory_attachment {
+            warn!(
+                volume_id = volume_id.as_str(),
+                vm_id,
+                operation_id = op_id,
+                "refusing volume resize: an in-memory VM side-effect entry still owns the volume"
+            );
+            return Err(RuntimeFailure::VolumeInUse);
+        }
+        let locator = format!("{}.img", volume_id.as_str());
+        self.resources
+            .resize_volume(VolumeResizeRequest {
+                volume_id: volume_id.as_str().to_string(),
+                backend_class,
+                locator,
+                options,
+                expected_old_size_bytes: current_size_bytes,
+                new_size_bytes: size_bytes,
+                expected_generation: expected,
+                owner_id,
+                volume_kind,
+                image_type,
+                operation_id: op_id.to_string(),
+            })
+            .await
+            .map_err(Self::map_err)?;
+        Ok(None)
+    }
+
     /// Apply a compute-only desired-definition update.
     ///
     /// The adapter owns the per-VM lifecycle lock across inspection,
@@ -2770,6 +2931,7 @@ impl CoreVmRuntime for CloudHypervisorCoreRuntime {
                 self.delete_volume_snapshot(&operation, op_id).await
             }
             OperationKind::CreateVolume => self.create_volume(&operation, op_id).await,
+            OperationKind::ResizeVolume => self.resize_volume(&operation, op_id).await,
             OperationKind::SnapshotVm => self.snapshot_vm(&operation, op_id).await,
             // Out-of-RC-lifecycle in M2.2a: these mutate a running VM's
             // attachment set, which needs the M2.2b/M3 projection work and

@@ -5,7 +5,7 @@
 
 use async_trait::async_trait;
 use chv_errors::ChvError;
-use chv_hypervisor_api::resources::HostResourceController;
+use chv_hypervisor_api::resources::{HostResourceController, VolumeResizeRequest};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -100,6 +100,8 @@ pub struct MockHostResourceController {
     /// `(volume_id, backend_class, locator, options, size_bytes, operation_id)`
     /// passed to `provision_volume` (row 1), in call order.
     pub provision_calls: Arc<Mutex<Vec<RecordedProvisionOptions>>>,
+    /// Validated requests passed to `resize_volume` (row 16), in call order.
+    pub resize_calls: Arc<Mutex<Vec<VolumeResizeRequest>>>,
 }
 
 impl MockHostResourceController {
@@ -121,6 +123,7 @@ impl MockHostResourceController {
             destroy_calls: Arc::new(Mutex::new(Vec::new())),
             delete_snapshot_calls: Arc::new(Mutex::new(Vec::new())),
             provision_calls: Arc::new(Mutex::new(Vec::new())),
+            resize_calls: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -209,6 +212,25 @@ impl HostResourceController for MockHostResourceController {
             export_path: format!("/var/lib/chv/volumes/{locator}"),
             size_bytes,
         })
+    }
+
+    async fn resize_volume(&self, request: VolumeResizeRequest) -> Result<(), ChvError> {
+        self.begin_step("resize")?;
+        self.record("resize", &request.volume_id);
+        self.resize_calls.lock().unwrap().push(request.clone());
+        if self
+            .volume_sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|session| session.volume_id == request.volume_id)
+        {
+            return Err(ChvError::VolumeInUse {
+                volume_id: request.volume_id,
+                reason: "a live session still exists for the volume".to_string(),
+            });
+        }
+        Ok(())
     }
 
     async fn open_volume(

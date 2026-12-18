@@ -334,13 +334,14 @@ WHERE $14 IS NULL
 ON CONFLICT (idempotency_key) DO NOTHING
 "#;
 
-/// Operation INSERT for the Core-managed snapshot-delete accept path.
+/// Operation INSERT for the Core-managed snapshot-delete and resize accept
+/// paths.
 ///
 /// The generic [`INSERT_OPERATION_SQL`] deliberately has no
-/// `expected_generation` column: only this destructive snapshot path (and the
-/// BFF-direct DeleteVolume tombstone) journals a caller-observed generation.
-/// `$14` is that expected generation and `$15` is the admission node; the
-/// remaining bindings match [`INSERT_OPERATION_SQL`].
+/// `expected_generation` column: only destructive/generation-fenced Core
+/// paths (and the BFF-direct DeleteVolume tombstone) journal a caller-observed
+/// generation. `$14` is that expected generation and `$15` is the admission
+/// node; the remaining bindings match [`INSERT_OPERATION_SQL`].
 const INSERT_OPERATION_WITH_EXPECTED_GENERATION_SQL: &str = r#"
 INSERT INTO operations (
     operation_id,
@@ -1243,6 +1244,81 @@ fn snapshot_delete_replay_from_row(
     })
 }
 
+/// Row 16: durable replay record for a Core-managed resize operation.
+#[derive(Debug, Clone)]
+pub struct ResizeVolumeReplayRecord {
+    pub operation_id: OperationId,
+    pub idempotency_key: String,
+    pub status: OperationStatus,
+    pub operation_type: String,
+    pub resource_id: Option<ResourceId>,
+    pub desired_generation: Option<Generation>,
+    pub expected_generation: Option<Generation>,
+    pub correlation_id: Option<String>,
+    pub dispatch_node_id: Option<String>,
+    pub error_code: Option<String>,
+}
+
+#[derive(sqlx::FromRow)]
+struct ResizeVolumeReplayRow {
+    operation_id: String,
+    idempotency_key: String,
+    status: String,
+    operation_type: String,
+    resource_id: Option<String>,
+    desired_generation: Option<i64>,
+    expected_generation: Option<i64>,
+    correlation_id: Option<String>,
+    dispatch_node_id: Option<String>,
+    error_code: Option<String>,
+}
+
+fn resize_replay_from_row(
+    row: ResizeVolumeReplayRow,
+) -> Result<ResizeVolumeReplayRecord, StoreError> {
+    let generation = |value: Option<i64>| -> Result<Option<Generation>, StoreError> {
+        value
+            .map(|value| {
+                u64::try_from(value).map(Generation::new).map_err(|_| {
+                    StoreError::InvalidConfiguration {
+                        reason: format!(
+                            "recorded generation for operation '{}' is negative",
+                            row.operation_id
+                        ),
+                    }
+                })
+            })
+            .transpose()
+    };
+    Ok(ResizeVolumeReplayRecord {
+        operation_id: OperationId::new(row.operation_id.clone()).map_err(|e| {
+            StoreError::InvalidConfiguration {
+                reason: e.to_string(),
+            }
+        })?,
+        idempotency_key: row.idempotency_key,
+        status: row
+            .status
+            .parse()
+            .map_err(|e: _| StoreError::InvalidConfiguration {
+                reason: format!("invalid operation status in database: {e}"),
+            })?,
+        operation_type: row.operation_type,
+        resource_id: row
+            .resource_id
+            .map(ResourceId::new)
+            .transpose()
+            .map_err(|e| StoreError::InvalidConfiguration {
+                reason: format!("invalid operation resource id in database: {e}"),
+            })?,
+        desired_generation: generation(row.desired_generation)?,
+        expected_generation: generation(row.expected_generation)?,
+        correlation_id: row.correlation_id,
+        dispatch_node_id: row.dispatch_node_id,
+        error_code: row.error_code,
+    })
+}
+
 impl OperationRepository {
     pub fn new(pool: StorePool) -> Self {
         Self { pool }
@@ -1562,6 +1638,73 @@ impl OperationRepository {
         row.map(snapshot_delete_replay_from_row).transpose()
     }
 
+    /// Row 16: look up one Core-managed resize operation by exact
+    /// idempotency key for accept-time replay validation.
+    pub async fn find_resize_volume_replay_by_key(
+        &self,
+        idempotency_key: &str,
+    ) -> Result<Option<ResizeVolumeReplayRecord>, StoreError> {
+        let row: Option<ResizeVolumeReplayRow> = sqlx::query_as(
+            "SELECT operation_id, idempotency_key, status, operation_type, resource_id, \
+                    desired_generation, expected_generation, correlation_id, \
+                    dispatch_node_id, error_code \
+             FROM operations WHERE idempotency_key = $1",
+        )
+        .bind(idempotency_key)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(resize_replay_from_row).transpose()
+    }
+
+    /// Row 16: find Core-managed resize operations by the caller-observed
+    /// natural identity `(volume, new size, expected_generation)`.
+    pub async fn find_resize_volume_replays_by_observation(
+        &self,
+        volume_id: &ResourceId,
+        new_size_bytes: u64,
+        expected_generation: Generation,
+    ) -> Result<Vec<ResizeVolumeReplayRecord>, StoreError> {
+        let expected = generation_to_i64(expected_generation)?;
+        let exact = format!("size={new_size_bytes}");
+        let prefixed = format!("size={new_size_bytes};%");
+        let rows: Vec<ResizeVolumeReplayRow> = sqlx::query_as(
+            "SELECT operation_id, idempotency_key, status, operation_type, resource_id, \
+                    desired_generation, expected_generation, correlation_id, \
+                    dispatch_node_id, error_code \
+             FROM operations \
+             WHERE operation_type = 'ResizeVolume' \
+               AND resource_id = $1 \
+               AND expected_generation = $2 \
+               AND (correlation_id = $3 OR correlation_id LIKE $4) \
+             ORDER BY requested_at ASC, operation_id ASC \
+             LIMIT 2",
+        )
+        .bind(volume_id.as_str())
+        .bind(expected)
+        .bind(exact)
+        .bind(prefixed)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter().map(resize_replay_from_row).collect()
+    }
+
+    /// Row 16: read one Core-managed resize replay record by durable id.
+    pub async fn find_resize_volume_replay_by_operation_id(
+        &self,
+        operation_id: &OperationId,
+    ) -> Result<Option<ResizeVolumeReplayRecord>, StoreError> {
+        let row: Option<ResizeVolumeReplayRow> = sqlx::query_as(
+            "SELECT operation_id, idempotency_key, status, operation_type, resource_id, \
+                    desired_generation, expected_generation, correlation_id, \
+                    dispatch_node_id, error_code \
+             FROM operations WHERE operation_id = $1",
+        )
+        .bind(operation_id.as_str())
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(resize_replay_from_row).transpose()
+    }
+
     /// Core-managed `DeleteVolumeSnapshot` accept with an auto-reserved
     /// dispatch generation.
     ///
@@ -1606,6 +1749,7 @@ impl OperationRepository {
                         recorded,
                         expected_generation,
                         volume_id,
+                        "volume_snapshot_delete",
                     )?;
                     tx.rollback().await?;
                     return Ok((receipt, generation));
@@ -1700,6 +1844,7 @@ impl OperationRepository {
                     recorded,
                     expected_generation,
                     volume_id,
+                    "volume_snapshot_delete",
                 )?;
                 tx.rollback().await?;
                 return Ok((receipt, generation));
@@ -1750,12 +1895,19 @@ impl OperationRepository {
         if let Some(row) = select_operation_by_key(&mut tx, &input.idempotency_key).await? {
             let (receipt, generation, recorded) = auto_replay_receipt_with_expected(row)?;
             ensure_replay_identity(&receipt, &input.operation_type, input.resource_id.as_ref())?;
-            ensure_replay_expected_generation(&receipt, recorded, expected_generation, volume_id)?;
+            ensure_replay_expected_generation(
+                &receipt,
+                recorded,
+                expected_generation,
+                volume_id,
+                "volume_snapshot_delete",
+            )?;
             ensure_replay_desired_generation(
                 &receipt,
                 generation,
                 input.desired_generation,
                 volume_id,
+                "volume_snapshot_delete",
             )?;
             tx.rollback().await?;
             return Ok(receipt);
@@ -1779,6 +1931,7 @@ impl OperationRepository {
                 recorded_generation,
                 input.desired_generation,
                 volume_id,
+                "volume_snapshot_delete",
             )?;
             tx.rollback().await?;
             return Ok(receipt);
@@ -1812,6 +1965,252 @@ impl OperationRepository {
             // are the same durable node resolved from the volume record.
             // Persist it so a later volume-row change cannot redirect the
             // destructive dispatch. The generic legacy path leaves this NULL.
+            .bind(Some(node_id))
+            .bind(input.requested_unix_ms)
+            .bind(generation_to_i64(expected_generation)?)
+            .bind(Some(node_id))
+            .execute(&mut *tx)
+            .await?;
+
+        if insert.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Err(StoreError::NotFound {
+                entity: "node",
+                id: node_id.to_string(),
+            });
+        }
+        tx.commit().await?;
+        Ok(OperationReceipt {
+            operation_id: input.operation_id.clone(),
+            status: input.status,
+            operation_type: input.operation_type.clone(),
+            resource_id: input.resource_id.clone(),
+            created: true,
+        })
+    }
+
+    /// Row 16: Core-managed `ResizeVolume` accept with an auto-reserved
+    /// dispatch generation. The caller-observed `expected_generation` is
+    /// validated against `volume_desired_state.desired_generation` and
+    /// journaled in the same `BEGIN IMMEDIATE` transaction.
+    pub async fn create_or_get_auto_generation_for_resize_volume(
+        &self,
+        input: &AutoOperationCreateInput,
+        key: AutoOperationKey,
+        node_id: &str,
+        volume_id: &ResourceId,
+        expected_generation: Generation,
+    ) -> Result<(OperationReceipt, Generation), StoreError> {
+        if expected_generation.get() == 0 {
+            return Err(StoreError::Conflict {
+                entity: "volume_resize",
+                id: volume_id.to_string(),
+                reason: "expected_generation must be greater than zero".to_string(),
+            });
+        }
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
+
+        let (idempotency_key, generation) = match key {
+            AutoOperationKey::Fixed(key) => {
+                if let Some(row) = select_operation_by_key(&mut tx, &key).await? {
+                    let (receipt, generation, recorded) = auto_replay_receipt_with_expected(row)?;
+                    ensure_replay_identity(
+                        &receipt,
+                        &input.operation_type,
+                        input.resource_id.as_ref(),
+                    )?;
+                    ensure_replay_expected_generation(
+                        &receipt,
+                        recorded,
+                        expected_generation,
+                        volume_id,
+                        "volume_resize",
+                    )?;
+                    tx.rollback().await?;
+                    return Ok((receipt, generation));
+                }
+                if let Some((receipt, generation)) = find_resize_natural_replay_tx(
+                    &mut tx,
+                    input.resource_id.as_ref(),
+                    &input.operation_type,
+                    volume_id,
+                    expected_generation,
+                    input.correlation_id.as_deref(),
+                )
+                .await?
+                {
+                    tx.rollback().await?;
+                    return Ok((receipt, generation));
+                }
+                let generation = allocate_generation(&mut tx).await?;
+                (key, generation)
+            }
+            AutoOperationKey::PerGeneration(build) => {
+                if let Some((receipt, generation)) = find_resize_natural_replay_tx(
+                    &mut tx,
+                    input.resource_id.as_ref(),
+                    &input.operation_type,
+                    volume_id,
+                    expected_generation,
+                    input.correlation_id.as_deref(),
+                )
+                .await?
+                {
+                    tx.rollback().await?;
+                    return Ok((receipt, generation));
+                }
+                let generation = allocate_generation(&mut tx).await?;
+                (build(generation), generation)
+            }
+        };
+
+        validate_resize_expected_generation(&mut tx, volume_id, expected_generation).await?;
+
+        let insert = sqlx::query(INSERT_OPERATION_WITH_EXPECTED_GENERATION_SQL)
+            .bind(input.operation_id.as_str())
+            .bind(idempotency_key.as_str())
+            .bind(input.resource_kind.as_str())
+            .bind(input.resource_id.as_ref().map(ResourceId::as_str))
+            .bind(&input.operation_type)
+            .bind(input.status.as_str())
+            .bind(&input.requested_by)
+            .bind(&input.updated_by)
+            .bind(Some(generation_to_i64(generation)?))
+            .bind(
+                input
+                    .observed_generation
+                    .map(generation_to_i64)
+                    .transpose()?,
+            )
+            .bind(&input.correlation_id)
+            .bind(Some(node_id))
+            .bind(input.requested_unix_ms)
+            .bind(generation_to_i64(expected_generation)?)
+            .bind(Some(node_id))
+            .execute(&mut *tx)
+            .await?;
+
+        if insert.rows_affected() == 0 {
+            if let Some(row) = select_operation_by_key(&mut tx, &idempotency_key).await? {
+                let (receipt, generation, recorded) = auto_replay_receipt_with_expected(row)?;
+                ensure_replay_identity(
+                    &receipt,
+                    &input.operation_type,
+                    input.resource_id.as_ref(),
+                )?;
+                ensure_replay_expected_generation(
+                    &receipt,
+                    recorded,
+                    expected_generation,
+                    volume_id,
+                    "volume_resize",
+                )?;
+                tx.rollback().await?;
+                return Ok((receipt, generation));
+            }
+            tx.rollback().await?;
+            return Err(StoreError::NotFound {
+                entity: "node",
+                id: node_id.to_string(),
+            });
+        }
+
+        tx.commit().await?;
+        Ok((
+            OperationReceipt {
+                operation_id: input.operation_id.clone(),
+                status: input.status,
+                operation_type: input.operation_type.clone(),
+                resource_id: input.resource_id.clone(),
+                created: true,
+            },
+            generation,
+        ))
+    }
+
+    /// Row 16: explicit-generation counterpart of
+    /// [`Self::create_or_get_auto_generation_for_resize_volume`].
+    pub async fn create_or_get_for_resize_volume(
+        &self,
+        input: &OperationCreateInput,
+        node_id: &str,
+        volume_id: &ResourceId,
+        expected_generation: Generation,
+    ) -> Result<OperationReceipt, StoreError> {
+        if expected_generation.get() == 0 {
+            return Err(StoreError::Conflict {
+                entity: "volume_resize",
+                id: volume_id.to_string(),
+                reason: "expected_generation must be greater than zero".to_string(),
+            });
+        }
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
+
+        if let Some(row) = select_operation_by_key(&mut tx, &input.idempotency_key).await? {
+            let (receipt, generation, recorded) = auto_replay_receipt_with_expected(row)?;
+            ensure_replay_identity(&receipt, &input.operation_type, input.resource_id.as_ref())?;
+            ensure_replay_expected_generation(
+                &receipt,
+                recorded,
+                expected_generation,
+                volume_id,
+                "volume_resize",
+            )?;
+            ensure_replay_desired_generation(
+                &receipt,
+                generation,
+                input.desired_generation,
+                volume_id,
+                "volume_resize",
+            )?;
+            tx.rollback().await?;
+            return Ok(receipt);
+        }
+
+        if let Some((receipt, recorded_generation)) = find_resize_natural_replay_tx(
+            &mut tx,
+            input.resource_id.as_ref(),
+            &input.operation_type,
+            volume_id,
+            expected_generation,
+            input.correlation_id.as_deref(),
+        )
+        .await?
+        {
+            ensure_replay_desired_generation(
+                &receipt,
+                recorded_generation,
+                input.desired_generation,
+                volume_id,
+                "volume_resize",
+            )?;
+            tx.rollback().await?;
+            return Ok(receipt);
+        }
+
+        validate_resize_expected_generation(&mut tx, volume_id, expected_generation).await?;
+        let insert = sqlx::query(INSERT_OPERATION_WITH_EXPECTED_GENERATION_SQL)
+            .bind(input.operation_id.as_str())
+            .bind(&input.idempotency_key)
+            .bind(input.resource_kind.as_str())
+            .bind(input.resource_id.as_ref().map(ResourceId::as_str))
+            .bind(&input.operation_type)
+            .bind(input.status.as_str())
+            .bind(&input.requested_by)
+            .bind(&input.updated_by)
+            .bind(
+                input
+                    .desired_generation
+                    .map(generation_to_i64)
+                    .transpose()?,
+            )
+            .bind(
+                input
+                    .observed_generation
+                    .map(generation_to_i64)
+                    .transpose()?,
+            )
+            .bind(&input.correlation_id)
             .bind(Some(node_id))
             .bind(input.requested_unix_ms)
             .bind(generation_to_i64(expected_generation)?)
@@ -3406,6 +3805,171 @@ impl OperationRepository {
             status_applied: true,
             detached_volumes,
         })
+    }
+
+    /// Row 16: terminalize a `ResizeVolume` operation and converge its
+    /// operation-owned resize marker and capacity in ONE `BEGIN IMMEDIATE`
+    /// transaction.
+    ///
+    /// - The status write is the same active-only guarded transition used by
+    ///   the other volume-mutation completions; a stale/late ack that loses
+    ///   the transition changes nothing.
+    /// - Core-managed rows own `volume_desired_state.resize_operation_id` (the
+    ///   operation id). Capacity is updated and the marker cleared only while
+    ///   that exact owner still owns the row, so a late ack cannot overwrite a
+    ///   newer resize marker/capacity.
+    /// - Legacy rows journal `expected_generation = NULL` and keep the
+    ///   historical NULL `resize_operation_id` marker. They are fenced by the
+    ///   accepted generation, the requested size and a NULL owner marker, which
+    ///   preserves legacy behavior while still refusing to clobber a newer
+    ///   resize (legacy or Core).
+    /// - A successful completion advances `volumes.capacity_bytes` (never
+    ///   shrinking an already-larger capacity); every terminal outcome clears
+    ///   only this operation's owned marker so a failed Core resize does not
+    ///   strand the volume.
+    ///
+    /// Returns `true` when this call applied the terminal status transition.
+    pub async fn complete_volume_resize(
+        &self,
+        input: &OperationStatusUpdateInput,
+        volume_id: &str,
+        new_size_bytes: Option<i64>,
+    ) -> Result<bool, StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE;").await?;
+        let operation: Option<(Option<String>, Option<i64>, String)> = sqlx::query_as(
+            "SELECT correlation_id, desired_generation, idempotency_key \
+             FROM operations WHERE operation_id = $1 AND operation_type = 'ResizeVolume' \
+               AND resource_id = $2",
+        )
+        .bind(input.operation_id.as_str())
+        .bind(volume_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((correlation_id, operation_generation, idempotency_key)) = operation else {
+            tx.rollback().await?;
+            return Ok(false);
+        };
+        let updated = sqlx::query(COMPLETE_VOLUME_OPERATION_STATUS_SQL)
+            .bind(input.operation_id.as_str())
+            .bind("ResizeVolume")
+            .bind(volume_id)
+            .bind(input.status.as_str())
+            .bind(&input.error_code)
+            .bind(&input.error_message)
+            .bind(
+                input
+                    .observed_generation
+                    .map(generation_to_i64)
+                    .transpose()?,
+            )
+            .bind(&input.updated_by)
+            .bind(input.updated_unix_ms)
+            .execute(&mut *tx)
+            .await?;
+        if updated.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+
+        // Authority is proven only by the durable Core marker, never by the
+        // mere presence of `expected_generation`: pre-fix legacy rows and
+        // replayed legacy rows can also carry a non-NULL expected_generation.
+        fn marker_authority(value: &str) -> Option<&str> {
+            value
+                .split_once(';')
+                .and_then(|(_, marker)| marker.strip_prefix(crate::VOLUME_RESIZE_AUTHORITY_PREFIX))
+        }
+        let correlation_authority = correlation_id.as_deref().and_then(marker_authority);
+        let key_authority = idempotency_key
+            .rsplit_once(':')
+            .and_then(|(_, discriminator)| marker_authority(discriminator));
+        let core_managed =
+            correlation_authority.or(key_authority) == Some(crate::AUTHORITY_MODE_CORE_MANAGED);
+
+        let marker: Option<(i64, Option<String>, Option<i64>)> = sqlx::query_as(
+            "SELECT desired_generation, resize_operation_id, resize_to_bytes \
+             FROM volume_desired_state WHERE volume_id = $1",
+        )
+        .bind(volume_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let owned = match marker {
+            None => false,
+            Some((vds_generation, resize_owner, resize_to_bytes)) => {
+                if core_managed {
+                    resize_owner.as_deref() == Some(input.operation_id.as_str())
+                        && (new_size_bytes.is_none() || resize_to_bytes == new_size_bytes)
+                } else {
+                    resize_owner.is_none()
+                        && operation_generation == Some(vds_generation)
+                        && (new_size_bytes.is_none() || resize_to_bytes == new_size_bytes)
+                }
+            }
+        };
+
+        if owned {
+            if input.status == OperationStatus::Succeeded {
+                if let Some(new_size) = new_size_bytes {
+                    // Growth-only and monotonic: a stale completion must never
+                    // shrink a capacity another operation already advanced.
+                    sqlx::query(
+                        "UPDATE volumes SET capacity_bytes = $1 \
+                         WHERE volume_id = $2 AND capacity_bytes <= $1",
+                    )
+                    .bind(new_size)
+                    .bind(volume_id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+            }
+            if core_managed {
+                // A terminal Core resize (success or failure) releases only
+                // the marker it owns; a newer operation's marker/capacity is
+                // never touched.
+                if let Some(new_size) = new_size_bytes {
+                    sqlx::query(
+                        "UPDATE volume_desired_state \
+                         SET resize_to_bytes = NULL, resize_operation_id = NULL \
+                         WHERE volume_id = $1 AND resize_operation_id = $2 \
+                           AND resize_to_bytes = $3",
+                    )
+                    .bind(volume_id)
+                    .bind(input.operation_id.as_str())
+                    .bind(new_size)
+                    .execute(&mut *tx)
+                    .await?;
+                } else {
+                    sqlx::query(
+                        "UPDATE volume_desired_state \
+                         SET resize_to_bytes = NULL, resize_operation_id = NULL \
+                         WHERE volume_id = $1 AND resize_operation_id = $2",
+                    )
+                    .bind(volume_id)
+                    .bind(input.operation_id.as_str())
+                    .execute(&mut *tx)
+                    .await?;
+                }
+            } else if input.status == OperationStatus::Succeeded {
+                // Legacy historical behavior clears the marker only on
+                // success, fenced to the exact generation/marker it wrote.
+                if let Some(new_size) = new_size_bytes {
+                    sqlx::query(
+                        "UPDATE volume_desired_state \
+                         SET resize_to_bytes = NULL \
+                         WHERE volume_id = $1 AND resize_operation_id IS NULL \
+                           AND desired_generation = $2 AND resize_to_bytes = $3",
+                    )
+                    .bind(volume_id)
+                    .bind(operation_generation)
+                    .bind(new_size)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+            }
+        }
+
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// Terminalize a succeeded `DetachVolume`/`DeleteVolume` and converge the
@@ -5446,13 +6010,14 @@ fn ensure_replay_expected_generation(
     recorded: Option<i64>,
     expected: Generation,
     volume_id: &ResourceId,
+    entity: &'static str,
 ) -> Result<(), StoreError> {
     let expected_i64 = generation_to_i64(expected)?;
     if recorded == Some(expected_i64) {
         return Ok(());
     }
     Err(StoreError::Conflict {
-        entity: "volume_snapshot_delete",
+        entity,
         id: volume_id.to_string(),
         reason: format!(
             "operation {} was journaled with expected_generation {:?}, not {}; \
@@ -5472,12 +6037,13 @@ fn ensure_replay_desired_generation(
     recorded: Generation,
     requested: Option<Generation>,
     volume_id: &ResourceId,
+    entity: &'static str,
 ) -> Result<(), StoreError> {
     if recorded.get() > 0 && requested == Some(recorded) {
         return Ok(());
     }
     Err(StoreError::Conflict {
-        entity: "volume_snapshot_delete",
+        entity,
         id: volume_id.to_string(),
         reason: format!(
             "operation {} was journaled with desired_generation {}, not {:?}; \
@@ -5619,6 +6185,147 @@ async fn validate_delete_snapshot_expected_generation(
         Some(current) if current > 0 && current == expected_i64 => Ok(()),
         Some(current) => Err(StoreError::Conflict {
             entity: "volume_snapshot_delete",
+            id: volume_id.to_string(),
+            reason: format!(
+                "expected_generation {} does not match the current volume generation {}",
+                expected_i64, current
+            ),
+        }),
+        None => Err(StoreError::NotFound {
+            entity: "volume_desired_state",
+            id: volume_id.to_string(),
+        }),
+    }
+}
+
+async fn find_resize_natural_replay_tx(
+    conn: &mut SqliteConnection,
+    resource_id: Option<&ResourceId>,
+    operation_type: &str,
+    volume_id: &ResourceId,
+    expected_generation: Generation,
+    correlation_id: Option<&str>,
+) -> Result<Option<(OperationReceipt, Generation)>, StoreError> {
+    if operation_type != "ResizeVolume" {
+        return Ok(None);
+    }
+    let Some(resource_id) = resource_id else {
+        return Ok(None);
+    };
+    if resource_id != volume_id {
+        return Err(StoreError::Conflict {
+            entity: "volume_resize",
+            id: volume_id.to_string(),
+            reason: format!("operation subject {resource_id} does not match volume {volume_id}"),
+        });
+    }
+    let expected = generation_to_i64(expected_generation)?;
+    let rows: Vec<ResizeVolumeReplayRow> = sqlx::query_as(
+        "SELECT operation_id, idempotency_key, status, operation_type, resource_id, \
+                desired_generation, expected_generation, correlation_id, \
+                dispatch_node_id, error_code \
+         FROM operations \
+         WHERE operation_type = 'ResizeVolume' \
+           AND resource_id = $1 \
+           AND expected_generation = $2 \
+         ORDER BY requested_at ASC, operation_id ASC \
+         LIMIT 2",
+    )
+    .bind(volume_id.as_str())
+    .bind(expected)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut matches = rows
+        .into_iter()
+        .map(resize_replay_from_row)
+        .collect::<Result<Vec<_>, _>>()?;
+    match matches.len() {
+        0 => Ok(None),
+        1 => {
+            let Some(record) = matches.pop() else {
+                return Ok(None);
+            };
+            let requested_correlation = correlation_id.unwrap_or_default();
+            let recorded_correlation = record.correlation_id.as_deref().unwrap_or_default();
+            if recorded_correlation != requested_correlation {
+                return Err(StoreError::Conflict {
+                    entity: "volume_resize",
+                    id: volume_id.to_string(),
+                    reason: format!(
+                        "operation {} was journaled with a different resize payload/authority; \
+                         refusing a changed replay",
+                        record.operation_id
+                    ),
+                });
+            }
+            let generation = record
+                .desired_generation
+                .filter(|generation| generation.get() > 0)
+                .ok_or_else(|| StoreError::Conflict {
+                    entity: "volume_resize",
+                    id: volume_id.to_string(),
+                    reason: format!(
+                        "operation {} has no positive durable desired_generation; replay \
+                         authority cannot be proven",
+                        record.operation_id
+                    ),
+                })?;
+            let expected_i64 = generation_to_i64(expected_generation)?;
+            if record.expected_generation.map(Generation::get) != Some(expected_i64 as u64) {
+                return Err(StoreError::Conflict {
+                    entity: "volume_resize",
+                    id: volume_id.to_string(),
+                    reason: format!(
+                        "operation {} was journaled with expected_generation {:?}, not {}",
+                        record.operation_id, record.expected_generation, expected_i64
+                    ),
+                });
+            }
+            Ok(Some((
+                OperationReceipt {
+                    operation_id: record.operation_id,
+                    status: record.status,
+                    operation_type: record.operation_type,
+                    resource_id: record.resource_id,
+                    created: false,
+                },
+                generation,
+            )))
+        }
+        _ => Err(StoreError::Conflict {
+            entity: "volume_resize",
+            id: volume_id.to_string(),
+            reason: format!(
+                "multiple ResizeVolume operations for volume {volume_id} were journaled \
+                 with expected_generation {expected}; refusing an ambiguous replay"
+            ),
+        }),
+    }
+}
+
+async fn validate_resize_expected_generation(
+    conn: &mut SqliteConnection,
+    volume_id: &ResourceId,
+    expected: Generation,
+) -> Result<(), StoreError> {
+    if expected.get() == 0 {
+        return Err(StoreError::Conflict {
+            entity: "volume_resize",
+            id: volume_id.to_string(),
+            reason: "expected_generation must be greater than zero".to_string(),
+        });
+    }
+    let expected_i64 = generation_to_i64(expected)?;
+    let current: Option<i64> = sqlx::query_scalar(
+        "SELECT desired_generation FROM volume_desired_state WHERE volume_id = $1",
+    )
+    .bind(volume_id.as_str())
+    .fetch_optional(conn)
+    .await?;
+    match current {
+        Some(current) if current > 0 && current == expected_i64 => Ok(()),
+        Some(current) => Err(StoreError::Conflict {
+            entity: "volume_resize",
             id: volume_id.to_string(),
             reason: format!(
                 "expected_generation {} does not match the current volume generation {}",
@@ -6997,5 +7704,451 @@ mod tests {
             updated_by: Some("tester".into()),
             updated_unix_ms: 1_700_000_000_000,
         }
+    }
+
+    async fn seed_resize_volume(pool: &StorePool, volume_id: &str, capacity: i64) {
+        sqlx::query(
+            "INSERT INTO nodes (node_id, hostname, display_name) \
+             VALUES ('node-resize-store', 'host', 'host')",
+        )
+        .execute(pool)
+        .await
+        .ok();
+        sqlx::query(
+            "INSERT INTO volumes (volume_id, display_name, capacity_bytes) VALUES ($1, $1, $2)",
+        )
+        .bind(volume_id)
+        .bind(capacity)
+        .execute(pool)
+        .await
+        .expect("seed volume");
+        sqlx::query(
+            "INSERT INTO volume_desired_state (volume_id, desired_generation, desired_status) \
+             VALUES ($1, 2, 'Available')",
+        )
+        .bind(volume_id)
+        .execute(pool)
+        .await
+        .expect("seed vds");
+    }
+
+    #[allow(clippy::too_many_arguments)] // mirrors the resize replay tuple
+    async fn seed_resize_operation(
+        pool: &StorePool,
+        operation_id: &str,
+        volume_id: &str,
+        status: &str,
+        generation: i64,
+        expected_generation: Option<i64>,
+        correlation_id: Option<&str>,
+        idempotency_key: &str,
+    ) {
+        sqlx::query(
+            "INSERT INTO operations \
+             (operation_id, idempotency_key, resource_kind, resource_id, operation_type, \
+              status, requested_by, desired_generation, expected_generation, correlation_id, \
+              requested_at, created_at, updated_at) \
+             VALUES (?1, ?2, 'volume', ?3, 'ResizeVolume', ?4, 'tester', ?5, ?6, ?7, \
+                     strftime('%Y-%m-%dT%H:%M:%SZ','now'), \
+                     strftime('%Y-%m-%dT%H:%M:%SZ','now'), \
+                     strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+        )
+        .bind(operation_id)
+        .bind(idempotency_key)
+        .bind(volume_id)
+        .bind(status)
+        .bind(generation)
+        .bind(expected_generation)
+        .bind(correlation_id)
+        .execute(pool)
+        .await
+        .expect("seed resize operation");
+    }
+
+    fn auto_resize_input(
+        operation_id: &str,
+        volume_id: &str,
+        correlation: &str,
+    ) -> AutoOperationCreateInput {
+        AutoOperationCreateInput {
+            operation_id: OperationId::new(operation_id.to_string()).expect("operation id"),
+            resource_kind: ResourceKind::Volume,
+            resource_id: Some(ResourceId::new(volume_id).unwrap()),
+            operation_type: "ResizeVolume".to_string(),
+            status: OperationStatus::Accepted,
+            requested_by: Some("tester".to_string()),
+            updated_by: Some("tester".to_string()),
+            observed_generation: None,
+            correlation_id: Some(correlation.to_string()),
+            requested_unix_ms: 1_700_000_000_000,
+        }
+    }
+
+    #[tokio::test]
+    async fn resize_volume_auto_generation_persists_expected_generation_and_replays() {
+        let pool = create_test_pool().await;
+        let repo = OperationRepository::new(pool.clone());
+        let volume_id = ResourceId::new("vol-resize-store").unwrap();
+        seed_resize_volume(&pool, volume_id.as_str(), 4096).await;
+
+        let input = auto_resize_input(
+            "op-resize-store",
+            volume_id.as_str(),
+            "size=8192;volume-resize-authority=core-managed",
+        );
+        let (receipt, generation) = repo
+            .create_or_get_auto_generation_for_resize_volume(
+                &input,
+                AutoOperationKey::Fixed("request:op-resize-store".to_string()),
+                "node-resize-store",
+                &volume_id,
+                Generation::new(2),
+            )
+            .await
+            .expect("core resize accepted");
+        assert!(receipt.created);
+        assert_eq!(receipt.operation_id.as_str(), "op-resize-store");
+
+        let (recorded_expected, recorded_desired): (Option<i64>, Option<i64>) = sqlx::query_as(
+            "SELECT expected_generation, desired_generation FROM operations \
+             WHERE operation_id = 'op-resize-store'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(recorded_expected, Some(2));
+        assert_eq!(recorded_desired, Some(generation.get() as i64));
+
+        // Exact fixed-key replay returns the same row/generation, no duplicate.
+        let (replay, replay_generation) = repo
+            .create_or_get_auto_generation_for_resize_volume(
+                &input,
+                AutoOperationKey::Fixed("request:op-resize-store".to_string()),
+                "node-resize-store",
+                &volume_id,
+                Generation::new(2),
+            )
+            .await
+            .expect("exact replay");
+        assert!(!replay.created);
+        assert_eq!(replay.operation_id.as_str(), "op-resize-store");
+        assert_eq!(replay_generation, generation);
+
+        // A fixed-key replay repeating a different expected_generation is
+        // refused rather than silently re-bound.
+        let changed = repo
+            .create_or_get_auto_generation_for_resize_volume(
+                &input,
+                AutoOperationKey::Fixed("request:op-resize-store".to_string()),
+                "node-resize-store",
+                &volume_id,
+                Generation::new(3),
+            )
+            .await;
+        assert!(matches!(changed, Err(StoreError::Conflict { .. })));
+
+        // A new operation id with the same natural observation replays the
+        // original journal row instead of creating a duplicate.
+        let natural = auto_resize_input(
+            "op-resize-store-natural",
+            volume_id.as_str(),
+            "size=8192;volume-resize-authority=core-managed",
+        );
+        let (natural_receipt, natural_generation) = repo
+            .create_or_get_auto_generation_for_resize_volume(
+                &natural,
+                AutoOperationKey::Fixed("request:op-resize-store-natural".to_string()),
+                "node-resize-store",
+                &volume_id,
+                Generation::new(2),
+            )
+            .await
+            .expect("natural replay");
+        assert!(!natural_receipt.created);
+        assert_eq!(natural_receipt.operation_id.as_str(), "op-resize-store");
+        assert_eq!(natural_generation, generation);
+
+        // A fresh operation with stale expected_generation fails admission.
+        let stale = auto_resize_input(
+            "op-resize-store-stale",
+            volume_id.as_str(),
+            "size=16384;volume-resize-authority=core-managed",
+        );
+        let stale_result = repo
+            .create_or_get_auto_generation_for_resize_volume(
+                &stale,
+                AutoOperationKey::Fixed("request:op-resize-store-stale".to_string()),
+                "node-resize-store",
+                &volume_id,
+                Generation::new(1),
+            )
+            .await;
+        assert!(matches!(stale_result, Err(StoreError::Conflict { .. })));
+
+        let key_lookup = repo
+            .find_resize_volume_replay_by_key("request:op-resize-store")
+            .await
+            .unwrap()
+            .expect("replay record by key");
+        assert_eq!(key_lookup.operation_id.as_str(), "op-resize-store");
+        assert_eq!(key_lookup.expected_generation, Some(Generation::new(2)));
+        assert_eq!(key_lookup.desired_generation, Some(generation));
+
+        let by_observation = repo
+            .find_resize_volume_replays_by_observation(&volume_id, 8192, Generation::new(2))
+            .await
+            .unwrap();
+        assert_eq!(by_observation.len(), 1);
+        assert_eq!(by_observation[0].operation_id.as_str(), "op-resize-store");
+
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM operations WHERE operation_type = 'ResizeVolume'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(count, 1, "replays must never journal duplicate rows");
+    }
+
+    #[tokio::test]
+    async fn complete_volume_resize_owner_guards_capacity_and_marker() {
+        let pool = create_test_pool().await;
+        let repo = OperationRepository::new(pool.clone());
+        seed_resize_volume(&pool, "vol-resize-complete", 4096).await;
+        sqlx::query(
+            "UPDATE volume_desired_state SET resize_to_bytes = 8192, \
+             resize_operation_id = 'op-core-old' WHERE volume_id = 'vol-resize-complete'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        seed_resize_operation(
+            &pool,
+            "op-core-old",
+            "vol-resize-complete",
+            "Running",
+            9,
+            Some(2),
+            Some("size=8192;volume-resize-authority=core-managed"),
+            "request:op-core-old",
+        )
+        .await;
+
+        // A newer operation takes ownership before the old ack arrives.
+        sqlx::query(
+            "UPDATE volume_desired_state SET resize_to_bytes = 16384, \
+             resize_operation_id = 'op-core-new' WHERE volume_id = 'vol-resize-complete'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        seed_resize_operation(
+            &pool,
+            "op-core-new",
+            "vol-resize-complete",
+            "Running",
+            10,
+            Some(2),
+            Some("size=16384;volume-resize-authority=core-managed"),
+            "request:op-core-new",
+        )
+        .await;
+
+        let stale = repo
+            .complete_volume_resize(
+                &completion_input_with("op-core-old"),
+                "vol-resize-complete",
+                Some(8192),
+            )
+            .await
+            .unwrap();
+        assert!(stale, "the old operation's status still transitions");
+        let (capacity, marker, owner, old_status): (i64, Option<i64>, Option<String>, String) =
+            sqlx::query_as(
+                "SELECT v.capacity_bytes, vds.resize_to_bytes, vds.resize_operation_id, o.status \
+                 FROM volumes v \
+                 JOIN volume_desired_state vds ON vds.volume_id = v.volume_id \
+                 JOIN operations o ON o.operation_id = 'op-core-old' \
+                 WHERE v.volume_id = 'vol-resize-complete'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(old_status, "Succeeded");
+        assert_eq!(capacity, 4096, "stale ack must not advance capacity");
+        assert_eq!(marker, Some(16384), "stale ack must not clear newer marker");
+        assert_eq!(owner.as_deref(), Some("op-core-new"));
+
+        // The current owner's successful ack advances capacity once and
+        // releases only its own marker.
+        let applied = repo
+            .complete_volume_resize(
+                &completion_input_with("op-core-new"),
+                "vol-resize-complete",
+                Some(16384),
+            )
+            .await
+            .unwrap();
+        assert!(applied);
+        let (capacity, marker, owner): (i64, Option<i64>, Option<String>) = sqlx::query_as(
+            "SELECT v.capacity_bytes, vds.resize_to_bytes, vds.resize_operation_id \
+             FROM volumes v JOIN volume_desired_state vds ON vds.volume_id = v.volume_id \
+             WHERE v.volume_id = 'vol-resize-complete'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(capacity, 16384);
+        assert_eq!(marker, None);
+        assert_eq!(owner, None);
+
+        // A late duplicate completion for the terminal operation is a no-op,
+        // even with a different size.
+        let replay = repo
+            .complete_volume_resize(
+                &completion_input_with("op-core-new"),
+                "vol-resize-complete",
+                Some(32768),
+            )
+            .await
+            .unwrap();
+        assert!(!replay);
+        let capacity: i64 = sqlx::query_scalar(
+            "SELECT capacity_bytes FROM volumes WHERE volume_id = 'vol-resize-complete'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(capacity, 16384);
+
+        // A terminal Core failure releases only the marker it owns and leaves
+        // capacity untouched.
+        sqlx::query(
+            "UPDATE volume_desired_state SET resize_to_bytes = 32768, \
+             resize_operation_id = 'op-core-fail' WHERE volume_id = 'vol-resize-complete'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        seed_resize_operation(
+            &pool,
+            "op-core-fail",
+            "vol-resize-complete",
+            "Running",
+            11,
+            Some(2),
+            Some("size=32768;volume-resize-authority=core-managed"),
+            "request:op-core-fail",
+        )
+        .await;
+        let mut failure = completion_input_with("op-core-fail");
+        failure.status = OperationStatus::Failed;
+        failure.error_code = Some("BACKEND_FAILED".to_string());
+        assert!(repo
+            .complete_volume_resize(&failure, "vol-resize-complete", Some(32768))
+            .await
+            .unwrap());
+        let (capacity, marker, owner): (i64, Option<i64>, Option<String>) = sqlx::query_as(
+            "SELECT v.capacity_bytes, vds.resize_to_bytes, vds.resize_operation_id \
+             FROM volumes v JOIN volume_desired_state vds ON vds.volume_id = v.volume_id \
+             WHERE v.volume_id = 'vol-resize-complete'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(capacity, 16384);
+        assert_eq!(marker, None);
+        assert_eq!(owner, None);
+    }
+
+    #[tokio::test]
+    async fn set_volume_resize_fences_core_owner_and_terminal_replays() {
+        use crate::desired_state::{DesiredStateRepository, VolumeResizePatchInput};
+
+        let pool = create_test_pool().await;
+        seed_resize_volume(&pool, "vol-resize-patch", 4096).await;
+        seed_resize_operation(
+            &pool,
+            "op-patch-owner",
+            "vol-resize-patch",
+            "Running",
+            9,
+            Some(2),
+            Some("size=8192;volume-resize-authority=core-managed"),
+            "request:op-patch-owner",
+        )
+        .await;
+        seed_resize_operation(
+            &pool,
+            "op-patch-done",
+            "vol-resize-patch",
+            "Succeeded",
+            10,
+            Some(2),
+            Some("size=16384;volume-resize-authority=core-managed"),
+            "request:op-patch-done",
+        )
+        .await;
+        let repo = DesiredStateRepository::new(pool.clone());
+        let patch = |generation: u64, owner: Option<&str>, bytes: i64| VolumeResizePatchInput {
+            volume_id: ResourceId::new("vol-resize-patch").unwrap(),
+            desired_generation: Generation::new(generation),
+            desired_status: Some("Available".to_string()),
+            requested_by: Some("tester".to_string()),
+            updated_by: Some("tester".to_string()),
+            resize_to_bytes: Some(bytes),
+            resize_operation_id: owner.map(str::to_string),
+            requested_unix_ms: 1_700_000_000_000,
+        };
+
+        assert!(repo
+            .set_volume_resize(&patch(3, Some("op-patch-owner"), 8192), None)
+            .await
+            .unwrap());
+
+        // Legacy NULL-owner patch cannot clobber a Core marker.
+        let legacy = repo.set_volume_resize(&patch(4, None, 12288), None).await;
+        assert!(matches!(legacy, Err(StoreError::Conflict { .. })));
+
+        // Another operation cannot take over the live marker.
+        let competing = repo
+            .set_volume_resize(&patch(4, Some("op-patch-other"), 16384), None)
+            .await;
+        assert!(matches!(competing, Err(StoreError::Conflict { .. })));
+
+        // Same-owner rewrite is idempotent.
+        assert!(repo
+            .set_volume_resize(&patch(4, Some("op-patch-owner"), 8192), None)
+            .await
+            .unwrap());
+        let (generation, bytes, owner): (i64, Option<i64>, Option<String>) = sqlx::query_as(
+            "SELECT desired_generation, resize_to_bytes, resize_operation_id \
+             FROM volume_desired_state WHERE volume_id = 'vol-resize-patch'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            (generation, bytes, owner.as_deref()),
+            (4, Some(8192), Some("op-patch-owner"))
+        );
+
+        // A non-retryable terminal operation replay writes nothing.
+        let terminal = repo
+            .set_volume_resize(&patch(5, Some("op-patch-done"), 16384), None)
+            .await
+            .unwrap();
+        assert!(!terminal);
+        let (generation, bytes, owner): (i64, Option<i64>, Option<String>) = sqlx::query_as(
+            "SELECT desired_generation, resize_to_bytes, resize_operation_id \
+             FROM volume_desired_state WHERE volume_id = 'vol-resize-patch'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            (generation, bytes, owner.as_deref()),
+            (4, Some(8192), Some("op-patch-owner"))
+        );
     }
 }

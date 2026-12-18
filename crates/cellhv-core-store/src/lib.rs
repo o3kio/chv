@@ -42,6 +42,8 @@ const DELETE_VOLUME_SNAPSHOT_OPERATION_MIGRATION_SQL: &str =
     include_str!("../migrations/0009_delete_volume_snapshot_operation.sql");
 const CREATE_VOLUME_OPERATION_MIGRATION_SQL: &str =
     include_str!("../migrations/0010_create_volume_operation.sql");
+const RESIZE_VOLUME_OPERATION_MIGRATION_SQL: &str =
+    include_str!("../migrations/0011_resize_volume_operation.sql");
 const MAX_RECOVERY_EVIDENCE_BYTES: usize = 16 * 1024;
 static STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -340,6 +342,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 10,
         name: "create_volume_operation",
         sql: CREATE_VOLUME_OPERATION_MIGRATION_SQL,
+    },
+    Migration {
+        version: 11,
+        name: "resize_volume_operation",
+        sql: RESIZE_VOLUME_OPERATION_MIGRATION_SQL,
     },
 ];
 
@@ -3408,6 +3415,7 @@ fn persist_accepted_desired_state(
         | OperationKind::DeleteVolume
         | OperationKind::DeleteVolumeSnapshot
         | OperationKind::CreateVolume
+        | OperationKind::ResizeVolume
         | OperationKind::SnapshotVm => {
             if request.desired_vm.is_some() {
                 return Err(StoreError::InvalidDomain(
@@ -4010,6 +4018,7 @@ fn operation_kind_text(value: OperationKind) -> &'static str {
         OperationKind::DeleteVolume => "delete_volume",
         OperationKind::DeleteVolumeSnapshot => "delete_volume_snapshot",
         OperationKind::CreateVolume => "create_volume",
+        OperationKind::ResizeVolume => "resize_volume",
         OperationKind::SnapshotVm => "snapshot_vm",
     }
 }
@@ -4030,6 +4039,7 @@ fn parse_operation_kind(value: &str) -> Result<OperationKind> {
         "delete_volume" => Ok(OperationKind::DeleteVolume),
         "delete_volume_snapshot" => Ok(OperationKind::DeleteVolumeSnapshot),
         "create_volume" => Ok(OperationKind::CreateVolume),
+        "resize_volume" => Ok(OperationKind::ResizeVolume),
         "snapshot_vm" => Ok(OperationKind::SnapshotVm),
         _ => Err(StoreError::Schema(format!(
             "unknown operation kind {value}"
@@ -4386,7 +4396,7 @@ mod tests {
     }
 
     /// Rewinds a freshly-created latest-schema store to the exact version-8
-    /// shape so migrations 0009/0010 can be exercised from their real
+    /// shape so migrations 0009/0010/0011 can be exercised from their real
     /// predecessor. The immutable 0008 migration SQL performs the table
     /// rebuild with all five rebuilt indexes, then the ledger/user_version
     /// are moved back and the v8 schema fingerprint is refreshed so the
@@ -4407,6 +4417,29 @@ mod tests {
         )
         .unwrap();
         tx.execute_batch("DELETE FROM schema_migrations WHERE version>=9; PRAGMA user_version=8;")
+            .unwrap();
+        tx.commit().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+    }
+
+    /// Rewinds a freshly-created latest-schema store to the exact version-9
+    /// shape so migration 0011 can be exercised from its real predecessor.
+    fn rewind_to_version_nine(path: &Path) {
+        let mut conn = Connection::open(path).unwrap();
+        configure(&conn).unwrap();
+        conn.pragma_update(None, "foreign_keys", false).unwrap();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        tx.execute_batch(CREATE_VOLUME_OPERATION_MIGRATION_SQL)
+            .unwrap();
+        let fingerprint = schema_fingerprint(&tx).unwrap();
+        tx.execute(
+            "UPDATE schema_migrations SET schema_fingerprint=?1 WHERE version=9",
+            params![fingerprint],
+        )
+        .unwrap();
+        tx.execute_batch("DELETE FROM schema_migrations WHERE version>=10; PRAGMA user_version=9;")
             .unwrap();
         tx.commit().unwrap();
         conn.pragma_update(None, "foreign_keys", true).unwrap();
@@ -8050,7 +8083,7 @@ mod tests {
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
         assert_eq!(user_version, MIGRATIONS.last().unwrap().version);
-        assert_eq!(user_version, 10);
+        assert_eq!(user_version, 11);
 
         let ordered: Vec<(String, String, Option<String>)> = store
             .conn
@@ -8410,7 +8443,7 @@ mod tests {
             };
         assert!(
             insert_subject("op-create-ok", "create_volume", None, Some("vol-create")).is_ok(),
-            "create_volume with a volume subject must satisfy the 0010 CHECK"
+            "create_volume with a volume subject must satisfy the 0011 CHECK"
         );
         assert!(
             insert_subject("op-create-vm", "create_volume", Some("vm-legacy"), None).is_err(),
@@ -8435,7 +8468,13 @@ mod tests {
             "delete_volume with a VM subject must still be rejected"
         );
         assert!(
-            insert_subject("op-bogus", "resize_volume", None, Some("vol-create")).is_err(),
+            insert_subject(
+                "op-bogus",
+                "bogus_volume_operation",
+                None,
+                Some("vol-create")
+            )
+            .is_err(),
             "an unrecognized operation kind must be rejected"
         );
         let stored_volume: Option<String> = store
@@ -8517,6 +8556,265 @@ mod tests {
         assert_eq!(
             entry.operation.subject,
             OperationSubject::Volume(VolumeId::new("vol-store-create").unwrap())
+        );
+        assert_eq!(entry.operation.status, OperationStatus::Succeeded);
+        assert_eq!(entry.request, request);
+    }
+
+    #[test]
+    fn migration_0011_preserves_rows_indexes_and_checks_resize_kind() {
+        let (_directory, path, store) = new_store();
+        drop(store);
+        rewind_to_version_nine(&path);
+
+        let conn = Connection::open(&path).unwrap();
+        configure(&conn).unwrap();
+        let definition = vm("vm-legacy", 1);
+        conn.execute(
+            "INSERT INTO vms (vm_id,definition_json,requested_power_state,observed_power_state,resource_version) VALUES (?1,?2,'stopped','unknown',1)",
+            params![definition.id.as_str(), serde_json::to_string(&definition).unwrap()],
+        )
+        .unwrap();
+        insert_attachments(&conn, &definition).unwrap();
+        let insert_operation = |id: &str,
+                                kind: &str,
+                                vm_id: Option<&str>,
+                                volume_id: Option<&str>,
+                                accepted_at: &str,
+                                sequence: u64| {
+            let request = serde_json::json!({"sequence": sequence});
+            let fingerprint = canonical_request_fingerprint(&request).unwrap();
+            let request_json = canonical_json(&request).unwrap();
+            conn.execute(
+                "INSERT INTO operations \
+                 (operation_id,kind,vm_id,volume_id,request_fingerprint,request_json,\
+                  status,retry_count,max_retries,accepted_at) \
+                 VALUES (?1,?2,?3,?4,?5,?6,'accepted',0,3,?7)",
+                params![
+                    id,
+                    kind,
+                    vm_id,
+                    volume_id,
+                    fingerprint,
+                    request_json,
+                    accepted_at
+                ],
+            )
+            .unwrap();
+        };
+        insert_operation(
+            "op-create-older-rowid",
+            "create_vm",
+            Some("vm-legacy"),
+            None,
+            "2026-01-06T00:00:00Z",
+            1,
+        );
+        insert_operation(
+            "op-create-volume",
+            "create_volume",
+            None,
+            Some("vol-create"),
+            "2026-01-01T00:00:00Z",
+            2,
+        );
+        insert_operation(
+            "op-delete",
+            "delete_volume",
+            None,
+            Some("vol-delete"),
+            "2026-01-02T00:00:00Z",
+            3,
+        );
+        insert_operation(
+            "op-later-rowid",
+            "start_vm",
+            Some("vm-legacy"),
+            None,
+            "2026-01-01T00:00:00Z",
+            4,
+        );
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+        drop(conn);
+
+        let store = CoreStore::open_existing(&path).unwrap();
+        let user_version: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(user_version, MIGRATIONS.last().unwrap().version);
+
+        let ordered: Vec<String> = store
+            .conn
+            .prepare("SELECT operation_id FROM operations ORDER BY rowid")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            ordered,
+            vec![
+                "op-create-older-rowid",
+                "op-create-volume",
+                "op-delete",
+                "op-later-rowid",
+            ]
+        );
+
+        let index_names: Vec<String> = store
+            .conn
+            .prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='operations' AND sql IS NOT NULL ORDER BY name")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            index_names,
+            vec![
+                "operations_listing_idx",
+                "operations_recovery_idx",
+                "operations_vm_id_idx",
+                "operations_volume_id_idx",
+                "operations_volume_recovery_idx",
+            ]
+        );
+
+        let empty_request = serde_json::json!({});
+        let empty_fingerprint = canonical_request_fingerprint(&empty_request).unwrap();
+        let empty_request_json = canonical_json(&empty_request).unwrap();
+        let insert_subject =
+            |op_id: &str, kind: &str, vm_id: Option<&str>, volume_id: Option<&str>| {
+                store.conn.execute(
+                    "INSERT INTO operations \
+                 (operation_id,kind,vm_id,volume_id,request_fingerprint,request_json,\
+                  status,retry_count,max_retries) \
+                 VALUES (?1,?2,?3,?4,?5,?6,'accepted',0,3)",
+                    params![
+                        op_id,
+                        kind,
+                        vm_id,
+                        volume_id,
+                        empty_fingerprint,
+                        empty_request_json
+                    ],
+                )
+            };
+        assert!(
+            insert_subject("op-resize-ok", "resize_volume", None, Some("vol-resize")).is_ok(),
+            "resize_volume with a volume subject must satisfy the 0011 CHECK"
+        );
+        assert!(
+            insert_subject("op-resize-vm", "resize_volume", Some("vm-legacy"), None).is_err(),
+            "resize_volume with a VM subject must be rejected"
+        );
+        assert!(
+            insert_subject(
+                "op-resize-both",
+                "resize_volume",
+                Some("vm-legacy"),
+                Some("vol-resize")
+            )
+            .is_err(),
+            "resize_volume with both subjects must be rejected"
+        );
+        assert!(
+            insert_subject("op-resize-neither", "resize_volume", None, None).is_err(),
+            "resize_volume with neither subject must be rejected"
+        );
+        assert!(
+            insert_subject(
+                "op-bogus",
+                "bogus_volume_operation",
+                None,
+                Some("vol-resize")
+            )
+            .is_err(),
+            "an unrecognized operation kind must be rejected"
+        );
+        assert!(
+            insert_subject(
+                "op-create-still-ok",
+                "create_volume",
+                None,
+                Some("vol-create")
+            )
+            .is_ok(),
+            "create_volume from 0010 must remain accepted"
+        );
+        drop(store);
+        CoreStore::open_existing(&path).unwrap();
+    }
+
+    #[test]
+    fn resize_volume_operation_roundtrips_claims_and_reopens() {
+        let (_directory, path, mut store) = new_store();
+        let request = serde_json::json!({
+            "command": {
+                "command": "resize_volume",
+                "volume_id": "vol-store-resize",
+                "source_generation": 3,
+                "expected_generation": 2,
+                "backend_class": "local",
+                "size_bytes": 8192,
+                "current_size_bytes": 4096,
+                "image_type": "raw",
+                "migratable": true,
+                "nfs_mount_path": null,
+                "nfs_fsid": null,
+                "owner_id": "u-operator",
+                "volume_kind": "data"
+            },
+            "expected_vm_version": null
+        });
+        let operation = volume_operation(
+            "op-resize-store",
+            OperationKind::ResizeVolume,
+            "vol-store-resize",
+            &request,
+        );
+        let accepted = store
+            .accept_operation(&AcceptOperation {
+                operation: &operation,
+                request: &request,
+                desired_vm: None,
+                metadata: &test_metadata(),
+                idempotency_scope: "volume-tests",
+                idempotency_key: &IdempotencyKey::new("volume-resize").unwrap(),
+                expected_vm_version: None,
+            })
+            .unwrap();
+        assert_eq!(accepted.disposition, Acceptance::Accepted);
+        assert_eq!(accepted.operation.kind, OperationKind::ResizeVolume);
+        assert_eq!(
+            accepted.operation.subject,
+            OperationSubject::Volume(VolumeId::new("vol-store-resize").unwrap())
+        );
+        assert_eq!(accepted.operation.vm_id(), None);
+        store
+            .claim_operation(&operation.id, "resize-attempt")
+            .unwrap();
+        store
+            .persist_terminal_operation(
+                &operation.id,
+                "resize-attempt",
+                OperationStatus::Succeeded,
+                None,
+                None,
+            )
+            .unwrap();
+        drop(store);
+
+        let reopened = CoreStore::open_existing(&path).unwrap();
+        let entry = reopened
+            .operation_entry(&OperationId::new("op-resize-store").unwrap())
+            .unwrap();
+        assert_eq!(entry.operation.kind, OperationKind::ResizeVolume);
+        assert_eq!(
+            entry.operation.subject,
+            OperationSubject::Volume(VolumeId::new("vol-store-resize").unwrap())
         );
         assert_eq!(entry.operation.status, OperationStatus::Succeeded);
         assert_eq!(entry.request, request);

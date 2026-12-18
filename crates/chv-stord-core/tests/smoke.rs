@@ -417,6 +417,12 @@ async fn resize_volume_smoke() {
             meta: None,
             volume_id: "vol-resize".to_string(),
             new_size_bytes: 1024,
+            backend: None,
+            expected_old_size_bytes: 0,
+            expected_generation: 0,
+            owner_id: String::new(),
+            volume_kind: String::new(),
+            image_type: String::new(),
         })
         .await
         .unwrap()
@@ -527,6 +533,12 @@ async fn resize_volume_missing_session_returns_not_found() {
             meta: None,
             volume_id: "vol-missing".to_string(),
             new_size_bytes: 1024,
+            backend: None,
+            expected_old_size_bytes: 0,
+            expected_generation: 0,
+            owner_id: String::new(),
+            volume_kind: String::new(),
+            image_type: String::new(),
         })
         .await
         .unwrap()
@@ -1214,5 +1226,795 @@ async fn open_refuses_seed_larger_than_requested_size_without_artifact_or_sessio
     assert!(
         sessions.sessions.is_empty(),
         "a refused open must not create a session"
+    );
+}
+
+async fn setup_core_server() -> (
+    tempfile::TempDir,
+    PathBuf,
+    PathBuf,
+    StorageServiceClient<tonic::transport::Channel>,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("stord-core.sock");
+    let db_path = dir.path().join("stord-core.db");
+    let backend = LocalFileBackend::new(dir.path().to_path_buf());
+    let store = SessionStore::new(&db_path).unwrap();
+    let server = StorageServer::new(
+        backend,
+        dir.path().to_path_buf(),
+        Metrics::new(),
+        vec!["local".to_string()],
+        vec![],
+        vec![],
+        vec![],
+        None,
+        None,
+        MigrationReceiverAuthorization::DenyAll,
+        MigrationLimits::default(),
+        Some(store),
+    );
+    let socket_clone = socket.clone();
+    let db_path_clone = db_path.clone();
+    tokio::spawn(async move {
+        server.serve(&socket_clone, Some(&db_path_clone)).await.ok();
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let client = make_client(socket.clone()).await;
+    (dir, socket, db_path, client)
+}
+
+fn core_resize_request(
+    operation_id: &str,
+    volume_id: &str,
+    old_size: u64,
+    new_size: u64,
+) -> ResizeVolumeRequest {
+    let mut options = std::collections::HashMap::new();
+    options.insert("image_type".to_string(), "raw".to_string());
+    options.insert("migratable".to_string(), "true".to_string());
+    ResizeVolumeRequest {
+        meta: Some(chv_stord_api::chv_stord_api::Meta {
+            operation_id: operation_id.to_string(),
+            request_unix_ms: 0,
+        }),
+        volume_id: volume_id.to_string(),
+        new_size_bytes: new_size,
+        backend: Some(BackendLocator {
+            backend_class: "local".to_string(),
+            locator: format!("{volume_id}.img"),
+            options,
+        }),
+        expected_old_size_bytes: old_size,
+        expected_generation: 1,
+        owner_id: "u-operator".to_string(),
+        volume_kind: "data".to_string(),
+        image_type: "raw".to_string(),
+    }
+}
+
+fn core_resize_parameter_digest(
+    volume_id: &str,
+    locator: &BackendLocator,
+    expected_old_size_bytes: u64,
+    new_size_bytes: u64,
+) -> String {
+    use sha2::{Digest as _, Sha256};
+    fn feed(hasher: &mut Sha256, bytes: &[u8]) {
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    }
+    let mut hasher = Sha256::new();
+    feed(&mut hasher, b"resize");
+    feed(&mut hasher, volume_id.as_bytes());
+    feed(&mut hasher, locator.backend_class.as_bytes());
+    feed(&mut hasher, locator.locator.as_bytes());
+    feed(&mut hasher, &expected_old_size_bytes.to_le_bytes());
+    feed(&mut hasher, &new_size_bytes.to_le_bytes());
+    let mut options: Vec<_> = locator.options.iter().collect();
+    options.sort_by_key(|(left, _)| *left);
+    for (key, value) in options {
+        feed(&mut hasher, key.as_bytes());
+        feed(&mut hasher, value.as_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+/// Row 16: Core-managed detached local raw resize succeeds, is idempotent by
+/// operation + parameter digest, refuses parameter/old-size conflicts and
+/// never opens a session.
+#[tokio::test]
+async fn core_resize_volume_detached_local_and_replay() {
+    let (dir, _socket, db_path, mut client) = setup_core_server().await;
+    let volume_id = "vol-core-resize";
+    let path = dir.path().join(format!("{volume_id}.img"));
+    std::fs::write(&path, vec![0u8; 4096]).unwrap();
+
+    let resp = client
+        .resize_volume(core_resize_request("op-resize-1", volume_id, 4096, 8192))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(resp.status, "OK", "{resp:?}");
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 8192);
+
+    let sessions = client
+        .list_volume_sessions(ListVolumeSessionsRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(
+        sessions.sessions.is_empty(),
+        "detached Core resize must not create a session"
+    );
+
+    // Exact replay after commit is idempotent and does not mutate again.
+    let replay = client
+        .resize_volume(core_resize_request("op-resize-1", volume_id, 4096, 8192))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(replay.status, "OK", "{replay:?}");
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 8192);
+
+    // Same operation with different parameters must conflict.
+    let conflict = client
+        .resize_volume(core_resize_request("op-resize-1", volume_id, 4096, 16384))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(conflict.status, "error");
+    assert_eq!(conflict.error_code, "CONFLICT");
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 8192);
+
+    // A new operation with stale expected_old_size conflicts before mutation.
+    let stale = client
+        .resize_volume(core_resize_request("op-resize-2", volume_id, 4096, 16384))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(stale.status, "error");
+    assert_eq!(stale.error_code, "CONFLICT");
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 8192);
+
+    // Fresh exact old size grows again.
+    let next = client
+        .resize_volume(core_resize_request("op-resize-3", volume_id, 8192, 12288))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(next.status, "OK", "{next:?}");
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 12288);
+
+    let store = SessionStore::new(&db_path).unwrap();
+    let claim = store
+        .probe_volume_mutation(
+            "op-resize-1",
+            volume_id,
+            chv_stord_core::store::VOLUME_MUTATION_RESIZE,
+            &core_resize_parameter_digest(
+                volume_id,
+                core_resize_request("op-resize-1", volume_id, 4096, 8192)
+                    .backend
+                    .as_ref()
+                    .unwrap(),
+                4096,
+                8192,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        claim.state,
+        chv_stord_core::store::VolumeMutationBegin::Committed
+    );
+}
+
+/// Row 16: open/attached sessions fail closed on the Core path, and only the
+/// session-first legacy path (all additive fields absent) can resize an
+/// attached volume.
+#[tokio::test]
+async fn core_resize_volume_refuses_open_session_but_legacy_path_still_works() {
+    let (dir, _socket, _db_path, mut client) = setup_core_server().await;
+    let volume_id = "vol-core-open";
+    let path = dir.path().join(format!("{volume_id}.img"));
+    std::fs::write(&path, vec![0u8; 4096]).unwrap();
+    let open = client
+        .open_volume(OpenVolumeRequest {
+            meta: None,
+            volume_id: volume_id.to_string(),
+            backend: Some(BackendLocator {
+                backend_class: "local".to_string(),
+                locator: format!("{volume_id}.img"),
+                options: Default::default(),
+            }),
+            policy: None,
+            lease: None,
+            standby: false,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let refusal = client
+        .resize_volume(core_resize_request("op-core-open", volume_id, 4096, 8192))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(refusal.status, "error");
+    assert_eq!(refusal.error_code, "VOLUME_IN_USE");
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 4096);
+
+    // Legacy fieldless request still uses the session-first path.
+    let legacy = client
+        .resize_volume(ResizeVolumeRequest {
+            meta: Some(chv_stord_api::chv_stord_api::Meta {
+                operation_id: "op-legacy-open".to_string(),
+                request_unix_ms: 0,
+            }),
+            volume_id: volume_id.to_string(),
+            new_size_bytes: 8192,
+            backend: None,
+            expected_old_size_bytes: 0,
+            expected_generation: 0,
+            owner_id: String::new(),
+            volume_kind: String::new(),
+            image_type: String::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(legacy.status, "OK", "{legacy:?}");
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 8192);
+
+    client
+        .close_volume(CloseVolumeRequest {
+            meta: None,
+            volume_id: volume_id.to_string(),
+            attachment_handle: open.attachment_handle,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+}
+
+/// Row 16: Core resize validates provenance/qualification before creating a
+/// durable claim or mutating the carrier.
+#[tokio::test]
+async fn core_resize_volume_refuses_unqualified_requests_without_side_effects() {
+    let (dir, _socket, db_path, mut client) = setup_core_server().await;
+    let volume_id = "vol-core-bad";
+    let path = dir.path().join(format!("{volume_id}.img"));
+    std::fs::write(&path, vec![0u8; 4096]).unwrap();
+    const MAX_PLUS_ONE: u64 = chv_hypervisor_api::resources::MAX_VOLUME_BYTES as u64 + 1;
+    let mut cases: Vec<(&str, ResizeVolumeRequest)> = Vec::new();
+    let base = || core_resize_request("op-bad", volume_id, 4096, 8192);
+    let mut push = |label: &'static str, mutate: fn(&mut ResizeVolumeRequest)| {
+        let mut request = base();
+        mutate(&mut request);
+        cases.push((label, request));
+    };
+    push("unsafe id", |r| r.volume_id = "../bad".into());
+    push("empty operation id", |r| {
+        r.meta.as_mut().unwrap().operation_id = String::new()
+    });
+    push("zero generation", |r| r.expected_generation = 0);
+    push("bad owner", |r| r.owner_id = "../owner".into());
+    push("non-data kind", |r| r.volume_kind = "root".into());
+    push("non-local class", |r| {
+        r.backend.as_mut().unwrap().backend_class = "lvm".into()
+    });
+    push("non-canonical locator", |r| {
+        r.backend.as_mut().unwrap().locator = "other.img".into()
+    });
+    push("nfs option", |r| {
+        r.backend
+            .as_mut()
+            .unwrap()
+            .options
+            .insert("nfs_mount_path".into(), "/mnt/x".into());
+    });
+    push("unknown option", |r| {
+        r.backend
+            .as_mut()
+            .unwrap()
+            .options
+            .insert("unexpected".into(), "1".into());
+    });
+    push("declared qcow2", |r| {
+        r.image_type = "qcow2".into();
+        r.backend
+            .as_mut()
+            .unwrap()
+            .options
+            .insert("image_type".into(), "qcow2".into());
+    });
+    push("zero old", |r| r.expected_old_size_bytes = 0);
+    push("shrink", |r| r.new_size_bytes = 2048);
+    push("equal", |r| r.new_size_bytes = 4096);
+    push("oversized", |r| r.new_size_bytes = MAX_PLUS_ONE);
+
+    for (label, request) in cases {
+        let resp = client.resize_volume(request).await.unwrap().into_inner();
+        assert_eq!(resp.status, "error", "{label} must be refused: {resp:?}");
+        let expected_code = if label == "non-local class" {
+            "BACKEND_UNAVAILABLE"
+        } else {
+            "INVALID_ARGUMENT"
+        };
+        assert_eq!(
+            resp.error_code, expected_code,
+            "{label} error code: {resp:?}"
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            4096,
+            "{label} must not mutate"
+        );
+    }
+
+    let missing = client
+        .resize_volume(core_resize_request("op-missing", "vol-missing", 4096, 8192))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(missing.status, "error");
+    assert_eq!(missing.error_code, "NOT_FOUND");
+
+    let store = SessionStore::new(&db_path).unwrap();
+    assert!(
+        store
+            .probe_volume_mutation(
+                "op-bad",
+                volume_id,
+                chv_stord_core::store::VOLUME_MUTATION_RESIZE,
+                &core_resize_parameter_digest(
+                    volume_id,
+                    base().backend.as_ref().unwrap(),
+                    4096,
+                    8192
+                ),
+            )
+            .await
+            .unwrap()
+            .is_none(),
+        "refused requests must not leave a durable claim"
+    );
+}
+
+/// Row 16: pending crash recovery commits only on the exact new size with no
+/// in-flight `.part` sibling; the unchanged old size and a stray part sibling
+/// fail closed.
+#[tokio::test]
+async fn core_resize_volume_pending_recovery_requires_exact_new_size() {
+    let (dir, _socket, db_path, mut client) = setup_core_server().await;
+    let volume_id = "vol-core-pending";
+    let path = dir.path().join(format!("{volume_id}.img"));
+    std::fs::write(&path, vec![0u8; 4096]).unwrap();
+    let store = SessionStore::new(&db_path).unwrap();
+
+    let request = core_resize_request("op-pending", volume_id, 4096, 8192);
+    let digest =
+        core_resize_parameter_digest(volume_id, request.backend.as_ref().unwrap(), 4096, 8192);
+    store
+        .begin_volume_mutation(
+            "op-pending",
+            volume_id,
+            chv_stord_core::store::VOLUME_MUTATION_RESIZE,
+            &digest,
+            8192,
+        )
+        .await
+        .unwrap();
+
+    // Unchanged old size is ambiguous: fail closed, do not mutate again.
+    let ambiguous = client
+        .resize_volume(request.clone())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(ambiguous.status, "error");
+    assert_eq!(ambiguous.error_code, "CONFLICT");
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 4096);
+
+    // Exact new size plus a stray in-flight part still fails closed.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(8192)
+        .unwrap();
+    let part = dir.path().join(".vol-core-pending.img.1234.part");
+    std::fs::write(&part, b"part").unwrap();
+    let with_part = client
+        .resize_volume(request.clone())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(with_part.status, "error");
+    assert_eq!(with_part.error_code, "CONFLICT");
+    std::fs::remove_file(&part).unwrap();
+
+    // Exact new size and no part proves the side effect: commit and return OK.
+    let recovered = client.resize_volume(request).await.unwrap().into_inner();
+    assert_eq!(recovered.status, "OK", "{recovered:?}");
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 8192);
+    let claim = store
+        .probe_volume_mutation(
+            "op-pending",
+            volume_id,
+            chv_stord_core::store::VOLUME_MUTATION_RESIZE,
+            &digest,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        claim.state,
+        chv_stord_core::store::VolumeMutationBegin::Committed
+    );
+}
+
+/// Row 16: a reported backend resize failure aborts the pending claim so a
+/// replay cannot observe a later unrelated file size and report false success.
+#[tokio::test]
+async fn core_resize_volume_backend_failure_aborts_pending_claim() {
+    let (dir, _socket, db_path, mut client) = setup_core_server().await;
+    let volume_id = "vol-core-fail";
+    let path = dir.path().join(format!("{volume_id}.img"));
+    let mut qcow = vec![0u8; 4096];
+    qcow[..4].copy_from_slice(b"QFI\xfb");
+    std::fs::write(&path, qcow).unwrap();
+    let request = core_resize_request("op-core-fail", volume_id, 4096, 8192);
+    let digest =
+        core_resize_parameter_digest(volume_id, request.backend.as_ref().unwrap(), 4096, 8192);
+
+    let failed = client
+        .resize_volume(request.clone())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(failed.status, "error");
+    assert_eq!(failed.error_code, "INVALID_ARGUMENT");
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 4096);
+    let store = SessionStore::new(&db_path).unwrap();
+    assert!(
+        store
+            .probe_volume_mutation(
+                "op-core-fail",
+                volume_id,
+                chv_stord_core::store::VOLUME_MUTATION_RESIZE,
+                &digest,
+            )
+            .await
+            .unwrap()
+            .is_none(),
+        "reported backend failure must abort the pending claim"
+    );
+
+    // After the operator restores a genuine raw carrier, the same operation
+    // can be retried fresh instead of being promoted from ambiguous pending
+    // state.
+    std::fs::write(&path, vec![0u8; 4096]).unwrap();
+    let retried = client.resize_volume(request).await.unwrap().into_inner();
+    assert_eq!(retried.status, "OK", "{retried:?}");
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 8192);
+}
+
+/// Row 16: the durable parameter digest binds operation + volume + locator +
+/// old/new size + canonical options, so a replay with different options or a
+/// different volume conflicts even after the first claim committed.
+#[tokio::test]
+async fn core_resize_volume_digest_binds_options_volume_and_operation() {
+    let (dir, _socket, db_path, mut client) = setup_core_server().await;
+    let volume_id = "vol-core-digest";
+    let other_volume_id = "vol-core-digest-other";
+    let path = dir.path().join(format!("{volume_id}.img"));
+    let other_path = dir.path().join(format!("{other_volume_id}.img"));
+    std::fs::write(&path, vec![0u8; 4096]).unwrap();
+    std::fs::write(&other_path, vec![0u8; 4096]).unwrap();
+
+    let first = client
+        .resize_volume(core_resize_request("op-digest", volume_id, 4096, 8192))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(first.status, "OK", "{first:?}");
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 8192);
+
+    let mut changed_options = core_resize_request("op-digest", volume_id, 4096, 8192);
+    changed_options
+        .backend
+        .as_mut()
+        .unwrap()
+        .options
+        .insert("migratable".to_string(), "false".to_string());
+    let option_conflict = client
+        .resize_volume(changed_options)
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(option_conflict.status, "error");
+    assert_eq!(option_conflict.error_code, "CONFLICT");
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 8192);
+
+    let volume_conflict = client
+        .resize_volume(core_resize_request(
+            "op-digest",
+            other_volume_id,
+            4096,
+            8192,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(volume_conflict.status, "error");
+    assert_eq!(volume_conflict.error_code, "CONFLICT");
+    assert_eq!(other_path.metadata().unwrap().len(), 4096);
+
+    let store = SessionStore::new(&db_path).unwrap();
+    let claim = store
+        .probe_volume_mutation(
+            "op-digest",
+            volume_id,
+            chv_stord_core::store::VOLUME_MUTATION_RESIZE,
+            &core_resize_parameter_digest(
+                volume_id,
+                core_resize_request("op-digest", volume_id, 4096, 8192)
+                    .backend
+                    .as_ref()
+                    .unwrap(),
+                4096,
+                8192,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        claim.state,
+        chv_stord_core::store::VolumeMutationBegin::Committed
+    );
+}
+
+/// Row 16: concurrent Core resizes on the same volume serialize through the
+/// per-volume mutation gate; the loser observes the winner's new size and
+/// fails its exact-old-size probe instead of double-resizing.
+#[tokio::test]
+async fn core_resize_volume_concurrent_operations_serialize_per_volume() {
+    let (dir, _socket, db_path, mut client) = setup_core_server().await;
+    let volume_id = "vol-core-race";
+    let path = dir.path().join(format!("{volume_id}.img"));
+    std::fs::write(&path, vec![0u8; 4096]).unwrap();
+    let mut first_client = client.clone();
+    let mut second_client = client.clone();
+
+    let (first_response, second_response) = tokio::join!(
+        first_client.resize_volume(core_resize_request("op-race-a", volume_id, 4096, 8192)),
+        second_client.resize_volume(core_resize_request("op-race-b", volume_id, 4096, 12288)),
+    );
+    let first_response = first_response.unwrap().into_inner();
+    let second_response = second_response.unwrap().into_inner();
+    let winners = [
+        (&first_response, "op-race-a", 8192u64),
+        (&second_response, "op-race-b", 12288u64),
+    ];
+    let successful: Vec<_> = winners
+        .iter()
+        .filter(|(response, _, _)| response.status == "OK")
+        .collect();
+    let refused: Vec<_> = winners
+        .iter()
+        .filter(|(response, _, _)| response.status == "error")
+        .collect();
+    assert_eq!(
+        successful.len(),
+        1,
+        "exactly one concurrent resize must win: first={first_response:?} second={second_response:?}"
+    );
+    assert_eq!(
+        refused.len(),
+        1,
+        "the loser must be refused: first={first_response:?} second={second_response:?}"
+    );
+    assert_eq!(
+        refused[0].0.error_code, "CONFLICT",
+        "loser must fail its exact-old-size probe: {:?}",
+        refused[0].0
+    );
+    let (_, winner_op, winner_size) = successful[0];
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), *winner_size);
+    let sessions = client
+        .list_volume_sessions(ListVolumeSessionsRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(sessions.sessions.is_empty());
+
+    let store = SessionStore::new(&db_path).unwrap();
+    let winner_request = core_resize_request(winner_op, volume_id, 4096, *winner_size);
+    let winner_claim = store
+        .probe_volume_mutation(
+            winner_op,
+            volume_id,
+            chv_stord_core::store::VOLUME_MUTATION_RESIZE,
+            &core_resize_parameter_digest(
+                volume_id,
+                winner_request.backend.as_ref().unwrap(),
+                4096,
+                *winner_size,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        winner_claim.state,
+        chv_stord_core::store::VolumeMutationBegin::Committed
+    );
+    let loser_op = if *winner_op == "op-race-a" {
+        "op-race-b"
+    } else {
+        "op-race-a"
+    };
+    assert!(
+        store
+            .probe_volume_mutation(
+                loser_op,
+                volume_id,
+                chv_stord_core::store::VOLUME_MUTATION_RESIZE,
+                &core_resize_parameter_digest(
+                    volume_id,
+                    core_resize_request(loser_op, volume_id, 4096, 8192)
+                        .backend
+                        .as_ref()
+                        .unwrap(),
+                    4096,
+                    8192,
+                ),
+            )
+            .await
+            .unwrap()
+            .is_none(),
+        "the loser must not leave a durable claim"
+    );
+}
+
+/// Row 16: a fresh request refuses an in-flight `.part` sibling, and pending
+/// recovery keeps failing closed while any session is open even when the
+/// carrier already has the exact new size.
+#[tokio::test]
+async fn core_resize_volume_part_and_pending_open_session_fail_closed() {
+    let (dir, _socket, db_path, mut client) = setup_core_server().await;
+    let volume_id = "vol-core-part-session";
+    let path = dir.path().join(format!("{volume_id}.img"));
+    std::fs::write(&path, vec![0u8; 4096]).unwrap();
+    let store = SessionStore::new(&db_path).unwrap();
+
+    let part = dir.path().join(format!(".{volume_id}.img.99.part"));
+    std::fs::write(&part, b"in-flight").unwrap();
+    let request = core_resize_request("op-part", volume_id, 4096, 8192);
+    let refused_part = client
+        .resize_volume(request.clone())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(refused_part.status, "error");
+    assert_eq!(refused_part.error_code, "CONFLICT");
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 4096);
+    let digest =
+        core_resize_parameter_digest(volume_id, request.backend.as_ref().unwrap(), 4096, 8192);
+    assert!(
+        store
+            .probe_volume_mutation(
+                "op-part",
+                volume_id,
+                chv_stord_core::store::VOLUME_MUTATION_RESIZE,
+                &digest,
+            )
+            .await
+            .unwrap()
+            .is_none(),
+        "a part-in-flight refusal must not leave a claim"
+    );
+    std::fs::remove_file(&part).unwrap();
+
+    let pending_request = core_resize_request("op-pending-session", volume_id, 4096, 8192);
+    let pending_digest = core_resize_parameter_digest(
+        volume_id,
+        pending_request.backend.as_ref().unwrap(),
+        4096,
+        8192,
+    );
+    store
+        .begin_volume_mutation(
+            "op-pending-session",
+            volume_id,
+            chv_stord_core::store::VOLUME_MUTATION_RESIZE,
+            &pending_digest,
+            8192,
+        )
+        .await
+        .unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(8192)
+        .unwrap();
+    let open = client
+        .open_volume(OpenVolumeRequest {
+            meta: None,
+            volume_id: volume_id.to_string(),
+            backend: Some(BackendLocator {
+                backend_class: "local".to_string(),
+                locator: format!("{volume_id}.img"),
+                options: Default::default(),
+            }),
+            policy: None,
+            lease: None,
+            standby: false,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let blocked = client
+        .resize_volume(pending_request.clone())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(blocked.status, "error");
+    assert_eq!(blocked.error_code, "VOLUME_IN_USE");
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 8192);
+    let still_pending = store
+        .probe_volume_mutation(
+            "op-pending-session",
+            volume_id,
+            chv_stord_core::store::VOLUME_MUTATION_RESIZE,
+            &pending_digest,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        still_pending.state,
+        chv_stord_core::store::VolumeMutationBegin::Pending,
+        "open session must not commit pending recovery"
+    );
+
+    client
+        .close_volume(CloseVolumeRequest {
+            meta: None,
+            volume_id: volume_id.to_string(),
+            attachment_handle: open.attachment_handle,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let recovered = client
+        .resize_volume(pending_request)
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(recovered.status, "OK", "{recovered:?}");
+    let committed = store
+        .probe_volume_mutation(
+            "op-pending-session",
+            volume_id,
+            chv_stord_core::store::VOLUME_MUTATION_RESIZE,
+            &pending_digest,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        committed.state,
+        chv_stord_core::store::VolumeMutationBegin::Committed
     );
 }

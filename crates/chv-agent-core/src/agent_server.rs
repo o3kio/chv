@@ -5892,19 +5892,62 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
     ) -> Result<Response<proto::AckResponse>, Status> {
         self.ensure_request_targets_this_node(&req.get_ref().node_id, "resize_volume")
             .await?;
-        // M2.2b single-writer enforcement: fail closed in core-managed
-        // mode so this legacy stord volume resize (+ hypervisor disk resize) side effect can never run behind the
-        // Core authority (Core M1 does not model it).
-        if self.core_authority.is_some() {
-            return Err(Status::unimplemented(
-                "resize_volume is unsupported in core-managed mode",
-            ));
-        }
         let inner = req.into_inner();
         let meta = inner
             .meta
             .as_ref()
             .ok_or_else(|| Status::invalid_argument("missing meta"))?;
+        // Row 16: on a core-managed node the detached standalone data-volume
+        // resize is journaled and executed by Core under the volume's
+        // single-writer lock. The runtime owns provenance/class/format,
+        // growth-only, generation/attachment gates, and cache projection. The
+        // legacy direct-stord (+ hypervisor disk resize) path below remains
+        // unchanged for non-core-managed nodes (including all attached cases).
+        if let Some(ref authority) = self.core_authority {
+            if meta.target_node_id != inner.node_id {
+                return Err(Status::invalid_argument(
+                    "meta.target_node_id must match request node_id",
+                ));
+            }
+            let legacy_meta = crate::legacy_core_adapter::LegacyRequestMeta {
+                operation_id: meta.operation_id.clone(),
+                requested_by: meta.requested_by.clone(),
+                target_node_id: meta.target_node_id.clone(),
+                desired_state_version: meta.desired_state_version.clone(),
+                request_unix_ms: meta.request_unix_ms,
+            };
+            let intent = crate::legacy_core_adapter::adapt_legacy_volume_mutation(
+                &legacy_meta,
+                &inner.node_id,
+                crate::legacy_core_adapter::LegacyVolumeMutation::Resize {
+                    volume_id: inner.volume_id.clone(),
+                    expected_generation: inner.expected_generation,
+                    backend_class: inner.backend_class.clone(),
+                    volume_spec_json: inner.volume_spec_json.clone(),
+                    owner_id: inner.owner_id.clone(),
+                    volume_kind: inner.volume_kind.clone(),
+                    current_size_bytes: inner.current_size_bytes,
+                    new_size_bytes: inner.new_size_bytes,
+                },
+            )
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            let accepted = authority
+                .submit(intent.submission)
+                .await
+                .map_err(map_authority_error)?;
+            let (status, error_code, human_summary) =
+                core_accept_ack_result_wait_for_terminal(authority, &accepted).await;
+            return Ok(Response::new(proto::AckResponse {
+                result: Some(proto::ResultMeta {
+                    operation_id: meta.operation_id.clone(),
+                    status,
+                    node_observed_generation: self.cache.lock().await.observed_generation.clone(),
+                    error_code,
+                    human_summary,
+                    receiver_url: String::new(),
+                }),
+            }));
+        }
         {
             let cache = self.cache.lock().await;
             ControlPlaneClient::stale_generation_check(meta, &cache, "volume", &inner.volume_id)
@@ -8302,6 +8345,14 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     cellhv_core_types::OperationSubject::Volume(volume_id),
                 )
             }
+            proto::CoreOperationKind::ResizeVolume => {
+                let volume_id = cellhv_core_types::VolumeId::new(&inner.subject_id)
+                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                (
+                    cellhv_core_types::OperationKind::ResizeVolume,
+                    cellhv_core_types::OperationSubject::Volume(volume_id),
+                )
+            }
             proto::CoreOperationKind::SnapshotVm => {
                 let vm_id = cellhv_core_types::VmId::new(&inner.subject_id)
                     .map_err(|e| Status::invalid_argument(e.to_string()))?;
@@ -8321,7 +8372,7 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
             proto::CoreOperationKind::Unspecified => {
                 return Err(Status::invalid_argument(
                     "kind is required (SNAPSHOT_VOLUME, CLONE_VOLUME, CREATE_VOLUME, \
-                 DELETE_VOLUME, DELETE_VOLUME_SNAPSHOT, SNAPSHOT_VM, or UPDATE_VM)",
+                 DELETE_VOLUME, DELETE_VOLUME_SNAPSHOT, RESIZE_VOLUME, SNAPSHOT_VM, or UPDATE_VM)",
                 ))
             }
         };
@@ -14329,6 +14380,288 @@ mod tests {
         join.join().await.unwrap();
     }
 
+    #[allow(clippy::too_many_arguments)] // mirrors the proto resize request fields
+    fn core_resize_volume_request(
+        operation_id: &str,
+        volume_id: &str,
+        new_size_bytes: u64,
+        current_size_bytes: u64,
+        expected_generation: u64,
+        backend_class: &str,
+        spec_json: &[u8],
+        owner_id: &str,
+        volume_kind: &str,
+    ) -> proto::ResizeVolumeRequest {
+        proto::ResizeVolumeRequest {
+            meta: Some(proto::RequestMeta {
+                operation_id: operation_id.to_string(),
+                requested_by: "cp".to_string(),
+                target_node_id: "node-1".to_string(),
+                desired_state_version: "1".to_string(),
+                request_unix_ms: 1,
+            }),
+            node_id: "node-1".to_string(),
+            volume_id: volume_id.to_string(),
+            new_size_bytes,
+            expected_generation,
+            backend_class: backend_class.to_string(),
+            volume_spec_json: spec_json.to_vec(),
+            owner_id: owner_id.to_string(),
+            volume_kind: volume_kind.to_string(),
+            current_size_bytes,
+        }
+    }
+
+    #[tokio::test]
+    async fn core_managed_resize_volume_journals_local_detached_resize_and_replays() {
+        let (server, authority, _dir, join) = shim_server().await;
+        let request = || {
+            core_resize_volume_request(
+                "op-core-resize-local",
+                "vol-core-resize-local",
+                8192,
+                4096,
+                1,
+                "local",
+                br#"{"image_type":"raw","migratable":true}"#,
+                "u-operator",
+                "data",
+            )
+        };
+        let resp = proto::lifecycle_service_server::LifecycleService::resize_volume(
+            &server,
+            Request::new(request()),
+        )
+        .await
+        .expect("qualified core-managed resize must be accepted");
+        let ack = resp.into_inner().result.expect("ack result");
+        assert_eq!(
+            ack.status,
+            chv_common::ACK_STATUS_IN_PROGRESS,
+            "a journaled-but-unexecuted resize is in progress, never ok"
+        );
+
+        let operations = authority.operations().await.unwrap();
+        let entries: Vec<_> = operations
+            .iter()
+            .filter(|entry| entry.operation.kind == cellhv_core_types::OperationKind::ResizeVolume)
+            .collect();
+        assert_eq!(entries.len(), 1, "exactly one resize row journaled");
+        let entry = entries[0];
+        assert_eq!(
+            entry.operation.subject,
+            cellhv_core_types::OperationSubject::Volume(
+                cellhv_core_types::VolumeId::new("vol-core-resize-local").unwrap()
+            )
+        );
+        let command: cellhv_core_operations::MutationCommand =
+            serde_json::from_value(entry.request["command"].clone()).expect("command decodes");
+        let cellhv_core_operations::MutationCommand::ResizeVolume {
+            volume_id,
+            source_generation,
+            expected_generation,
+            backend_class,
+            size_bytes,
+            current_size_bytes,
+            image_type,
+            migratable,
+            nfs_mount_path,
+            nfs_fsid,
+            owner_id,
+            volume_kind,
+        } = command
+        else {
+            panic!("expected ResizeVolume command");
+        };
+        assert_eq!(volume_id.as_str(), "vol-core-resize-local");
+        assert_eq!(source_generation, cellhv_core_types::ResourceVersion::ONE);
+        assert_eq!(expected_generation, cellhv_core_types::ResourceVersion::ONE);
+        assert_eq!(backend_class, "local");
+        assert_eq!(size_bytes, 8192);
+        assert_eq!(current_size_bytes, 4096);
+        assert_eq!(image_type.as_deref(), Some("raw"));
+        assert_eq!(migratable, Some(true));
+        assert_eq!(nfs_mount_path, None);
+        assert_eq!(nfs_fsid, None);
+        assert_eq!(owner_id, "u-operator");
+        assert_eq!(volume_kind, "data");
+
+        // GetOperationStatus maps ResizeVolume to its volume subject and kind.
+        let observation = observed_operation(
+            observe_core_status(
+                &server,
+                core_status_request(
+                    "op-core-resize-local",
+                    proto::CoreOperationKind::ResizeVolume,
+                    "vol-core-resize-local",
+                    1,
+                ),
+            )
+            .await
+            .expect("resize status readable"),
+        );
+        assert_eq!(
+            observation.state,
+            proto::CoreOperationState::Accepted as i32
+        );
+        assert_eq!(
+            observation.kind,
+            proto::CoreOperationKind::ResizeVolume as i32
+        );
+        assert_eq!(observation.subject_id, "vol-core-resize-local");
+
+        // Replay returns the accepted/in-progress ack, then terminal ok once
+        // the executor finishes, without journaling a duplicate row.
+        let replay = proto::lifecycle_service_server::LifecycleService::resize_volume(
+            &server,
+            Request::new(request()),
+        )
+        .await
+        .expect("in-progress replay ack");
+        assert_eq!(
+            replay.into_inner().result.unwrap().status,
+            chv_common::ACK_STATUS_IN_PROGRESS
+        );
+        let operation_id = entry.operation.id.clone();
+        let token = cellhv_core_operations::AttemptToken::new("core-resize-attempt").unwrap();
+        authority
+            .execution_handle()
+            .claim_attempt(operation_id.clone(), token.clone())
+            .await
+            .expect("claim resize");
+        authority
+            .execution_handle()
+            .finish(
+                operation_id,
+                token,
+                cellhv_core_operations::TerminalOutcome::Succeeded(None),
+            )
+            .await
+            .expect("finish resize");
+        let replay = proto::lifecycle_service_server::LifecycleService::resize_volume(
+            &server,
+            Request::new(request()),
+        )
+        .await
+        .expect("terminal replay ack");
+        let ack = replay.into_inner().result.unwrap();
+        assert_eq!(ack.status, chv_common::ACK_STATUS_OK);
+
+        // Reusing the external operation id with different parameters is
+        // refused and never creates a second journal row.
+        let conflict = proto::lifecycle_service_server::LifecycleService::resize_volume(
+            &server,
+            Request::new(core_resize_volume_request(
+                "op-core-resize-local",
+                "vol-core-resize-local",
+                16384,
+                4096,
+                1,
+                "local",
+                br#"{"image_type":"raw","migratable":true}"#,
+                "u-operator",
+                "data",
+            )),
+        )
+        .await
+        .expect_err("different parameters must not replay as success");
+        assert!(
+            matches!(
+                conflict.code(),
+                tonic::Code::AlreadyExists | tonic::Code::InvalidArgument
+            ),
+            "unexpected conflict code: {}",
+            conflict.code()
+        );
+        let after = authority.operations().await.unwrap();
+        assert_eq!(
+            after
+                .iter()
+                .filter(
+                    |entry| entry.operation.kind == cellhv_core_types::OperationKind::ResizeVolume
+                )
+                .count(),
+            1
+        );
+
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn core_managed_resize_volume_refuses_unqualified_requests_before_journal() {
+        let (server, authority, _dir, join) = shim_server().await;
+        const MAX_PLUS_ONE: u64 = chv_hypervisor_api::resources::MAX_VOLUME_BYTES as u64 + 1;
+        let base = || {
+            core_resize_volume_request(
+                "op-core-resize-bad",
+                "vol-bad",
+                8192,
+                4096,
+                1,
+                "local",
+                br#"{"image_type":"raw","migratable":true}"#,
+                "u-operator",
+                "data",
+            )
+        };
+        let mut cases: Vec<(&'static str, proto::ResizeVolumeRequest)> = Vec::new();
+        let mut push = |label: &'static str, mutate: fn(&mut proto::ResizeVolumeRequest)| {
+            let mut request = base();
+            mutate(&mut request);
+            cases.push((label, request));
+        };
+        push("unsafe volume id", |r| r.volume_id = "../vol".to_string());
+        push("unsafe owner", |r| r.owner_id = "../owner".to_string());
+        push("non-data kind", |r| r.volume_kind = "root".to_string());
+        push("zero expected generation", |r| r.expected_generation = 0);
+        push("non-local class", |r| r.backend_class = "lvm".to_string());
+        push("zero old size", |r| r.current_size_bytes = 0);
+        push("equal size", |r| r.new_size_bytes = 4096);
+        push("shrink", |r| r.new_size_bytes = 2048);
+        push("oversized", |r| r.new_size_bytes = MAX_PLUS_ONE);
+        push("declared qcow2", |r| {
+            r.volume_spec_json = br#"{"image_type":"qcow2"}"#.to_vec()
+        });
+        push("nfs block", |r| {
+            r.volume_spec_json =
+                br#"{"nfs":{"mount_path":"/mnt/x","fsid":"0x1","image_type":"raw","migratable":true}}"#
+                    .to_vec()
+        });
+        push("unknown spec key", |r| {
+            r.volume_spec_json = br#"{"image_type":"raw","export_ref":"x"}"#.to_vec()
+        });
+        push("target node mismatch", |r| {
+            r.meta.as_mut().unwrap().target_node_id = "node-2".to_string()
+        });
+
+        for (label, request) in cases {
+            let error = proto::lifecycle_service_server::LifecycleService::resize_volume(
+                &server,
+                Request::new(request),
+            )
+            .await
+            .expect_err(label);
+            assert_eq!(
+                error.code(),
+                tonic::Code::InvalidArgument,
+                "{label} must be invalid_argument: {error}"
+            );
+        }
+        assert!(
+            authority
+                .operations()
+                .await
+                .unwrap()
+                .iter()
+                .all(|entry| entry.operation.kind
+                    != cellhv_core_types::OperationKind::ResizeVolume),
+            "refused requests must journal nothing"
+        );
+        authority.shutdown().await.unwrap();
+        join.join().await.unwrap();
+    }
+
     #[tokio::test]
     async fn create_volume_opens_with_size_class_and_dp5_locator() {
         // #513 PR 1 pin (DP2/DP5 — the load-bearing open-with-size): the
@@ -18926,25 +19259,12 @@ mod tests {
             );
         }
 
-        // Storage-plane effectors.
-        let resize = proto::lifecycle_service_server::LifecycleService::resize_volume(
-            &server,
-            Request::new(proto::ResizeVolumeRequest {
-                node_id: "node-1".into(),
-                ..Default::default()
-            }),
-        )
-        .await;
         // E04 moved snapshot_volume (and clone_volume) onto the Core
         // journal path, #1080 moved standalone data-volume delete onto the
-        // Core journal, and row 1 moved standalone create onto the Core
-        // journal too; they are no longer part of this fail-closed
-        // legacy-effector set. Dedicated tests pin the Core-accepted paths.
-        assert_eq!(
-            resize.unwrap_err().code(),
-            tonic::Code::Unimplemented,
-            "resize_volume must fail closed in core-managed mode"
-        );
+        // Core journal, row 1 moved standalone create onto the Core journal,
+        // and row 16 moved detached growth-only resize onto the Core journal;
+        // they are no longer part of this fail-closed legacy-effector set.
+        // Dedicated tests pin the Core-accepted paths.
 
         // VM/hypervisor effectors.
         let pause = proto::lifecycle_service_server::LifecycleService::pause_vm(
@@ -20254,6 +20574,31 @@ mod tests {
                         size_bytes: 1024,
                         image_type: None,
                         migratable: None,
+                        nfs_mount_path: None,
+                        nfs_fsid: None,
+                        owner_id: "u-operator".to_owned(),
+                        volume_kind: "data".to_owned(),
+                    },
+                )
+            }
+            proto::CoreOperationKind::ResizeVolume => {
+                let volume_id = status_volume(subject_id);
+                (
+                    crate::legacy_core_adapter::legacy_volume_operation_id(
+                        node_id,
+                        &volume_id,
+                        external_operation_id,
+                    )
+                    .unwrap(),
+                    cellhv_core_operations::MutationCommand::ResizeVolume {
+                        volume_id,
+                        source_generation: cellhv_core_types::ResourceVersion::ONE,
+                        expected_generation: cellhv_core_types::ResourceVersion::ONE,
+                        backend_class: "local".to_owned(),
+                        size_bytes: 2048,
+                        current_size_bytes: 1024,
+                        image_type: Some("raw".to_owned()),
+                        migratable: Some(true),
                         nfs_mount_path: None,
                         nfs_fsid: None,
                         owner_id: "u-operator".to_owned(),

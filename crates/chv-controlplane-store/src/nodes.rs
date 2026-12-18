@@ -21,6 +21,12 @@ pub const AUTHORITY_MODE_CORE_MANAGED: &str = "core-managed";
 /// operation after the node's authority mode changes. Rows predating this
 /// marker have no prefix and retain their historical dispatch semantics.
 pub const VOLUME_CREATE_AUTHORITY_PREFIX: &str = "volume-create-authority=";
+/// Row 16: durable marker recording the authority class under which a
+/// Core-managed `ResizeVolume` was accepted. Encoded as the segment
+/// `;volume-resize-authority=<legacy|core-managed>` after the dispatch
+/// payload in `operations.correlation_id`, so the legacy `size=<bytes>`
+/// payload parser remains byte-compatible.
+pub const VOLUME_RESIZE_AUTHORITY_PREFIX: &str = "volume-resize-authority=";
 pub const AUTHORITY_MODE_CORE_NATIVE: &str = "core-native";
 
 /// How long after a rotation a superseded (previous) client serial may prove

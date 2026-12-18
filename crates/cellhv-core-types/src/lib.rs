@@ -205,6 +205,7 @@ pub enum OperationKind {
     DeleteVolume,
     DeleteVolumeSnapshot,
     CreateVolume,
+    ResizeVolume,
     SnapshotVm,
 }
 
@@ -220,6 +221,7 @@ impl OperationKind {
                 | Self::DeleteVolume
                 | Self::DeleteVolumeSnapshot
                 | Self::CreateVolume
+                | Self::ResizeVolume
         )
     }
 }

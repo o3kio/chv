@@ -144,11 +144,12 @@ derived from Core execution** — never an independent authority.
   `Running`; `StopVm` sets `Stopped`; `AttachVolume`/`DetachVolume` project the
   disk/attachment axis changes (E07); `CreateVolume` records the observed
   volume generation and removes any cached handle without projecting onto the
-  VM axis; `UpdateVm` projects compute into the existing VmSpec fragment and
-  generation while preserving per-disk attachment generations and never
-  regressing the observed generation; network attach/detach remain no-ops
-  because the executor fails them closed as `Unsupported`. Projection is
-  **best-effort**:
+  VM axis; `ResizeVolume` records the observed volume generation while
+  preserving any cached handle/fragment and never projects onto the VM axis;
+  `UpdateVm` projects compute into the existing VmSpec fragment and generation
+  while preserving per-disk attachment generations and never regressing the
+  observed generation; network attach/detach remain no-ops because the executor
+  fails them closed as `Unsupported`. Projection is **best-effort**:
   any request-parse, projection, or cache-save failure warns and skips; it never
   changes the `Result` the executor sees. The cache is persisted only when a
   projection actually mutated it (a no-op arm or a skipped projection leaves no
@@ -174,10 +175,12 @@ derived from Core execution** — never an independent authority.
   mode variant is a compile error rather than a silent fallback to mutation.
   *(Historical note: the enumeration below is dated 2026-10-08 and predates
   later Core routing. As of 2026-12-18, `AttachVolume`/`DetachVolume`,
-  `snapshot_volume`/`clone_volume`/`snapshot_vm`, standalone
-  `delete_volume` (#1080), standalone data-volume snapshot delete
-  `delete_volume_snapshot` (#1103, local carrier family only; non-local
-  classes refused), and compute-only `UpdateVm` via `resize_vm` and
+  `snapshot_volume`/`clone_volume`/`snapshot_vm`, standalone `delete_volume`
+  (#1080), standalone data-volume snapshot delete `delete_volume_snapshot`
+  (#1103, local carrier family only; non-local classes refused), local-qualified
+  standalone `create_volume` (row 1), detached local raw growth-only
+  `resize_volume` (row 16; non-local classes, qcow2/unknown images, and attached
+  volumes refused), and compute-only `UpdateVm` via `resize_vm` and
   `apply_vm_desired_state` generation ≥ 2 are also core-routed; the current
   parity-gap inventory is
   [`legacy-authority-retirement.md`](ops/legacy-authority-retirement.md).)*
@@ -253,6 +256,38 @@ derived from Core execution** — never an independent authority.
   [`legacy-authority-retirement.md`](ops/legacy-authority-retirement.md) row
   1 and [`issue-513-volume-create-api.md`](../design/issue-513-volume-create-api.md)
   addendum.)*
+  *(Dated note, 2026-12-18 — Row 16 local detached raw growth-only
+  qualification: standalone `resize_volume` is core-routed in core-managed
+  mode as a volume-subject Core operation (`ResizeVolume`, additive migration
+  `0011_resize_volume_operation`) **only** for detached local raw `data`
+  standalone volumes with no NFS export linkage, safe IDs/owner, positive
+  bounded growth-only sizes, and a positive caller `expected_generation`.
+  Non-local classes (`lvm`, `ceph`, `iscsi`, `nfs`), qcow2/unknown images, and
+  attached volumes remain refused on core-managed nodes and legacy-only; this
+  is not all-class/all-case retirement. The BFF/CP resolve missing/NULL
+  authority fail-open as `legacy` (pre-#378 compatibility), recognize explicit
+  `legacy`/`core-managed`, and refuse explicit unknown/`core-native` authority
+  or a replay after a mode change before journaling; provenance is derived only
+  from durable rows (CP migration `0102_volume_resize_operation_identity.sql` adds
+  the owner-guarded `resize_operation_id` marker), persist and revalidate
+  `expected_generation`, and refuse stale/other-operation acks before any
+  marker/capacity change. The adapter validates and translates before
+  journaling; the runtime re-checks subject/provenance/class/size/growth/
+  generation oracles/durable attachment and calls
+  `HostResourceController::resize_volume` without creating a session or VM
+  projection. Stord reuses durable `volume_mutation_claims` kind `resize` with
+  a per-volume gate and an operation-keyed parameter digest (volume + backend
+  class + locator + expected old size + new size + canonical options), rejects
+  open/ambiguous
+  sessions, canonicalizes the local `{volume_id}.img` no-follow locator,
+  probes exact old size on first attempt, grows only to exactly the requested
+  size with file+parent sync/durability, commits pending recovery only on an
+  exact new-size artifact with no `.part` sibling (else fails closed), and
+  aborts the pending claim on reported backend failure. No standalone Core
+  volume table is introduced. Status:
+  **Open — local detached raw growth-only qualification**; see
+  [`legacy-authority-retirement.md`](ops/legacy-authority-retirement.md) row
+  16 and [`row-16-volume-resize.md`](../design/row-16-volume-resize.md).)*
 - **Power-op generation staleness residual.** `StartVm`/`StopVm`/`RebootVm`
   project only the desired-state patch (`update_vm_desired_state`); the VM's
   fragment `generation` and attachments are NOT re-projected by these power

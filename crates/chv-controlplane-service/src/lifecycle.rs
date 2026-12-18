@@ -547,6 +547,28 @@ impl From<ControlPlaneServiceError> for SnapshotIntentPersistError {
     }
 }
 
+/// Row 16: validated durable replay record for a Core-managed resize.
+struct CoreResizeReplay {
+    operation_id: OperationId,
+    idempotency_key: String,
+    status: OperationStatus,
+    dispatch_node_id: NodeId,
+    expected_generation: Generation,
+    desired_generation: Generation,
+    error_code: Option<String>,
+}
+
+/// Row 16: durable Core resize provenance resolved by `prepare_core_resize`.
+struct CoreResizePlan {
+    node_id: NodeId,
+    expected_generation: Generation,
+    backend_class: String,
+    owner_id: String,
+    volume_kind: String,
+    current_size_bytes: u64,
+    new_size_bytes: u64,
+}
+
 impl LifecycleServiceImplementation {
     pub fn new(
         node_repo: NodeRepository,
@@ -1991,10 +2013,14 @@ impl LifecycleServiceImplementation {
     /// passes a placement snapshot. Every other operation keeps the legacy
     /// claim-time resolution and the statement-only admission path.
     ///
-    /// `replay_generation` is the durable dispatch/journal generation (`G`)
-    /// resolved by a pre-validated snapshot-delete replay. It must match the
-    /// generation on the store receipt and is returned for the marker write;
-    /// a replay must never persist a generation recomputed from its request.
+    /// `expected_generation` selects the specialized store insert for the
+    /// Core-managed snapshot-delete and resize accept paths: it validates the
+    /// caller-observed generation against the durable volume state and
+    /// journals it alongside the operation. `replay_generation` is the durable
+    /// dispatch/journal generation (`G`) resolved by a pre-validated replay;
+    /// it must match the generation on the store receipt and is returned for
+    /// the marker write, so a replay never persists a generation recomputed
+    /// from its request.
     #[allow(clippy::too_many_arguments)]
     async fn create_operation_and_emit_with_correlation_and_dispatch(
         &self,
@@ -2007,7 +2033,7 @@ impl LifecycleServiceImplementation {
         correlation_id_override: Option<String>,
         dispatch_node_id: Option<&str>,
         placement: Option<&VolumePlacementGuard>,
-        snapshot_delete_expected_generation: Option<Generation>,
+        expected_generation: Option<Generation>,
         idempotency_key_override: Option<String>,
         replay_generation: Option<Generation>,
     ) -> Result<(OperationId, Generation, bool), ControlPlaneServiceError> {
@@ -2096,21 +2122,46 @@ impl LifecycleServiceImplementation {
             // completed synchronously by the caller and never dispatched.
             // Every other operation is admitted only while the node is
             // live, atomically with the journal INSERT.
-            let result = if let Some(expected_generation) = snapshot_delete_expected_generation {
+            let result = if let Some(expected_generation) = expected_generation {
                 let volume_id = resource_id.as_ref().ok_or_else(|| {
-                    ControlPlaneServiceError::Internal(
-                        "snapshot delete requires a volume subject".to_string(),
-                    )
+                    let subject = match operation_type {
+                        "DeleteVolumeSnapshot" => "snapshot delete",
+                        "ResizeVolume" => "volume resize",
+                        _ => "generation-fenced operation",
+                    };
+                    ControlPlaneServiceError::Internal(format!(
+                        "{subject} requires a volume subject"
+                    ))
                 })?;
-                self.operation_repo
-                    .create_or_get_auto_generation_for_delete_volume_snapshot(
-                        &input,
-                        key,
-                        admission_node.as_str(),
-                        volume_id,
-                        expected_generation,
-                    )
-                    .await
+                match operation_type {
+                    "DeleteVolumeSnapshot" => {
+                        self.operation_repo
+                            .create_or_get_auto_generation_for_delete_volume_snapshot(
+                                &input,
+                                key,
+                                admission_node.as_str(),
+                                volume_id,
+                                expected_generation,
+                            )
+                            .await
+                    }
+                    "ResizeVolume" => {
+                        self.operation_repo
+                            .create_or_get_auto_generation_for_resize_volume(
+                                &input,
+                                key,
+                                admission_node.as_str(),
+                                volume_id,
+                                expected_generation,
+                            )
+                            .await
+                    }
+                    other => Err(chv_controlplane_store::StoreError::InvalidConfiguration {
+                        reason: format!(
+                            "expected_generation supplied for unsupported operation type {other}"
+                        ),
+                    }),
+                }
             } else if Self::operation_allows_removed_node(operation_type) {
                 self.operation_repo
                     .create_or_get_auto_generation(&input, key)
@@ -2178,20 +2229,44 @@ impl LifecycleServiceImplementation {
                 correlation_id: caller_correlation_id.clone(),
                 requested_unix_ms: now,
             };
-            let receipt = if let Some(expected_generation) = snapshot_delete_expected_generation {
+            let receipt = if let Some(expected_generation) = expected_generation {
                 let volume_id = resource_id.as_ref().ok_or_else(|| {
-                    ControlPlaneServiceError::Internal(
-                        "snapshot delete requires a volume subject".to_string(),
-                    )
+                    let subject = match operation_type {
+                        "DeleteVolumeSnapshot" => "snapshot delete",
+                        "ResizeVolume" => "volume resize",
+                        _ => "generation-fenced operation",
+                    };
+                    ControlPlaneServiceError::Internal(format!(
+                        "{subject} requires a volume subject"
+                    ))
                 })?;
-                self.operation_repo
-                    .create_or_get_for_delete_volume_snapshot(
-                        &create_input,
-                        admission_node.as_str(),
-                        volume_id,
-                        expected_generation,
-                    )
-                    .await
+                match operation_type {
+                    "DeleteVolumeSnapshot" => {
+                        self.operation_repo
+                            .create_or_get_for_delete_volume_snapshot(
+                                &create_input,
+                                admission_node.as_str(),
+                                volume_id,
+                                expected_generation,
+                            )
+                            .await
+                    }
+                    "ResizeVolume" => {
+                        self.operation_repo
+                            .create_or_get_for_resize_volume(
+                                &create_input,
+                                admission_node.as_str(),
+                                volume_id,
+                                expected_generation,
+                            )
+                            .await
+                    }
+                    other => Err(chv_controlplane_store::StoreError::InvalidConfiguration {
+                        reason: format!(
+                            "expected_generation supplied for unsupported operation type {other}"
+                        ),
+                    }),
+                }
             } else if Self::operation_allows_removed_node(operation_type) {
                 self.operation_repo.create_or_get(&create_input).await
             } else if let Some(placement) = placement {
@@ -3023,6 +3098,585 @@ impl LifecycleServiceImplementation {
         }
         Ok(())
     }
+
+    /// Resolve the durable authority for a volume resize. The request's node
+    /// is advisory; dispatch and provenance are driven by the volume row and
+    /// its owning node's authority. Missing/NULL authority fails OPEN as
+    /// legacy (pre-#378 contract); explicit `core-native`/unknown modes fail
+    /// closed.
+    async fn resolve_volume_resize_authority(
+        &self,
+        volume_id: &ResourceId,
+    ) -> Result<(bool, chv_controlplane_store::VolumeSummaryRow, NodeId), ControlPlaneServiceError>
+    {
+        let summary = self
+            .desired_state_repo
+            .get_volume_summary(volume_id)
+            .await?
+            .ok_or_else(|| {
+                ControlPlaneServiceError::NotFound(format!("volume {} not found", volume_id))
+            })?;
+        let node_id = summary
+            .node_id
+            .as_deref()
+            .filter(|node| !node.trim().is_empty())
+            .ok_or_else(|| {
+                ControlPlaneServiceError::FailedPrecondition(format!(
+                    "volume {volume_id} has no owning node; resize authority cannot be proven"
+                ))
+            })
+            .and_then(|node| {
+                NodeId::new(node).map_err(|_| {
+                    ControlPlaneServiceError::FailedPrecondition(format!(
+                        "volume {volume_id} has an invalid owning node id '{node}'"
+                    ))
+                })
+            })?;
+        let mode = self.node_repo.get_authority_mode(&node_id).await?;
+        let core_managed = match mode.as_deref() {
+            None | Some(chv_controlplane_store::AUTHORITY_MODE_LEGACY) => false,
+            Some(chv_controlplane_store::AUTHORITY_MODE_CORE_MANAGED) => true,
+            other => {
+                return Err(ControlPlaneServiceError::FailedPrecondition(format!(
+                    "volume resize on node {node_id} requires 'legacy' or 'core-managed' \
+                     authority (missing/NULL fails open to legacy), found {}",
+                    other.unwrap_or("<missing>")
+                )));
+            }
+        };
+        Ok((core_managed, summary, node_id))
+    }
+
+    /// Whether a durable resize operation record was journaled under the
+    /// Core-managed authority marker (as opposed to a legacy row, which may
+    /// still carry `expected_generation` from the shared operation journal).
+    fn resize_replay_is_core_authority(
+        record: &chv_controlplane_store::ResizeVolumeReplayRecord,
+    ) -> bool {
+        let core = Some(chv_controlplane_store::AUTHORITY_MODE_CORE_MANAGED);
+        let correlation_core = record
+            .correlation_id
+            .as_deref()
+            .and_then(crate::dispatch_payload::resize_payload_size_and_authority)
+            .is_some_and(|(_, authority)| authority == core);
+        let key_core = crate::dispatch_payload::resize_payload_size_and_authority(
+            crate::dispatch_payload::idempotency_discriminator(&record.idempotency_key),
+        )
+        .is_some_and(|(_, authority)| authority == core);
+        correlation_core || key_core
+    }
+
+    /// Refuse to let an operation accepted under Core-managed authority fall
+    /// through the legacy accept path after a node authority downgrade.
+    async fn refuse_core_resize_replay_on_legacy(
+        &self,
+        meta: &proto::RequestMeta,
+        request_node_id: &NodeId,
+        volume_id: &ResourceId,
+        new_size_bytes: u64,
+        expected_generation: u64,
+    ) -> Result<(), ControlPlaneServiceError> {
+        let replay_key = if !meta.operation_id.trim().is_empty() {
+            Some(format!("request:{}", meta.operation_id.trim()))
+        } else if meta.desired_state_version == DESIRED_GENERATION_AUTO {
+            None
+        } else {
+            let dispatch_generation = Self::desired_generation_from_meta(meta)?;
+            let size_discriminator =
+                crate::dispatch_payload::resize_size_discriminator(new_size_bytes);
+            Some(format!(
+                "ResizeVolume:{}:{}:{}:{}",
+                request_node_id, volume_id, dispatch_generation, size_discriminator
+            ))
+        };
+        let mut core_record = None;
+        if let Some(key) = replay_key {
+            if let Some(record) = self
+                .operation_repo
+                .find_resize_volume_replay_by_key(&key)
+                .await?
+            {
+                if record.operation_type == "ResizeVolume"
+                    && record.resource_id.as_ref() == Some(volume_id)
+                    && Self::resize_replay_is_core_authority(&record)
+                {
+                    core_record = Some(record);
+                }
+            }
+        }
+        if core_record.is_none() && expected_generation > 0 {
+            let matches = self
+                .operation_repo
+                .find_resize_volume_replays_by_observation(
+                    volume_id,
+                    new_size_bytes,
+                    Generation::new(expected_generation),
+                )
+                .await?;
+            core_record = matches
+                .into_iter()
+                .find(Self::resize_replay_is_core_authority);
+        }
+        if let Some(record) = core_record {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "operation {} was accepted as Core-managed for volume {volume_id} resize to \
+                 {new_size_bytes} bytes with expected_generation {}, but the volume node is \
+                 now 'legacy'; refusing to replay or downgrade that operation",
+                record.operation_id, expected_generation
+            )));
+        }
+        Ok(())
+    }
+
+    /// Validate a durable resize replay row against the retried request.
+    fn validate_core_resize_replay(
+        &self,
+        record: chv_controlplane_store::ResizeVolumeReplayRecord,
+        meta: &proto::RequestMeta,
+        volume_id: &ResourceId,
+        new_size_bytes: u64,
+        expected_generation: u64,
+    ) -> Result<CoreResizeReplay, ControlPlaneServiceError> {
+        if record.operation_type != "ResizeVolume" || record.resource_id.as_ref() != Some(volume_id)
+        {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "operation {} already exists for {} on resource {}, not this ResizeVolume on \
+                 volume {}",
+                record.operation_id,
+                record.operation_type,
+                record
+                    .resource_id
+                    .as_ref()
+                    .map(ResourceId::as_str)
+                    .unwrap_or("<none>"),
+                volume_id
+            )));
+        }
+        let recorded_correlation = record.correlation_id.as_deref().ok_or_else(|| {
+            ControlPlaneServiceError::Conflict(format!(
+                "operation {} has no recorded resize payload; it cannot be replayed as a \
+                 Core-managed resize",
+                record.operation_id
+            ))
+        })?;
+        let Some((recorded_size, recorded_authority)) =
+            crate::dispatch_payload::resize_payload_size_and_authority(recorded_correlation)
+        else {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "operation {} has a malformed resize dispatch payload",
+                record.operation_id
+            )));
+        };
+        if recorded_size != new_size_bytes {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "operation {} was journaled to resize volume {volume_id} to {recorded_size} \
+                 bytes, not {new_size_bytes}; refusing a changed replay",
+                record.operation_id
+            )));
+        }
+        if recorded_authority != Some(chv_controlplane_store::AUTHORITY_MODE_CORE_MANAGED) {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "operation {} does not carry a Core-managed resize authority marker; it \
+                 cannot be replayed as a Core-managed resize",
+                record.operation_id
+            )));
+        }
+        let recorded_expected = record.expected_generation.ok_or_else(|| {
+            ControlPlaneServiceError::Conflict(format!(
+                "operation {} has no Core expected_generation; it cannot be replayed as a \
+                 Core-managed resize",
+                record.operation_id
+            ))
+        })?;
+        if recorded_expected.get() == 0 || recorded_expected.get() != expected_generation {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "operation {} was journaled with expected_generation {}, not {}; a replay \
+                 must repeat the original observed generation",
+                record.operation_id, recorded_expected, expected_generation
+            )));
+        }
+        let recorded_desired = record
+            .desired_generation
+            .filter(|generation| generation.get() > 0)
+            .ok_or_else(|| {
+                ControlPlaneServiceError::FailedPrecondition(format!(
+                    "Core resize operation {} has no positive durable desired_generation; \
+                     replay authority cannot be proven",
+                    record.operation_id
+                ))
+            })?;
+        if meta.desired_state_version != DESIRED_GENERATION_AUTO {
+            let requested_desired = Self::desired_generation_from_meta(meta)?;
+            if requested_desired != recorded_desired {
+                return Err(ControlPlaneServiceError::Conflict(format!(
+                    "operation {} was journaled with desired_generation {}, not {}; a replay \
+                     must repeat the original dispatch generation",
+                    record.operation_id, recorded_desired, requested_desired
+                )));
+            }
+        }
+        let dispatch_node = record
+            .dispatch_node_id
+            .as_deref()
+            .filter(|node| !node.trim().is_empty())
+            .ok_or_else(|| {
+                ControlPlaneServiceError::FailedPrecondition(format!(
+                    "Core resize operation {} has no durable dispatch node; replay authority \
+                     cannot be proven",
+                    record.operation_id
+                ))
+            })
+            .and_then(|node| {
+                NodeId::new(node).map_err(|_| {
+                    ControlPlaneServiceError::FailedPrecondition(format!(
+                        "Core resize operation {} has an invalid durable dispatch node id '{node}'",
+                        record.operation_id
+                    ))
+                })
+            })?;
+        Ok(CoreResizeReplay {
+            operation_id: record.operation_id,
+            idempotency_key: record.idempotency_key,
+            status: record.status,
+            dispatch_node_id: dispatch_node,
+            expected_generation: recorded_expected,
+            desired_generation: recorded_desired,
+            error_code: record.error_code,
+        })
+    }
+
+    async fn lookup_core_resize_replay(
+        &self,
+        meta: &proto::RequestMeta,
+        volume_node_id: &NodeId,
+        volume_id: &ResourceId,
+        new_size_bytes: u64,
+        expected_generation: u64,
+    ) -> Result<Option<CoreResizeReplay>, ControlPlaneServiceError> {
+        if expected_generation == 0 {
+            return Ok(None);
+        }
+        let record = if !meta.operation_id.trim().is_empty() {
+            let key = format!("request:{}", meta.operation_id.trim());
+            self.operation_repo
+                .find_resize_volume_replay_by_key(&key)
+                .await?
+        } else if meta.desired_state_version == DESIRED_GENERATION_AUTO {
+            let mut matches = self
+                .operation_repo
+                .find_resize_volume_replays_by_observation(
+                    volume_id,
+                    new_size_bytes,
+                    Generation::new(expected_generation),
+                )
+                .await?;
+            if matches.len() > 1 {
+                return Err(ControlPlaneServiceError::Conflict(format!(
+                    "multiple ResizeVolume operations for volume {volume_id} to \
+                     {new_size_bytes} bytes were journaled with expected_generation \
+                     {expected_generation}; refusing an ambiguous replay"
+                )));
+            }
+            matches.pop()
+        } else {
+            let dispatch_generation = Self::desired_generation_from_meta(meta)?;
+            let size_discriminator =
+                crate::dispatch_payload::resize_size_discriminator(new_size_bytes);
+            let discriminator = format!(
+                "{size_discriminator};{}{}",
+                chv_controlplane_store::VOLUME_RESIZE_AUTHORITY_PREFIX,
+                chv_controlplane_store::AUTHORITY_MODE_CORE_MANAGED
+            );
+            let key = format!(
+                "ResizeVolume:{}:{}:{}:{}",
+                volume_node_id, volume_id, dispatch_generation, discriminator
+            );
+            self.operation_repo
+                .find_resize_volume_replay_by_key(&key)
+                .await?
+        };
+        record
+            .map(|record| {
+                self.validate_core_resize_replay(
+                    record,
+                    meta,
+                    volume_id,
+                    new_size_bytes,
+                    expected_generation,
+                )
+            })
+            .transpose()
+    }
+
+    /// Validate every Core-only accept-time fence from durable rows and return
+    /// the durable dispatch/provenance plan. No operation, event, marker, or
+    /// desired-state row is written here.
+    async fn prepare_core_resize(
+        &self,
+        volume_id: &ResourceId,
+        summary: &chv_controlplane_store::VolumeSummaryRow,
+        node_id: &NodeId,
+        request: &proto::ResizeVolumeRequest,
+    ) -> Result<CoreResizePlan, ControlPlaneServiceError> {
+        use chv_hypervisor_api::resources::{
+            normalize_declared_image_type, normalize_storage_class,
+        };
+        if request.expected_generation == 0 {
+            return Err(ControlPlaneServiceError::InvalidArgument(
+                "Core-managed volume resize requires a positive expected_generation".into(),
+            ));
+        }
+        if !chv_common::is_safe_id(volume_id.as_str()) {
+            return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                "Core-managed volume resize requires a safe volume id, got '{}'",
+                volume_id
+            )));
+        }
+        if summary.volume_kind.as_deref() != Some("data") {
+            return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                "Core-managed volume resize requires a standalone volume_kind 'data' \
+                 (volume {volume_id} has {:?}); attached/boot volumes remain legacy-only",
+                summary.volume_kind.as_deref().unwrap_or("unknown")
+            )));
+        }
+        let backend_class =
+            normalize_storage_class(summary.storage_class.as_deref().unwrap_or("local"));
+        if backend_class != "local" {
+            return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                "Core-managed volume resize only qualifies backend class 'local', got \
+                 '{backend_class}' for volume {volume_id}"
+            )));
+        }
+        if summary
+            .export_ref
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+        {
+            return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                "Core-managed local volume resize refuses volume {volume_id} because it carries \
+                 durable export provenance '{}'",
+                summary.export_ref.as_deref().unwrap_or_default()
+            )));
+        }
+        let image_type =
+            normalize_declared_image_type(summary.image_type.trim()).map_err(|reason| {
+                ControlPlaneServiceError::InvalidArgument(format!(
+                    "volume {volume_id} has invalid durable image_type: {reason}"
+                ))
+            })?;
+        if image_type != "raw" {
+            return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                "Core-managed local volume resize only qualifies image_type 'raw', got \
+                 '{image_type}' for volume {volume_id}"
+            )));
+        }
+        let owner_id = summary
+            .owner_id
+            .as_deref()
+            .filter(|owner| chv_common::is_safe_id(owner))
+            .ok_or_else(|| {
+                ControlPlaneServiceError::FailedPrecondition(format!(
+                    "volume {volume_id} has no safe durable owner provenance"
+                ))
+            })?
+            .to_string();
+
+        let current_size = u64::try_from(summary.capacity_bytes).map_err(|_| {
+            ControlPlaneServiceError::InvalidArgument(format!(
+                "volume {volume_id} has invalid capacity_bytes {}",
+                summary.capacity_bytes
+            ))
+        })?;
+        let max_size = chv_hypervisor_api::resources::MAX_VOLUME_BYTES as u64;
+        if current_size == 0 || current_size > max_size || i64::try_from(current_size).is_err() {
+            return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                "volume {volume_id} current_size_bytes {current_size} must be between 1 and \
+                 {max_size} bytes"
+            )));
+        }
+        let new_size = request.new_size_bytes;
+        if new_size == 0 || new_size > max_size || i64::try_from(new_size).is_err() {
+            return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                "resize size {new_size} bytes must be between 1 and {max_size} bytes"
+            )));
+        }
+        if new_size <= current_size {
+            return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                "Core-managed volume resize is growth-only: new_size_bytes {new_size} must be \
+                 greater than current_size_bytes {current_size} for volume {volume_id}"
+            )));
+        }
+        let _ = i64::try_from(new_size).map_err(|_| {
+            ControlPlaneServiceError::InvalidArgument(format!(
+                "resize size {new_size} bytes exceeds the maximum persistable value {}",
+                i64::MAX
+            ))
+        })?;
+
+        // A caller-supplied provenance field is transport only; it must not
+        // contradict the durable row. Empty/zero additive fields remain legal
+        // for direct CP callers on the Core path because the durable row is
+        // authoritative.
+        if !request.backend_class.trim().is_empty()
+            && normalize_storage_class(&request.backend_class) != backend_class
+        {
+            return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                "resize request backend_class '{}' does not match durable class '{backend_class}' \
+                 for volume {volume_id}",
+                request.backend_class
+            )));
+        }
+        if !request.owner_id.is_empty() && request.owner_id != owner_id {
+            return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                "resize request owner_id does not match durable owner provenance for volume \
+                 {volume_id}"
+            )));
+        }
+        if !request.volume_kind.is_empty() && request.volume_kind != "data" {
+            return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                "resize request volume_kind '{}' does not match durable 'data' for volume \
+                 {volume_id}",
+                request.volume_kind
+            )));
+        }
+        if request.current_size_bytes != 0 && request.current_size_bytes != current_size {
+            return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                "resize request current_size_bytes {} does not match durable capacity_bytes \
+                 {current_size} for volume {volume_id}",
+                request.current_size_bytes
+            )));
+        }
+        if !request.volume_spec_json.is_empty() {
+            let spec: serde_json::Value = serde_json::from_slice(&request.volume_spec_json)
+                .map_err(|error| {
+                    ControlPlaneServiceError::InvalidArgument(format!(
+                        "resize request volume_spec_json is not valid JSON: {error}"
+                    ))
+                })?;
+            let object = spec.as_object().ok_or_else(|| {
+                ControlPlaneServiceError::InvalidArgument(
+                    "resize request volume_spec_json must be a JSON object".into(),
+                )
+            })?;
+            for key in object.keys() {
+                if key == "nfs"
+                    || key.contains("nfs")
+                    || matches!(key.as_str(), "mount_path" | "fsid" | "export_ref")
+                {
+                    return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                        "Core-managed local resize refuses NFS/export spec field '{key}' for \
+                         volume {volume_id}"
+                    )));
+                }
+                if !matches!(key.as_str(), "image_type" | "migratable") {
+                    return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                        "Core-managed resize does not accept spec field '{key}' for volume \
+                         {volume_id}"
+                    )));
+                }
+            }
+            if let Some(value) = object.get("image_type") {
+                if !value.is_null() {
+                    let declared = value.as_str().ok_or_else(|| {
+                        ControlPlaneServiceError::InvalidArgument(
+                            "resize spec image_type must be a string".into(),
+                        )
+                    })?;
+                    let normalized =
+                        normalize_declared_image_type(declared.trim()).map_err(|reason| {
+                            ControlPlaneServiceError::InvalidArgument(format!(
+                                "resize spec image_type {reason}"
+                            ))
+                        })?;
+                    if normalized != image_type {
+                        return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                            "resize spec image_type '{normalized}' does not match durable \
+                             image_type '{image_type}' for volume {volume_id}"
+                        )));
+                    }
+                }
+            }
+            if let Some(value) = object.get("migratable") {
+                if !value.is_null() {
+                    let declared = value.as_bool().ok_or_else(|| {
+                        ControlPlaneServiceError::InvalidArgument(
+                            "resize spec migratable must be a boolean".into(),
+                        )
+                    })?;
+                    if declared != summary.migratable {
+                        return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                            "resize spec migratable {declared} does not match durable {} for \
+                             volume {volume_id}",
+                            summary.migratable
+                        )));
+                    }
+                }
+            }
+        }
+
+        type ResizeStateRow = (i64, Option<String>, Option<String>, Option<i64>);
+        let vds: Option<ResizeStateRow> = sqlx::query_as(
+            "SELECT desired_generation, attached_vm_id, resize_operation_id, resize_to_bytes \
+             FROM volume_desired_state WHERE volume_id = ?",
+        )
+        .bind(volume_id.as_str())
+        .fetch_optional(self.desired_state_repo.pool())
+        .await
+        .map_err(|e| {
+            ControlPlaneServiceError::Internal(format!(
+                "failed to read resize state for volume {volume_id}: {e}"
+            ))
+        })?;
+        let (current_generation, attached_vm_id, existing_resize_owner, existing_resize_bytes) =
+            vds.ok_or_else(|| {
+                ControlPlaneServiceError::FailedPrecondition(format!(
+                    "volume {volume_id} has no volume_desired_state row; resize generation and \
+                     detachment cannot be proven"
+                ))
+            })?;
+        if let Some(vm_id) = attached_vm_id {
+            return Err(ControlPlaneServiceError::InvalidArgument(format!(
+                "Core-managed volume resize requires a detached volume; {volume_id} is attached \
+                 to VM {vm_id}"
+            )));
+        }
+        let expected_i64 = i64::try_from(request.expected_generation).map_err(|_| {
+            ControlPlaneServiceError::InvalidArgument(format!(
+                "expected_generation {} exceeds the maximum persistable value {}",
+                request.expected_generation,
+                i64::MAX
+            ))
+        })?;
+        if current_generation <= 0 || current_generation != expected_i64 {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "expected_generation {} does not match volume {volume_id} current generation \
+                 {current_generation}",
+                request.expected_generation
+            )));
+        }
+        if let Some(existing_owner) = existing_resize_owner {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "volume {volume_id} already has an in-flight resize operation {existing_owner}; \
+                 refusing a second owner"
+            )));
+        }
+        if existing_resize_bytes.is_some() {
+            return Err(ControlPlaneServiceError::Conflict(format!(
+                "volume {volume_id} already has a pending resize marker; refusing a second \
+                 resize owner"
+            )));
+        }
+
+        Ok(CoreResizePlan {
+            node_id: node_id.clone(),
+            expected_generation: Generation::new(request.expected_generation),
+            backend_class: backend_class.to_string(),
+            owner_id,
+            volume_kind: "data".to_string(),
+            current_size_bytes: current_size,
+            new_size_bytes: new_size,
+        })
+    }
 }
 
 #[async_trait]
@@ -3809,17 +4463,117 @@ impl LifecycleService for LifecycleServiceImplementation {
         request: proto::ResizeVolumeRequest,
         audit: Option<&AdoptedAudit<'_>>,
     ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
-        let meta = self.meta_from_request(request.meta)?;
-        let node_id = Self::parse_node_id(request.node_id)?;
-        let volume_id = Self::parse_volume_id(request.volume_id)?;
+        let meta = self.meta_from_request(request.meta.clone())?;
+        let request_node_id = Self::parse_node_id(request.node_id.clone())?;
+        let volume_id = Self::parse_volume_id(request.volume_id.clone())?;
 
         // #935: the requested size is the dispatch payload, not only the
-        // dedupe key. The orchestrator reads `size=<bytes>` from
-        // `operations.correlation_id`; writing it only into the idempotency
-        // discriminator left the column NULL and dispatched a resize to zero
-        // bytes. The payload has the same shape as the discriminator, and the
-        // idempotency key still includes it.
-        //
+        // dedupe key. Keep the legacy payload byte-identical `size=<bytes>`;
+        // Core rows append the authority marker so dispatch can refuse a mode
+        // change without breaking the legacy parser.
+        let size_discriminator =
+            crate::dispatch_payload::resize_size_discriminator(request.new_size_bytes);
+
+        let (core_managed, volume_summary, volume_node_id) =
+            self.resolve_volume_resize_authority(&volume_id).await?;
+        let mut replay_idempotency_key = None;
+        let mut replay_generation = None;
+        let mut dispatch_node_id = request_node_id.clone();
+        let mut expected_generation = None;
+        let correlation_payload;
+        let idempotency_discriminator;
+
+        if core_managed {
+            let core_discriminator = format!(
+                "{size_discriminator};{}{}",
+                chv_controlplane_store::VOLUME_RESIZE_AUTHORITY_PREFIX,
+                chv_controlplane_store::AUTHORITY_MODE_CORE_MANAGED
+            );
+            correlation_payload = core_discriminator.clone();
+            idempotency_discriminator = core_discriminator;
+            let replay = self
+                .lookup_core_resize_replay(
+                    &meta,
+                    &volume_node_id,
+                    &volume_id,
+                    request.new_size_bytes,
+                    request.expected_generation,
+                )
+                .await?;
+            if let Some(replay) = replay {
+                match replay.status {
+                    OperationStatus::Succeeded => {
+                        tracing::debug!(
+                            operation_id = %replay.operation_id,
+                            volume_id = %volume_id,
+                            "idempotently replaying a succeeded Core volume resize without \
+                             probes or intent writes"
+                        );
+                        return Ok(Self::ok_ack(&replay.operation_id, "resize volume accepted"));
+                    }
+                    OperationStatus::Failed
+                        if replay.error_code.as_deref() == Some("NODE_REMOVED") =>
+                    {
+                        return Err(Self::node_removed_during_admission());
+                    }
+                    OperationStatus::Pending
+                    | OperationStatus::Accepted
+                    | OperationStatus::Running
+                    | OperationStatus::RetryPending
+                    | OperationStatus::AwaitingOperatorInput
+                    | OperationStatus::Failed => {
+                        tracing::debug!(
+                            operation_id = %replay.operation_id,
+                            volume_id = %volume_id,
+                            status = replay.status.as_str(),
+                            "reusing the journaled Core volume-resize operation"
+                        );
+                        replay_idempotency_key = Some(replay.idempotency_key.clone());
+                        replay_generation = Some(replay.desired_generation);
+                        dispatch_node_id = replay.dispatch_node_id;
+                        expected_generation = Some(replay.expected_generation);
+                    }
+                    status => {
+                        return Err(ControlPlaneServiceError::Conflict(format!(
+                            "operation {} is already terminal with status {}; a new volume \
+                             resize requires a new operation id and observation",
+                            replay.operation_id,
+                            status.as_str()
+                        )));
+                    }
+                }
+            } else {
+                let plan = self
+                    .prepare_core_resize(&volume_id, &volume_summary, &volume_node_id, &request)
+                    .await?;
+                tracing::debug!(
+                    volume_id = %volume_id,
+                    backend_class = %plan.backend_class,
+                    owner_id = %plan.owner_id,
+                    volume_kind = %plan.volume_kind,
+                    current_size_bytes = plan.current_size_bytes,
+                    new_size_bytes = plan.new_size_bytes,
+                    "resolved durable Core volume-resize provenance"
+                );
+                dispatch_node_id = plan.node_id;
+                expected_generation = Some(plan.expected_generation);
+            }
+        } else {
+            // Explicit legacy authority preserves the historical direct-stord
+            // path byte-for-byte, but must not replay or downgrade an operation
+            // accepted under Core authority.
+            self.refuse_core_resize_replay_on_legacy(
+                &meta,
+                &request_node_id,
+                &volume_id,
+                request.new_size_bytes,
+                request.expected_generation,
+            )
+            .await?;
+            correlation_payload = size_discriminator.clone();
+            idempotency_discriminator = size_discriminator;
+        }
+
         // `resize_to_bytes` and `volumes.capacity_bytes` are stored as `i64`,
         // while the wire field is `u64`. Reject a size the control plane
         // cannot persist instead of wrapping it at accept or silently skipping
@@ -3831,23 +4585,79 @@ impl LifecycleService for LifecycleServiceImplementation {
                 i64::MAX
             ))
         })?;
-        let size_discriminator =
-            crate::dispatch_payload::resize_size_discriminator(request.new_size_bytes);
-        let (operation_id, desired_generation, operation_created) = self
-            .create_operation_and_emit_with_correlation(
+
+        let pre_create_replay = replay_idempotency_key.is_some();
+        let journal_node_id = dispatch_node_id.clone();
+        let (operation_id, mut desired_generation, operation_created) = self
+            .create_operation_and_emit_with_correlation_and_dispatch(
                 "ResizeVolume",
-                node_id.clone(),
+                journal_node_id,
                 ResourceKind::Volume,
                 Some(volume_id.clone()),
                 &meta,
-                Some(size_discriminator.clone()),
-                Some(size_discriminator.clone()),
+                Some(idempotency_discriminator.clone()),
+                Some(correlation_payload.clone()),
+                None,
+                None,
+                expected_generation,
+                replay_idempotency_key,
+                replay_generation,
             )
             .await?;
-        self.backfill_dispatch_payload(&operation_id, operation_created, &size_discriminator)
+
+        if core_managed && !operation_created && !pre_create_replay {
+            let record = self
+                .operation_repo
+                .find_resize_volume_replay_by_operation_id(&operation_id)
+                .await?
+                .ok_or_else(|| {
+                    ControlPlaneServiceError::Internal(format!(
+                        "store reported replay of Core resize operation {operation_id} but the \
+                         journal row is missing"
+                    ))
+                })?;
+            let replay = self.validate_core_resize_replay(
+                record,
+                &meta,
+                &volume_id,
+                request.new_size_bytes,
+                request.expected_generation,
+            )?;
+            desired_generation = replay.desired_generation;
+            match replay.status {
+                OperationStatus::Succeeded => {
+                    tracing::debug!(
+                        operation_id = %replay.operation_id,
+                        volume_id = %volume_id,
+                        "idempotently replaying a concurrently journaled succeeded Core \
+                         volume resize"
+                    );
+                    return Ok(Self::ok_ack(&replay.operation_id, "resize volume accepted"));
+                }
+                OperationStatus::Failed if replay.error_code.as_deref() == Some("NODE_REMOVED") => {
+                    return Err(Self::node_removed_during_admission());
+                }
+                OperationStatus::Pending
+                | OperationStatus::Accepted
+                | OperationStatus::Running
+                | OperationStatus::RetryPending
+                | OperationStatus::AwaitingOperatorInput
+                | OperationStatus::Failed => {}
+                status => {
+                    return Err(ControlPlaneServiceError::Conflict(format!(
+                        "operation {} is already terminal with status {}; a new volume resize \
+                         requires a new operation id and observation",
+                        replay.operation_id,
+                        status.as_str()
+                    )));
+                }
+            }
+        }
+        self.backfill_dispatch_payload(&operation_id, operation_created, &correlation_payload)
             .await?;
 
-        self.persist_intent_and_accept_adopted(&operation_id, audit, || async {
+        let resize_operation_id = core_managed.then(|| operation_id.as_str().to_string());
+        self.persist_intent_and_accept_adopted_when_written(&operation_id, audit, || async {
             self.desired_state_repo
                 .set_volume_resize(
                     &VolumeResizePatchInput {
@@ -3857,11 +4667,13 @@ impl LifecycleService for LifecycleServiceImplementation {
                         requested_by: Self::normalize_requested_by(&meta),
                         updated_by: None,
                         resize_to_bytes: Some(new_size_bytes),
+                        resize_operation_id: resize_operation_id.clone(),
                         requested_unix_ms: Self::now_ms(),
                     },
                     audit.map(AdoptedAudit::insert),
                 )
                 .await
+                .map_err(SnapshotIntentPersistError::from)
         })
         .await?;
 

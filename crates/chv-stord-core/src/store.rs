@@ -36,6 +36,8 @@ const SNAPSHOT_DELETE_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 /// Operation-scoped volume mutation kinds stored in the durable claim table.
 pub const VOLUME_MUTATION_CREATE: &str = "create";
+/// Row 16: operation-scoped Core-managed standalone resize claim kind.
+pub const VOLUME_MUTATION_RESIZE: &str = "resize";
 
 /// Result of atomically claiming an operation-scoped volume mutation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

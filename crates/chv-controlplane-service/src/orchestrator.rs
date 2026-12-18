@@ -222,6 +222,9 @@ fn is_execution_acked_operation(row: &AcceptedOperationRow) -> bool {
     if row.operation_type == "CreateVolume" {
         return is_core_managed_create_volume(row);
     }
+    if row.operation_type == "ResizeVolume" {
+        return is_core_managed_resize_row(row);
+    }
     matches!(
         row.operation_type.as_str(),
         "SnapshotVolume"
@@ -256,6 +259,9 @@ fn is_core_execution_observed_operation(row: &AcceptedOperationRow) -> bool {
     }
     if row.operation_type == "CreateVolume" {
         return is_core_managed_create_volume(row);
+    }
+    if row.operation_type == "ResizeVolume" {
+        return is_core_managed_resize_row(row);
     }
     matches!(
         row.operation_type.as_str(),
@@ -342,6 +348,7 @@ fn core_operation_status_identity(
         "DeleteVolume" => CoreOperationKind::DeleteVolume,
         "DeleteVolumeSnapshot" => CoreOperationKind::DeleteVolumeSnapshot,
         "CreateVolume" => CoreOperationKind::CreateVolume,
+        "ResizeVolume" => CoreOperationKind::ResizeVolume,
         "SnapshotVm" => CoreOperationKind::SnapshotVm,
         "ResizeVm" => CoreOperationKind::UpdateVm,
         _ => return None,
@@ -614,12 +621,32 @@ fn dispatch_payload_value<'a>(
 /// The value must fit `i64`: accept persists `resize_to_bytes` and success
 /// persistence writes `volumes.capacity_bytes` as `i64`, so dispatching a
 /// larger `u64` would apply a resize the control plane can never record.
+fn resize_payload_size_and_authority<'a>(
+    correlation_id: Option<&'a str>,
+    idempotency_key: &'a str,
+) -> Option<(i64, Option<&'a str>)> {
+    let value = dispatch_payload_value(correlation_id, idempotency_key);
+    let (bytes, authority) = crate::dispatch_payload::resize_payload_size_and_authority(value)?;
+    Some((i64::try_from(bytes).ok()?, authority))
+}
+
 fn resize_payload_bytes(correlation_id: Option<&str>, idempotency_key: &str) -> Option<i64> {
-    let bytes = dispatch_payload_value(correlation_id, idempotency_key)
-        .strip_prefix(crate::dispatch_payload::RESIZE_SIZE_PREFIX)?
-        .parse::<u64>()
-        .ok()?;
-    i64::try_from(bytes).ok()
+    resize_payload_size_and_authority(correlation_id, idempotency_key).map(|(bytes, _)| bytes)
+}
+
+/// Row 16: a `ResizeVolume` operation journaled under Core-managed authority
+/// carries a positive `expected_generation` and the authority marker. Only
+/// those rows join the Core async execution/observation family; legacy resize
+/// rows keep their historical synchronous ack and bounded retry behavior.
+fn is_core_managed_resize_row(row: &AcceptedOperationRow) -> bool {
+    if row.operation_type != "ResizeVolume" {
+        return false;
+    }
+    // The durable authority marker is the only proof: pre-fix legacy rows
+    // may also carry a non-NULL `expected_generation` from the shared journal.
+    resize_payload_size_and_authority(row.correlation_id.as_deref(), &row.idempotency_key)
+        .and_then(|(_, authority)| authority)
+        == Some(chv_controlplane_store::AUTHORITY_MODE_CORE_MANAGED)
 }
 
 /// #935: `RebootVm` dispatches `force` from `operations.correlation_id`
@@ -1240,7 +1267,11 @@ const CLAIM_ACCEPTED_OPERATIONS_SQL: &str = r#"
         (SELECT migratable FROM volumes WHERE volume_id = operations.resource_id) AS volume_migratable,
         (SELECT volume_kind FROM volumes WHERE volume_id = operations.resource_id) AS volume_kind,
         (SELECT owner_id FROM volumes WHERE volume_id = operations.resource_id) AS volume_owner_id,
-        (SELECT export_ref FROM volumes WHERE volume_id = operations.resource_id) AS export_ref
+        (SELECT export_ref FROM volumes WHERE volume_id = operations.resource_id) AS export_ref,
+        (SELECT attached_vm_id FROM volume_desired_state WHERE volume_id = operations.resource_id) AS volume_attached_vm_id,
+        (SELECT desired_generation FROM volume_desired_state WHERE volume_id = operations.resource_id) AS volume_desired_generation,
+        (SELECT resize_to_bytes FROM volume_desired_state WHERE volume_id = operations.resource_id) AS volume_resize_to_bytes,
+        (SELECT resize_operation_id FROM volume_desired_state WHERE volume_id = operations.resource_id) AS volume_resize_operation_id
 "#;
 
 /// #1081: retry-claim counterpart of [`CLAIM_ACCEPTED_OPERATIONS_SQL`], with
@@ -1290,7 +1321,11 @@ const CLAIM_RETRY_OPERATIONS_SQL: &str = r#"
         (SELECT migratable FROM volumes WHERE volume_id = operations.resource_id) AS volume_migratable,
         (SELECT volume_kind FROM volumes WHERE volume_id = operations.resource_id) AS volume_kind,
         (SELECT owner_id FROM volumes WHERE volume_id = operations.resource_id) AS volume_owner_id,
-        (SELECT export_ref FROM volumes WHERE volume_id = operations.resource_id) AS export_ref
+        (SELECT export_ref FROM volumes WHERE volume_id = operations.resource_id) AS export_ref,
+        (SELECT attached_vm_id FROM volume_desired_state WHERE volume_id = operations.resource_id) AS volume_attached_vm_id,
+        (SELECT desired_generation FROM volume_desired_state WHERE volume_id = operations.resource_id) AS volume_desired_generation,
+        (SELECT resize_to_bytes FROM volume_desired_state WHERE volume_id = operations.resource_id) AS volume_resize_to_bytes,
+        (SELECT resize_operation_id FROM volume_desired_state WHERE volume_id = operations.resource_id) AS volume_resize_operation_id
 "#;
 
 impl Orchestrator {
@@ -1808,11 +1843,21 @@ impl Orchestrator {
             core_snapshot_delete_observation && !delete_volume_pre_send_refusal;
         let create_volume_observation =
             is_core_managed_create_volume(row) && !create_volume_pre_send_refusal;
+        let resize_volume_pre_send_refusal = is_core_managed_resize_row(row)
+            && matches!(
+                e,
+                ChvError::InvalidArgument { .. }
+                    | ChvError::Conflict { .. }
+                    | ChvError::Precondition { .. }
+            );
+        let resize_volume_observation =
+            is_core_managed_resize_row(row) && !resize_volume_pre_send_refusal;
         if !lane.is_supervised()
             && (existing_core_observation_family
                 || delete_volume_observation
                 || snapshot_delete_observation
-                || create_volume_observation)
+                || create_volume_observation
+                || resize_volume_observation)
         {
             if let Err(poll_err) = self
                 .poll_core_operation_execution(
@@ -4249,9 +4294,10 @@ impl Orchestrator {
                     .await
             }
             "ResizeVolume" => {
-                let Some(new_size) =
-                    resize_payload_bytes(row.correlation_id.as_deref(), &row.idempotency_key)
-                else {
+                let Some((new_size, accepted_authority)) = resize_payload_size_and_authority(
+                    row.correlation_id.as_deref(),
+                    &row.idempotency_key,
+                ) else {
                     return self
                         .fail_missing_dispatch_payload(
                             row,
@@ -4259,18 +4305,293 @@ impl Orchestrator {
                         )
                         .await;
                 };
-                client
-                    .resize_volume(
-                        node_id,
-                        &row.resource_id,
-                        &generation,
-                        // `resize_payload_bytes` bounds this to `i64::MAX`, so
-                        // the cast back to the wire `u64` is lossless.
-                        new_size as u64,
-                        &row.operation_id,
-                        None,
-                    )
+                let node_domain =
+                    NodeId::new(node_id.to_string()).map_err(|e| ChvError::Internal {
+                        reason: format!("invalid node_id {node_id:?}: {e}"),
+                    })?;
+                let mode = NodeRepository::new(self.pool.clone())
+                    .get_authority_mode(&node_domain)
                     .await
+                    .map_err(|e| ChvError::Internal {
+                        reason: format!("failed to read authority mode for node {node_id}: {e}"),
+                    })?;
+                // Missing/NULL authority fails OPEN as legacy (pre-#378
+                // compatibility); explicit core-native/unknown fails closed.
+                let authority = match mode.as_deref() {
+                    None | Some(AUTHORITY_MODE_LEGACY) => AUTHORITY_MODE_LEGACY,
+                    Some(AUTHORITY_MODE_CORE_MANAGED) => AUTHORITY_MODE_CORE_MANAGED,
+                    other => {
+                        return Err(ChvError::InvalidArgument {
+                            field: "authority_mode".to_string(),
+                            reason: format!(
+                                "ResizeVolume dispatch for {} requires 'legacy' or \
+                                 'core-managed' node authority (missing/NULL fails open \
+                                 to legacy), found {}",
+                                row.resource_id,
+                                other.unwrap_or("<missing>")
+                            ),
+                        });
+                    }
+                };
+                // No authority marker means the row was accepted under legacy
+                // authority (Core rows always carry the durable marker). A
+                // legacy-accepted row must never be dispatched down the Core
+                // path after a node mode change, and a Core-accepted row must
+                // never be downgraded to legacy.
+                let accepted_authority = accepted_authority.unwrap_or(AUTHORITY_MODE_LEGACY);
+                if accepted_authority != authority {
+                    return Err(ChvError::Precondition {
+                        code: "VOLUME_RESIZE_AUTHORITY_MISMATCH".to_string(),
+                        reason: format!(
+                            "ResizeVolume operation {} was accepted under '{accepted_authority}' \
+                             authority but node {node_id} is now '{authority}'; refusing \
+                             to replay or downgrade the operation",
+                            row.operation_id
+                        ),
+                    });
+                }
+                if authority == AUTHORITY_MODE_CORE_MANAGED {
+                    use chv_hypervisor_api::resources::{
+                        normalize_declared_image_type, normalize_storage_class, MAX_VOLUME_BYTES,
+                    };
+                    if new_size <= 0 || new_size as u64 > MAX_VOLUME_BYTES as u64 {
+                        return Err(ChvError::InvalidArgument {
+                            field: "new_size_bytes".to_string(),
+                            reason: format!(
+                                "Core-managed ResizeVolume for {} requires new_size_bytes between \
+                                 1 and {MAX_VOLUME_BYTES} bytes",
+                                row.resource_id
+                            ),
+                        });
+                    }
+                    let current_size = row.volume_capacity_bytes.unwrap_or(0);
+                    if current_size <= 0 || current_size as u64 > MAX_VOLUME_BYTES as u64 {
+                        return Err(ChvError::InvalidArgument {
+                            field: "current_size_bytes".to_string(),
+                            reason: format!(
+                                "Core-managed ResizeVolume for {} requires positive durable \
+                                 capacity_bytes at most {MAX_VOLUME_BYTES}, resolved {current_size}",
+                                row.resource_id
+                            ),
+                        });
+                    }
+                    if new_size <= current_size {
+                        return Err(ChvError::InvalidArgument {
+                            field: "new_size_bytes".to_string(),
+                            reason: format!(
+                                "Core-managed ResizeVolume is growth-only: new size {new_size} \
+                                 must exceed current capacity {current_size} for {}",
+                                row.resource_id
+                            ),
+                        });
+                    }
+                    let backend_class = normalize_storage_class(
+                        row.volume_storage_class.as_deref().unwrap_or("local"),
+                    );
+                    if backend_class != "local" {
+                        return Err(ChvError::InvalidArgument {
+                            field: "storage_class".to_string(),
+                            reason: format!(
+                                "Core-managed ResizeVolume only qualifies backend class 'local', \
+                                 got '{backend_class}' for operation {}",
+                                row.operation_id
+                            ),
+                        });
+                    }
+                    if row
+                        .export_ref
+                        .as_deref()
+                        .is_some_and(|value| !value.trim().is_empty())
+                    {
+                        return Err(ChvError::InvalidArgument {
+                            field: "export_ref".to_string(),
+                            reason: format!(
+                                "Core-managed local ResizeVolume for {} must not carry an NFS \
+                                 export_ref",
+                                row.resource_id
+                            ),
+                        });
+                    }
+                    let image_type = normalize_declared_image_type(
+                        row.volume_image_type.as_deref().unwrap_or("raw").trim(),
+                    )
+                    .map_err(|reason| ChvError::InvalidArgument {
+                        field: "image_type".to_string(),
+                        reason: format!(
+                            "volume {} has invalid durable image_type for resize: {reason}",
+                            row.resource_id
+                        ),
+                    })?;
+                    if image_type != "raw" {
+                        return Err(ChvError::InvalidArgument {
+                            field: "image_type".to_string(),
+                            reason: format!(
+                                "Core-managed local ResizeVolume only qualifies image_type 'raw', \
+                                 got '{image_type}' for operation {}",
+                                row.operation_id
+                            ),
+                        });
+                    }
+                    let owner_id = row
+                        .volume_owner_id
+                        .as_deref()
+                        .filter(|owner| chv_common::is_safe_id(owner))
+                        .ok_or_else(|| ChvError::InvalidArgument {
+                            field: "owner_id".to_string(),
+                            reason: format!(
+                                "ResizeVolume operation {} has no safe owner_id provenance; \
+                                 refusing the Core-managed resize",
+                                row.operation_id
+                            ),
+                        })?
+                        .to_string();
+                    if row.volume_kind.as_deref() != Some("data") {
+                        return Err(ChvError::InvalidArgument {
+                            field: "volume_kind".to_string(),
+                            reason: format!(
+                                "ResizeVolume operation {} targets volume_kind '{}', but \
+                                 core-managed resize is only supported for detached 'data' \
+                                 volumes",
+                                row.operation_id,
+                                row.volume_kind.as_deref().unwrap_or("")
+                            ),
+                        });
+                    }
+                    if let Some(vm_id) = row.volume_attached_vm_id.as_deref() {
+                        return Err(ChvError::InvalidArgument {
+                            field: "attachment".to_string(),
+                            reason: format!(
+                                "Core-managed ResizeVolume requires a detached volume; {} is \
+                                 attached to VM {vm_id}",
+                                row.resource_id
+                            ),
+                        });
+                    }
+                    let expected_generation = row
+                        .expected_generation
+                        .and_then(|value| u64::try_from(value).ok())
+                        .filter(|value| *value > 0)
+                        .ok_or_else(|| ChvError::InvalidArgument {
+                            field: "expected_generation".to_string(),
+                            reason: format!(
+                                "Core-managed ResizeVolume operation {} requires a positive \
+                                 journaled expected_generation",
+                                row.operation_id
+                            ),
+                        })?;
+                    if row.volume_resize_operation_id.as_deref() != Some(row.operation_id.as_str())
+                        || row.volume_resize_to_bytes != Some(new_size)
+                    {
+                        return Err(ChvError::InvalidArgument {
+                            field: "resize_operation_id".to_string(),
+                            reason: format!(
+                                "Core-managed ResizeVolume operation {} does not own the durable \
+                                 resize marker for volume {}",
+                                row.operation_id, row.resource_id
+                            ),
+                        });
+                    }
+                    if row.desired_generation.is_none()
+                        || row.volume_desired_generation != row.desired_generation
+                    {
+                        return Err(ChvError::InvalidArgument {
+                            field: "desired_generation".to_string(),
+                            reason: format!(
+                                "Core-managed ResizeVolume operation {} generation does not \
+                                 match the durable volume desired generation",
+                                row.operation_id
+                            ),
+                        });
+                    }
+                    let migratable =
+                        row.volume_migratable
+                            .ok_or_else(|| ChvError::InvalidArgument {
+                                field: "migratable".to_string(),
+                                reason: format!(
+                                "Core-managed ResizeVolume operation {} has no durable migratable \
+                                 fact",
+                                row.operation_id
+                            ),
+                            })?;
+                    // R2-2 upgrade/backfill: a volume created or attached
+                    // before this agent recorded volume generations has no
+                    // local observation, so the runtime's generation oracle
+                    // would deterministically refuse the resize with
+                    // VolumeGenerationMismatch after the BFF/CP already
+                    // accepted it. Seed the journaled caller-observed
+                    // generation through the side-effect-free
+                    // ObserveVolumeGeneration RPC before dispatch. This is
+                    // best-effort: an older agent without the RPC has no
+                    // equality check to satisfy, and a transient failure
+                    // leaves the runtime gate fail-closed so the operation
+                    // retries and re-seeds. The CP's accept-time comparison
+                    // against volume_desired_state.desired_generation remains
+                    // the authoritative guard.
+                    match client
+                        .observe_volume_generation(
+                            node_id,
+                            &row.resource_id,
+                            expected_generation,
+                            &row.operation_id,
+                            None,
+                        )
+                        .await
+                    {
+                        Ok(_) => {}
+                        Err(ChvError::Unimplemented { .. }) => {
+                            debug!(
+                                volume_id = %row.resource_id,
+                                operation_id = %row.operation_id,
+                                "agent does not implement ObserveVolumeGeneration; relying on its existing observation"
+                            );
+                        }
+                        Err(error) => {
+                            warn!(
+                                volume_id = %row.resource_id,
+                                operation_id = %row.operation_id,
+                                error = %error,
+                                "volume generation backfill failed; the agent resize check will fail closed if it has no observation"
+                            );
+                        }
+                    }
+                    client
+                        .resize_volume(
+                            node_id,
+                            &row.resource_id,
+                            &generation,
+                            new_size as u64,
+                            &row.operation_id,
+                            None,
+                            expected_generation,
+                            Some(backend_class),
+                            Some(image_type),
+                            Some(migratable),
+                            &owner_id,
+                            "data",
+                            current_size as u64,
+                        )
+                        .await
+                } else {
+                    client
+                        .resize_volume(
+                            node_id,
+                            &row.resource_id,
+                            &generation,
+                            // `resize_payload_bytes` bounds this to
+                            // `i64::MAX`, so the cast to wire `u64` is lossless.
+                            new_size as u64,
+                            &row.operation_id,
+                            None,
+                            0,
+                            None,
+                            None,
+                            None,
+                            "",
+                            "",
+                            0,
+                        )
+                        .await
+                }
             }
             // #959 PR 1: the legacy copy family's send phase is a single named
             // seam so the supervised copy lane (PR 3) can give these RPCs a
@@ -5795,7 +6116,36 @@ impl Orchestrator {
         // detach (never delete) the VM's volumes in one transaction.
         // A failed delete takes the ordinary status path and leaves
         // attachments untouched, so the failure never lies.
-        if accepted
+        if row.operation_type == "ResizeVolume" {
+            let new_size =
+                resize_payload_bytes(row.correlation_id.as_deref(), &row.idempotency_key);
+            let applied_resize = self
+                .operation_repo
+                .complete_volume_resize(status_update, &row.resource_id, new_size)
+                .await
+                .map_err(|e| ChvError::Internal {
+                    reason: format!(
+                        "failed to complete ResizeVolume {} and converge its marker/capacity: {e}",
+                        row.operation_id
+                    ),
+                })?;
+            applied = applied_resize;
+            if applied_resize {
+                debug!(
+                    operation_id = %row.operation_id,
+                    volume_id = %row.resource_id,
+                    new_size,
+                    accepted,
+                    "ResizeVolume completed; owner-guarded capacity/marker convergence attempted"
+                );
+            } else {
+                debug!(
+                    operation_id = %row.operation_id,
+                    volume_id = %row.resource_id,
+                    "ResizeVolume completion did not win the terminal transition"
+                );
+            }
+        } else if accepted
             && (row.operation_type == "DetachVolume" || row.operation_type == "DeleteVolume")
         {
             // #876 review: a detached volume still exists and is
@@ -6073,43 +6423,6 @@ impl Orchestrator {
             return Ok(false);
         }
 
-        // For successful resize, apply the new size to volumes.capacity_bytes
-        if accepted && row.operation_type == "ResizeVolume" {
-            if let Some(new_size) =
-                resize_payload_bytes(row.correlation_id.as_deref(), &row.idempotency_key)
-            {
-                let volume_id = &row.resource_id;
-                if let Err(e) =
-                    sqlx::query("UPDATE volumes SET capacity_bytes = ? WHERE volume_id = ?")
-                        .bind(new_size)
-                        .bind(volume_id)
-                        .execute(&self.pool)
-                        .await
-                {
-                    tracing::error!(
-                        operation_id = %row.operation_id,
-                        volume_id = %volume_id,
-                        new_size = new_size,
-                        error = %e,
-                        "failed to persist resized capacity after successful dispatch"
-                    );
-                }
-                if let Err(e) = sqlx::query(
-                    "UPDATE volume_desired_state SET resize_to_bytes = NULL WHERE volume_id = ?",
-                )
-                .bind(volume_id)
-                .execute(&self.pool)
-                .await
-                {
-                    tracing::error!(
-                        operation_id = %row.operation_id,
-                        volume_id = %volume_id,
-                        error = %e,
-                        "failed to clear resize_to_bytes after successful dispatch"
-                    );
-                }
-            }
-        }
         Ok(true)
     }
 
@@ -8079,6 +8392,12 @@ struct AcceptedOperationRow {
     /// E07: portable-export linkage, resolved in the same claim statement.
     /// NULL selects the legacy per-node mount-path resolver.
     export_ref: Option<String>,
+    /// Row 16: VDS attachment/resize-ownership facts resolved in the same
+    /// claim statement for Core-managed resize qualification/fencing.
+    volume_attached_vm_id: Option<String>,
+    volume_desired_generation: Option<i64>,
+    volume_resize_to_bytes: Option<i64>,
+    volume_resize_operation_id: Option<String>,
 }
 
 /// Derive the desired-topology revert for a terminal Attach/Detach failure
@@ -8371,12 +8690,21 @@ mod tests {
 
     /// Row 1: set the node's explicit durable authority for dispatch tests.
     async fn set_node_authority(pool: &StorePool, node_id: &str, authority_mode: &str) {
-        sqlx::query("UPDATE node_inventory SET authority_mode = ? WHERE node_id = ?")
-            .bind(authority_mode)
-            .bind(node_id)
-            .execute(pool)
-            .await
-            .expect("set node authority");
+        sqlx::query(
+            "INSERT INTO node_inventory \
+             (node_id, architecture, cpu_count, memory_bytes, authority_mode) \
+             VALUES (?, 'x86_64', 1, 1024, ?) \
+             ON CONFLICT(node_id) DO UPDATE SET authority_mode = excluded.authority_mode",
+        )
+        .bind(node_id)
+        .bind(authority_mode)
+        .execute(pool)
+        .await
+        .expect("set node authority");
+    }
+
+    async fn set_legacy_node_authority(pool: &StorePool, node_id: &str) {
+        set_node_authority(pool, node_id, "legacy").await;
     }
 
     /// Row 1: make a CreateVolume node explicitly legacy-authority (the
@@ -8699,6 +9027,10 @@ mod tests {
             volume_kind: None,
             volume_owner_id: None,
             export_ref: None,
+            volume_attached_vm_id: None,
+            volume_desired_generation: None,
+            volume_resize_to_bytes: None,
+            volume_resize_operation_id: None,
         }
     }
 
@@ -8791,6 +9123,10 @@ mod tests {
             volume_kind: None,
             volume_owner_id: None,
             export_ref: None,
+            volume_attached_vm_id: None,
+            volume_desired_generation: None,
+            volume_resize_to_bytes: None,
+            volume_resize_operation_id: None,
         }
     }
 
@@ -9048,6 +9384,10 @@ mod tests {
             volume_kind: None,
             volume_owner_id: None,
             export_ref: None,
+            volume_attached_vm_id: None,
+            volume_desired_generation: None,
+            volume_resize_to_bytes: None,
+            volume_resize_operation_id: None,
         };
         orchestrator
             .revert_volume_topology_after_failed_dispatch(&row)
@@ -9114,6 +9454,10 @@ mod tests {
             volume_kind: None,
             volume_owner_id: None,
             export_ref: None,
+            volume_attached_vm_id: None,
+            volume_desired_generation: None,
+            volume_resize_to_bytes: None,
+            volume_resize_operation_id: None,
         };
         orchestrator
             .revert_volume_topology_after_failed_dispatch(&row)
@@ -9166,6 +9510,10 @@ mod tests {
             volume_kind: None,
             volume_owner_id: None,
             export_ref: None,
+            volume_attached_vm_id: None,
+            volume_desired_generation: None,
+            volume_resize_to_bytes: None,
+            volume_resize_operation_id: None,
         };
         orchestrator
             .revert_volume_topology_after_failed_dispatch(&row)
@@ -9236,6 +9584,10 @@ mod tests {
             volume_kind: None,
             volume_owner_id: None,
             export_ref: None,
+            volume_attached_vm_id: None,
+            volume_desired_generation: None,
+            volume_resize_to_bytes: None,
+            volume_resize_operation_id: None,
         };
         let applied = orchestrator
             .complete_terminal_and_clear_snapshot_intent(
@@ -9436,6 +9788,10 @@ mod tests {
             volume_kind: None,
             volume_owner_id: None,
             export_ref: None,
+            volume_attached_vm_id: None,
+            volume_desired_generation: None,
+            volume_resize_to_bytes: None,
+            volume_resize_operation_id: None,
         };
         let applied = orchestrator
             .complete_terminal_and_clear_snapshot_intent(
@@ -9525,6 +9881,10 @@ mod tests {
             volume_kind: None,
             volume_owner_id: None,
             export_ref: None,
+            volume_attached_vm_id: None,
+            volume_desired_generation: None,
+            volume_resize_to_bytes: None,
+            volume_resize_operation_id: None,
         };
         orchestrator
             .dispatch_operation(&row)
@@ -10838,6 +11198,10 @@ mod tests {
             volume_kind: None,
             volume_owner_id: None,
             export_ref: None,
+            volume_attached_vm_id: None,
+            volume_desired_generation: None,
+            volume_resize_to_bytes: None,
+            volume_resize_operation_id: None,
         };
         orchestrator
             .mark_stale_generation(
@@ -12117,6 +12481,7 @@ mod tests {
 
         let pool = create_test_pool().await;
         seed_node(&pool, "node-resize-935").await;
+        set_legacy_node_authority(&pool, "node-resize-935").await;
         seed_volume(&pool, "vol-resize-935", "node-resize-935").await;
 
         let lifecycle = crate::lifecycle::LifecycleServiceImplementation::new(
@@ -12139,6 +12504,12 @@ mod tests {
                     node_id: "node-resize-935".into(),
                     volume_id: "vol-resize-935".into(),
                     new_size_bytes: requested_size,
+                    expected_generation: 0,
+                    backend_class: String::new(),
+                    volume_spec_json: Vec::new(),
+                    owner_id: String::new(),
+                    volume_kind: String::new(),
+                    current_size_bytes: 0,
                 },
                 None,
             )
@@ -12193,6 +12564,7 @@ mod tests {
 
         let pool = create_test_pool().await;
         seed_node(&pool, "node-resize-max").await;
+        set_legacy_node_authority(&pool, "node-resize-max").await;
         seed_volume(&pool, "vol-resize-max", "node-resize-max").await;
         let lifecycle = crate::lifecycle::LifecycleServiceImplementation::new(
             NodeRepository::new(pool.clone()),
@@ -12214,6 +12586,12 @@ mod tests {
                     node_id: "node-resize-max".into(),
                     volume_id: "vol-resize-max".into(),
                     new_size_bytes: requested_size,
+                    expected_generation: 0,
+                    backend_class: String::new(),
+                    volume_spec_json: Vec::new(),
+                    owner_id: String::new(),
+                    volume_kind: String::new(),
+                    current_size_bytes: 0,
                 },
                 None,
             )
@@ -12258,6 +12636,7 @@ mod tests {
 
         let pool = create_test_pool().await;
         seed_node(&pool, "node-resize-overflow").await;
+        set_legacy_node_authority(&pool, "node-resize-overflow").await;
         seed_volume(&pool, "vol-resize-overflow", "node-resize-overflow").await;
         let lifecycle = crate::lifecycle::LifecycleServiceImplementation::new(
             NodeRepository::new(pool.clone()),
@@ -12279,6 +12658,12 @@ mod tests {
                     node_id: "node-resize-overflow".into(),
                     volume_id: "vol-resize-overflow".into(),
                     new_size_bytes: i64::MAX as u64 + 1,
+                    expected_generation: 0,
+                    backend_class: String::new(),
+                    volume_spec_json: Vec::new(),
+                    owner_id: String::new(),
+                    volume_kind: String::new(),
+                    current_size_bytes: 0,
                 },
                 None,
             )
@@ -12621,6 +13006,7 @@ mod tests {
     async fn pre_fix_resize_volume_discriminator_still_dispatches_the_size() {
         let pool = create_test_pool().await;
         seed_node(&pool, "node-resize-prefix").await;
+        set_legacy_node_authority(&pool, "node-resize-prefix").await;
         seed_volume(&pool, "vol-resize-prefix", "node-resize-prefix").await;
         seed_pre_fix_accepted_op(
             &pool,
@@ -12665,6 +13051,7 @@ mod tests {
     async fn pre_fix_resize_at_i64_max_dispatches() {
         let pool = create_test_pool().await;
         seed_node(&pool, "node-resize-prefix-max").await;
+        set_legacy_node_authority(&pool, "node-resize-prefix-max").await;
         seed_volume(&pool, "vol-resize-prefix-max", "node-resize-prefix-max").await;
         let discriminator = format!("size={}", i64::MAX);
         seed_pre_fix_accepted_op(
@@ -12707,6 +13094,7 @@ mod tests {
     async fn pre_fix_resize_above_i64_max_fails_closed() {
         let pool = create_test_pool().await;
         seed_node(&pool, "node-resize-prefix-overflow").await;
+        set_legacy_node_authority(&pool, "node-resize-prefix-overflow").await;
         seed_volume(
             &pool,
             "vol-resize-prefix-overflow",
@@ -12765,6 +13153,7 @@ mod tests {
     async fn pre_fix_retry_row_recovers_the_discriminator_payload() {
         let pool = create_test_pool().await;
         seed_node(&pool, "node-resize-retry-prefix").await;
+        set_legacy_node_authority(&pool, "node-resize-retry-prefix").await;
         seed_volume(&pool, "vol-resize-retry-prefix", "node-resize-retry-prefix").await;
         seed_pre_fix_accepted_op(
             &pool,
@@ -12968,6 +13357,7 @@ mod tests {
 
         let pool = create_test_pool().await;
         seed_node(&pool, "node-resize-replay").await;
+        set_legacy_node_authority(&pool, "node-resize-replay").await;
         seed_volume(&pool, "vol-resize-replay", "node-resize-replay").await;
         seed_pre_fix_accepted_op(
             &pool,
@@ -12999,6 +13389,12 @@ mod tests {
                     node_id: "node-resize-replay".into(),
                     volume_id: "vol-resize-replay".into(),
                     new_size_bytes: 8192,
+                    expected_generation: 0,
+                    backend_class: String::new(),
+                    volume_spec_json: Vec::new(),
+                    owner_id: String::new(),
+                    volume_kind: String::new(),
+                    current_size_bytes: 0,
                 },
                 None,
             )
@@ -13604,6 +14000,10 @@ mod tests {
             volume_kind: None,
             volume_owner_id: None,
             export_ref: None,
+            volume_attached_vm_id: None,
+            volume_desired_generation: None,
+            volume_resize_to_bytes: None,
+            volume_resize_operation_id: None,
         };
         test_orchestrator(&pool, "/tmp/payload-terminal-{node_id}.sock")
             .fail_missing_dispatch_payload(&row, crate::dispatch_payload::RESIZE_SIZE_PREFIX)
@@ -18841,6 +19241,24 @@ mod tests {
                 .map(|m| m.operation_id.clone())
                 .unwrap_or_default();
             self.resize_calls.lock().unwrap().push(inner);
+            if let Some(ack) = self.ack_override("resize_volume") {
+                if ack.error_code == chv_errors::STALE_GENERATION_REFUSAL {
+                    return Err(stale_generation_refusal_status(&ack.human_summary));
+                }
+                if ack.omit_result {
+                    return Ok(tonic::Response::new(proto::AckResponse { result: None }));
+                }
+                return Ok(tonic::Response::new(proto::AckResponse {
+                    result: Some(proto::ResultMeta {
+                        operation_id: op_id,
+                        status: ack.status,
+                        node_observed_generation: "1".to_string(),
+                        error_code: ack.error_code,
+                        human_summary: ack.human_summary,
+                        receiver_url: String::new(),
+                    }),
+                }));
+            }
             Ok(tonic::Response::new(proto::AckResponse {
                 result: Some(proto::ResultMeta {
                     operation_id: op_id,
@@ -20687,6 +21105,10 @@ mod tests {
             volume_kind: None,
             volume_owner_id: None,
             export_ref: None,
+            volume_attached_vm_id: None,
+            volume_desired_generation: None,
+            volume_resize_to_bytes: None,
+            volume_resize_operation_id: None,
         };
         orchestrator
             .dispatch_operation(&row)
@@ -27253,6 +27675,7 @@ mod tests {
 
         // Generation 3 is an unrelated resize. It advances the shared
         // desired generation while preserving the attachment and marker.
+        set_legacy_node_authority(&pool, "node-fence").await;
         service
             .resize_volume(
                 proto::ResizeVolumeRequest {
@@ -27260,6 +27683,12 @@ mod tests {
                     node_id: "node-fence".into(),
                     volume_id: "vol-fence".into(),
                     new_size_bytes: 4096,
+                    expected_generation: 0,
+                    backend_class: String::new(),
+                    volume_spec_json: Vec::new(),
+                    owner_id: String::new(),
+                    volume_kind: String::new(),
+                    current_size_bytes: 0,
                 },
                 None,
             )
@@ -27425,6 +27854,7 @@ mod tests {
         .unwrap();
         assert_eq!(marker.as_deref(), Some(a_id.as_str()));
 
+        set_legacy_node_authority(&pool, "node-fence-det").await;
         service
             .resize_volume(
                 proto::ResizeVolumeRequest {
@@ -27432,6 +27862,12 @@ mod tests {
                     node_id: "node-fence-det".into(),
                     volume_id: "vol-fence-det".into(),
                     new_size_bytes: 4096,
+                    expected_generation: 0,
+                    backend_class: String::new(),
+                    volume_spec_json: Vec::new(),
+                    owner_id: String::new(),
+                    volume_kind: String::new(),
+                    current_size_bytes: 0,
                 },
                 None,
             )
@@ -27850,6 +28286,7 @@ mod tests {
         // The resize is accepted on the volume's home node, which advances
         // the volume-wide generation. Its agent still sees only its local,
         // unattached view.
+        set_legacy_node_authority(&pool, "node-home-a").await;
         service
             .resize_volume(
                 proto::ResizeVolumeRequest {
@@ -27863,6 +28300,12 @@ mod tests {
                     node_id: "node-home-a".into(),
                     volume_id: "vol-home-a".into(),
                     new_size_bytes: 2_048,
+                    expected_generation: 0,
+                    backend_class: String::new(),
+                    volume_spec_json: Vec::new(),
+                    owner_id: String::new(),
+                    volume_kind: String::new(),
+                    current_size_bytes: 0,
                 },
                 None,
             )
@@ -29248,5 +29691,604 @@ mod tests {
             error.to_string().contains("NFS_EXPORT_DISABLED"),
             "expected disabled refusal, got: {error}"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Row 16: Core-managed standalone volume resize dispatch/completion
+    // -----------------------------------------------------------------------
+
+    async fn seed_core_orch_resize_volume(pool: &StorePool, node_id: &str, volume_id: &str) {
+        seed_node(pool, node_id).await;
+        set_node_authority(pool, node_id, "core-managed").await;
+        seed_volume(pool, volume_id, node_id).await;
+        sqlx::query(
+            "UPDATE volumes SET capacity_bytes = 1024, volume_kind = 'data', \
+             storage_class = 'local', owner_id = 'owner-core', image_type = 'raw', \
+             migratable = 1, export_ref = NULL WHERE volume_id = ?",
+        )
+        .bind(volume_id)
+        .execute(pool)
+        .await
+        .expect("seed Core resize volume shape");
+        sqlx::query(
+            "INSERT INTO volume_desired_state \
+             (volume_id, desired_generation, desired_status, attached_vm_id, read_only) \
+             VALUES (?, 1, 'Pending', NULL, 0)",
+        )
+        .bind(volume_id)
+        .execute(pool)
+        .await
+        .expect("seed Core resize volume desired state");
+    }
+
+    fn core_orch_resize_request(
+        node_id: &str,
+        volume_id: &str,
+        operation_id: &str,
+        expected_generation: u64,
+        new_size_bytes: u64,
+    ) -> proto::ResizeVolumeRequest {
+        proto::ResizeVolumeRequest {
+            meta: Some(proto::RequestMeta {
+                operation_id: operation_id.into(),
+                requested_by: "test".into(),
+                target_node_id: node_id.into(),
+                desired_state_version: "auto".into(),
+                request_unix_ms: 1000,
+            }),
+            node_id: node_id.into(),
+            volume_id: volume_id.into(),
+            new_size_bytes,
+            expected_generation,
+            backend_class: "local".into(),
+            volume_spec_json: br#"{"image_type":"raw","migratable":true}"#.to_vec(),
+            owner_id: "owner-core".into(),
+            volume_kind: "data".into(),
+            current_size_bytes: 1024,
+        }
+    }
+
+    async fn accept_core_orch_resize(
+        pool: &StorePool,
+        node_id: &str,
+        volume_id: &str,
+        operation_id: &str,
+        expected_generation: u64,
+        new_size_bytes: u64,
+    ) -> String {
+        use crate::lifecycle::{LifecycleService as _, LifecycleServiceImplementation};
+        use chv_controlplane_store::{DesiredStateRepository, EventRepository, NodeRepository};
+        let lifecycle = LifecycleServiceImplementation::new(
+            NodeRepository::new(pool.clone()),
+            OperationRepository::new(pool.clone()),
+            EventRepository::new(pool.clone()),
+            DesiredStateRepository::new(pool.clone()),
+        );
+        let ack = lifecycle
+            .resize_volume(
+                core_orch_resize_request(
+                    node_id,
+                    volume_id,
+                    operation_id,
+                    expected_generation,
+                    new_size_bytes,
+                ),
+                None,
+            )
+            .await
+            .expect("qualified Core resize must be accepted");
+        let result = ack.result.expect("resize ack result");
+        assert_eq!(result.status, "OK");
+        result.operation_id
+    }
+
+    fn spawn_mock_core_resize_services(
+        pattern: &str,
+        node_id: &str,
+        lifecycle: MockLifecycleAgent,
+        reconcile: MockReconcileAgent,
+    ) {
+        let socket = pattern.replace("{node_id}", node_id);
+        let uds = tokio::net::UnixListener::bind(&socket).unwrap();
+        let lifecycle_service =
+            proto::lifecycle_service_server::LifecycleServiceServer::new(lifecycle);
+        let reconcile_service =
+            proto::reconcile_service_server::ReconcileServiceServer::new(reconcile);
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(lifecycle_service)
+                .add_service(reconcile_service)
+                .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
+                .await
+                .ok();
+        });
+    }
+
+    #[tokio::test]
+    async fn core_resize_volume_dispatch_threads_provenance_backfills_and_completes() {
+        let pool = create_test_pool().await;
+        seed_core_orch_resize_volume(&pool, "node-orch-core", "vol-orch-core").await;
+        let operation_id = accept_core_orch_resize(
+            &pool,
+            "node-orch-core",
+            "vol-orch-core",
+            "op-orch-core",
+            1,
+            2048,
+        )
+        .await;
+        let operation_generation: i64 =
+            sqlx::query_scalar("SELECT desired_generation FROM operations WHERE operation_id = ?")
+                .bind(&operation_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ..MockLifecycleAgent::default()
+        };
+        let reconcile = MockReconcileAgent::default();
+        spawn_mock_core_resize_services(
+            &pattern,
+            "node-orch-core",
+            agent.clone(),
+            reconcile.clone(),
+        );
+
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("tick");
+
+        let seeds = reconcile
+            .volume_generation_observations
+            .lock()
+            .unwrap()
+            .clone();
+        assert_eq!(seeds.len(), 1, "one generation backfill before resize");
+        assert_eq!(seeds[0].node_id, "node-orch-core");
+        assert_eq!(seeds[0].volume_id, "vol-orch-core");
+        assert_eq!(seeds[0].generation, 1);
+        assert_eq!(
+            seeds[0]
+                .meta
+                .as_ref()
+                .map(|meta| meta.operation_id.as_str()),
+            Some(operation_id.as_str())
+        );
+
+        let calls = agent.resize_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1, "one resize dispatch: {calls:?}");
+        let call = &calls[0];
+        assert_eq!(call.node_id, "node-orch-core");
+        assert_eq!(call.volume_id, "vol-orch-core");
+        assert_eq!(call.new_size_bytes, 2048);
+        assert_eq!(call.expected_generation, 1, "caller-observed generation");
+        assert_eq!(call.backend_class, "local");
+        assert_eq!(call.owner_id, "owner-core");
+        assert_eq!(call.volume_kind, "data");
+        assert_eq!(call.current_size_bytes, 1024);
+        let spec: serde_json::Value = serde_json::from_slice(&call.volume_spec_json).unwrap();
+        assert_eq!(spec["image_type"], "raw");
+        assert_eq!(spec["migratable"], true);
+        let meta = call.meta.as_ref().expect("dispatch meta");
+        assert_eq!(meta.operation_id, operation_id);
+        assert_eq!(meta.desired_state_version, operation_generation.to_string());
+
+        let (status, error_code, _, _, _, _) = op_row(&pool, &operation_id).await;
+        assert_eq!(status, "Succeeded");
+        assert_eq!(error_code, None);
+        let capacity: i64 = sqlx::query_scalar(
+            "SELECT capacity_bytes FROM volumes WHERE volume_id = 'vol-orch-core'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(capacity, 2048, "success converges capacity");
+        let (resize_to_bytes, resize_owner, generation): (Option<i64>, Option<String>, i64) =
+            sqlx::query_as(
+                "SELECT resize_to_bytes, resize_operation_id, desired_generation \
+                 FROM volume_desired_state WHERE volume_id = 'vol-orch-core'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(resize_to_bytes, None, "success releases the marker");
+        assert_eq!(resize_owner, None);
+        assert_eq!(generation, operation_generation);
+    }
+
+    #[tokio::test]
+    async fn core_resize_volume_failed_ack_releases_owned_marker_without_capacity_change() {
+        let pool = create_test_pool().await;
+        seed_core_orch_resize_volume(&pool, "node-orch-fail", "vol-orch-fail").await;
+        let operation_id = accept_core_orch_resize(
+            &pool,
+            "node-orch-fail",
+            "vol-orch-fail",
+            "op-orch-fail",
+            1,
+            2048,
+        )
+        .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ..MockLifecycleAgent::default()
+        };
+        agent.set_ack(
+            "resize_volume",
+            "failed",
+            "INVALID_ARGUMENT",
+            "core resize refused by runtime",
+        );
+        spawn_mock_core_resize_services(
+            &pattern,
+            "node-orch-fail",
+            agent.clone(),
+            MockReconcileAgent::default(),
+        );
+
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("tick");
+
+        assert_eq!(agent.resize_calls.lock().unwrap().len(), 1);
+        let (status, error_code, error_message, _, _, _) = op_row(&pool, &operation_id).await;
+        assert_eq!(status, "Failed");
+        assert_eq!(error_code.as_deref(), Some("INVALID_ARGUMENT"));
+        assert!(
+            error_message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("core resize refused by runtime"),
+            "unexpected failure message: {error_message:?}"
+        );
+        let capacity: i64 = sqlx::query_scalar(
+            "SELECT capacity_bytes FROM volumes WHERE volume_id = 'vol-orch-fail'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(capacity, 1024, "failure must not grow capacity");
+        let (resize_to_bytes, resize_owner): (Option<i64>, Option<String>) = sqlx::query_as(
+            "SELECT resize_to_bytes, resize_operation_id \
+             FROM volume_desired_state WHERE volume_id = 'vol-orch-fail'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(resize_to_bytes, None);
+        assert_eq!(resize_owner, None);
+    }
+
+    #[tokio::test]
+    async fn core_resize_volume_dispatch_refuses_authority_mode_changes() {
+        for (idx, mode, expected_status, needle) in [
+            (
+                0usize,
+                Some("legacy"),
+                "RetryPending",
+                "VOLUME_RESIZE_AUTHORITY_MISMATCH",
+            ),
+            (
+                1usize,
+                None,
+                "RetryPending",
+                "VOLUME_RESIZE_AUTHORITY_MISMATCH",
+            ),
+            (
+                2usize,
+                Some("core-native"),
+                "RetryPending",
+                "requires 'legacy' or 'core-managed'",
+            ),
+        ] {
+            let pool = create_test_pool().await;
+            let node = format!("node-orch-auth{idx}");
+            let volume = format!("vol-orch-auth{idx}");
+            seed_core_orch_resize_volume(&pool, &node, &volume).await;
+            let operation_id = accept_core_orch_resize(
+                &pool,
+                &node,
+                &volume,
+                &format!("op-orch-auth{idx}"),
+                1,
+                2048,
+            )
+            .await;
+            match mode {
+                Some(mode) => {
+                    set_node_authority(&pool, &node, mode).await;
+                }
+                None => {
+                    sqlx::query(
+                        "UPDATE node_inventory SET authority_mode = NULL WHERE node_id = ?",
+                    )
+                    .bind(&node)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+                }
+            }
+
+            let dir = tempfile::tempdir().unwrap();
+            let pattern = dir
+                .path()
+                .join("agent-{node_id}.sock")
+                .to_str()
+                .unwrap()
+                .to_string();
+            let agent = MockLifecycleAgent {
+                resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                ..MockLifecycleAgent::default()
+            };
+            spawn_mock_core_resize_services(
+                &pattern,
+                &node,
+                agent.clone(),
+                MockReconcileAgent::default(),
+            );
+
+            test_orchestrator(&pool, &pattern)
+                .tick()
+                .await
+                .expect("tick");
+            assert!(
+                agent.resize_calls.lock().unwrap().is_empty(),
+                "mode {mode:?} must not reach the agent"
+            );
+            let (status, _, error_message, _, _, _) = op_row(&pool, &operation_id).await;
+            assert_eq!(status, expected_status, "mode {mode:?}");
+            assert!(
+                error_message
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains(needle),
+                "mode {mode:?} unexpected message: {error_message:?}"
+            );
+        }
+    }
+
+    /// Row 16: missing/NULL node authority fails OPEN as legacy (pre-#378
+    /// compatibility), so a legacy-authorized ResizeVolume still dispatches
+    /// through the historical direct-stord path.
+    #[tokio::test]
+    async fn resize_volume_dispatch_null_authority_uses_legacy_path() {
+        use crate::lifecycle::{LifecycleService as _, LifecycleServiceImplementation};
+        use chv_controlplane_store::{DesiredStateRepository, EventRepository, NodeRepository};
+
+        let pool = create_test_pool().await;
+        let node = "node-orch-null-resize";
+        let volume = "vol-orch-null-resize";
+        seed_core_orch_resize_volume(&pool, node, volume).await;
+        sqlx::query("UPDATE node_inventory SET authority_mode = NULL WHERE node_id = ?")
+            .bind(node)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let lifecycle = LifecycleServiceImplementation::new(
+            NodeRepository::new(pool.clone()),
+            OperationRepository::new(pool.clone()),
+            EventRepository::new(pool.clone()),
+            DesiredStateRepository::new(pool.clone()),
+        );
+        let mut request = core_orch_resize_request(node, volume, "op-orch-null-resize", 0, 2048);
+        request.backend_class.clear();
+        request.volume_spec_json.clear();
+        request.owner_id.clear();
+        request.volume_kind.clear();
+        request.current_size_bytes = 0;
+        let ack = lifecycle
+            .resize_volume(request, None)
+            .await
+            .expect("NULL authority keeps the fail-open legacy resize path");
+        let result = ack.result.expect("resize ack result");
+        assert_eq!(result.status, "OK");
+        let operation_id = result.operation_id;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pattern = dir
+            .path()
+            .join("agent-{node_id}.sock")
+            .to_str()
+            .unwrap()
+            .to_string();
+        let agent = MockLifecycleAgent {
+            resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            ..MockLifecycleAgent::default()
+        };
+        spawn_mock_lifecycle_agent(&pattern, node, agent.clone());
+        test_orchestrator(&pool, &pattern)
+            .tick()
+            .await
+            .expect("tick");
+
+        let calls = agent.resize_calls.lock().unwrap().clone();
+        assert_eq!(
+            calls.len(),
+            1,
+            "legacy resize must dispatch once: {calls:?}"
+        );
+        assert_eq!(calls[0].new_size_bytes, 2048);
+        assert!(
+            calls[0].backend_class.is_empty() && calls[0].volume_spec_json.is_empty(),
+            "legacy resize must keep the historical request shape"
+        );
+        let (status, _, _, _, _, _) = op_row(&pool, &operation_id).await;
+        assert_eq!(status, "Succeeded");
+    }
+
+    #[tokio::test]
+    async fn core_resize_volume_dispatch_revalidates_durable_qualification() {
+        struct DispatchCase {
+            name: &'static str,
+            setup: Option<&'static str>,
+            mutation: &'static str,
+            needle: &'static str,
+        }
+        let cases = [
+            DispatchCase {
+                name: "attached after accept",
+                setup: Some("INSERT INTO vms (vm_id, display_name) VALUES ('vm-orch-q', 'vm')"),
+                mutation: "UPDATE volume_desired_state SET attached_vm_id = 'vm-orch-q' \
+                           WHERE volume_id = 'vol-orch-q'",
+                needle: "requires a detached volume",
+            },
+            DispatchCase {
+                name: "class changed to lvm",
+                setup: None,
+                mutation: "UPDATE volumes SET storage_class = 'lvm' WHERE volume_id = 'vol-orch-q'",
+                needle: "only qualifies backend class 'local'",
+            },
+            DispatchCase {
+                name: "nfs export linked",
+                setup: None,
+                mutation:
+                    "UPDATE volumes SET export_ref = 'exp-orch-q' WHERE volume_id = 'vol-orch-q'",
+                needle: "must not carry an NFS export_ref",
+            },
+            DispatchCase {
+                name: "image changed to qcow2",
+                setup: None,
+                mutation: "UPDATE volumes SET image_type = 'qcow2' WHERE volume_id = 'vol-orch-q'",
+                needle: "only qualifies image_type 'raw'",
+            },
+            DispatchCase {
+                name: "owner unsafe",
+                setup: None,
+                mutation: "UPDATE volumes SET owner_id = '../bad' WHERE volume_id = 'vol-orch-q'",
+                needle: "no safe owner_id provenance",
+            },
+            DispatchCase {
+                name: "kind changed to boot",
+                setup: None,
+                mutation: "UPDATE volumes SET volume_kind = 'boot' WHERE volume_id = 'vol-orch-q'",
+                needle: "targets volume_kind",
+            },
+            DispatchCase {
+                name: "capacity grew past request",
+                setup: None,
+                mutation: "UPDATE volumes SET capacity_bytes = 2048 WHERE volume_id = 'vol-orch-q'",
+                needle: "growth-only",
+            },
+            DispatchCase {
+                name: "capacity zero",
+                setup: None,
+                mutation: "UPDATE volumes SET capacity_bytes = 0 WHERE volume_id = 'vol-orch-q'",
+                needle: "requires positive durable capacity_bytes",
+            },
+            DispatchCase {
+                name: "marker stolen",
+                setup: None,
+                mutation: "UPDATE volume_desired_state \
+                           SET resize_to_bytes = 2048, resize_operation_id = 'op-other' \
+                           WHERE volume_id = 'vol-orch-q'",
+                needle: "does not own the durable resize marker",
+            },
+            DispatchCase {
+                name: "marker bytes mismatch",
+                setup: None,
+                mutation: "UPDATE volume_desired_state SET resize_to_bytes = 4096 \
+                           WHERE volume_id = 'vol-orch-q'",
+                needle: "does not own the durable resize marker",
+            },
+            DispatchCase {
+                name: "desired generation drifted",
+                setup: None,
+                mutation: "UPDATE volume_desired_state \
+                           SET desired_generation = desired_generation + 1 \
+                           WHERE volume_id = 'vol-orch-q'",
+                needle: "does not match the durable volume desired generation",
+            },
+            DispatchCase {
+                name: "expected generation cleared",
+                setup: None,
+                mutation: "",
+                needle: "requires a positive journaled expected_generation",
+            },
+        ];
+        for case in cases {
+            let pool = create_test_pool().await;
+            seed_core_orch_resize_volume(&pool, "node-orch-q", "vol-orch-q").await;
+            let operation_id =
+                accept_core_orch_resize(&pool, "node-orch-q", "vol-orch-q", "op-orch-q", 1, 2048)
+                    .await;
+            if let Some(setup) = case.setup {
+                sqlx::query(setup).execute(&pool).await.unwrap();
+            }
+            if case.name == "expected generation cleared" {
+                sqlx::query(
+                    "UPDATE operations SET expected_generation = NULL WHERE operation_id = ?",
+                )
+                .bind(&operation_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            } else {
+                sqlx::query(case.mutation).execute(&pool).await.unwrap();
+            }
+
+            let dir = tempfile::tempdir().unwrap();
+            let pattern = dir
+                .path()
+                .join("agent-{node_id}.sock")
+                .to_str()
+                .unwrap()
+                .to_string();
+            let agent = MockLifecycleAgent {
+                resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                ..MockLifecycleAgent::default()
+            };
+            spawn_mock_core_resize_services(
+                &pattern,
+                "node-orch-q",
+                agent.clone(),
+                MockReconcileAgent::default(),
+            );
+
+            test_orchestrator(&pool, &pattern)
+                .tick()
+                .await
+                .expect("tick");
+            assert!(
+                agent.resize_calls.lock().unwrap().is_empty(),
+                "{}: must not reach the agent",
+                case.name
+            );
+            let (status, _, error_message, _, _, _) = op_row(&pool, &operation_id).await;
+            assert_eq!(
+                status, "RetryPending",
+                "{}: dispatch refusal status",
+                case.name
+            );
+            assert!(
+                error_message
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains(case.needle),
+                "{}: expected {:?} in {:?}",
+                case.name,
+                case.needle,
+                error_message
+            );
+        }
     }
 }

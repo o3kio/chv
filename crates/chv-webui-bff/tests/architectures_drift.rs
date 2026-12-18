@@ -105,6 +105,7 @@ impl MutationService for NoopMutations {
         _action: String,
         _force: bool,
         _resize_bytes: Option<u64>,
+        _expected_generation: Option<u64>,
         _vm_id: Option<String>,
         _requested_by: String,
     ) -> Result<chv_webui_bff_api::chv_webui_bff_v1::MutateVolumeResponse, BffError> {

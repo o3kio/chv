@@ -38,6 +38,11 @@ struct VolumeLookupRow {
     migratable: i64,
     /// E07 portable-export linkage (NULL = legacy per-node mount path).
     export_ref: Option<String>,
+    /// Row 16: durable resize provenance and VDS ownership facts.
+    owner_id: Option<String>,
+    desired_generation: i64,
+    resize_to_bytes: Option<i64>,
+    resize_operation_id: Option<String>,
 }
 
 /// Build the lifecycle-service coupling for one BFF request (#706).
@@ -460,6 +465,7 @@ impl ControlPlaneMutationService {
         action: String,
         force: bool,
         resize_bytes: Option<u64>,
+        expected_generation: Option<u64>,
         vm_id: Option<String>,
         requested_by: String,
         audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
@@ -477,7 +483,11 @@ impl ControlPlaneMutationService {
                 v.volume_kind as volume_kind,
                 v.image_type as image_type,
                 v.migratable as migratable,
-                v.export_ref as export_ref
+                v.export_ref as export_ref,
+                v.owner_id as owner_id,
+                vds.desired_generation as desired_generation,
+                vds.resize_to_bytes as resize_to_bytes,
+                vds.resize_operation_id as resize_operation_id
             FROM volumes v
             JOIN volume_desired_state vds ON v.volume_id = vds.volume_id
             WHERE v.volume_id = ?
@@ -687,17 +697,198 @@ impl ControlPlaneMutationService {
                 let new_size = resize_bytes.ok_or_else(|| {
                     BffError::BadRequest("resize_bytes is required for resize action".into())
                 })?;
-                self.lifecycle_service
-                    .resize_volume(
-                        proto::ResizeVolumeRequest {
-                            meta,
-                            node_id: row.node_id.clone(),
-                            volume_id: volume_id.clone(),
-                            new_size_bytes: new_size,
-                        },
-                        coupling.as_ref(),
-                    )
+                if let Some(expected) = expected_generation {
+                    if expected == 0 || i64::try_from(expected).is_err() {
+                        return Err(BffError::BadRequest(format!(
+                            "expected_generation {expected} must be a positive 64-bit integer"
+                        )));
+                    }
+                }
+                let node = chv_controlplane_types::domain::NodeId::new(row.node_id.clone())
+                    .map_err(|e| {
+                        BffError::BadRequest(format!(
+                            "volume {volume_id} has an invalid owning node_id: {e}"
+                        ))
+                    })?;
+                let mode = chv_controlplane_store::NodeRepository::new(self.pool.clone())
+                    .get_authority_mode(&node)
                     .await
+                    .map_err(|e| {
+                        BffError::Internal(format!(
+                            "failed to read authority mode for node {}: {e}",
+                            row.node_id
+                        ))
+                    })?;
+                // Missing/NULL authority fails OPEN as legacy to preserve
+                // the pre-#378 contract. Explicit `core-native`/unknown values
+                // fail closed before any journal or side effect.
+                let authority = match mode.as_deref() {
+                    None | Some(chv_controlplane_store::AUTHORITY_MODE_LEGACY) => {
+                        chv_controlplane_store::AUTHORITY_MODE_LEGACY
+                    }
+                    Some(chv_controlplane_store::AUTHORITY_MODE_CORE_MANAGED) => {
+                        chv_controlplane_store::AUTHORITY_MODE_CORE_MANAGED
+                    }
+                    other => {
+                        return Err(BffError::BadRequest(format!(
+                            "volume resize on node {} requires 'legacy' or 'core-managed' \
+                             authority (missing/NULL fails open to legacy), found {}",
+                            row.node_id,
+                            other.unwrap_or("<missing>")
+                        )));
+                    }
+                };
+                if authority == chv_controlplane_store::AUTHORITY_MODE_LEGACY {
+                    // Legacy resize keeps the pre-Row-16 request shape and
+                    // direct-stord behavior. `expected_generation` is
+                    // optional and forwarded only so the lifecycle can refuse
+                    // to downgrade a Core operation accepted on this volume.
+                    self.lifecycle_service
+                        .resize_volume(
+                            proto::ResizeVolumeRequest {
+                                meta,
+                                node_id: row.node_id.clone(),
+                                volume_id: volume_id.clone(),
+                                new_size_bytes: new_size,
+                                expected_generation: expected_generation.unwrap_or(0),
+                                backend_class: String::new(),
+                                volume_spec_json: Vec::new(),
+                                owner_id: String::new(),
+                                volume_kind: String::new(),
+                                current_size_bytes: 0,
+                            },
+                            coupling.as_ref(),
+                        )
+                        .await
+                } else {
+                    use chv_hypervisor_api::resources::{
+                        normalize_declared_image_type, normalize_storage_class, MAX_VOLUME_BYTES,
+                    };
+                    let expected = expected_generation.ok_or_else(|| {
+                        BffError::BadRequest(
+                            "core-managed volume resize requires expected_generation".into(),
+                        )
+                    })?;
+                    if !chv_common::is_safe_id(&volume_id) {
+                        return Err(BffError::BadRequest(format!(
+                            "core-managed volume resize requires a safe volume id, got '{volume_id}'"
+                        )));
+                    }
+                    if row.volume_kind.as_deref() != Some("data") {
+                        return Err(BffError::BadRequest(format!(
+                            "core-managed volume resize requires a standalone volume_kind 'data' \
+                             (volume {volume_id} has {:?}); attached/boot volumes remain \
+                             legacy-only",
+                            row.volume_kind.as_deref().unwrap_or("unknown")
+                        )));
+                    }
+                    let backend_class =
+                        normalize_storage_class(row.storage_class.as_deref().unwrap_or("local"));
+                    if backend_class != "local" {
+                        return Err(BffError::BadRequest(format!(
+                            "core-managed volume resize only qualifies backend class 'local', got \
+                             '{backend_class}' for volume {volume_id}"
+                        )));
+                    }
+                    if row
+                        .export_ref
+                        .as_deref()
+                        .is_some_and(|export| !export.trim().is_empty())
+                    {
+                        return Err(BffError::BadRequest(format!(
+                            "core-managed local volume resize refuses volume {volume_id} because it \
+                             carries durable export provenance"
+                        )));
+                    }
+                    let image_type = normalize_declared_image_type(
+                        row.image_type.as_deref().unwrap_or("raw").trim(),
+                    )
+                    .map_err(|reason| {
+                        BffError::BadRequest(format!(
+                            "volume {volume_id} has invalid durable image_type: {reason}"
+                        ))
+                    })?;
+                    if image_type != "raw" {
+                        return Err(BffError::BadRequest(format!(
+                            "core-managed local volume resize only qualifies image_type 'raw', got \
+                             '{image_type}' for volume {volume_id}"
+                        )));
+                    }
+                    let owner_id = row
+                        .owner_id
+                        .as_deref()
+                        .filter(|owner| chv_common::is_safe_id(owner))
+                        .ok_or_else(|| {
+                            BffError::BadRequest(format!(
+                                "volume {volume_id} has no safe durable owner provenance"
+                            ))
+                        })?;
+                    if row.vm_id.is_some() {
+                        return Err(BffError::BadRequest(format!(
+                            "core-managed volume resize requires a detached volume; {volume_id} is \
+                             currently attached"
+                        )));
+                    }
+                    if let Some(owner) = row.resize_operation_id.as_deref() {
+                        return Err(BffError::Conflict(format!(
+                            "volume {volume_id} already has an in-flight resize operation {owner}"
+                        )));
+                    }
+                    if row.resize_to_bytes.is_some() {
+                        return Err(BffError::Conflict(format!(
+                            "volume {volume_id} already has a pending resize marker"
+                        )));
+                    }
+                    let max_size = MAX_VOLUME_BYTES as u64;
+                    if row.size_bytes <= 0 || row.size_bytes as u64 > max_size {
+                        return Err(BffError::BadRequest(format!(
+                            "volume {volume_id} current_size_bytes {} must be between 1 and \
+                             {max_size} bytes",
+                            row.size_bytes
+                        )));
+                    }
+                    if row.desired_generation <= 0 || row.desired_generation as u64 != expected {
+                        return Err(BffError::Conflict(format!(
+                            "expected_generation {expected} does not match volume {volume_id} \
+                             current generation {}",
+                            row.desired_generation
+                        )));
+                    }
+                    if new_size == 0 || new_size > max_size || i64::try_from(new_size).is_err() {
+                        return Err(BffError::BadRequest(format!(
+                            "resize_bytes {new_size} must be between 1 and {max_size} bytes"
+                        )));
+                    }
+                    if new_size <= row.size_bytes as u64 {
+                        return Err(BffError::BadRequest(format!(
+                            "core-managed volume resize is growth-only: resize_bytes {new_size} \
+                             must be greater than current_size_bytes {} for volume {volume_id}",
+                            row.size_bytes
+                        )));
+                    }
+                    let spec_json = serde_json::to_vec(&serde_json::json!({
+                        "image_type": image_type,
+                        "migratable": row.migratable != 0,
+                    }))
+                    .unwrap_or_default();
+                    self.lifecycle_service
+                        .resize_volume(
+                            proto::ResizeVolumeRequest {
+                                meta,
+                                node_id: row.node_id.clone(),
+                                volume_id: volume_id.clone(),
+                                new_size_bytes: new_size,
+                                expected_generation: expected,
+                                backend_class: backend_class.to_string(),
+                                volume_spec_json: spec_json,
+                                owner_id: owner_id.to_string(),
+                                volume_kind: "data".to_string(),
+                                current_size_bytes: row.size_bytes as u64,
+                            },
+                            coupling.as_ref(),
+                        )
+                        .await
+                }
             }
             _ => return Err(BffError::BadRequest(format!("invalid action: {}", action))),
         };
@@ -734,7 +925,11 @@ impl ControlPlaneMutationService {
                 v.volume_kind as volume_kind,
                 v.image_type as image_type,
                 v.migratable as migratable,
-                v.export_ref as export_ref
+                v.export_ref as export_ref,
+                v.owner_id as owner_id,
+                vds.desired_generation as desired_generation,
+                vds.resize_to_bytes as resize_to_bytes,
+                vds.resize_operation_id as resize_operation_id
             FROM volumes v
             JOIN volume_desired_state vds ON v.volume_id = vds.volume_id
             WHERE v.volume_id = ?
@@ -792,7 +987,11 @@ impl ControlPlaneMutationService {
                 v.volume_kind as volume_kind,
                 v.image_type as image_type,
                 v.migratable as migratable,
-                v.export_ref as export_ref
+                v.export_ref as export_ref,
+                v.owner_id as owner_id,
+                vds.desired_generation as desired_generation,
+                vds.resize_to_bytes as resize_to_bytes,
+                vds.resize_operation_id as resize_operation_id
             FROM volumes v
             JOIN volume_desired_state vds ON v.volume_id = vds.volume_id
             WHERE v.volume_id = ?
@@ -851,7 +1050,11 @@ impl ControlPlaneMutationService {
                 v.volume_kind as volume_kind,
                 v.image_type as image_type,
                 v.migratable as migratable,
-                v.export_ref as export_ref
+                v.export_ref as export_ref,
+                v.owner_id as owner_id,
+                vds.desired_generation as desired_generation,
+                vds.resize_to_bytes as resize_to_bytes,
+                vds.resize_operation_id as resize_operation_id
             FROM volumes v
             JOIN volume_desired_state vds ON v.volume_id = vds.volume_id
             WHERE v.volume_id = ?
@@ -917,7 +1120,11 @@ impl ControlPlaneMutationService {
                 v.volume_kind as volume_kind,
                 v.image_type as image_type,
                 v.migratable as migratable,
-                v.export_ref as export_ref
+                v.export_ref as export_ref,
+                v.owner_id as owner_id,
+                vds.desired_generation as desired_generation,
+                vds.resize_to_bytes as resize_to_bytes,
+                vds.resize_operation_id as resize_operation_id
             FROM volumes v
             JOIN volume_desired_state vds ON v.volume_id = vds.volume_id
             WHERE v.volume_id = ?
@@ -1464,6 +1671,7 @@ impl MutationService for ControlPlaneMutationService {
         action: String,
         force: bool,
         resize_bytes: Option<u64>,
+        expected_generation: Option<u64>,
         vm_id: Option<String>,
         requested_by: String,
     ) -> Result<MutateVolumeResponse, BffError> {
@@ -1472,6 +1680,7 @@ impl MutationService for ControlPlaneMutationService {
             action,
             force,
             resize_bytes,
+            expected_generation,
             vm_id,
             requested_by,
             None,
@@ -1485,6 +1694,7 @@ impl MutationService for ControlPlaneMutationService {
         action: String,
         force: bool,
         resize_bytes: Option<u64>,
+        expected_generation: Option<u64>,
         vm_id: Option<String>,
         requested_by: String,
         audit: Option<&chv_webui_bff::audit::AuditOutboxTicket>,
@@ -1494,6 +1704,7 @@ impl MutationService for ControlPlaneMutationService {
             action,
             force,
             resize_bytes,
+            expected_generation,
             vm_id,
             requested_by,
             audit,
@@ -1802,6 +2013,7 @@ mod tests {
         attach_calls: std::sync::Arc<std::sync::Mutex<Vec<proto::AttachVolumeRequest>>>,
         detach_calls: std::sync::Arc<std::sync::Mutex<Vec<proto::DetachVolumeRequest>>>,
         migrate_calls: std::sync::Arc<std::sync::Mutex<Vec<proto::MigrateVmRequest>>>,
+        resize_calls: std::sync::Arc<std::sync::Mutex<Vec<proto::ResizeVolumeRequest>>>,
     }
 
     fn ok_ack(operation_id: String) -> proto::AckResponse {
@@ -1889,10 +2101,15 @@ mod tests {
         }
         async fn resize_volume(
             &self,
-            _request: proto::ResizeVolumeRequest,
+            request: proto::ResizeVolumeRequest,
             _audit: Option<&crate::audit_coupling::AdoptedAudit<'_>>,
         ) -> Result<proto::AckResponse, ControlPlaneServiceError> {
-            unreachable!("no resize_volume in the A9 tests")
+            let operation_id = format!(
+                "ResizeVolume-recorded-{}",
+                self.resize_calls.lock().unwrap().len()
+            );
+            self.resize_calls.lock().unwrap().push(request);
+            Ok(ok_ack(operation_id))
         }
         async fn snapshot_volume(
             &self,
@@ -2111,6 +2328,7 @@ mod tests {
                 attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 migrate_calls: migrate_calls.clone(),
+                resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             }),
         );
 
@@ -2165,6 +2383,7 @@ mod tests {
                 attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 migrate_calls: migrate_calls.clone(),
+                resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             }),
         );
 
@@ -2220,6 +2439,7 @@ mod tests {
                 attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 migrate_calls: migrate_calls.clone(),
+                resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             }),
         );
 
@@ -2258,6 +2478,7 @@ mod tests {
                 attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 migrate_calls: migrate_calls.clone(),
+                resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             }),
         );
 
@@ -2322,6 +2543,7 @@ mod tests {
                     attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                     detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                     migrate_calls: migrate_calls.clone(),
+                    resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 }),
             )
         };
@@ -2494,6 +2716,7 @@ mod tests {
                 attach_calls: attach_calls.clone(),
                 detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             }),
         );
 
@@ -2503,6 +2726,7 @@ mod tests {
                     volume_id.to_string(),
                     "attach".to_string(),
                     false,
+                    None,
                     None,
                     Some("vm-a9".to_string()),
                     "test-user".to_string(),
@@ -2586,6 +2810,7 @@ mod tests {
                 attach_calls: attach_calls.clone(),
                 detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             }),
         );
 
@@ -2594,6 +2819,7 @@ mod tests {
                 "vol-1081-bff".to_string(),
                 "attach".to_string(),
                 false,
+                None,
                 None,
                 Some("vm-1081-bff".to_string()),
                 "test-user".to_string(),
@@ -2706,6 +2932,7 @@ mod tests {
                 attach_calls: attach_calls.clone(),
                 detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             }),
         );
         service
@@ -2713,6 +2940,7 @@ mod tests {
                 "vol-1081-nfs-bff".to_string(),
                 "attach".to_string(),
                 false,
+                None,
                 None,
                 Some("vm-1081-nfs-bff".to_string()),
                 "test-user".to_string(),
@@ -2798,6 +3026,7 @@ mod tests {
                 attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 detach_calls: detach_calls.clone(),
                 migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             }),
         );
 
@@ -2806,6 +3035,7 @@ mod tests {
                 "vol-detach-stored".to_string(),
                 "detach".to_string(),
                 false,
+                None,
                 None,
                 None,
                 "test-user".to_string(),
@@ -2818,6 +3048,7 @@ mod tests {
                 "detach".to_string(),
                 false,
                 None,
+                None,
                 Some("vm-explicit".to_string()),
                 "test-user".to_string(),
             )
@@ -2828,6 +3059,7 @@ mod tests {
                 "vol-detach-both".to_string(),
                 "detach".to_string(),
                 false,
+                None,
                 None,
                 Some("vm-explicit-both".to_string()),
                 "test-user".to_string(),
@@ -2920,6 +3152,7 @@ mod tests {
                 "vol-dp4-bff".to_string(),
                 "attach".to_string(),
                 false,
+                None,
                 None,
                 Some("vm-dp4-bff".to_string()),
                 "test-user".to_string(),
@@ -3202,6 +3435,14 @@ mod tests {
     async fn mutate_volume_resize_commits_the_ticket_with_the_intent() {
         let pool = chv_controlplane_store::test_util::create_test_pool().await;
         seed_volume(&pool, "node-vol", "vol-resize").await;
+        sqlx::query(
+            "INSERT INTO node_inventory \
+             (node_id, architecture, cpu_count, memory_bytes, authority_mode) \
+             VALUES ('node-vol', 'x86_64', 1, 1024, 'legacy')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
         let service = power_service(&pool);
         let ticket = audit_ticket("volume.resize", "volume", "vol-resize");
 
@@ -3211,6 +3452,7 @@ mod tests {
                 "resize".into(),
                 false,
                 Some(4096),
+                None,
                 None,
                 "user-1".into(),
                 Some(&ticket),
@@ -3230,6 +3472,573 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(resize, Some(4096), "the resize intent was written");
+    }
+
+    async fn seed_bff_core_resize_volume(pool: &StorePool, node_id: &str, volume_id: &str) {
+        seed_volume(pool, node_id, volume_id).await;
+        sqlx::query(
+            "INSERT INTO node_inventory \
+             (node_id, architecture, cpu_count, memory_bytes, authority_mode) \
+             VALUES (?, 'x86_64', 1, 1024, 'core-managed')",
+        )
+        .bind(node_id)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE volumes SET volume_kind = 'data', storage_class = 'local', \
+             owner_id = 'owner-core', image_type = 'raw', migratable = 1, export_ref = NULL \
+             WHERE volume_id = ?",
+        )
+        .bind(volume_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[allow(clippy::too_many_arguments)] // shared assertion over the full BFF refusal shape
+    async fn assert_bff_core_resize_refused_without_side_effects(
+        pool: &StorePool,
+        volume_id: &str,
+        error: BffError,
+        expect_conflict: bool,
+        expected_capacity: i64,
+        expected_marker: Option<i64>,
+        expected_owner: Option<&str>,
+        context: &str,
+    ) {
+        if expect_conflict {
+            assert!(
+                matches!(error, BffError::Conflict(_)),
+                "{context}: expected Conflict, got {error:?}"
+            );
+        } else {
+            assert!(
+                matches!(error, BffError::BadRequest(_)),
+                "{context}: expected BadRequest, got {error:?}"
+            );
+        }
+        let operations: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM operations WHERE operation_type = 'ResizeVolume'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(operations, 0, "{context}: no journal row");
+        assert_eq!(outbox_rows(pool).await, 0, "{context}: no outbox row");
+        let (marker, owner): (Option<i64>, Option<String>) = sqlx::query_as(
+            "SELECT resize_to_bytes, resize_operation_id \
+             FROM volume_desired_state WHERE volume_id = ?",
+        )
+        .bind(volume_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            marker, expected_marker,
+            "{context}: resize marker unchanged"
+        );
+        assert_eq!(
+            owner.as_deref(),
+            expected_owner,
+            "{context}: resize owner unchanged"
+        );
+        let capacity: i64 =
+            sqlx::query_scalar("SELECT capacity_bytes FROM volumes WHERE volume_id = ?")
+                .bind(volume_id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(capacity, expected_capacity, "{context}: capacity unchanged");
+    }
+
+    #[tokio::test]
+    async fn mutate_volume_core_resize_forwards_provenance_and_expected_generation() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        seed_bff_core_resize_volume(&pool, "node-bff-core", "vol-bff-core").await;
+        let resize_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let service = ControlPlaneMutationService::new(
+            pool.clone(),
+            std::sync::Arc::new(RecordingLifecycle {
+                attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                resize_calls: resize_calls.clone(),
+            }),
+        );
+
+        let response = service
+            .mutate_volume(
+                "vol-bff-core".into(),
+                "resize".into(),
+                false,
+                Some(2048),
+                Some(1),
+                None,
+                "user-1".into(),
+            )
+            .await
+            .expect("qualified Core resize must be accepted");
+        assert!(response.accepted);
+        let calls = resize_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1);
+        let call = &calls[0];
+        assert_eq!(call.node_id, "node-bff-core");
+        assert_eq!(call.volume_id, "vol-bff-core");
+        assert_eq!(call.new_size_bytes, 2048);
+        assert_eq!(call.expected_generation, 1);
+        assert_eq!(call.backend_class, "local");
+        assert_eq!(call.owner_id, "owner-core");
+        assert_eq!(call.volume_kind, "data");
+        assert_eq!(call.current_size_bytes, 1024);
+        let spec: serde_json::Value = serde_json::from_slice(&call.volume_spec_json).unwrap();
+        assert_eq!(spec["image_type"], "raw");
+        assert_eq!(spec["migratable"], true);
+        let meta = call.meta.as_ref().expect("request meta");
+        assert_eq!(meta.target_node_id, "node-bff-core");
+        assert_eq!(meta.desired_state_version, "auto");
+        let operations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM operations")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            operations, 0,
+            "recording lifecycle performs no journal writes"
+        );
+        assert_eq!(outbox_rows(&pool).await, 0);
+    }
+
+    #[tokio::test]
+    async fn mutate_volume_core_resize_accepts_and_commits_ticket_journal() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        seed_bff_core_resize_volume(&pool, "node-bff-core", "vol-bff-core").await;
+        let service = power_service(&pool);
+        let ticket = audit_ticket("volume.resize", "volume", "vol-bff-core");
+
+        let response = service
+            .mutate_volume_with_audit(
+                "vol-bff-core".into(),
+                "resize".into(),
+                false,
+                Some(2048),
+                Some(1),
+                None,
+                "user-1".into(),
+                Some(&ticket),
+            )
+            .await
+            .expect("qualified Core resize must be accepted");
+        assert!(response.accepted);
+        assert!(
+            ticket.was_committed(),
+            "Core resize acceptance must commit the audit evidence"
+        );
+        assert_eq!(outbox_rows(&pool).await, 1);
+
+        let (operation_id, expected, status, correlation, idempotency, desired_generation): (
+            String,
+            Option<i64>,
+            String,
+            Option<String>,
+            String,
+            Option<i64>,
+        ) = sqlx::query_as(
+            "SELECT operation_id, expected_generation, status, correlation_id, \
+                        idempotency_key, desired_generation \
+                 FROM operations WHERE operation_type = 'ResizeVolume' \
+                   AND resource_id = 'vol-bff-core'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(response.task_id, operation_id);
+        assert_eq!(expected, Some(1));
+        assert_eq!(status, "Accepted");
+        let correlation = correlation.expect("correlation marker");
+        assert_eq!(
+            correlation,
+            "size=2048;volume-resize-authority=core-managed"
+        );
+        assert!(
+            idempotency.ends_with(":size=2048;volume-resize-authority=core-managed"),
+            "unexpected idempotency key: {idempotency}"
+        );
+        let (marker, owner, vds_generation): (Option<i64>, Option<String>, i64) = sqlx::query_as(
+            "SELECT resize_to_bytes, resize_operation_id, desired_generation \
+             FROM volume_desired_state WHERE volume_id = 'vol-bff-core'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(marker, Some(2048));
+        assert_eq!(owner.as_deref(), Some(operation_id.as_str()));
+        assert_eq!(desired_generation, Some(vds_generation));
+    }
+
+    #[tokio::test]
+    async fn mutate_volume_core_resize_refuses_unqualified_requests_without_side_effects() {
+        struct RefusalCase {
+            name: &'static str,
+            setup: &'static [&'static str],
+            expected_generation: Option<u64>,
+            resize_bytes: u64,
+            conflict: bool,
+        }
+        let cases = [
+            RefusalCase {
+                name: "missing expected_generation",
+                setup: &[],
+                expected_generation: None,
+                resize_bytes: 2048,
+                conflict: false,
+            },
+            RefusalCase {
+                name: "zero expected_generation",
+                setup: &[],
+                expected_generation: Some(0),
+                resize_bytes: 2048,
+                conflict: false,
+            },
+            RefusalCase {
+                name: "expected_generation overflow",
+                setup: &[],
+                expected_generation: Some(u64::MAX),
+                resize_bytes: 2048,
+                conflict: false,
+            },
+            RefusalCase {
+                name: "stale expected_generation",
+                setup: &[],
+                expected_generation: Some(2),
+                resize_bytes: 2048,
+                conflict: true,
+            },
+            RefusalCase {
+                name: "authority unknown",
+                setup: &["UPDATE node_inventory SET authority_mode = 'unknown' \
+                          WHERE node_id = 'node-bff-core'"],
+                expected_generation: Some(1),
+                resize_bytes: 2048,
+                conflict: false,
+            },
+            RefusalCase {
+                name: "authority core-native",
+                setup: &["UPDATE node_inventory SET authority_mode = 'core-native' \
+                          WHERE node_id = 'node-bff-core'"],
+                expected_generation: Some(1),
+                resize_bytes: 2048,
+                conflict: false,
+            },
+            RefusalCase {
+                name: "attached volume",
+                setup: &[
+                    "INSERT INTO vms (vm_id, node_id, display_name) \
+                     VALUES ('vm-bff-att', 'node-bff-core', 'vm-bff-att')",
+                    "UPDATE volume_desired_state SET attached_vm_id = 'vm-bff-att' \
+                     WHERE volume_id = 'vol-bff-core'",
+                ],
+                expected_generation: Some(1),
+                resize_bytes: 2048,
+                conflict: false,
+            },
+            RefusalCase {
+                name: "lvm class",
+                setup: &["UPDATE volumes SET storage_class = 'lvm' \
+                          WHERE volume_id = 'vol-bff-core'"],
+                expected_generation: Some(1),
+                resize_bytes: 2048,
+                conflict: false,
+            },
+            RefusalCase {
+                name: "ceph class",
+                setup: &["UPDATE volumes SET storage_class = 'ceph' \
+                          WHERE volume_id = 'vol-bff-core'"],
+                expected_generation: Some(1),
+                resize_bytes: 2048,
+                conflict: false,
+            },
+            RefusalCase {
+                name: "iscsi class",
+                setup: &["UPDATE volumes SET storage_class = 'iscsi' \
+                          WHERE volume_id = 'vol-bff-core'"],
+                expected_generation: Some(1),
+                resize_bytes: 2048,
+                conflict: false,
+            },
+            RefusalCase {
+                name: "nfs class",
+                setup: &["UPDATE volumes SET storage_class = 'nfs' \
+                          WHERE volume_id = 'vol-bff-core'"],
+                expected_generation: Some(1),
+                resize_bytes: 2048,
+                conflict: false,
+            },
+            RefusalCase {
+                name: "export-linked volume",
+                setup: &["UPDATE volumes SET export_ref = 'exp-bff' \
+                          WHERE volume_id = 'vol-bff-core'"],
+                expected_generation: Some(1),
+                resize_bytes: 2048,
+                conflict: false,
+            },
+            RefusalCase {
+                name: "qcow2 image",
+                setup: &["UPDATE volumes SET image_type = 'qcow2' \
+                          WHERE volume_id = 'vol-bff-core'"],
+                expected_generation: Some(1),
+                resize_bytes: 2048,
+                conflict: false,
+            },
+            RefusalCase {
+                name: "unsafe owner",
+                setup: &["UPDATE volumes SET owner_id = '../bad' \
+                          WHERE volume_id = 'vol-bff-core'"],
+                expected_generation: Some(1),
+                resize_bytes: 2048,
+                conflict: false,
+            },
+            RefusalCase {
+                name: "missing owner",
+                setup: &["UPDATE volumes SET owner_id = NULL \
+                          WHERE volume_id = 'vol-bff-core'"],
+                expected_generation: Some(1),
+                resize_bytes: 2048,
+                conflict: false,
+            },
+            RefusalCase {
+                name: "boot kind",
+                setup: &["UPDATE volumes SET volume_kind = 'boot' \
+                          WHERE volume_id = 'vol-bff-core'"],
+                expected_generation: Some(1),
+                resize_bytes: 2048,
+                conflict: false,
+            },
+            RefusalCase {
+                name: "missing kind",
+                setup: &["UPDATE volumes SET volume_kind = NULL \
+                          WHERE volume_id = 'vol-bff-core'"],
+                expected_generation: Some(1),
+                resize_bytes: 2048,
+                conflict: false,
+            },
+            RefusalCase {
+                name: "zero current capacity",
+                setup: &["UPDATE volumes SET capacity_bytes = 0 \
+                          WHERE volume_id = 'vol-bff-core'"],
+                expected_generation: Some(1),
+                resize_bytes: 2048,
+                conflict: false,
+            },
+            RefusalCase {
+                name: "equal size",
+                setup: &[],
+                expected_generation: Some(1),
+                resize_bytes: 1024,
+                conflict: false,
+            },
+            RefusalCase {
+                name: "shrink",
+                setup: &[],
+                expected_generation: Some(1),
+                resize_bytes: 512,
+                conflict: false,
+            },
+            RefusalCase {
+                name: "zero target size",
+                setup: &[],
+                expected_generation: Some(1),
+                resize_bytes: 0,
+                conflict: false,
+            },
+            RefusalCase {
+                name: "pending Core marker",
+                setup: &["UPDATE volume_desired_state \
+                          SET resize_to_bytes = 2048, resize_operation_id = 'op-other' \
+                          WHERE volume_id = 'vol-bff-core'"],
+                expected_generation: Some(1),
+                resize_bytes: 2048,
+                conflict: true,
+            },
+            RefusalCase {
+                name: "pending legacy marker",
+                setup: &["UPDATE volume_desired_state SET resize_to_bytes = 2048 \
+                          WHERE volume_id = 'vol-bff-core'"],
+                expected_generation: Some(1),
+                resize_bytes: 2048,
+                conflict: true,
+            },
+        ];
+        for case in cases {
+            let pool = chv_controlplane_store::test_util::create_test_pool().await;
+            seed_bff_core_resize_volume(&pool, "node-bff-core", "vol-bff-core").await;
+            for statement in case.setup {
+                sqlx::query(*statement).execute(&pool).await.unwrap();
+            }
+            let (capacity_before, marker_before, owner_before): (i64, Option<i64>, Option<String>) =
+                sqlx::query_as(
+                    "SELECT v.capacity_bytes, vds.resize_to_bytes, vds.resize_operation_id \
+                 FROM volumes v JOIN volume_desired_state vds ON v.volume_id = vds.volume_id \
+                 WHERE v.volume_id = 'vol-bff-core'",
+                )
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            let service = power_service(&pool);
+            let error = service
+                .mutate_volume(
+                    "vol-bff-core".into(),
+                    "resize".into(),
+                    false,
+                    Some(case.resize_bytes),
+                    case.expected_generation,
+                    None,
+                    "user-1".into(),
+                )
+                .await
+                .expect_err(case.name);
+            assert_bff_core_resize_refused_without_side_effects(
+                &pool,
+                "vol-bff-core",
+                error,
+                case.conflict,
+                capacity_before,
+                marker_before,
+                owner_before.as_deref(),
+                case.name,
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn mutate_volume_core_resize_refuses_unsafe_volume_id() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        seed_bff_core_resize_volume(&pool, "node-bff-unsafe", "bad/id").await;
+        let service = power_service(&pool);
+        let error = service
+            .mutate_volume(
+                "bad/id".into(),
+                "resize".into(),
+                false,
+                Some(2048),
+                Some(1),
+                None,
+                "user-1".into(),
+            )
+            .await
+            .expect_err("unsafe volume id must be refused");
+        assert!(
+            matches!(&error, BffError::BadRequest(message) if message.contains("safe volume id")),
+            "unexpected error: {error:?}"
+        );
+        assert_bff_core_resize_refused_without_side_effects(
+            &pool,
+            "bad/id",
+            error,
+            false,
+            1024,
+            None,
+            None,
+            "unsafe volume id",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn mutate_volume_legacy_resize_accepts_optional_expected_generation() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        seed_volume(&pool, "node-bff-legacy", "vol-bff-legacy").await;
+        sqlx::query(
+            "INSERT INTO node_inventory \
+             (node_id, architecture, cpu_count, memory_bytes, authority_mode) \
+             VALUES ('node-bff-legacy', 'x86_64', 1, 1024, 'legacy')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let service = power_service(&pool);
+        let ticket = audit_ticket("volume.resize", "volume", "vol-bff-legacy");
+        let response = service
+            .mutate_volume_with_audit(
+                "vol-bff-legacy".into(),
+                "resize".into(),
+                false,
+                Some(4096),
+                Some(1),
+                None,
+                "user-1".into(),
+                Some(&ticket),
+            )
+            .await
+            .expect("legacy resize accepts an optional expected_generation");
+        assert!(response.accepted);
+        assert!(ticket.was_committed());
+        assert_eq!(outbox_rows(&pool).await, 1);
+        let (marker, owner, correlation, expected): (
+            Option<i64>,
+            Option<String>,
+            Option<String>,
+            Option<i64>,
+        ) = sqlx::query_as(
+            "SELECT vds.resize_to_bytes, vds.resize_operation_id, o.correlation_id, \
+                    o.expected_generation \
+             FROM volume_desired_state vds \
+             JOIN operations o ON o.resource_id = vds.volume_id \
+             WHERE vds.volume_id = 'vol-bff-legacy' \
+               AND o.operation_type = 'ResizeVolume'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(marker, Some(4096));
+        assert_eq!(owner, None, "legacy resize remains ownerless");
+        assert_eq!(correlation.as_deref(), Some("size=4096"));
+        assert_eq!(
+            expected, None,
+            "legacy journal row has no Core expected_generation"
+        );
+    }
+
+    #[tokio::test]
+    async fn mutate_volume_null_authority_resize_uses_legacy_path() {
+        let pool = chv_controlplane_store::test_util::create_test_pool().await;
+        seed_volume(&pool, "node-bff-null", "vol-bff-null").await;
+        sqlx::query(
+            "INSERT INTO node_inventory \
+             (node_id, architecture, cpu_count, memory_bytes, authority_mode) \
+             VALUES ('node-bff-null', 'x86_64', 1, 1024, NULL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let service = power_service(&pool);
+        let response = service
+            .mutate_volume(
+                "vol-bff-null".into(),
+                "resize".into(),
+                false,
+                Some(4096),
+                Some(1),
+                None,
+                "user-1".into(),
+            )
+            .await
+            .expect("NULL authority keeps the fail-open legacy resize path");
+        assert!(response.accepted);
+        let (owner, correlation, expected): (Option<String>, Option<String>, Option<i64>) =
+            sqlx::query_as(
+                "SELECT vds.resize_operation_id, o.correlation_id, o.expected_generation \
+                 FROM volume_desired_state vds \
+                 JOIN operations o ON o.resource_id = vds.volume_id \
+                 WHERE vds.volume_id = 'vol-bff-null' \
+                   AND o.operation_type = 'ResizeVolume'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(owner, None, "NULL authority uses legacy ownerless marker");
+        assert_eq!(correlation.as_deref(), Some("size=4096"));
+        assert_eq!(expected, None);
     }
 
     #[tokio::test]
@@ -3524,6 +4333,7 @@ mod tests {
                 attach_calls: attach_calls.clone(),
                 detach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             }),
         );
 
@@ -3532,6 +4342,7 @@ mod tests {
                 "vol-bff-linked".into(),
                 "attach".into(),
                 false,
+                None,
                 None,
                 Some("vm-bff-linked".into()),
                 "test-user".into(),
@@ -3569,6 +4380,7 @@ mod tests {
                         volume,
                         "attach".into(),
                         false,
+                        None,
                         None,
                         Some("vm-bff-linked".into()),
                         "test-user".into(),
@@ -3740,6 +4552,7 @@ mod tests {
                 attach_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
                 detach_calls: detach_calls.clone(),
                 migrate_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+                resize_calls: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             }),
         );
         let detach = || {
@@ -3750,6 +4563,7 @@ mod tests {
                         "vol-bff-detach".into(),
                         "detach".into(),
                         false,
+                        None,
                         None,
                         None,
                         "test-user".into(),
