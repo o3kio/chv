@@ -85,6 +85,40 @@ message OpenVolumeResponse {
   string export_path = 5;
 }
 
+
+// Row 1 (#1080 follow-up): operation-scoped standalone volume create /
+// provision. Unlike OpenVolume (whose legacy create-on-open returns a live
+// session/handle), this RPC provisions the carrier only and leaves NO stord
+// session, attachment handle, or lease behind. It is the Core-managed create
+// primitive and requires meta.operation_id plus a durable stord store.
+//
+// Qualification for row 1 is exactly backend class `local`: non-local classes
+// must be refused before any claim or artifact mutation. The durable claim is
+// keyed by operation_id + volume_id + mutation kind (`create`) and binds the
+// canonical parameter digest (class, locator, options, size), so an operation
+// id cannot be replayed with different parameters. First attempt requires the
+// carrier absent; pending crash recovery probes existence and exact expected
+// size and fails closed when ambiguous/mismatched. Committed claims are
+// retained for 7 days; pending claims are retained indefinitely.
+message CreateVolumeRequest {
+  Meta meta = 1;
+  string volume_id = 2;
+  BackendLocator backend = 3;
+  // Requested capacity in bytes (positive, <= MAX_VOLUME_BYTES). For the
+  // local backend the provisioned sparse raw artifact has exactly this size.
+  uint64 size_bytes = 4;
+}
+
+message CreateVolumeResponse {
+  Result result = 1;
+  string volume_id = 2;
+  // Provisioned artifact format (raw for the qualified local create path).
+  string export_kind = 3;
+  // Resolved carrier path (informational; no session/handle is created).
+  string export_path = 4;
+  uint64 size_bytes = 5;
+}
+
 message CloseVolumeRequest {
   Meta meta = 1;
   string volume_id = 2;
@@ -330,6 +364,8 @@ message ResumeDiskMigrationResponse {
 
 service StorageService {
   rpc OpenVolume(OpenVolumeRequest) returns (OpenVolumeResponse);
+  // Row 1: operation-scoped standalone volume provision (no session/lease).
+  rpc CreateVolume(CreateVolumeRequest) returns (CreateVolumeResponse);
   rpc CloseVolume(CloseVolumeRequest) returns (Result);
   // E07.3: release the export-side lease witness for `volume_id`/`epoch`.
   // Idempotent; a missing witness record is success. No activate RPC exists:

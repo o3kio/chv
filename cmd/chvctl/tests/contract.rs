@@ -752,6 +752,16 @@ impl Harness {
     /// create-side capability check is live, so the DP9 rows exercise
     /// BOTH directions against a reporting node.
     async fn seed_node_with_storage_classes(&self, node_id: &str, classes: &[&str]) {
+        self.seed_node_with_storage_classes_authority(node_id, classes, "legacy")
+            .await;
+    }
+
+    async fn seed_node_with_storage_classes_authority(
+        &self,
+        node_id: &str,
+        classes: &[&str],
+        authority_mode: &str,
+    ) {
         sqlx::query("INSERT INTO nodes (node_id, hostname, display_name) VALUES (?, 'h', 'h')")
             .bind(node_id)
             .execute(&self.pool)
@@ -768,11 +778,12 @@ impl Harness {
         .expect("seed node observed state");
         sqlx::query(
             "INSERT INTO node_inventory \
-             (node_id, architecture, cpu_count, memory_bytes, storage_classes, last_reported_at) \
-             VALUES (?, 'x86_64', 8, 17179869184, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
+             (node_id, architecture, cpu_count, memory_bytes, storage_classes, authority_mode, last_reported_at) \
+             VALUES (?, 'x86_64', 8, 17179869184, ?, ?, strftime('%Y-%m-%dT%H:%M:%SZ','now'))",
         )
         .bind(node_id)
         .bind(serde_json::to_string(classes).unwrap())
+        .bind(authority_mode)
         .execute(&self.pool)
         .await
         .expect("seed node inventory");
@@ -2726,6 +2737,67 @@ async fn volume_create_row() {
     assert_eq!(op.0, "CreateVolume");
     assert_eq!(op.1, "Accepted");
     assert_eq!(op.2, format!("create-volume-{volume_id}"));
+}
+
+/// Row 1 core-managed qualification contract: a local-class create on an
+/// explicit `core-managed` node is accepted and records the durable authority
+/// marker CP uses to refuse a later mode mismatch. A non-local class on the
+/// same core-managed node is refused before journaling.
+#[tokio::test]
+async fn volume_create_core_managed_local_row_and_non_local_rejection() {
+    let h = Harness::start().await;
+    h.seed_node_with_storage_classes_authority("n-core", &["local", "lvm"], "core-managed")
+        .await;
+    let token = h.seed_jwt_as("operator").await;
+    let client = h.client(Some(token));
+
+    volume::execute(
+        &client,
+        volume::VolumeCommands::Create {
+            name: "contract-core-local".to_string(),
+            node: "n-core".to_string(),
+            size: "1G".to_string(),
+            storage_class: Some("local".to_string()),
+        },
+        &OutputFormat::Json,
+    )
+    .await
+    .expect("core-managed local volume create must be accepted");
+
+    let op: (String, Option<String>) = sqlx::query_as(
+        "SELECT operation_type, correlation_id FROM operations WHERE resource_kind = 'volume' AND operation_type = 'CreateVolume'",
+    )
+    .fetch_one(&h.pool)
+    .await
+    .expect("core-managed create operation row");
+    assert_eq!(op.0, "CreateVolume");
+    assert_eq!(
+        op.1.as_deref(),
+        Some("volume-create-authority=core-managed")
+    );
+
+    let refused = volume::execute(
+        &client,
+        volume::VolumeCommands::Create {
+            name: "contract-core-lvm".to_string(),
+            node: "n-core".to_string(),
+            size: "1G".to_string(),
+            storage_class: Some("lvm".to_string()),
+        },
+        &OutputFormat::Json,
+    )
+    .await;
+    assert_api_error(refused, 400);
+
+    let lvm_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM volumes WHERE display_name = 'contract-core-lvm'")
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        lvm_count, 0,
+        "a refused core-managed non-local create must not journal a volume row"
+    );
 }
 
 /// `chvctl volume create --storage-class lvm` on a node that reports

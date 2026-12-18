@@ -1644,6 +1644,7 @@ dependencies = [
  "chv-agent-core",
  "chv-common",
  "chv-errors",
+ "chv-hypervisor-api",
  "chv-observability",
  "chv-stord-api",
  "chv-stord-backends",

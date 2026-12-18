@@ -313,7 +313,7 @@ destroy locator to the CARRIER's (§8, residual 4).
   originally refused at accept and dispatch under DP10; since #1080
   (`§5.1.1`) standalone detached `data` volumes are deletable on
   core-managed nodes through the Core journal (delete-only; standalone
-  create remains refused there).
+  create is qualified only for local raw `data` volumes there, row 1).
 - The destroy is idempotent (absent artifact = success) and
   session-checked (an open stord session refuses), so crash-redrive is
   safe. Only a direct API request repeating the original
@@ -478,8 +478,9 @@ scope is **Core-managed `DeleteVolume` (delete-only)**:
   per-source attachment observations, clears legacy observed fallback
   fields, and retains the `volumes`/`volume_desired_state` tombstones.
   Projection forgets the volume from the compatibility cache.
-- **Retained limitations.** Standalone create stays guarded
-  (`volume create is not supported on core-managed nodes`), and
+- **Retained limitations.** Standalone create on core-managed nodes is
+  qualified only for backend class `local` raw `data` volumes (row 1,
+  2026-12-18); non-local classes remain unsupported/legacy-only, and
   VM-created embedded disks still carry NULL `volume_kind` so the DP6
   guard continues to refuse them (VM delete never deletes volumes).
   iscsi/ceph destroy remains unsupported.
@@ -732,8 +733,9 @@ release only on a post-ack reaper — rejected with DP1's reaper.
 dispatch.** *[Superseded for standalone delete by #1080 §5.1.1: the BFF
 no longer rejects a core-managed delete, the agent's core-managed
 `delete_volume` executes through the Core journal, and CP/agent/runtime
-re-validate provenance and safety. Standalone create remains refused on
-core-managed nodes.]* *Recommendation:* mirror #513 DP7 on all three halves: the
+re-validate provenance and safety. Standalone create is qualified only for
+local raw `data` volumes on core-managed nodes (row 1); non-local classes
+remain legacy-only.]* *Recommendation:* mirror #513 DP7 on all three halves: the
 BFF handler rejects a delete targeting a core-managed node's volume
 with a 400 before journaling (the `get_authority_mode` read beside the
 create surface's arm, `volumes.rs:401-407`); the agent's handler

@@ -153,6 +153,32 @@ pub enum MutationCommand {
         /// Durable `volumes.volume_kind` provenance; Core supports `data` only.
         volume_kind: String,
     },
+    CreateVolume {
+        volume_id: VolumeId,
+        /// Dispatch/journal target generation (`meta.desired_state_version`).
+        /// Creation reserves generation 1; the operation is bound to this
+        /// positive generation as well as its operation-id idempotency scope.
+        source_generation: ResourceVersion,
+        /// #1080-row-1 qualification: Core-managed standalone create is
+        /// local-only. Every other class remains legacy-only and is refused
+        /// before journaling/desired-state/artifact mutation.
+        backend_class: String,
+        /// Requested capacity in bytes (positive, bounded by
+        /// `MAX_VOLUME_BYTES` and i64).
+        size_bytes: u64,
+        image_type: Option<String>,
+        migratable: Option<bool>,
+        /// NFS export identity is rejected for the local-qualified Core
+        /// create. Carried so a malformed/hand-crafted journal command fails
+        /// closed in the runtime rather than silently dropping fields.
+        nfs_mount_path: Option<String>,
+        nfs_fsid: Option<String>,
+        /// Durable `volumes.owner_id` provenance.
+        owner_id: String,
+        /// Durable `volumes.volume_kind` provenance. Core-managed create is
+        /// create-only for standalone `data` volumes.
+        volume_kind: String,
+    },
     SnapshotVm {
         vm_id: VmId,
         snapshot_name: String,
@@ -181,9 +207,8 @@ impl MutationCommand {
             | Self::SnapshotVm { vm_id, .. } => OperationSubject::Vm(vm_id.clone()),
             Self::SnapshotVolume { volume_id, .. }
             | Self::DeleteVolume { volume_id, .. }
-            | Self::DeleteVolumeSnapshot { volume_id, .. } => {
-                OperationSubject::Volume(volume_id.clone())
-            }
+            | Self::DeleteVolumeSnapshot { volume_id, .. }
+            | Self::CreateVolume { volume_id, .. } => OperationSubject::Volume(volume_id.clone()),
             Self::CloneVolume {
                 target_volume_id, ..
             } => OperationSubject::Volume(target_volume_id.clone()),
@@ -207,7 +232,8 @@ impl MutationCommand {
             Self::SnapshotVolume { .. }
             | Self::CloneVolume { .. }
             | Self::DeleteVolume { .. }
-            | Self::DeleteVolumeSnapshot { .. } => None,
+            | Self::DeleteVolumeSnapshot { .. }
+            | Self::CreateVolume { .. } => None,
         }
     }
 
@@ -224,6 +250,9 @@ impl MutationCommand {
                 source_generation, ..
             }
             | Self::DeleteVolumeSnapshot {
+                source_generation, ..
+            }
+            | Self::CreateVolume {
                 source_generation, ..
             } => Some(*source_generation),
             _ => None,
@@ -256,7 +285,8 @@ impl MutationCommand {
             ],
             Self::SnapshotVolume { volume_id, .. }
             | Self::DeleteVolume { volume_id, .. }
-            | Self::DeleteVolumeSnapshot { volume_id, .. } => {
+            | Self::DeleteVolumeSnapshot { volume_id, .. }
+            | Self::CreateVolume { volume_id, .. } => {
                 vec![OperationSubject::Volume(volume_id.clone())]
             }
             Self::AttachVolume { vm_id, attachment } => {
@@ -298,6 +328,7 @@ impl MutationCommand {
             Self::CloneVolume { .. } => OperationKind::CloneVolume,
             Self::DeleteVolume { .. } => OperationKind::DeleteVolume,
             Self::DeleteVolumeSnapshot { .. } => OperationKind::DeleteVolumeSnapshot,
+            Self::CreateVolume { .. } => OperationKind::CreateVolume,
             Self::SnapshotVm { .. } => OperationKind::SnapshotVm,
         }
     }
@@ -1147,7 +1178,8 @@ impl OperationService {
             MutationCommand::SnapshotVolume { .. }
             | MutationCommand::CloneVolume { .. }
             | MutationCommand::DeleteVolume { .. }
-            | MutationCommand::DeleteVolumeSnapshot { .. } => {
+            | MutationCommand::DeleteVolumeSnapshot { .. }
+            | MutationCommand::CreateVolume { .. } => {
                 // Volume commands are validated and accepted without any
                 // desired VM (see the early subject branch above).
                 Ok(None)
@@ -1343,6 +1375,63 @@ fn validate_volume_command(command: &MutationCommand) -> Result<()> {
             }
             Ok(())
         }
+        MutationCommand::CreateVolume {
+            volume_id,
+            source_generation,
+            backend_class,
+            size_bytes,
+            image_type,
+            migratable,
+            nfs_mount_path,
+            nfs_fsid,
+            owner_id,
+            volume_kind,
+        } => {
+            cellhv_core_types::require_safe_id(volume_id.as_str(), "volume_id")
+                .map_err(|error| OperationServiceError::Invalid(error.to_string()))?;
+            cellhv_core_types::require_safe_id(owner_id, "owner_id")
+                .map_err(|error| OperationServiceError::Invalid(error.to_string()))?;
+            if volume_kind != "data" {
+                return Err(OperationServiceError::Invalid(format!(
+                    "volume_kind must be 'data' for core-managed create_volume, got '{volume_kind}'"
+                )));
+            }
+            if source_generation.get() == 0 {
+                return Err(OperationServiceError::Invalid(
+                    "source_generation must be greater than zero".to_owned(),
+                ));
+            }
+            if !CREATE_VOLUME_BACKEND_CLASSES.contains(&backend_class.as_str()) {
+                return Err(OperationServiceError::Invalid(format!(
+                    "core-managed create_volume only qualifies backend_class local, got '{backend_class}'"
+                )));
+            }
+            if *size_bytes == 0 {
+                return Err(OperationServiceError::Invalid(
+                    "size_bytes must be greater than zero".to_owned(),
+                ));
+            }
+            if *size_bytes > MAX_VOLUME_BYTES as u64 || i64::try_from(*size_bytes).is_err() {
+                return Err(OperationServiceError::Invalid(format!(
+                    "size_bytes must be at most {} bytes",
+                    MAX_VOLUME_BYTES
+                )));
+            }
+            if nfs_mount_path.is_some() || nfs_fsid.is_some() {
+                return Err(OperationServiceError::Invalid(
+                    "local create_volume must not carry nfs export identity fields".to_owned(),
+                ));
+            }
+            if let Some(image_type) = image_type {
+                if image_type != "raw" {
+                    return Err(OperationServiceError::Invalid(format!(
+                        "core-managed local create_volume only provisions raw artifacts, got image_type '{image_type}'"
+                    )));
+                }
+            }
+            let _ = migratable;
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
@@ -1352,6 +1441,14 @@ const DELETE_VOLUME_BACKEND_CLASSES: &[&str] = &["local", "iscsi", "ceph", "lvm"
 /// carrier family. Non-local deletion remains available only through the
 /// explicitly legacy path, whose behavior is unchanged.
 const DELETE_SNAPSHOT_BACKEND_CLASSES: &[&str] = &["local", "local-file", "localdisk"];
+const CREATE_VOLUME_BACKEND_CLASSES: &[&str] = &["local"];
+
+/// Mirrors `chv_hypervisor_api::resources::MAX_VOLUME_BYTES` (the shared
+/// volume-capacity ceiling). `cellhv-core-operations` must stay free of a
+/// `chv-hypervisor-api` dependency (enforced by
+/// `scripts/check-cellhv-core-architecture.py`), so this bound is duplicated
+/// here deliberately; keep the two values in lockstep.
+const MAX_VOLUME_BYTES: i64 = 64 * 1024 * 1024 * 1024 * 1024;
 
 fn validate_submission_subject(submission: &SubmitMutation) -> Result<()> {
     match submission.command.subject() {
@@ -3674,6 +3771,237 @@ mod tests {
         ];
         for (index, (label, command)) in invalid.into_iter().enumerate() {
             let key = format!("del-invalid-{index}");
+            let error = service
+                .submit(volume_submission(command, &format!("op-{key}"), &key))
+                .expect_err(label);
+            assert!(
+                matches!(error, OperationServiceError::Invalid(_)),
+                "{label} must fail validation, got {error:?}"
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_volume_command(
+        volume_id: &str,
+        owner_id: &str,
+        volume_kind: &str,
+        backend_class: &str,
+        source_generation: u64,
+        size_bytes: u64,
+        image_type: Option<&str>,
+        migratable: Option<bool>,
+    ) -> MutationCommand {
+        MutationCommand::CreateVolume {
+            volume_id: VolumeId::new(volume_id).unwrap(),
+            source_generation: version(source_generation),
+            backend_class: backend_class.to_owned(),
+            size_bytes,
+            image_type: image_type.map(str::to_owned),
+            migratable,
+            nfs_mount_path: None,
+            nfs_fsid: None,
+            owner_id: owner_id.to_owned(),
+            volume_kind: volume_kind.to_owned(),
+        }
+    }
+
+    #[test]
+    fn create_volume_command_is_volume_subject_and_validates_provenance() {
+        let (_dir, _path, mut service) = service();
+        let command = create_volume_command(
+            "vol-create",
+            "u-operator",
+            "data",
+            "local",
+            1,
+            4096,
+            Some("raw"),
+            Some(true),
+        );
+        assert_eq!(
+            command.subject(),
+            OperationSubject::Volume(VolumeId::new("vol-create").unwrap())
+        );
+        assert!(command.vm_id().is_none());
+        assert_eq!(command.kind(), OperationKind::CreateVolume);
+        assert_eq!(command.source_generation(), Some(version(1)));
+        assert_eq!(
+            command.lock_subjects(),
+            vec![OperationSubject::Volume(
+                VolumeId::new("vol-create").unwrap()
+            )]
+        );
+
+        let accepted = service
+            .submit(volume_submission(command.clone(), "create-1", "create-key"))
+            .unwrap();
+        assert_eq!(accepted.disposition, Acceptance::Accepted);
+        assert_eq!(accepted.operation.kind, OperationKind::CreateVolume);
+        assert_eq!(
+            accepted.operation.subject,
+            OperationSubject::Volume(VolumeId::new("vol-create").unwrap())
+        );
+        assert!(accepted.operation.vm_id().is_none());
+        let entry = service
+            .operation(&OperationId::new("create-1").unwrap())
+            .unwrap();
+        let envelope = CanonicalRequest::try_from_value(&entry.request)
+            .unwrap()
+            .expect("canonical create envelope");
+        assert_eq!(envelope.command, command);
+        assert_eq!(envelope.expected_vm_version, serde_json::json!(null));
+
+        let replay = service
+            .submit(volume_submission(command.clone(), "create-2", "create-key"))
+            .unwrap();
+        assert_eq!(replay.disposition, Acceptance::Replay);
+        assert_eq!(replay.operation.id.as_str(), "create-1");
+
+        let changed_size = create_volume_command(
+            "vol-create",
+            "u-operator",
+            "data",
+            "local",
+            1,
+            8192,
+            Some("raw"),
+            Some(true),
+        );
+        assert!(matches!(
+            service.submit(volume_submission(changed_size, "create-3", "create-key")),
+            Err(OperationServiceError::Store(
+                StoreError::IdempotencyConflict { .. }
+            ))
+        ));
+
+        // Volume operations reject an expected VM version.
+        let mut with_vm_version = volume_submission(
+            command.clone(),
+            "create-vm-version",
+            "create-vm-version-key",
+        );
+        with_vm_version.expected_vm_version = Some(version(1));
+        assert!(matches!(
+            service.submit(with_vm_version),
+            Err(OperationServiceError::Invalid(_))
+        ));
+
+        // A zero source generation cannot deserialize as a ResourceVersion.
+        let mut zero_generation = serde_json::to_value(&command).unwrap();
+        zero_generation["source_generation"] = serde_json::json!(0);
+        assert!(serde_json::from_value::<MutationCommand>(zero_generation).is_err());
+
+        // Maximum bounded size is accepted; one byte over is refused.
+        let max_size = create_volume_command(
+            "vol-max",
+            "u-operator",
+            "data",
+            "local",
+            1,
+            MAX_VOLUME_BYTES as u64,
+            None,
+            None,
+        );
+        service
+            .submit(volume_submission(max_size, "create-max", "create-max-key"))
+            .expect("MAX_VOLUME_BYTES must be a valid create size");
+
+        let mut with_nfs = create_volume_command(
+            "vol-nfs-field",
+            "u-operator",
+            "data",
+            "local",
+            1,
+            4096,
+            None,
+            None,
+        );
+        if let MutationCommand::CreateVolume {
+            nfs_mount_path,
+            nfs_fsid,
+            ..
+        } = &mut with_nfs
+        {
+            *nfs_mount_path = Some("/mnt/chv-shared".to_owned());
+            *nfs_fsid = Some("0x1".to_owned());
+        }
+
+        let invalid = [
+            (
+                "unsafe owner",
+                create_volume_command("vol-bad", "../u", "data", "local", 1, 4096, None, None),
+            ),
+            (
+                "empty owner",
+                create_volume_command("vol-bad", "", "data", "local", 1, 4096, None, None),
+            ),
+            (
+                "unsafe volume id",
+                create_volume_command("../vol", "u", "data", "local", 1, 4096, None, None),
+            ),
+            (
+                "non-data kind",
+                create_volume_command("vol-bad", "u", "root", "local", 1, 4096, None, None),
+            ),
+            (
+                "lvm class",
+                create_volume_command("vol-bad", "u", "data", "lvm", 1, 4096, None, None),
+            ),
+            (
+                "nfs class",
+                create_volume_command("vol-bad", "u", "data", "nfs", 1, 4096, None, None),
+            ),
+            (
+                "ceph class",
+                create_volume_command("vol-bad", "u", "data", "ceph", 1, 4096, None, None),
+            ),
+            (
+                "iscsi class",
+                create_volume_command("vol-bad", "u", "data", "iscsi", 1, 4096, None, None),
+            ),
+            (
+                "unknown class",
+                create_volume_command("vol-bad", "u", "data", "bogus", 1, 4096, None, None),
+            ),
+            (
+                "zero size",
+                create_volume_command("vol-bad", "u", "data", "local", 1, 0, None, None),
+            ),
+            (
+                "oversized",
+                create_volume_command(
+                    "vol-bad",
+                    "u",
+                    "data",
+                    "local",
+                    1,
+                    MAX_VOLUME_BYTES as u64 + 1,
+                    None,
+                    None,
+                ),
+            ),
+            ("nfs fields on local", with_nfs),
+            (
+                "qcow2 image",
+                create_volume_command(
+                    "vol-bad",
+                    "u",
+                    "data",
+                    "local",
+                    1,
+                    4096,
+                    Some("qcow2"),
+                    None,
+                ),
+            ),
+            (
+                "unknown image",
+                create_volume_command("vol-bad", "u", "data", "local", 1, 4096, Some("vmdk"), None),
+            ),
+        ];
+        for (index, (label, command)) in invalid.into_iter().enumerate() {
+            let key = format!("create-invalid-{index}");
             let error = service
                 .submit(volume_submission(command, &format!("op-{key}"), &key))
                 .expect_err(label);

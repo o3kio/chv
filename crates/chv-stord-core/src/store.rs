@@ -34,6 +34,35 @@ pub struct SnapshotDeleteClaim {
 /// without bound.
 const SNAPSHOT_DELETE_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
+/// Operation-scoped volume mutation kinds stored in the durable claim table.
+pub const VOLUME_MUTATION_CREATE: &str = "create";
+
+/// Result of atomically claiming an operation-scoped volume mutation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VolumeMutationBegin {
+    /// First attempt: the caller must perform and then commit the mutation.
+    Started,
+    /// A prior attempt wrote a pending claim but did not commit. The caller
+    /// must inspect the artifact and finalize or fail closed as ambiguous.
+    Pending,
+    /// The same operation already committed; replay is a success.
+    Committed,
+}
+
+/// Durable replay evidence for an operation-scoped volume mutation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolumeMutationClaim {
+    pub state: VolumeMutationBegin,
+    pub volume_id: String,
+    pub mutation_kind: String,
+    pub parameter_digest: String,
+    pub requested_size_bytes: u64,
+}
+
+/// Committed claims are idempotent replay evidence for a bounded window.
+/// Pending claims are never pruned: they are unresolved crash evidence.
+const VOLUME_MUTATION_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
 impl SessionStore {
     pub fn new(db_path: &Path) -> Result<Self, ChvError> {
         let conn = Connection::open(db_path).map_err(|e| ChvError::Io {
@@ -126,6 +155,27 @@ impl SessionStore {
                 }
             }
         }
+        // Row 1: operation-scoped, crash-safe volume mutations (currently the
+        // Core-managed standalone create/provision path). Keyed by the
+        // operation id; the volume id, mutation kind, canonical parameter
+        // digest, and requested size are bound so an operation id can never be
+        // replayed with different parameters.
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS volume_mutation_claims (
+                operation_id TEXT PRIMARY KEY NOT NULL,
+                volume_id TEXT NOT NULL,
+                mutation_kind TEXT NOT NULL,
+                parameter_digest TEXT NOT NULL,
+                requested_size_bytes INTEGER NOT NULL DEFAULT 0,
+                state TEXT NOT NULL CHECK (state IN ('pending', 'committed')),
+                created_unix_ms INTEGER NOT NULL,
+                updated_unix_ms INTEGER NOT NULL
+            )",
+            [],
+        )
+        .map_err(|e| ChvError::Internal {
+            reason: format!("sqlite volume_mutation_claims init failed: {}", e),
+        })?;
         // #946: `CREATE TABLE IF NOT EXISTS` leaves a DB created before the
         // `backend_class` column untouched. Upgrade it in place so a restarted
         // stord can still repopulate the copy-time class registry.
@@ -532,6 +582,309 @@ impl SessionStore {
             reason: format!("spawn_blocking panicked: {e}"),
         })?
     }
+
+    fn validate_volume_mutation_identity(
+        operation_id: &str,
+        volume_id: &str,
+        mutation_kind: &str,
+        parameter_digest: &str,
+    ) -> Result<(), ChvError> {
+        if operation_id.trim().is_empty()
+            || volume_id.trim().is_empty()
+            || mutation_kind.trim().is_empty()
+            || parameter_digest.trim().is_empty()
+        {
+            return Err(ChvError::InvalidArgument {
+                field: "volume_mutation".to_string(),
+                reason:
+                    "operation_id, volume_id, mutation_kind, and parameter_digest must be non-empty"
+                        .to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Read an existing operation-scoped volume mutation claim without creating
+    /// one. `None` means no claim exists; a claim naming a different
+    /// volume/kind/parameter digest is a conflict, never a reason to mutate.
+    pub async fn probe_volume_mutation(
+        &self,
+        operation_id: &str,
+        volume_id: &str,
+        mutation_kind: &str,
+        parameter_digest: &str,
+    ) -> Result<Option<VolumeMutationClaim>, ChvError> {
+        Self::validate_volume_mutation_identity(
+            operation_id,
+            volume_id,
+            mutation_kind,
+            parameter_digest,
+        )?;
+        let conn = self.conn.clone();
+        let operation_id = operation_id.to_string();
+        let volume_id = volume_id.to_string();
+        let mutation_kind = mutation_kind.to_string();
+        let parameter_digest = parameter_digest.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.blocking_lock();
+            let existing: Option<(String, String, String, i64, String)> = conn
+                .query_row(
+                    "SELECT volume_id, mutation_kind, parameter_digest, requested_size_bytes, \
+                            state FROM volume_mutation_claims WHERE operation_id = ?1",
+                    params![operation_id],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(|e| ChvError::Internal {
+                    reason: format!("sqlite volume mutation probe failed: {e}"),
+                })?;
+            let Some((existing_volume, existing_kind, existing_digest, requested_size, state)) =
+                existing
+            else {
+                return Ok(None);
+            };
+            if existing_volume != volume_id
+                || existing_kind != mutation_kind
+                || existing_digest != parameter_digest
+            {
+                return Err(ChvError::Conflict {
+                    resource: "volume mutation operation".to_string(),
+                    id: format!(
+                        "{operation_id} was claimed for {existing_volume}/{existing_kind} with different parameters"
+                    ),
+                });
+            }
+            let requested_size_bytes = u64::try_from(requested_size).map_err(|_| {
+                ChvError::Internal {
+                    reason: format!(
+                        "volume mutation operation {operation_id} has negative requested_size_bytes {requested_size}"
+                    ),
+                }
+            })?;
+            Ok(Some(VolumeMutationClaim {
+                state: if state == "committed" {
+                    VolumeMutationBegin::Committed
+                } else {
+                    VolumeMutationBegin::Pending
+                },
+                volume_id: existing_volume,
+                mutation_kind: existing_kind,
+                parameter_digest: existing_digest,
+                requested_size_bytes,
+            }))
+        })
+        .await
+        .map_err(|e| ChvError::Internal {
+            reason: format!("spawn_blocking panicked: {e}"),
+        })?
+    }
+
+    /// Atomically begin an operation-scoped volume mutation.
+    ///
+    /// A committed row for the same operation/parameters is idempotent success;
+    /// a mismatched reuse is a conflict; a missing row is inserted as
+    /// `pending` and returns `Started`. The pending row is the crash evidence
+    /// that lets a replay inspect the artifact before committing.
+    pub async fn begin_volume_mutation(
+        &self,
+        operation_id: &str,
+        volume_id: &str,
+        mutation_kind: &str,
+        parameter_digest: &str,
+        requested_size_bytes: u64,
+    ) -> Result<VolumeMutationBegin, ChvError> {
+        Self::validate_volume_mutation_identity(
+            operation_id,
+            volume_id,
+            mutation_kind,
+            parameter_digest,
+        )?;
+        if i64::try_from(requested_size_bytes).is_err() {
+            return Err(ChvError::InvalidArgument {
+                field: "requested_size_bytes".to_string(),
+                reason: "requested_size_bytes overflows i64".to_string(),
+            });
+        }
+        let conn = self.conn.clone();
+        let operation_id = operation_id.to_string();
+        let volume_id = volume_id.to_string();
+        let mutation_kind = mutation_kind.to_string();
+        let parameter_digest = parameter_digest.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.blocking_lock();
+            let tx = conn.unchecked_transaction().map_err(|e| ChvError::Internal {
+                reason: format!("sqlite volume mutation begin failed: {e}"),
+            })?;
+            let existing: Option<(String, String, String, i64, String)> = tx
+                .query_row(
+                    "SELECT volume_id, mutation_kind, parameter_digest, requested_size_bytes, \
+                            state FROM volume_mutation_claims WHERE operation_id = ?1",
+                    params![operation_id],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(|e| ChvError::Internal {
+                    reason: format!("sqlite volume mutation lookup failed: {e}"),
+                })?;
+            let outcome = match existing {
+                Some((existing_volume, existing_kind, existing_digest, existing_size, state)) => {
+                    if existing_volume != volume_id
+                        || existing_kind != mutation_kind
+                        || existing_digest != parameter_digest
+                    {
+                        return Err(ChvError::Conflict {
+                            resource: "volume mutation operation".to_string(),
+                            id: format!(
+                                "{operation_id} already names {existing_volume}/{existing_kind} with different parameters"
+                            ),
+                        });
+                    }
+                    if existing_size != requested_size_bytes as i64 {
+                        return Err(ChvError::Conflict {
+                            resource: "volume mutation operation".to_string(),
+                            id: format!(
+                                "{operation_id} was claimed with requested_size_bytes {existing_size}, not {requested_size_bytes}"
+                            ),
+                        });
+                    }
+                    if state == "committed" {
+                        VolumeMutationBegin::Committed
+                    } else {
+                        VolumeMutationBegin::Pending
+                    }
+                }
+                None => {
+                    let now = chv_common::now_unix_ms();
+                    tx.execute(
+                        "DELETE FROM volume_mutation_claims \
+                         WHERE state = 'committed' AND updated_unix_ms < ?1",
+                        params![now.saturating_sub(VOLUME_MUTATION_RETENTION_MS)],
+                    )
+                    .map_err(|e| ChvError::Internal {
+                        reason: format!("sqlite volume mutation prune failed: {e}"),
+                    })?;
+                    tx.execute(
+                        "INSERT INTO volume_mutation_claims \
+                         (operation_id, volume_id, mutation_kind, parameter_digest, \
+                          requested_size_bytes, state, created_unix_ms, updated_unix_ms) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?6)",
+                        params![
+                            operation_id,
+                            volume_id,
+                            mutation_kind,
+                            parameter_digest,
+                            requested_size_bytes as i64,
+                            now
+                        ],
+                    )
+                    .map_err(|e| ChvError::Internal {
+                        reason: format!("sqlite volume mutation insert failed: {e}"),
+                    })?;
+                    VolumeMutationBegin::Started
+                }
+            };
+            tx.commit().map_err(|e| ChvError::Internal {
+                reason: format!("sqlite volume mutation begin commit failed: {e}"),
+            })?;
+            Ok(outcome)
+        })
+        .await
+        .map_err(|e| ChvError::Internal {
+            reason: format!("spawn_blocking panicked: {e}"),
+        })?
+    }
+
+    /// Release a pending claim after `provision` returned a reported error.
+    /// Any artifact left behind is still refused by the handler's first-attempt
+    /// absence check, so a failed provision can never be replayed into a
+    /// committed success. Committed claims are never removed.
+    pub async fn abort_volume_mutation(&self, operation_id: &str) -> Result<(), ChvError> {
+        let conn = self.conn.clone();
+        let operation_id = operation_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.blocking_lock();
+            let removed = conn
+                .execute(
+                    "DELETE FROM volume_mutation_claims WHERE operation_id = ?1 AND state = 'pending'",
+                    params![operation_id],
+                )
+                .map_err(|e| ChvError::Internal {
+                    reason: format!("sqlite volume mutation abort failed: {e}"),
+                })?;
+            if removed != 1 {
+                return Err(ChvError::Conflict {
+                    resource: "volume mutation operation".to_string(),
+                    id: format!("{operation_id} has no pending claim to abort"),
+                });
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| ChvError::Internal {
+            reason: format!("spawn_blocking panicked: {e}"),
+        })?
+    }
+
+    /// Record the committed side effect for an operation-scoped volume
+    /// mutation. Only a pending claim can transition; committed or missing is
+    /// a fail-closed conflict.
+    pub async fn commit_volume_mutation(&self, operation_id: &str) -> Result<(), ChvError> {
+        let conn = self.conn.clone();
+        let operation_id = operation_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            let conn = conn.blocking_lock();
+            let now = chv_common::now_unix_ms();
+            let updated = conn
+                .execute(
+                    "UPDATE volume_mutation_claims SET state = 'committed', updated_unix_ms = ?2 \
+                     WHERE operation_id = ?1 AND state = 'pending'",
+                    params![operation_id, now],
+                )
+                .map_err(|e| ChvError::Internal {
+                    reason: format!("sqlite volume mutation commit failed: {e}"),
+                })?;
+            if updated != 1 {
+                let state: Option<String> = conn
+                    .query_row(
+                        "SELECT state FROM volume_mutation_claims WHERE operation_id = ?1",
+                        params![operation_id],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| ChvError::Internal {
+                        reason: format!("sqlite volume mutation commit recheck failed: {e}"),
+                    })?;
+                return Err(ChvError::Conflict {
+                    resource: "volume mutation operation".to_string(),
+                    id: format!(
+                        "{operation_id} cannot transition to committed from state {}",
+                        state.as_deref().unwrap_or("<missing>")
+                    ),
+                });
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| ChvError::Internal {
+            reason: format!("spawn_blocking panicked: {e}"),
+        })?
+    }
 }
 
 #[cfg(test)]
@@ -803,6 +1156,122 @@ mod tests {
                 .await
                 .unwrap(),
             SnapshotDeleteBegin::Started
+        );
+    }
+
+    #[tokio::test]
+    async fn volume_mutation_claim_lifecycle_and_parameter_binding() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(&dir.path().join("stord.db")).unwrap();
+        assert_eq!(
+            store
+                .probe_volume_mutation("op-create", "vol-1", "create", "digest-a")
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .begin_volume_mutation("op-create", "vol-1", "create", "digest-a", 4096)
+                .await
+                .unwrap(),
+            VolumeMutationBegin::Started
+        );
+        assert_eq!(
+            store
+                .begin_volume_mutation("op-create", "vol-1", "create", "digest-a", 4096)
+                .await
+                .unwrap(),
+            VolumeMutationBegin::Pending,
+            "a retry before commit observes Pending"
+        );
+        assert!(matches!(
+            store
+                .probe_volume_mutation("op-create", "vol-1", "create", "digest-b")
+                .await,
+            Err(ChvError::Conflict { .. })
+        ));
+        assert!(matches!(
+            store
+                .begin_volume_mutation("op-create", "vol-2", "create", "digest-a", 4096)
+                .await,
+            Err(ChvError::Conflict { .. })
+        ));
+        assert!(matches!(
+            store
+                .begin_volume_mutation("op-create", "vol-1", "create", "digest-a", 8192)
+                .await,
+            Err(ChvError::Conflict { .. })
+        ));
+        store.commit_volume_mutation("op-create").await.unwrap();
+        let claim = store
+            .probe_volume_mutation("op-create", "vol-1", "create", "digest-a")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.state, VolumeMutationBegin::Committed);
+        assert_eq!(claim.requested_size_bytes, 4096);
+        assert_eq!(
+            store
+                .begin_volume_mutation("op-create", "vol-1", "create", "digest-a", 4096)
+                .await
+                .unwrap(),
+            VolumeMutationBegin::Committed
+        );
+        assert!(matches!(
+            store.commit_volume_mutation("op-create").await,
+            Err(ChvError::Conflict { .. })
+        ));
+        assert!(matches!(
+            store.commit_volume_mutation("op-missing").await,
+            Err(ChvError::Conflict { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn volume_mutation_begin_prunes_only_expired_committed_claims() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(&dir.path().join("stord.db")).unwrap();
+        store
+            .begin_volume_mutation("op-old-committed", "vol-1", "create", "digest-a", 1)
+            .await
+            .unwrap();
+        store
+            .commit_volume_mutation("op-old-committed")
+            .await
+            .unwrap();
+        store
+            .begin_volume_mutation("op-old-pending", "vol-1", "create", "digest-b", 1)
+            .await
+            .unwrap();
+        let cutoff = chv_common::now_unix_ms() - VOLUME_MUTATION_RETENTION_MS - 1_000;
+        {
+            let conn = store.conn.lock().await;
+            conn.execute(
+                "UPDATE volume_mutation_claims SET updated_unix_ms = ?1 \
+                 WHERE operation_id IN ('op-old-committed', 'op-old-pending')",
+                params![cutoff],
+            )
+            .unwrap();
+        }
+        store
+            .begin_volume_mutation("op-new", "vol-1", "create", "digest-c", 1)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .probe_volume_mutation("op-old-committed", "vol-1", "create", "digest-a")
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            store
+                .probe_volume_mutation("op-old-pending", "vol-1", "create", "digest-b")
+                .await
+                .unwrap()
+                .map(|claim| claim.state),
+            Some(VolumeMutationBegin::Pending)
         );
     }
 }

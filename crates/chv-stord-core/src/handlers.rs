@@ -9,6 +9,7 @@ use chv_errors::{ChvError, ErrorCode};
 use chv_observability::{operation_span, Metrics};
 use chv_stord_api::chv_stord_api as proto;
 use chv_stord_backends::StorageBackend;
+use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use std::time::Duration;
 use tonic::{Request, Response, Status};
@@ -267,6 +268,154 @@ impl<B: StorageBackend> StorageServiceImpl<B> {
                 tracing::error!(error = %e, "failed to remove session from SQLite");
             }
         }
+    }
+
+    fn create_volume_error_response(
+        volume_id: &str,
+        error: ChvError,
+    ) -> proto::CreateVolumeResponse {
+        proto::CreateVolumeResponse {
+            result: Some(error.to_proto_result()),
+            volume_id: volume_id.to_string(),
+            export_kind: String::new(),
+            export_path: String::new(),
+            size_bytes: 0,
+        }
+    }
+
+    fn create_volume_ok_response(
+        volume_id: String,
+        export_kind: String,
+        export_path: String,
+        size_bytes: u64,
+    ) -> proto::CreateVolumeResponse {
+        proto::CreateVolumeResponse {
+            result: Some(Self::ok_result()),
+            volume_id,
+            export_kind,
+            export_path,
+            size_bytes,
+        }
+    }
+
+    /// Canonical parameter digest binding an operation-scoped create claim to
+    /// the exact volume id, backend class, locator, options, and size.
+    fn create_volume_parameter_digest(
+        volume_id: &str,
+        locator: &BackendLocator,
+        size_bytes: u64,
+    ) -> String {
+        fn feed(hasher: &mut Sha256, bytes: &[u8]) {
+            hasher.update((bytes.len() as u64).to_le_bytes());
+            hasher.update(bytes);
+        }
+        let mut hasher = Sha256::new();
+        feed(&mut hasher, b"create");
+        feed(&mut hasher, volume_id.as_bytes());
+        feed(&mut hasher, locator.backend_class.as_bytes());
+        feed(&mut hasher, locator.locator.as_bytes());
+        feed(&mut hasher, &size_bytes.to_le_bytes());
+        let mut options: Vec<_> = locator.options.iter().collect();
+        options.sort_by_key(|(left, _)| *left);
+        for (key, value) in options {
+            feed(&mut hasher, key.as_bytes());
+            feed(&mut hasher, value.as_bytes());
+        }
+        let digest = hasher.finalize();
+        let mut out = String::with_capacity(digest.len() * 2);
+        for byte in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{byte:02x}");
+        }
+        out
+    }
+
+    fn create_volume_export_path(&self, locator: &str) -> String {
+        let path = std::path::Path::new(locator);
+        if path.is_absolute() {
+            locator.to_string()
+        } else {
+            self.runtime_dir.join(path).to_string_lossy().into_owned()
+        }
+    }
+
+    fn validate_core_create_locator(
+        volume_id: &str,
+        locator: &BackendLocator,
+        size_bytes: u64,
+    ) -> Result<(), ChvError> {
+        if size_bytes == 0
+            || size_bytes > chv_hypervisor_api::resources::MAX_VOLUME_BYTES as u64
+            || i64::try_from(size_bytes).is_err()
+        {
+            return Err(ChvError::InvalidArgument {
+                field: "size_bytes".to_string(),
+                reason: format!(
+                    "size_bytes must be between 1 and {} bytes",
+                    chv_hypervisor_api::resources::MAX_VOLUME_BYTES
+                ),
+            });
+        }
+        if locator.backend_class != "local" {
+            return Err(ChvError::InvalidArgument {
+                field: "backend.backend_class".to_string(),
+                reason: format!(
+                    "core-managed volume create only qualifies backend class local, got '{}'",
+                    locator.backend_class
+                ),
+            });
+        }
+        let expected_locator = format!("{volume_id}.img");
+        if locator.locator != expected_locator {
+            return Err(ChvError::InvalidArgument {
+                field: "backend.locator".to_string(),
+                reason: format!(
+                    "core-managed local volume create requires canonical locator '{expected_locator}', got '{}'",
+                    locator.locator
+                ),
+            });
+        }
+        for key in locator.options.keys() {
+            if key.contains("nfs") {
+                return Err(ChvError::InvalidArgument {
+                    field: key.clone(),
+                    reason: "local volume create must not carry NFS export fields".to_string(),
+                });
+            }
+            if !matches!(key.as_str(), "image_type" | "migratable") {
+                return Err(ChvError::InvalidArgument {
+                    field: key.clone(),
+                    reason: format!(
+                        "core-managed local volume create does not accept option '{key}' (only image_type and migratable)"
+                    ),
+                });
+            }
+        }
+        let image_type = match locator.options.get("image_type").map(|raw| raw.trim()) {
+            None => "raw",
+            Some(raw) => chv_hypervisor_api::resources::normalize_declared_image_type(raw)
+                .map_err(|reason| ChvError::InvalidArgument {
+                    field: "image_type".to_string(),
+                    reason,
+                })?,
+        };
+        if image_type != "raw" {
+            return Err(ChvError::InvalidArgument {
+                field: "image_type".to_string(),
+                reason: "core-managed local volume create only provisions raw artifacts; declared qcow2 has no existing file and stord has no qcow2 writer"
+                    .to_string(),
+            });
+        }
+        match locator.options.get("migratable").map(|raw| raw.trim()) {
+            None | Some("true") | Some("false") => {}
+            Some(_) => {
+                return Err(ChvError::InvalidArgument {
+                    field: "migratable".to_string(),
+                    reason: "migratable must be 'true' or 'false'".to_string(),
+                })
+            }
+        }
+        Ok(())
     }
 
     fn map_backend_locator(b: Option<proto::BackendLocator>) -> Result<BackendLocator, ChvError> {
@@ -651,7 +800,7 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             .unwrap_or_else(|| operation_span(""));
         // Serialize session creation/removal/retargeting with Core-managed
         // destructive snapshot deletion's detached check-and-delete window
-        // for this volume only.
+        // and operation-scoped create/provision for this volume only.
         let _mutation_guard = self.sessions.mutation_guard(&req.volume_id).await;
 
         if req.volume_id.is_empty() {
@@ -858,6 +1007,351 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
         }))
     }
 
+    /// Row 1: operation-scoped standalone volume provision.
+    ///
+    /// Provisions the local carrier and commits a durable operation claim
+    /// without creating any stord session, handle, or lease. Non-local classes
+    /// are refused before any claim/artifact mutation. A committed replay is
+    /// authoritative success; a pending replay probes the artifact and only
+    /// commits on exact existence + expected size, failing closed when absent,
+    /// ambiguous, or mismatched.
+    async fn create_volume(
+        &self,
+        request: Request<proto::CreateVolumeRequest>,
+    ) -> Result<Response<proto::CreateVolumeResponse>, Status> {
+        self.metrics.increment_counter("stord_create_volume_total");
+        let req = request.into_inner();
+        let _span = req
+            .meta
+            .as_ref()
+            .map(|m| operation_span(&m.operation_id))
+            .unwrap_or_else(|| operation_span(""));
+
+        if !chv_common::is_safe_id(&req.volume_id) {
+            let e = ChvError::InvalidArgument {
+                field: "volume_id".to_string(),
+                reason: format!(
+                    "'{}' is not a safe id (must be a single path component)",
+                    req.volume_id
+                ),
+            };
+            return Ok(Response::new(Self::create_volume_error_response(
+                &req.volume_id,
+                e,
+            )));
+        }
+        // Hold the per-volume mutation gate across validation, durable claim,
+        // backend provisioning, and commit. Every session mutator and
+        // snapshot/clone/destroy path takes the same gate, so a create cannot
+        // interleave with attach/detach/open/snapshot/destroy on this volume.
+        let _mutation_guard = self.sessions.mutation_guard(&req.volume_id).await;
+
+        let operation_id = match req
+            .meta
+            .as_ref()
+            .map(|meta| meta.operation_id.trim())
+            .filter(|id| !id.is_empty())
+        {
+            Some(id) => id.to_string(),
+            None => {
+                let e = ChvError::InvalidArgument {
+                    field: "meta.operation_id".to_string(),
+                    reason: "Core volume create requires a non-empty operation_id for durable idempotency"
+                        .to_string(),
+                };
+                return Ok(Response::new(Self::create_volume_error_response(
+                    &req.volume_id,
+                    e,
+                )));
+            }
+        };
+
+        let locator = match Self::map_backend_locator(req.backend.clone()) {
+            Ok(locator) => locator,
+            Err(error) => {
+                return Ok(Response::new(Self::create_volume_error_response(
+                    &req.volume_id,
+                    error,
+                )))
+            }
+        };
+        if let Err(error) = self.check_allowlist(&locator.backend_class) {
+            return Ok(Response::new(Self::create_volume_error_response(
+                &req.volume_id,
+                error,
+            )));
+        }
+        if let Err(error) =
+            Self::validate_core_create_locator(&req.volume_id, &locator, req.size_bytes)
+        {
+            return Ok(Response::new(Self::create_volume_error_response(
+                &req.volume_id,
+                error,
+            )));
+        }
+        if let Err(error) = self.check_path_allowlist(&locator.locator) {
+            return Ok(Response::new(Self::create_volume_error_response(
+                &req.volume_id,
+                error,
+            )));
+        }
+        if !self.backend.supports_provision("local") {
+            let e = ChvError::Unimplemented {
+                reason: format!(
+                    "backend {} cannot provision local volumes",
+                    self.backend.backend_id()
+                ),
+            };
+            return Ok(Response::new(Self::create_volume_error_response(
+                &req.volume_id,
+                e,
+            )));
+        }
+
+        let store = self.store.as_ref().ok_or_else(|| {
+            Status::failed_precondition(
+                "Core volume create requires durable stord operation storage",
+            )
+        })?;
+        let parameter_digest =
+            Self::create_volume_parameter_digest(&req.volume_id, &locator, req.size_bytes);
+        let export_path = self.create_volume_export_path(&locator.locator);
+
+        // Committed replay is authoritative success before consulting mutable
+        // session/artifact state. Parameter mismatch is a typed conflict.
+        let prior = match store
+            .probe_volume_mutation(
+                &operation_id,
+                &req.volume_id,
+                crate::store::VOLUME_MUTATION_CREATE,
+                &parameter_digest,
+            )
+            .await
+        {
+            Ok(claim) => claim,
+            Err(error) => {
+                return Ok(Response::new(Self::create_volume_error_response(
+                    &req.volume_id,
+                    error,
+                )))
+            }
+        };
+        let mut pending_expected_size = None;
+        if let Some(claim) = prior {
+            if claim.state == crate::store::VolumeMutationBegin::Committed {
+                return Ok(Response::new(Self::create_volume_ok_response(
+                    req.volume_id.clone(),
+                    "raw".to_string(),
+                    export_path.clone(),
+                    req.size_bytes,
+                )));
+            }
+            pending_expected_size = Some(claim.requested_size_bytes);
+        }
+
+        if pending_expected_size.is_none() {
+            // First attempt: prove absence before writing the durable claim or
+            // touching the backend.
+            let stat = match self.backend.stat_artifact(&req.volume_id, &locator).await {
+                Ok(stat) => stat,
+                Err(error) => {
+                    return Ok(Response::new(Self::create_volume_error_response(
+                        &req.volume_id,
+                        error,
+                    )))
+                }
+            };
+            if stat.exists {
+                let e = ChvError::AlreadyExists {
+                    resource: "volume carrier".to_string(),
+                    id: format!("{}.img", req.volume_id),
+                };
+                return Ok(Response::new(Self::create_volume_error_response(
+                    &req.volume_id,
+                    e,
+                )));
+            }
+            if stat.part_in_flight {
+                let e = ChvError::Conflict {
+                    resource: "volume carrier".to_string(),
+                    id: format!("{}.img has an in-flight publish temp", req.volume_id),
+                };
+                return Ok(Response::new(Self::create_volume_error_response(
+                    &req.volume_id,
+                    e,
+                )));
+            }
+            if self
+                .sessions
+                .list()
+                .iter()
+                .any(|session| session.volume_id == req.volume_id)
+            {
+                let e = ChvError::VolumeInUse {
+                    volume_id: req.volume_id.clone(),
+                    reason: "an open stord session exists; standalone create requires an unattached volume"
+                        .to_string(),
+                };
+                return Ok(Response::new(Self::create_volume_error_response(
+                    &req.volume_id,
+                    e,
+                )));
+            }
+            match store
+                .begin_volume_mutation(
+                    &operation_id,
+                    &req.volume_id,
+                    crate::store::VOLUME_MUTATION_CREATE,
+                    &parameter_digest,
+                    req.size_bytes,
+                )
+                .await
+            {
+                Ok(crate::store::VolumeMutationBegin::Started) => {}
+                Ok(crate::store::VolumeMutationBegin::Committed) => {
+                    return Ok(Response::new(Self::create_volume_ok_response(
+                        req.volume_id.clone(),
+                        "raw".to_string(),
+                        export_path.clone(),
+                        req.size_bytes,
+                    )))
+                }
+                Ok(crate::store::VolumeMutationBegin::Pending) => {
+                    pending_expected_size = Some(req.size_bytes);
+                }
+                Err(error) => {
+                    return Ok(Response::new(Self::create_volume_error_response(
+                        &req.volume_id,
+                        error,
+                    )))
+                }
+            }
+        }
+
+        if let Some(expected_size) = pending_expected_size {
+            // Pending crash recovery: probe the carrier. Absent, in-flight,
+            // non-exact size, or any concurrent session is ambiguous and fails
+            // closed rather than re-provisioning or claiming success.
+            if self
+                .sessions
+                .list()
+                .iter()
+                .any(|session| session.volume_id == req.volume_id)
+            {
+                let e = ChvError::VolumeInUse {
+                    volume_id: req.volume_id.clone(),
+                    reason: "an open stord session exists while reconciling a pending create claim"
+                        .to_string(),
+                };
+                return Ok(Response::new(Self::create_volume_error_response(
+                    &req.volume_id,
+                    e,
+                )));
+            }
+            let stat = match self.backend.stat_artifact(&req.volume_id, &locator).await {
+                Ok(stat) => stat,
+                Err(error) => {
+                    return Ok(Response::new(Self::create_volume_error_response(
+                        &req.volume_id,
+                        error,
+                    )))
+                }
+            };
+            if !stat.exists {
+                let e = ChvError::Conflict {
+                    resource: "volume create operation".to_string(),
+                    id: format!(
+                        "{operation_id} is pending but the carrier for {} is absent; refusing to guess whether provisioning ran",
+                        req.volume_id
+                    ),
+                };
+                return Ok(Response::new(Self::create_volume_error_response(
+                    &req.volume_id,
+                    e,
+                )));
+            }
+            if stat.part_in_flight {
+                let e = ChvError::Conflict {
+                    resource: "volume create operation".to_string(),
+                    id: format!(
+                        "{operation_id} is pending and an in-flight publish temp exists for {}",
+                        req.volume_id
+                    ),
+                };
+                return Ok(Response::new(Self::create_volume_error_response(
+                    &req.volume_id,
+                    e,
+                )));
+            }
+            if stat.size_bytes != expected_size || stat.size_bytes != req.size_bytes {
+                let e = ChvError::Conflict {
+                    resource: "volume create operation".to_string(),
+                    id: format!(
+                        "{operation_id} expected size {expected_size} (request {}), found carrier size {} for {}",
+                        req.size_bytes, stat.size_bytes, req.volume_id
+                    ),
+                };
+                return Ok(Response::new(Self::create_volume_error_response(
+                    &req.volume_id,
+                    e,
+                )));
+            }
+            if let Err(error) = store.commit_volume_mutation(&operation_id).await {
+                return Ok(Response::new(Self::create_volume_error_response(
+                    &req.volume_id,
+                    error,
+                )));
+            }
+            return Ok(Response::new(Self::create_volume_ok_response(
+                req.volume_id.clone(),
+                "raw".to_string(),
+                export_path,
+                req.size_bytes,
+            )));
+        }
+
+        let export = match self
+            .backend
+            .provision(&req.volume_id, &locator, req.size_bytes)
+            .await
+        {
+            Ok(export) => export,
+            Err(error) => {
+                // Provision returned a reported failure (not a cancelled
+                // future), so release the pending claim. If a backend error
+                // left an artifact behind despite failing, a same-operation
+                // replay hits the first-attempt absence check and refuses
+                // AlreadyExists rather than promoting the failed operation to
+                // success; if no artifact remains, a retry can provision.
+                if let Err(abort_error) = store.abort_volume_mutation(&operation_id).await {
+                    tracing::warn!(
+                        operation_id = %operation_id,
+                        error = %abort_error,
+                        "failed to release create claim after provision failure"
+                    );
+                }
+                return Ok(Response::new(Self::create_volume_error_response(
+                    &req.volume_id,
+                    error,
+                )));
+            }
+        };
+        if let Err(error) = store.commit_volume_mutation(&operation_id).await {
+            // The artifact exists and the pending claim remains; replay probes
+            // exact existence/size and finalizes instead of provisioning twice.
+            return Ok(Response::new(Self::create_volume_error_response(
+                &req.volume_id,
+                error,
+            )));
+        }
+        Ok(Response::new(Self::create_volume_ok_response(
+            req.volume_id.clone(),
+            export.export_kind,
+            export.export_path,
+            req.size_bytes,
+        )))
+    }
+
     /// Close an open volume handle. This **never** releases lease authority:
     /// the export witness (and the CP `volume_lease` row) survive a close, so
     /// a later open is still fenced against the committed epoch. Detach and
@@ -875,7 +1369,7 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             .unwrap_or_else(|| operation_span(""));
         // Serialize session creation/removal/retargeting with Core-managed
         // destructive snapshot deletion's detached check-and-delete window
-        // for this volume only.
+        // and operation-scoped create/provision for this volume only.
         let _mutation_guard = self.sessions.mutation_guard(&req.volume_id).await;
 
         if let Some(s) = self.sessions.get(&req.volume_id, &req.attachment_handle) {
@@ -1058,7 +1552,7 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             .unwrap_or_else(|| operation_span(""));
         // Serialize session creation/removal/retargeting with Core-managed
         // destructive snapshot deletion's detached check-and-delete window
-        // for this volume only.
+        // and operation-scoped create/provision for this volume only.
         let _mutation_guard = self.sessions.mutation_guard(&req.volume_id).await;
 
         if self
@@ -1165,7 +1659,7 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             .unwrap_or_else(|| operation_span(""));
         // Serialize session creation/removal/retargeting with Core-managed
         // destructive snapshot deletion's detached check-and-delete window
-        // for this volume only.
+        // and operation-scoped create/provision for this volume only.
         let _mutation_guard = self.sessions.mutation_guard(&req.volume_id).await;
 
         // TODO: add a secondary index or find_by_volume_and_vm method if this becomes a hot path.
@@ -1237,6 +1731,7 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             .as_ref()
             .map(|m| operation_span(&m.operation_id))
             .unwrap_or_else(|| operation_span(""));
+        let _mutation_guard = self.sessions.mutation_guard(&req.volume_id).await;
 
         if req.new_size_bytes == 0 {
             return Ok(Response::new(
@@ -1282,10 +1777,10 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             .as_ref()
             .map(|m| operation_span(&m.operation_id))
             .unwrap_or_else(|| operation_span(""));
-
         // Serialize snapshot artifact publication with Core-managed verified
-        // deletion and session mutation for this volume. Other volumes keep
-        // progressing while a large snapshot copy runs.
+        // deletion, operation-scoped create/provision, and session mutation
+        // for this volume. Other volumes keep progressing while a large
+        // snapshot copy runs.
         let _mutation_guard = self.sessions.mutation_guard(&req.volume_id).await;
         let sessions = self.sessions.list();
         let session = sessions.into_iter().find(|s| s.volume_id == req.volume_id);
@@ -1341,10 +1836,10 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             .as_ref()
             .map(|m| operation_span(&m.operation_id))
             .unwrap_or_else(|| operation_span(""));
-
-        // Serialize clone publication with Core-managed verified deletion and
-        // session mutation for the source volume. Other volumes keep
-        // progressing while a large clone copy runs.
+        // Serialize clone publication with Core-managed verified deletion,
+        // operation-scoped create/provision, and session mutation for the
+        // source volume. Other volumes keep progressing while a large clone
+        // copy runs.
         let _mutation_guard = self.sessions.mutation_guard(&req.volume_id).await;
         let sessions = self.sessions.list();
         let session = sessions.into_iter().find(|s| s.volume_id == req.volume_id);
@@ -1401,10 +1896,10 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             .as_ref()
             .map(|m| operation_span(&m.operation_id))
             .unwrap_or_else(|| operation_span(""));
-
-        // Serialize restore's snapshot read with Core-managed deletion and
-        // session mutation for this volume. Other volumes keep progressing
-        // while a large restore copy runs.
+        // Serialize restore's snapshot read with Core-managed deletion,
+        // operation-scoped create/provision, and session mutation for this
+        // volume. Other volumes keep progressing while a large restore copy
+        // runs.
         let _mutation_guard = self.sessions.mutation_guard(&req.volume_id).await;
         let sessions = self.sessions.list();
         let session = sessions.into_iter().find(|s| s.volume_id == req.volume_id);
@@ -1449,7 +1944,6 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             .as_ref()
             .map(|m| operation_span(&m.operation_id))
             .unwrap_or_else(|| operation_span(""));
-
         if let Err(e) = Self::validate_snapshot_or_clone_name(&req.volume_id, "volume_id") {
             return Ok(Response::new(e.to_proto_result()));
         }
@@ -1458,10 +1952,10 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
         }
 
         // Hold this volume's session-mutation gate across both the legacy and
-        // Core destructive paths: open, close, attach, detach, and snapshot
-        // publication for the volume take the same gate, so a session cannot
-        // appear or a same-name snapshot be republished mid-delete. Other
-        // volumes remain independent.
+        // Core destructive paths: open, close, attach, detach, create/provision
+        // and snapshot publication for the volume take the same gate, so a
+        // session cannot appear or a same-name snapshot be republished
+        // mid-delete. Other volumes remain independent.
         let _mutation_guard = self.sessions.mutation_guard(&req.volume_id).await;
 
         if !req.require_detached && !req.require_exists {
@@ -1801,6 +2295,7 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
             .as_ref()
             .map(|m| operation_span(&m.operation_id))
             .unwrap_or_else(|| operation_span(""));
+        let _mutation_guard = self.sessions.mutation_guard(&req.volume_id).await;
 
         if req.volume_id.is_empty() {
             return Ok(Response::new(
@@ -1917,6 +2412,7 @@ impl<B: StorageBackend> proto::storage_service_server::StorageService for Storag
         self.metrics.increment_counter("stord_stat_volume_total");
         let req = request.into_inner();
         let _span = operation_span(&req.volume_id);
+        let _mutation_guard = self.sessions.mutation_guard(&req.volume_id).await;
 
         let failure = |error: ChvError| {
             Response::new(proto::StatVolumeResponse {
@@ -4455,11 +4951,21 @@ mod tests {
     #[derive(Default)]
     struct WitnessMockBackend {
         opens: AtomicUsize,
+        provision_calls: AtomicUsize,
+        /// When set, this mock advertises local provisioning and deliberately
+        /// writes an exact-sized carrier before returning a typed failure.
+        provision_failure_dir: Option<std::path::PathBuf>,
+        provision_failure_leave_artifact: bool,
+        provision_failure_resource_exhausted: bool,
     }
 
     impl WitnessMockBackend {
         fn opens(&self) -> usize {
             self.opens.load(Ordering::SeqCst)
+        }
+
+        fn provision_calls(&self) -> usize {
+            self.provision_calls.load(Ordering::SeqCst)
         }
     }
 
@@ -4616,6 +5122,849 @@ mod tests {
         ) -> Result<chv_stord_backends::VolumeExport, ChvError> {
             panic!("not needed for witness handler tests")
         }
+
+        fn supports_provision(&self, backend_class: &str) -> bool {
+            self.provision_failure_dir.is_some() && backend_class == "local"
+        }
+
+        async fn provision(
+            &self,
+            _volume_id: &str,
+            locator: &BackendLocator,
+            size_bytes: u64,
+        ) -> Result<chv_stord_backends::VolumeExport, ChvError> {
+            self.provision_calls.fetch_add(1, Ordering::SeqCst);
+            let Some(dir) = &self.provision_failure_dir else {
+                return Err(ChvError::InvalidArgument {
+                    field: "backend_class".to_string(),
+                    reason: "mock provisioning is not enabled".to_string(),
+                });
+            };
+            if self.provision_failure_leave_artifact {
+                let path = dir.join(&locator.locator);
+                std::fs::write(&path, vec![0u8; size_bytes as usize]).map_err(|error| {
+                    ChvError::BackendUnavailable {
+                        backend: "local".to_string(),
+                        reason: format!("failed to write mock carrier: {error}"),
+                    }
+                })?;
+            }
+            if self.provision_failure_resource_exhausted {
+                Err(ChvError::ResourceExhausted {
+                    reason: "injected pre-side-effect capacity refusal".to_string(),
+                })
+            } else {
+                Err(ChvError::BackendUnavailable {
+                    backend: "local".to_string(),
+                    reason: "injected provision failure after writing carrier".to_string(),
+                })
+            }
+        }
+
+        fn supports_artifact_stat(&self, backend_class: &str) -> bool {
+            backend_class == "local" && self.provision_failure_dir.is_some()
+        }
+
+        async fn stat_artifact(
+            &self,
+            _volume_id: &str,
+            locator: &BackendLocator,
+        ) -> Result<chv_stord_backends::r#trait::ArtifactStat, ChvError> {
+            let Some(dir) = &self.provision_failure_dir else {
+                return Err(ChvError::InvalidArgument {
+                    field: "backend_class".to_string(),
+                    reason: "mock artifact stat is not enabled".to_string(),
+                });
+            };
+            let path = dir.join(&locator.locator);
+            match std::fs::metadata(&path) {
+                Ok(meta) if meta.is_file() => Ok(chv_stord_backends::r#trait::ArtifactStat {
+                    exists: true,
+                    part_in_flight: false,
+                    size_bytes: meta.len(),
+                }),
+                Ok(_) => Ok(chv_stord_backends::r#trait::ArtifactStat {
+                    exists: false,
+                    part_in_flight: false,
+                    size_bytes: 0,
+                }),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    Ok(chv_stord_backends::r#trait::ArtifactStat {
+                        exists: false,
+                        part_in_flight: false,
+                        size_bytes: 0,
+                    })
+                }
+                Err(error) => Err(ChvError::BackendUnavailable {
+                    backend: "local".to_string(),
+                    reason: format!("failed to stat mock carrier {}: {error}", path.display()),
+                }),
+            }
+        }
+    }
+
+    fn create_volume_request(
+        operation_id: &str,
+        volume_id: &str,
+        backend_class: &str,
+        locator: &str,
+        size_bytes: u64,
+        options: &[(&str, &str)],
+    ) -> proto::CreateVolumeRequest {
+        proto::CreateVolumeRequest {
+            meta: Some(proto::Meta {
+                operation_id: operation_id.to_string(),
+                request_unix_ms: 0,
+            }),
+            volume_id: volume_id.to_string(),
+            backend: Some(proto::BackendLocator {
+                backend_class: backend_class.to_string(),
+                locator: locator.to_string(),
+                options: options
+                    .iter()
+                    .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+                    .collect(),
+            }),
+            size_bytes,
+        }
+    }
+
+    fn make_service_with_store(
+        runtime_dir: &std::path::Path,
+        allowlist: Vec<String>,
+        store: crate::store::SessionStore,
+    ) -> StorageServiceImpl<LocalFileBackend> {
+        let mut svc = make_service(runtime_dir, vec![runtime_dir.to_path_buf()]);
+        svc.backend_allowlist = allowlist;
+        svc.set_store(store);
+        svc
+    }
+
+    fn claim_count(db_path: &std::path::Path) -> i64 {
+        let conn = rusqlite::Connection::open(db_path).unwrap();
+        conn.query_row("SELECT COUNT(*) FROM volume_mutation_claims", [], |row| {
+            row.get(0)
+        })
+        .unwrap()
+    }
+
+    fn create_digest(volume_id: &str, options: &[(&str, &str)], size_bytes: u64) -> String {
+        let locator = BackendLocator {
+            backend_class: "local".to_string(),
+            locator: format!("{volume_id}.img"),
+            options: options
+                .iter()
+                .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+                .collect(),
+        };
+        StorageServiceImpl::<LocalFileBackend>::create_volume_parameter_digest(
+            volume_id, &locator, size_bytes,
+        )
+    }
+
+    #[tokio::test]
+    async fn create_volume_provisions_raw_carrier_without_session_and_replays_committed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("stord.db");
+        let store = crate::store::SessionStore::new(&db_path).unwrap();
+        let svc = make_service_with_store(dir.path(), vec!["local".to_string()], store);
+        let options = [("image_type", "raw"), ("migratable", "true")];
+        let req = create_volume_request(
+            "op-create-1",
+            "vol-create",
+            "local",
+            "vol-create.img",
+            4096,
+            &options,
+        );
+        let resp =
+            proto::storage_service_server::StorageService::create_volume(&svc, Request::new(req))
+                .await
+                .unwrap()
+                .into_inner();
+        let (status, code, summary) = result_fields(resp.result.as_ref().unwrap());
+        assert_eq!(status, "OK", "{code} {summary}");
+        assert_eq!(resp.volume_id, "vol-create");
+        assert_eq!(resp.export_kind, "raw");
+        assert_eq!(resp.size_bytes, 4096);
+        assert_eq!(
+            resp.export_path,
+            dir.path().join("vol-create.img").to_string_lossy()
+        );
+        let path = dir.path().join("vol-create.img");
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 4096);
+        assert!(
+            svc.sessions().list().is_empty(),
+            "standalone provision must leave no open session/handle"
+        );
+        assert!(
+            !dir.path().join(".chv").exists(),
+            "local provision must leave no lease/witness state"
+        );
+        assert_eq!(claim_count(&db_path), 1);
+
+        // Committed replay is authoritative success without rewriting or
+        // truncating the artifact, and still leaves no session.
+        std::fs::write(&path, b"kept").unwrap();
+        let replay = proto::storage_service_server::StorageService::create_volume(
+            &svc,
+            Request::new(create_volume_request(
+                "op-create-1",
+                "vol-create",
+                "local",
+                "vol-create.img",
+                4096,
+                &options,
+            )),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(
+            replay.result.as_ref().unwrap().error_code,
+            ErrorCode::OK.to_string(),
+            "committed replay must succeed: {}",
+            replay.result.as_ref().unwrap().human_summary
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"kept");
+        assert!(svc.sessions().list().is_empty());
+
+        // Operation-ID reuse with different parameters is a typed conflict.
+        for (label, req) in [
+            (
+                "different size",
+                create_volume_request(
+                    "op-create-1",
+                    "vol-create",
+                    "local",
+                    "vol-create.img",
+                    8192,
+                    &options,
+                ),
+            ),
+            (
+                "different volume",
+                create_volume_request(
+                    "op-create-1",
+                    "vol-other",
+                    "local",
+                    "vol-other.img",
+                    4096,
+                    &options,
+                ),
+            ),
+        ] {
+            let resp = proto::storage_service_server::StorageService::create_volume(
+                &svc,
+                Request::new(req),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            assert_eq!(
+                resp.result.as_ref().unwrap().error_code,
+                ErrorCode::CONFLICT.to_string(),
+                "{label} must conflict: {}",
+                resp.result.as_ref().unwrap().human_summary
+            );
+            assert!(
+                !dir.path().join("vol-other.img").exists(),
+                "{label} must not provision a carrier"
+            );
+        }
+        assert!(svc.sessions().list().is_empty());
+    }
+
+    #[tokio::test]
+    async fn create_volume_refuses_invalid_inputs_before_claim_or_artifact() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("stord.db");
+        let store = crate::store::SessionStore::new(&db_path).unwrap();
+        let svc = make_service_with_store(
+            dir.path(),
+            vec![
+                "local".to_string(),
+                "lvm".to_string(),
+                "nfs".to_string(),
+                "ceph".to_string(),
+            ],
+            store,
+        );
+        let max_plus_one = chv_hypervisor_api::resources::MAX_VOLUME_BYTES as u64 + 1;
+        let cases: Vec<(&str, proto::CreateVolumeRequest)> = vec![
+            (
+                "unsafe volume id",
+                create_volume_request("op-bad-id", "../vol", "local", "../vol.img", 4096, &[]),
+            ),
+            (
+                "empty operation id",
+                create_volume_request("  ", "vol-bad", "local", "vol-bad.img", 4096, &[]),
+            ),
+            (
+                "non-local lvm class",
+                create_volume_request("op-bad-class", "vol-bad", "lvm", "vol-bad.img", 4096, &[]),
+            ),
+            (
+                "non-local nfs class",
+                create_volume_request("op-bad-class", "vol-bad", "nfs", "vol-bad.img", 4096, &[]),
+            ),
+            (
+                "non-canonical locator",
+                create_volume_request("op-bad-locator", "vol-bad", "local", "other.img", 4096, &[]),
+            ),
+            (
+                "zero size",
+                create_volume_request("op-bad-size", "vol-bad", "local", "vol-bad.img", 0, &[]),
+            ),
+            (
+                "oversized",
+                create_volume_request(
+                    "op-bad-size",
+                    "vol-bad",
+                    "local",
+                    "vol-bad.img",
+                    max_plus_one,
+                    &[],
+                ),
+            ),
+            (
+                "nfs option on local",
+                create_volume_request(
+                    "op-bad-nfs",
+                    "vol-bad",
+                    "local",
+                    "vol-bad.img",
+                    4096,
+                    &[("nfs_mount_path", "/mnt/chv-shared")],
+                ),
+            ),
+            (
+                "unknown option",
+                create_volume_request(
+                    "op-bad-option",
+                    "vol-bad",
+                    "local",
+                    "vol-bad.img",
+                    4096,
+                    &[("unexpected", "1")],
+                ),
+            ),
+            (
+                "qcow2 image",
+                create_volume_request(
+                    "op-bad-image",
+                    "vol-bad",
+                    "local",
+                    "vol-bad.img",
+                    4096,
+                    &[("image_type", "qcow2")],
+                ),
+            ),
+            (
+                "invalid migratable",
+                create_volume_request(
+                    "op-bad-migratable",
+                    "vol-bad",
+                    "local",
+                    "vol-bad.img",
+                    4096,
+                    &[("migratable", "maybe")],
+                ),
+            ),
+        ];
+        for (label, req) in cases {
+            let resp = proto::storage_service_server::StorageService::create_volume(
+                &svc,
+                Request::new(req),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            let result = resp.result.as_ref().expect("typed refusal");
+            assert_ne!(
+                result.error_code,
+                ErrorCode::OK.to_string(),
+                "{label} must be refused"
+            );
+            assert_eq!(
+                result.error_code,
+                ErrorCode::INVALID_ARGUMENT.to_string(),
+                "{label} must be a typed invalid-argument refusal: {}",
+                result.human_summary
+            );
+        }
+        // Missing backend is refused too.
+        let resp = proto::storage_service_server::StorageService::create_volume(
+            &svc,
+            Request::new(proto::CreateVolumeRequest {
+                meta: Some(proto::Meta {
+                    operation_id: "op-no-backend".to_string(),
+                    request_unix_ms: 0,
+                }),
+                volume_id: "vol-bad".to_string(),
+                backend: None,
+                size_bytes: 4096,
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(
+            resp.result.as_ref().unwrap().error_code,
+            ErrorCode::INVALID_ARGUMENT.to_string()
+        );
+        assert_eq!(claim_count(&db_path), 0);
+        assert!(
+            std::fs::read_dir(dir.path())
+                .unwrap()
+                .flatten()
+                .all(|entry| {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    !name.contains(".img") && !name.ends_with(".part")
+                }),
+            "refused creates must not leave artifacts/markers"
+        );
+        assert!(svc.sessions().list().is_empty());
+    }
+
+    #[tokio::test]
+    async fn create_volume_requires_durable_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = make_service(dir.path(), vec![dir.path().to_path_buf()]);
+        let err = proto::storage_service_server::StorageService::create_volume(
+            &svc,
+            Request::new(create_volume_request(
+                "op-no-store",
+                "vol-no-store",
+                "local",
+                "vol-no-store.img",
+                4096,
+                &[],
+            )),
+        )
+        .await
+        .expect_err("durable operation storage is required");
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            !dir.path().join("vol-no-store.img").exists(),
+            "a service without durable claims must not provision"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_volume_refuses_existing_artifact_and_open_session_without_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("stord.db");
+        let store = crate::store::SessionStore::new(&db_path).unwrap();
+        let svc = make_service_with_store(dir.path(), vec!["local".to_string()], store);
+
+        let existing = dir.path().join("vol-existing.img");
+        std::fs::write(&existing, b"provenance").unwrap();
+        let resp = proto::storage_service_server::StorageService::create_volume(
+            &svc,
+            Request::new(create_volume_request(
+                "op-existing",
+                "vol-existing",
+                "local",
+                "vol-existing.img",
+                4096,
+                &[],
+            )),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(
+            resp.result.as_ref().unwrap().error_code,
+            ErrorCode::ALREADY_EXISTS.to_string(),
+            "{}",
+            resp.result.as_ref().unwrap().human_summary
+        );
+        assert_eq!(
+            std::fs::read(&existing).unwrap(),
+            b"provenance",
+            "an existing artifact must never be truncated or overwritten"
+        );
+        assert_eq!(claim_count(&db_path), 0);
+
+        // In-flight publish temp sibling is ambiguous/conflicting.
+        let part = dir.path().join(".vol-part.img.1234.part");
+        std::fs::write(&part, b"partial").unwrap();
+        let resp = proto::storage_service_server::StorageService::create_volume(
+            &svc,
+            Request::new(create_volume_request(
+                "op-part",
+                "vol-part",
+                "local",
+                "vol-part.img",
+                4096,
+                &[],
+            )),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(
+            resp.result.as_ref().unwrap().error_code,
+            ErrorCode::CONFLICT.to_string()
+        );
+        assert!(part.exists());
+        assert_eq!(claim_count(&db_path), 0);
+
+        // Any open session for the volume blocks create before claim/write.
+        svc.sessions().upsert(Session {
+            volume_id: "vol-open".to_string(),
+            vm_id: None,
+            attachment_handle: "local-vol-open-vol-open.img".to_string(),
+            export_kind: "raw".to_string(),
+            export_path: dir
+                .path()
+                .join("vol-open.img")
+                .to_string_lossy()
+                .into_owned(),
+            runtime_status: "open".to_string(),
+            backend_class: "local".to_string(),
+        });
+        let resp = proto::storage_service_server::StorageService::create_volume(
+            &svc,
+            Request::new(create_volume_request(
+                "op-open",
+                "vol-open",
+                "local",
+                "vol-open.img",
+                4096,
+                &[],
+            )),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(
+            resp.result.as_ref().unwrap().error_code,
+            ErrorCode::VOLUME_IN_USE.to_string()
+        );
+        assert!(!dir.path().join("vol-open.img").exists());
+        assert_eq!(claim_count(&db_path), 0);
+    }
+
+    #[tokio::test]
+    async fn create_volume_failed_provision_releases_claim_and_refuses_leftover_artifact() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("stord.db");
+        let store = crate::store::SessionStore::new(&db_path).unwrap();
+        let backend = Arc::new(WitnessMockBackend {
+            provision_failure_dir: Some(dir.path().to_path_buf()),
+            provision_failure_leave_artifact: true,
+            ..Default::default()
+        });
+        let mut svc = StorageServiceImpl::new(
+            backend.clone(),
+            Arc::new(SessionTable::new()),
+            Arc::new(Metrics::new()),
+            dir.path().to_path_buf(),
+            vec!["local".to_string()],
+            vec![],
+            vec![],
+            vec![],
+            None,
+        );
+        svc.set_store(store);
+        let options = [("image_type", "raw")];
+        let request = || {
+            create_volume_request(
+                "op-provision-failure",
+                "vol-provision-failure",
+                "local",
+                "vol-provision-failure.img",
+                4096,
+                &options,
+            )
+        };
+
+        let resp = proto::storage_service_server::StorageService::create_volume(
+            &svc,
+            Request::new(request()),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_ne!(
+            resp.result.as_ref().unwrap().error_code,
+            ErrorCode::OK.to_string(),
+            "the injected provision failure must be reported"
+        );
+        assert_eq!(
+            backend.provision_calls(),
+            1,
+            "the handler must have attempted provisioning once"
+        );
+        assert_eq!(
+            claim_count(&db_path),
+            0,
+            "a reported provision failure must release its pending claim"
+        );
+        let carrier = dir.path().join("vol-provision-failure.img");
+        assert_eq!(
+            std::fs::metadata(&carrier).unwrap().len(),
+            4096,
+            "the mock deliberately leaves a failed exact-sized carrier"
+        );
+
+        // Same-operation replay must fail closed on the leftover artifact and
+        // must never promote the earlier reported failure to success.
+        let replay = proto::storage_service_server::StorageService::create_volume(
+            &svc,
+            Request::new(request()),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(
+            replay.result.as_ref().unwrap().error_code,
+            ErrorCode::ALREADY_EXISTS.to_string(),
+            "leftover carrier must be refused: {}",
+            replay.result.as_ref().unwrap().human_summary
+        );
+        assert_eq!(backend.provision_calls(), 1);
+        assert_eq!(claim_count(&db_path), 0);
+        assert_eq!(std::fs::metadata(&carrier).unwrap().len(), 4096);
+    }
+
+    #[tokio::test]
+    async fn create_volume_pre_side_effect_failure_releases_claim_for_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("stord.db");
+        let store = crate::store::SessionStore::new(&db_path).unwrap();
+        let backend = Arc::new(WitnessMockBackend {
+            provision_failure_dir: Some(dir.path().to_path_buf()),
+            provision_failure_leave_artifact: false,
+            provision_failure_resource_exhausted: true,
+            ..Default::default()
+        });
+        let mut svc = StorageServiceImpl::new(
+            backend.clone(),
+            Arc::new(SessionTable::new()),
+            Arc::new(Metrics::new()),
+            dir.path().to_path_buf(),
+            vec!["local".to_string()],
+            vec![],
+            vec![],
+            vec![],
+            None,
+        );
+        svc.set_store(store);
+        let request = || {
+            create_volume_request(
+                "op-capacity-failure",
+                "vol-capacity-failure",
+                "local",
+                "vol-capacity-failure.img",
+                4096,
+                &[],
+            )
+        };
+
+        for attempt in 1..=2 {
+            let resp = proto::storage_service_server::StorageService::create_volume(
+                &svc,
+                Request::new(request()),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+            assert_eq!(
+                resp.result.as_ref().unwrap().error_code,
+                ErrorCode::RESOURCE_EXHAUSTED.to_string(),
+                "attempt {attempt}: {}",
+                resp.result.as_ref().unwrap().human_summary
+            );
+            assert_eq!(
+                backend.provision_calls(),
+                attempt,
+                "a pre-side-effect failure must release the claim so the same operation can retry"
+            );
+            assert_eq!(claim_count(&db_path), 0);
+            assert!(
+                !dir.path().join("vol-capacity-failure.img").exists(),
+                "the failed pre-side-effect provision must leave no carrier"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn create_volume_pending_recovery_probes_artifact_and_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("stord.db");
+        let store = crate::store::SessionStore::new(&db_path).unwrap();
+        let digest = create_digest("vol-pending", &[], 4096);
+        assert_eq!(
+            store
+                .begin_volume_mutation("op-pending", "vol-pending", "create", &digest, 4096)
+                .await
+                .unwrap(),
+            crate::store::VolumeMutationBegin::Started
+        );
+        let svc = make_service_with_store(dir.path(), vec!["local".to_string()], store);
+        let request = || {
+            create_volume_request(
+                "op-pending",
+                "vol-pending",
+                "local",
+                "vol-pending.img",
+                4096,
+                &[],
+            )
+        };
+
+        // Absent carrier under a pending claim is ambiguous -> conflict; the
+        // handler must not guess or re-provision.
+        let resp = proto::storage_service_server::StorageService::create_volume(
+            &svc,
+            Request::new(request()),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(
+            resp.result.as_ref().unwrap().error_code,
+            ErrorCode::CONFLICT.to_string(),
+            "{}",
+            resp.result.as_ref().unwrap().human_summary
+        );
+        assert!(!dir.path().join("vol-pending.img").exists());
+
+        // Non-exact size also fails closed.
+        let carrier = dir.path().join("vol-pending.img");
+        std::fs::write(&carrier, vec![0u8; 1024]).unwrap();
+        let resp = proto::storage_service_server::StorageService::create_volume(
+            &svc,
+            Request::new(request()),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(
+            resp.result.as_ref().unwrap().error_code,
+            ErrorCode::CONFLICT.to_string()
+        );
+        assert_eq!(std::fs::metadata(&carrier).unwrap().len(), 1024);
+
+        // An open session while reconciling is ambiguous/in-use.
+        svc.sessions().upsert(Session {
+            volume_id: "vol-pending".to_string(),
+            vm_id: None,
+            attachment_handle: "local-vol-pending-vol-pending.img".to_string(),
+            export_kind: "raw".to_string(),
+            export_path: carrier.to_string_lossy().into_owned(),
+            runtime_status: "open".to_string(),
+            backend_class: "local".to_string(),
+        });
+        std::fs::write(&carrier, vec![0u8; 4096]).unwrap();
+        let resp = proto::storage_service_server::StorageService::create_volume(
+            &svc,
+            Request::new(request()),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(
+            resp.result.as_ref().unwrap().error_code,
+            ErrorCode::VOLUME_IN_USE.to_string()
+        );
+        svc.sessions()
+            .remove("vol-pending", "local-vol-pending-vol-pending.img");
+
+        // Exact existence+size proves the prior attempt completed; recovery
+        // commits the claim without re-provisioning.
+        let resp = proto::storage_service_server::StorageService::create_volume(
+            &svc,
+            Request::new(request()),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(
+            resp.result.as_ref().unwrap().error_code,
+            ErrorCode::OK.to_string(),
+            "{}",
+            resp.result.as_ref().unwrap().human_summary
+        );
+        assert_eq!(resp.size_bytes, 4096);
+        assert_eq!(resp.export_kind, "raw");
+        // Commit happened: a later replay is on the committed fast path and
+        // succeeds even if the carrier content changes.
+        std::fs::write(&carrier, b"x").unwrap();
+        let resp = proto::storage_service_server::StorageService::create_volume(
+            &svc,
+            Request::new(request()),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        assert_eq!(
+            resp.result.as_ref().unwrap().error_code,
+            ErrorCode::OK.to_string()
+        );
+        assert_eq!(std::fs::read(&carrier).unwrap(), b"x");
+        assert!(svc.sessions().list().is_empty());
+    }
+
+    #[tokio::test]
+    async fn create_volume_serializes_concurrent_attempts_for_same_volume() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("stord.db");
+        let store = crate::store::SessionStore::new(&db_path).unwrap();
+        let svc = make_service_with_store(dir.path(), vec!["local".to_string()], store);
+        let first = create_volume_request(
+            "op-concurrent-a",
+            "vol-race",
+            "local",
+            "vol-race.img",
+            4096,
+            &[],
+        );
+        let second = create_volume_request(
+            "op-concurrent-b",
+            "vol-race",
+            "local",
+            "vol-race.img",
+            4096,
+            &[],
+        );
+        let (a, b) = tokio::join!(
+            proto::storage_service_server::StorageService::create_volume(&svc, Request::new(first)),
+            proto::storage_service_server::StorageService::create_volume(
+                &svc,
+                Request::new(second)
+            )
+        );
+        let a = a.unwrap().into_inner();
+        let b = b.unwrap().into_inner();
+        let ok_count = [&a, &b]
+            .iter()
+            .filter(|resp| resp.result.as_ref().unwrap().error_code == ErrorCode::OK)
+            .count();
+        assert_eq!(
+            ok_count, 1,
+            "the per-volume mutation gate must allow exactly one provisioning winner"
+        );
+        let loser = if a.result.as_ref().unwrap().error_code == ErrorCode::OK {
+            &b
+        } else {
+            &a
+        };
+        assert_eq!(
+            loser.result.as_ref().unwrap().error_code,
+            ErrorCode::ALREADY_EXISTS.to_string()
+        );
+        assert_eq!(
+            std::fs::metadata(dir.path().join("vol-race.img"))
+                .unwrap()
+                .len(),
+            4096
+        );
+        assert_eq!(claim_count(&db_path), 1);
+        assert!(svc.sessions().list().is_empty());
     }
 
     fn make_witness_service(

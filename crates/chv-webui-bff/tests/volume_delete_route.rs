@@ -522,7 +522,7 @@ async fn get_volume_as(state: &AppState, sub: &str, volume_id: &str) -> (StatusC
 #[tokio::test]
 async fn delete_on_a_removed_node_journals_a_succeeded_control_plane_operation() {
     let state = build_state().await;
-    seed_node(&state, "n-1").await;
+    seed_node_inventory(&state, "n-1", Some("legacy")).await;
     let token = token_for(&state, "u-operator", "operator");
     let (status, body) = post(
         &state,
@@ -577,7 +577,7 @@ async fn delete_on_a_removed_node_journals_a_succeeded_control_plane_operation()
 #[tokio::test]
 async fn happy_path_journals_the_design_row_shapes() {
     let state = build_state().await;
-    seed_node(&state, "n-1").await;
+    seed_node_inventory(&state, "n-1", Some("legacy")).await;
 
     // Create through the real route so the delete operates on the
     // exact rows create journals (kind 'data', Pending, generation 1),

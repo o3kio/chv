@@ -81,6 +81,43 @@ impl ProjectingCoreRuntime {
     /// whose VM id disagrees with the durable operation id — in which case no
     /// save happens and the returned `Result` is still unchanged.
     async fn project(&self, entry: &OperationJournalEntry, request: &CanonicalRequest) -> bool {
+        // Row 1: standalone data-volume create is volume-subject and must
+        // never project onto the VM axis. Record the observed volume
+        // generation in the compatibility cache without inventing an open
+        // handle (the create is provision-only and born unattached).
+        if let MutationCommand::CreateVolume {
+            volume_id,
+            source_generation,
+            ..
+        } = &request.command
+        {
+            let Some(operation_volume) = entry.operation.volume_id() else {
+                warn!(
+                    operation_id = %entry.operation.id,
+                    "projection: CreateVolume operation has no volume subject; skipping volume projection"
+                );
+                return false;
+            };
+            if operation_volume.as_str() != volume_id.as_str() {
+                warn!(
+                    operation_id = %entry.operation.id,
+                    command_volume_id = %volume_id.as_str(),
+                    operation_volume_id = %operation_volume.as_str(),
+                    "projection: canonical CreateVolume volume id disagrees with the durable operation; skipping projection"
+                );
+                return false;
+            }
+            let generation = entry
+                .request_metadata
+                .as_ref()
+                .and_then(|metadata| metadata.legacy_generation)
+                .map(|generation| generation.to_string())
+                .unwrap_or_else(|| source_generation.get().to_string());
+            let mut cache = self.cache.lock().await;
+            cache.observe_generation("volume", volume_id.as_str(), generation);
+            cache.volume_handles.remove(volume_id.as_str());
+            return true;
+        }
         // #1080: a standalone data-volume delete is volume-subject and has no
         // VM to converge, but the compatibility cache still retains the
         // volume's local facts (fragment, attachment, handle, generation).
@@ -219,7 +256,8 @@ impl ProjectingCoreRuntime {
             | MutationCommand::SnapshotVolume { .. }
             | MutationCommand::CloneVolume { .. }
             | MutationCommand::DeleteVolume { .. }
-            | MutationCommand::DeleteVolumeSnapshot { .. } => false,
+            | MutationCommand::DeleteVolumeSnapshot { .. }
+            | MutationCommand::CreateVolume { .. } => false,
         }
     }
 }
@@ -1245,6 +1283,125 @@ mod tests {
             owner_id: "u-operator".to_string(),
             volume_kind: "data".to_string(),
         }
+    }
+
+    fn create_volume_command(volume_id: &str) -> MutationCommand {
+        MutationCommand::CreateVolume {
+            volume_id: cellhv_core_types::VolumeId::new(volume_id).unwrap(),
+            source_generation: ResourceVersion::new(3).unwrap(),
+            backend_class: "local".to_string(),
+            size_bytes: 4096,
+            image_type: Some("raw".to_string()),
+            migratable: Some(true),
+            nfs_mount_path: None,
+            nfs_fsid: None,
+            owner_id: "u-operator".to_string(),
+            volume_kind: "data".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn create_volume_projection_records_volume_generation_without_vm_or_handle() {
+        let f = fixture();
+        {
+            let mut cache = f.cache.lock().await;
+            cache
+                .volume_handles
+                .insert("vol-new".to_string(), "stale-handle".to_string());
+            cache.store_fragment("volume", "vol-keep", volume_fragment("vol-keep", "2"));
+            cache.observe_generation("volume", "vol-keep", "2");
+        }
+        let stub = Arc::new(StubRuntime::new(vec![Ok(None)]));
+        let wrapper = Arc::new(ProjectingCoreRuntime::new(
+            stub.clone(),
+            f.cache.clone(),
+            f.cache_path.clone(),
+        ));
+        let outcome = wrapper
+            .execute(volume_entry(
+                OperationKind::CreateVolume,
+                "vol-new",
+                volume_envelope(create_volume_command("vol-new")),
+            ))
+            .await
+            .unwrap();
+        assert!(outcome.is_none());
+        assert_eq!(stub.calls(), 1);
+        {
+            let cache = f.cache.lock().await;
+            assert_eq!(
+                cache
+                    .get_generation("volume", "vol-new")
+                    .map(String::as_str),
+                Some("3"),
+                "the source generation is recorded on the volume axis"
+            );
+            assert!(
+                !cache.volume_handles.contains_key("vol-new"),
+                "a provision-only create is born unattached and must not retain a handle"
+            );
+            assert!(cache.get_fragment("vm", "vol-new").is_none());
+            assert!(cache.get_fragment("volume", "vol-new").is_none());
+            assert_eq!(
+                cache
+                    .get_fragment("volume", "vol-keep")
+                    .map(|fragment| fragment.generation.as_str()),
+                Some("2"),
+                "unrelated volume facts survive"
+            );
+        }
+        let persisted = NodeCache::load(&f.cache_path).await.unwrap();
+        assert_eq!(
+            persisted
+                .get_generation("volume", "vol-new")
+                .map(String::as_str),
+            Some("3")
+        );
+        assert!(!persisted.volume_handles.contains_key("vol-new"));
+    }
+
+    #[tokio::test]
+    async fn create_volume_projection_skips_subject_mismatch_and_non_volume_subject() {
+        let f = fixture();
+        {
+            let mut cache = f.cache.lock().await;
+            cache
+                .volume_handles
+                .insert("vol-new".to_string(), "existing-handle".to_string());
+        }
+        let stub = Arc::new(StubRuntime::new(vec![Ok(None), Ok(None)]));
+        let wrapper = Arc::new(ProjectingCoreRuntime::new(
+            stub.clone(),
+            f.cache.clone(),
+            f.cache_path.clone(),
+        ));
+        wrapper
+            .execute(volume_entry(
+                OperationKind::CreateVolume,
+                "vol-other",
+                volume_envelope(create_volume_command("vol-new")),
+            ))
+            .await
+            .unwrap();
+        wrapper
+            .execute(entry(
+                OperationKind::CreateVolume,
+                "vm-a",
+                volume_envelope(create_volume_command("vol-new")),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(stub.calls(), 2);
+        assert!(
+            !f.cache_path.exists(),
+            "a skipped projection must not persist a cache snapshot"
+        );
+        let cache = f.cache.lock().await;
+        assert!(cache.get_generation("volume", "vol-new").is_none());
+        assert_eq!(
+            cache.volume_handles.get("vol-new").map(String::as_str),
+            Some("existing-handle")
+        );
     }
 
     #[tokio::test]
