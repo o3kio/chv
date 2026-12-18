@@ -1289,6 +1289,7 @@ impl StopTeardownGate {
 struct CancelledStopCleanup {
     vm_dir: Option<std::path::PathBuf>,
     vsock_relay: Option<Arc<crate::vsock_relay::VsockRelayManager>>,
+    boot_liveness_pending: Option<Arc<std::sync::Mutex<HashMap<String, PendingBootLiveness>>>>,
 }
 
 /// Finish the console/relay half of a successful explicit stop when the
@@ -1312,6 +1313,12 @@ async fn finish_cancelled_stop_cleanup(vm_id: String, cleanup: CancelledStopClea
     }
     if let Some(relay) = cleanup.vsock_relay {
         relay.stop(&vm_id).await;
+    }
+    if let Some(pending) = cleanup.boot_liveness_pending {
+        pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&vm_id);
     }
 }
 
@@ -1348,9 +1355,23 @@ impl RemovedVmmTeardown {
         cancel_cleanup: Option<CancelledStopCleanup>,
         lifecycle_guard: tokio::sync::OwnedMutexGuard<()>,
     ) -> Self {
+        Self::new_removed(adapter, vm_id, Some(proc), cancel_cleanup, lifecycle_guard)
+    }
+
+    /// Guard a removal whose VMM may already be dead or absent. The
+    /// lifecycle lock stays held until [`Self::complete`] (or a
+    /// cancellation-safe detached cleanup finishes), so a subsequent start
+    /// cannot race console rotation/relay stop/pending-liveness clearing.
+    fn new_removed(
+        adapter: &ProcessCloudHypervisorAdapter,
+        vm_id: &str,
+        proc: Option<VmProcess>,
+        cancel_cleanup: Option<CancelledStopCleanup>,
+        lifecycle_guard: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Self {
         Self {
             vm_id: vm_id.to_string(),
-            proc: Some(proc),
+            proc,
             vms: Arc::clone(&adapter.vms),
             expected_vmm_exe: adapter
                 .chv_binary
@@ -1589,7 +1610,7 @@ pub struct ProcessCloudHypervisorAdapter {
     /// the VMM generation (pid + watermark) they were observed against. A
     /// repeated start on the already-running path re-probes once; a fresh
     /// boot, a successful observation, and delete clear the entry.
-    boot_liveness_pending: std::sync::Mutex<HashMap<String, PendingBootLiveness>>,
+    boot_liveness_pending: Arc<std::sync::Mutex<HashMap<String, PendingBootLiveness>>>,
     /// #1032: VMs already warned that their serial mode (`Off`/`Null`) makes
     /// guest liveness unobservable. One warn per VM process lifetime.
     unobservable_liveness_warned: std::sync::Mutex<HashSet<String>>,
@@ -1860,7 +1881,7 @@ impl ProcessCloudHypervisorAdapter {
             vms_root: std::sync::RwLock::new(None),
             boot_watchdog: std::sync::RwLock::new(None),
             boot_liveness_timeout: GUEST_BOOT_LIVENESS_TIMEOUT,
-            boot_liveness_pending: std::sync::Mutex::new(HashMap::new()),
+            boot_liveness_pending: Arc::new(std::sync::Mutex::new(HashMap::new())),
             unobservable_liveness_warned: std::sync::Mutex::new(HashSet::new()),
             vsock_relay: None,
             #[cfg(test)]
@@ -8333,6 +8354,7 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
                     Some(CancelledStopCleanup {
                         vm_dir: vm_dir.clone(),
                         vsock_relay: self.vsock_relay.clone(),
+                        boot_liveness_pending: Some(Arc::clone(&self.boot_liveness_pending)),
                     }),
                     lifecycle,
                 );
@@ -8438,6 +8460,7 @@ impl CloudHypervisorAdapter for ProcessCloudHypervisorAdapter {
                     Some(CancelledStopCleanup {
                         vm_dir: vm_dir.clone(),
                         vsock_relay: self.vsock_relay.clone(),
+                        boot_liveness_pending: Some(Arc::clone(&self.boot_liveness_pending)),
                     }),
                     lifecycle,
                 );
@@ -9707,6 +9730,9 @@ impl ProcessCloudHypervisorAdapter {
                                     Some(CancelledStopCleanup {
                                         vm_dir: Some(vm_dir.clone()),
                                         vsock_relay: self.vsock_relay.clone(),
+                                        boot_liveness_pending: Some(Arc::clone(
+                                            &self.boot_liveness_pending,
+                                        )),
                                     }),
                                     guard,
                                 );
@@ -9782,15 +9808,31 @@ impl ProcessCloudHypervisorAdapter {
                             // The VMM is proven gone, but its runtime entry is
                             // stale (dead VMM, old loaded config). Converge the
                             // persisted payload first, then retire the same
-                            // host-side state as a stopped VMM: rotate the
-                            // console evidence, stop the relay, clear pending
-                            // boot liveness, and remove the stale entry.
+                            // host-side state as a stopped VMM: remove the
+                            // stale entry, rotate the console evidence, stop
+                            // the relay, and clear pending boot liveness. The
+                            // teardown guard keeps the lifecycle lock across
+                            // every cleanup await and owns detached cleanup if
+                            // this future is cancelled mid-cleanup.
                             persist(&vm_dir, cpus, memory_bytes)?;
                             let removed = self.vms.write().await.remove(vm_id);
-                            if let Some(proc) = removed {
+                            if let Some(proc) = &removed {
                                 proc.console_fanout.clear_scrollback();
-                                drop(proc);
                             }
+                            let mut teardown = RemovedVmmTeardown::new_removed(
+                                self,
+                                vm_id,
+                                removed,
+                                Some(CancelledStopCleanup {
+                                    vm_dir: Some(vm_dir.clone()),
+                                    vsock_relay: self.vsock_relay.clone(),
+                                    boot_liveness_pending: Some(Arc::clone(
+                                        &self.boot_liveness_pending,
+                                    )),
+                                }),
+                                lifecycle,
+                            );
+                            teardown.finish_dead();
                             match rotate_console_log(&vm_dir).await {
                                 Ok(()) => info!(
                                     vm_id = %vm_id,
@@ -9806,6 +9848,7 @@ impl ProcessCloudHypervisorAdapter {
                             }
                             self.stop_vsock_relay(vm_id).await;
                             self.clear_boot_liveness_pending(vm_id);
+                            teardown.complete();
                             __guard.succeeded = true;
                             info!(
                                 vm_id = %vm_id,
@@ -9814,6 +9857,7 @@ impl ProcessCloudHypervisorAdapter {
                                 op = operation_id.unwrap_or("-"),
                                 "persisted next-boot compute update for exited vm"
                             );
+                            drop(teardown);
                             return Ok(ComputeUpdateOutcome::PersistedForNextBoot);
                         }
                         Liveness::Alive => {
@@ -21134,7 +21178,7 @@ mod tests {
     /// boot respawns from target.
     #[tokio::test]
     async fn update_vm_compute_created_vm_tears_down_after_persisting_target() {
-        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
         let vm_id = "vm-update-created";
         let (adapter, mock, _console_peer, vm_dir) =
             hotplug_test_adapter(dir.path(), vm_id, vec![], 8).await;
@@ -21206,7 +21250,7 @@ mod tests {
     #[tokio::test]
     async fn update_vm_compute_pre_rename_persist_failure_keeps_vmm_and_old_config() {
         for state in ["Created", "Shutdown"] {
-            let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+            let dir = tempfile::tempdir_in("/tmp").unwrap();
             let vm_id = format!("vm-update-pre-{}", state.to_ascii_lowercase());
             let (adapter, mock, _console_peer, vm_dir) =
                 hotplug_test_adapter(dir.path(), &vm_id, vec![], 8).await;
@@ -21261,7 +21305,7 @@ mod tests {
     #[tokio::test]
     async fn update_vm_compute_post_rename_outcome_unknown_skips_teardown() {
         for state in ["Created", "Shutdown"] {
-            let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+            let dir = tempfile::tempdir_in("/tmp").unwrap();
             let vm_id = format!("vm-update-post-{}", state.to_ascii_lowercase());
             let (adapter, mock, _console_peer, vm_dir) =
                 hotplug_test_adapter(dir.path(), &vm_id, vec![], 8).await;
@@ -21401,13 +21445,40 @@ mod tests {
         adapter.vms.write().await.remove(vm_id);
     }
 
+    /// Cancellation cleanup after a removed VMM is proven dead must also
+    /// clear pending boot liveness, matching the inline update/stop paths.
+    #[tokio::test]
+    async fn cancelled_cleanup_clears_pending_boot_liveness() {
+        let pending = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        pending.lock().unwrap().insert(
+            "vm-cancel-liveness".to_string(),
+            super::PendingBootLiveness {
+                vmm_pid: Some(7),
+                watermark: 3,
+            },
+        );
+        super::finish_cancelled_stop_cleanup(
+            "vm-cancel-liveness".to_string(),
+            super::CancelledStopCleanup {
+                vm_dir: None,
+                vsock_relay: None,
+                boot_liveness_pending: Some(Arc::clone(&pending)),
+            },
+        )
+        .await;
+        assert!(
+            !pending.lock().unwrap().contains_key("vm-cancel-liveness"),
+            "cancelled cleanup must clear pending boot liveness"
+        );
+    }
+
     /// A proven-exited VMM whose API socket is unreachable is treated as a
     /// stale runtime entry: the next-boot payload converges, console evidence
     /// rotates, the vsock relay stops, pending boot liveness clears, and the
     /// dead entry is removed instead of lingering.
     #[tokio::test]
     async fn update_vm_compute_exited_vm_cleans_stale_runtime_state() {
-        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
         let vm_id = "vm-update-exited";
         let vm_dir = dir.path().join("vms").join(vm_id);
         std::fs::create_dir_all(&vm_dir).unwrap();
@@ -21542,7 +21613,7 @@ mod tests {
     /// BEFORE issuing the live `PUT /api/v1/vm.resize`.
     #[tokio::test]
     async fn legacy_resize_persists_next_boot_compute() {
-        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
         let vm_id = "vm-legacy-resize";
         let (adapter, mock, _console_peer, vm_dir) =
             hotplug_test_adapter(dir.path(), vm_id, vec![], 4).await;
@@ -21588,7 +21659,7 @@ mod tests {
     /// live resize request is delivered.
     #[tokio::test]
     async fn legacy_resize_persists_before_live_request() {
-        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
         let vm_id = "vm-legacy-resize-pre";
         let (adapter, mock, _console_peer, vm_dir) =
             hotplug_test_adapter(dir.path(), vm_id, vec![], 4).await;
@@ -21620,7 +21691,7 @@ mod tests {
     /// reported as `OutcomeUnknown`, not a definitive failure.
     #[tokio::test]
     async fn legacy_resize_lost_reply_is_outcome_unknown() {
-        let dir = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
         let vm_id = "vm-legacy-resize-unknown";
         let (adapter, mock, _console_peer, vm_dir) =
             hotplug_test_adapter(dir.path(), vm_id, vec![], 4).await;
