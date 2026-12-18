@@ -1,9 +1,9 @@
 # P3-UX02 — Theme Contrast Tokens Evidence
 
-**Issue:** #1119 (P3-UX02)  
-**Branch:** `fix/ux02-theme-contrast-tokens`  
-**Date:** 2026-12-18  
-**Node:** `v22.24.0`  
+**Issue:** #1119 (P3-UX02)
+**Branch:** `fix/ux02-theme-contrast-tokens`
+**Date:** 2026-12-18
+**Node:** `v22.24.0`
 **Scope:** UI semantic theme tokens, shell/sidebar navigation, chart theme resolution,
 theme persistence/system preference, and contrast verification. No backend,
 lifecycle, proto, or release-contract changes.
