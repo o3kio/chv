@@ -4,35 +4,35 @@
 </script>
 
 <aside class="support-area">
-	<SectionCard title="Security Domain" icon={ShieldCheck}>
+	<SectionCard title="Access control" icon={ShieldCheck}>
 		<div class="domain-ops">
 			<div class="safety-sign">
 				<ShieldCheck size={16} />
-				<span>RBAC_ENFORCED</span>
+				<span>Role-based access control is enforced</span>
 			</div>
-			<p class="meta-hint">Identity federation is limited to local fabric database.</p>
+			<p class="meta-hint">Identity federation is not configured; users are managed locally by the control plane.</p>
 		</div>
 	</SectionCard>
 
-	<SectionCard title="Fabric Roles" icon={Key}>
+	<SectionCard title="Roles" icon={Key}>
 		<div class="role-matrix">
 			<div class="role-item">
-				<span class="tag warning">ADMIN</span>
-				<span class="desc">UNRESTRICTED_ACCESS</span>
+				<span class="tag warning">Admin</span>
+				<span class="desc">Full access, including users and settings</span>
 			</div>
 			<div class="role-item">
-				<span class="tag healthy">OPERATOR</span>
-				<span class="desc">MUTATION_ACCESS</span>
+				<span class="tag healthy">Operator</span>
+				<span class="desc">Can change desired state and run tasks</span>
 			</div>
 			<div class="role-item">
-				<span class="tag neutral">VIEWER</span>
-				<span class="desc">READ_ONLY_ACCESS</span>
+				<span class="tag neutral">Viewer</span>
+				<span class="desc">Read-only access</span>
 			</div>
 		</div>
 	</SectionCard>
 
-	<SectionCard title="Danger Zone" icon={ShieldAlert}>
-		<p class="meta-hint">Account purges are permanent and logged in fabric audit.</p>
+	<SectionCard title="Deletion" icon={ShieldAlert}>
+		<p class="meta-hint">Deleting a user is permanent and recorded in Events.</p>
 	</SectionCard>
 </aside>
 

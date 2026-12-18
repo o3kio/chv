@@ -32,16 +32,16 @@ import Button from '#lib/components/primitives/Button.svelte';
 	const items = $derived(model.items);
 
 	const filters = [
-		{ key: 'query', label: 'Search', type: 'text' as const, placeholder: 'Name/VM/Node...' },
-		{ 
-			key: 'status', 
-			label: 'Status', 
-			type: 'select' as const, 
+		{ key: 'query', label: 'Search', type: 'text' as const, placeholder: 'Name, instance, or host...' },
+		{
+			key: 'status',
+			label: 'Status',
+			type: 'select' as const,
 			options: [
 				{ value: 'available', label: 'Available' },
 				{ value: 'provisioning', label: 'Provisioning' },
 				{ value: 'error', label: 'Error' }
-			] 
+			]
 		},
 		{
 			key: 'health',
@@ -66,13 +66,13 @@ import Button from '#lib/components/primitives/Button.svelte';
 	}
 
 	const columns = [
-		{ key: 'name', label: 'Volume Identity' },
-		{ key: 'attached_vm_name', label: 'Attachment' },
-		{ key: 'node_id', label: 'Placement' },
-		{ key: 'status', label: 'State' },
-		{ key: 'health', label: 'IO Health' },
-		{ key: 'size', label: 'Durable Size', align: 'right' as const },
-		{ key: 'last_task', label: 'Last Seq', align: 'right' as const }
+		{ key: 'name', label: 'Volume' },
+		{ key: 'attached_vm_name', label: 'Attached instance' },
+		{ key: 'node_id', label: 'Host' },
+		{ key: 'status', label: 'Status' },
+		{ key: 'health', label: 'Health' },
+		{ key: 'size', label: 'Size', align: 'right' as const },
+		{ key: 'last_task', label: 'Last task', align: 'right' as const }
 	];
 
 	function mapHealthTone(health: string): any {
@@ -117,39 +117,39 @@ import Button from '#lib/components/primitives/Button.svelte';
 			{#if canAllocate}
 				<Button variant="primary" onclick={() => (modalOpen = true)}>
 					<Plus size={14} />
-					Allocate Block
+					Create volume
 				</Button>
 			{/if}
 		{/snippet}
 	</PageHeaderWithAction>
 
 	<div class="inventory-metrics">
-		<CompactMetricCard 
-			label="Total Blocks" 
-			value={items.length} 
+		<CompactMetricCard
+			label="Volumes"
+			value={items.length}
 			color="neutral"
 		/>
-		<CompactMetricCard 
-			label="Hot Attachments" 
-			value={items.filter(v => v.attached_vm_id).length} 
+		<CompactMetricCard
+			label="Attached"
+			value={items.filter(v => v.attached_vm_id).length}
 			color="primary"
 		/>
-		<CompactMetricCard 
-			label="Available Pools" 
-			value={items.filter(v => !v.attached_vm_id).length} 
+		<CompactMetricCard
+			label="Unattached"
+			value={items.filter(v => !v.attached_vm_id).length}
 			color="neutral"
 		/>
-		<CompactMetricCard 
-			label="Healthy Blocks" 
-			value={items.filter(v => v.health === 'healthy').length} 
+		<CompactMetricCard
+			label="Healthy"
+			value={items.filter(v => v.health === 'healthy').length}
 			color="primary"
 		/>
 	</div>
 
 	<div class="inventory-controls">
-		<FilterBar 
-			{filters} 
-			activeFilters={model.filters.current} 
+		<FilterBar
+			{filters}
+			activeFilters={model.filters.current}
 			onFilterChange={handleFilterChange}
 			onClearAll={() => goto(appPage.url.pathname)}
 		/>
@@ -160,16 +160,16 @@ import Button from '#lib/components/primitives/Button.svelte';
 			{#if model.state === 'error'}
 				<ErrorState />
 			{:else if model.state === 'empty'}
-				<EmptyInfrastructureState 
-					title="No block volumes provisioned"
-					description="Adjust your filters or allocate a new persistent block device."
-					hint="Block volumes provide high-performance durable storage for workloads."
+				<EmptyInfrastructureState
+					title="No volumes found"
+					description="Adjust your filters or create a new persistent volume."
+					hint="Volumes are persistent block storage attached to an instance by volume ID."
 				/>
 			{:else}
-				<InventoryTable 
-					{columns} 
-					rows={tableRows} 
-					rowHref={(row) => `/volumes/${row.volume_id}`} 
+				<InventoryTable
+					{columns}
+					rows={tableRows}
+					rowHref={(row) => `/volumes/${row.volume_id}`}
 				>
 					{#snippet cell({ column, row })}
 						{@const val = (row as any)[column.key]}
@@ -186,7 +186,7 @@ import Button from '#lib/components/primitives/Button.svelte';
 		</section>
 
 		<aside class="support-area">
-			<SectionCard title="Storage Anomalies" icon={ShieldAlert} badgeLabel={String(attentionVolumes.length)}>
+			<SectionCard title="Volume health" icon={ShieldAlert} badgeLabel={String(attentionVolumes.length)}>
 				{#if attentionVolumes.length === 0}
 					<p class="empty-hint">No volume reports warning, degraded, or critical health.</p>
 				{:else}

@@ -79,13 +79,13 @@
 	</p>
 
 	{#if loading}
-		<p class="text-sm text-(--shell-text-muted)">Loading filesystem telemetry…</p>
+		<p class="text-sm text-(--shell-text-muted)">Loading filesystem metrics…</p>
 	{:else if degraded}
 		<div class="flex flex-col items-center gap-1 py-8 px-4 rounded-sm bg-(--shell-surface-muted) border border-dashed border-(--shell-line)">
 			<span class="text-xs font-bold text-(--shell-text-secondary)">Monitoring is unavailable</span>
 			<span class="text-[10px] text-(--shell-text-muted) text-center max-w-160">
 				The monitoring subsystem is degraded or disabled on the control plane. This does not
-				indicate a problem with this VM.
+				indicate a problem with this instance.
 			</span>
 		</div>
 	{:else if error}
@@ -95,7 +95,7 @@
 		</div>
 	{:else if rows.length === 0}
 		<p class="text-sm text-(--shell-text-secondary)">
-			No filesystem telemetry for this guest. Filesystem data appears only when the optional
+			No filesystem metrics for this guest. Filesystem data appears only when the optional
 			guest monitoring agent is installed and its filesystem collector is enabled.
 		</p>
 	{:else}

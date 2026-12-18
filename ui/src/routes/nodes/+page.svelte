@@ -16,7 +16,7 @@ import type { PageData } from './$types';
 	const pageDef = getPageDefinition('/nodes');
 
 	const filters = [
-		{ key: 'query', label: 'Search', type: 'text' as const, placeholder: 'Filter by node name or cluster...' },
+		{ key: 'query', label: 'Search', type: 'text' as const, placeholder: 'Filter by host name or cloud...' },
 		{
 			key: 'state',
 			label: 'State',
@@ -54,14 +54,14 @@ import type { PageData } from './$types';
 	}
 
 	const columns = [
-		{ key: 'name', label: 'Compute Node' },
-		{ key: 'cluster', label: 'Cluster Assignment' },
+		{ key: 'name', label: 'Host' },
+		{ key: 'cluster', label: 'Cloud' },
 		{ key: 'state', label: 'Status' },
-		{ key: 'cpu', label: 'CPU Index', align: 'right' as const },
-		{ key: 'memory', label: 'Memory Index', align: 'right' as const },
-		{ key: 'storage', label: 'Storage Index', align: 'right' as const },
-		{ key: 'hypervisor_capabilities', label: 'Host Features' },
-		{ key: 'version', label: 'Platform Rev' }
+		{ key: 'cpu', label: 'vCPUs capacity', align: 'right' as const },
+		{ key: 'memory', label: 'Memory capacity', align: 'right' as const },
+		{ key: 'storage', label: 'Storage capacity', align: 'right' as const },
+		{ key: 'hypervisor_capabilities', label: 'Hypervisor' },
+		{ key: 'version', label: 'Version' }
 	];
 
 	const tableRows = $derived(items.map(item => ({
@@ -74,9 +74,9 @@ import type { PageData } from './$types';
 	const attentionNodes = $derived(items.filter(n => n.health.trim().toLowerCase() !== 'healthy' || n.alerts > 0).slice(0, 3));
 
 	const metrics = $derived([
-		{ label: 'Compute Capacity', value: items.length, color: 'neutral' as const },
-		{ label: 'Operational', value: items.filter(n => isNodeReady(n.state)).length, color: 'primary' as const },
-		{ label: 'Posture Warning', value: unhealthyNodes.length, color: unhealthyNodes.length > 0 ? 'warning' as const : 'neutral' as const }
+		{ label: 'Hosts', value: items.length, color: 'neutral' as const },
+		{ label: 'Ready', value: items.filter(n => isNodeReady(n.state)).length, color: 'primary' as const },
+		{ label: 'Needs attention', value: unhealthyNodes.length, color: unhealthyNodes.length > 0 ? 'warning' as const : 'neutral' as const }
 	]);
 </script>
 
@@ -88,15 +88,15 @@ import type { PageData } from './$types';
 	onFilterChange={handleFilterChange}
 	onClearFilters={handleClearFilters}
 	state={model.state}
-	emptyTitle="No nodes detected"
-	emptyDescription="Adjust your search criteria or enroll a new compute host."
+	emptyTitle="No hosts found"
+	emptyDescription="Adjust your search criteria or enroll a new host."
 	emptyHint="New hosts must be enrolled via the control-plane CLI."
 	{columns}
 	rows={tableRows}
 	rowHref={(row) => `/nodes/${row.node_id}`}
 >
 	{#snippet sidebar()}
-		<SectionCard title="Host Posture" icon={AlertCircle} badgeLabel={String(attentionNodes.length)}>
+		<SectionCard title="Host health" icon={AlertCircle} badgeLabel={String(attentionNodes.length)}>
 			{#if attentionNodes.length === 0}
 				<p class="empty-hint">No host reports degradation or active alerts.</p>
 			{:else}

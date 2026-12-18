@@ -100,7 +100,7 @@
 </script>
 
 <div class="flex flex-col gap-1">
-	<div class="sidebar-section-label">Infrastructure</div>
+	<div class="sidebar-section-label">Resources</div>
 
 	<div class="flex flex-col pl-2">
 		<NavInventoryState

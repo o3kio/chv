@@ -225,14 +225,14 @@
 				() => createVm(data, token),
 				{
 					patterns: ['vms:'],
-					successMessage: 'VM created successfully',
-					errorMessage: 'Failed to create VM',
+					successMessage: 'Instance created',
+					errorMessage: 'Could not create instance',
 				}
 			);
 			open = false;
 			onSuccess?.();
 		} catch (err) {
-			const message = err instanceof Error ? err.message : 'Failed to create VM';
+			const message = err instanceof Error ? err.message : 'Could not create instance';
 			formError = message;
 		} finally {
 			submitting = false;
@@ -245,7 +245,7 @@
 	const selectedNode = $derived(nodes.find((n) => n.node_id === placementTarget));
 	const placementSummary = $derived(
 		placementTarget === 'auto'
-			? `Automatic (least allocated; ${schedulableNodes.length} schedulable)`
+			? `Automatic (least allocated; ${schedulableNodes.length} schedulable hosts)`
 			: `Pin to ${selectedNode?.name ?? placementTarget}`
 	);
 
@@ -267,7 +267,7 @@
 	});
 </script>
 
-<Modal bind:open title="Create VM - Step {step} of 3" closeOnBackdrop={!submitting} width="wide" initialFocus={step === 1 ? '#vm-name' : step === 2 ? '#vm-username' : '[role="dialog"]'}>
+<Modal bind:open title="Create instance — Step {step} of 3" closeOnBackdrop={!submitting} width="wide" initialFocus={step === 1 ? '#vm-name' : step === 2 ? '#vm-username' : '[role="dialog"]'}>
 	{#if formError}
 		<div
 			class="rounded-sm border border-danger/30 bg-danger/10 px-3 py-2 text-sm text-danger mb-4"

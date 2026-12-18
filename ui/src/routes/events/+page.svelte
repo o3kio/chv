@@ -40,8 +40,8 @@
 			type: 'select' as const,
 			options: [
 				{ value: 'all', label: 'All types' },
-				{ value: 'vm_lifecycle', label: 'VM Lifecycle' },
-				{ value: 'storage', label: 'Storage' },
+				{ value: 'vm_lifecycle', label: 'Instance lifecycle' },
+				{ value: 'storage', label: 'Volumes' },
 				{ value: 'network', label: 'Network' },
 				{ value: 'security', label: 'Security' },
 				{ value: 'system', label: 'System' },
@@ -54,8 +54,8 @@
 			type: 'select' as const,
 			options: [
 				{ value: 'all', label: 'All resources' },
-				{ value: 'vm', label: 'VM' },
-				{ value: 'node', label: 'Node' },
+				{ value: 'vm', label: 'Instance' },
+				{ value: 'node', label: 'Host' },
 				{ value: 'volume', label: 'Volume' },
 				{ value: 'network', label: 'Network' },
 				{ value: 'image', label: 'Image' }
@@ -85,12 +85,12 @@
 	}
 
 	const columns = [
-		{ key: 'severity', label: 'Priority', align: 'center' as const },
-		{ key: 'summary', label: 'Anomaly Summary' },
-		{ key: 'resource', label: 'Detected Resource' },
-		{ key: 'type', label: 'Domain' },
-		{ key: 'state', label: 'Audit State' },
-		{ key: 'occurred', label: 'Sequence Time', align: 'right' as const }
+		{ key: 'severity', label: 'Severity', align: 'center' as const },
+		{ key: 'summary', label: 'Summary' },
+		{ key: 'resource', label: 'Resource' },
+		{ key: 'type', label: 'Type' },
+		{ key: 'state', label: 'State' },
+		{ key: 'occurred', label: 'Occurred', align: 'right' as const }
 	];
 
 	const rows = $derived(
@@ -109,32 +109,32 @@
 	<PageHeaderWithAction page={page} />
 
 	<div class="inventory-metrics">
-		<CompactMetricCard 
-			label="Incident Count" 
-			value={items.length} 
+		<CompactMetricCard
+			label="Events in view"
+			value={items.length}
 			color="neutral"
 		/>
-		<CompactMetricCard 
-			label="Unresolved Faults" 
-			value={items.filter(e => e.severity === 'critical' && e.state !== 'resolved').length} 
+		<CompactMetricCard
+			label="Unresolved critical"
+			value={items.filter(e => e.severity === 'critical' && e.state !== 'resolved').length}
 			color={items.filter(e => e.severity === 'critical' && e.state !== 'resolved').length > 0 ? 'danger' : 'neutral'}
 		/>
-		<CompactMetricCard 
-			label="Active Warnings" 
-			value={items.filter(e => e.severity === 'warning' && e.state !== 'resolved').length} 
+		<CompactMetricCard
+			label="Open warnings"
+			value={items.filter(e => e.severity === 'warning' && e.state !== 'resolved').length}
 			color="warning"
 		/>
-		<CompactMetricCard 
-			label="Resolved Events" 
-			value={items.filter(e => e.state === 'resolved').length} 
+		<CompactMetricCard
+			label="Resolved"
+			value={items.filter(e => e.state === 'resolved').length}
 			color="neutral"
 		/>
 	</div>
 
 	<div class="inventory-controls">
-		<FilterBar 
-			{filters} 
-			activeFilters={model.filters.current} 
+		<FilterBar
+			{filters}
+			activeFilters={model.filters.current}
 			onFilterChange={handleFilterChange}
 			onClearAll={() => goto(appPage.url.pathname)}
 		/>
@@ -145,10 +145,10 @@
 			{#if model.state === 'error'}
 				<ErrorState />
 			{:else if model.state === 'empty'}
-				<EmptyInfrastructureState 
-					title="Incidence registry clear" 
-					description="Adjust your search criteria or domain filters." 
-					hint="System incidents are recorded in the central diagnostic registry."
+				<EmptyInfrastructureState
+					title="No events match these filters"
+					description="Adjust your search criteria or filters."
+					hint="Events are audit records of what happened or was observed. Use Tasks for mutation operations."
 				/>
 			{:else}
 				<InventoryTable {columns} rows={rows}>
@@ -158,9 +158,9 @@
 						{:else if column.key === 'resource'}
 							<ResourceLink kind={row.resource_kind} id={row.resource_id} name={row.resource_name} compact />
 						{:else if column.key === 'state'}
-							<StatusBadge 
-								label={row.state} 
-								tone={row.state === 'resolved' ? 'healthy' : row.state === 'open' ? 'failed' : 'warning'} 
+							<StatusBadge
+								label={row.state}
+								tone={row.state === 'resolved' ? 'healthy' : row.state === 'open' ? 'failed' : 'warning'}
 							/>
 						{:else if column.key === 'summary'}
 							<span class="summary-text">{row.summary}</span>
@@ -173,7 +173,7 @@
 		</section>
 
 		<aside class="support-area">
-			<SectionCard title="Anomaly Priority" icon={ShieldAlert} badgeLabel={String(criticalEvents.length)}>
+			<SectionCard title="Unresolved critical events" icon={ShieldAlert} badgeLabel={String(criticalEvents.length)}>
 				{#if criticalEvents.length === 0}
 					<p class="empty-hint">No events match the current filters.</p>
 				{:else}
@@ -183,7 +183,7 @@
 								<div class="attention-card">
 									<div class="attention-card__main">
 										<span class="res-name">{event.summary}</span>
-										<span class="res-issue">{event.resource_name} (Fault)</span>
+										<span class="res-issue">{event.resource_name} (Critical)</span>
 									</div>
 								</div>
 							</li>
@@ -192,14 +192,14 @@
 				{/if}
 			</SectionCard>
 
-			<SectionCard title="Entropy Tracking" icon={Activity}>
+			<SectionCard title="Event summary" icon={Activity}>
 				<div class="audit-summary">
 					<div class="summary-row">
-						<span>Incidents (24h)</span>
+						<span>Events (24h)</span>
 						<span>{items.filter(e => new Date(e.occurred_at).getTime() > Date.now() - 86400000).length}</span>
 					</div>
 					<div class="summary-row">
-						<span>Resolution Ratio</span>
+						<span>Resolved</span>
 						<span>{items.length ? Math.round((items.filter(e => e.state === 'resolved').length / items.length) * 100) : 100}%</span>
 					</div>
 				</div>

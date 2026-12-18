@@ -34,19 +34,19 @@
 </script>
 
 <ResourceDetailHeader
-	title="Requested workload unreachable"
-	eyebrow={`VM ID ${requestedVmId ?? vmId}`}
+	title="Instance details unavailable"
+	eyebrow={`Instance ID ${requestedVmId ?? vmId}`}
 	statusLabel="unreachable"
 	tone="failed"
-	description="The control plane could not assemble a reliable VM record for this route. Keep the operator in a recovery workflow instead of a blank dead end."
-	parentLabel="Virtual machines"
+	description="The control plane could not load a complete record for this instance. Use the recovery options below."
+	parentLabel="Instances"
 	parentHref="/vms"
 >
 	{#snippet actions()}
 		<div class="header-actions">
 			<Button variant="secondary" onclick={() => goto('/vms')}>
 				<ArrowLeft size={14} />
-				Back to Catalog
+				Back to Instances
 			</Button>
 			<Button variant="primary" onclick={onRetry}>
 				<RotateCcw size={14} />
@@ -63,54 +63,54 @@
 				<AlertTriangle size={18} />
 			</div>
 			<div class="recovery-hero__copy">
-				<h2>Workload telemetry could not be resolved.</h2>
+				<h2>Instance details could not be loaded.</h2>
 				<p>
-					The requested VM may still exist, but the control plane could not join live guest
+					The instance may still exist, but the control plane could not join live guest
 					signals, placement data, or recent task state into a usable record.
 				</p>
-				<span>Most often this is a transient API gap, a stale route, or a node-side reporting interruption.</span>
+				<span>Most often this is a transient API gap, a stale route, or a host reporting interruption.</span>
 			</div>
 		</div>
 
-		<SectionCard title="Recovery Paths" icon={ChevronRight} badgeLabel="Operator Actions">
+		<SectionCard title="Recovery options" icon={ChevronRight}>
 			<div class="recovery-actions-grid">
 				<a href="/vms" class="recovery-action">
-					<strong>Return to virtual machines</strong>
-					<span>Check whether the workload is still listed and whether its posture changed.</span>
+					<strong>Return to Instances</strong>
+					<span>Check whether the instance is still listed and whether its health changed.</span>
 				</a>
 				<a href="/" class="recovery-action">
-					<strong>Open fleet overview</strong>
-					<span>Look for node degradation, alert spikes, or task backlog before retrying.</span>
+					<strong>Open Overview</strong>
+					<span>Look for host degradation, alert spikes, or task backlog before retrying.</span>
 				</a>
 				<a href="/events" class="recovery-action">
-					<strong>Inspect event stream</strong>
-					<span>Use the incident feed to confirm whether this is a routing problem or a guest-side failure.</span>
+					<strong>View Events</strong>
+					<span>Use Events to confirm whether this is a routing problem or a guest-side failure.</span>
 				</a>
 			</div>
 		</SectionCard>
 	</section>
 
 	<aside class="detail-recovery__rail">
-		<SectionCard title="Requested Object" icon={Info}>
+		<SectionCard title="Requested resource" icon={Info}>
 			<PropertyGrid
 				columns={1}
 				properties={[
-					{ label: 'Requested VM ID', value: requestedVmId ?? (vmId || 'Unknown') },
+					{ label: 'Requested instance ID', value: requestedVmId ?? (vmId || 'Unknown') },
 					{ label: 'Requested tab', value: currentTab || 'summary' },
 					{ label: 'Known host', value: nodeId || 'Not available' }
 				]}
 			/>
 		</SectionCard>
 
-		<SectionCard title="Operator Checklist" icon={ShieldCheck}>
+		<SectionCard title="Checklist" icon={ShieldCheck}>
 			<ul class="recovery-checklist">
-				<li>Confirm the workload still exists in the VM catalog.</li>
-				<li>Verify the host node is still reporting into the control plane.</li>
-				<li>Retry the lookup after the fleet event queue settles.</li>
+				<li>Confirm the instance still exists in Instances.</li>
+				<li>Verify the host is still reporting to the control plane.</li>
+				<li>Retry the lookup after the event queue settles.</li>
 			</ul>
 		</SectionCard>
 
-		<SectionCard title="Failure Shape" icon={Activity}>
+		<SectionCard title="Error details" icon={Activity}>
 			<div class="recovery-facts">
 				{#if errorMessage}
 					<p><strong>Error:</strong> {errorMessage}</p>

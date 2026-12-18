@@ -53,7 +53,7 @@
 			const res = await listNodes({ page: 1, page_size: 100, filters: {} }, token);
 			nodes = res.items;
 		} catch (err: unknown) {
-			const message = err instanceof Error ? err.message : 'Failed to load nodes';
+			const message = err instanceof Error ? err.message : 'Failed to load hosts';
 			error = message;
 		} finally {
 			loading = false;
@@ -66,17 +66,17 @@
 	}
 </script>
 
-<Modal bind:open title="Migrate VM" onClose={onclose}>
+<Modal bind:open title="Migrate instance" onClose={onclose}>
 {#snippet children()}
 	<div class="form-fields">
 		<p class="description">
-			Migrate VM <strong>{vmId}</strong> to a target node. The VM is paused before any data is
-			copied and stays paused for the full disk and memory transfer. Live migration is disabled
+			Migrate instance <strong>{vmId}</strong> to a target host. The instance is paused before any data
+			is copied and stays paused for the full disk and memory transfer. Live migration is disabled
 			until #394 is proven.
 		</p>
 
 		{#if loading}
-			<p class="loading-hint">Loading available nodes...</p>
+			<p class="loading-hint">Loading available hosts…</p>
 		{:else if error}
 			<div class="form-error">
 				<AlertCircle size={14} />
@@ -84,13 +84,13 @@
 			</div>
 		{:else if eligibleNodes.length === 0}
 			<div class="form-error">
-				No eligible target nodes available. Nodes must be in TenantReady state.
+				No eligible target hosts available. Hosts must be in TenantReady state.
 			</div>
 		{:else}
 			<div class="field">
-				<label for="migrate-target-node">Target Node</label>
+				<label for="migrate-target-node">Target host</label>
 				<select id="migrate-target-node" bind:value={selectedNodeId}>
-					<option value="" disabled>Select a node...</option>
+					<option value="" disabled>Select a host…</option>
 					{#each eligibleNodes as node (node.node_id)}
 						<option value={node.node_id}>{node.name} ({node.node_id})</option>
 					{/each}
@@ -110,7 +110,7 @@
 				<div class="downtime-warning" id="migrate-pause-first-warning" role="alert">
 					<AlertCircle size={14} />
 					<span>
-						Stop-the-world migration: the VM is paused for the full disk and memory transfer
+						Stop-the-world migration: the instance is paused for the full disk and memory transfer
 						and is unreachable for the entire migration.
 					</span>
 				</div>
@@ -126,7 +126,7 @@
 		disabled={submitting || !selectedNodeId || loading}
 		variant="primary"
 	>
-		{submitting ? 'Migrating...' : 'Migrate'}
+		{submitting ? 'Migrating…' : 'Migrate instance'}
 	</Button>
 {/snippet}
 </Modal>

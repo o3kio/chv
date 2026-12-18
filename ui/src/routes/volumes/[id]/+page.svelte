@@ -136,11 +136,11 @@
 
 <div class="resource-detail">
 	{#if detail.state === 'error'}
-		<ErrorState title="Volume Detail Unavailable" description="Failed to retrieve block device metadata." />
+		<ErrorState title="Volume details unavailable" description="Could not load this volume from the control plane." />
 	{:else if detail.state === 'empty'}
 		<EmptyInfrastructureState
 			hint="Check the ID and try again"
-			title="Volume Not Found"
+			title="Volume not found"
 			description="The requested volume ID is not recognized."
 		/>
 	{:else}
@@ -151,7 +151,7 @@
 			tone={normalizeTone(detail.summary.status)}
 			parentLabel="Volumes"
 			parentHref="/volumes"
-			description="Persistent block storage device."
+			description="Persistent volume."
 		>
 			{#snippet actions()}
 				<VolumeActions
@@ -170,15 +170,15 @@
 		<main class="detail-grid">
 			<section class="detail-main-span">
 				<div class="summary-top">
-					<SectionCard title="Volume Posture" icon={Database}>
+					<SectionCard title="Volume summary" icon={Database}>
 						<PropertyGrid properties={[...view.postureProps, ...view.attachmentProps]} columns={4} />
 					</SectionCard>
 				</div>
 
 				<div class="detail-sections">
-					<SectionCard title="Attachment Info" icon={Box}>
+					<SectionCard title="Attachment" icon={Box}>
 						{#if !detail.summary.attached_vm_id}
-							<p class="empty-hint">This volume is currently available and not attached to any VM.</p>
+							<p class="empty-hint">This volume is not attached to an instance.</p>
 						{:else}
 							<div class="attachment-info">
 								<p>
@@ -186,7 +186,7 @@
 									<code>{detail.summary.device_name}</code>.
 								</p>
 								<a href={`/vms/${detail.summary.attached_vm_id}`} class="btn-secondary btn-sm">
-									View VM
+									View instance
 								</a>
 							</div>
 						{/if}
@@ -196,24 +196,25 @@
 						<TaskTimeline tasks={view.timelineTasks} />
 					</SectionCard>
 
-					<SectionCard title="Metadata & Config" icon={Info}>
+					<SectionCard title="Configuration" icon={Info}>
 						<PropertyGrid properties={view.configProps} columns={2} />
 					</SectionCard>
 				</div>
 			</section>
 
 			<aside class="detail-side-span">
-				<SectionCard title="Storage Backend">
+				<SectionCard title="Storage backend">
 					<PropertyGrid
 						columns={1}
 						properties={[
-							{ label: 'Kind', value: detail.summary.volume_kind || '—' },
-							{ label: 'Storage Class', value: detail.summary.storage_class || '—' }
+							{ label: 'Volume kind', value: detail.summary.volume_kind || '—' },
+							{ label: 'Storage class', value: detail.summary.storage_class || '—' }
 						]}
 					/>
+					<p class="empty-hint">Storage class selects the backend class for this volume. Volumes are not listed in a separate pool catalog.</p>
 				</SectionCard>
 
-				<SectionCard title="Health Status" icon={AlertTriangle}>
+				<SectionCard title="Health" icon={AlertTriangle}>
 					<p class="empty-hint">
 						Control plane reports health as
 						<strong>{detail.summary.health || 'unknown'}</strong>.

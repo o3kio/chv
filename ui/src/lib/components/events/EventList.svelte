@@ -46,10 +46,10 @@
   };
 
   const resourceFilters = [
-    { id: 'vm', label: 'VM', icon: Server },
+    { id: 'vm', label: 'Instance', icon: Server },
     { id: 'image', label: 'Image', icon: ImageIcon },
     { id: 'network', label: 'Network', icon: Network },
-    { id: 'storage', label: 'Storage', icon: HardDrive }
+    { id: 'storage', label: 'Volumes', icon: HardDrive }
   ];
 
   // Functions instead of derived to avoid array creation

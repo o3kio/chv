@@ -43,17 +43,17 @@
 	}
 
 	const volumeColumns = [
-		{ key: 'name', label: 'Volume Identity' },
-		{ key: 'size', label: 'Density', align: 'right' as const },
-		{ key: 'device_name', label: 'Device Path' },
-		{ key: 'health', label: 'Integrity', align: 'center' as const }
+		{ key: 'name', label: 'Volume' },
+		{ key: 'size', label: 'Size', align: 'right' as const },
+		{ key: 'device_name', label: 'Device' },
+		{ key: 'health', label: 'Health', align: 'center' as const }
 	];
 
 	const nicColumns = [
-		{ key: 'network_name', label: 'Fabric Registry' },
-		{ key: 'ip_address', label: 'Primary IP' },
-		{ key: 'mac_address', label: 'L2 Identity' },
-		{ key: 'addressing_mode', label: 'DHCP/STA', align: 'center' as const }
+		{ key: 'network_name', label: 'Network' },
+		{ key: 'ip_address', label: 'IP address' },
+		{ key: 'mac_address', label: 'MAC address' },
+		{ key: 'addressing_mode', label: 'Addressing', align: 'center' as const }
 	];
 
 	const volumeRows = $derived(
@@ -66,9 +66,9 @@
 	const nicRows = $derived(
 		nics.map(n => ({
 			...n,
-			ip_address: n.ip_address || 'UNASSIGNED',
+			ip_address: n.ip_address || 'Unassigned',
 			addressing_mode: {
-				label: n.addressing_mode === 'internal' ? 'DHCP' : 'STATIC',
+				label: n.addressing_mode === 'internal' ? 'DHCP' : 'Static',
 				tone: n.addressing_mode === 'internal' ? 'healthy' : 'warning'
 			}
 		}))
@@ -83,13 +83,13 @@
 </script>
 
 <div class="summary-top">
-	<SectionCard title="Workload Posture" icon={Activity}>
+	<SectionCard title="Instance summary" icon={Activity}>
 		<PropertyGrid
 			properties={[
-				{ label: 'Reported Power', value: powerState },
-				{ label: 'Safety Integrity', value: health },
-				{ label: 'Core Alloc', value: cpu },
-				{ label: 'RAM Reserv', value: memory }
+				{ label: 'Power state', value: powerState },
+				{ label: 'Health', value: health },
+				{ label: 'vCPUs', value: cpu },
+				{ label: 'Allocated memory', value: memory }
 			]}
 			columns={4}
 		/>
@@ -106,9 +106,9 @@
 	}} />
 </div>
 
-<SectionCard title="Storage Fabric" icon={Database} badgeLabel={String(volumes.length)}>
+<SectionCard title="Volumes" icon={Database} badgeLabel={String(volumes.length)}>
 	{#if volumes.length === 0}
-		<p class="empty-hint">No storage volumes mapped to this workload fabric.</p>
+		<p class="empty-hint">No volumes are attached to this instance.</p>
 	{:else}
 		<InventoryTable
 			columns={volumeColumns}
@@ -128,9 +128,9 @@
 	{/if}
 </SectionCard>
 
-<SectionCard title="Network Mesh" icon={Network} badgeLabel={String(nics.length)}>
+<SectionCard title="Networks" icon={Network} badgeLabel={String(nics.length)}>
 	{#if nics.length === 0}
-		<p class="empty-hint">No L2 interfaces defined for this virtual entity.</p>
+		<p class="empty-hint">No networks are attached to this instance.</p>
 	{:else}
 		<InventoryTable
 			columns={nicColumns}
@@ -147,7 +147,7 @@
 	{/if}
 </SectionCard>
 
-<SectionCard title="Operational History" icon={Activity}>
+<SectionCard title="Recent tasks" icon={Activity}>
 	<TaskTimeline tasks={timelineTasks} />
 </SectionCard>
 

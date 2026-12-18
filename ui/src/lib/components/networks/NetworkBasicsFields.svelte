@@ -108,7 +108,7 @@
 	</FormField>
 {/if}
 
-<FormField label="Default Network" helper="Set as default for dev-install workloads" labelFor="is-default">
+<FormField label="Default Network" helper="Set as the default network for dev-install instances" labelFor="is-default">
 	<input
 		id="is-default"
 		type="checkbox"

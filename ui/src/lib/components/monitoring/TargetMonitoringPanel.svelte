@@ -87,7 +87,7 @@
 		<span class="source-note">
 			{targetKind === 'vm'
 				? 'Host-accounted measurements from the VMM process; guest-visible metrics appear only when a guest agent reports them'
-				: 'Node OS measurements, collected by the agent on this node'}
+				: 'Host OS measurements, collected by the agent on this host'}
 		</span>
 		<TimeRangePicker value={selectedRange} onChange={setRange} />
 	</div>
@@ -101,7 +101,7 @@
 			<span class="state-title">Monitoring is unavailable</span>
 			<span class="state-hint">
 				The monitoring subsystem is degraded or disabled on the control plane.
-				This does not indicate a problem with this {targetKind === 'vm' ? 'VM' : 'node'}.
+				This does not indicate a problem with this {targetKind === 'vm' ? 'instance' : 'host'}.
 			</span>
 		</div>
 	{:else if error}
@@ -113,7 +113,7 @@
 		<div class="state-box">
 			<span class="state-title">No monitoring data</span>
 			<span class="state-hint">
-				No metric has been collected for this {targetKind === 'vm' ? 'VM' : 'node'} yet.
+				No metric has been collected for this {targetKind === 'vm' ? 'instance' : 'host'} yet.
 			</span>
 		</div>
 	{:else}

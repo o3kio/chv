@@ -36,18 +36,18 @@ export function buildQuickActions(closePalette: () => void): QuickAction[] {
   return [
     {
       id: 'create-vm',
-      title: 'Create Virtual Machine',
-      description: 'Open virtual machine inventory',
+      title: 'Create instance',
+      description: 'Open instance inventory to create an instance',
       icon: Plus,
       shortcut: ['c'],
-      keywords: ['vm', 'create', 'new', 'virtual machine', 'launch'],
-      section: 'VMs',
+      keywords: ['vm', 'instance', 'create', 'new', 'launch'],
+      section: 'Instances',
       action: () => goto('/vms')
     },
     {
       id: 'go-dashboard',
       title: 'Go to Overview',
-      description: 'View fleet overview',
+      description: 'View overview',
       icon: Home,
       shortcut: ['g', 'd'],
       keywords: ['overview', 'dashboard', 'home', 'main'],
@@ -56,18 +56,18 @@ export function buildQuickActions(closePalette: () => void): QuickAction[] {
     },
     {
       id: 'go-vms',
-      title: 'Go to Virtual Machines',
-      description: 'View all VMs',
+      title: 'Go to Instances',
+      description: 'View all instances',
       icon: Server,
       shortcut: ['g', 'v'],
-      keywords: ['vms', 'virtual machines', 'instances'],
+      keywords: ['vms', 'virtual machines', 'instances', 'workloads'],
       section: 'Navigation',
       action: () => goto('/vms')
     },
     {
       id: 'go-images',
       title: 'Go to Images',
-      description: 'Manage OS images',
+      description: 'Manage images and templates',
       icon: Image,
       shortcut: ['g', 'i'],
       keywords: ['images', 'os', 'templates', 'iso'],
@@ -77,10 +77,10 @@ export function buildQuickActions(closePalette: () => void): QuickAction[] {
     {
       id: 'go-volumes',
       title: 'Go to Volumes',
-      description: 'View volume inventory',
+      description: 'View volumes',
       icon: HardDrive,
       shortcut: ['g', 's'],
-      keywords: ['volumes', 'storage', 'pools', 'disks'],
+      keywords: ['volumes', 'storage', 'disks', 'block devices'],
       section: 'Navigation',
       action: () => goto('/volumes')
     },

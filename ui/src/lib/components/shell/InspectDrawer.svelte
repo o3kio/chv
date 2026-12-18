@@ -95,12 +95,12 @@
 			{#if isLoading}
 				<div class="py-12 flex flex-col items-center gap-3 text-[10px] font-extrabold text-(--chv-color-neutral-500)">
 					<Loader2 size={16} class="animate-spin" />
-					<span>COLLECTING_TELEMETRY...</span>
+					<span>Loading details…</span>
 				</div>
 			{:else if details}
 				<div class="flex flex-col gap-6">
 					<div class="flex flex-col gap-2.5">
-						<div class="text-[9px] font-extrabold text-(--chv-color-neutral-500) uppercase tracking-widest">Operational Posture</div>
+						<div class="text-[9px] font-extrabold text-(--chv-color-neutral-500) uppercase tracking-widest">Status</div>
 						<PostureCard status={details.status} actual_state={details.actual_state} />
 					</div>
 
@@ -117,7 +117,7 @@
 					</div>
 
 					<a href={`/${active.type}s/${active.id}`} class="flex items-center justify-between p-3 bg-[rgba(var(--color-primary-rgb),0.1)] text-primary no-underline text-[10px] font-extrabold rounded-xs mt-2 hover:bg-[rgba(var(--color-primary-rgb),0.15)]">
-						<span>FULL_INSPECTION_DETAIL</span>
+						<span>Open full details</span>
 						<ChevronRight size={14} />
 					</a>
 				</div>

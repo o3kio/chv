@@ -149,7 +149,7 @@
 						value={query}
 						oninput={handleInput}
 						data-focus-initial
-						placeholder="Search VMs, images, networks..."
+						placeholder="Search instances, hosts, images, networks..."
 						class="min-w-0 flex-1 rounded-xs bg-transparent text-base outline-hidden placeholder:text-(--shell-text-muted) focus-visible:ring-2 focus-visible:ring-primary/50"
 						aria-label="Search"
 						aria-autocomplete="list"

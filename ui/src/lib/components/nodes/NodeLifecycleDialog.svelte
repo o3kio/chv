@@ -27,18 +27,18 @@
 
 	const title = $derived(
 		action === 'remove'
-			? `Remove ${nodeId}`
+			? `Remove host ${nodeId}`
 			: action === 'drain'
-				? `Drain ${nodeId}`
-				: `Enter maintenance on ${nodeId}`
+				? `Drain host ${nodeId}`
+				: `Enter maintenance on host ${nodeId}`
 	);
 
 	const description = $derived(
 		action === 'remove'
-			? 'Removal tombstones the node identity and revokes its certificate. The node id can never be reused: re-enrollment needs a new node id.'
+			? 'Removal permanently deletes the host identity and revokes its certificate. The host ID can never be reused: re-enrollment needs a new host ID.'
 			: action === 'drain'
-				? 'Drain stops new placement. Running workloads keep running unless you opt in to stopping them.'
-				: 'Maintenance moves the node out of placement. Running workloads block the transition unless you force it with a reason.'
+				? 'Draining stops new placement on this host. Running instances keep running unless you opt in to stopping them.'
+				: 'Maintenance moves the host out of placement. Running instances block the transition unless you force it with a reason.'
 	);
 
 	const reasonRequired = $derived(action === 'remove' || (action === 'enter_maintenance' && force));
@@ -90,17 +90,17 @@
 			</label>
 			<label class="checkbox">
 				<input type="checkbox" bind:checked={allowWorkloadStop} />
-				<span>Stop workloads still running on this node</span>
+				<span>Stop instances still running on this host</span>
 			</label>
 		{:else if action === 'drain'}
 			<label class="checkbox">
 				<input type="checkbox" bind:checked={allowWorkloadStop} />
-				<span>Stop workloads still running on this node</span>
+				<span>Stop instances still running on this host</span>
 			</label>
 		{:else}
 			<label class="checkbox">
 				<input type="checkbox" bind:checked={force} />
-				<span>Force maintenance with running workloads</span>
+				<span>Force maintenance with running instances</span>
 			</label>
 			<label class="field">
 				<span>Reason {force ? '(required when forcing)' : '(optional)'}</span>
@@ -117,7 +117,7 @@
 			disabled={!canConfirm}
 			loading={busy}
 		>
-			{action === 'remove' ? 'REMOVE_NODE' : action === 'drain' ? 'DRAIN' : 'ENTER_MAINTENANCE'}
+			{action === 'remove' ? 'Remove host' : action === 'drain' ? 'Drain host' : 'Enter maintenance'}
 		</Button>
 	{/snippet}
 </Modal>

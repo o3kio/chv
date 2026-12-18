@@ -26,6 +26,6 @@
 	</div>
 	<div class="flex flex-col gap-0.5">
 		<h3 class="text-sm font-extrabold text-(--chv-color-neutral-900) m-0 leading-none">{label}</h3>
-		<span class="text-[9px] font-bold text-(--chv-color-neutral-400) font-mono">ID // {id.slice(0, 12)}</span>
+		<span class="text-[9px] font-bold text-(--chv-color-neutral-400) font-mono">ID {id.slice(0, 12)}</span>
 	</div>
 </section>

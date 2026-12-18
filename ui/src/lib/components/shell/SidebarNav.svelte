@@ -257,7 +257,7 @@
 			class="min-w-0 flex-1 border-0 bg-transparent py-[0.35rem] px-0 text-(length:--chv-text-xs) text-(--sidebar-text-strong) placeholder:text-(--sidebar-text-muted) focus-visible:outline-hidden"
 			value={searchQuery}
 			oninput={handleSearchInput}
-			aria-label="Search fleet resources"
+			aria-label="Search resources"
 		/>
 	</div>
 

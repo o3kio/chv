@@ -1,6 +1,5 @@
 <script lang="ts">
 	import type { PageDefinition } from '#lib/shell/app-shell.ts';
-	import StatusBadge from '#lib/components/shell/StatusBadge.svelte';
 
 	interface Props {
 		page: PageDefinition;
@@ -28,10 +27,5 @@
 
 	<div class="flex flex-wrap items-center justify-between gap-x-5 gap-y-[0.9rem]">
 		<p class="max-w-3xl text-(length:--chv-text-sm) leading-relaxed text-(--shell-text-secondary)">{page.description}</p>
-		<div class="flex flex-wrap gap-[0.55rem]">
-			{#each page.badges as badge}
-				<StatusBadge {...badge} />
-			{/each}
-		</div>
 	</div>
 </header>

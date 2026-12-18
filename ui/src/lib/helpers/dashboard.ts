@@ -150,10 +150,10 @@ export const defaultPanelState: Record<PanelId, boolean> = {
 };
 
 export const dashboardPanels: { id: PanelId; label: string }[] = [
-	{ id: 'briefing', label: 'Fleet Briefing' },
-	{ id: 'attention', label: 'Immediate Attention' },
-	{ id: 'pipeline', label: 'Operation Pipeline' },
-	{ id: 'capacity', label: 'Capacity Pressure' }
+	{ id: 'briefing', label: 'Summary' },
+	{ id: 'attention', label: 'Needs attention' },
+	{ id: 'pipeline', label: 'Active tasks' },
+	{ id: 'capacity', label: 'Resource usage' }
 ];
 
 // ------------------------------------------------------------------
@@ -162,9 +162,9 @@ export const dashboardPanels: { id: PanelId; label: string }[] = [
 
 export function getPressureState(value: number): string {
 	if (value >= 90) return 'Critical';
-	if (value >= 75) return 'Pressure';
-	if (value >= 45) return 'Warm';
-	return 'Idle';
+	if (value >= 75) return 'High';
+	if (value >= 45) return 'Moderate';
+	return 'Low';
 }
 
 export interface RecentTaskViewModel {
@@ -226,28 +226,28 @@ export function buildFleetBriefing(
 ): FleetBriefingItem[] {
 	return [
 		{
-			label: 'Control-plane reach',
-			value: `${nodes.length} reporting nodes`,
+			label: 'Host reporting',
+			value: `${nodes.length} reporting hosts`,
 			note:
 				overview.nodes_degraded > 0
-					? `${overview.nodes_degraded} node signals need review`
-					: 'Fleet reporting is stable'
+					? `${overview.nodes_degraded} hosts need review`
+					: 'Host reporting is stable'
 		},
 		{
-			label: 'Workload posture',
+			label: 'Instance state',
 			value: `${overview.vms_running} active of ${overview.vms_total || vms.length}`,
 			note:
 				overview.unresolved_alerts > 0
-					? `${overview.unresolved_alerts} unresolved operator alerts`
-					: 'No blocking workload alarms'
+					? `${overview.unresolved_alerts} unresolved alerts`
+					: 'No blocking instance alerts'
 		},
 		{
-			label: 'Execution queue',
-			value: `${overview.active_tasks || 0} active operations`,
+			label: 'Active tasks',
+			value: `${overview.active_tasks || 0} active tasks`,
 			note:
 				overview.recent_tasks.length > 0
-					? `Latest activity: ${overview.recent_tasks[0].operation}`
-					: 'No recent task churn'
+					? `Latest task: ${overview.recent_tasks[0].operation}`
+					: 'No recent tasks'
 		}
 	];
 }
@@ -274,9 +274,9 @@ export function buildPressureCards(overview: OverviewModel): PressureCard[] {
 		});
 	};
 
-	addCard('CPU envelope', overview.cpu_usage_percent);
-	addCard('Memory envelope', overview.memory_usage_percent);
-	addCard('Storage pressure', overview.storage_usage_percent);
+	addCard('CPU usage', overview.cpu_usage_percent);
+	addCard('Memory usage', overview.memory_usage_percent);
+	addCard('Storage usage', overview.storage_usage_percent);
 
 	return cards;
 }

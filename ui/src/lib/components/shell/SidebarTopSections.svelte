@@ -21,7 +21,7 @@
 	);
 </script>
 
-<!-- DESIGN group (Architecture Designer) — placed above Fleet Overview per ADR-037 -->
+<!-- DESIGN group (Architecture Designer) — placed above Overview per ADR-037 -->
 <div class="flex flex-col gap-1" data-testid="nav-design-group">
 	<button
 		type="button"
@@ -52,13 +52,13 @@
 				aria-current={savedTopologiesActive ? 'page' : undefined}
 			>
 				<LayoutGrid size={14} />
-				<span>Saved Topologies</span>
+				<span>Architectures</span>
 			</a>
 		</div>
 	{/if}
 </div>
 
-<!-- Fleet Overview -->
+<!-- Overview -->
 <div class="flex flex-col gap-1">
 	<a
 		href="/"
@@ -66,6 +66,6 @@
 		aria-current={isActive('/', page.url.pathname) ? 'page' : undefined}
 	>
 		<House size={14} />
-		<span>Fleet Overview</span>
+		<span>Overview</span>
 	</a>
 </div>

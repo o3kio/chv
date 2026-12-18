@@ -40,26 +40,26 @@
 		</button>
 
 		{#if !open}
-			<button class="support-rail-tab" type="button" onclick={onToggle} title="Placement audit" aria-label="Expand placement audit">
+			<button class="support-rail-tab" type="button" onclick={onToggle} title="Placement" aria-label="Expand placement details">
 				<ChevronRight size={13} />
 			</button>
-			<button class="support-rail-tab" type="button" onclick={onToggle} title="Workload meta" aria-label="Expand workload meta">
+			<button class="support-rail-tab" type="button" onclick={onToggle} title="Instance details" aria-label="Expand instance details">
 				<Info size={13} />
 			</button>
 		{/if}
 	</div>
 
 	{#if open}
-		<SectionCard title="Placement Audit" icon={ChevronRight}>
+		<SectionCard title="Placement" icon={ChevronRight}>
 			<PropertyGrid
 				columns={1}
 				properties={[
-					{ label: 'Fabric Host', value: nodeId }
+					{ label: 'Host ID', value: nodeId }
 				]}
 			/>
 		</SectionCard>
 
-		<SectionCard title="Workload Meta" icon={Info}>
+		<SectionCard title="Instance details" icon={Info}>
 			<PropertyGrid properties={configProps} columns={1} />
 		</SectionCard>
 	{/if}

@@ -19,7 +19,7 @@
 		role="status"
 	>
 		<Loader2 size={12} class="animate-spin" aria-hidden="true" />
-		<span>Syncing fleet...</span>
+		<span>Loading...</span>
 	</div>
 {:else if emptyKind === 'error'}
 	<div class="app-nav__state app-nav__state--error" role="alert" data-testid="nav-inventory-error">

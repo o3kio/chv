@@ -20,7 +20,7 @@ import Button from '#lib/components/primitives/Button.svelte';
 	const pageDef = getPageDefinition('/vms');
 
 	const filters = [
-		{ key: 'query', label: 'Search', type: 'text' as const, placeholder: 'Name or node...' },
+		{ key: 'query', label: 'Search', type: 'text' as const, placeholder: 'Name or host...' },
 		{
 			key: 'powerState',
 			label: 'Power',
@@ -59,13 +59,13 @@ import Button from '#lib/components/primitives/Button.svelte';
 	}
 
 	const columns = [
-		{ key: 'name', label: 'Workload' },
-		{ key: 'node_id', label: 'Host Node' },
-		{ key: 'power_state', label: 'State', align: 'center' as const },
-		{ key: 'health', label: 'Posture' },
-		{ key: 'cpu', label: 'CPU', align: 'right' as const },
-		{ key: 'memory', label: 'Memory', align: 'right' as const },
-		{ key: 'last_task', label: 'Recent Operation' }
+		{ key: 'name', label: 'Instance' },
+		{ key: 'node_id', label: 'Host' },
+		{ key: 'power_state', label: 'Power state', align: 'center' as const },
+		{ key: 'health', label: 'Health' },
+		{ key: 'cpu', label: 'vCPUs', align: 'right' as const },
+		{ key: 'memory', label: 'Allocated memory', align: 'right' as const },
+		{ key: 'last_task', label: 'Last task' }
 	];
 
 	function mapHealthTone(health: string): string {
@@ -128,7 +128,7 @@ import Button from '#lib/components/primitives/Button.svelte';
 	const attentionCount = $derived(items.filter(v => isUnhealthy(v.health) || (v.alerts ?? 0) > 0).length);
 
 	const metrics = $derived([
-		{ label: 'Catalog', value: items.length, color: 'neutral' as const },
+		{ label: 'Instances', value: items.length, color: 'neutral' as const },
 		{ label: 'Observed Running', value: observedRunning, color: 'primary' as const },
 		{ label: 'Desired Running', value: desiredRunning, color: 'accent' as const },
 		{ label: 'Attention', value: attentionCount, color: attentionCount > 0 ? 'warning' as const : 'neutral' as const }
@@ -143,9 +143,9 @@ import Button from '#lib/components/primitives/Button.svelte';
 	onFilterChange={handleFilterChange}
 	onClearFilters={handleClearFilters}
 	state={model.state}
-	emptyTitle="Discovery Filter Active"
-	emptyDescription="No workloads match the current projection."
-	emptyHint="Refine your search parameters or check archived objects."
+	emptyTitle="No instances match these filters"
+	emptyDescription="No instances match the current filters."
+	emptyHint="Adjust the filters, or create an instance to get started."
 	{columns}
 	rows={tableRows}
 	rowHref={(row) => `/vms/${row.vm_id}`}
@@ -153,27 +153,27 @@ import Button from '#lib/components/primitives/Button.svelte';
 	{#snippet headerActions()}
 		<Button variant="primary" onclick={() => (modalOpen = true)}>
 			<Plus size={14} />
-			Deploy Workload
+			Create instance
 		</Button>
 	{/snippet}
 
 	{#snippet sidebar()}
-		<SectionCard title="Dispatch Cue" icon={Activity} badgeLabel={items.length > 0 ? 'Live' : 'Idle'}>
+		<SectionCard title="Instance summary" icon={Activity} badgeLabel={items.length > 0 ? 'Live' : 'Idle'}>
 			<div class="dispatch-cue">
-				<p>Use this page as the operator queue, not a vanity dashboard.</p>
+				<p>Observed and desired power states are reported separately.</p>
 				<span>
 					{#if items.length > 0}
-						{observedRunning} observed running and {desiredRunning} desired running across {items.length} indexed workloads{#if observedUnknown > 0} ({observedUnknown} without an observation){/if}.
+						{observedRunning} observed running and {desiredRunning} desired running across {items.length} instances{#if observedUnknown > 0} ({observedUnknown} without an observation){/if}.
 					{:else}
-						No workloads are currently indexed.
+						No instances have been reported yet.
 					{/if}
 				</span>
 			</div>
 		</SectionCard>
 
-		<SectionCard title="Anomaly Detection" icon={AlertCircle} badgeLabel={String(attentionVms.length)}>
+		<SectionCard title="Needs attention" icon={AlertCircle} badgeLabel={String(attentionVms.length)}>
 			{#if attentionVms.length === 0}
-				<p class="empty-hint">No workload reports degradation or active alerts.</p>
+				<p class="empty-hint">No instance reports degradation or active alerts.</p>
 			{:else}
 				<ul class="attention-list">
 					{#each attentionVms as vm}
@@ -181,7 +181,7 @@ import Button from '#lib/components/primitives/Button.svelte';
 							<a href={`/vms/${vm.vm_id}`} class="attention-card">
 								<div class="attention-card__main">
 									<span class="res-name">{vm.name}</span>
-									<span class="res-issue">{vm.alerts || 0} signals / {vm.health}</span>
+									<span class="res-issue">{vm.alerts || 0} alerts / {vm.health}</span>
 								</div>
 							</a>
 						</li>

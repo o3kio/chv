@@ -11,13 +11,9 @@ import {
 	Settings,
 	Wrench
 } from 'lucide-svelte';
+import { OPERATOR_VOCABULARY, TASK_VS_AUDIT_COPY } from './operator-vocabulary.ts';
 
 export type ShellTone = 'healthy' | 'warning' | 'degraded' | 'failed' | 'unknown';
-
-export interface BadgeDefinition {
-	label: string;
-	tone: ShellTone;
-}
 
 export interface PageDefinition {
 	href: string;
@@ -26,7 +22,6 @@ export interface PageDefinition {
 	eyebrow: string;
 	description: string;
 	icon: typeof House;
-	badges: BadgeDefinition[];
 	aliases?: string[];
 }
 
@@ -35,167 +30,121 @@ const pageDefinitions: PageDefinition[] = [
 		href: '/',
 		navLabel: 'Overview',
 		title: 'Overview',
-		eyebrow: 'Fleet overview',
+		eyebrow: 'Overview',
 		description:
-			'Fleet health, capacity pressure, active tasks, and alerts requiring attention.',
+			'Cloud, host, and instance health, capacity usage, active tasks, and alerts that need attention.',
 		icon: House,
 		// #447 review ruling 2 (2026-10-07): the former alias path
 		// `/metrics` was shadowed by the control plane's matched admin
 		// prometheus route on every hard load (F5/deep link → 401 or
 		// prometheus text, the SPA redirect never ran) — renamed to a
 		// non-colliding top-level segment.
-		aliases: ['/observability'],
-		badges: [
-			{ label: 'Operational', tone: 'healthy' },
-			{ label: 'Task-linked', tone: 'unknown' }
-		]
+		aliases: ['/observability']
 	},
 	{
 		href: '/clusters',
 		navLabel: 'Clouds',
 		title: 'Clouds',
-		eyebrow: 'Fleet topology',
+		eyebrow: 'Cloud inventory',
 		description:
-			'Cluster inventory, readiness posture, and active work across datacenters.',
-		icon: Blocks,
-		badges: [
-			{ label: 'Operational', tone: 'healthy' },
-			{ label: 'Task-linked', tone: 'unknown' }
-		]
+			'Cloud inventory, host enrollment, datacenter scope, and active tasks. API routes keep the `/clusters` identifier.',
+		icon: Blocks
 	},
 	{
 		href: '/nodes',
 		navLabel: 'Hosts',
 		title: 'Hosts',
-		eyebrow: 'Compute inventory',
+		eyebrow: 'Host inventory',
 		description:
-			'Monitor node readiness, maintenance state, version skew, and infrastructure pressure across the fleet.',
-		icon: Server,
-		badges: [
-			{ label: 'Operational', tone: 'healthy' },
-			{ label: 'Maintenance-aware', tone: 'warning' }
-		]
+			'Monitor host readiness, maintenance state, version skew, and reported capacity across your clouds.',
+		icon: Server
 	},
 	{
 		href: '/vms',
 		navLabel: 'Instances',
 		title: 'Instances',
-		eyebrow: 'Workload operations',
+		eyebrow: 'Instance inventory',
 		description:
-			'Give operators a fast path into power state, health, placement, and the last task touching each VM.',
-		icon: Box,
-		badges: [
-			{ label: 'Operational', tone: 'healthy' },
-			{ label: 'Task-linked', tone: 'unknown' }
-		]
+			'Jump into power state, health, placement, vCPUs, allocated memory, and the last task touching each instance.',
+		icon: Box
 	},
 	{
 		href: '/volumes',
-		navLabel: 'Storage Pools',
-		title: 'Storage Pools',
-		eyebrow: 'Storage inventory',
+		navLabel: OPERATOR_VOCABULARY.volume.plural,
+		title: OPERATOR_VOCABULARY.volume.plural,
+		eyebrow: 'Volume inventory',
 		description:
-			'Track attached volumes, backend class, health, capacity, and the last task that changed storage state.',
+			'Track attached volumes, capacity, health, backend class, and the last task that changed volume state. A volume is not a storage pool.',
 		icon: HardDrive,
-		aliases: ['/storage'],
-		badges: [
-			{ label: 'Operational', tone: 'healthy' },
-			{ label: 'Policy-aware', tone: 'unknown' }
-		]
+		aliases: ['/storage']
 	},
 	{
 		href: '/networks',
 		navLabel: 'Networks',
 		title: 'Networks',
-		eyebrow: 'Connectivity model',
+		eyebrow: 'Network inventory',
 		description:
-			'Monitor network scope, health, public exposure, and attached workloads without surfacing low-level internals.',
-		icon: Network,
-		badges: [
-			{ label: 'Exposure visible', tone: 'warning' },
-			{ label: 'Operational', tone: 'healthy' }
-		]
+			'Monitor network scope, health, public exposure, and attached instances. Low-level data-plane details stay in expert detail.',
+		icon: Network
 	},
 	{
 		href: '/images',
 		navLabel: 'Images',
 		title: 'Images',
-		eyebrow: 'Provisioning inputs',
+		eyebrow: 'Image library',
 		description:
-			'Manage reusable images and templates that feed VM creation without mixing them into runtime inventory.',
+			'Manage reusable images and templates used to create instances without mixing them into runtime inventory.',
 		icon: Image,
-		aliases: ['/templates'],
-		badges: [
-			{ label: 'Operational', tone: 'healthy' },
-			{ label: 'Template-ready', tone: 'unknown' }
-		]
+		aliases: ['/templates']
 	},
 	{
 		href: '/tasks',
 		navLabel: 'Tasks',
 		title: 'Tasks',
-		eyebrow: 'Operator work log',
+		eyebrow: 'Mutation operations',
 		description:
-			'Every mutating action should create visible task context with clear status, resource scope, and timestamps.',
+			TASK_VS_AUDIT_COPY.task +
+			' See who requested each change, its resource scope, duration, and failure details.',
 		icon: Activity,
-		aliases: ['/operations'],
-		badges: [
-			{ label: 'Operational', tone: 'healthy' },
-			{ label: 'Async visible', tone: 'warning' }
-		]
+		aliases: ['/operations']
 	},
 	{
 		href: '/events',
 		navLabel: 'Events',
 		title: 'Events',
-		eyebrow: 'Incident context',
+		eyebrow: 'Audit records',
 		description:
-			'Surface recent events and active alerts with severity, resource scope, and acknowledgement state.',
-		icon: Activity,
-		badges: [
-			{ label: 'Severity-aware', tone: 'warning' },
-			{ label: 'Operational', tone: 'healthy' }
-		]
+			TASK_VS_AUDIT_COPY.event +
+			' Filter by severity, resource, type, and state. Alerts and acknowledgement live under Alerts.',
+		icon: Activity
 	},
 	{
 		href: '/alerts',
 		navLabel: 'Alerts',
 		title: 'Alerts',
-		eyebrow: 'Incident response',
+		eyebrow: 'Alerting',
 		description:
-			'Native alert rules, incident lifecycle with acknowledgment and silence, and notification delivery audit.',
-		icon: BellRing,
-		badges: [
-			{ label: 'State-aware', tone: 'warning' },
-			{ label: 'Operational', tone: 'healthy' }
-		]
+			'Alert rules, incident lifecycle with acknowledgment and silence, and notification delivery records.',
+		icon: BellRing
 	},
 	{
 		href: '/maintenance',
 		navLabel: 'Maintenance',
 		title: 'Maintenance',
-		eyebrow: 'Change coordination',
+		eyebrow: 'Maintenance planning',
 		description:
-			'Coordinate maintenance windows, draining, and upgrade visibility without hiding the related tasks and alerts.',
-		icon: Wrench,
-		badges: [
-			{ label: 'Change-aware', tone: 'warning' },
-			{ label: 'Operational', tone: 'healthy' }
-		]
+			'Coordinate maintenance windows and host draining without hiding the related tasks, events, and alerts.',
+		icon: Wrench
 	},
 	{
 		href: '/settings',
 		navLabel: 'Settings',
 		title: 'Settings',
-		eyebrow: 'Operator controls',
+		eyebrow: 'Settings and access',
 		description:
-			'Keep settings narrow, auditable, and aligned to the control-plane boundary rather than exposing backend internals.',
+			'Environment settings, users and access, hypervisor settings, and quotas within the control-plane boundary.',
 		icon: Settings,
-		aliases: ['/quotas'],
-		badges: [
-			{ label: 'Auditable', tone: 'healthy' },
-			{ label: 'Intentionally scoped', tone: 'unknown' }
-		]
+		aliases: ['/quotas']
 	}
 ];
 

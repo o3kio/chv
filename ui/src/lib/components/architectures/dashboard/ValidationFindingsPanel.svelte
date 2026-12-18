@@ -87,7 +87,7 @@
 	{#if !result && !loading}
 		<div class="empty cta-empty" role="status">
 			<p class="empty-title">No validation run yet.</p>
-			<p class="empty-text">Click <strong>Run validation</strong> to check this topology against the schema and policy registry.</p>
+			<p class="empty-text">Click <strong>Run validation</strong> to check this topology against the schema and policy rules.</p>
 		</div>
 	{:else if result && sortedFindings.length === 0}
 		<div class="empty" role="status" data-testid="validation-empty">

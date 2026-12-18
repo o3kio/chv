@@ -62,8 +62,8 @@ import Button from '#lib/components/primitives/Button.svelte';
         }),
         {
           patterns: ['templates:'],
-          successMessage: 'Template created successfully',
-          errorMessage: 'Failed to create template',
+          successMessage: 'Template created',
+          errorMessage: 'Could not create template',
           skipRefresh: true,
         }
       );
@@ -81,16 +81,16 @@ import Button from '#lib/components/primitives/Button.svelte';
   }
 
   const vmColumns = [
-    { key: 'name', label: 'Template Identity' },
-    { key: 'resources', label: 'Resource Profile' },
-    { key: 'image_name', label: 'Base Image' },
-    { key: 'tags', label: 'Directives' },
+    { key: 'name', label: 'Template' },
+    { key: 'resources', label: 'Resources' },
+    { key: 'image_name', label: 'Base image' },
+    { key: 'tags', label: 'Tags' },
     { key: '_actions', label: '', align: 'center' as const }
   ];
 
   const ciColumns = [
-    { key: 'name', label: 'Identity' },
-    { key: 'variables', label: 'Defined Var Registry' }
+    { key: 'name', label: 'Template' },
+    { key: 'variables', label: 'Variables' }
   ];
 
   async function loadData() {
@@ -109,7 +109,7 @@ import Button from '#lib/components/primitives/Button.svelte';
       networks = nets ?? [];
       vms = vmList ?? [];
     } catch (err: any) {
-      error = err.message || 'Blueprint registry unavailable';
+      error = err.message || 'Could not load templates and images';
     } finally {
       loading = false;
     }
@@ -134,12 +134,12 @@ import Button from '#lib/components/primitives/Button.svelte';
         {#if activeTab === 'vm'}
           <Button variant="primary" onclick={() => createVMTemplateOpen = true}>
             <LayoutTemplate size={14} />
-            Commit Blueprint
+            Create template
           </Button>
         {:else}
           <Button variant="primary" onclick={() => cloudInitEditorOpen = true}>
             <FileCode size={14} />
-            Register Init Script
+            Add cloud-init script
           </Button>
         {/if}
       </div>
@@ -148,22 +148,22 @@ import Button from '#lib/components/primitives/Button.svelte';
 
   <div class="inventory-metrics">
     <CompactMetricCard
-      label="Provision Blueprints"
+      label="Instance templates"
       value={vmTemplates.length}
       color="neutral"
     />
     <CompactMetricCard
-      label="Init Registries"
+      label="Cloud-init scripts"
       value={cloudInitTemplates.length}
       color="primary"
     />
     <CompactMetricCard
-      label="Library Assets"
+      label="Images"
       value={images.length}
       color="neutral"
     />
     <CompactMetricCard
-      label="Network Fabrics"
+      label="Networks"
       value={networks.length}
       color="neutral"
     />
@@ -172,11 +172,11 @@ import Button from '#lib/components/primitives/Button.svelte';
   <div class="tabs-nav" role="tablist" aria-label="Template types">
     <button type="button" role="tab" id="tab-vm" aria-selected={activeTab === 'vm'} aria-controls="panel-templates" class="tab-item" class:active={activeTab === 'vm'} onclick={() => activeTab = 'vm'}>
       <Box size={14} />
-      <span>Workload Blueprints</span>
+      <span>Instance templates</span>
     </button>
     <button type="button" role="tab" id="tab-cloudinit" aria-selected={activeTab === 'cloudinit'} aria-controls="panel-templates" class="tab-item" class:active={activeTab === 'cloudinit'} onclick={() => activeTab = 'cloudinit'}>
       <FileCode size={14} />
-      <span>Init Registries</span>
+      <span>Cloud-init scripts</span>
     </button>
   </div>
 
@@ -231,7 +231,7 @@ import Button from '#lib/components/primitives/Button.svelte';
   onSuccess={refreshTemplates}
 />
 
-<!-- Create VM Template Modal -->
+<!-- Create instance template modal -->
 <CreateVMTemplateModal
   bind:open={createVMTemplateOpen}
   bind:newTemplateName

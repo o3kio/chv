@@ -24,16 +24,16 @@ import Button from '#lib/components/primitives/Button.svelte';
 	const items = $derived(model.items);
 
 	const filters = [
-		{ key: 'query', label: 'Search', type: 'text' as const, placeholder: 'Name/Scope...' },
-		{ 
-			key: 'exposure', 
-			label: 'Exposure', 
-			type: 'select' as const, 
+		{ key: 'query', label: 'Search', type: 'text' as const, placeholder: 'Name or scope...' },
+		{
+			key: 'exposure',
+			label: 'Exposure',
+			type: 'select' as const,
 			options: [
 				{ value: 'private', label: 'Private' },
 				{ value: 'nat', label: 'NAT' },
 				{ value: 'public', label: 'Public' }
-			] 
+			]
 		},
 		{
 			key: 'health',
@@ -62,14 +62,14 @@ import Button from '#lib/components/primitives/Button.svelte';
 	}
 
 	const columns = [
-		{ key: 'name', label: 'Network Fabric' },
+		{ key: 'name', label: 'Network' },
 		{ key: 'scope', label: 'Scope' },
 		{ key: 'vlan_id', label: 'VLAN', align: 'center' as const },
 		{ key: 'uplink_iface', label: 'Uplink' },
-		{ key: 'health', label: 'Fabric Posture' },
-		{ key: 'attached_vms', label: 'Workloads', align: 'center' as const },
+		{ key: 'health', label: 'Health' },
+		{ key: 'attached_vms', label: 'Instances', align: 'center' as const },
 		{ key: 'exposure', label: 'Exposure', align: 'center' as const },
-		{ key: 'policy', label: 'Policy Index' }
+		{ key: 'policy', label: 'Policy' }
 	];
 
 	function mapHealthTone(health: string): any {
@@ -111,33 +111,33 @@ import Button from '#lib/components/primitives/Button.svelte';
 		{#snippet actions()}
 			<Button variant="primary" onclick={() => createOpen = true}>
 				<Plus size={14} />
-				Define Fabric
+				Create network
 			</Button>
 		{/snippet}
 	</PageHeaderWithAction>
 
 	<div class="inventory-metrics">
-		<CompactMetricCard 
-			label="Total Segments" 
-			value={items.length} 
+		<CompactMetricCard
+			label="Networks"
+			value={items.length}
 			color="neutral"
 		/>
-		<CompactMetricCard 
-			label="External Gateways" 
-			value={items.filter(n => n.exposure === 'public').length} 
+		<CompactMetricCard
+			label="Public networks"
+			value={items.filter(n => n.exposure === 'public').length}
 			color={items.filter(n => n.exposure === 'public').length > 0 ? 'warning' : 'neutral'}
 		/>
-		<CompactMetricCard 
-			label="Fabric Errors" 
+		<CompactMetricCard
+			label="Unhealthy networks"
 			value={unhealthyNetworks.length}
 			color={unhealthyNetworks.length > 0 ? 'danger' : 'neutral'}
 		/>
 	</div>
 
 	<div class="inventory-controls">
-		<FilterBar 
-			{filters} 
-			activeFilters={model.filters.current} 
+		<FilterBar
+			{filters}
+			activeFilters={model.filters.current}
 			onFilterChange={handleFilterChange}
 			onClearAll={handleClearFilters}
 		/>
@@ -150,10 +150,10 @@ import Button from '#lib/components/primitives/Button.svelte';
 					description={model.errorMessage ?? 'The control plane responded with an error or is unreachable.'}
 				/>
 			{:else if model.state === 'empty'}
-				<EmptyInfrastructureState 
-					title="No fabrics detected"
-					description="Adjust your search criteria or define a new network segment."
-					hint="Fabrics can be VXLAN-backed for multi-host isolation."
+				<EmptyInfrastructureState
+					title="No networks found"
+					description="Adjust your filters or create a network."
+					hint="VXLAN, VLAN, and uplink details are available inside each network."
 				/>
 			{:else}
 				<InventoryTable
@@ -167,7 +167,7 @@ import Button from '#lib/components/primitives/Button.svelte';
 							<div class="fabric-identity">
 								<span class="fabric-name">{row.name}</span>
 								{#if row.is_default}
-									<span class="fabric-tag">CORE</span>
+									<span class="fabric-tag">Default</span>
 								{/if}
 							</div>
 						{:else if column.key === 'vlan_id'}
@@ -185,9 +185,9 @@ import Button from '#lib/components/primitives/Button.svelte';
 		</section>
 
 		<aside class="support-area">
-			<SectionCard title="Exposure Audit" icon={Shield} badgeLabel={String(vulnerableNetworks.length)}>
+			<SectionCard title="Public exposure" icon={Shield} badgeLabel={String(vulnerableNetworks.length)}>
 				{#if vulnerableNetworks.length === 0}
-					<p class="empty-hint">All ingress points are isolated within VPC/NAT.</p>
+					<p class="empty-hint">No networks have public exposure.</p>
 				{:else}
 					<ul class="attention-list">
 						{#each vulnerableNetworks as net}
@@ -205,8 +205,8 @@ import Button from '#lib/components/primitives/Button.svelte';
 				{/if}
 			</SectionCard>
 
-			<SectionCard title="Fabric Topology" icon={Lock}>
-				<p class="empty-hint">Fabric topology and routing peer state are not reported by this API.</p>
+			<SectionCard title="Topology" icon={Lock}>
+				<p class="empty-hint">Topology and routing peer state are not reported by this API.</p>
 			</SectionCard>
 		</aside>
 	</main>

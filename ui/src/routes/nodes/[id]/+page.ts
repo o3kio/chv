@@ -72,13 +72,13 @@ function mapDetail(res: GetNodeResponse | null, currentTab: string, fallbackId: 
 			},
 			sections: [
 				{ id: 'summary', label: 'Summary' },
-				{ id: 'vms', label: 'VMs', count: 0 },
+				{ id: 'vms', label: 'Instances', count: 0 },
 				{ id: 'tasks', label: 'Tasks', count: 0 },
 				{ id: 'configuration', label: 'Configuration' }
 			],
 			hosted_vms: [],
 			recent_tasks: [],
-			configuration: [{ label: 'Node ID', value: fallbackId }]
+			configuration: [{ label: 'Host ID', value: fallbackId }]
 		};
 	}
 
@@ -105,17 +105,17 @@ function mapDetail(res: GetNodeResponse | null, currentTab: string, fallbackId: 
 		},
 		sections: res.sections ?? [
 			{ id: 'summary', label: 'Summary' },
-			{ id: 'vms', label: 'VMs', count: res.hostedVms?.length ?? 0 },
+			{ id: 'vms', label: 'Instances', count: res.hostedVms?.length ?? 0 },
 			{ id: 'tasks', label: 'Tasks', count: res.recentTasks?.length ?? 0 },
 			{ id: 'configuration', label: 'Configuration' }
 		],
 		hosted_vms: res.hostedVms ?? [],
 		recent_tasks: res.recentTasks ?? [],
 		configuration: res.configuration ?? [
-			{ label: 'Node ID', value: summary.node_id },
+			{ label: 'Host ID', value: summary.node_id },
 			{ label: 'Version', value: summary.version },
-			{ label: 'CPU', value: summary.cpu },
-			{ label: 'Memory', value: summary.memory },
+			{ label: 'vCPUs', value: summary.cpu },
+			{ label: 'Memory capacity', value: summary.memory },
 			{ label: 'Storage backend', value: 'zfs' }
 		]
 	};

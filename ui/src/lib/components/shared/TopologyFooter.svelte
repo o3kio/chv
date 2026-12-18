@@ -1,8 +1,8 @@
 <div class="canvas-footer">
 	<div class="legend">
 		<div class="legend-item"><div class="dot dc"></div> Datacenter</div>
-		<div class="legend-item"><div class="dot node"></div> Node</div>
-		<div class="legend-item"><div class="dot vm"></div> Workload</div>
+		<div class="legend-item"><div class="dot node"></div> Host</div>
+		<div class="legend-item"><div class="dot vm"></div> Instance</div>
 	</div>
 </div>
 

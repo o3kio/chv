@@ -40,7 +40,7 @@
 		placeholder="web-template"
 	/>
 
-	<label for="{nodeId}-placement-server">Placement: server (ref)</label>
+	<label for="{nodeId}-placement-server">Placement: host (server ref)</label>
 	<input
 		id="{nodeId}-placement-server"
 		type="text"
@@ -49,7 +49,7 @@
 		placeholder="host-01"
 	/>
 
-	<label for="{nodeId}-resources-cpu">Resources: vCPU</label>
+	<label for="{nodeId}-resources-cpu">Resources: vCPUs</label>
 	<input
 		id="{nodeId}-resources-cpu"
 		type="number"
@@ -58,7 +58,7 @@
 		oninput={(e) => update({ resources_cpu: asNumberOrNull(e.currentTarget.value) })}
 	/>
 
-	<label for="{nodeId}-resources-memory-mb">Resources: memory (MiB)</label>
+	<label for="{nodeId}-resources-memory-mb">Resources: allocated memory (MiB)</label>
 	<input
 		id="{nodeId}-resources-memory-mb"
 		type="number"

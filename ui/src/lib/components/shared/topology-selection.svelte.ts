@@ -9,10 +9,10 @@ const _selectedResource = $derived(
 		if (!selection.active.id) {
 			return {
 				type: 'fleet',
-				name: 'Global Fleet',
+				name: 'All resources',
 				status: 'Nominal',
 				tone: 'healthy',
-				meta: `${inventory.nodes.length} hosts · ${inventory.vms.length} workloads`,
+				meta: `${inventory.nodes.length} hosts · ${inventory.vms.length} instances`,
 				actions: [
 					{ label: 'All instances', href: '/vms' },
 					{ label: 'Tasks', href: '/tasks' },
@@ -29,11 +29,11 @@ const _selectedResource = $derived(
 				name: node.name,
 				status: node.status,
 				tone: node.status,
-				meta: `${node.vmCount} workloads · ${node.status}`,
+				meta: `${node.vmCount} instances · ${node.status}`,
 				actions: [
 					{ label: 'Open host', href: `/nodes/${node.id}` },
 					{ label: 'Instances', href: `/vms?node_id=${node.id}` },
-					{ label: 'Storage', href: `/volumes?node_id=${node.id}` }
+					{ label: 'Volumes', href: `/volumes?node_id=${node.id}` }
 				]
 			};
 		}
@@ -46,7 +46,7 @@ const _selectedResource = $derived(
 				name: vm.name,
 				status: vm.stateLabel,
 				tone: vm.status,
-				meta: `${vm.nodeId} · ${vm.vcpu} vCPU · ${vm.memory_mb} MB`,
+				meta: `${vm.nodeId} · ${vm.vcpu} vCPUs · ${vm.memory_mb} MB allocated memory`,
 				actions: [
 					{ label: 'Open instance', href: `/vms/${vm.id}` },
 					{ label: 'Console', href: `/vms/${vm.id}?tab=console` },

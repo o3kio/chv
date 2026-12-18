@@ -17,13 +17,13 @@
 	</div>
 	<h2 class="empty-state-title">No architectures yet</h2>
 	<p class="empty-state-description">
-		Design your first topology by sketching hosts, networks, datastores and
-		instances. Architectures stay as drafts until you validate, plan and apply
-		them.
+		Design your first topology by sketching hosts, networks, storage backends
+		(datastores), and instances. Architectures stay as drafts until you validate,
+		plan, and apply them.
 	</p>
 	<div class="empty-state-actions">
 		<Button variant="primary" onclick={() => goto(ctaHref)}>
-			Create your first
+			Create your first architecture
 		</Button>
 	</div>
 </div>

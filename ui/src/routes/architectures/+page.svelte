@@ -69,8 +69,8 @@
 <div class="page" data-testid="architectures-page">
 	<header class="page-header">
 		<div>
-			<h1 class="page-title">Saved Topologies</h1>
-			<p class="page-subtitle">Architecture drafts and applied topologies for this cloud.</p>
+			<h1 class="page-title">Architectures</h1>
+			<p class="page-subtitle">Architecture drafts and applied topologies for your clouds.</p>
 		</div>
 		<Button variant="primary" onclick={() => goto('/architectures/new')}>
 			New architecture

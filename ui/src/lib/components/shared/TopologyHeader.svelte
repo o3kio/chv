@@ -15,8 +15,8 @@
 <div class="canvas-header">
 	<div class="header-left">
 		<Activity size={14} />
-		<span class="title">Live Topology Canvas</span>
-		<span class="context">/ {selection.active.label || 'Fleet'}</span>
+		<span class="title">Topology</span>
+		<span class="context">/ {selection.active.label || 'All resources'}</span>
 	</div>
 	<div class="header-right">
 		<div class="zoom-controls">
@@ -24,7 +24,7 @@
 			<button class="btn-zoom" type="button" aria-label="Zoom in +" title="Zoom in" onclick={() => onZoom(zoom + 0.1)}>+</button>
 			<button class="btn-zoom" type="button" aria-label="Zoom out -" title="Zoom out" onclick={() => onZoom(zoom - 0.1)}>-</button>
 			<button class="btn-zoom btn-zoom--text" type="button" aria-label="Fit topology to view" title="Fit topology to view" onclick={onFitFleet}>Fit</button>
-			<button class="btn-zoom btn-zoom--text" type="button" aria-label="Focus selected node" title="Focus selected node" onclick={onFitSelection}>Focus</button>
+			<button class="btn-zoom btn-zoom--text" type="button" aria-label="Focus selected resource" title="Focus selected resource" onclick={onFitSelection}>Focus</button>
 		</div>
 	</div>
 </div>

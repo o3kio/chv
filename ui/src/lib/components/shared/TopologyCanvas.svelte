@@ -136,13 +136,13 @@
 				x: event.clientX,
 				y: event.clientY,
 				title: resource.name,
-				subtitle: `${resource.vmCount} workloads · ${resource.status}`,
+				subtitle: `${resource.vmCount} instances · ${resource.status}`,
 				type: target,
 				actions: [
 					{ label: 'Open host', hint: 'Details', run: () => goto(`/nodes/${resource.id}`) },
 					{ label: 'Show instances', hint: 'Filtered list', run: () => goto(`/vms?node_id=${resource.id}`) },
 					{ label: 'Show networks', hint: 'Host scope', run: () => goto(`/networks?node_id=${resource.id}`) },
-					{ label: 'Show storage', hint: 'Host scope', run: () => goto(`/volumes?node_id=${resource.id}`) }
+					{ label: 'Show volumes', hint: 'Host scope', run: () => goto(`/volumes?node_id=${resource.id}`) }
 				]
 			};
 		} else if (target === 'vm' && resource) {
@@ -163,13 +163,13 @@
 			contextMenu = {
 				x: event.clientX,
 				y: event.clientY,
-				title: 'Global Fleet',
-				subtitle: `${inventory.nodes.length} hosts · ${inventory.vms.length} workloads`,
+				title: 'All resources',
+				subtitle: `${inventory.nodes.length} hosts · ${inventory.vms.length} instances`,
 				type: 'fleet',
 				actions: [
-					{ label: 'Open instances', hint: 'All workloads', run: () => goto('/vms') },
-					{ label: 'Open tasks', hint: 'Operations', run: () => goto('/tasks') },
-					{ label: 'Open events', hint: 'Fleet log', run: () => goto('/events') },
+					{ label: 'Open instances', hint: 'All instances', run: () => goto('/vms') },
+					{ label: 'Open tasks', hint: 'Mutation operations', run: () => goto('/tasks') },
+					{ label: 'Open events', hint: 'Audit records', run: () => goto('/events') },
 					{ label: 'Refresh topology', hint: 'Fetch latest', run: () => inventory.fetch() }
 				]
 			};
@@ -196,7 +196,7 @@
 		class="svg-container"
 		class:svg-container--panning={isPanning}
 		role="application"
-		aria-label="Interactive live fleet topology"
+		aria-label="Interactive topology"
 		onpointerdown={handlePointerDown}
 		onpointermove={handlePointerMove}
 		onpointerup={handlePointerUp}
@@ -206,7 +206,7 @@
 		{#if inventory.isLoading}
 			<div class="canvas-loading">
 				<Loader2 size={24} class="animate-spin" />
-				<span>Fetching technical topology...</span>
+				<span>Loading topology...</span>
 			</div>
 		{:else}
 			<TopologyGraph

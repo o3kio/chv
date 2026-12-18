@@ -27,8 +27,8 @@ import Button from '#lib/components/primitives/Button.svelte';
 	}
 
 	const postureProps = $derived([
-		{ label: 'Infrastructure Health', value: detail.health, tone: normalizeTone(detail.health) as any },
-		{ label: 'Exposure Status', value: detail.exposure, tone: normalizeTone(detail.exposure) as any },
+		{ label: 'Health', value: detail.health, tone: normalizeTone(detail.health) as any },
+		{ label: 'Exposure', value: detail.exposure, tone: normalizeTone(detail.exposure) as any },
 		{ label: 'CIDR', value: detail.cidr },
 		{ label: 'Gateway', value: detail.gateway }
 	]);
@@ -63,9 +63,9 @@ import Button from '#lib/components/primitives/Button.svelte';
 	]);
 
 	const vmColumns = [
-		{ key: 'display_name', label: 'VM' },
-		{ key: 'ip_address', label: 'IP Address' },
-		{ key: 'mac_address', label: 'MAC Address' },
+		{ key: 'display_name', label: 'Instance' },
+		{ key: 'ip_address', label: 'IP address' },
+		{ key: 'mac_address', label: 'MAC address' },
 		{ key: 'runtime_status', label: 'State' },
 		{ key: 'addressing_mode', label: 'Addressing' }
 	];
@@ -103,7 +103,7 @@ import Button from '#lib/components/primitives/Button.svelte';
 
 <div class="resource-detail">
 	{#if detail.state === 'error'}
-		<ErrorState title={detail.title ?? 'Network Detail Unavailable'} description={detail.description ?? 'The SDN controller could not provide synchronization data.'} />
+		<ErrorState title={detail.title ?? 'Network details unavailable'} description={detail.description ?? 'The control plane could not load this network.'} />
 	{:else}
 		<ResourceDetailHeader
 			title={detail.name}
@@ -112,7 +112,7 @@ import Button from '#lib/components/primitives/Button.svelte';
 			tone={normalizeTone(detail.exposure)}
 			parentLabel="Networks"
 			parentHref="/networks"
-			description="Defined software network segment."
+			description="Virtual network segment."
 		>
 			{#snippet actions()}
 				<ActionStrip>
@@ -142,22 +142,22 @@ import Button from '#lib/components/primitives/Button.svelte';
 		{#if detail.is_default}
 			<div class="default-banner">
 				<Info size={14} />
-				<span>This network is the default for dev-install workloads.</span>
+				<span>This is the default network for dev-install instances.</span>
 			</div>
 		{/if}
 
 		<main class="detail-grid">
 			<section class="detail-main-span">
 				<div class="summary-top">
-					<SectionCard title="Network Posture" icon={Activity}>
+					<SectionCard title="Network summary" icon={Activity}>
 						<PropertyGrid properties={[...postureProps, ...policyProps]} columns={4} />
 					</SectionCard>
 				</div>
 
 				<div class="detail-sections">
-					<SectionCard title="Connected Workloads" icon={Box} badgeLabel={String(detail.attached_vms.length)}>
+					<SectionCard title="Attached instances" icon={Box} badgeLabel={String(detail.attached_vms.length)}>
 						{#if detail.attached_vms.length === 0}
-							<p class="empty-hint">No virtual machines currently attached to this subnet.</p>
+							<p class="empty-hint">No instances are attached to this subnet.</p>
 						{:else}
 							<InventoryTable
 								columns={vmColumns}
@@ -167,7 +167,7 @@ import Button from '#lib/components/primitives/Button.svelte';
 						{/if}
 					</SectionCard>
 
-					<SectionCard title="Policy History" icon={Activity}>
+					<SectionCard title="Recent activity" icon={Activity}>
 						{#if detail.last_task}
 							<p class="last-activity">Last activity: {detail.last_task}</p>
 						{:else}
@@ -185,7 +185,7 @@ import Button from '#lib/components/primitives/Button.svelte';
 			/>
 
 			<aside class="detail-side-span">
-				<SectionCard title="L3 Configuration" icon={Network}>
+				<SectionCard title="IP configuration (L3)" icon={Network}>
 					<PropertyGrid
 						columns={1}
 						properties={[
@@ -197,18 +197,18 @@ import Button from '#lib/components/primitives/Button.svelte';
 					/>
 				</SectionCard>
 
-				<SectionCard title="L2 Access" icon={Cable}>
+				<SectionCard title="Link access (L2)" icon={Cable}>
 					<PropertyGrid columns={1} properties={accessProps} />
 				</SectionCard>
 
-				<SectionCard title="Ingress Audit" icon={AlertTriangle}>
+				<SectionCard title="Public exposure" icon={AlertTriangle}>
 					{#if detail.exposure === 'public'}
 						<div class="alert-box tone-warning">
-							<span class="alert-label">Public Exposure Active</span>
+							<span class="alert-label">Public exposure enabled</span>
 							<p class="alert-desc">This network is reachable from external gateways. Ensure security policies are restricted.</p>
 						</div>
 					{:else}
-						<p class="empty-hint">Network is private. Only peered cluster traffic allowed.</p>
+						<p class="empty-hint">This network is private. Only peered cloud traffic is allowed.</p>
 					{/if}
 				</SectionCard>
 			</aside>

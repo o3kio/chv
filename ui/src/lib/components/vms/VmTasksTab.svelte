@@ -12,13 +12,13 @@
 	let { eventsLoading, eventsError, events }: Props = $props();
 </script>
 
-<SectionCard title="VM Events" icon={Activity}>
+<SectionCard title="Events" icon={Activity}>
 	{#if eventsLoading}
 		<p class="empty-hint">Loading event stream...</p>
 	{:else if eventsError}
-		<p class="empty-hint">Event registry inaccessible: {eventsError}</p>
+		<p class="empty-hint">Could not load events: {eventsError}</p>
 	{:else if events.length === 0}
-		<p class="empty-hint">No events recorded for this workload.</p>
+		<p class="empty-hint">No events recorded for this instance.</p>
 	{:else}
 		<div class="events-table-wrap">
 			<table class="events-table">

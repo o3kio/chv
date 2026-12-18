@@ -50,7 +50,7 @@
 			class:node-group--highlighted={highlightedIds.has(node.id)}
 			role="button"
 			tabindex="0"
-			aria-label="Host {node.name} {node.vmCount} workloads"
+			aria-label="Host {node.name} {node.vmCount} instances"
 			onclick={() => selection.select('node', node.id, node.name)}
 			onkeydown={(e) => handleKeydown(e, 'node', node)}
 			oncontextmenu={(e) => { e.preventDefault(); e.stopPropagation(); onContextMenuNode?.(e, node); }}
@@ -67,7 +67,7 @@
 				{node.name}{' '}
 			</text>
 			<text x={node.x - 28} y={node.y + 14} class="node-meta">
-				{node.vmCount} workloads
+				{node.vmCount} instances
 			</text>
 			<circle cx={node.x + 55} cy={node.y - 20} r="4" class="status-indicator" style:fill={getStatusColor(node.status)} />
 			<MoreHorizontal x={node.x + 46} y={node.y + 10} size={16} color="var(--chv-color-neutral-500)" />

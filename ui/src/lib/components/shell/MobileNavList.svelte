@@ -44,11 +44,11 @@
 		{/each}
 	</ul>
 
-	<!-- Nodes Section -->
+	<!-- Hosts section -->
 	{#if nodes.length > 0}
 		<hr class="section-divider" />
 
-		<h2 class="section-title">Nodes</h2>
+		<h2 class="section-title">Hosts</h2>
 
 		<ul class="nav-list">
 			{#each nodes as node}

@@ -51,7 +51,7 @@
 	);
 </script>
 
-<SectionCard title="Monitoring Health" icon={Activity}>
+<SectionCard title="Monitoring health" icon={Activity}>
 	<div class="monitoring-health">
 		<div class="status-row">
 			<span class="status-dot {statusTone}"></span>
@@ -97,14 +97,14 @@
 			{:else}
 				<div class="degraded-note">
 					The monitoring history subsystem is unavailable{health.degraded_reason ? `: ${health.degraded_reason}` : '.'}
-					This does not indicate a problem with nodes or VMs — lifecycle and
+					This does not indicate a problem with hosts or instances — lifecycle and
 					reconciliation are unaffected.
 				</div>
 			{/if}
 		{:else if failed}
 			<div class="degraded-note">
 				The monitoring health endpoint did not answer. This does not indicate a
-				problem with nodes or VMs.
+				problem with hosts or instances.
 			</div>
 		{/if}
 	</div>

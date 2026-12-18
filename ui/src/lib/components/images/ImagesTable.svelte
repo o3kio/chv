@@ -37,9 +37,9 @@
 		/>
 	{:else if state === 'empty'}
 		<EmptyInfrastructureState
-			title="No artifacts detected"
-			description="Adjust your search criteria or ingest a new distribution image."
-			hint="Images are foundational blocks for all compute workloads."
+			title="No images found"
+			description="Adjust your search criteria or import an image."
+			hint="Images are reusable base images used when creating an instance."
 		/>
 	{:else}
 		<InventoryTable
@@ -53,8 +53,8 @@
 						class="btn-icon-destructive"
 						disabled={deletingId === row.image_id}
 						onclick={(e) => { e.preventDefault(); e.stopPropagation(); handleDelete(row.image_id, row.name, row.usage_count); }}
-						title="Purge Image"
-						aria-label="Purge image {row.name}"
+						title="Delete image"
+						aria-label="Delete image {row.name}"
 					>
 						<Trash2 size={13} />
 					</button>
@@ -62,7 +62,7 @@
 					<div class="artifact-identity">
 						<span class="artifact-name">{row.name}</span>
 						{#if (row as any).is_template}
-							<span class="artifact-tag">SYS</span>
+							<span class="artifact-tag">System</span>
 						{/if}
 					</div>
 				{:else if (row as any)[column.key] && typeof (row as any)[column.key] === 'object' && 'label' in (row as any)[column.key]}

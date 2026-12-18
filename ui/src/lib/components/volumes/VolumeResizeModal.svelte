@@ -30,7 +30,7 @@
 
 	function handleResize() {
 		if (resizeSizeGb < 1) {
-			resizeError = 'Size must be at least 1 GB';
+			resizeError = 'Size must be at least 1 GiB';
 			return;
 		}
 		const newBytes = resizeSizeGb * 1024 * 1024 * 1024;
@@ -47,7 +47,7 @@
 	{#snippet children()}
 		<div class="modal-body">
 			<p class="modal-desc">Current size: <strong>{currentSizeLabel}</strong>. Enter the new size below.</p>
-			<FormField label="New Size (GB)" required error={resizeError}>
+			<FormField label="New size (GiB)" required error={resizeError}>
 				<Input type="number" bind:value={resizeSizeGb} min={1} />
 			</FormField>
 		</div>

@@ -74,7 +74,7 @@ test('renders an active agent with lifecycle actions', async ({ page }) => {
 	await expect(card.getByText(/^Active\b/)).toBeVisible();
 	await expect(card.getByText(/Ubuntu 24\.04/)).toBeVisible();
 	await expect(card.getByText(/6\.8\.0-42-generic/)).toBeVisible();
-	await expect(card.getByText(/epoch 3/)).toBeVisible();
+	await expect(card.getByText(/Epoch 3/)).toBeVisible();
 	await expect(card.getByRole('button', { name: 'Force rotation' })).toBeVisible();
 	await expect(card.getByRole('button', { name: 'Revoke' })).toBeVisible();
 	// A healthy agent offers no enrollment shortcut.

@@ -70,6 +70,8 @@ test.describe('Authentication', () => {
 		// existing session rather than racing the login page's onMount probe.
 		await loginAsAdmin(page);
 		await page.goto('/');
-		await expect(page.getByText('Fleet Overview')).toBeVisible();
+		await expect(
+			page.getByRole('navigation', { name: 'Primary' }).getByRole('link', { name: 'Overview', exact: true })
+		).toBeVisible();
 	});
 });

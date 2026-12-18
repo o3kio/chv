@@ -22,7 +22,7 @@ function buildSections(summary: VmSummary | null): { id: string; label: string; 
 	return [
 		{ id: 'summary', label: 'Summary' },
 		{ id: 'console', label: 'Console' },
-		{ id: 'boot-log', label: 'Boot Log' },
+		{ id: 'boot-log', label: 'Boot log' },
 		{ id: 'events', label: 'Events' },
 		{ id: 'metrics', label: 'Metrics' },
 		{ id: 'snapshots', label: 'Snapshots', count: summary?.snapshot_count ?? 0 }
@@ -41,16 +41,16 @@ function qualifyPowerState(summary: VmSummary): string {
 
 function buildConfiguration(summary: VmSummary): Array<{ label: string; value: string }> {
 	return [
-		{ label: 'VM ID', value: summary.vm_id },
+		{ label: 'Instance ID', value: summary.vm_id },
 		{ label: 'Name', value: summary.name },
-		{ label: 'Node ID', value: summary.node_id },
-		{ label: 'Reported Power State', value: qualifyPowerState(summary) },
+		{ label: 'Host ID', value: summary.node_id },
+		{ label: 'Power state', value: qualifyPowerState(summary) },
 		{ label: 'Desired power state', value: summary.desired_power_state ?? 'Unknown' },
 		{ label: 'Observed power state', value: summary.observed_power_state ?? 'Not observed' },
 		{ label: 'State source', value: summary.power_state_source ?? 'unknown' },
 		{ label: 'Health', value: summary.health },
-		{ label: 'CPU', value: summary.cpu },
-		{ label: 'Memory', value: summary.memory }
+		{ label: 'vCPUs', value: summary.cpu },
+		{ label: 'Allocated memory', value: summary.memory }
 	];
 }
 
@@ -125,7 +125,7 @@ export const load: PageLoad = async ({ params, url }) => {
 		const detail = buildDetailModel(res.summary ?? null, currentTab, consoleUrl);
 		return { detail, requestedVmId: params.id };
 	} catch (err) {
-		const message = err instanceof Error ? err.message : 'Failed to load VM details';
+		const message = err instanceof Error ? err.message : 'Failed to load instance details';
 		console.error('[vm-detail-loader]', message, err);
 		const detail: VmDetailModel = {
 			state: 'error',

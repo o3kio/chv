@@ -128,7 +128,7 @@
 		<p class="text-sm text-(--shell-text-muted)">Loading agent status…</p>
 	{:else if disabled}
 		<p class="text-sm text-(--shell-text-secondary)">
-			Guest ingestion is not enabled on this manager. VMs are fully usable without it — enabling it
+			Guest monitoring ingestion is not enabled on this manager. Instances work without it — enabling it
 			is a deployment decision (see ADR-026).
 		</p>
 	{:else if error}
@@ -180,7 +180,7 @@
 					<div>
 						<dt class="inline">Credential: </dt>
 						<dd class="inline text-(--shell-text-secondary)">
-							epoch {agent.credential_epoch ?? '—'}, expires in
+							Epoch {agent.credential_epoch ?? '—'}, expires in
 							{agent.credential_expires_at_ms
 								? guestAgentCredentialRemaining(agent.credential_expires_at_ms)
 								: '—'}
@@ -193,7 +193,7 @@
 						</dd>
 					</div>
 					<div>
-						<dt class="inline">VM: </dt>
+						<dt class="inline">Instance: </dt>
 						<dd class="inline text-(--shell-text-secondary)">{vmName ?? vmId}</dd>
 					</div>
 				</dl>

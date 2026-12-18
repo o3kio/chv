@@ -5,7 +5,7 @@ import PageHeaderWithAction from '#lib/components/shell/PageHeaderWithAction.sve
 	import StatusBadge from '#lib/components/shell/StatusBadge.svelte';
 	import CompactMetricCard from '#lib/components/shared/CompactMetricCard.svelte';
 	import ErrorState from '#lib/components/shell/ErrorState.svelte';
-	import { 
+	import {
 		Settings, Shield, Users as UsersIcon,
 		Terminal, User, Cpu
 	} from 'lucide-svelte';
@@ -22,61 +22,61 @@ import PageHeaderWithAction from '#lib/components/shell/PageHeaderWithAction.sve
 
 	const envProps = $derived([
 		{ label: 'Control Plane', value: model.version },
-		{ label: 'Build Hash', value: model.build, isMono: true },
+		{ label: 'Build', value: model.build, isMono: true },
 		{ label: 'Environment', value: model.environment },
 		{ label: 'API Endpoint', value: model.api_endpoint, isMono: true }
 	]);
 
 	const accessProps = $derived([
-		{ label: 'Session TTL', value: `${model.session_ttl_hours} hours` },
-		{ label: 'Active Operators', value: operatorCount }
+		{ label: 'Session lifetime', value: `${model.session_ttl_hours} hours` },
+		{ label: 'Active users', value: operatorCount }
 	]);
 </script>
 
 <div class="inventory-page">
 	{#if model.state === 'error'}
-		<ErrorState title="Governance registry unreachable" description="Failed to retrieve configuration from the central control plane." />
+		<ErrorState title="Settings unavailable" description="Could not load settings from the control plane." />
 	{:else}
 		<PageHeaderWithAction page={page} />
 
 		<div class="inventory-metrics">
-			<CompactMetricCard 
-				label="Control Plane" 
-				value={model.version} 
+			<CompactMetricCard
+				label="Control Plane"
+				value={model.version}
 				color="primary"
 			/>
-			<CompactMetricCard 
-				label="Environment" 
-				value={model.environment} 
+			<CompactMetricCard
+				label="Environment"
+				value={model.environment}
 				color="neutral"
 			/>
-			<CompactMetricCard 
-				label="Operator Count" 
-				value={operatorCount} 
+			<CompactMetricCard
+				label="Users"
+				value={operatorCount}
 				color="neutral"
 			/>
-			<CompactMetricCard 
-				label="Session TTL" 
-				value={`${model.session_ttl_hours}h`} 
+			<CompactMetricCard
+				label="Session lifetime"
+				value={`${model.session_ttl_hours}h`}
 				color="neutral"
 			/>
 		</div>
 
 		<main class="inventory-main">
 			<div class="settings-content">
-				<SectionCard title="Infrastructure Environment" icon={Terminal}>
+				<SectionCard title="Environment" icon={Terminal}>
 					<PropertyGrid properties={envProps} columns={2} />
 				</SectionCard>
 
-				<SectionCard title="Access & Identity Registry" icon={Shield}>
+				<SectionCard title="Users and access" icon={Shield}>
 					<PropertyGrid properties={accessProps} columns={2} />
-					
+
 					<div class="operators-roster">
-						<div class="roster-header">Authorized Principal Identities</div>
+						<div class="roster-header">Users</div>
 						{#if model.usersState === 'error'}
-							<p class="roster-empty">Operator roster unavailable — the control plane did not return it.</p>
+							<p class="roster-empty">User list unavailable — the control plane did not return it.</p>
 						{:else if model.users.length === 0}
-							<p class="roster-empty">No operator principals enrolled.</p>
+							<p class="roster-empty">No users yet.</p>
 						{:else}
 							<ul class="operator-list">
 								{#each model.users as user}
@@ -97,15 +97,15 @@ import PageHeaderWithAction from '#lib/components/shell/PageHeaderWithAction.sve
 			</div>
 
 			<aside class="support-area">
-				<SectionCard title="Administrative Ops" icon={Settings}>
+				<SectionCard title="Administration" icon={Settings}>
 					<div class="ops-pipeline">
 						<a href="/settings/hypervisor" class="btn-secondary op-button">
 							<Cpu size={14} />
-							Fabric Parameters
+							Hypervisor settings
 						</a>
 						<a href="/settings/users" class="btn-secondary op-button">
 							<UsersIcon size={14} />
-							Authorize Principal
+							Manage users
 						</a>
 					</div>
 				</SectionCard>

@@ -147,7 +147,7 @@
 	{#if planResult === null && !loading}
 		<div class="empty" role="status" data-testid="plan-empty">
 			<p class="et">No plan has been generated yet.</p>
-			<p class="ex">Click <strong>Generate plan</strong> to compute desired changes against the current fleet.</p>
+			<p class="ex">Click <strong>Generate plan</strong> to compute desired changes against current inventory.</p>
 		</div>
 	{:else if loading && planResult === null}
 		<div class="empty" role="status" data-testid="plan-loading">
@@ -178,7 +178,7 @@
 
 		{#if planResult.changes.length === 0 && !blocked}
 			<div class="empty" role="status" data-testid="plan-no-changes">
-				<p class="et">No changes — the topology already matches the fleet.</p>
+				<p class="et">No changes — the topology already matches current inventory.</p>
 			</div>
 		{:else if planResult.changes.length > 0}
 			<div class="changes" data-testid="plan-changes">

@@ -42,7 +42,7 @@
 				(v) => v.node_id === nodeId && v.vm_id !== attachedVmId
 			);
 		} catch {
-			toast.error('Failed to load VMs');
+			toast.error('Failed to load instances');
 		} finally {
 			loadingVms = false;
 		}
@@ -50,7 +50,7 @@
 
 	function handleAttach() {
 		if (!selectedVmId) {
-			toast.error('Please select a VM');
+			toast.error('Please select an instance');
 			return;
 		}
 		open = false;
@@ -58,20 +58,20 @@
 	}
 </script>
 
-<Modal bind:open title="Attach Volume to VM">
+<Modal bind:open title="Attach volume to instance">
 	{#snippet children()}
 		<div class="modal-body">
 			<p class="modal-desc">
-				Select a VM on node <strong>{nodeId}</strong> to attach this volume to.
+				Select an instance on host <strong>{nodeId}</strong> to attach this volume to.
 			</p>
-			<FormField label="Target VM" required>
+			<FormField label="Target instance" required>
 				{#if loadingVms}
-					<p class="text-sm text-muted">Loading VMs...</p>
+					<p class="text-sm text-muted">Loading instances...</p>
 				{:else if availableVms.length === 0}
-					<p class="text-sm text-muted">No available VMs on this node.</p>
+					<p class="text-sm text-muted">No available instances on this host.</p>
 				{:else}
 					<select bind:value={selectedVmId} class="vm-select">
-						<option value="">-- Select a VM --</option>
+						<option value="">Select an instance</option>
 						{#each availableVms as vm}
 							<option value={vm.vm_id}>{vm.name} ({vm.vm_id})</option>
 						{/each}

@@ -30,7 +30,7 @@
 	}: Props = $props();
 </script>
 
-<SectionCard title="Serial Console" icon={Terminal}>
+<SectionCard title="Serial console" icon={Terminal}>
 	{#if consoleLoading}
 		<p class="empty-hint">Connecting to the serial console...</p>
 	{:else if liveConsoleUrl && VmConsoleComponent}
@@ -45,7 +45,7 @@
 	{:else if liveConsoleUrl}
 		<p class="empty-hint">Loading console workspace...</p>
 	{:else}
-		<p class="empty-hint">Console registry inaccessible. Instance state may prevent access.</p>
+		<p class="empty-hint">Console is unavailable. The instance state may prevent access.</p>
 	{/if}
 </SectionCard>
 

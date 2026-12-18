@@ -119,20 +119,20 @@
 
 <div class="cockpit-dashboard">
 	{#if overview.state === 'error'}
-		<ErrorState title="Telemetry Failure" description="Fleet-wide health signals are currently unreachable." />
+		<ErrorState title="Overview unavailable" description="Health data for your clouds, hosts, and instances is currently unreachable." />
 	{:else if overview.state === 'loading' || inventory.isLoading}
-		<LoadingState title="Indexing topology..." />
+		<LoadingState title="Loading overview..." />
 	{:else if overview.state === 'empty' && inventory.nodes.length === 0}
 		<EmptyInfrastructureState
-			title="Empty Fleet"
-			description="No clusters or nodes are currently indexed."
-			hint="Enroll infrastructure to see real-time topology."
+			title="No resources yet"
+			description="No clouds or hosts have been reported yet."
+			hint="Enroll a cloud and hosts to see topology."
 		/>
 	{:else}
 		<div class="cockpit-layout">
 			<div class="cockpit-metrics">
 				<CompactMetricCard
-					label="Managed Nodes"
+					label="Hosts"
 					value={inventory.nodes.length}
 					color="primary"
 				/>
@@ -150,23 +150,23 @@
 				/>
 				{#if cpuUsage !== undefined}
 					<CompactMetricCard
-						label="Fleet CPU"
+						label="Host CPU usage"
 						value={Math.round(cpuUsage)}
 						unit="%"
 						color={cpuUsage > 80 ? 'danger' : 'primary'}
 					/>
 				{:else}
-					<CompactMetricCard label="Fleet CPU" value="—" color="neutral" />
+					<CompactMetricCard label="Host CPU usage" value="—" color="neutral" />
 				{/if}
 				{#if memoryUsage !== undefined}
 					<CompactMetricCard
-						label="Fleet memory"
+						label="Host memory usage"
 						value={Math.round(memoryUsage)}
 						unit="%"
 						color={memoryUsage > 85 ? 'danger' : 'primary'}
 					/>
 				{:else}
-					<CompactMetricCard label="Fleet memory" value="—" color="neutral" />
+					<CompactMetricCard label="Host memory usage" value="—" color="neutral" />
 				{/if}
 			</div>
 
@@ -187,12 +187,12 @@
 			{#if hasBriefingRow}
 				<div class="cockpit-briefing-grid" class:cockpit-briefing-grid--single={!(panelVisible.briefing && panelVisible.attention)}>
 					{#if panelVisible.briefing}
-						<SectionCard title="Fleet Briefing" icon={ShieldCheck} badgeLabel="Shift View" collapsed={panelCollapsed.briefing}>
+						<SectionCard title="Summary" icon={ShieldCheck} collapsed={panelCollapsed.briefing}>
 							{#snippet actions()}
-								<button class="panel-icon-button" type="button" aria-label={panelCollapsed.briefing ? 'Expand Fleet Briefing' : 'Minimize Fleet Briefing'} onclick={() => togglePanelCollapsed('briefing')}>
+								<button class="panel-icon-button" type="button" aria-label={panelCollapsed.briefing ? 'Expand summary' : 'Minimize summary'} onclick={() => togglePanelCollapsed('briefing')}>
 									{#if panelCollapsed.briefing}<Plus size={12} />{:else}<Minus size={12} />{/if}
 								</button>
-								<button class="panel-icon-button" type="button" aria-label="Remove Fleet Briefing from dashboard" onclick={() => hidePanel('briefing')}>
+								<button class="panel-icon-button" type="button" aria-label="Remove summary from dashboard" onclick={() => hidePanel('briefing')}>
 									<X size={12} />
 								</button>
 							{/snippet}
@@ -210,17 +210,17 @@
 
 					{#if panelVisible.attention}
 						<SectionCard
-							title="Immediate Attention"
+							title="Needs attention"
 							icon={AlertCircle}
 							badgeLabel={overview.unresolved_alerts > 0 ? String(overview.unresolved_alerts) : 'Clear'}
 							badgeTone={overview.unresolved_alerts > 0 ? 'warning' : 'healthy'}
 							collapsed={panelCollapsed.attention}
 						>
 							{#snippet actions()}
-								<button class="panel-icon-button" type="button" aria-label={panelCollapsed.attention ? 'Expand Immediate Attention' : 'Minimize Immediate Attention'} onclick={() => togglePanelCollapsed('attention')}>
+								<button class="panel-icon-button" type="button" aria-label={panelCollapsed.attention ? 'Expand alerts needing attention' : 'Minimize alerts needing attention'} onclick={() => togglePanelCollapsed('attention')}>
 									{#if panelCollapsed.attention}<Plus size={12} />{:else}<Minus size={12} />{/if}
 								</button>
-								<button class="panel-icon-button" type="button" aria-label="Remove Immediate Attention from dashboard" onclick={() => hidePanel('attention')}>
+								<button class="panel-icon-button" type="button" aria-label="Remove alerts needing attention from dashboard" onclick={() => hidePanel('attention')}>
 									<X size={12} />
 								</button>
 							{/snippet}
@@ -238,8 +238,8 @@
 									<li class="attention-item attention-item--quiet">
 										<Server size={15} />
 										<div>
-											<p>No alerts reported across the indexed fleet.</p>
-											<span>No active incidents are crowding the queue.</span>
+											<p>No alerts reported.</p>
+											<span>No alerts need attention.</span>
 										</div>
 									</li>
 								{/if}
@@ -257,12 +257,12 @@
 				{#if hasRailPanels}
 					<aside class="cockpit-rail">
 						{#if panelVisible.pipeline}
-							<SectionCard title="Operation Pipeline" icon={Activity} badgeLabel="Live" collapsed={panelCollapsed.pipeline}>
+							<SectionCard title="Active tasks" icon={Activity} badgeLabel="Live" collapsed={panelCollapsed.pipeline}>
 								{#snippet actions()}
-									<button class="panel-icon-button" type="button" aria-label={panelCollapsed.pipeline ? 'Expand Operation Pipeline' : 'Minimize Operation Pipeline'} onclick={() => togglePanelCollapsed('pipeline')}>
+									<button class="panel-icon-button" type="button" aria-label={panelCollapsed.pipeline ? 'Expand active tasks' : 'Minimize active tasks'} onclick={() => togglePanelCollapsed('pipeline')}>
 										{#if panelCollapsed.pipeline}<Plus size={12} />{:else}<Minus size={12} />{/if}
 									</button>
-									<button class="panel-icon-button" type="button" aria-label="Remove Operation Pipeline from dashboard" onclick={() => hidePanel('pipeline')}>
+									<button class="panel-icon-button" type="button" aria-label="Remove active tasks from dashboard" onclick={() => hidePanel('pipeline')}>
 										<X size={12} />
 									</button>
 								{/snippet}
@@ -271,12 +271,12 @@
 						{/if}
 
 						{#if hasCapacityPanel}
-							<SectionCard title="Capacity Pressure" icon={Zap} collapsed={panelCollapsed.capacity}>
+							<SectionCard title="Resource usage" icon={Zap} collapsed={panelCollapsed.capacity}>
 								{#snippet actions()}
-									<button class="panel-icon-button" type="button" aria-label={panelCollapsed.capacity ? 'Expand Capacity Pressure' : 'Minimize Capacity Pressure'} onclick={() => togglePanelCollapsed('capacity')}>
+									<button class="panel-icon-button" type="button" aria-label={panelCollapsed.capacity ? 'Expand resource usage' : 'Minimize resource usage'} onclick={() => togglePanelCollapsed('capacity')}>
 										{#if panelCollapsed.capacity}<Plus size={12} />{:else}<Minus size={12} />{/if}
 									</button>
-									<button class="panel-icon-button" type="button" aria-label="Remove Capacity Pressure from dashboard" onclick={() => hidePanel('capacity')}>
+									<button class="panel-icon-button" type="button" aria-label="Remove resource usage from dashboard" onclick={() => hidePanel('capacity')}>
 										<X size={12} />
 									</button>
 								{/snippet}
@@ -288,7 +288,7 @@
 												<span>{item.value} · {item.state}</span>
 											</div>
 											<div class="cap-bar" role="meter" aria-label="{item.label}: {item.value}, {item.state}" aria-valuemin="0" aria-valuemax="100" aria-valuenow={item.width}>
-												<div class="cap-fill" class:cap-fill--warm={item.state === 'Warm'} class:cap-fill--pressure={item.state === 'Pressure'} class:cap-fill--critical={item.state === 'Critical'} style={`width: ${item.width}%`}></div>
+												<div class="cap-fill" class:cap-fill--warm={item.state === 'Moderate'} class:cap-fill--pressure={item.state === 'High'} class:cap-fill--critical={item.state === 'Critical'} style={`width: ${item.width}%`}></div>
 											</div>
 										</div>
 									{/each}
