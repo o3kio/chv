@@ -194,7 +194,10 @@ const VOLUME_ATTACHMENT_OPS: &[&str] = &["AttachVolume", "DetachVolume"];
 /// (`SnapshotVolume`, `CloneVolume`, `DeleteVolume`, `SnapshotVm`), plus
 /// `StopVm` since #1079: an explicit stop is only successful once the VMM has
 /// actually terminated, so the agent returns `in_progress` until the Core
-/// journal reaches a terminal state.
+/// journal reaches a terminal state. `ResizeVm` joins the set because a
+/// generation >= 2 desired-state update routes through the Core `UpdateVm`
+/// executor and waits for its terminal journal state instead of claiming
+/// success at accept time.
 ///
 /// This set governs ack handling only. Dispatch-error observation stays
 /// scoped to the core-managed async execution kinds: a StopVm whose RPC failed
@@ -204,7 +207,7 @@ const VOLUME_ATTACHMENT_OPS: &[&str] = &["AttachVolume", "DetachVolume"];
 fn is_execution_acked_operation(operation_type: &str) -> bool {
     matches!(
         operation_type,
-        "SnapshotVolume" | "CloneVolume" | "DeleteVolume" | "SnapshotVm" | "StopVm"
+        "SnapshotVolume" | "CloneVolume" | "DeleteVolume" | "SnapshotVm" | "StopVm" | "ResizeVm"
     )
 }
 
@@ -270,8 +273,8 @@ enum CoreOperationObservation {
 /// for `SnapshotVolume`, the TARGET volume for `CloneVolume` (the target is
 /// `resource_id`; the source rides `correlation_id` and must never be the
 /// read subject), the deleted volume for `DeleteVolume`, and the VM for
-/// `SnapshotVm`. The agent derives the Core operation id from this identity
-/// — the CP never sends it.
+/// `SnapshotVm` and `ResizeVm` (Core `UpdateVm`). The agent derives the Core
+/// operation id from this identity — the CP never sends it.
 fn core_operation_status_identity(
     row: &AcceptedOperationRow,
 ) -> Option<(
@@ -285,6 +288,7 @@ fn core_operation_status_identity(
         "CloneVolume" => CoreOperationKind::CloneVolume,
         "DeleteVolume" => CoreOperationKind::DeleteVolume,
         "SnapshotVm" => CoreOperationKind::SnapshotVm,
+        "ResizeVm" => CoreOperationKind::UpdateVm,
         _ => return None,
     };
     let generation = row
@@ -9291,6 +9295,182 @@ mod tests {
         assert_eq!(error_code, None);
         assert_eq!(retry_count, 0);
         assert!(completed_at.is_some());
+    }
+
+    /// Row 7: `ResizeVm` dispatches through the generation >= 2
+    /// `ApplyVmDesiredState` UpdateVm shim, so an `in_progress` ack is a
+    /// normal execution observation (never a contract failure). Terminal
+    /// journal outcomes terminalise with their typed code, while
+    /// inspect-required, not-found, and identity-mismatch observations keep
+    /// the fail-closed poll and never terminalise.
+    #[tokio::test]
+    async fn resize_vm_in_progress_ack_polls_core_update_journal() {
+        #[derive(Clone)]
+        enum Expected {
+            Succeeded,
+            Failed {
+                code: &'static str,
+                reason: &'static str,
+            },
+            NonTerminal {
+                message: Option<&'static str>,
+            },
+        }
+
+        let cases: Vec<(&str, MockOperationStatus, Expected)> = vec![
+            (
+                "succeeded",
+                MockOperationStatus {
+                    state: proto::CoreOperationState::Succeeded,
+                    ..Default::default()
+                },
+                Expected::Succeeded,
+            ),
+            (
+                "unsupported",
+                MockOperationStatus {
+                    state: proto::CoreOperationState::Unsupported,
+                    error_code: "UPDATE_VM_LIVE_UNSUPPORTED".to_string(),
+                    error_message: "running VM requires a live compute change".to_string(),
+                    ..Default::default()
+                },
+                Expected::Failed {
+                    code: "UPDATE_VM_LIVE_UNSUPPORTED",
+                    reason: "live compute change",
+                },
+            ),
+            (
+                "inspect-required",
+                MockOperationStatus {
+                    state: proto::CoreOperationState::InspectRequired,
+                    recovery_assessment: "executor interrupted; inspect".to_string(),
+                    ..Default::default()
+                },
+                Expected::NonTerminal {
+                    message: Some("requires operator inspection"),
+                },
+            ),
+            (
+                "not-found",
+                MockOperationStatus {
+                    state: proto::CoreOperationState::NotFound,
+                    ..Default::default()
+                },
+                Expected::NonTerminal { message: None },
+            ),
+            (
+                "identity-mismatch",
+                MockOperationStatus {
+                    state: proto::CoreOperationState::Succeeded,
+                    external_operation_id: Some("op-different".to_string()),
+                    ..Default::default()
+                },
+                Expected::NonTerminal { message: None },
+            ),
+            (
+                "accepted",
+                MockOperationStatus {
+                    state: proto::CoreOperationState::Accepted,
+                    ..Default::default()
+                },
+                Expected::NonTerminal { message: None },
+            ),
+        ];
+
+        for (label, status, expected) in cases {
+            let pool = create_test_pool().await;
+            let node = "node-row7-resize";
+            let vm = "vm-row7-resize";
+            let op = "op-row7-resize";
+            seed_node(&pool, node).await;
+            seed_node_tenant_ready(&pool, node).await;
+            seed_vm(&pool, vm, node).await;
+            seed_lifecycle_op(&pool, op, "ResizeVm", vm, 2, "Accepted").await;
+
+            let dir = tempfile::tempdir().unwrap();
+            let pattern = dir
+                .path()
+                .join("agent-{node_id}.sock")
+                .to_str()
+                .unwrap()
+                .to_string();
+            let lifecycle = mock_lifecycle_agent();
+            lifecycle.set_operation_status(status);
+            let reconcile = MockReconcileAgent::default();
+            *reconcile.ack_status.lock().unwrap() = chv_common::ACK_STATUS_IN_PROGRESS.to_string();
+            {
+                let socket = pattern.replace("{node_id}", node);
+                let uds = tokio::net::UnixListener::bind(&socket).unwrap();
+                let lifecycle_service =
+                    proto::lifecycle_service_server::LifecycleServiceServer::new(lifecycle);
+                let reconcile_service =
+                    proto::reconcile_service_server::ReconcileServiceServer::new(reconcile.clone());
+                tokio::spawn(async move {
+                    tonic::transport::Server::builder()
+                        .add_service(lifecycle_service)
+                        .add_service(reconcile_service)
+                        .serve_with_incoming(tokio_stream::wrappers::UnixListenerStream::new(uds))
+                        .await
+                        .ok();
+                });
+            }
+
+            let orchestrator = test_orchestrator(&pool, &pattern);
+            orchestrator.tick().await.expect("dispatch and poll tick");
+
+            let applies = reconcile.vm_applies.lock().unwrap().clone();
+            assert_eq!(applies.len(), 1, "{label}: one desired-state dispatch");
+            assert_eq!(applies[0].vm_id, vm, "{label}");
+            assert_eq!(
+                applies[0]
+                    .meta
+                    .as_ref()
+                    .map(|meta| meta.desired_state_version.as_str()),
+                Some("2"),
+                "{label}: the update targets the accepted generation"
+            );
+
+            let (state, error_code, error_message, retry_count, next_retry_at, completed_at) =
+                op_row(&pool, op).await;
+            match expected {
+                Expected::Succeeded => {
+                    assert_eq!(state, "Succeeded", "{label}");
+                    assert_eq!(error_code, None, "{label}");
+                    assert!(completed_at.is_some(), "{label}");
+                    assert_eq!(retry_count, 0, "{label}");
+                }
+                Expected::Failed { code, reason } => {
+                    assert_eq!(state, "Failed", "{label}");
+                    assert_eq!(error_code.as_deref(), Some(code), "{label}");
+                    assert!(
+                        error_message
+                            .as_deref()
+                            .is_some_and(|message| message.contains(reason)),
+                        "{label}: reason must survive: {error_message:?}"
+                    );
+                    assert!(completed_at.is_some(), "{label}");
+                    assert_eq!(retry_count, 0, "{label}");
+                }
+                Expected::NonTerminal { message } => {
+                    assert_eq!(
+                        state, "RetryPending",
+                        "{label}: a non-terminal observation must stay open"
+                    );
+                    assert_eq!(error_code, None, "{label}");
+                    assert_eq!(retry_count, 0, "{label}: no retry budget consumed");
+                    assert!(next_retry_at.is_some(), "{label}");
+                    assert_eq!(completed_at, None, "{label}");
+                    if let Some(needle) = message {
+                        assert!(
+                            error_message
+                                .as_deref()
+                                .is_some_and(|body| body.contains(needle)),
+                            "{label}: expected {needle:?} in {error_message:?}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// #1079 boundary: only the core-managed, executor-backed StopVm joins
@@ -19901,6 +20081,13 @@ mod tests {
         assert_eq!(kind, proto::CoreOperationKind::SnapshotVm);
         assert_eq!(subject, "vm-1");
         assert_eq!(generation, 2);
+
+        let resize = claimed_lifecycle_row("op-id", "ResizeVm", "vm-2", 3);
+        let (kind, subject, generation) =
+            core_operation_status_identity(&resize).expect("vm resize identity is buildable");
+        assert_eq!(kind, proto::CoreOperationKind::UpdateVm);
+        assert_eq!(subject, "vm-2");
+        assert_eq!(generation, 3);
 
         // Not an execution kind, no positive generation, or no subject: the
         // poll must not attempt a read.

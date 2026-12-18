@@ -1492,3 +1492,83 @@ async fn resize_and_control_plane_reservations_share_one_sequence() {
         "a later CP acceptance must reserve above the resize"
     );
 }
+
+/// Row 7: a resize response only acknowledges acceptance of the `ResizeVm`
+/// operation. The operation remains `Accepted` (with no completion) until
+/// the executor converges it, and a same-args retry replays that recorded
+/// state without inserting a second operation or bumping the generation.
+#[tokio::test]
+async fn resize_does_not_succeed_before_executor_completion_and_retry_replays_acceptance() {
+    let state = build_state().await;
+    let token = seed_jwt(&state).await;
+    seed_node(&state).await;
+    let net_id = create_network(&state, &token, "net-row7-resize", "10.97.0.0/24").await;
+    let vm_id = create_vm_on_network(&state, &token, &net_id).await;
+
+    let (status, body) = resize_vm(&state, &token, &vm_id, 4, 2048).await;
+    assert_eq!(status, StatusCode::OK, "resize body: {body}");
+    assert_eq!(body["accepted"], serde_json::json!(true));
+    assert!(
+        body["recorded_status"].is_null(),
+        "fresh resize must not claim a recorded terminal outcome: {body}"
+    );
+    let task_id = body["task_id"].as_str().expect("task_id").to_string();
+    let generation_after_first = desired_generation(&state, &vm_id).await;
+
+    let (op_type, op_status, completed_at): (String, String, Option<String>) = sqlx::query_as(
+        "SELECT operation_type, status, completed_at FROM operations WHERE operation_id = ?",
+    )
+    .bind(&task_id)
+    .fetch_one(&state.pool)
+    .await
+    .expect("resize operation row");
+    assert_eq!(op_type, "ResizeVm");
+    assert_eq!(
+        op_status, "Accepted",
+        "accept must not mark the resize succeeded before the executor runs"
+    );
+    assert_eq!(completed_at, None);
+    let operation_generation: i64 =
+        sqlx::query_scalar("SELECT desired_generation FROM operations WHERE operation_id = ?")
+            .bind(&task_id)
+            .fetch_one(&state.pool)
+            .await
+            .expect("operation generation");
+    assert_eq!(operation_generation, generation_after_first);
+
+    // Retrying while the executor has not completed replays the recorded
+    // Accepted outcome: no second row, no generation bump.
+    let (status, body) = resize_vm(&state, &token, &vm_id, 4, 2048).await;
+    assert_eq!(status, StatusCode::OK, "retry body: {body}");
+    assert_eq!(body["task_id"].as_str(), Some(task_id.as_str()));
+    assert_eq!(
+        body["recorded_status"], "Accepted",
+        "retry must disclose the still-nonterminal accepted state: {body}"
+    );
+    assert_eq!(
+        desired_generation(&state, &vm_id).await,
+        generation_after_first
+    );
+    let key = format!("resize-vm-{vm_id}-4-{}", 2048i64 * 1024 * 1024);
+    assert_eq!(operation_rows(&state, &key).await, 1);
+
+    // Once the executor completes the journaled operation, a retry replays
+    // the terminal outcome without re-running the mutation.
+    sqlx::query(
+        "UPDATE operations SET status = 'Succeeded', \
+         completed_at = strftime('%Y-%m-%dT%H:%M:%SZ','now') WHERE operation_id = ?",
+    )
+    .bind(&task_id)
+    .execute(&state.pool)
+    .await
+    .expect("simulate executor completion");
+    let (status, body) = resize_vm(&state, &token, &vm_id, 4, 2048).await;
+    assert_eq!(status, StatusCode::OK, "completed retry body: {body}");
+    assert_eq!(body["task_id"].as_str(), Some(task_id.as_str()));
+    assert_eq!(body["recorded_status"], "Succeeded");
+    assert_eq!(
+        desired_generation(&state, &vm_id).await,
+        generation_after_first
+    );
+    assert_eq!(operation_rows(&state, &key).await, 1);
+}

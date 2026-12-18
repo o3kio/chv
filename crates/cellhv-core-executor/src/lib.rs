@@ -65,6 +65,12 @@ pub enum RuntimeFailure {
     /// exposed an ESP. Fail closed; the image shape is unknown, so no VMM is
     /// created.
     BootArtifactProbeFailed,
+    /// The runtime issued a side effect whose outcome could not be determined
+    /// (for example a timeout or connection loss after a hypervisor resize
+    /// request, or an unverifiable post-write state). The operation must stay
+    /// non-terminal for inspection rather than being marked Failed and blindly
+    /// retried.
+    Ambiguous,
     RuntimeUnavailable,
     Internal,
 }
@@ -92,6 +98,7 @@ impl RuntimeFailure {
             Self::BootDidNotExecute => "BOOT_DID_NOT_EXECUTE",
             Self::BootArtifactMissingEsp => "BOOT_ARTIFACT_MISSING_ESP",
             Self::BootArtifactProbeFailed => "BOOT_ARTIFACT_PROBE_FAILED",
+            Self::Ambiguous => "AMBIGUOUS",
             Self::RuntimeUnavailable => "RUNTIME_UNAVAILABLE",
             Self::Internal => "INTERNAL",
         }
@@ -139,6 +146,7 @@ pub enum ExecutionFailureCode {
     TaskPanicked,
     TaskCancelled,
     VmQuarantined,
+    RuntimeAmbiguous,
 }
 
 impl ExecutionFailureCode {
@@ -153,6 +161,7 @@ impl ExecutionFailureCode {
             Self::TaskPanicked => "TASK_PANICKED",
             Self::TaskCancelled => "TASK_CANCELLED",
             Self::VmQuarantined => "VM_QUARANTINED",
+            Self::RuntimeAmbiguous => "RUNTIME_AMBIGUOUS",
         }
     }
 }
@@ -966,6 +975,19 @@ async fn execute_one(
         }
         Err(RuntimeFailure::Unsupported) => {
             TerminalOutcome::Unsupported(RuntimeFailure::Unsupported.into_json())
+        }
+        // A post-side-effect outcome we cannot prove either way must not be
+        // recorded as terminal Failed: that would let a retry/replacement
+        // operation re-issue the side effect. Leave the operation Running and
+        // hand it to the scheduler's abandonment path, which marks it
+        // InspectRequired and failure-quarantines its subject until an
+        // operator resolves it.
+        Err(RuntimeFailure::Ambiguous) => {
+            return WorkOutcome::Failure(ExecutionFailure {
+                operation_id: Some(work.operation_id),
+                subject: work.subject,
+                code: ExecutionFailureCode::RuntimeAmbiguous,
+            })
         }
         Err(error) => TerminalOutcome::Failed(error.into_json()),
     };

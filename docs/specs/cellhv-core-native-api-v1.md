@@ -25,7 +25,7 @@ VMM, or provider stack.
 | `GET` | `/v1/host` | Durable host identity and truthful capabilities |
 | `GET` | `/v1/host/capabilities` | Capability flags; all default to false |
 | `GET`, `POST` | `/v1/vms` | List definitions; asynchronously accept create |
-| `GET`, `PATCH`, `DELETE` | `/v1/vms/{id}` | Inspect; asynchronously accept update/delete |
+| `GET`, `PATCH`, `DELETE` | `/v1/vms/{id}` | Inspect; asynchronously accept compute-only update (`UpdateVm`) / delete |
 | `POST` | `/v1/vms/{id}/actions/{start,stop,reboot}` | Structured `unsupported` — power actions are deliberately not routed through the executor in v1 |
 | `GET` | `/v1/operations` | Ordered operation journal inspection; newest-first, bounded to the newest 1000 entries |
 | `GET` | `/v1/operations/{id}` | Operation journal entry inspection |
@@ -47,6 +47,18 @@ are rejected. A stale version returns HTTP 412. PATCH definitions carry the
 next resource version (`If-Match + 1`). Accepted mutations return
 HTTP 202 and the durable operation identity, disposition (`accepted` or
 `replay`), and reserved resource version.
+
+`PATCH /v1/vms/{id}` is a compute-only desired-definition update: only
+`compute.vcpus` and `compute.memory_bytes` may change. Every other definition
+field (identity, name, boot, storage/network topology, cloud-init userdata,
+hypervisor tuning, vsock, and requested/observed power state) is immutable for
+`UpdateVm` and is rejected before journaling or persistence. Execution is
+honest about hypervisor capability: a stopped/non-running VM atomically
+persists the verified target config for its next boot/respawn; a running VM
+already at the target compute converges without a VMM side effect; a running
+VM needing a live compute change fails typed `unsupported` before any side
+effect and is never implicitly restarted. `live_update_vcpus` and
+`live_update_memory` therefore remain false.
 
 The schema rejects unknown fields through the Core domain and request types.
 It contains no tenant, project, quota, scheduler, Neutron, Cinder, Kubernetes,
@@ -83,8 +95,11 @@ gone.
 - NodeCache cutover and legacy gRPC routing into this same operation service;
 - deterministic OpenAPI publication/client generation decision;
 - event streaming (v1 exposes deterministic polling);
-- native-API lifecycle execution: the power endpoints remain `unsupported`
-  and the corresponding capability flags default to false.
+- native-API lifecycle execution: the power endpoints remain `unsupported`,
+  compute-only `PATCH` updates are executable for stopped/next-boot config
+  convergence but refuse running live compute changes, and the corresponding
+  capability flags (including `live_update_vcpus`/`live_update_memory`) default
+  to false.
 
 The router cannot construct an `OperationService` or actor. Async handlers send
 typed requests through the bounded shared authority queue and await typed

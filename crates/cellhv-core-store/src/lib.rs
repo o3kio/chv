@@ -5649,6 +5649,196 @@ mod tests {
     }
 
     #[test]
+    fn update_vm_acceptance_cas_replay_and_topology_preservation() {
+        let (_directory, path, mut store) = new_store();
+        let original = vm("vm-1", 1);
+        store.create_vm(&original).unwrap();
+        let storage_before = storage_attachment_rows(&store, "vm-1");
+        let network_before: Vec<(String, String)> = {
+            let mut statement = store
+                .conn
+                .prepare("SELECT attachment_id,provider_ref FROM attachments WHERE vm_id='vm-1' AND kind='network' ORDER BY attachment_id")
+                .unwrap();
+            statement
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .unwrap()
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .unwrap()
+        };
+
+        let mut desired = vm("vm-1", 2);
+        desired.compute = ComputeSpec::new(4, 2_147_483_648).unwrap();
+        let request = serde_json::json!({
+            "command": {"update_vm": {"definition": desired}},
+            "expected_vm_version": 1,
+        });
+        let mut update = operation(
+            "op-update",
+            &canonical_request_fingerprint(&request).unwrap(),
+        );
+        update.kind = OperationKind::UpdateVm;
+        update.subject = OperationSubject::Vm(desired.id.clone());
+        let metadata = OperationRequestMetadata {
+            legacy_generation: Some(5),
+            ..test_metadata()
+        };
+        let key = IdempotencyKey::new("update-1").unwrap();
+        let accepted = store
+            .accept_operation(&AcceptOperation {
+                operation: &update,
+                request: &request,
+                desired_vm: Some(&desired),
+                metadata: &metadata,
+                idempotency_scope: "caller",
+                idempotency_key: &key,
+                expected_vm_version: Some(version(1)),
+            })
+            .unwrap();
+        assert_eq!(accepted.disposition, Acceptance::Accepted);
+        assert_eq!(accepted.accepted_resource_version, version(2));
+        assert_eq!(store.get_vm(&desired.id).unwrap(), desired);
+        assert_eq!(storage_attachment_rows(&store, "vm-1"), storage_before);
+        assert_eq!(
+            {
+                let mut statement = store
+                    .conn
+                    .prepare("SELECT attachment_id,provider_ref FROM attachments WHERE vm_id='vm-1' AND kind='network' ORDER BY attachment_id")
+                    .unwrap();
+                statement
+                    .query_map([], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })
+                    .unwrap()
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .unwrap()
+            },
+            network_before
+        );
+        // UpdateVm does not modify attachment rows: their versions stay at
+        // the create-time value while the VM desired definition advances.
+        let storage_version: i64 = store
+            .conn
+            .query_row(
+                "SELECT resource_version FROM attachments WHERE vm_id='vm-1' AND attachment_id='disk-0'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(storage_version, 1);
+
+        // Exact idempotent replay returns the same accepted operation.
+        let replay = store
+            .accept_operation(&AcceptOperation {
+                operation: &operation("ignored", &canonical_request_fingerprint(&request).unwrap()),
+                request: &request,
+                desired_vm: Some(&desired),
+                metadata: &metadata,
+                idempotency_scope: "caller",
+                idempotency_key: &key,
+                expected_vm_version: Some(version(1)),
+            })
+            .unwrap();
+        assert_eq!(replay.disposition, Acceptance::Replay);
+        assert_eq!(replay.operation.id.as_str(), "op-update");
+
+        // A stale CAS for a new operation leaves desired state untouched.
+        let mut stale_desired = vm("vm-1", 2);
+        stale_desired.compute = ComputeSpec::new(1, 512).unwrap();
+        let stale_request = serde_json::json!({
+            "command": {"update_vm": {"definition": stale_desired}},
+            "expected_vm_version": 1,
+        });
+        let stale_operation = operation(
+            "op-update-stale",
+            &canonical_request_fingerprint(&stale_request).unwrap(),
+        );
+        let stale_operation = Operation {
+            kind: OperationKind::UpdateVm,
+            subject: OperationSubject::Vm(stale_desired.id.clone()),
+            ..stale_operation
+        };
+        let stale_error = store
+            .accept_operation(&AcceptOperation {
+                operation: &stale_operation,
+                request: &stale_request,
+                desired_vm: Some(&stale_desired),
+                metadata: &metadata,
+                idempotency_scope: "caller",
+                idempotency_key: &IdempotencyKey::new("update-stale").unwrap(),
+                expected_vm_version: Some(version(1)),
+            })
+            .unwrap_err();
+        assert!(
+            matches!(
+                stale_error,
+                StoreError::StaleVersion {
+                    kind: "vm",
+                    expected: 1,
+                    actual: 2,
+                    ..
+                }
+            ),
+            "unexpected error: {stale_error:?}"
+        );
+        assert_eq!(store.get_vm(&desired.id).unwrap(), desired);
+        assert!(store
+            .operation(&OperationId::new("op-update-stale").unwrap())
+            .is_err());
+
+        // Older legacy generation is refused by the journal high-water fence.
+        let mut late_desired = desired.clone();
+        late_desired.resource_version = version(3);
+        late_desired.compute = ComputeSpec::new(1, 512).unwrap();
+        let late_request = serde_json::json!({
+            "command": {"update_vm": {"definition": late_desired}},
+            "expected_vm_version": 2,
+        });
+        let late_operation = Operation {
+            kind: OperationKind::UpdateVm,
+            subject: OperationSubject::Vm(late_desired.id.clone()),
+            ..operation(
+                "op-update-late",
+                &canonical_request_fingerprint(&late_request).unwrap(),
+            )
+        };
+        let late_metadata = OperationRequestMetadata {
+            legacy_generation: Some(4),
+            ..test_metadata()
+        };
+        let generation_error = store
+            .accept_operation(&AcceptOperation {
+                operation: &late_operation,
+                request: &late_request,
+                desired_vm: Some(&late_desired),
+                metadata: &late_metadata,
+                idempotency_scope: "caller",
+                idempotency_key: &IdempotencyKey::new("update-late").unwrap(),
+                expected_vm_version: Some(version(2)),
+            })
+            .unwrap_err();
+        assert!(
+            matches!(
+                generation_error,
+                StoreError::StaleGeneration {
+                    kind: "vm",
+                    offered: 4,
+                    journaled: 5,
+                    ..
+                }
+            ),
+            "unexpected error: {generation_error:?}"
+        );
+        assert_eq!(store.get_vm(&desired.id).unwrap(), desired);
+
+        // Accepted update survives reopen.
+        drop(store);
+        let reopened = CoreStore::open_existing(&path).unwrap();
+        assert_eq!(reopened.get_vm(&desired.id).unwrap(), desired);
+    }
+
+    #[test]
     fn attach_and_detach_reconcile_the_attachment_projection() {
         let (_directory, _path, mut store) = new_store();
         store.create_vm(&vm("vm-1", 1)).unwrap();

@@ -2497,17 +2497,11 @@ async fn enforcement_rewrite_invalidates_a_prior_start_authorization() {
 }
 
 #[tokio::test]
-async fn update_and_network_and_snapshot_are_unsupported() {
+async fn network_and_snapshot_are_unsupported() {
     let h = harness(None);
     let vm_id = "vm-f";
     let vm = VmId::new(vm_id).expect("vm id");
     let cases: Vec<(OperationKind, MutationCommand)> = vec![
-        (
-            OperationKind::UpdateVm,
-            MutationCommand::UpdateVm {
-                definition: definition(vm_id, 0, 0),
-            },
-        ),
         (
             OperationKind::AttachNetwork,
             MutationCommand::AttachNetwork {
@@ -2545,6 +2539,145 @@ async fn update_and_network_and_snapshot_are_unsupported() {
             "{kind:?} must be Unsupported, got {result:?}"
         );
     }
+}
+
+fn update_definition(vm_id: &str, vcpus: u32, memory_bytes: u64) -> VmDefinition {
+    let mut def = definition(vm_id, 0, 0);
+    def.compute = ComputeSpec::new(vcpus, memory_bytes).expect("compute");
+    def.resource_version = ResourceVersion::new(2).expect("version");
+    def
+}
+
+#[tokio::test]
+async fn update_vm_stopped_persists_target_compute() {
+    let h = harness(None);
+    let vm_id = "vm-update-stopped";
+    h.adapter.seed_vm(vm_id, "Stopped");
+    let definition = update_definition(vm_id, 4, 4096);
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::UpdateVm,
+            vm_id,
+            "op-update-stopped",
+            envelope(MutationCommand::UpdateVm { definition }),
+        ))
+        .await;
+    assert!(result.is_ok(), "stopped update must converge: {result:?}");
+    assert_eq!(
+        *h.adapter.update_calls.lock().unwrap(),
+        vec![(vm_id.to_string(), 4, 4096)]
+    );
+    let vms = h.adapter.vms.lock().unwrap();
+    let config = vms.get(vm_id).expect("vm config");
+    assert_eq!((config.cpus, config.memory_bytes), (4, 4096));
+}
+
+#[tokio::test]
+async fn update_vm_running_already_converged_has_no_restart_side_effect() {
+    let h = harness(None);
+    let vm_id = "vm-update-converged";
+    h.adapter.seed_vm(vm_id, "Running");
+    // seed_vm records 1 vCPU / 1024 bytes; target the same compute.
+    let definition = update_definition(vm_id, 1, 1024);
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::UpdateVm,
+            vm_id,
+            "op-update-converged",
+            envelope(MutationCommand::UpdateVm { definition }),
+        ))
+        .await;
+    assert!(
+        result.is_ok(),
+        "converged running update must succeed: {result:?}"
+    );
+    assert_eq!(
+        *h.adapter.update_calls.lock().unwrap(),
+        vec![(vm_id.to_string(), 1, 1024)]
+    );
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn update_vm_running_changed_is_typed_unsupported_without_mutation() {
+    let h = harness(None);
+    let vm_id = "vm-update-running";
+    h.adapter.seed_vm(vm_id, "Running");
+    let definition = update_definition(vm_id, 4, 4096);
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::UpdateVm,
+            vm_id,
+            "op-update-running",
+            envelope(MutationCommand::UpdateVm { definition }),
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::Unsupported)),
+        "running live change must be a typed Unsupported refusal, got {result:?}"
+    );
+    let vms = h.adapter.vms.lock().unwrap();
+    let config = vms.get(vm_id).expect("vm config");
+    assert_eq!(
+        (config.cpus, config.memory_bytes),
+        (1, 1024),
+        "refusal must happen before any config mutation"
+    );
+    assert!(h.adapter.start_calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn update_vm_ambiguous_outcome_is_mapped_to_ambiguous_not_internal() {
+    let h = harness(None);
+    let vm_id = "vm-update-ambiguous";
+    h.adapter.seed_vm(vm_id, "Stopped");
+    h.adapter
+        .fail_next_update_compute_with(ChvError::OutcomeUnknown {
+            operation: "vm.update-compute".to_string(),
+            reason: "connection lost after config rename".to_string(),
+        });
+    let definition = update_definition(vm_id, 4, 4096);
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::UpdateVm,
+            vm_id,
+            "op-update-ambiguous",
+            envelope(MutationCommand::UpdateVm { definition }),
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::Ambiguous)),
+        "post-effect uncertainty must not become a terminal failure class: {result:?}"
+    );
+}
+
+#[tokio::test]
+async fn update_vm_unimplemented_adapter_is_terminal_unsupported() {
+    let h = harness(None);
+    let vm_id = "vm-update-unimplemented";
+    h.adapter.seed_vm(vm_id, "Running");
+    h.adapter
+        .fail_next_update_compute_with(ChvError::Unimplemented {
+            reason: "adapter does not support update".to_string(),
+        });
+    let definition = update_definition(vm_id, 4, 4096);
+    let result = h
+        .runtime
+        .execute(entry(
+            OperationKind::UpdateVm,
+            vm_id,
+            "op-update-unimplemented",
+            envelope(MutationCommand::UpdateVm { definition }),
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(RuntimeFailure::Unsupported)),
+        "deterministic adapter refusal must be Unsupported, got {result:?}"
+    );
 }
 
 #[tokio::test]

@@ -56,10 +56,16 @@ executor's single full-side-effect effector: for an acquired `CreateVm` it is
 responsible for the entire VM bring-up that the legacy reconcile path
 (`prepare_vm_resources`) used to do — stord volume open/attach, nwd
 topology/NIC setup, the VM runtime directory, and the Cloud Hypervisor
-create. Start/stop/reboot/delete go straight to the adapter; `UpdateVm` stays
-`Unsupported` (fail-closed). Attach/detach are supported (M3): the runtime
-opens under the lease, hot-plugs/removes the device, and persists the disk for
-the next respawn.
+create. Start/stop/reboot/delete go straight to the adapter. `UpdateVm` is a
+compute-only update: stopped/non-running VMs atomically persist verified
+next-boot compute config; running VMs already at target converge without a VMM
+side effect; running VMs needing a live compute change fail typed `Unsupported`
+before any config write or VMM call, with no implicit restart. Post-side-effect
+uncertainty (`OutcomeUnknown`/`Timeout`) maps to `RuntimeFailure::Ambiguous`,
+which leaves the operation non-terminal for inspection/quarantine instead of
+terminal `Failed` or automatic retry. Attach/detach are supported (M3): the
+runtime opens under the lease, hot-plugs/removes the device, and persists the
+disk for the next respawn.
 
 - **Request envelope.** The journaled `operation.request` is the canonical
   envelope `{"command": {...}, "expected_vm_version": N}`. The effector
@@ -136,8 +142,11 @@ derived from Core execution** — never an independent authority.
   `CreateVm` writes the legacy VmSpec fragment + generation + VM attachments;
   `DeleteVm` removes the VM axis state; `StartVm`/`RebootVm` set desired state
   `Running`; `StopVm` sets `Stopped`; `AttachVolume`/`DetachVolume` project the
-  disk/attachment axis changes (E07); `UpdateVm`/network attach/detach remain
-  no-ops because the executor fails them closed as `Unsupported`. Projection is **best-effort**:
+  disk/attachment axis changes (E07); `UpdateVm` projects compute into the
+  existing VmSpec fragment and generation while preserving per-disk attachment
+  generations and never regressing the observed generation; network
+  attach/detach remain no-ops because the executor fails them closed as
+  `Unsupported`. Projection is **best-effort**:
   any request-parse, projection, or cache-save failure warns and skips; it never
   changes the `Result` the executor sees. The cache is persisted only when a
   projection actually mutated it (a no-op arm or a skipped projection leaves no
@@ -162,10 +171,12 @@ derived from Core execution** — never an independent authority.
   `new_observe_only` via an exhaustive `AgentAuthorityMode` match, so a future
   mode variant is a compile error rather than a silent fallback to mutation.
   *(Historical note: the enumeration below is dated 2026-10-08 and predates
-  later Core routing. As of 2026-12-16, `AttachVolume`/`DetachVolume`,
-  `snapshot_volume`/`clone_volume`/`snapshot_vm`, and standalone
-  `delete_volume` (#1080) are also core-routed; the current parity-gap
-  inventory is [`legacy-authority-retirement.md`](ops/legacy-authority-retirement.md).)*
+  later Core routing. As of 2026-12-18, `AttachVolume`/`DetachVolume`,
+  `snapshot_volume`/`clone_volume`/`snapshot_vm`, standalone
+  `delete_volume` (#1080), and compute-only `UpdateVm` via `resize_vm` and
+  `apply_vm_desired_state` generation ≥ 2 are also core-routed; the current
+  parity-gap inventory is
+  [`legacy-authority-retirement.md`](ops/legacy-authority-retirement.md).)*
   Completing the enforcement, every legacy
   `agent_server` gRPC handler that would otherwise write a fragment or drive a
   provider (CH/stord/nwd) side effect FAILS CLOSED in core-managed mode with
@@ -207,6 +218,13 @@ derived from Core execution** — never an independent authority.
   checks; standalone create remains refused. See
   [`docs/design/issue-522-volume-delete-api.md`](../design/issue-522-volume-delete-api.md)
   §5.1.1.)*
+  *(Dated note, 2026-12-18 — Row 7: `resize_vm` and `apply_vm_desired_state`
+  generations ≥ 2 are core-routed as compute-only `UpdateVm`. Stopped/non-running
+  updates persist next-boot config; running VMs already at target converge;
+  running live compute changes are refused typed before side effects and live
+  resize is not advertised. The older 28-mutator enumeration above is kept as
+  historical context; those two surfaces are no longer in the current
+  fail-closed set.)*
 - **Power-op generation staleness residual.** `StartVm`/`StopVm`/`RebootVm`
   project only the desired-state patch (`update_vm_desired_state`); the VM's
   fragment `generation` and attachments are NOT re-projected by these power

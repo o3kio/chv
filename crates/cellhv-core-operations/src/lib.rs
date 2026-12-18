@@ -913,17 +913,64 @@ impl OperationService {
                         "mutations cannot set observed power state".to_owned(),
                     ));
                 }
+                if definition.requested_power_state != current.requested_power_state {
+                    return Err(OperationServiceError::Invalid(
+                        "use a power action to change requested power state".to_owned(),
+                    ));
+                }
+                // Fail closed before journaling on a stale expected version.
+                // The store CAS remains authoritative under its transaction,
+                // but checking here keeps the failure class stable and stops
+                // a stale update from being compared against a newer
+                // definition's immutable fields.
+                if current.resource_version != expected {
+                    return Err(OperationServiceError::Store(
+                        cellhv_core_store::StoreError::StaleVersion {
+                            kind: "vm",
+                            id: definition.id.to_string(),
+                            expected: expected.get(),
+                            actual: current.resource_version.get(),
+                        },
+                    ));
+                }
+                // `UpdateVm` is a compute-only desired-definition update.
+                // Every other definition field is immutable here and must
+                // be rejected before journaling or persistence rather than
+                // silently ignored by the executor.
+                if definition.id != current.id {
+                    return Err(OperationServiceError::Invalid(
+                        "update definition cannot change VM identity".to_owned(),
+                    ));
+                }
+                if definition.name != current.name {
+                    return Err(OperationServiceError::Invalid(
+                        "update definitions cannot change VM name".to_owned(),
+                    ));
+                }
+                if definition.boot != current.boot {
+                    return Err(OperationServiceError::Invalid(
+                        "update definitions cannot change boot configuration".to_owned(),
+                    ));
+                }
                 if definition.storage != current.storage || definition.networks != current.networks
                 {
                     return Err(OperationServiceError::Invalid(
                         "update definitions cannot modify attachment topology".to_owned(),
                     ));
                 }
-                if current.resource_version == expected
-                    && definition.requested_power_state != current.requested_power_state
-                {
+                if definition.cloud_init_userdata != current.cloud_init_userdata {
                     return Err(OperationServiceError::Invalid(
-                        "use a power action to change requested power state".to_owned(),
+                        "update definitions cannot change cloud-init userdata".to_owned(),
+                    ));
+                }
+                if definition.hypervisor_tuning != current.hypervisor_tuning {
+                    return Err(OperationServiceError::Invalid(
+                        "update definitions cannot change hypervisor tuning".to_owned(),
+                    ));
+                }
+                if definition.vsock != current.vsock {
+                    return Err(OperationServiceError::Invalid(
+                        "update definitions cannot change vsock configuration".to_owned(),
                     ));
                 }
 
@@ -1976,6 +2023,210 @@ mod tests {
             )),
             Err(OperationServiceError::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn update_vm_is_compute_only_and_rejects_every_immutable_field() {
+        let (_dir, _path, mut service) = service();
+        let mut initial = vm("a");
+        initial.cloud_init_userdata = Some("#cloud-config\n".to_owned());
+        initial.hypervisor_tuning = Some(cellhv_core_types::HypervisorTuning {
+            memory_mergeable: Some(true),
+            ..cellhv_core_types::HypervisorTuning::default()
+        });
+        initial.vsock = Some(cellhv_core_types::VsockDeviceSpec { enabled: true });
+        service
+            .submit(submission(
+                MutationCommand::CreateVm {
+                    definition: initial,
+                },
+                "create-a",
+                "create-a",
+                1,
+            ))
+            .unwrap();
+        let current = service.vm(&VmId::new("a").unwrap()).unwrap();
+
+        let mut valid = current.clone();
+        valid.resource_version = version(2);
+        valid.compute = ComputeSpec::new(4, 4096).unwrap();
+        let accepted = service
+            .submit(submission(
+                MutationCommand::UpdateVm {
+                    definition: valid.clone(),
+                },
+                "update-valid",
+                "update-valid",
+                1,
+            ))
+            .unwrap();
+        assert_eq!(accepted.disposition, Acceptance::Accepted);
+        let after = service.vm(&VmId::new("a").unwrap()).unwrap();
+        assert_eq!(after.compute, ComputeSpec::new(4, 4096).unwrap());
+        assert_eq!(after.resource_version, version(2));
+
+        // A compute-only update with the same compute still advances through
+        // normal CAS semantics (the runtime treats it as a convergent no-op).
+        let mut same_compute = after.clone();
+        same_compute.resource_version = version(3);
+        let accepted = service
+            .submit(submission(
+                MutationCommand::UpdateVm {
+                    definition: same_compute,
+                },
+                "update-same",
+                "update-same",
+                2,
+            ))
+            .unwrap();
+        assert_eq!(accepted.disposition, Acceptance::Accepted);
+        assert_eq!(
+            service.vm(&VmId::new("a").unwrap()).unwrap().compute,
+            ComputeSpec::new(4, 4096).unwrap()
+        );
+
+        let current = service.vm(&VmId::new("a").unwrap()).unwrap();
+        let next_version = current.resource_version.next().unwrap();
+        type DefinitionMutation = Box<dyn Fn(&mut VmDefinition)>;
+        let mut mutations: Vec<(&str, DefinitionMutation)> = Vec::new();
+        mutations.push(("name", Box::new(|d| d.name = "renamed".to_owned())));
+        mutations.push((
+            "boot",
+            Box::new(|d| d.boot = BootSpec::new("/other-kernel").unwrap()),
+        ));
+        mutations.push((
+            "storage",
+            Box::new(|d| {
+                d.storage = vec![cellhv_core_types::StorageAttachmentRef {
+                    attachment_id: "disk-1".to_owned(),
+                    storage_ref: "vol-1".to_owned(),
+                    read_only: false,
+                    size_bytes: None,
+                    seed_from: None,
+                    backend_class: None,
+                    nfs_mount_path: None,
+                    nfs_fsid: None,
+                    image_type: None,
+                    migratable: None,
+                    direct: None,
+                    locator: None,
+                }]
+            }),
+        ));
+        mutations.push((
+            "networks",
+            Box::new(|d| {
+                d.networks = vec![cellhv_core_types::NetworkAttachmentRef {
+                    attachment_id: "nic-1".to_owned(),
+                    network_ref: "net-1".to_owned(),
+                    mac_address: None,
+                    addressing: None,
+                    firewall_policy_json: None,
+                    l2: None,
+                }]
+            }),
+        ));
+        mutations.push((
+            "cloud_init_userdata",
+            Box::new(|d| d.cloud_init_userdata = Some("changed".to_owned())),
+        ));
+        mutations.push((
+            "hypervisor_tuning",
+            Box::new(|d| {
+                d.hypervisor_tuning = Some(cellhv_core_types::HypervisorTuning {
+                    memory_mergeable: Some(false),
+                    ..cellhv_core_types::HypervisorTuning::default()
+                })
+            }),
+        ));
+        mutations.push(("vsock", Box::new(|d| d.vsock = None)));
+        mutations.push((
+            "requested_power_state",
+            Box::new(|d| d.requested_power_state = RequestedPowerState::Running),
+        ));
+        mutations.push((
+            "observed_power_state",
+            Box::new(|d| d.observed_power_state = ObservedPowerState::Running),
+        ));
+        for (index, (field, mutate)) in mutations.iter().enumerate() {
+            let mut candidate = current.clone();
+            candidate.resource_version = next_version;
+            mutate(&mut candidate);
+            let error = service
+                .submit(submission(
+                    MutationCommand::UpdateVm {
+                        definition: candidate,
+                    },
+                    &format!("update-bad-{index}"),
+                    &format!("update-bad-{index}"),
+                    current.resource_version.get(),
+                ))
+                .unwrap_err();
+            assert!(
+                matches!(error, OperationServiceError::Invalid(_)),
+                "{field} change must be rejected as invalid, got {error:?}"
+            );
+            assert!(
+                service
+                    .operation(&OperationId::new(format!("update-bad-{index}")).unwrap())
+                    .is_err(),
+                "{field} rejection must not journal an operation"
+            );
+        }
+        assert_eq!(
+            service.vm(&VmId::new("a").unwrap()).unwrap(),
+            current,
+            "rejected updates must not modify desired state"
+        );
+
+        // Stale expected version is rejected before journaling.
+        let mut stale = current.clone();
+        stale.compute = ComputeSpec::new(1, 2048).unwrap();
+        stale.resource_version = version(2);
+        let stale_error = service
+            .submit(submission(
+                MutationCommand::UpdateVm { definition: stale },
+                "update-stale",
+                "update-stale",
+                1,
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(
+                stale_error,
+                OperationServiceError::Store(StoreError::StaleVersion {
+                    kind: "vm",
+                    expected: 1,
+                    actual: 3,
+                    ..
+                })
+            ),
+            "expected stale-version rejection, got {stale_error:?}"
+        );
+        assert!(service
+            .operation(&OperationId::new("update-stale").unwrap())
+            .is_err());
+
+        // Missing VM fails before journaling.
+        let mut missing = vm("missing");
+        missing.resource_version = version(2);
+        let missing_error = service
+            .submit(submission(
+                MutationCommand::UpdateVm {
+                    definition: missing,
+                },
+                "update-missing",
+                "update-missing",
+                1,
+            ))
+            .unwrap_err();
+        assert!(matches!(
+            missing_error,
+            OperationServiceError::Store(StoreError::NotFound { kind: "vm", .. })
+        ));
+        assert!(service
+            .operation(&OperationId::new("update-missing").unwrap())
+            .is_err());
     }
 
     #[test]

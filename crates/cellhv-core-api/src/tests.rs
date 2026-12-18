@@ -72,9 +72,20 @@ async fn contract_snapshot_is_exact_and_capabilities_are_false() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+    let capabilities = body_json(response).await;
     assert_eq!(
-        body_json(response).await,
+        capabilities,
         serde_json::to_value(HostCapabilities::default()).unwrap()
+    );
+    assert_eq!(
+        capabilities["live_update_vcpus"],
+        serde_json::json!(false),
+        "live vCPU resize is not qualified and must not be advertised"
+    );
+    assert_eq!(
+        capabilities["live_update_memory"],
+        serde_json::json!(false),
+        "live memory resize is not qualified and must not be advertised"
     );
     join_app(app, owner).await;
 }
@@ -447,5 +458,154 @@ async fn strict_preconditions_use_412_for_stale_versions() {
         app.clone().oneshot(stale).await.unwrap().status(),
         StatusCode::PRECONDITION_FAILED
     );
+    join_app(app, owner).await;
+}
+
+#[tokio::test]
+async fn native_update_vm_persists_compute_only_and_rejects_immutable_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, owner) = app(&dir);
+    let create = Request::post("/v1/vms")
+        .header("content-type", "application/json")
+        .header("idempotency-key", "update-test-create")
+        .body(Body::from(
+            serde_json::to_vec(&vm_request("update-test-create", 1)).unwrap(),
+        ))
+        .unwrap();
+    assert_eq!(
+        app.clone().oneshot(create).await.unwrap().status(),
+        StatusCode::ACCEPTED
+    );
+
+    // A compute-only PATCH journals UpdateVm and advances the desired
+    // definition; no live-update capability is implied.
+    let mut update = vm_request("update-compute", 2);
+    update["definition"]["compute"]["vcpus"] = serde_json::json!(4);
+    update["definition"]["compute"]["memory_bytes"] = serde_json::json!(2097152);
+    let update = Request::patch("/v1/vms/vm-1")
+        .header("content-type", "application/json")
+        .header("idempotency-key", "update-compute")
+        .header("if-match", "\"1\"")
+        .body(Body::from(serde_json::to_vec(&update).unwrap()))
+        .unwrap();
+    let response = app.clone().oneshot(update).await.unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let body = body_json(response).await;
+    assert_eq!(body["disposition"], "accepted");
+    assert_eq!(body["operation_id"], "native:v1:update-compute");
+    assert_eq!(body["resource_version"], 2);
+
+    let operation = app
+        .clone()
+        .oneshot(
+            Request::get("/v1/operations/native:v1:update-compute")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(operation.status(), StatusCode::OK);
+    let operation = body_json(operation).await;
+    assert_eq!(operation["operation"]["kind"], "update_vm");
+    assert_eq!(operation["request"]["command"]["command"], "update_vm");
+    assert_eq!(operation["request"]["expected_vm_version"], 1);
+    assert_eq!(
+        operation["request"]["command"]["definition"]["compute"]["vcpus"],
+        serde_json::json!(4)
+    );
+    assert_eq!(
+        operation["request"]["command"]["definition"]["compute"]["memory_bytes"],
+        serde_json::json!(2097152)
+    );
+
+    let current = app
+        .clone()
+        .oneshot(Request::get("/v1/vms/vm-1").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let current = body_json(current).await;
+    assert_eq!(current["compute"]["vcpus"], serde_json::json!(4));
+    assert_eq!(
+        current["compute"]["memory_bytes"],
+        serde_json::json!(2097152)
+    );
+    assert_eq!(current["resource_version"], 2);
+
+    // Immutable definition fields are refused before journaling.
+    let mut renamed = vm_request("update-rename", 3);
+    renamed["definition"]["name"] = serde_json::json!("renamed");
+    let mut boot_changed = vm_request("update-boot", 3);
+    boot_changed["definition"]["boot"]["kernel"] = serde_json::json!("/other-kernel");
+    let mut storage_changed = vm_request("update-storage", 3);
+    storage_changed["definition"]["storage"] = serde_json::json!([{
+        "attachment_id": "vol-1",
+        "storage_ref": "vol-1",
+    }]);
+    let mut power_changed = vm_request("update-power", 3);
+    power_changed["definition"]["requested_power_state"] = serde_json::json!("running");
+    for (key, request_id, payload) in [
+        ("update-rename", "update-rename", renamed),
+        ("update-boot", "update-boot", boot_changed),
+        ("update-storage", "update-storage", storage_changed),
+        ("update-power", "update-power", power_changed),
+    ] {
+        let request = Request::patch("/v1/vms/vm-1")
+            .header("content-type", "application/json")
+            .header("idempotency-key", key)
+            .header("if-match", "\"2\"")
+            .body(Body::from(serde_json::to_vec(&payload).unwrap()))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::BAD_REQUEST,
+            "{key}: immutable change must be invalid"
+        );
+        let body = body_json(response).await;
+        assert_eq!(body["code"], "invalid_request", "{key}: {body}");
+        let operation = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/v1/operations/native:v1:{request_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            operation.status(),
+            StatusCode::NOT_FOUND,
+            "{key}: rejected update must not journal"
+        );
+    }
+
+    // A stale If-Match is a 412 precondition failure and journals nothing.
+    let mut stale = vm_request("update-stale", 2);
+    stale["definition"]["compute"]["vcpus"] = serde_json::json!(8);
+    let stale = Request::patch("/v1/vms/vm-1")
+        .header("content-type", "application/json")
+        .header("idempotency-key", "update-stale")
+        .header("if-match", "\"1\"")
+        .body(Body::from(serde_json::to_vec(&stale).unwrap()))
+        .unwrap();
+    let response = app.clone().oneshot(stale).await.unwrap();
+    assert_eq!(response.status(), StatusCode::PRECONDITION_FAILED);
+    assert_eq!(body_json(response).await["code"], "precondition_failed");
+
+    // Updating a VM the authority does not know is structured 404 and
+    // journals nothing.
+    let mut missing = vm_request("update-missing", 2);
+    missing["definition"]["id"] = serde_json::json!("vm-missing");
+    missing["definition"]["name"] = serde_json::json!("vm-missing");
+    let missing = Request::patch("/v1/vms/vm-missing")
+        .header("content-type", "application/json")
+        .header("idempotency-key", "update-missing")
+        .header("if-match", "\"1\"")
+        .body(Body::from(serde_json::to_vec(&missing).unwrap()))
+        .unwrap();
+    let response = app.clone().oneshot(missing).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(body_json(response).await["code"], "not_found");
+
     join_app(app, owner).await;
 }

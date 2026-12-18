@@ -201,11 +201,19 @@ impl ProjectingCoreRuntime {
                 let mut cache = self.cache.lock().await;
                 cache.project_detach_disk(vm_id.as_str(), storage_ref)
             }
+            MutationCommand::UpdateVm { definition } => {
+                let mut cache = self.cache.lock().await;
+                let generation = legacy_generation
+                    .unwrap_or_else(|| definition.resource_version.get().to_string());
+                cache.project_vm_update_with_generation(
+                    definition, generation, updated_at, updated_by,
+                );
+                true
+            }
             // Out-of-RC-lifecycle in M2.2a: these fail closed as Unsupported and
             // never reach a Succeeded outcome; if one somehow does, the
             // projection is a no-op (nothing to converge) rather than a failure.
-            MutationCommand::UpdateVm { .. }
-            | MutationCommand::AttachNetwork { .. }
+            MutationCommand::AttachNetwork { .. }
             | MutationCommand::DetachNetwork { .. }
             | MutationCommand::SnapshotVm { .. }
             | MutationCommand::SnapshotVolume { .. }
@@ -626,6 +634,88 @@ mod tests {
         assert!(!cache.get_generation("vm", "vm-a").is_some());
     }
 
+    #[tokio::test]
+    async fn projection_update_vm_updates_compute_generation_and_preserves_attachments() {
+        let f = fixture();
+        let mut original = definition("vm-a");
+        original.storage = vec![cellhv_core_types::StorageAttachmentRef {
+            attachment_id: "vol-0".to_string(),
+            storage_ref: "vol-0".to_string(),
+            read_only: false,
+            size_bytes: None,
+            seed_from: None,
+            backend_class: None,
+            nfs_mount_path: None,
+            nfs_fsid: None,
+            image_type: None,
+            migratable: None,
+            direct: None,
+            locator: None,
+        }];
+        {
+            let mut cache = f.cache.lock().await;
+            cache.project_vm_with_generation(
+                &original,
+                "5".to_string(),
+                "core".to_string(),
+                "core".to_string(),
+            );
+        }
+        let mut updated = original.clone();
+        updated.compute = ComputeSpec::new(4, 4096).unwrap();
+        updated.resource_version = ResourceVersion::new(2).unwrap();
+        let stub = Arc::new(StubRuntime::new(vec![Ok(None)]));
+        let wrapper = Arc::new(ProjectingCoreRuntime::new(
+            stub.clone(),
+            f.cache.clone(),
+            f.cache_path.clone(),
+        ));
+        let mut update_entry = entry(
+            OperationKind::UpdateVm,
+            "vm-a",
+            envelope(MutationCommand::UpdateVm {
+                definition: updated,
+            }),
+        );
+        update_entry.request_metadata = Some(OperationRequestMetadata {
+            requested_by: "cp".to_string(),
+            external_operation_id: "ext-update".to_string(),
+            request_unix_ms: 1_700_000_000_001,
+            legacy_generation: Some(7),
+        });
+        wrapper.execute(update_entry).await.unwrap();
+        let cache = f.cache.lock().await;
+        let frag = cache.get_fragment("vm", "vm-a").unwrap();
+        let spec =
+            crate::spec::VmSpec::from_json(std::str::from_utf8(&frag.spec_json).unwrap()).unwrap();
+        assert_eq!((spec.cpus, spec.memory_bytes), (4, 4096));
+        assert_eq!(frag.generation, "7");
+        assert_eq!(cache.get_generation("vm", "vm-a"), Some(&"7".to_string()));
+        assert_eq!(
+            cache
+                .vm_attachment_state("vm-a")
+                .unwrap()
+                .volume_generations
+                .get("vol-0"),
+            Some(&"5".to_string()),
+            "update projection must preserve the attachment generation"
+        );
+        drop(cache);
+        let persisted = NodeCache::load(&f.cache_path).await.unwrap();
+        assert_eq!(
+            persisted.get_generation("vm", "vm-a"),
+            Some(&"7".to_string())
+        );
+        assert_eq!(
+            persisted
+                .vm_attachment_state("vm-a")
+                .unwrap()
+                .volume_generations
+                .get("vol-0"),
+            Some(&"5".to_string())
+        );
+    }
+
     // ---------------------------------------------------------------------
     // End-to-end: a real JournalExecutor+scheduler drives the wrapper through a
     // real store, and the Succeeded terminal outcome lands in NodeCache.
@@ -726,12 +816,6 @@ mod tests {
     async fn projection_noop_arms_leave_cache_untouched() {
         let f = fixture();
         let commands = [
-            (
-                OperationKind::UpdateVm,
-                MutationCommand::UpdateVm {
-                    definition: definition("vm-b"),
-                },
-            ),
             (
                 OperationKind::AttachNetwork,
                 MutationCommand::AttachNetwork {

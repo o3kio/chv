@@ -10,8 +10,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use crate::adapter::{
-    AddDiskParams, AddNetParams, BootObservation, CloudHypervisorAdapter, VmConfig, VmCounters,
-    VmInfo,
+    AddDiskParams, AddNetParams, BootObservation, CloudHypervisorAdapter, ComputeUpdateOutcome,
+    VmConfig, VmCounters, VmInfo,
 };
 
 /// Options passed to one `open_volume` call: the volume id, the backend
@@ -541,6 +541,14 @@ pub struct MockCloudHypervisorAdapter {
     /// `snapshot:<vm>:<destination>`, `resume:<vm>`. Lets E04 tests pin the
     /// pause → consistent snapshot → resume window exactly.
     pub lifecycle_calls: Arc<Mutex<Vec<String>>>,
+    /// Compute-update calls `(vm_id, cpus, memory_bytes)` in call order, so a
+    /// test can assert the runtime reached the adapter seam even when the
+    /// adapter refuses the update before any state change.
+    pub update_calls: Arc<Mutex<Vec<(String, u32, u64)>>>,
+    /// A typed one-shot `update_vm_compute` failure. Consumed on use; lets a
+    /// test inject a post-side-effect ambiguous outcome or a deterministic
+    /// refusal while keeping its stable public failure class.
+    pub next_update_compute_error: Arc<Mutex<Option<ChvError>>>,
 }
 
 impl MockCloudHypervisorAdapter {
@@ -573,6 +581,11 @@ impl MockCloudHypervisorAdapter {
     /// attach path's "cannot determine liveness → fail closed" arm is pinned.
     pub fn fail_next_get_vm_state(&self) {
         *self.fail_get_vm_state.lock().unwrap() = true;
+    }
+
+    /// Arm a one-shot typed `update_vm_compute` failure.
+    pub fn fail_next_update_compute_with(&self, error: ChvError) {
+        *self.next_update_compute_error.lock().unwrap() = Some(error);
     }
 
     /// Seed a VM with an explicit `vm_info` state. Used by lease-enforcement
@@ -789,6 +802,55 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
         Ok(())
     }
 
+    async fn update_vm_compute(
+        &self,
+        vm_id: &str,
+        cpus: u32,
+        memory_bytes: u64,
+        _operation_id: Option<&str>,
+    ) -> Result<ComputeUpdateOutcome, ChvError> {
+        self.update_calls
+            .lock()
+            .unwrap()
+            .push((vm_id.to_string(), cpus, memory_bytes));
+        if let Some(error) = self.next_update_compute_error.lock().unwrap().take() {
+            return Err(error);
+        }
+        let mut map = self.vms.lock().unwrap();
+        let config = map.get_mut(vm_id).ok_or_else(|| ChvError::NotFound {
+            resource: "vm".to_string(),
+            id: vm_id.to_string(),
+        })?;
+        let state = self
+            .vm_states
+            .lock()
+            .unwrap()
+            .get(vm_id)
+            .cloned()
+            .unwrap_or_else(|| "Running".to_string());
+        match state.as_str() {
+            "Running" | "Paused" | "BreakPoint" => {
+                if config.cpus == cpus && config.memory_bytes == memory_bytes {
+                    Ok(ComputeUpdateOutcome::AlreadyConverged)
+                } else {
+                    Err(ChvError::Unimplemented {
+                        reason: format!(
+                            "live compute update for running vm {vm_id} is unsupported by the mock adapter"
+                        ),
+                    })
+                }
+            }
+            "Stopped" | "Created" | "Shutdown" => {
+                config.cpus = cpus;
+                config.memory_bytes = memory_bytes;
+                Ok(ComputeUpdateOutcome::PersistedForNextBoot)
+            }
+            other => Err(ChvError::Internal {
+                reason: format!("cannot update vm {vm_id} in unknown state {other}"),
+            }),
+        }
+    }
+
     async fn add_disk(
         &self,
         vm_id: &str,
@@ -895,6 +957,9 @@ impl CloudHypervisorAdapter for MockCloudHypervisorAdapter {
             state,
             cpus: config.cpus,
             memory_bytes: config.memory_bytes,
+            max_cpus: config.cpus,
+            memory_hotplug_method: None,
+            memory_hotplug_size: 0,
         })
     }
 

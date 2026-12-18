@@ -1742,18 +1742,6 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
                 ControlPlaneClient::stale_generation_check(meta, &cache, "vm", &inner.vm_id)
                     .map_err(|e| Status::failed_precondition(e.to_string()))?;
             }
-            if generation != 1 {
-                // A spec update (resize carries the next generation, >= 2).
-                // Refused at this boundary BEFORE Core reserves any desired
-                // state: the Core executor does not implement UpdateVm
-                // (OperationKind::UpdateVm is Unsupported there), so
-                // accepting it would journal a definition the runtime
-                // cannot converge to. Resize-through-Core is tracked as
-                // deferred scope (#234).
-                return Err(Status::unimplemented(
-                    "desired-state VM updates (generations >= 2, e.g. resize) are unsupported in core-managed mode until the executor implements UpdateVm",
-                ));
-            }
             let spec =
                 crate::spec::VmSpec::from_json(std::str::from_utf8(&frag.spec_json).unwrap_or(""))
                     .map_err(|e| {
@@ -1766,6 +1754,100 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
                 desired_state_version: meta.desired_state_version.clone(),
                 request_unix_ms: meta.request_unix_ms,
             };
+            let vm_id = cellhv_core_types::VmId::new(inner.vm_id.clone())
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            if generation != 1 {
+                // Generations >= 2 are compute-only definition updates
+                // (resize). They route through the same durable UpdateVm
+                // contract as the native API: immutable legacy fields are
+                // rejected before Core accepts anything, and the ack waits
+                // for the executor's terminal journal state rather than
+                // claiming success at accept time.
+                let observed_generation = self.cache.lock().await.observed_generation.clone();
+                let replay_spec = spec.clone();
+                let replay_meta = legacy_meta.clone();
+                let replay_vm_id = vm_id.clone();
+                if let Some(response) = try_replay_core_update_ack(
+                    authority,
+                    meta,
+                    &meta.target_node_id,
+                    &vm_id,
+                    &legacy_meta,
+                    generation,
+                    &observed_generation,
+                    |journaled| {
+                        let previous = journaled
+                            .resource_version
+                            .get()
+                            .checked_sub(1)
+                            .filter(|value| *value > 0)
+                            .and_then(|value| cellhv_core_types::ResourceVersion::new(value).ok())
+                            .ok_or_else(|| ChvError::InvalidArgument {
+                                field: "resource_version".to_owned(),
+                                reason: "journaled update version has no valid predecessor"
+                                    .to_owned(),
+                            })?;
+                        let intent = crate::legacy_core_adapter::adapt_legacy_vm_update(
+                            &replay_meta,
+                            &replay_meta.target_node_id,
+                            replay_vm_id.as_str(),
+                            replay_spec.clone(),
+                            journaled,
+                            previous,
+                        )?;
+                        match intent.submission.command {
+                            cellhv_core_operations::MutationCommand::UpdateVm { definition }
+                                if definition == *journaled =>
+                            {
+                                Ok(())
+                            }
+                            _ => Err(ChvError::InvalidArgument {
+                                field: "fragment.spec_json".to_owned(),
+                                reason: "retry payload differs from the journaled UpdateVm"
+                                    .to_owned(),
+                            }),
+                        }
+                    },
+                )
+                .await?
+                {
+                    return Ok(Response::new(response));
+                }
+                let current = authority
+                    .vm(vm_id.clone())
+                    .await
+                    .map_err(map_authority_error)?;
+                let intent = crate::legacy_core_adapter::adapt_legacy_vm_update(
+                    &legacy_meta,
+                    &meta.target_node_id,
+                    vm_id.as_str(),
+                    spec,
+                    &current,
+                    current.resource_version,
+                )
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                let accepted = authority
+                    .submit(intent.submission)
+                    .await
+                    .map_err(map_authority_error)?;
+                let (status, error_code, human_summary) =
+                    core_accept_ack_result_wait_for_terminal(authority, &accepted).await;
+                return Ok(Response::new(proto::AckResponse {
+                    result: Some(proto::ResultMeta {
+                        operation_id: meta.operation_id.clone(),
+                        status,
+                        node_observed_generation: self
+                            .cache
+                            .lock()
+                            .await
+                            .observed_generation
+                            .clone(),
+                        error_code,
+                        human_summary,
+                        receiver_url: String::new(),
+                    }),
+                }));
+            }
             // #368 C1 create-vs-redrive routing. A generation-1 task for a
             // VM id whose Core journal already holds a create is never a
             // fresh create (the `vms` row is durable — a re-submitted
@@ -1773,12 +1855,9 @@ impl proto::reconcile_service_server::ReconcileService for AgentServer {
             // the journal-derived state of the latest create.
             // Coupling with the generation gate above: this routing is
             // reachable only at generation 1 (creates always dispatch at
-            // gen 1; only Delete/Resize carry higher generations, which
-            // that gate rejects as Unimplemented first). If create-family
-            // ops ever dispatch at a higher generation, that gate must be
-            // revisited or this re-drive routing becomes unreachable.
-            let vm_id = cellhv_core_types::VmId::new(inner.vm_id.clone())
-                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            // gen 1). If create-family ops ever dispatch at a higher
+            // generation, that gate must be revisited or this re-drive
+            // routing becomes unreachable.
             // Task-identity replay comes FIRST: a verbatim retry of a
             // control-plane task (same operation id and generation — what
             // the dispatcher retries) must replay through Core
@@ -2774,6 +2853,117 @@ async fn core_accept_ack_result_wait_for_terminal(
             ),
         ),
     }
+}
+
+/// Build the legacy ack tuple from an already-journaled Core operation row.
+/// Used by replay paths that bypass a second `submit` after reading the
+/// durable row, so the ack still reflects the journal's terminal/non-terminal
+/// state instead of assuming acceptance equals success.
+fn core_journal_entry_ack(
+    entry: &cellhv_core_operations::OperationJournalEntry,
+) -> (String, String, String) {
+    use cellhv_core_types::OperationStatus;
+    match entry.operation.status {
+        OperationStatus::Succeeded => (
+            chv_common::ACK_STATUS_OK.to_string(),
+            String::new(),
+            format!("core operation {} succeeded", entry.operation.id),
+        ),
+        OperationStatus::Failed | OperationStatus::Unsupported => {
+            let (code, reason) = core_terminal_failure_details_from_entry(entry);
+            (
+                chv_common::ACK_STATUS_FAILED.to_string(),
+                code,
+                format!(
+                    "core operation {} is terminally {:?}: {}",
+                    entry.operation.id, entry.operation.status, reason
+                ),
+            )
+        }
+        OperationStatus::Accepted | OperationStatus::Running => (
+            chv_common::ACK_STATUS_IN_PROGRESS.to_string(),
+            String::new(),
+            format!(
+                "core operation {} is {:?}; the executor has not reached a terminal state",
+                entry.operation.id, entry.operation.status
+            ),
+        ),
+    }
+}
+
+/// Replay an already-journaled legacy UpdateVm task without reconstructing it
+/// from the live VM row (which may have advanced past the original target).
+/// `validate_target` compares the incoming retry payload against the
+/// journaled target so a changed payload under the same operation id is
+/// rejected rather than silently treated as an idempotent replay.
+#[allow(clippy::too_many_arguments)]
+async fn try_replay_core_update_ack(
+    authority: &cellhv_core_operations::AuthorityHandle,
+    meta: &proto::RequestMeta,
+    node_id: &str,
+    vm_id: &cellhv_core_types::VmId,
+    legacy_meta: &crate::legacy_core_adapter::LegacyRequestMeta,
+    generation: u64,
+    observed_generation: &str,
+    validate_target: impl FnOnce(&cellhv_core_types::VmDefinition) -> Result<(), ChvError>,
+) -> Result<Option<proto::AckResponse>, Status> {
+    let derived =
+        crate::legacy_core_adapter::legacy_operation_id(node_id, vm_id, &legacy_meta.operation_id)
+            .map_err(|error| Status::invalid_argument(error.to_string()))?;
+    let entry = match authority.operation(derived).await {
+        Ok(entry) => entry,
+        Err(cellhv_core_operations::AuthorityActorError::Service(err))
+            if err.class() == cellhv_core_operations::ErrorClass::NotFound =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(map_authority_error(error)),
+    };
+    if entry.operation.kind != cellhv_core_types::OperationKind::UpdateVm
+        || entry.operation.subject != cellhv_core_types::OperationSubject::Vm(vm_id.clone())
+    {
+        return Err(Status::failed_precondition(
+            "operation id is already journaled for a different Core operation",
+        ));
+    }
+    let metadata = entry
+        .request_metadata
+        .as_ref()
+        .ok_or_else(|| Status::internal("journaled operation has no request metadata"))?;
+    if metadata.external_operation_id != meta.operation_id
+        || metadata.legacy_generation != Some(generation)
+    {
+        return Err(Status::failed_precondition(
+            "operation id is already journaled with a different legacy identity",
+        ));
+    }
+    let envelope = cellhv_core_operations::CanonicalRequest::try_from_value(&entry.request)
+        .map_err(|error| Status::internal(format!("journaled request is malformed: {error}")))?
+        .ok_or_else(|| Status::internal("journaled request is not a canonical envelope"))?;
+    let cellhv_core_operations::MutationCommand::UpdateVm {
+        definition: journaled,
+    } = envelope.command
+    else {
+        return Err(Status::internal(
+            "journaled UpdateVm operation carries a different command",
+        ));
+    };
+    validate_target(&journaled).map_err(|error| {
+        Status::invalid_argument(format!(
+            "retry payload does not match the journaled update: {error}"
+        ))
+    })?;
+    let (status, error_code, human_summary) = core_journal_entry_ack(&entry);
+    Ok(Some(proto::AckResponse {
+        result: Some(proto::ResultMeta {
+            operation_id: meta.operation_id.clone(),
+            status,
+            node_observed_generation: observed_generation.to_owned(),
+            error_code,
+            human_summary,
+            receiver_url: String::new(),
+        }),
+    }))
 }
 
 /// Read the journaled terminal failure code/reason for an accepted operation
@@ -5242,12 +5432,6 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
     ) -> Result<Response<proto::AckResponse>, Status> {
         self.ensure_request_targets_this_node(&req.get_ref().node_id, "resize_vm")
             .await?;
-        if self.core_authority.is_some() {
-            return Err(Status::unimplemented(
-                "resize_vm is unsupported in core-managed mode",
-            ));
-        }
-
         let inner = req.into_inner();
         let meta = inner
             .meta
@@ -5257,6 +5441,103 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
         ControlPlaneClient::stale_generation_check(meta, &cache, "vm", &inner.vm_id)
             .map_err(|e| Status::failed_precondition(e.to_string()))?;
         drop(cache);
+        if let Some(ref authority) = self.core_authority {
+            if !chv_common::is_safe_id(&inner.vm_id) {
+                return Err(Status::invalid_argument("invalid vm_id"));
+            }
+            let vm_id = cellhv_core_types::VmId::new(inner.vm_id.clone())
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            let legacy_meta = crate::legacy_core_adapter::LegacyRequestMeta {
+                operation_id: meta.operation_id.clone(),
+                requested_by: meta.requested_by.clone(),
+                target_node_id: meta.target_node_id.clone(),
+                desired_state_version: meta.desired_state_version.clone(),
+                request_unix_ms: meta.request_unix_ms,
+            };
+            let generation =
+                crate::legacy_core_adapter::parse_generation(&meta.desired_state_version)
+                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            let observed_generation = self.cache.lock().await.observed_generation.clone();
+            let desired_vcpus = inner.desired_vcpus;
+            let desired_memory_bytes = inner.desired_memory_bytes;
+            let replay_meta = legacy_meta.clone();
+            let replay_vm_id = vm_id.clone();
+            if let Some(response) = try_replay_core_update_ack(
+                authority,
+                meta,
+                &meta.target_node_id,
+                &vm_id,
+                &legacy_meta,
+                generation,
+                &observed_generation,
+                |journaled| {
+                    let previous = journaled
+                        .resource_version
+                        .get()
+                        .checked_sub(1)
+                        .filter(|value| *value > 0)
+                        .and_then(|value| cellhv_core_types::ResourceVersion::new(value).ok())
+                        .ok_or_else(|| ChvError::InvalidArgument {
+                            field: "resource_version".to_owned(),
+                            reason: "journaled update version has no valid predecessor".to_owned(),
+                        })?;
+                    let intent = crate::legacy_core_adapter::adapt_legacy_vm_resize(
+                        &replay_meta,
+                        &replay_meta.target_node_id,
+                        replay_vm_id.as_str(),
+                        desired_vcpus,
+                        desired_memory_bytes,
+                        journaled,
+                        previous,
+                    )?;
+                    match intent.submission.command {
+                        cellhv_core_operations::MutationCommand::UpdateVm { definition }
+                            if definition == *journaled =>
+                        {
+                            Ok(())
+                        }
+                        _ => Err(ChvError::InvalidArgument {
+                            field: "resize".to_owned(),
+                            reason: "retry payload differs from the journaled UpdateVm".to_owned(),
+                        }),
+                    }
+                },
+            )
+            .await?
+            {
+                return Ok(Response::new(response));
+            }
+            let current = authority
+                .vm(vm_id.clone())
+                .await
+                .map_err(map_authority_error)?;
+            let intent = crate::legacy_core_adapter::adapt_legacy_vm_resize(
+                &legacy_meta,
+                &meta.target_node_id,
+                vm_id.as_str(),
+                inner.desired_vcpus,
+                inner.desired_memory_bytes,
+                &current,
+                current.resource_version,
+            )
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            let accepted = authority
+                .submit(intent.submission)
+                .await
+                .map_err(map_authority_error)?;
+            let (status, error_code, human_summary) =
+                core_accept_ack_result_wait_for_terminal(authority, &accepted).await;
+            return Ok(Response::new(proto::AckResponse {
+                result: Some(proto::ResultMeta {
+                    operation_id: meta.operation_id.clone(),
+                    status,
+                    node_observed_generation: self.cache.lock().await.observed_generation.clone(),
+                    error_code,
+                    human_summary,
+                    receiver_url: String::new(),
+                }),
+            }));
+        }
         self.vm_runtime
             .resize_vm(
                 &inner.vm_id,
@@ -7858,8 +8139,16 @@ impl proto::lifecycle_service_server::LifecycleService for AgentServer {
                     cellhv_core_types::OperationSubject::Vm(vm_id),
                 )
             }
+            proto::CoreOperationKind::UpdateVm => {
+                let vm_id = cellhv_core_types::VmId::new(&inner.subject_id)
+                    .map_err(|e| Status::invalid_argument(e.to_string()))?;
+                (
+                    cellhv_core_types::OperationKind::UpdateVm,
+                    cellhv_core_types::OperationSubject::Vm(vm_id),
+                )
+            }
             proto::CoreOperationKind::Unspecified => return Err(Status::invalid_argument(
-                "kind is required (SNAPSHOT_VOLUME, CLONE_VOLUME, DELETE_VOLUME, or SNAPSHOT_VM)",
+                "kind is required (SNAPSHOT_VOLUME, CLONE_VOLUME, DELETE_VOLUME, SNAPSHOT_VM, or UPDATE_VM)",
             )),
         };
         if inner.generation == 0 {
@@ -19482,6 +19771,33 @@ mod tests {
                     },
                 )
             }
+            proto::CoreOperationKind::UpdateVm => {
+                let vm_id = cellhv_core_types::VmId::new(subject_id).unwrap();
+                (
+                    crate::legacy_core_adapter::legacy_operation_id(
+                        node_id,
+                        &vm_id,
+                        external_operation_id,
+                    )
+                    .unwrap(),
+                    cellhv_core_operations::MutationCommand::UpdateVm {
+                        definition: cellhv_core_types::VmDefinition {
+                            id: vm_id,
+                            name: "vm-update-status".to_owned(),
+                            boot: cellhv_core_types::BootSpec::new("/kernel").unwrap(),
+                            compute: cellhv_core_types::ComputeSpec::new(2, 1024).unwrap(),
+                            storage: vec![],
+                            networks: vec![],
+                            requested_power_state: cellhv_core_types::RequestedPowerState::Running,
+                            observed_power_state: cellhv_core_types::ObservedPowerState::Unknown,
+                            resource_version: cellhv_core_types::ResourceVersion::new(2).unwrap(),
+                            cloud_init_userdata: None,
+                            hypervisor_tuning: None,
+                            vsock: None,
+                        },
+                    },
+                )
+            }
             proto::CoreOperationKind::Unspecified => {
                 panic!("the test helper needs a concrete core operation kind")
             }
@@ -21368,34 +21684,526 @@ mod tests {
         assert_eq!(authority.operations().await.unwrap().len(), 1);
     }
 
-    /// A spec update (resize carries generation >= 2) is refused at the
-    /// shim boundary BEFORE Core reserves any desired state: the Core
-    /// executor does not implement UpdateVm, so accepting it would journal
-    /// a definition the runtime cannot converge to.
-    #[tokio::test]
-    async fn core_managed_desired_state_update_refused_before_core_reservation() {
-        let (server, authority, _dir, _join) = shim_server().await;
-        let spec = r#"{"name":"vm-new","cpus":2,"memory_bytes":2048,"kernel_path":"/dev/null","disks":[],"nics":[]}"#;
-        let request = desired_state_request(submit_meta("2"), "vm-new", "vm-new", spec);
+    /// Converge a just-accepted create row so an update is admitted against
+    /// a live, settled VM (the real control-plane ordering).
+    async fn converge_latest_create(
+        authority: &cellhv_core_operations::AuthorityHandle,
+        vm_id: &str,
+        token: &str,
+    ) {
+        let latest = authority
+            .latest_create_state(cellhv_core_types::VmId::new(vm_id).unwrap())
+            .await
+            .unwrap()
+            .expect("create row must be journaled");
+        let token = cellhv_core_operations::AttemptToken::new(token).unwrap();
+        let operation_id = latest.operation_id.clone();
+        assert!(matches!(
+            authority
+                .execution_handle()
+                .claim_attempt(operation_id.clone(), token.clone())
+                .await
+                .unwrap(),
+            cellhv_core_operations::ClaimResult::Acquired(_)
+        ));
+        authority
+            .execution_handle()
+            .finish(
+                operation_id,
+                token,
+                cellhv_core_operations::TerminalOutcome::Succeeded(Some(
+                    serde_json::json!({"runtime": "created"}),
+                )),
+            )
+            .await
+            .unwrap();
+    }
 
-        let error = proto::reconcile_service_server::ReconcileService::apply_vm_desired_state(
+    /// A generation-2 desired-state dispatch (resize carries the next
+    /// generation) routes through the Core compute-only `UpdateVm` contract:
+    /// the journaled target is accepted, the ack waits for the executor's
+    /// terminal state, the retry replays identically, and the status surface
+    /// observes the same identity.
+    #[tokio::test]
+    async fn core_managed_desired_state_update_routes_through_core() {
+        let (server, authority, _dir, _join) = shim_server().await;
+        let vm_id = "vm-update";
+        let create_spec = format!(
+            r#"{{"name":"{vm_id}","cpus":2,"memory_bytes":2048,"kernel_path":"/dev/null","disks":[],"nics":[]}}"#
+        );
+        let create_meta = lifecycle_meta("cp-create-update", "1");
+        proto::reconcile_service_server::ReconcileService::apply_vm_desired_state(
             &server,
-            Request::new(request),
+            Request::new(desired_state_request(
+                create_meta,
+                vm_id,
+                vm_id,
+                &create_spec,
+            )),
+        )
+        .await
+        .expect("generation-1 create must be accepted");
+        converge_latest_create(&authority, vm_id, "attempt-create-update").await;
+
+        let update_spec = format!(
+            r#"{{"name":"{vm_id}","cpus":4,"memory_bytes":4096,"kernel_path":"/dev/null","disks":[],"nics":[]}}"#
+        );
+        let update_meta = lifecycle_meta("cp-update-1", "2");
+        let make_request =
+            || desired_state_request(update_meta.clone(), vm_id, vm_id, &update_spec);
+        let resp = proto::reconcile_service_server::ReconcileService::apply_vm_desired_state(
+            &server,
+            Request::new(make_request()),
+        )
+        .await
+        .expect("generation-2 update must be accepted");
+        let result = resp.into_inner().result.unwrap();
+        assert_eq!(
+            result.status,
+            chv_common::ACK_STATUS_IN_PROGRESS,
+            "an accepted update is not success until the executor reaches terminal"
+        );
+
+        let vm = authority
+            .vm(cellhv_core_types::VmId::new(vm_id).unwrap())
+            .await
+            .unwrap();
+        assert_eq!((vm.compute.vcpus, vm.compute.memory_bytes), (4, 4096));
+        assert_eq!(vm.resource_version.get(), 2);
+        assert_eq!(
+            vm.requested_power_state,
+            cellhv_core_types::RequestedPowerState::Running
+        );
+
+        let derived = crate::legacy_core_adapter::legacy_operation_id(
+            "node-1",
+            &cellhv_core_types::VmId::new(vm_id).unwrap(),
+            "cp-update-1",
+        )
+        .unwrap();
+        let entry = authority.operation(derived.clone()).await.unwrap();
+        assert_eq!(
+            entry.operation.kind,
+            cellhv_core_types::OperationKind::UpdateVm
+        );
+        assert_eq!(
+            entry.request_metadata.as_ref().unwrap().legacy_generation,
+            Some(2)
+        );
+
+        // The status surface observes the same journaled identity.
+        let observed = observed_operation(
+            observe_core_status(
+                &server,
+                core_status_request("cp-update-1", proto::CoreOperationKind::UpdateVm, vm_id, 2),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(observed.state, proto::CoreOperationState::Accepted as i32);
+
+        // A verbatim retry replays the journal without a second operation.
+        let replay = proto::reconcile_service_server::ReconcileService::apply_vm_desired_state(
+            &server,
+            Request::new(make_request()),
+        )
+        .await
+        .expect("verbatim retry must replay");
+        assert_eq!(
+            replay.into_inner().result.unwrap().status,
+            chv_common::ACK_STATUS_IN_PROGRESS
+        );
+        assert_eq!(
+            authority
+                .operations()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|entry| entry.operation.kind == cellhv_core_types::OperationKind::UpdateVm)
+                .count(),
+            1
+        );
+
+        // A changed payload under the same operation id is refused rather
+        // than silently treated as a replay of the journaled target.
+        let changed_spec = format!(
+            r#"{{"name":"{vm_id}","cpus":8,"memory_bytes":4096,"kernel_path":"/dev/null","disks":[],"nics":[]}}"#
+        );
+        let changed = proto::reconcile_service_server::ReconcileService::apply_vm_desired_state(
+            &server,
+            Request::new(desired_state_request(
+                update_meta.clone(),
+                vm_id,
+                vm_id,
+                &changed_spec,
+            )),
         )
         .await
         .unwrap_err();
+        assert_eq!(changed.code(), tonic::Code::InvalidArgument);
         assert_eq!(
-            error.code(),
-            tonic::Code::Unimplemented,
-            "spec updates must fail closed with an explicit refusal"
+            authority
+                .vm(cellhv_core_types::VmId::new(vm_id).unwrap())
+                .await
+                .unwrap()
+                .compute
+                .vcpus,
+            4,
+            "a refused retry must not mutate the target"
         );
 
-        // Nothing was reserved in Core: the VM is still unknown to the
-        // journal (no desired state, no version bump).
+        // Converge the update; the retry now reports the terminal success and
+        // the status surface reports Succeeded.
+        let claim_token = cellhv_core_operations::AttemptToken::new("attempt-update-1").unwrap();
+        assert!(matches!(
+            authority
+                .execution_handle()
+                .claim_attempt(derived.clone(), claim_token.clone())
+                .await
+                .unwrap(),
+            cellhv_core_operations::ClaimResult::Acquired(_)
+        ));
+        authority
+            .execution_handle()
+            .finish(
+                derived.clone(),
+                claim_token,
+                cellhv_core_operations::TerminalOutcome::Succeeded(None),
+            )
+            .await
+            .unwrap();
+        let done = proto::reconcile_service_server::ReconcileService::apply_vm_desired_state(
+            &server,
+            Request::new(make_request()),
+        )
+        .await
+        .expect("terminal retry must replay");
+        let done = done.into_inner().result.unwrap();
+        assert_eq!(done.status, chv_common::ACK_STATUS_OK);
+        let observed = observed_operation(
+            observe_core_status(
+                &server,
+                core_status_request("cp-update-1", proto::CoreOperationKind::UpdateVm, vm_id, 2),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(observed.state, proto::CoreOperationState::Succeeded as i32);
+
+        // A terminal Unsupported outcome (e.g. running live resize refused
+        // before any VMM side effect) replays as failed with its typed code.
+        let unsupported_spec = format!(
+            r#"{{"name":"{vm_id}","cpus":4,"memory_bytes":8192,"kernel_path":"/dev/null","disks":[],"nics":[]}}"#
+        );
+        let unsupported_meta = lifecycle_meta("cp-update-2", "3");
+        let accepted = proto::reconcile_service_server::ReconcileService::apply_vm_desired_state(
+            &server,
+            Request::new(desired_state_request(
+                unsupported_meta.clone(),
+                vm_id,
+                vm_id,
+                &unsupported_spec,
+            )),
+        )
+        .await
+        .expect("update must be accepted");
+        assert_eq!(
+            accepted.into_inner().result.unwrap().status,
+            chv_common::ACK_STATUS_IN_PROGRESS
+        );
+        let unsupported_id = crate::legacy_core_adapter::legacy_operation_id(
+            "node-1",
+            &cellhv_core_types::VmId::new(vm_id).unwrap(),
+            "cp-update-2",
+        )
+        .unwrap();
+        let token = cellhv_core_operations::AttemptToken::new("attempt-update-2").unwrap();
+        assert!(matches!(
+            authority
+                .execution_handle()
+                .claim_attempt(unsupported_id.clone(), token.clone())
+                .await
+                .unwrap(),
+            cellhv_core_operations::ClaimResult::Acquired(_)
+        ));
+        authority
+            .execution_handle()
+            .finish(
+                unsupported_id,
+                token,
+                cellhv_core_operations::TerminalOutcome::Unsupported(serde_json::json!({
+                    "code": "RESIZE_UNSUPPORTED",
+                    "reason": "running live resize is unsupported",
+                })),
+            )
+            .await
+            .unwrap();
+        let failed = proto::reconcile_service_server::ReconcileService::apply_vm_desired_state(
+            &server,
+            Request::new(desired_state_request(
+                unsupported_meta,
+                vm_id,
+                vm_id,
+                &unsupported_spec,
+            )),
+        )
+        .await
+        .expect("terminal failure must replay as a failed ack");
+        let failed = failed.into_inner().result.unwrap();
+        assert_eq!(failed.status, chv_common::ACK_STATUS_FAILED);
+        assert_eq!(failed.error_code, "RESIZE_UNSUPPORTED");
+    }
+
+    /// Immutable legacy spec fields disagreeing with the current Core
+    /// definition are rejected at the shim BEFORE Core journals or persists
+    /// anything; only compute may change.
+    #[tokio::test]
+    async fn core_managed_desired_state_update_rejects_immutable_fields_before_core_reservation() {
+        let (server, authority, _dir, _join) = shim_server().await;
+        let vm_id = "vm-update-immutable";
+        let create_spec = format!(
+            r#"{{"name":"{vm_id}","cpus":2,"memory_bytes":2048,"kernel_path":"/dev/null","disks":[],"nics":[]}}"#
+        );
+        proto::reconcile_service_server::ReconcileService::apply_vm_desired_state(
+            &server,
+            Request::new(desired_state_request(
+                lifecycle_meta("cp-create-immutable", "1"),
+                vm_id,
+                vm_id,
+                &create_spec,
+            )),
+        )
+        .await
+        .expect("generation-1 create must be accepted");
+        converge_latest_create(&authority, vm_id, "attempt-create-immutable").await;
+
+        let cases: Vec<(&str, String)> = vec![
+            (
+                "name",
+                r#"{"name":"other","cpus":4,"memory_bytes":4096,"kernel_path":"/dev/null","disks":[],"nics":[]}"#
+                    .to_string(),
+            ),
+            (
+                "boot",
+                format!(
+                    r#"{{"name":"{vm_id}","cpus":4,"memory_bytes":4096,"kernel_path":"/other-kernel","disks":[],"nics":[]}}"#
+                ),
+            ),
+            (
+                "requested_power_state",
+                format!(
+                    r#"{{"name":"{vm_id}","cpus":4,"memory_bytes":4096,"kernel_path":"/dev/null","desired_state":"Stopped","disks":[],"nics":[]}}"#
+                ),
+            ),
+            (
+                "cloud_init_userdata",
+                format!(
+                    r##"{{"name":"{vm_id}","cpus":4,"memory_bytes":4096,"kernel_path":"/dev/null","cloud_init_userdata":"#cloud-config","disks":[],"nics":[]}}"##
+                ),
+            ),
+            (
+                "storage",
+                format!(
+                    r#"{{"name":"{vm_id}","cpus":4,"memory_bytes":4096,"kernel_path":"/dev/null","disks":[{{"volume_id":"vol-immutable"}}],"nics":[]}}"#
+                ),
+            ),
+        ];
+        for (index, (label, spec)) in cases.into_iter().enumerate() {
+            let meta = lifecycle_meta(&format!("cp-update-immutable-{index}"), "2");
+            let error = proto::reconcile_service_server::ReconcileService::apply_vm_desired_state(
+                &server,
+                Request::new(desired_state_request(meta, vm_id, vm_id, &spec)),
+            )
+            .await
+            .expect_err(label);
+            assert_eq!(
+                error.code(),
+                tonic::Code::InvalidArgument,
+                "{label} must be rejected before Core reservation"
+            );
+        }
+
         let vm = authority
-            .vm(cellhv_core_types::VmId::new("vm-new").unwrap())
-            .await;
-        assert!(vm.is_err(), "no Core state may be reserved by a refusal");
+            .vm(cellhv_core_types::VmId::new(vm_id).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(vm.resource_version.get(), 1, "no update may be journaled");
+        assert_eq!((vm.compute.vcpus, vm.compute.memory_bytes), (2, 2048));
+        assert_eq!(
+            authority
+                .operations()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|entry| entry.operation.kind == cellhv_core_types::OperationKind::UpdateVm)
+                .count(),
+            0
+        );
+    }
+
+    /// A delayed update carrying an older control-plane generation is
+    /// rejected by the Core generation fence before its definition can
+    /// overwrite a newer accepted target.
+    #[tokio::test]
+    async fn core_managed_desired_state_update_stale_generation_is_fenced() {
+        let (server, authority, _dir, _join) = shim_server().await;
+        let vm_id = "vm-update-stale";
+        let spec = |cpus: u32| {
+            format!(
+                r#"{{"name":"{vm_id}","cpus":{cpus},"memory_bytes":2048,"kernel_path":"/dev/null","disks":[],"nics":[]}}"#
+            )
+        };
+        proto::reconcile_service_server::ReconcileService::apply_vm_desired_state(
+            &server,
+            Request::new(desired_state_request(
+                lifecycle_meta("cp-create-stale", "1"),
+                vm_id,
+                vm_id,
+                &spec(2),
+            )),
+        )
+        .await
+        .expect("generation-1 create must be accepted");
+        converge_latest_create(&authority, vm_id, "attempt-create-stale").await;
+
+        let newer = proto::reconcile_service_server::ReconcileService::apply_vm_desired_state(
+            &server,
+            Request::new(desired_state_request(
+                lifecycle_meta("cp-update-newer", "3"),
+                vm_id,
+                vm_id,
+                &spec(6),
+            )),
+        )
+        .await
+        .expect("newer update must be accepted");
+        assert_eq!(
+            newer.into_inner().result.unwrap().status,
+            chv_common::ACK_STATUS_IN_PROGRESS
+        );
+
+        let stale = proto::reconcile_service_server::ReconcileService::apply_vm_desired_state(
+            &server,
+            Request::new(desired_state_request(
+                lifecycle_meta("cp-update-older", "2"),
+                vm_id,
+                vm_id,
+                &spec(3),
+            )),
+        )
+        .await
+        .expect_err("older new operation must be fenced");
+        assert_eq!(stale.code(), tonic::Code::FailedPrecondition);
+
+        let vm = authority
+            .vm(cellhv_core_types::VmId::new(vm_id).unwrap())
+            .await
+            .unwrap();
+        assert_eq!((vm.compute.vcpus, vm.compute.memory_bytes), (6, 2048));
+        assert_eq!(vm.resource_version.get(), 2);
+    }
+
+    /// Direct `resize_vm` in core-managed mode routes through the same
+    /// compute-only `UpdateVm` contract and waits for the executor's terminal
+    /// journal outcome rather than acking success at accept time.
+    #[tokio::test]
+    async fn core_managed_direct_resize_routes_through_core_update() {
+        let (server, authority, _dir, _join) = shim_server().await;
+        let vm_id = "vm-direct-resize";
+        let create_spec = format!(
+            r#"{{"name":"{vm_id}","cpus":2,"memory_bytes":2048,"kernel_path":"/dev/null","disks":[],"nics":[]}}"#
+        );
+        proto::reconcile_service_server::ReconcileService::apply_vm_desired_state(
+            &server,
+            Request::new(desired_state_request(
+                lifecycle_meta("cp-create-resize", "1"),
+                vm_id,
+                vm_id,
+                &create_spec,
+            )),
+        )
+        .await
+        .expect("generation-1 create must be accepted");
+        converge_latest_create(&authority, vm_id, "attempt-create-resize").await;
+
+        let request = || proto::ResizeVmRequest {
+            meta: Some(lifecycle_meta("cp-direct-resize", "2")),
+            node_id: "node-1".to_string(),
+            vm_id: vm_id.to_string(),
+            desired_vcpus: Some(4),
+            desired_memory_bytes: None,
+        };
+        let resp = proto::lifecycle_service_server::LifecycleService::resize_vm(
+            &server,
+            Request::new(request()),
+        )
+        .await
+        .expect("direct resize must be accepted");
+        assert_eq!(
+            resp.into_inner().result.unwrap().status,
+            chv_common::ACK_STATUS_IN_PROGRESS
+        );
+
+        let vm = authority
+            .vm(cellhv_core_types::VmId::new(vm_id).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            (vm.compute.vcpus, vm.compute.memory_bytes),
+            (4, 2048),
+            "absent resize fields keep the current compute value"
+        );
+        let derived = crate::legacy_core_adapter::legacy_operation_id(
+            "node-1",
+            &cellhv_core_types::VmId::new(vm_id).unwrap(),
+            "cp-direct-resize",
+        )
+        .unwrap();
+        let entry = authority.operation(derived.clone()).await.unwrap();
+        assert_eq!(
+            entry.operation.kind,
+            cellhv_core_types::OperationKind::UpdateVm
+        );
+
+        let replay = proto::lifecycle_service_server::LifecycleService::resize_vm(
+            &server,
+            Request::new(request()),
+        )
+        .await
+        .expect("retry must replay");
+        assert_eq!(
+            replay.into_inner().result.unwrap().status,
+            chv_common::ACK_STATUS_IN_PROGRESS
+        );
+
+        let token = cellhv_core_operations::AttemptToken::new("attempt-direct-resize").unwrap();
+        assert!(matches!(
+            authority
+                .execution_handle()
+                .claim_attempt(derived.clone(), token.clone())
+                .await
+                .unwrap(),
+            cellhv_core_operations::ClaimResult::Acquired(_)
+        ));
+        authority
+            .execution_handle()
+            .finish(
+                derived,
+                token,
+                cellhv_core_operations::TerminalOutcome::Succeeded(None),
+            )
+            .await
+            .unwrap();
+        let done = proto::lifecycle_service_server::LifecycleService::resize_vm(
+            &server,
+            Request::new(request()),
+        )
+        .await
+        .expect("terminal retry must replay");
+        assert_eq!(
+            done.into_inner().result.unwrap().status,
+            chv_common::ACK_STATUS_OK
+        );
     }
 
     /// The routing decision must never guess: every non-canonical

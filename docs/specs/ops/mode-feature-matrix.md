@@ -60,7 +60,7 @@ of performing its legacy side effect.
 | Native local HTTP API at `/run/chv/core/core-v1.sock` | **Not started** | Yes | Yes |
 | VM power actions (start/stop/reboot) | Legacy reconciler/AgentServer effectors | Accepted by the legacy lifecycle RPC, submitted to Core, executed by the executor | Native `POST /v1/vms/{id}/actions/{...}` returns structured `422 unsupported`; no legacy surface |
 | VM create/delete | Legacy effectors | Core executor | Core executor via the native CRUD surface |
-| VM spec update / resize (`UpdateVm`) | Legacy path supports resize | Refused at the legacy desired-state boundary (generations ≥ 2); the Core executor marks `UpdateVm` `Unsupported` | Native `PATCH` journals the request; the executor marks `UpdateVm` `Unsupported` |
+| VM spec update / resize (`UpdateVm`) | Legacy path supports resize | Core `UpdateVm` is compute-only: stopped/non-running VMs atomically persist verified next-boot compute config; running VMs already at target converge; running VMs needing a live compute change fail typed `Unsupported` before side effects (no implicit restart). Legacy desired-state gen ≥ 2 and direct `resize_vm` route to Core; native `PATCH` journals compute-only updates | Same compute-only `UpdateVm` semantics through native `PATCH`; no legacy surface. Live resize is not implemented or advertised |
 | NodeCache | Legacy authoritative cache | Compatibility projection: rebuilt from the Core store at startup and projected after successful Core execution | **No** legacy cache; a present legacy NodeCache fails closed during activation |
 | Console WebSocket / legacy console server (`127.0.0.1:8444` default) | Yes | Yes | **No** — no legacy console server (the Core adapter still owns VMM process/console cleanup) |
 | Agent metrics listener (packaged default `127.0.0.1:9901`) and `chv_agent_journal_*` families | Yes (legacy metrics; journal families absent) | Yes (journal families present) | **No** — no legacy metrics listener |
@@ -82,21 +82,23 @@ of performing its legacy side effect.
   `unsupported_action`). In `core-managed`, power actions still work through
   the legacy lifecycle RPC, which submits to Core.
 - **`core-native` still composes the executor and Cloud Hypervisor adapter.**
-  It is not a read-only mode: the native CRUD surface accepts create/delete
-  and the executor can perform them. The distinction from `core-managed` is
-  the absence of the legacy Controller/`AgentServer`/reconciler/console/
-  metrics/supervisor stack, not the absence of execution.
+  It is not a read-only mode: the native CRUD surface accepts create/delete/
+  compute-only update and the executor can perform them. The distinction from
+  `core-managed` is the absence of the legacy Controller/`AgentServer`/
+  reconciler/console/metrics/supervisor stack, not the absence of execution.
 - **Remaining Core executor gaps.** The Core executor supports
   `AttachVolume` and `DetachVolume` (E07 durable journal + lease/device
   hot-plug) as well as create/delete/start/stop/reboot, snapshot/clone/delete
-  volume, and VM snapshot. It still returns `Unsupported` for `UpdateVm`,
-  `AttachNetwork`, and `DetachNetwork`
+  volume, VM snapshot, and compute-only `UpdateVm`. `UpdateVm` supports
+  stopped/non-running next-boot config persistence and refuses running live
+  compute changes typed before any VMM side effect; it does not advertise live
+  resize. It still returns `Unsupported` for `AttachNetwork` and `DetachNetwork`
   ([`crates/chv-agent-runtime-ch/src/core_runtime.rs`](../../../crates/chv-agent-runtime-ch/src/core_runtime.rs)).
-  Resize-through-Core and network hot-plug are deferred; standalone volume
-  create, standalone volume resize (`mutate_volume` `action = "resize"` is
-  accepted by the BFF/control plane and journaled, then refused by the agent),
-  volume restore/delete-snapshot, VM snapshot restore, and live migration also
-  fail closed in `core-managed` and are tracked as open parity gaps in
+  Network hot-plug is deferred; standalone volume create, standalone volume
+  resize (`mutate_volume` `action = "resize"` is accepted by the BFF/control
+  plane and journaled, then refused by the agent), volume
+  restore/delete-snapshot, VM snapshot restore, and live migration also fail
+  closed in `core-managed` and are tracked as open parity gaps in
   [`legacy-authority-retirement.md`](legacy-authority-retirement.md).
 - **`core-native` refuses a legacy cache.** Activation fails closed before
   migration/creation when a legacy `NodeCache` is present; this prevents a
@@ -164,11 +166,11 @@ evidence is recorded (in this document or a linked decision record):
 3. The compatibility adapter paths that still route legacy lifecycle RPCs to
    Core have a replacement that covers the supported lifecycle, or are
    documented as intentionally unsupported.
-4. The remaining Core executor gaps (`UpdateVm`, network attach/detach) and
-   the other open core-managed lifecycle parity gaps (standalone volume create,
-   standalone volume resize, volume restore/delete-snapshot, VM snapshot
-   restore, live migration and control-plane-driven re-homing) are either
-   implemented or explicitly out of scope for the supported lifecycle.
+4. The remaining Core executor gaps (network attach/detach) and the other
+   open core-managed lifecycle parity gaps (standalone volume create, standalone
+   volume resize, volume restore/delete-snapshot, VM snapshot restore, live
+   migration and control-plane-driven re-homing) are either implemented or
+   explicitly out of scope for the supported lifecycle.
 5. A deprecation announcement and migration guidance have shipped in the
    CHANGELOG and release notes for at least one published minor release before
    removal.
