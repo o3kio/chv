@@ -1,6 +1,6 @@
 # CHV Release Status
 
-> **Last updated:** 2026-12-17. The machine-readable source for current
+> **Last updated:** 2026-12-18. The machine-readable source for current
 > release and capability status is [`status.yaml`](status.yaml); generated
 > blocks on this page (At a glance and install pins) and in the README and
 > deployment architecture are checked against it by
@@ -14,12 +14,12 @@
 | Item | Current state |
 |---|---|
 | Current stable | **v0.3.0**, served by [`releases/latest`](https://github.com/o3kio/chv/releases/latest). |
-| Latest published candidate | **v0.4.0-rc.22**, published 2026-12-17T16:57:58Z at tag commit `a353b5ea3bc88770bbd4108715fda1decf7b60b7` ([release](https://github.com/o3kio/chv/releases/tag/v0.4.0-rc.22)). It is a GitHub pre-release; `releases/latest` still resolves to `v0.3.0`. `v0.4.0-rc.23` is not cut yet. |
-| Candidate qualified? | **No.** v0.4.0-rc.22 is cut and published, but the exact-tag real-KVM 6/6 lane failed and the fresh-host 4/4 lane has **not run**. The v0.4.0-rc.22 Stage C window is not open. No qualification is claimed. |
-| Frozen release branch | **Cut.** Policy (#1046) adopted: `release/0.4` was cut from the prepared `v0.4.0-rc.20` candidate commit `6ed50f1b`; rc.21 tag commit `6e65a14b` adds only #1098 and release documentation, and rc.22 tag commit `a353b5ea` adds the #1096/#1095 corrective backports and corrected changelog. RC/stable tags, `check-rc-drift`, the exact-tag lanes, and the support matrix target `release/0.4`; cluster-1.0 / E-epic work continues on `main` without invalidating the Stage C window. Only classified blocker/docs changes are backported with a window-restart decision. rc.20 and rc.21 are blocked and cannot supply qualification. rc.22 carries the corrective backports but failed exact-tag real-KVM, so a successor must pass its own exact-tag lanes before Stage C can open. |
-| Current support matrix | **[v0.4.0-rc.22](v0.4.0-rc.22-support-matrix.md)** (2026-12-17). It describes the rc.22 artifact only: the corrective candidate carrying #1096/#1095 whose exact-tag real-KVM lane failed. rc.22 cannot supply qualification or open Stage C. rc.20 and rc.21 are blocked and cannot supply exact-tag evidence. The [v0.4.0-rc.21 matrix](v0.4.0-rc.21-support-matrix.md) remains the historical record for v0.4.0-rc.21. The [v0.4.0-rc.18 matrix](v0.4.0-rc.18-support-matrix.md) remains the historical record for v0.4.0-rc.18. The [v0.4.0-rc.8 matrix](v0.4.0-rc.8-support-matrix.md) remains the historical record for v0.4.0-rc.8. None is a qualification. |
-| Stage C window | v0.4.0-rc.22: **not open**; no Stage C window has opened. The exact-tag real-KVM lane failed, so no Stage C window may open on this artifact. The schema-required `opened_at` and `ended_on` fields are explicitly `PENDING`, not window-opening facts. Cut a successor after the qualification-harness corrections merge. Open a new 21–30 day window only from a clean install of that published successor after both of its exact-tag lanes pass, then replace these `PENDING` sentinels with the actual window-opening facts. |
-| Stable `v0.4.0` | **Not tagged.** It requires a successor to the non-qualifying rc.22 candidate, exact-tag real-KVM 6/6 and fresh-host 4/4 on that successor tag, its support matrix, a completed 21–30 day Stage C window opened by a clean install of the published successor artifact, and the stable promotion gate (including the second-custodian key recovery). |
+| Latest published candidate | **v0.4.0-rc.23**, published 2026-12-18T00:12:11Z at tag commit `e057da25953f80c39783d9d1cd93594e56cc7300` ([release](https://github.com/o3kio/chv/releases/tag/v0.4.0-rc.23)). It is a GitHub pre-release; `releases/latest` still resolves to `v0.3.0`. `v0.4.0-rc.24` is not cut yet. |
+| Candidate qualified? | **No.** v0.4.0-rc.23 is cut and published, but the exact-tag real-KVM 6/6 lane has **not run** and the fresh-host 4/4 lane has **not run**. The v0.4.0-rc.23 Stage C window is not open. No qualification is claimed. |
+| Frozen release branch | **Cut.** Policy (#1046) adopted: `release/0.4` was cut from the prepared `v0.4.0-rc.20` candidate commit `6ed50f1b`; rc.21 tag commit `6e65a14b` adds only #1098 and release documentation, and rc.22 tag commit `a353b5ea` adds the #1096/#1095 corrective backports and corrected changelog, while rc.23 tag commit `e057da25` adds #1104 and the #1100 qualification-harness corrections via #1105 plus the corrected changelog. RC/stable tags, `check-rc-drift`, exact-tag lanes, and support matrix target `release/0.4`; cluster-1.0 / E-epic work continues on `main` without invalidating the Stage C window. Only classified blocker/docs changes are backported with a window-restart decision. rc.20/rc.21 are blocked; rc.22 failed exact-tag real-KVM. rc.23 carries #1104/#1100 harness fixes; its lanes have not run, and Stage C opens only after both pass on its immutable tag. |
+| Current support matrix | **[v0.4.0-rc.23](v0.4.0-rc.23-support-matrix.md)** (2026-12-18). It describes the rc.23 artifact only: the published successor carrying #1104 and the #1100 qualification-harness corrections via #1105. Its exact-tag lanes have not run, so rc.23 cannot supply qualification or open Stage C. rc.22 remains non-qualifying after its exact-tag real-KVM failure; rc.20 and rc.21 are blocked. No evidence transfers between candidates. The [v0.4.0-rc.22 matrix](v0.4.0-rc.22-support-matrix.md) remains the historical record for v0.4.0-rc.22. The [v0.4.0-rc.21 matrix](v0.4.0-rc.21-support-matrix.md) remains the historical record for v0.4.0-rc.21. The [v0.4.0-rc.18 matrix](v0.4.0-rc.18-support-matrix.md) remains the historical record for v0.4.0-rc.18. The [v0.4.0-rc.8 matrix](v0.4.0-rc.8-support-matrix.md) remains the historical record for v0.4.0-rc.8. None is a qualification. |
+| Stage C window | v0.4.0-rc.23: **not open**; no Stage C window has opened. The exact-tag real-KVM and fresh-host lanes have not run on rc.23, so no Stage C window may open on this artifact. The schema-required `opened_at` and `ended_on` fields are explicitly `PENDING`, not window-opening facts. Run exact-tag real-KVM 6/6 on the immutable `v0.4.0-rc.23` tag; only if it passes, run fresh-host 4/4. Open a new 21–30 day window only from a clean install of the published candidate after both lanes pass on that tag, then replace these `PENDING` sentinels with the actual window-opening facts. If the lanes fail, cut a successor without moving the rc.23 tag. |
+| Stable `v0.4.0` | **Not tagged.** It requires passing exact-tag real-KVM 6/6 and fresh-host 4/4 on the published rc.23 tag (or a successor RC if rc.23 fails), its support matrix, a completed 21–30 day Stage C window opened by a clean install of that artifact, and the stable promotion gate (including the second-custodian key recovery). |
 <!-- END GENERATED: current-status-at-a-glance -->
 
 ## Phase 1 status (2026-12-15)
@@ -38,12 +38,15 @@ rc.20 line. rc.20 was subsequently cut and published, but is **blocked and
 unqualified** by the Core-managed agent startup defect after per-node
 credential enrollment. `v0.4.0-rc.21` is its published successor, but its tag
 omits #1096/#1095 and retains the same #1054 blocker; it is also **blocked and
-unqualified** and is not the stable base. `v0.4.0-rc.22` is the corrected
+unqualified** and is not the stable base. `v0.4.0-rc.22` was the corrected
 published candidate: its tag carries #1096/#1095 and the #1098 m4.3 VMM-wait
 harness fix. Its exact-tag real-KVM lane nevertheless failed (3/6 scenarios
-passed), so rc.22 is **non-qualifying** and a successor carrying the corrected
-qualification harness is required before Stage C can open. #974 (remaining
-reclamation) and #1024 (`serde-saphyr` 3.x) remain deferred post-stable.
+passed), so rc.22 is **non-qualifying**. `v0.4.0-rc.23` is the published
+successor carrying the #1104 agent-startup orphan reclamation race fix and the
+#1100 qualification-harness corrections via #1105; its exact-tag real-KVM and
+fresh-host lanes have **not run**, so rc.23 is unqualified and Stage C is not
+open. #974 (remaining reclamation) and #1024 (`serde-saphyr` 3.x) remain
+deferred post-stable.
 
 Stage 1.3 is partially exercised: the E01 package-installed three-node
 nested-KVM lane ran at `e3302e15` (a descendant of Phase 1 closure `91db2531`;
@@ -53,18 +56,20 @@ the Phase 2 tree; it does not complete those five lanes or close the full #480
 matrix and is recorded below. These records are lab evidence only and are
 never qualification claims.
 
-## Phase 2 and Dec 16-17 product merges (2026-12-17)
+## Phase 2 and Dec 16-18 product merges (2026-12-18)
 
-The Phase 2 issue batch and the Dec 16-17 product merges are on `main`. They
+The Phase 2 issue batch and the Dec 16-18 product merges are on `main`. They
 extend the rc.19 supersession. `release/0.4` was subsequently cut at the rc.20
 prep commit; rc.20 and rc.21 were published and then blocked. rc.21 contains
 only #1098 plus release documentation relative to rc.20, omits the
-#1096/#1095 fixes, and failed exact-tag KVM 6/6. rc.22 is the corrected
-candidate on the frozen branch: it carries #1096/#1095 and the corrected
-changelog. Its exact-tag real-KVM run failed overall (3/6 scenarios passed)
-and fresh-host was withheld, so rc.22 cannot qualify or open Stage C. No
-qualification is claimed for rc.20, rc.21, or rc.22; a successor must pass
-its own exact-tag lanes and complete the Stage C window.
+#1096/#1095 fixes, and failed exact-tag KVM 6/6. rc.22 carried #1096/#1095 and
+the corrected changelog, but its exact-tag real-KVM run failed overall (3/6
+scenarios passed) and fresh-host was withheld, so rc.22 is non-qualifying.
+`v0.4.0-rc.23` is the published successor carrying #1104 and the #1100
+qualification-harness corrections via #1105; its exact-tag lanes have not run
+and Stage C is not open. No qualification is claimed for rc.20, rc.21, rc.22,
+or rc.23; a successor must pass its own exact-tag lanes and complete the Stage
+C window.
 
 - **Phase 2 pre-lane fixes (#1066, #1070, #1071).** On agent-only nodes,
   `chv-agent` no longer `Wants=` the control plane, and the control-plane unit
@@ -137,30 +142,42 @@ its own exact-tag lanes and complete the Stage C window.
   `data` volumes can be reclaimed through a Core-journaled `DeleteVolume`;
   VM-delete still retains disks by default. The backing file/LV is
   irreversibly reclaimed.
-- **Core-managed standalone volume create (row 1, local-only).** Core-managed
-  nodes now accept standalone create for backend class `local` raw `data`
-  volumes with no NFS export linkage through a Core-journaled `CreateVolume`
-  operation (provision-only stord path with operation-scoped claims). Non-local
-  classes (`lvm`, `ceph`, `iscsi`, `nfs`) remain refused on core-managed nodes
-  and legacy-only; this is not all-class retirement.
 
-## Post-cut main work (not in v0.4.0-rc.22)
+## Post-cut main work (not in v0.4.0-rc.23)
 
 - **E07 portable NFS export registry/resolver (#1099).** Merged to `main` as
   `cd35d3bb904cf84a338ff82e1bdc32971455dbe5` after the rc.22 tag commit
-  `a353b5ea`; it is **not part of the rc.22 artifact**. The slice adds the
-  admin-owned `exports` registry and nullable `volumes.export_ref` linkage
-  (migration `0101`), canonical `(server, export_path)` placement/cleanup
-  resolution, and audit-coupled registry mutations. `export_ref` proves
-  canonical identity linkage only, not dataset/fsid lineage. Unit, integration,
-  and hermetic tests passed; the cross-host/different-mount-path runtime lane
-  remains unrun. E08 locator/copy/commit remains unimplemented, and Core-managed
+  `a353b5ea`; it is **not part of the rc.22 or rc.23 artifacts**. The slice
+  adds the admin-owned `exports` registry and nullable `volumes.export_ref`
+  linkage (migration `0101`), canonical `(server, export_path)`
+  placement/cleanup resolution, and audit-coupled registry mutations.
+  `export_ref` proves canonical identity linkage only, not dataset/fsid
+  lineage. Unit, integration, and hermetic tests passed; the
+  cross-host/different-mount-path runtime lane remains unrun. E08
+  locator/copy/commit remains unimplemented, and Core-managed
   `migrate_vm`/`cancel_migration` remain `UNIMPLEMENTED`.
-- **Release boundary.** This post-cut work does not change the rc.22 tag, its
-  failed exact-tag result, or its unopened Stage C window. It must not be
-  inferred from an rc.22 install and does not promote the NFS, migration, or
-  multi-host tiers. `release/0.4` remains frozen; only classified release
-  blocker/lane/docs changes are backported.
+- **Core-managed UpdateVm (#1106, row 7).** Merged to `main` after the rc.23
+  cut; it is **not part of rc.23**. It qualifies stopped/non-running next-boot
+  compute updates only and refuses running live compute changes as typed
+  `Unsupported`; live CPU/memory resize capability flags remain false.
+- **Core-managed DeleteVolumeSnapshot (#1103).** Merged to `main` after the
+  rc.23 cut; it is **not part of rc.23**. It retires the Core-managed
+  delete-snapshot parity gap through a journaled operation while keeping the
+  legacy/restore boundaries documented.
+- **Core-managed standalone volume create (row 1, local-only, #1107).**
+  Merged to `main` as `e21b4322a49ed80c6c830abc6026e3fd3ad8988c` after the rc.23
+  cut; it is **not part of rc.23**.
+  Core-managed nodes accept standalone create for backend class `local` raw
+  `data` volumes with no NFS export linkage through a Core-journaled
+  `CreateVolume` operation (provision-only stord path with operation-scoped
+  claims). Non-local classes (`lvm`, `ceph`, `iscsi`, `nfs`) remain refused on
+  core-managed nodes and legacy-only; this is not all-class retirement and has
+  no KVM qualification.
+- **Release boundary.** This post-cut work does not change the rc.22 or rc.23
+  tags, their tag-tree results, or rc.23's unopened Stage C window. It must not
+  be inferred from an rc.22 or rc.23 install and does not promote the NFS,
+  migration, multi-host, update, or storage tiers. `release/0.4` remains
+  frozen; only classified release blocker/lane/docs changes are backported.
 
 The **partial #480 entry smoke lane** ran on 2026-12-15 on the three-node
 nested-KVM lab at `6f7c0d36` (snapshot.11 packages): rows 1, 2, 4, 6, 7, 8 and
@@ -277,46 +294,50 @@ No window completion is claimed.
 
 ## What should I install?
 
-`0.4.0-rc.22` is the latest **published** corrective candidate, but it is
-**not qualified**. It carries #1096 (Core nodecache acceptance of
-`node_credential_path`), #1095 (qualification credential-encryption-key
-provisioning), and the #1098 m4.3 VMM-wait harness fix. Exact-tag run
-50099726769 reached enrollment and `TenantReady` in every scenario, but m4.5,
-m4.6, and m4.7 failed; the overall lane is failed and fresh-host was withheld.
-rc.22 cannot open Stage C or be promoted. A successor carrying the corrected
-qualification harness must be cut and must pass its own exact-tag lanes. The
-pinned rc.22 commands below are reproducibility references for the published
-artifact, not a production-readiness claim or qualification evidence.
+`0.4.0-rc.23` is the latest **published** corrective candidate, but it is
+**not qualified**. It carries the #1104 agent-startup orphan reclamation race
+fix and the #1100 qualification-harness corrections via #1105, on top of
+rc.22's #1096 (Core nodecache acceptance of `node_credential_path`), #1095
+(qualification credential-encryption-key provisioning), and #1098 m4.3
+VMM-wait harness fix. Exact-tag real-KVM 6/6 and fresh-host 4/4 have **not
+run** on rc.23; fresh-host is withheld until KVM passes. rc.23 cannot open
+Stage C or be promoted. The pinned rc.23 commands below are reproducibility
+references for the published artifact, not a production-readiness claim or
+qualification evidence.
 
-`v0.4.0-rc.20` and `v0.4.0-rc.21` are also published but **blocked and
+`v0.4.0-rc.22` is also published but **non-qualifying**: exact-tag run
+50099726769 reached enrollment and `TenantReady` in every scenario, but m4.5,
+m4.6, and m4.7 failed, so the overall lane failed (3/6) and fresh-host was
+withheld. `v0.4.0-rc.20` and `v0.4.0-rc.21` are published but **blocked and
 unqualified**: after per-node credential enrollment their Core-managed agent
 rejects the node-local `node_credential_path` and exits before reporting
-observed state. Do not use rc.20 or rc.21 for new work or qualification.
-rc.19 and earlier are superseded and must not be used. The current stable
-`v0.3.0` predates the WebUI serving shape the current installer writes, and
-the quick installer refuses anything below `0.4.0`.
+observed state. Do not use rc.20, rc.21, or rc.22 for new work or
+qualification. rc.19 and earlier are superseded and must not be used. The
+current stable `v0.3.0` predates the WebUI serving shape the current installer
+writes, and the quick installer refuses anything below `0.4.0`.
 
 <!-- BEGIN GENERATED: current-status-install -->
 ```bash
 # Installer path, pinned to the candidate.
 curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/install.sh \
-  | sudo INSTALL_CHV_VERSION=0.4.0-rc.22 bash -s
+  | sudo INSTALL_CHV_VERSION=0.4.0-rc.23 bash -s
 ```
 
 ```bash
 # Lab path ([CONTAINER-VERIFIED]), pinned to the candidate.
 curl -fsSL https://raw.githubusercontent.com/o3kio/chv/main/scripts/quick-install.sh \
-  | sudo bash -s -- --version 0.4.0-rc.22
+  | sudo bash -s -- --version 0.4.0-rc.23
 ```
 <!-- END GENERATED: current-status-install -->
 
 **rc.19 has a known create-path defect (#1036):** a create lands with
 `desired_power_state = Running` and the API reports `Running`, but the guest is
 not booted until an explicit `chvctl vm start` (Cloud Hypervisor stays in
-`Created`). The rc.20/rc.21/rc.22 line includes the #1036 fix and the #1032
-boot-liveness policy through #1060/#1061/#1062; rc.22 additionally carries the
-#1096/#1095 fixes for the separate #1054 startup blocker retained by rc.20 and
-rc.21. rc.19 does not include those fixes; do not use it for new work.
+`Created`). The rc.20–rc.23 line includes the #1036 fix and the #1032
+boot-liveness policy through #1060/#1061/#1062; rc.22 carries the #1096/#1095
+fixes for the separate #1054 startup blocker retained by rc.20 and rc.21, and
+rc.23 adds #1104 and the #1100 harness corrections. rc.19 does not include
+those fixes; do not use it for new work.
 
 Do **not** use an unpinned `install.sh`: it resolves `0.3.0`, which has no
 current WebUI. Do **not** use an unpinned `quick-install.sh`: it resolves
@@ -324,7 +345,45 @@ current WebUI. Do **not** use an unpinned `quick-install.sh`: it resolves
 [installer reference](../install/installer-reference.md) before changing its
 environment variables.
 
-## rc.22 artifacts
+## rc.23 artifacts
+
+Published `2026-12-18T00:12:11Z` as a GitHub pre-release from signed annotated
+tag object `b53cf04bbd8827653c128b4f9ded24a4dd4ca71b`, tag commit
+`e057da25953f80c39783d9d1cd93594e56cc7300`. Release workflow
+[50184436905](https://github.com/o3kio/chv/actions/runs/50184436905) completed
+successfully. `releases/latest` remains `v0.3.0`. The asset shape is (GitHub
+rewrites the RC filename version from `X.Y.Z-rc.N` to `X.Y.Z.rc.N`; the
+internal package version remains `0.4.0~rc.23`):
+
+| Artifact | Filename |
+|---|---|
+| Tarball | `chv-0.4.0-rc.23-linux-amd64.tar.gz` |
+| Control-plane deb | `chv-controlplane_0.4.0.rc.23_amd64.deb` |
+| Node deb | `chv-node_0.4.0.rc.23_amd64.deb` |
+| Monitor-agent deb | `chv-monitor-agent_0.4.0.rc.23_amd64.deb` |
+| CLI deb | `chvctl_0.4.0.rc.23_amd64.deb` |
+| Control-plane rpm | `chv-controlplane-0.4.0.rc.23-1.x86_64.rpm` |
+| Node rpm | `chv-node-0.4.0.rc.23-1.x86_64.rpm` |
+| Monitor-agent rpm | `chv-monitor-agent-0.4.0.rc.23-1.x86_64.rpm` |
+| CLI rpm | `chvctl-0.4.0.rc.23-1.x86_64.rpm` |
+| Package checksums | `SHA256SUMS` and `SHA256SUMS.sig` |
+| Tarball checksum | `chv-0.4.0-rc.23-linux-amd64.tar.gz.sha256` and `.sha256.sig` |
+| SBOMs | `sbom.spdx.json` and `sbom.cyclonedx.json` |
+
+Publication and artifact verification are complete. The `SHA256SUMS` set,
+both GPG signatures, and GitHub attestations for the tarball, checksum
+sidecar, DEBs, and RPMs verified against signing key
+`0F0F 4FC4 30EE 3A2D 5D32 33A8 D5AE B88E 373E 9107`, and the extracted
+`chv-controlplane`/`chv-agent`/`chv-nwd`/`chv-stord`/`chvctl` binaries report
+commit `e057da25`. The published tarball SHA-256 is
+`6ded8fc5adc69e2bea36edc8775102f7749f1262e34cd468988a90fe311a6266`.
+Full digests and the evidence boundary are recorded in
+[published release verification](../evidence/production-readiness/v0.4.0-rc23/release-verification.md).
+Artifact verification does not qualify the candidate. Exact-tag real-KVM and
+fresh-host lanes have not run on rc.23; both must pass and complete a Stage C
+window before stable promotion.
+
+## rc.22 artifacts (historical, non-qualifying)
 
 Published `2026-12-17T16:57:58Z` as a GitHub pre-release from signed annotated
 tag object `97410911c7e303333a77c962cc67983ab4903435`, tag commit
@@ -471,6 +530,18 @@ after publication, verifies the release's `prerelease` flag and that
 latest channel fails the release instead of passing silently. rc.18 published
 with `prerelease=true`, and `releases/latest` still resolves to `v0.3.0`.
 
+## Evidence for rc.23
+
+| Lane | Result | Evidence |
+|---|---|---|
+| Exact-tag real-KVM (m4.3–m4.8) | **Not run** | No exact-tag real-KVM result exists for `v0.4.0-rc.23` as of 2026-12-18. The lane must run on the immutable tag commit `e057da25`; no result is transferred from rc.22 or any earlier candidate ([record](../evidence/production-readiness/v0.4.0-rc23/real-kvm-full-lane.md)). |
+| Exact-tag fresh-host (4/4) | **Not run — withheld** | Withheld until the exact-tag real-KVM lane passes. A passing KVM lane permits this lane to run serially on the same isolated runner VM with `previous_release=v0.3.0` and the rc.23 quick-install version ([record](../evidence/production-readiness/v0.4.0-rc23/fresh-host-qualification.md)). |
+| Stage C | **Not open** | No rc.23 window has opened. A clean install of the published candidate may open a 21–30 day window only after both exact-tag lanes pass on that tag; if a lane fails, a successor RC is required without moving the rc.23 tag. |
+
+The exact-tag lane runs in the dedicated isolated KVM guest using nested
+virtualization; the fresh-host lane uses a debootstrap + `systemd-nspawn`
+container on that guest. Neither is bare-metal or field evidence.
+
 ## Evidence for rc.22
 
 | Lane | Result | Evidence |
@@ -534,22 +605,24 @@ capability.
 
 ## What is missing
 
-- **A successor candidate and a completed Stage C window.** `release/0.4` is
-  cut, but rc.22 failed exact-tag real-KVM and is non-qualifying; rc.20 and
-  rc.21 are also blocked and unqualified. No rc.22 Stage C window is open, and
-  none may open on that artifact. A successor must pass both exact-tag lanes
-  before a new 21–30 day window opens from its clean published install; no
-  stable promotion is claimed.
-- **Passing exact-tag real-KVM on a successor.** rc.22's 6/6 lane failed
-  overall (3/6 passed). The pre-tag `a353b5ea` head smoke is authorisation
-  evidence only, and rc.20/rc.21 cannot supply exact-tag evidence because of
-  their startup blocker. rc.23 must carry the corrected qualification harness
-  and earn its own result.
-- **A GitHub Actions fresh-host run on the exact successor tag.** The
+- **A qualified candidate and a completed Stage C window.** `release/0.4` is
+  cut and `v0.4.0-rc.23` is published with the corrective content, but its
+  exact-tag lanes have not run. rc.22 failed exact-tag real-KVM and is
+  non-qualifying; rc.20 and rc.21 are blocked and unqualified. No rc.23 Stage
+  C window is open, and none may open on an unqualified artifact. A candidate
+  must pass both exact-tag lanes before a new 21–30 day window opens from its
+  clean published install; no stable promotion is claimed.
+- **Passing exact-tag real-KVM on the published candidate.** rc.23's exact-tag
+  lane has **not run**; rc.22's 6/6 lane failed overall (3/6 passed), and
+  rc.20/rc.21 cannot supply exact-tag evidence because of their startup
+  blocker. The pre-tag `a353b5ea` head smoke is authorisation evidence only.
+  rc.23 must earn its own exact-tag result; if it fails, a successor RC is
+  required and the immutable rc.23 tag is never moved.
+- **A GitHub Actions fresh-host run on the exact candidate tag.** The
   promotion gate requires the final RC's required CI to be green on the exact
-  product commit. rc.22's fresh-host lane was withheld after its KVM failure;
-  the successor lane runs only after a successful real-KVM lane, serially, on
-  the same isolated runner VM.
+  product commit. rc.23's fresh-host lane is withheld until its real-KVM lane
+  passes; it runs only after a successful real-KVM lane, serially, on the same
+  isolated runner VM.
 - **Stage 1.3 lab lanes.** E01's package-installed three-node nested-KVM lane
   ran at `e3302e15` and is recorded in
   [its evidence](../evidence/cluster-1.0/2026-12-15-e01-three-node-transport.md).
@@ -560,15 +633,15 @@ capability.
   evidence only, not qualification.
 - **A stable `v0.4.0` tag and the second-custodian key recovery.** Both remain
   release gates in the field plan.
-- **rc.9–rc.18 dedicated release notes.** The rc.22 [support
-  matrix](v0.4.0-rc.22-support-matrix.md) is the current matrix; it covers the
-  rc.22 artifact only. rc.19–rc.22 notes are in
+- **rc.9–rc.18 dedicated release notes.** The rc.23 [support
+  matrix](v0.4.0-rc.23-support-matrix.md) is the current matrix; it covers the
+  rc.23 artifact only. rc.19–rc.23 notes are in
   [`CHANGELOG.md`](../../CHANGELOG.md) and their GitHub release bodies. The
   remaining documentation gap is that rc.9 through rc.18 have no dedicated
   release notes, and the [rc.8
   matrix](v0.4.0-rc.8-support-matrix.md) remains the historical matrix for
   rc.8.
-- **Bare-metal evidence.** No rc.22 lane runs on bare metal. The exact-tag
+- **Bare-metal evidence.** No rc.23 lane runs on bare metal. The exact-tag
   real-KVM lane runs in a dedicated isolated KVM guest using nested
   virtualization; the fresh-host lane runs in debootstrap + `systemd-nspawn`
   on that guest, sharing its kernel/network and **without** `/dev/kvm`. Neither
@@ -601,7 +674,7 @@ capability.
 | rc.5 | Container lane passed; failed the §6.4 agent-restart drill; superseded. |
 | rc.6 | **Disqualified** by its clean install (B1–B5, B7). |
 | rc.7 | **Disqualified** by B8/B9 (dnsmasq UDP/67 bind; nwd topology loss). |
-| rc.8 | Fixed B8/B9; historical support matrix for the rc.8 artifact; superseded as the stable base when `main` advanced. Current matrix: [rc.22](v0.4.0-rc.22-support-matrix.md). |
+| rc.8 | Fixed B8/B9; historical support matrix for the rc.8 artifact; superseded as the stable base when `main` advanced. Current matrix: [rc.23](v0.4.0-rc.23-support-matrix.md). |
 | rc.9 | **Disqualified** by its own clean-install drill. |
 | rc.10 | Superseded; Stage C window terminated on day 2 by [#798](https://github.com/o3kio/chv/issues/798). |
 | rc.11 | Superseded before window completion by the yanked `pin-project-lite 0.2.18` ([#803](https://github.com/o3kio/chv/issues/803)). |
@@ -613,9 +686,10 @@ capability.
 | rc.17 | Published 2026-12-08; its Stage C window opened with the clean install the same day. Day 1 is the [#857 delete/drift re-verification](../evidence/production-readiness/v0.4.0-rc17/delete-drift-reverification.md); superseded 2026-12-12 by rc.18 when the cluster-1.0 wave landed. No window completion or exact-tag qualification is claimed. |
 | rc.18 | Published 2026-12-12; exact-tag real-KVM full lane passed (run 48926688102), and the clean install opened its Stage C window. Day 1 is the [#857 delete/drift re-verification](../evidence/production-readiness/v0.4.0-rc18/delete-drift-reverification.md); **superseded 2026-12-14** by the post-rc.18 Phase 0 product work before the window completed. No qualification is claimed. |
 | rc.19 | Published 2026-12-14 from `8d7b3a94`; the clean install opened its Stage C window and day 1 is the [#857 create → start → delete drill](../evidence/production-readiness/v0.4.0-rc19/clean-install-day1.md). Fresh-host 4/4 passed **locally** at the tag; the exact-tag real-KVM lane has **not run**. The defects it disclosed (#1036 create boot, #1032 liveness, #1037 `chvctl`, #1033, #1035) are fixed on `main`; #974 remains deferred. **Superseded 2026-12-14** by the first Phase 1 product merge, before window completion; the rc.19 window is invalidated. No support matrix and no qualification claimed. |
-| rc.20 | Published 2026-12-17 from `6ed50f1b`; **blocked and unqualified**. After per-node credential enrollment, the Core-managed agent rejects the node-local `node_credential_path` while importing `cache.json` and exits before reporting observed state, so the tag cannot supply exact-tag evidence. The tag is immutable and was not moved. No Stage C window opened; `v0.4.0-rc.22` is the corrected successor. |
+| rc.20 | Published 2026-12-17 from `6ed50f1b`; **blocked and unqualified**. After per-node credential enrollment, the Core-managed agent rejects the node-local `node_credential_path` while importing `cache.json` and exits before reporting observed state, so the tag cannot supply exact-tag evidence. The tag is immutable and was not moved. No Stage C window opened; later published successors carry the corrective fixes. |
 | rc.21 | Published 2026-12-17 from `6e65a14b`; **blocked and unqualified**. Its tag contains only `CHANGELOG.md` and #1098, omits #1096/#1095, and retains the #1054 startup blocker. Exact-tag real-KVM **failed 6/6** at enrollment (run 50093303894) with zero `TenantReady` gates; fresh-host was **not run**; Stage C is **not open**. The tag is immutable and was not moved. |
-| rc.22 | Published `2026-12-17T16:57:58Z` from `a353b5ea`; artifact identity and integrity verified. Exact-tag real-KVM **failed overall (3/6 passed)** in run 50099726769: m4.3/m4.4/m4.8 passed and m4.5/m4.6/m4.7 failed. Fresh-host was **withheld**; Stage C is **not open** and no window may open on this artifact. rc.22 is **non-qualifying** and requires a successor carrying the corrected harness ([evidence](#evidence-for-rc22)). |
+| rc.22 | Published `2026-12-17T16:57:58Z` from `a353b5ea`; artifact identity and integrity verified. Exact-tag real-KVM **failed overall (3/6 passed)** in run 50099726769: m4.3/m4.4/m4.8 passed and m4.5/m4.6/m4.7 failed. Fresh-host was **withheld**; Stage C is **not open** and no window may open on this artifact. rc.22 is **non-qualifying** ([evidence](#evidence-for-rc22)). |
+| rc.23 | Published `2026-12-18T00:12:11Z` from `e057da25`; artifact identity and integrity verified. It carries #1104 and the #1100 qualification-harness corrections via #1105 on top of rc.22's fixes. Exact-tag real-KVM **not run**; fresh-host **not run — withheld** until KVM passes; Stage C is **not open**. rc.23 is unqualified and must earn its own exact-tag lanes ([evidence](#evidence-for-rc23)); if a lane fails, a successor RC is required without moving the tag. |
 
 See the [CHANGELOG](../../CHANGELOG.md) for the rc-by-rc record and the
 [field plan](../plans/2026-11-05-v0.4.0-field-qualification.md) for the
@@ -649,10 +723,14 @@ that the current candidate has completed qualification.
 - [Release process](release-process.md)
 - [Release pipeline reference](PIPELINE.md#frozen-release-branches)
 - [Verify release artifacts](verify-release-artifacts.md)
-- [rc.22 support matrix](v0.4.0-rc.22-support-matrix.md) — current artifact-specific matrix; no qualification claimed
+- [rc.23 support matrix](v0.4.0-rc.23-support-matrix.md) — current artifact-specific matrix; no qualification claimed
+- [rc.23 release verification](../evidence/production-readiness/v0.4.0-rc23/release-verification.md) — published artifact identity and integrity
+- [rc.23 real-KVM lane record](../evidence/production-readiness/v0.4.0-rc23/real-kvm-full-lane.md) — exact-tag lane not run
+- [rc.23 fresh-host lane record](../evidence/production-readiness/v0.4.0-rc23/fresh-host-qualification.md) — withheld until KVM passes
+- [rc.22 support matrix](v0.4.0-rc.22-support-matrix.md) — historical, non-qualifying
 - [rc.22 release verification](../evidence/production-readiness/v0.4.0-rc22/release-verification.md) — published artifact identity and integrity
-- [rc.22 real-KVM lane evidence](../evidence/production-readiness/v0.4.0-rc22/real-kvm-full-lane.md) — exact-tag lane record
-- [rc.22 fresh-host lane evidence](../evidence/production-readiness/v0.4.0-rc22/fresh-host-qualification.md) — exact-tag lane record
+- [rc.22 real-KVM lane evidence](../evidence/production-readiness/v0.4.0-rc22/real-kvm-full-lane.md) — exact-tag lane failed (3/6)
+- [rc.22 fresh-host lane evidence](../evidence/production-readiness/v0.4.0-rc22/fresh-host-qualification.md) — withheld after KVM failure
 - [rc.21 support matrix](v0.4.0-rc.21-support-matrix.md) — historical, blocked and unqualified
 - [rc.21 real-KVM lane evidence](../evidence/production-readiness/v0.4.0-rc21/real-kvm-full-lane.md) — exact-tag **failed 6/6**
 - [rc.21 fresh-host lane evidence](../evidence/production-readiness/v0.4.0-rc21/fresh-host-qualification.md) — **not run** because rc.21 is blocked
