@@ -150,7 +150,11 @@ class ReleaseStatusTests(unittest.TestCase):
         self.assertFalse(release["candidate"]["qualification"]["qualified"])
         self.assertEqual(
             release["candidate"]["qualification"]["exact_tag_real_kvm_6_of_6"],
-            "not-run",
+            "passed",
+        )
+        self.assertEqual(
+            release["candidate"]["qualification"]["fresh_host_4_of_4"],
+            "passed-in-actions",
         )
         self.assertFalse(release["candidate"]["superseded_as_stable_base"])
         self.assertEqual(data["last_updated"], "2026-12-18")

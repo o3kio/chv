@@ -99,7 +99,7 @@ documented in the [current release status](docs/release/current-status.md), but
 it predates the binary-served Web UI and the proxy-only nginx TLS edge shape.
 `v0.4.0-rc.23` is the latest **published** candidate (2026-12-18), but it is
 **not qualified, Stage C not open**. Pin it only when you need the latest
-published artifact. It is an unqualified pre-release: exact-tag real-KVM 6/6 and fresh-host 4/4 have not run on rc.23, fresh-host is withheld until KVM passes, and Stage C is not open. Qualification runs on a dedicated isolated nested-KVM guest, and the fresh-host lane uses systemd-nspawn on that guest; neither is bare-metal or field evidence. `v0.4.0-rc.24` has not been cut.
+published artifact. It is an unqualified pre-release: the exact-tag real-KVM 6/6 and fresh-host 4/4 lanes passed on rc.23, but no clean install has opened a Stage C window and no qualification is claimed. The KVM and fresh-host lanes ran on a dedicated isolated nested-KVM guest (fresh-host uses systemd-nspawn on that guest); neither is bare-metal, field, or Stage C evidence. `v0.4.0-rc.24` has not been cut.
 Check the status page before changing the pin.
 <!-- END GENERATED: readme-pin-note -->
 
@@ -117,7 +117,7 @@ environment variable is in the [installer reference](docs/install/installer-refe
 | Hypervisor | Cloud Hypervisor v53.0, with KVM and `/dev/kvm`. |
 | Networking | One seeded network on `10.200.0.0/24` by default, on the single-host CHV-owned bridge/tap profile. `chv-nwd` owns topology; the agent reports network runtime/health into `network_observed_state` ([#794](https://github.com/o3kio/chv/issues/794), fixed by [#829](https://github.com/o3kio/chv/pull/829)). Core-managed generation acknowledgement remains a separate convergence boundary; VLAN and multi-host fabric are outside the qualified profile. |
 | Unsupported / not claimed | Multi-host transport is **code-supported and lab-exercised**, but multi-host operation is **not qualified or supported**; HA, live/concurrent-write migration, and tenant-data backup/restore are not implemented. Pause-first stop-the-world maintenance migration is the only operator-facing mode; backup/restore is hard-fenced with `501 NOT_IMPLEMENTED`. |
-| Support matrix | **[v0.4.0-rc.23 support matrix](docs/release/v0.4.0-rc.23-support-matrix.md)** — the current artifact-specific matrix. It describes the rc.23 artifact only: the published successor carrying #1104 and the #1100 qualification-harness corrections via #1105. Its exact-tag lanes have not run, so rc.23 cannot supply qualification or open Stage C. rc.22 remains non-qualifying after its exact-tag real-KVM failure; rc.20 and rc.21 are blocked. No evidence transfers between candidates. None is a qualification. |
+| Support matrix | **[v0.4.0-rc.23 support matrix](docs/release/v0.4.0-rc.23-support-matrix.md)** — the current artifact-specific matrix. It describes the rc.23 artifact only: the published successor carrying #1104 and the #1100 qualification-harness corrections via #1105. Its exact-tag real-KVM 6/6 and fresh-host 4/4 lanes passed on the immutable tag, but no clean install has opened its Stage C window, so rc.23 cannot supply qualification yet. rc.22 remains non-qualifying after its exact-tag real-KVM failure; rc.20 and rc.21 are blocked. No evidence transfers between candidates. None is a qualification. |
 <!-- END GENERATED: readme-status-table -->
 
 The supported envelope and its exclusions are defined in

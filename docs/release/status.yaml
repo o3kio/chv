@@ -59,23 +59,23 @@ release:
     prerelease: true
     superseded_as_stable_base: false
     supersede_note: >-
-      It is the latest published corrective successor on the frozen
-      `release/0.4` branch. It carries the #1104 agent-startup orphan
-      reclamation race fix and the #1100 qualification-harness corrections via
-      #1105, on top of rc.22's #1096/#1095/#1098 content. rc.22 remains
-      non-qualifying after exact-tag real-KVM failed 3/6; rc.20 and rc.21
-      remain blocked and unqualified. Their immutable tags must not be moved,
-      and no evidence transfers between candidates.
+      The latest published corrective successor on frozen `release/0.4`,
+      carrying #1104 and the #1100 qualification-harness corrections via #1105
+      on rc.22's #1096/#1095/#1098 content. Its exact-tag real-KVM lane passed
+      6/6 (run 50303508733) and fresh-host passed 4/4 (run 50313279730). rc.22
+      remains non-qualifying (KVM failed 3/6); rc.20 and rc.21 remain blocked
+      and unqualified. Tags must not move; no evidence transfers.
     install_caveat: >-
-      It is an unqualified pre-release: exact-tag real-KVM 6/6 and fresh-host
-      4/4 have not run on rc.23, fresh-host is withheld until KVM passes, and
-      Stage C is not open. Qualification runs on a dedicated isolated
-      nested-KVM guest, and the fresh-host lane uses systemd-nspawn on that
-      guest; neither is bare-metal or field evidence.
+      It is an unqualified pre-release: the exact-tag real-KVM 6/6 and
+      fresh-host 4/4 lanes passed on rc.23, but no clean install has opened a
+      Stage C window and no qualification is claimed. The KVM and fresh-host
+      lanes ran on a dedicated isolated nested-KVM guest (fresh-host uses
+      systemd-nspawn on that guest); neither is bare-metal, field, or Stage C
+      evidence.
     qualification:
       qualified: false
-      exact_tag_real_kvm_6_of_6: not-run
-      fresh_host_4_of_4: not-run
+      exact_tag_real_kvm_6_of_6: passed
+      fresh_host_4_of_4: passed-in-actions
   stable_target:
     version: "v0.4.0"
     tagged: false
@@ -83,9 +83,10 @@ release:
     next_candidate_cut: false
     requirements: >-
       passing exact-tag real-KVM 6/6 and fresh-host 4/4 on the published rc.23
-      tag (or a successor RC if rc.23 fails), its support matrix, a completed
-      21–30 day Stage C window opened by a clean install of that artifact, and
-      the stable promotion gate (including the second-custodian key recovery)
+      tag (both passed; or a successor RC if rc.23 fails), its support matrix,
+      a completed 21–30 day Stage C window opened by a clean install of that
+      artifact, and the stable promotion gate (including the second-custodian
+      key recovery)
 
 frozen_release_branch:
   name: "release/0.4"
@@ -101,9 +102,8 @@ frozen_release_branch:
     target `release/0.4`; cluster-1.0 / E-epic work continues on `main`
     without invalidating the Stage C window. Only classified blocker/docs
     changes are backported with a window-restart decision. rc.20/rc.21 are
-    blocked; rc.22 failed exact-tag real-KVM. rc.23 carries #1104/#1100 harness
-    fixes; its lanes have not run, and Stage C opens only after both pass on
-    its immutable tag.
+    blocked; rc.22 failed exact-tag real-KVM. rc.23's lanes passed; Stage C
+    opens only with a clean install of the published artifact.
 
 stage_c_window:
   candidate: "v0.4.0-rc.23"
@@ -111,15 +111,15 @@ stage_c_window:
   opened_at: "PENDING"
   ended_on: "PENDING"
   reason: >-
-    The exact-tag real-KVM and fresh-host lanes have not run on rc.23, so no
-    Stage C window may open on this artifact. The schema-required `opened_at`
-    and `ended_on` fields are explicitly `PENDING`, not window-opening facts.
+    The exact-tag real-KVM 6/6 and fresh-host 4/4 lanes passed on rc.23, but no
+    clean install of the published rc.23 artifact has opened a Stage C
+    window. The schema-required `opened_at` and `ended_on` fields are
+    explicitly `PENDING`, not window-opening facts.
   next: >-
-    Run exact-tag real-KVM 6/6 on the immutable `v0.4.0-rc.23` tag; only if it
-    passes, run fresh-host 4/4. Open a new 21–30 day window only from a clean
-    install of the published candidate after both lanes pass on that tag, then
+    Perform a clean install of the published `v0.4.0-rc.23` artifact on the
+    qualification/test host and open the 21–30 day window if it succeeds, then
     replace these `PENDING` sentinels with the actual window-opening facts. If
-    the lanes fail, cut a successor without moving the rc.23 tag.
+    the clean install fails, cut a successor without moving the rc.23 tag.
 
 support_matrix:
   current:
@@ -132,10 +132,11 @@ support_matrix:
     note: >-
       It describes the rc.23 artifact only: the published successor carrying
       #1104 and the #1100 qualification-harness corrections via #1105. Its
-      exact-tag lanes have not run, so rc.23 cannot supply qualification or
-      open Stage C. rc.22 remains non-qualifying after its exact-tag real-KVM
-      failure; rc.20 and rc.21 are blocked. No evidence transfers between
-      candidates.
+      exact-tag real-KVM 6/6 and fresh-host 4/4 lanes passed on the immutable
+      tag, but no clean install has opened its Stage C window, so rc.23 cannot
+      supply qualification yet. rc.22 remains non-qualifying after its
+      exact-tag real-KVM failure; rc.20 and rc.21 are blocked. No evidence
+      transfers between candidates.
   historical:
     - path: docs/release/v0.4.0-rc.22-support-matrix.md
       title: "v0.4.0-rc.22"
